@@ -1,0 +1,68 @@
+diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 14e7216..651caee 100644
+--- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -1,14 +1,12 @@
+ package net.minecraft.network.protocol.game;
+ 
+-import com.google.common.collect.Lists;
+ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
++import java.util.ArrayList;
+ import java.util.EnumMap;
+ import java.util.List;
+ import java.util.Map;
+-import java.util.Map.Entry;
+ import java.util.Optional;
+-import java.util.stream.Collectors;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.SectionPos;
+ import net.minecraft.core.registries.Registries;
+@@ -42,19 +40,26 @@ public class ClientboundLevelChunkPacketData {
+     private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
+ 
+     public ClientboundLevelChunkPacketData(LevelChunk levelChunk) {
+-        this.heightmaps = (Map) levelChunk.getHeightmaps().stream().filter((entry) -> {
+-            return ((Heightmap.Types) entry.getKey()).sendToClient();
+-        }).collect(Collectors.toMap(Entry::getKey, (entry) -> {
+-            return (long[]) ((Heightmap) entry.getValue()).getRawData().clone();
+-        }));
++        // Fork optimization: direct EnumMap avoids Stream + Collectors.toMap HashMap allocations
++        EnumMap<Heightmap.Types, long[]> hm = new EnumMap<>(Heightmap.Types.class);
++        for (Map.Entry<Heightmap.Types, Heightmap> entry : levelChunk.getHeightmaps()) {
++            Heightmap.Types type = entry.getKey();
++            if (type.sendToClient()) {
++                hm.put(type, entry.getValue().getRawData().clone());
++            }
++        }
++        this.heightmaps = hm;
+         this.buffer = new byte[calculateChunkSize(levelChunk)];
+         extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk);
+-        this.blockEntitiesData = Lists.newArrayList();
+-
+-        for (Map.Entry<BlockPos, BlockEntity> map_entry : levelChunk.getBlockEntities().entrySet()) {
+-            this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create((BlockEntity) map_entry.getValue()));
++        Map<BlockPos, BlockEntity> blockEntities = levelChunk.getBlockEntities();
++        if (blockEntities.isEmpty()) {
++            this.blockEntitiesData = List.of();
++        } else {
++            this.blockEntitiesData = new ArrayList<>(blockEntities.size());
++            for (BlockEntity be : blockEntities.values()) {
++                this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create(be));
++            }
+         }
+-
+     }
+ 
+     private ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] buffer, List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData) {
+@@ -102,9 +107,8 @@ public class ClientboundLevelChunkPacketData {
+             int j1 = l + SectionPos.sectionRelative(clientboundlevelchunkpacketdata_blockentityinfo.packedXZ);
+ 
+             blockpos_mutableblockpos.set(i1, clientboundlevelchunkpacketdata_blockentityinfo.y, j1);
+-            output.accept(blockpos_mutableblockpos, clientboundlevelchunkpacketdata_blockentityinfo.type, (CompoundTag) clientboundlevelchunkpacketdata_blockentityinfo.tag.orElse((Object) null));
++            output.accept(blockpos_mutableblockpos, clientboundlevelchunkpacketdata_blockentityinfo.type, clientboundlevelchunkpacketdata_blockentityinfo.tag.orElse(null));
+         }
+-
+     }
+ 
+     public FriendlyByteBuf getReadBuffer() {

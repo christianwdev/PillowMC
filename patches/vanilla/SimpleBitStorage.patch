@@ -1,0 +1,148 @@
+diff --git a/src/main/java/net/minecraft/util/SimpleBitStorage.java b/src/main/java/net/minecraft/util/SimpleBitStorage.java
+index 90bc42f..0a37439 100644
+--- a/src/main/java/net/minecraft/util/SimpleBitStorage.java
++++ b/src/main/java/net/minecraft/util/SimpleBitStorage.java
+@@ -2,7 +2,6 @@ package net.minecraft.util;
+ 
+ import java.util.Arrays;
+ import java.util.function.IntConsumer;
+-import org.apache.commons.lang3.Validate;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class SimpleBitStorage implements BitStorage {
+@@ -20,7 +19,6 @@ public class SimpleBitStorage implements BitStorage {
+     public SimpleBitStorage(int bits, int size, int[] values) {
+         this(bits, size);
+         int k = 0;
+-
+         int l;
+ 
+         for (l = 0; l <= size - this.valuesPerLong; l += this.valuesPerLong) {
+@@ -46,7 +44,6 @@ public class SimpleBitStorage implements BitStorage {
+ 
+             this.data[k] = l1;
+         }
+-
+     }
+ 
+     public SimpleBitStorage(int bits, int size) {
+@@ -54,7 +51,9 @@ public class SimpleBitStorage implements BitStorage {
+     }
+ 
+     public SimpleBitStorage(int bits, int size, long @Nullable [] data) {
+-        Validate.inclusiveBetween(1L, 32L, (long) bits);
++        if (bits < 1 || bits > 32) {
++            throw new IllegalArgumentException("The value " + bits + " is not in the specified inclusive range of 1 to 32");
++        }
+         this.size = size;
+         this.bits = bits;
+         this.mask = (1L << bits) - 1L;
+@@ -75,7 +74,6 @@ public class SimpleBitStorage implements BitStorage {
+         } else {
+             this.data = new long[l];
+         }
+-
+     }
+ 
+     private int cellIndex(int bitIndex) {
+@@ -87,8 +85,12 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     @Override
+     public int getAndSet(int index, int value) {
+-        Validate.inclusiveBetween(0L, (long) (this.size - 1), (long) index);
+-        Validate.inclusiveBetween(0L, this.mask, (long) value);
++        if (index < 0 || index >= this.size) {
++            throw new IllegalArgumentException("Index out of bounds: " + index);
++        }
++        if (value < 0 || (long) value > this.mask) {
++            throw new IllegalArgumentException("Value out of bounds: " + value);
++        }
+         int k = this.cellIndex(index);
+         long l = this.data[k];
+         int i1 = (index - k * this.valuesPerLong) * this.bits;
+@@ -100,8 +102,12 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     @Override
+     public void set(int index, int value) {
+-        Validate.inclusiveBetween(0L, (long) (this.size - 1), (long) index);
+-        Validate.inclusiveBetween(0L, this.mask, (long) value);
++        if (index < 0 || index >= this.size) {
++            throw new IllegalArgumentException("Index out of bounds: " + index);
++        }
++        if (value < 0 || (long) value > this.mask) {
++            throw new IllegalArgumentException("Value out of bounds: " + value);
++        }
+         int k = this.cellIndex(index);
+         long l = this.data[k];
+         int i1 = (index - k * this.valuesPerLong) * this.bits;
+@@ -111,7 +117,9 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     @Override
+     public void fill(int value) {
+-        Validate.inclusiveBetween(0L, this.mask, (long) value);
++        if (value < 0 || (long) value > this.mask) {
++            throw new IllegalArgumentException("Value out of bounds: " + value);
++        }
+         long j = (long) value & this.mask;
+         int k = this.bits;
+ 
+@@ -125,7 +133,9 @@ public class SimpleBitStorage implements BitStorage {
+ 
+     @Override
+     public int get(int index) {
+-        Validate.inclusiveBetween(0L, (long) (this.size - 1), (long) index);
++        if (index < 0 || index >= this.size) {
++            throw new IllegalArgumentException("Index out of bounds: " + index);
++        }
+         int j = this.cellIndex(index);
+         long k = this.data[j];
+         int l = (index - j * this.valuesPerLong) * this.bits;
+@@ -162,7 +172,40 @@ public class SimpleBitStorage implements BitStorage {
+                 }
+             }
+         }
++    }
+ 
++    /**
++     * Fork optimization: zero-allocation flat histogram counter directly over bit-packed longs.
++     * Caller ensures counts.length > max palette index (typically 1 << bits).
++     */
++    public void countEntries(int[] counts) {
++        final long[] arr = this.data;
++        final int len = arr.length;
++        if (len == 0) {
++            return;
++        }
++        final int b = this.bits;
++        final long m = this.mask;
++        final int vpl = this.valuesPerLong;
++        int processed = 0;
++
++        for (int k = 0; k < len - 1; ++k) {
++            long l = arr[k];
++            for (int i1 = 0; i1 < vpl; ++i1) {
++                counts[(int) (l & m)]++;
++                l >>>= b;
++            }
++            processed += vpl;
++        }
++
++        int rem = this.size - processed;
++        if (rem > 0) {
++            long l = arr[len - 1];
++            for (int i1 = 0; i1 < rem; ++i1) {
++                counts[(int) (l & m)]++;
++                l >>>= b;
++            }
++        }
+     }
+ 
+     @Override
+@@ -191,7 +234,6 @@ public class SimpleBitStorage implements BitStorage {
+                 k1 >>= this.bits;
+             }
+         }
+-
+     }
+ 
+     @Override

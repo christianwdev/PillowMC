@@ -1,0 +1,134 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java b/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java
+index b5609d5..bcc2163 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java
++++ b/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java
+@@ -32,6 +32,54 @@ public class ChunkSkyLightSources {
+         this.heightmap = new SimpleBitStorage(j, 256);
+     }
+ 
++    /**
++     * Fork optimization: pre-compute ChunkSkyLightSources off-thread directly from parsed LevelChunkSection[]
++     * across parallel ChunkIO-Reader threads, avoiding single-threaded worldgen bottleneck!
++     */
++    public void fillFromSections(LevelChunkSection[] sections, LevelHeightAccessor level) {
++        int topSectionIndex = -1;
++        for (int i = sections.length - 1; i >= 0; --i) {
++            LevelChunkSection s = sections[i];
++            if (s != null && !s.hasOnlyAir()) {
++                topSectionIndex = i;
++                break;
++            }
++        }
++        if (topSectionIndex == -1) {
++            this.fill(this.minY);
++        } else {
++            for (int z = 0; z < 16; ++z) {
++                for (int x = 0; x < 16; ++x) {
++                    int lowest = Math.max(this.findLowestSourceYFromSections(sections, level, topSectionIndex, x, z), this.minY);
++                    this.set(index(x, z), lowest);
++                }
++            }
++        }
++    }
++
++    private int findLowestSourceYFromSections(LevelChunkSection[] sections, LevelHeightAccessor level, int topSectionIndex, int x, int z) {
++        int curY = SectionPos.sectionToBlockCoord(level.getSectionYFromSectionIndex(topSectionIndex) + 1);
++        BlockState prevState = Blocks.AIR.defaultBlockState();
++
++        for (int secIdx = topSectionIndex; secIdx >= 0; --secIdx) {
++            LevelChunkSection section = sections[secIdx];
++            if (section == null || section.hasOnlyAir()) {
++                prevState = Blocks.AIR.defaultBlockState();
++                curY = SectionPos.sectionToBlockCoord(level.getSectionYFromSectionIndex(secIdx));
++            } else {
++                for (int ly = 15; ly >= 0; --ly) {
++                    BlockState state = section.getBlockState(x, ly, z);
++                    if (isEdgeOccluded(prevState, state)) {
++                        return curY;
++                    }
++                    prevState = state;
++                    --curY;
++                }
++            }
++        }
++        return this.minY;
++    }
++
+     public void fillFrom(ChunkAccess chunk) {
+         int i = chunk.getHighestFilledSectionIndex();
+ 
+@@ -45,36 +93,29 @@ public class ChunkSkyLightSources {
+                     this.set(index(k, j), l);
+                 }
+             }
+-
+         }
+     }
+ 
+     private int findLowestSourceY(ChunkAccess chunk, int topSectionIndex, int x, int z) {
+-        int l = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(topSectionIndex) + 1);
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = this.mutablePos1.set(x, l, z);
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos1 = this.mutablePos2.setWithOffset(blockpos_mutableblockpos, Direction.DOWN);
+-        BlockState blockstate = Blocks.AIR.defaultBlockState();
++        int curY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(topSectionIndex) + 1);
++        BlockState prevState = Blocks.AIR.defaultBlockState();
+ 
+         for (int i1 = topSectionIndex; i1 >= 0; --i1) {
+             LevelChunkSection levelchunksection = chunk.getSection(i1);
+ 
+             if (levelchunksection.hasOnlyAir()) {
+-                blockstate = Blocks.AIR.defaultBlockState();
+-                int j1 = chunk.getSectionYFromSectionIndex(i1);
+-
+-                blockpos_mutableblockpos.setY(SectionPos.sectionToBlockCoord(j1));
+-                blockpos_mutableblockpos1.setY(blockpos_mutableblockpos.getY() - 1);
++                prevState = Blocks.AIR.defaultBlockState();
++                curY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(i1));
+             } else {
+                 for (int k1 = 15; k1 >= 0; --k1) {
+                     BlockState blockstate1 = levelchunksection.getBlockState(x, k1, z);
+ 
+-                    if (isEdgeOccluded(blockstate, blockstate1)) {
+-                        return blockpos_mutableblockpos.getY();
++                    if (isEdgeOccluded(prevState, blockstate1)) {
++                        return curY;
+                     }
+ 
+-                    blockstate = blockstate1;
+-                    blockpos_mutableblockpos.set(blockpos_mutableblockpos1);
+-                    blockpos_mutableblockpos1.move(Direction.DOWN);
++                    prevState = blockstate1;
++                    --curY;
+                 }
+             }
+         }
+@@ -145,12 +186,16 @@ public class ChunkSkyLightSources {
+     private static boolean isEdgeOccluded(BlockState topState, BlockState bottomState) {
+         if (bottomState.getLightDampening() != 0) {
+             return true;
+-        } else {
+-            VoxelShape voxelshape = LightEngine.getOcclusionShape(topState, Direction.DOWN);
+-            VoxelShape voxelshape1 = LightEngine.getOcclusionShape(bottomState, Direction.UP);
+-
+-            return Shapes.faceShapeOccludes(voxelshape, voxelshape1);
+         }
++        // Fork optimization: LightEngine.getOcclusionShape returns Shapes.empty() whenever !useShapeForLightOcclusion(),
++        // and Shapes.faceShapeOccludes(empty, empty) is always false! Skips VoxelShape/IndirectMerger for 99% of blocks.
++        if (!topState.useShapeForLightOcclusion() && !bottomState.useShapeForLightOcclusion()) {
++            return false;
++        }
++        VoxelShape voxelshape = LightEngine.getOcclusionShape(topState, Direction.DOWN);
++        VoxelShape voxelshape1 = LightEngine.getOcclusionShape(bottomState, Direction.UP);
++
++        return Shapes.faceShapeOccludes(voxelshape, voxelshape1);
+     }
+ 
+     public int getLowestSourceY(int x, int z) {
+@@ -179,7 +224,6 @@ public class ChunkSkyLightSources {
+         for (int k = 0; k < this.heightmap.getSize(); ++k) {
+             this.heightmap.set(k, j);
+         }
+-
+     }
+ 
+     private void set(int index, int value) {

@@ -1,0 +1,212 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+index afd0252..16c34a5 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -2,7 +2,6 @@ package net.minecraft.world.level.chunk.storage;
+ 
+ import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectIterator;
+-import java.io.DataInput;
+ import java.io.DataInputStream;
+ import java.io.DataOutput;
+ import java.io.DataOutputStream;
+@@ -12,6 +11,7 @@ import java.nio.file.LinkOption;
+ import java.nio.file.Path;
+ import java.util.Objects;
+ import java.util.Optional;
++import java.util.concurrent.locks.ReentrantReadWriteLock;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.nbt.NbtAccounter;
+@@ -27,6 +27,7 @@ public final class RegionFileStorage implements AutoCloseable {
+     public static final String ANVIL_EXTENSION = ".mca";
+     private static final int MAX_CACHE_SIZE = 256;
+     public final Long2ObjectLinkedOpenHashMap<Optional<RegionFile>> regionCache = new Long2ObjectLinkedOpenHashMap();
++    private final ReentrantReadWriteLock cacheLock = new ReentrantReadWriteLock();
+     private final RegionStorageInfo info;
+     private final Path folder;
+     private final boolean sync;
+@@ -46,62 +47,75 @@ public final class RegionFileStorage implements AutoCloseable {
+ 
+     private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
+         long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
+-        Optional<RegionFile> optional = (Optional) this.regionCache.getAndMoveToFirst(i);
+ 
+-        if (optional != null) {
+-            if (optional.isPresent()) {
+-                return (RegionFile) optional.get();
++        // Fork optimization: concurrent shared read-lock fast path on cache hits
++        this.cacheLock.readLock().lock();
++        try {
++            Optional<RegionFile> cached = this.regionCache.get(i);
++            if (cached != null) {
++                if (cached.isPresent()) {
++                    return cached.get();
++                }
++                if (!create) {
++                    return null;
++                }
+             }
++        } finally {
++            this.cacheLock.readLock().unlock();
++        }
+ 
+-            if (!create) {
+-                return null;
++        this.cacheLock.writeLock().lock();
++        try {
++            Optional<RegionFile> optional = this.regionCache.getAndMoveToFirst(i);
++
++            if (optional != null) {
++                if (optional.isPresent()) {
++                    return optional.get();
++                }
++
++                if (!create) {
++                    return null;
++                }
+             }
+-        }
+ 
+-        Path path = this.regionPath(pos);
++            Path path = this.regionPath(pos);
+ 
+-        if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
+-            this.cache(i, Optional.empty());
+-            return null;
+-        } else {
+-            FileUtil.createDirectoriesSafe(this.folder);
+-            RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
++            if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
++                this.cache(i, Optional.empty());
++                return null;
++            } else {
++                FileUtil.createDirectoriesSafe(this.folder);
++                RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
+ 
+-            this.cache(i, Optional.of(regionfile));
+-            return regionfile;
++                this.cache(i, Optional.of(regionfile));
++                return regionfile;
++            }
++        } finally {
++            this.cacheLock.writeLock().unlock();
+         }
+     }
+ 
+     private RegionFile getOrCreateRegionFile(ChunkPos pos) throws IOException {
+-        return (RegionFile) Objects.requireNonNull(this.getRegionFile(pos, true));
++        return Objects.requireNonNull(this.getRegionFile(pos, true));
+     }
+ 
+     private void cache(long key, Optional<RegionFile> entry) throws IOException {
+         this.regionCache.putAndMoveToFirst(key, entry);
+-        if (this.regionCache.size() > 256) {
+-            Optional<RegionFile> optional1 = (Optional) this.regionCache.removeLast();
++        if (this.regionCache.size() > MAX_CACHE_SIZE) {
++            Optional<RegionFile> optional1 = this.regionCache.removeLast();
+ 
+             if (optional1.isPresent()) {
+-                ((RegionFile) optional1.get()).close();
++                optional1.get().close();
+             }
+         }
+-
+     }
+ 
+     public @Nullable CompoundTag read(ChunkPos pos) throws IOException {
+         RegionFile regionfile = this.getRegionFile(pos, false);
+-
+         if (regionfile == null) {
+             return null;
+-        } else {
+-            try (DataInputStream datainputstream = regionfile.getChunkDataInputStream(pos)) {
+-                if (datainputstream == null) {
+-                    return null;
+-                } else {
+-                    return NbtIo.read((DataInput) datainputstream);
+-                }
+-            }
+         }
++        return regionfile.readChunkNbt(pos);
+     }
+ 
+     public void scanChunk(ChunkPos pos, StreamTagVisitor scanner) throws IOException {
+@@ -113,7 +127,6 @@ public final class RegionFileStorage implements AutoCloseable {
+                     NbtIo.parse(datainputstream, scanner, NbtAccounter.unlimitedHeap());
+                 }
+             }
+-
+         }
+     }
+ 
+@@ -128,40 +141,49 @@ public final class RegionFileStorage implements AutoCloseable {
+                     NbtIo.write(value, (DataOutput) dataoutputstream);
+                 }
+             }
+-
+         }
+     }
+ 
+     public void close() throws IOException {
+-        ExceptionCollector<IOException> exceptioncollector = new ExceptionCollector<IOException>();
+-        ObjectIterator objectiterator = this.regionCache.values().iterator();
+-
+-        while (objectiterator.hasNext()) {
+-            Optional<RegionFile> optional = (Optional) objectiterator.next();
+-
+-            if (!optional.isEmpty()) {
+-                try {
+-                    ((RegionFile) optional.get()).close();
+-                } catch (IOException ioexception) {
+-                    exceptioncollector.add(ioexception);
++        this.cacheLock.writeLock().lock();
++        try {
++            ExceptionCollector<IOException> exceptioncollector = new ExceptionCollector<IOException>();
++            ObjectIterator<Optional<RegionFile>> objectiterator = this.regionCache.values().iterator();
++
++            while (objectiterator.hasNext()) {
++                Optional<RegionFile> optional = objectiterator.next();
++
++                if (!optional.isEmpty()) {
++                    try {
++                        optional.get().close();
++                    } catch (IOException ioexception) {
++                        exceptioncollector.add(ioexception);
++                    }
+                 }
+             }
+-        }
+ 
+-        exceptioncollector.throwIfPresent();
++            this.regionCache.clear();
++            exceptioncollector.throwIfPresent();
++        } finally {
++            this.cacheLock.writeLock().unlock();
++        }
+     }
+ 
+     public void flush() throws IOException {
+-        ObjectIterator objectiterator = this.regionCache.values().iterator();
++        this.cacheLock.readLock().lock();
++        try {
++            ObjectIterator<Optional<RegionFile>> objectiterator = this.regionCache.values().iterator();
+ 
+-        while (objectiterator.hasNext()) {
+-            Optional<RegionFile> optional = (Optional) objectiterator.next();
++            while (objectiterator.hasNext()) {
++                Optional<RegionFile> optional = objectiterator.next();
+ 
+-            if (optional.isPresent()) {
+-                ((RegionFile) optional.get()).flush();
++                if (optional.isPresent()) {
++                    optional.get().flush();
++                }
+             }
++        } finally {
++            this.cacheLock.readLock().unlock();
+         }
+-
+     }
+ 
+     public RegionStorageInfo info() {

@@ -1,0 +1,263 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 1ec8e8d1f..ee574378c 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -77,7 +77,12 @@ import net.minecraft.nbt.Tag;
+ // CraftBukkit end
+ 
+ // CraftBukkit - persistentDataContainer
+-public record SerializableChunkData(PalettedContainerFactory containerFactory, ChunkPos chunkPos, int minSectionY, long lastUpdateTime, long inhabitedTime, ChunkStatus chunkStatus, BlendingData.@Nullable Packed blendingData, @Nullable BelowZeroRetrogen belowZeroRetrogen, UpgradeData upgradeData, Map<Heightmap.Types, long[]> heightmaps, ChunkAccess.PackedTicks packedTicks, @Nullable ShortList[] postProcessingSections, boolean lightCorrect, List<SerializableChunkData.SectionData> sectionData, List<CompoundTag> entities, List<CompoundTag> blockEntities, CompoundTag structureData, @Nullable Tag persistentDataContainer) {
++// Fork optimization - precomputedSkyLightSources & sectionPoiMask computed off-thread in parallel during parse()
++public record SerializableChunkData(PalettedContainerFactory containerFactory, ChunkPos chunkPos, int minSectionY, long lastUpdateTime, long inhabitedTime, ChunkStatus chunkStatus, BlendingData.@Nullable Packed blendingData, @Nullable BelowZeroRetrogen belowZeroRetrogen, UpgradeData upgradeData, Map<Heightmap.Types, long[]> heightmaps, ChunkAccess.PackedTicks packedTicks, @Nullable ShortList[] postProcessingSections, boolean lightCorrect, List<SerializableChunkData.SectionData> sectionData, List<CompoundTag> entities, List<CompoundTag> blockEntities, CompoundTag structureData, @Nullable Tag persistentDataContainer, net.minecraft.world.level.lighting.@Nullable ChunkSkyLightSources precomputedSkyLightSources, long sectionPoiMask) {
++
++    public SerializableChunkData(PalettedContainerFactory containerFactory, ChunkPos chunkPos, int minSectionY, long lastUpdateTime, long inhabitedTime, ChunkStatus chunkStatus, BlendingData.@Nullable Packed blendingData, @Nullable BelowZeroRetrogen belowZeroRetrogen, UpgradeData upgradeData, Map<Heightmap.Types, long[]> heightmaps, ChunkAccess.PackedTicks packedTicks, @Nullable ShortList[] postProcessingSections, boolean lightCorrect, List<SerializableChunkData.SectionData> sectionData, List<CompoundTag> entities, List<CompoundTag> blockEntities, CompoundTag structureData, @Nullable Tag persistentDataContainer) {
++        this(containerFactory, chunkPos, minSectionY, lastUpdateTime, inhabitedTime, chunkStatus, blendingData, belowZeroRetrogen, upgradeData, heightmaps, packedTicks, postProcessingSections, lightCorrect, sectionData, entities, blockEntities, structureData, persistentDataContainer, null, -1L);
++    }
+ 
+     private static final Codec<List<SavedTick<Block>>> BLOCK_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.BLOCK.byNameCodec()).listOf();
+     private static final Codec<List<SavedTick<Fluid>>> FLUID_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.FLUID.byNameCodec()).listOf();
+@@ -94,19 +99,26 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+     public static final String SKY_LIGHT_TAG = "SkyLight";
+ 
+     public static SerializableChunkData parse(LevelHeightAccessor levelHeight, PalettedContainerFactory containerFactory, CompoundTag chunkData) {
+-        if (chunkData.getString("Status").isEmpty()) {
++        Optional<String> statusStrOpt = chunkData.getString("Status");
++        if (statusStrOpt.isEmpty()) {
+             return null;
+         } else {
+             ChunkPos chunkpos = new ChunkPos(chunkData.getIntOr("xPos", 0), chunkData.getIntOr("zPos", 0));
+             long i = chunkData.getLongOr("LastUpdate", 0L);
+             long j = chunkData.getLongOr("InhabitedTime", 0L);
+-            ChunkStatus chunkstatus = (ChunkStatus) chunkData.read("Status", ChunkStatus.CODEC).orElse(ChunkStatus.EMPTY);
+-            UpgradeData upgradedata = (UpgradeData) chunkData.getCompound("UpgradeData").map((compoundtag1) -> {
+-                return new UpgradeData(compoundtag1, levelHeight);
+-            }).orElse(UpgradeData.EMPTY);
++            // Fork optimization: zero-DFU ChunkStatus lookup with codec fallback
++            ChunkStatus fastStatus = FastChunkDeserializer.parseStatus(statusStrOpt.get());
++            ChunkStatus chunkstatus = fastStatus != null ? fastStatus : (ChunkStatus) chunkData.read("Status", ChunkStatus.CODEC).orElse(ChunkStatus.EMPTY);
++            UpgradeData upgradedata = chunkData.contains("UpgradeData")
++                    ? (UpgradeData) chunkData.getCompound("UpgradeData").map((compoundtag1) -> new UpgradeData(compoundtag1, levelHeight)).orElse(UpgradeData.EMPTY)
++                    : UpgradeData.EMPTY;
+             boolean flag = chunkData.getBooleanOr("isLightOn", false);
+-            BlendingData.Packed blendingdata_packed = (BlendingData.Packed) chunkData.read("blending_data", BlendingData.Packed.CODEC).orElse(null); // CraftBukkit - decompile error
+-            BelowZeroRetrogen belowzeroretrogen = (BelowZeroRetrogen) chunkData.read("below_zero_retrogen", BelowZeroRetrogen.CODEC).orElse(null); // CraftBukkit - decompile error
++            BlendingData.Packed blendingdata_packed = chunkData.contains("blending_data")
++                    ? (BlendingData.Packed) chunkData.read("blending_data", BlendingData.Packed.CODEC).orElse(null)
++                    : null; // CraftBukkit - decompile error
++            BelowZeroRetrogen belowzeroretrogen = chunkData.contains("below_zero_retrogen")
++                    ? (BelowZeroRetrogen) chunkData.read("below_zero_retrogen", BelowZeroRetrogen.CODEC).orElse(null)
++                    : null; // CraftBukkit - decompile error
+             Map<Heightmap.Types, long[]> map = new EnumMap(Heightmap.Types.class);
+ 
+             chunkData.getCompound("Heightmaps").ifPresent((compoundtag1) -> {
+@@ -117,8 +129,15 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+                 }
+ 
+             });
+-            List<SavedTick<Block>> list = SavedTick.filterTickListForChunk((List) chunkData.read("block_ticks", SerializableChunkData.BLOCK_TICKS_CODEC).orElse(List.of()), chunkpos);
+-            List<SavedTick<Fluid>> list1 = SavedTick.filterTickListForChunk((List) chunkData.read("fluid_ticks", SerializableChunkData.FLUID_TICKS_CODEC).orElse(List.of()), chunkpos);
++            // Fork optimization: skip DFU codec when block_ticks / fluid_ticks lists are absent or empty
++            Tag blockTicksTag = chunkData.get("block_ticks");
++            List<SavedTick<Block>> list = (blockTicksTag instanceof ListTag lt && !lt.isEmpty())
++                    ? SavedTick.filterTickListForChunk((List) chunkData.read("block_ticks", SerializableChunkData.BLOCK_TICKS_CODEC).orElse(List.of()), chunkpos)
++                    : List.of();
++            Tag fluidTicksTag = chunkData.get("fluid_ticks");
++            List<SavedTick<Fluid>> list1 = (fluidTicksTag instanceof ListTag lt && !lt.isEmpty())
++                    ? SavedTick.filterTickListForChunk((List) chunkData.read("fluid_ticks", SerializableChunkData.FLUID_TICKS_CODEC).orElse(List.of()), chunkpos)
++                    : List.of();
+             ChunkAccess.PackedTicks chunkaccess_packedticks = new ChunkAccess.PackedTicks(list, list1);
+             ListTag listtag = chunkData.getListOrEmpty("PostProcessing");
+             ShortList[] ashortlist = new ShortList[listtag.size()];
+@@ -142,8 +161,8 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+             CompoundTag compoundtag1 = chunkData.getCompoundOrEmpty("structures");
+             ListTag listtag2 = chunkData.getListOrEmpty("sections");
+             List<SerializableChunkData.SectionData> list4 = new ArrayList(listtag2.size());
+-            Codec<PalettedContainer<Holder<Biome>>> codec = containerFactory.biomeContainerCodecRW(); // CraftBukkit - read/write
+-            Codec<PalettedContainer<BlockState>> codec1 = containerFactory.blockStatesContainerCodec();
++            Codec<PalettedContainer<Holder<Biome>>> codec = null;
++            Codec<PalettedContainer<BlockState>> codec1 = null;
+ 
+             for (int i1 = 0; i1 < listtag2.size(); ++i1) {
+                 Optional<CompoundTag> optional = listtag2.getCompound(i1);
+@@ -154,22 +173,38 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+                     LevelChunkSection levelchunksection;
+ 
+                     if (j1 >= levelHeight.getMinSectionY() && j1 <= levelHeight.getMaxSectionY()) {
+-                        Optional optional1 = compoundtag2.getCompound("block_states").map((compoundtag3) -> {
+-                            return (PalettedContainer) codec1.parse(NbtOps.INSTANCE, compoundtag3).promotePartial((s) -> {
+-                                logErrors(chunkpos, j1, s);
+-                            }).getOrThrow(SerializableChunkData.ChunkReadException::new);
+-                        });
+-
+-                        Objects.requireNonNull(containerFactory);
+-                        PalettedContainer<BlockState> palettedcontainer = (PalettedContainer) optional1.orElseGet(containerFactory::createForBlockStates);
+-
+-                        optional1 = compoundtag2.getCompound("biomes").map((compoundtag3) -> {
+-                            return (PalettedContainerRO) codec.parse(NbtOps.INSTANCE, compoundtag3).promotePartial((s) -> {
+-                                logErrors(chunkpos, j1, s);
+-                            }).getOrThrow(SerializableChunkData.ChunkReadException::new);
+-                        });
+-                        Objects.requireNonNull(containerFactory);
+-                        PalettedContainer<Holder<Biome>> palettedcontainerro = (PalettedContainer) optional1.orElseGet(containerFactory::createForBiomes); // CraftBukkit - read/write
++                        // Fork optimization: direct zero-DFU PalettedContainer deserialization with seamless stock codec fallback
++                        PalettedContainer<BlockState> palettedcontainer;
++                        Tag bsTag = compoundtag2.get("block_states");
++                        if (bsTag instanceof CompoundTag bsCompound) {
++                            palettedcontainer = FastChunkDeserializer.parseBlockStates(containerFactory, bsCompound);
++                            if (palettedcontainer == null) {
++                                if (codec1 == null) {
++                                    codec1 = containerFactory.blockStatesContainerCodec();
++                                }
++                                palettedcontainer = (PalettedContainer) codec1.parse(NbtOps.INSTANCE, bsCompound).promotePartial((s) -> {
++                                    logErrors(chunkpos, j1, s);
++                                }).getOrThrow(SerializableChunkData.ChunkReadException::new);
++                            }
++                        } else {
++                            palettedcontainer = containerFactory.createForBlockStates();
++                        }
++
++                        PalettedContainer<Holder<Biome>> palettedcontainerro;
++                        Tag biomeTag = compoundtag2.get("biomes");
++                        if (biomeTag instanceof CompoundTag biomeCompound) {
++                            palettedcontainerro = FastChunkDeserializer.parseBiomes(containerFactory, biomeCompound);
++                            if (palettedcontainerro == null) {
++                                if (codec == null) {
++                                    codec = containerFactory.biomeContainerCodecRW(); // CraftBukkit - read/write
++                                }
++                                palettedcontainerro = (PalettedContainer) codec.parse(NbtOps.INSTANCE, biomeCompound).promotePartial((s) -> {
++                                    logErrors(chunkpos, j1, s);
++                                }).getOrThrow(SerializableChunkData.ChunkReadException::new);
++                            }
++                        } else {
++                            palettedcontainerro = containerFactory.createForBiomes();
++                        }
+ 
+                         levelchunksection = new LevelChunkSection(palettedcontainer, palettedcontainerro);
+                     } else {
+@@ -183,8 +218,34 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+                 }
+             }
+ 
++            // Fork optimization: pre-compute ChunkSkyLightSources and POI block presence mask in parallel on ChunkIO-Reader threads
++            net.minecraft.world.level.lighting.ChunkSkyLightSources precomputedSky = null;
++            long poiMask = 0L;
++            int secCount = levelHeight.getSectionsCount();
++            boolean useMask = secCount <= 64;
++            if (!useMask) {
++                poiMask = -1L;
++            }
++            LevelChunkSection[] sectionsArr = chunkstatus.getChunkType() == ChunkType.LEVELCHUNK ? new LevelChunkSection[secCount] : null;
++            for (int idx = 0, sz = list4.size(); idx < sz; ++idx) {
++                SerializableChunkData.SectionData sd = list4.get(idx);
++                if (sd.chunkSection != null) {
++                    int secIdx = levelHeight.getSectionIndexFromSectionY(sd.y);
++                    if (sectionsArr != null) {
++                        sectionsArr[secIdx] = sd.chunkSection;
++                    }
++                    if (useMask && !sd.chunkSection.hasOnlyAir() && sd.chunkSection.maybeHas(net.minecraft.world.entity.ai.village.poi.PoiTypes::hasPoi)) {
++                        poiMask |= (1L << secIdx);
++                    }
++                }
++            }
++            if (sectionsArr != null) {
++                precomputedSky = new net.minecraft.world.level.lighting.ChunkSkyLightSources(levelHeight);
++                precomputedSky.fillFromSections(sectionsArr, levelHeight);
++            }
++
+             // CraftBukkit - ChunkBukkitValues
+-            return new SerializableChunkData(containerFactory, chunkpos, levelHeight.getMinSectionY(), i, j, chunkstatus, blendingdata_packed, belowzeroretrogen, upgradedata, map, chunkaccess_packedticks, ashortlist, flag, list4, list2, list3, compoundtag1, chunkData.get("ChunkBukkitValues"));
++            return new SerializableChunkData(containerFactory, chunkpos, levelHeight.getMinSectionY(), i, j, chunkstatus, blendingdata_packed, belowzeroretrogen, upgradedata, map, chunkaccess_packedticks, ashortlist, flag, list4, list2, list3, compoundtag1, chunkData.get("ChunkBukkitValues"), precomputedSky, poiMask);
+         }
+     }
+ 
+@@ -201,30 +262,41 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+         LevelLightEngine levellightengine = chunksource.getLightEngine();
+         PalettedContainerFactory palettedcontainerfactory = level.palettedContainerFactory();
+         boolean flag1 = false;
++        boolean batchedLight = levellightengine instanceof net.minecraft.server.level.ThreadedLevelLightEngine;
++        if (batchedLight) {
++            ((net.minecraft.server.level.ThreadedLevelLightEngine) levellightengine).queueChunkLightData(pos, this.sectionData, flag);
++        }
++        // Fork optimization: unpack POI once and skip 24 main-thread checkConsistencyWithBlocks calls when no POI exists on disk or in chunk
++        boolean hasStoredPoi = poiManager.ensureChunkUnpackedHasData(pos);
++        long poiMask = this.sectionPoiMask;
+ 
+         for (SerializableChunkData.SectionData serializablechunkdata_sectiondata : this.sectionData) {
+-            SectionPos sectionpos = SectionPos.of(pos, serializablechunkdata_sectiondata.y);
+-
+             if (serializablechunkdata_sectiondata.chunkSection != null) {
+-                alevelchunksection[level.getSectionIndexFromSectionY(serializablechunkdata_sectiondata.y)] = serializablechunkdata_sectiondata.chunkSection;
+-                poiManager.checkConsistencyWithBlocks(sectionpos, serializablechunkdata_sectiondata.chunkSection);
++                int secIdx = level.getSectionIndexFromSectionY(serializablechunkdata_sectiondata.y);
++                alevelchunksection[secIdx] = serializablechunkdata_sectiondata.chunkSection;
++                if (hasStoredPoi || poiMask == -1L || (poiMask & (1L << secIdx)) != 0L) {
++                    poiManager.checkConsistencyWithBlocks(SectionPos.of(pos, serializablechunkdata_sectiondata.y), serializablechunkdata_sectiondata.chunkSection);
++                }
+             }
+ 
+-            boolean flag2 = serializablechunkdata_sectiondata.blockLight != null;
+-            boolean flag3 = flag && serializablechunkdata_sectiondata.skyLight != null;
++            if (!batchedLight) {
++                SectionPos sectionpos = SectionPos.of(pos, serializablechunkdata_sectiondata.y);
++                boolean flag2 = serializablechunkdata_sectiondata.blockLight != null;
++                boolean flag3 = flag && serializablechunkdata_sectiondata.skyLight != null;
+ 
+-            if (flag2 || flag3) {
+-                if (!flag1) {
+-                    levellightengine.retainData(pos, true);
+-                    flag1 = true;
+-                }
++                if (flag2 || flag3) {
++                    if (!flag1) {
++                        levellightengine.retainData(pos, true);
++                        flag1 = true;
++                    }
+ 
+-                if (flag2) {
+-                    levellightengine.queueSectionData(LightLayer.BLOCK, sectionpos, serializablechunkdata_sectiondata.blockLight);
+-                }
++                    if (flag2) {
++                        levellightengine.queueSectionData(LightLayer.BLOCK, sectionpos, serializablechunkdata_sectiondata.blockLight);
++                    }
+ 
+-                if (flag3) {
+-                    levellightengine.queueSectionData(LightLayer.SKY, sectionpos, serializablechunkdata_sectiondata.skyLight);
++                    if (flag3) {
++                        levellightengine.queueSectionData(LightLayer.SKY, sectionpos, serializablechunkdata_sectiondata.skyLight);
++                    }
+                 }
+             }
+         }
+@@ -237,6 +309,9 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+             LevelChunkTicks<Fluid> levelchunkticks1 = new LevelChunkTicks<Fluid>(this.packedTicks.fluids());
+ 
+             chunkaccess = new LevelChunk(level.getLevel(), pos, this.upgradeData, levelchunkticks, levelchunkticks1, this.inhabitedTime, alevelchunksection, postLoadChunk(level, this.entities, this.blockEntities), BlendingData.unpack(this.blendingData));
++            if (this.precomputedSkyLightSources != null) {
++                chunkaccess.setPrecomputedSkyLightSources(this.precomputedSkyLightSources);
++            }
+         } else {
+             ProtoChunkTicks<Block> protochunkticks = ProtoChunkTicks.<Block>load(this.packedTicks.blocks());
+             ProtoChunkTicks<Fluid> protochunkticks1 = ProtoChunkTicks.<Fluid>load(this.packedTicks.fluids());
+@@ -268,9 +343,19 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+             set.remove(map_entry.getKey());
+         }
+ 
+-        Heightmap.primeHeightmaps(chunkaccess, set);
+-        chunkaccess.setAllStarts(unpackStructureStart(StructurePieceSerializationContext.fromLevel(level), this.structureData, level.getSeed()));
+-        chunkaccess.setAllReferences(unpackStructureReferences(level.registryAccess(), pos, this.structureData));
++        if (!set.isEmpty()) {
++            Heightmap.primeHeightmaps(chunkaccess, set);
++        }
++        if (!this.structureData.isEmpty()) {
++            CompoundTag startsTag = this.structureData.getCompoundOrEmpty("starts");
++            if (!startsTag.isEmpty()) {
++                chunkaccess.setAllStarts(unpackStructureStart(StructurePieceSerializationContext.fromLevel(level), this.structureData, level.getSeed()));
++            }
++            CompoundTag refsTag = this.structureData.getCompoundOrEmpty("References");
++            if (!refsTag.isEmpty()) {
++                chunkaccess.setAllReferences(unpackStructureReferences(level.registryAccess(), pos, this.structureData));
++            }
++        }
+ 
+         for (int j = 0; j < this.postProcessingSections.length; ++j) {
+             ShortList shortlist = this.postProcessingSections[j];

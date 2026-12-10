@@ -1,0 +1,195 @@
+diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
+index 1ddf32a20..919bd1b5c 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkMap.java
++++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
+@@ -133,6 +133,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     public static final int MAX_VIEW_DISTANCE = 32;
+     public static final int FORCED_TICKET_LEVEL = ChunkLevel.byStatus(FullChunkStatus.ENTITY_TICKING);
+     public final Long2ObjectLinkedOpenHashMap<ChunkHolder> updatingChunkMap = new Long2ObjectLinkedOpenHashMap();
++    // Fork optimization: incremental delta-synced visibleChunkMap eliminates O(N) updatingChunkMap.clone() on every chunk load
++    private final LongOpenHashSet dirtyVisibleKeys = new LongOpenHashSet();
++    private final IncrementalVisibleChunkMap incrementalVisibleChunkMap = new IncrementalVisibleChunkMap();
+     public volatile Long2ObjectLinkedOpenHashMap<ChunkHolder> visibleChunkMap;
+     private final Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads;
+     private final List<ChunkGenerationTask> pendingGenerationTasks;
+@@ -156,6 +159,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     private final LongSet chunksToEagerlySave;
+     private final Queue<Runnable> unloadQueue;
+     private final AtomicInteger activeChunkWrites;
++    private final AtomicInteger activeGenerationTasks = new AtomicInteger();
+     public int serverViewDistance;
+     private final WorldGenContext worldGenContext;
+ 
+@@ -182,7 +186,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+     public ChunkMap(ServerLevel level, LevelStorageSource.LevelStorageAccess levelStorage, DataFixer dataFixer, StructureTemplateManager structureManager, Executor executor, BlockableEventLoop<Runnable> mainThreadExecutor, LightChunkGetter chunkGetter, ChunkGenerator generator, ChunkStatusUpdateListener chunkStatusListener, TicketStorage ticketStorage, int serverViewDistance, boolean syncWrites) {
+         super(new RegionStorageInfo(levelStorage.getLevelId(), level.dimension(), "chunk"), levelStorage.getDimensionPath(level.dimension()).resolve("region"), dataFixer, syncWrites, DataFixTypes.CHUNK);
+-        this.visibleChunkMap = this.updatingChunkMap.clone();
++        this.visibleChunkMap = this.incrementalVisibleChunkMap;
+         this.pendingUnloads = new Long2ObjectLinkedOpenHashMap();
+         this.pendingGenerationTasks = new ArrayList();
+         this.toDrop = new LongOpenHashSet();
+@@ -426,6 +430,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
+ 
+                 this.updatingChunkMap.put(node, chunk);
++                this.dirtyVisibleKeys.add(node);
+                 this.modified = true;
+             }
+ 
+@@ -503,7 +508,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+ 
+     public boolean hasWork() {
+-        return this.lightEngine.hasLightWork() || !this.pendingUnloads.isEmpty() || !this.updatingChunkMap.isEmpty() || this.poiManager.hasWork() || !this.toDrop.isEmpty() || !this.unloadQueue.isEmpty() || this.worldgenTaskDispatcher.hasWork() || this.lightTaskDispatcher.hasWork() || this.distanceManager.hasTickets();
++        return this.activeGenerationTasks.get() > 0 || this.lightEngine.hasLightWork() || !this.pendingUnloads.isEmpty() || !this.updatingChunkMap.isEmpty() || this.poiManager.hasWork() || !this.toDrop.isEmpty() || !this.unloadQueue.isEmpty() || this.worldgenTaskDispatcher.hasWork() || this.lightTaskDispatcher.hasWork() || this.distanceManager.hasTickets();
+     }
+ 
+     private void processUnloads(BooleanSupplier haveTime) {
+@@ -513,6 +518,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+             if (chunkholder != null) {
+                 this.updatingChunkMap.remove(i);
++                this.dirtyVisibleKeys.add(i);
+                 this.pendingUnloads.put(i, chunkholder);
+                 this.modified = true;
+                 this.scheduleUnload(i, chunkholder);
+@@ -599,16 +605,19 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         if (!this.modified) {
+             return false;
+         } else {
+-            this.visibleChunkMap = this.updatingChunkMap.clone();
++            this.incrementalVisibleChunkMap.applyDelta(this.dirtyVisibleKeys, this.updatingChunkMap);
++            this.dirtyVisibleKeys.clear();
+             this.modified = false;
+             return true;
+         }
+     }
+ 
+     private CompletableFuture<ChunkAccess> scheduleChunkLoad(ChunkPos pos) {
+-        CompletableFuture<Optional<SerializableChunkData>> completablefuture = this.readChunk(pos).thenApplyAsync((optional) -> {
++        // Fork optimization: fuse read -> upgrade -> parse on the parallel IO reader thread (zero extra ForkJoinPool hops)
++        CompletableFuture<Optional<SerializableChunkData>> completablefuture = this.read(pos).thenApply((optional) -> {
+             return optional.map((compoundtag) -> {
+-                SerializableChunkData serializablechunkdata = SerializableChunkData.parse(this.level, this.level.palettedContainerFactory(), compoundtag);
++                CompoundTag upgraded = this.upgradeChunkTag(compoundtag, pos);
++                SerializableChunkData serializablechunkdata = SerializableChunkData.parse(this.level, this.level.palettedContainerFactory(), upgraded);
+ 
+                 if (serializablechunkdata == null) {
+                     ChunkMap.LOGGER.error("Chunk file at {} is missing level data, skipping", pos);
+@@ -616,7 +625,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+                 return serializablechunkdata;
+             });
+-        }, Util.backgroundExecutor().forName("parseChunk"));
++        });
+         CompletableFuture<?> completablefuture1 = this.poiManager.prefetch(pos);
+ 
+         return completablefuture.thenCombine(completablefuture1, (optional, object) -> {
+@@ -741,14 +750,39 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+ 
+     private void runGenerationTask(ChunkGenerationTask task) {
++        // Fork optimization: run pure disk-loading tasks in parallel on Util.backgroundExecutor();
++        // automatically hand off tasks needing terrain generation to worldgenTaskDispatcher for vanilla-safe neighbor locking.
++        if (!task.needsGeneration()) {
++            this.activeGenerationTasks.incrementAndGet();
++            Util.backgroundExecutor().execute(() -> {
++                try {
++                    CompletableFuture<?> completablefuture = task.runUntilWait(true);
++
++                    if (completablefuture == ChunkGenerationTask.HANDOFF_TO_WORLDGEN) {
++                        this.runGenerationTaskOnWorldgen(task);
++                    } else if (completablefuture != null) {
++                        completablefuture.thenRun(() -> {
++                            this.runGenerationTask(task);
++                        });
++                    }
++                } finally {
++                    this.activeGenerationTasks.decrementAndGet();
++                }
++            });
++            return;
++        }
++        this.runGenerationTaskOnWorldgen(task);
++    }
++
++    private void runGenerationTaskOnWorldgen(ChunkGenerationTask task) {
+         GenerationChunkHolder generationchunkholder = task.getCenter();
+         ChunkTaskDispatcher chunktaskdispatcher = this.worldgenTaskDispatcher;
+         Runnable runnable = () -> {
+-            CompletableFuture<?> completablefuture = task.runUntilWait();
++            CompletableFuture<?> completablefuture = task.runUntilWait(false);
+ 
+             if (completablefuture != null) {
+                 completablefuture.thenRun(() -> {
+-                    this.runGenerationTask(task);
++                    this.runGenerationTaskOnWorldgen(task);
+                 });
+             }
+         };
+@@ -1675,4 +1709,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         }
+     }
++
++    private static final class IncrementalVisibleChunkMap extends Long2ObjectLinkedOpenHashMap<ChunkHolder> {
++
++        private final java.util.concurrent.locks.ReentrantReadWriteLock rwLock = new java.util.concurrent.locks.ReentrantReadWriteLock();
++
++        IncrementalVisibleChunkMap() {
++            super(1024);
++        }
++
++        void applyDelta(LongOpenHashSet dirtyKeys, Long2ObjectLinkedOpenHashMap<ChunkHolder> source) {
++            if (dirtyKeys.isEmpty()) {
++                return;
++            }
++            this.rwLock.writeLock().lock();
++            try {
++                LongIterator it = dirtyKeys.iterator();
++                while (it.hasNext()) {
++                    long key = it.nextLong();
++                    ChunkHolder val = source.get(key);
++                    if (val != null) {
++                        super.put(key, val);
++                    } else {
++                        super.remove(key);
++                    }
++                }
++            } finally {
++                this.rwLock.writeLock().unlock();
++            }
++        }
++
++        @Override
++        public ChunkHolder get(long k) {
++            this.rwLock.readLock().lock();
++            try {
++                return super.get(k);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
++        public boolean containsKey(long k) {
++            this.rwLock.readLock().lock();
++            try {
++                return super.containsKey(k);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
++        public int size() {
++            this.rwLock.readLock().lock();
++            try {
++                return super.size();
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++    }
+ }

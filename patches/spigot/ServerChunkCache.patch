@@ -1,0 +1,24 @@
+diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
+index 803f9a1a2..3095a6977 100644
+--- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
++++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
+@@ -697,6 +697,19 @@ public class ServerChunkCache extends ChunkSource {
+             super.doRunTask(task);
+         }
+ 
++        @Override
++        protected void waitForTasks() {
++            // Fork optimization: brief spin before LockSupport.parkNanos avoids ~1.5ms OS timer-quantum stalls on Windows during sync chunk loads
++            for (int i = 0; i < 64; ++i) {
++                if (this.getPendingTasksCount() > 0) {
++                    return;
++                }
++                Thread.onSpinWait();
++            }
++            ServerChunkCache.this.lightEngine.tryScheduleUpdate();
++            super.waitForTasks();
++        }
++
+         @Override
+         // CraftBukkit start - process pending Chunk loadCallback() and unloadCallback() after each run task
+         public boolean pollTask() {

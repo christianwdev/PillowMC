@@ -1,0 +1,78 @@
+diff --git a/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java b/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
+index 410a0c4..8c5f6fc 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
++++ b/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
+@@ -24,6 +24,12 @@ public class ChunkGenerationTask {
+     private final List<CompletableFuture<ChunkResult<ChunkAccess>>> scheduledLayer = new ArrayList();
+     private final StaticCache2D<GenerationChunkHolder> cache;
+     private boolean needsGeneration;
++    private boolean needsGenerationEmptyPass;
++    public static final CompletableFuture<?> HANDOFF_TO_WORLDGEN = CompletableFuture.completedFuture(null);
++
++    public boolean needsGeneration() {
++        return this.needsGeneration;
++    }
+ 
+     private ChunkGenerationTask(GeneratingChunkMap chunkMap, ChunkStatus targetStatus, ChunkPos pos, StaticCache2D<GenerationChunkHolder> cache) {
+         this.chunkMap = chunkMap;
+@@ -42,6 +48,10 @@ public class ChunkGenerationTask {
+     }
+ 
+     public @Nullable CompletableFuture<?> runUntilWait() {
++        return this.runUntilWait(false);
++    }
++
++    public @Nullable CompletableFuture<?> runUntilWait(boolean parallelLoadingOnly) {
+         while (true) {
+             CompletableFuture<?> completablefuture = this.waitForScheduledLayer();
+ 
+@@ -54,6 +64,12 @@ public class ChunkGenerationTask {
+                 return null;
+             }
+ 
++            if (parallelLoadingOnly && !this.needsGeneration && this.scheduledStatus == ChunkStatus.EMPTY && !this.canLoadWithoutGeneration()) {
++                this.needsGeneration = true;
++                this.needsGenerationEmptyPass = true;
++                return HANDOFF_TO_WORLDGEN;
++            }
++
+             this.scheduleNextLayer();
+         }
+     }
+@@ -63,6 +79,9 @@ public class ChunkGenerationTask {
+ 
+         if (this.scheduledStatus == null) {
+             chunkstatus = ChunkStatus.EMPTY;
++        } else if (this.needsGenerationEmptyPass) {
++            this.needsGenerationEmptyPass = false;
++            chunkstatus = ChunkStatus.EMPTY;
+         } else if (!this.needsGeneration && this.scheduledStatus == ChunkStatus.EMPTY && !this.canLoadWithoutGeneration()) {
+             this.needsGeneration = true;
+             chunkstatus = ChunkStatus.EMPTY;
+@@ -82,7 +101,7 @@ public class ChunkGenerationTask {
+         GenerationChunkHolder generationchunkholder = this.cache.get(this.pos.x(), this.pos.z());
+ 
+         generationchunkholder.removeTask(this);
+-        StaticCache2D staticcache2d = this.cache;
++        StaticCache2D<GenerationChunkHolder> staticcache2d = this.cache;
+         GeneratingChunkMap generatingchunkmap = this.chunkMap;
+ 
+         Objects.requireNonNull(this.chunkMap);
+@@ -156,7 +175,7 @@ public class ChunkGenerationTask {
+             throw new IllegalStateException("Can't load chunk, but didn't expect to need to generate");
+         } else {
+             CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = chunkHolder.applyStep(chunkpyramid.getStepTo(status), this.chunkMap, this.cache);
+-            ChunkResult<ChunkAccess> chunkresult = (ChunkResult) completablefuture.getNow((Object) null);
++            ChunkResult<ChunkAccess> chunkresult = completablefuture.getNow(null);
+ 
+             if (chunkresult == null) {
+                 this.scheduledLayer.add(completablefuture);
+@@ -173,7 +192,7 @@ public class ChunkGenerationTask {
+     private @Nullable CompletableFuture<?> waitForScheduledLayer() {
+         while (!this.scheduledLayer.isEmpty()) {
+             CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.scheduledLayer.getLast();
+-            ChunkResult<ChunkAccess> chunkresult = (ChunkResult) completablefuture.getNow((Object) null);
++            ChunkResult<ChunkAccess> chunkresult = completablefuture.getNow(null);
+ 
+             if (chunkresult == null) {
+                 return completablefuture;

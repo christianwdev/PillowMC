@@ -1,0 +1,57 @@
+diff --git a/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java b/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java
+index 971c71c..299c998 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java
++++ b/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java
+@@ -1,12 +1,11 @@
+ package net.minecraft.server.level;
+ 
+ import com.mojang.logging.LogUtils;
+-import java.util.concurrent.CompletableFuture;
++import java.util.List;
+ import java.util.concurrent.Executor;
+ import java.util.function.IntConsumer;
+ import java.util.function.IntSupplier;
+ import net.minecraft.SharedConstants;
+-import net.minecraft.util.Unit;
+ import net.minecraft.util.thread.PriorityConsecutiveExecutor;
+ import net.minecraft.util.thread.StrictQueue;
+ import net.minecraft.util.thread.TaskScheduler;
+@@ -74,7 +73,6 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+                 this.sleeping = false;
+                 this.pollTask();
+             }
+-
+         }));
+     }
+ 
+@@ -87,20 +85,20 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+             } else {
+                 this.scheduleForExecution(chunktaskpriorityqueue_tasksforchunk);
+             }
+-
+         }));
+     }
+ 
+     protected void scheduleForExecution(ChunkTaskPriorityQueue.TasksForChunk tasksForChunk) {
+-        CompletableFuture.allOf((CompletableFuture[]) tasksForChunk.tasks().stream().map((runnable) -> {
+-            return this.executor.scheduleWithResult((completablefuture) -> {
+-                runnable.run();
+-                completablefuture.complete(Unit.INSTANCE);
+-            });
+-        }).toArray((i) -> {
+-            return new CompletableFuture[i];
+-        })).thenAccept((ovoid) -> {
+-            this.pollTask();
++        // Fork optimization: run all tasks for this chunk in a single scheduled batch without Stream + CompletableFuture.allOf overhead
++        List<Runnable> tasks = tasksForChunk.tasks();
++        this.executor.schedule(() -> {
++            try {
++                for (int i = 0, len = tasks.size(); i < len; ++i) {
++                    tasks.get(i).run();
++                }
++            } finally {
++                this.pollTask();
++            }
+         });
+     }
+ 

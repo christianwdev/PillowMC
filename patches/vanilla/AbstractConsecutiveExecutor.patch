@@ -1,0 +1,62 @@
+diff --git a/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java b/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java
+index 83eff0e..7298e76 100644
+--- a/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java
++++ b/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java
+@@ -21,6 +21,9 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+     private final Executor executor;
+     private final String name;
+ 
++    // Fork fix: trampoline guards prevent StackOverflowError when executor.execute(this) runs synchronously on same thread
++    private final ThreadLocal<boolean[]> activeTrampoline = ThreadLocal.withInitial(() -> new boolean[2]);
++
+     public AbstractConsecutiveExecutor(StrictQueue<T> queue, Executor executor, String name) {
+         this.status = new AtomicReference(AbstractConsecutiveExecutor.Status.SLEEPING);
+         this.executor = executor;
+@@ -54,13 +57,27 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+     }
+ 
+     public void run() {
++        boolean[] state = this.activeTrampoline.get();
++        if (state[0]) {
++            // Re-entered synchronously by BlockableEventLoop.execute(this); signal outer loop to continue without deepening stack
++            state[1] = true;
++            return;
++        }
++        state[0] = true;
+         try {
+-            this.pollTask();
++            do {
++                state[1] = false;
++                try {
++                    this.pollTask();
++                } finally {
++                    this.setSleeping();
++                    this.registerForExecution();
++                }
++            } while (state[1]);
+         } finally {
+-            this.setSleeping();
+-            this.registerForExecution();
++            state[0] = false;
++            state[1] = false;
+         }
+-
+     }
+ 
+     public void runAll() {
+@@ -72,7 +89,6 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+             this.setSleeping();
+             this.registerForExecution();
+         }
+-
+     }
+ 
+     @Override
+@@ -93,7 +109,6 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+                 }
+             }
+         }
+-
+     }
+ 
+     public int size() {

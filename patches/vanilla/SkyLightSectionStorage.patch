@@ -1,0 +1,114 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/SkyLightSectionStorage.java b/src/main/java/net/minecraft/world/level/lighting/SkyLightSectionStorage.java
+index 9f2a3d0..bb106bb 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/SkyLightSectionStorage.java
++++ b/src/main/java/net/minecraft/world/level/lighting/SkyLightSectionStorage.java
+@@ -2,6 +2,8 @@ package net.minecraft.world.level.lighting;
+ 
+ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.longs.LongIterator;
++import it.unimi.dsi.fastutil.longs.LongSet;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.core.SectionPos;
+@@ -23,14 +25,38 @@ public class SkyLightSectionStorage extends LayerLightSectionStorage<SkyLightSec
+     protected int getLightValue(long blockNode, boolean updating) {
+         long j = SectionPos.blockToSection(blockNode);
+         int k = SectionPos.y(j);
+-        SkyLightSectionStorage.SkyDataLayerStorageMap skylightsectionstorage_skydatalayerstoragemap = updating ? (SkyLightSectionStorage.SkyDataLayerStorageMap) this.updatingSectionData : (SkyLightSectionStorage.SkyDataLayerStorageMap) this.visibleSectionData;
+-        int l = skylightsectionstorage_skydatalayerstoragemap.topSections.get(SectionPos.getZeroNode(j));
++        SkyLightSectionStorage.SkyDataLayerStorageMap map = updating ? this.updatingSectionData : this.visibleSectionData;
++        if (!updating && map.lockedVisible) {
++            map.rwLock.readLock().lock();
++            try {
++                int l = map.topSections.get(SectionPos.getZeroNode(j));
++                if (l != map.currentLowestY && k < l) {
++                    DataLayer datalayer = map.map.get(j);
++                    if (datalayer == null) {
++                        for (blockNode = BlockPos.getFlatIndex(blockNode); datalayer == null; datalayer = map.map.get(j)) {
++                            ++k;
++                            if (k >= l) {
++                                return 15;
++                            }
++                            j = SectionPos.offset(j, Direction.UP);
++                        }
++                    }
++                    return datalayer.get(SectionPos.sectionRelative(BlockPos.getX(blockNode)), SectionPos.sectionRelative(BlockPos.getY(blockNode)), SectionPos.sectionRelative(BlockPos.getZ(blockNode)));
++                } else {
++                    return 15;
++                }
++            } finally {
++                map.rwLock.readLock().unlock();
++            }
++        }
+ 
+-        if (l != skylightsectionstorage_skydatalayerstoragemap.currentLowestY && k < l) {
+-            DataLayer datalayer = this.getDataLayer(skylightsectionstorage_skydatalayerstoragemap, j);
++        int l = map.topSections.get(SectionPos.getZeroNode(j));
++
++        if (l != map.currentLowestY && k < l) {
++            DataLayer datalayer = this.getDataLayer(map, j);
+ 
+             if (datalayer == null) {
+-                for (blockNode = BlockPos.getFlatIndex(blockNode); datalayer == null; datalayer = this.getDataLayer(skylightsectionstorage_skydatalayerstoragemap, j)) {
++                for (blockNode = BlockPos.getFlatIndex(blockNode); datalayer == null; datalayer = this.getDataLayer(map, j)) {
+                     ++k;
+                     if (k >= l) {
+                         return 15;
+@@ -61,7 +87,6 @@ public class SkyLightSectionStorage extends LayerLightSectionStorage<SkyLightSec
+         if (l < j + 1) {
+             (this.updatingSectionData).topSections.put(k, j + 1);
+         }
+-
+     }
+ 
+     @Override
+@@ -82,12 +107,11 @@ public class SkyLightSectionStorage extends LayerLightSectionStorage<SkyLightSec
+                 (this.updatingSectionData).topSections.remove(j);
+             }
+         }
+-
+     }
+ 
+     @Override
+     protected DataLayer createDataLayer(long sectionNode) {
+-        DataLayer datalayer = (DataLayer) this.queuedSections.get(sectionNode);
++        DataLayer datalayer = this.queuedSections.get(sectionNode);
+ 
+         if (datalayer != null) {
+             return datalayer;
+@@ -158,5 +182,34 @@ public class SkyLightSectionStorage extends LayerLightSectionStorage<SkyLightSec
+         public SkyLightSectionStorage.SkyDataLayerStorageMap copy() {
+             return new SkyLightSectionStorage.SkyDataLayerStorageMap(this.map.clone(), this.topSections.clone(), this.currentLowestY);
+         }
++
++        @Override
++        public void applyDelta(LongSet changedSections, SkyLightSectionStorage.SkyDataLayerStorageMap updating) {
++            this.rwLock.writeLock().lock();
++            try {
++                if (this.currentLowestY != updating.currentLowestY) {
++                    this.currentLowestY = updating.currentLowestY;
++                    this.topSections.defaultReturnValue(this.currentLowestY);
++                }
++                LongIterator it = changedSections.iterator();
++                while (it.hasNext()) {
++                    long key = it.nextLong();
++                    DataLayer val = updating.map.get(key);
++                    if (val != null) {
++                        this.map.put(key, val);
++                    } else {
++                        this.map.remove(key);
++                    }
++                    long zeroNode = SectionPos.getZeroNode(key);
++                    if (updating.topSections.containsKey(zeroNode)) {
++                        this.topSections.put(zeroNode, updating.topSections.get(zeroNode));
++                    } else {
++                        this.topSections.remove(zeroNode);
++                    }
++                }
++            } finally {
++                this.rwLock.writeLock().unlock();
++            }
++        }
+     }
+ }
