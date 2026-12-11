@@ -38,7 +38,21 @@ All worldgen benchmarks generate **100% fresh Overworld chunks** (`preloaded=0`,
 | Paper 26.3 *(Calcite chart)* | i9-13900K (24C/32T) · Linux | `90.1 c/s` | `796.9 c/s` *(32T)* | Spigot/Paper ecosystem |
 | **Stock Spigot 26.3** *(measured here)* | **i5-12600K (10C/16T) · Windows** | `63.1 c/s` *(`r=32`)* | `255.7 c/s` *(`r=64`, 16T)* | Direct apples-to-apples Spigot baseline |
 | **PillowMC v0.5** *(measured here)* | **i5-12600K (10C/16T) · Windows** | **`166.7 c/s`** *(`r=32`, pk `168.8`)* | **`1,171.9–1,190.0 c/s`** *(pk **`1,195.5`**, `r=64`, 16T)* | **Beats Paper 32T Linux by +49% & Paper/C2ME 1T by ~2× on 10C Windows**; extrapolates to `~2,900–3,300+ c/s` on 24C/32T |
-| Calcite 26.3 *(Rust, Calcite chart)* | i9-13900K (24C/32T) · Linux | `484.9 c/s` | `3,824.4 c/s` *(32T)* | From-scratch Rust worldgen engine (no Bukkit/Spigot JVM runtime) |
+| Calcite 26.3 *(Calx, Calcite chart)* | i9-13900K (24C/32T) · Linux | `484.9 c/s` | `3,824.4 c/s` *(32T)* | From-scratch Calx native engine (no Bukkit/Spigot JVM runtime) |
+
+### Same-Hardware Head-to-Head vs. Calcite 26.3 (Core Ultra 9 185H · 16C/22T · Seed `114862964781274189`)
+
+Direct same-machine, same-seed, same-MC-version (`26.3`) comparison against Calcite `nightly-26.3` (`65da8b7`) on both **Native Windows 11** and **WSL2 Docker Linux (`Ubuntu 24.04`, `--tmpfs /work`)** using [benchmarks/docker/](benchmarks/docker/) (3-pass medians, Stock 1 pass):
+
+| Environment & Workload | Stock Spigot 26.3 | PillowMC v0.5 (+AVX2) | Calcite 26.3 (`pregen`) | PillowMC vs. Calcite |
+|---|---:|---:|---:|---|
+| **Windows Native · All-T** (`r=64`, ~16.4k–16.6k ch) | `220.0 c/s` (`33.19 ms/ch`) | **`915.7 c/s`** *(default `882.6`, `14.15 ms/ch`)* | `993.2 c/s` (`13.90 ms/ch`) | **`92.2%` of Calcite** (`4.16×` Stock) |
+| **Windows Native · 1T** (`r=32`, ~4.1k–4.2k ch) | `56.3 c/s` (`18.30 ms/ch`) | **`133.3 c/s`** (`1.02×` CPU, **`7.63 ms/ch`**) | `187.7 c/s` (`1.56×` CPU, `8.30 ms/ch`) | `71.0%` wall · **lower CPU/chunk (`-8.1%`)** |
+| **WSL2 Docker (`tmpfs`) · All-T** (`r=64`, `cpuset=0-21`) | `175.5 c/s` (`42.57 ms/ch`) | **`641.8 c/s`** (`24.72 ms/ch`) | `911.8 c/s` (`16.75 ms/ch`) | `70.4%` (`3.66×` Stock; Hyper-V hits JVM harder) |
+| **WSL2 Docker (`tmpfs`) · 1T Unpinned** (`r=32`, `cpuset=0-21`) | — | **`111.0 c/s`** (`1.09×` CPU, **`9.83 ms/ch`**) | `173.3 c/s` (`1.67×` CPU, `9.63 ms/ch`) | `64.1%` wall · **`98.0%` CPU/chunk parity** |
+| **WSL2 Docker (`tmpfs`) · 1T Strict Core** (`r=32`, `cpuset=0`) | `34.1 c/s` (`23.31 ms/ch`) | **`57.2 c/s`** (`0.58×` Java CPU*, **`10.21 ms/ch`**) | `98.7 c/s` (`1.00×` CPU, `10.13 ms/ch`) | `58.0%` wall · **`99.2%` CPU/chunk parity** |
+
+> *Notes: Calcite `pregen` saves & unloads chunks to disk (`560 MB` 1T / `3.3 GB` All-T peak RSS, zero GC), whereas `ChunkBenchPlugin` times in-memory generation to `FULL` (`8G` heap) without pre-timing warm-up (causing ~30s of cold C2 JIT compilation to share the single core under strict `cpuset=0`). Under `Chunky-Bukkit 1.5.3` on Spigot, Chunky falls back to synchronous `getChunkAt()` (`137.8 c/s`, `1.91×` CPU out of 22 cores) because Spigot lacks Paper's async chunk API.*
 
 ---
 
