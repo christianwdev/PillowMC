@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/util/SimpleBitStorage.java b/src/main/java/net/minecraft/util/SimpleBitStorage.java
-index 90bc42f..0a37439 100644
+index 90bc42f..07c3ad0 100644
 --- a/src/main/java/net/minecraft/util/SimpleBitStorage.java
 +++ b/src/main/java/net/minecraft/util/SimpleBitStorage.java
 @@ -2,7 +2,6 @@ package net.minecraft.util;
@@ -45,12 +45,20 @@ index 90bc42f..0a37439 100644
      }
  
      private int cellIndex(int bitIndex) {
-@@ -87,8 +85,12 @@ public class SimpleBitStorage implements BitStorage {
+@@ -87,8 +85,20 @@ public class SimpleBitStorage implements BitStorage {
  
      @Override
      public int getAndSet(int index, int value) {
 -        Validate.inclusiveBetween(0L, (long) (this.size - 1), (long) index);
 -        Validate.inclusiveBetween(0L, this.mask, (long) value);
++        if (this.bits == 4) {
++            int k = index >>> 4;
++            int shift = (index & 15) << 2;
++            long l = this.data[k];
++            int prev = (int) ((l >>> shift) & 15L);
++            this.data[k] = (l & ~(15L << shift)) | (((long) value & 15L) << shift);
++            return prev;
++        }
 +        if (index < 0 || index >= this.size) {
 +            throw new IllegalArgumentException("Index out of bounds: " + index);
 +        }
@@ -60,12 +68,19 @@ index 90bc42f..0a37439 100644
          int k = this.cellIndex(index);
          long l = this.data[k];
          int i1 = (index - k * this.valuesPerLong) * this.bits;
-@@ -100,8 +102,12 @@ public class SimpleBitStorage implements BitStorage {
+@@ -100,8 +110,19 @@ public class SimpleBitStorage implements BitStorage {
  
      @Override
      public void set(int index, int value) {
 -        Validate.inclusiveBetween(0L, (long) (this.size - 1), (long) index);
 -        Validate.inclusiveBetween(0L, this.mask, (long) value);
++        if (this.bits == 4) {
++            int k = index >>> 4;
++            int shift = (index & 15) << 2;
++            long l = this.data[k];
++            this.data[k] = (l & ~(15L << shift)) | (((long) value & 15L) << shift);
++            return;
++        }
 +        if (index < 0 || index >= this.size) {
 +            throw new IllegalArgumentException("Index out of bounds: " + index);
 +        }
@@ -75,7 +90,7 @@ index 90bc42f..0a37439 100644
          int k = this.cellIndex(index);
          long l = this.data[k];
          int i1 = (index - k * this.valuesPerLong) * this.bits;
-@@ -111,7 +117,9 @@ public class SimpleBitStorage implements BitStorage {
+@@ -111,7 +132,9 @@ public class SimpleBitStorage implements BitStorage {
  
      @Override
      public void fill(int value) {
@@ -86,18 +101,21 @@ index 90bc42f..0a37439 100644
          long j = (long) value & this.mask;
          int k = this.bits;
  
-@@ -125,7 +133,9 @@ public class SimpleBitStorage implements BitStorage {
+@@ -125,7 +148,12 @@ public class SimpleBitStorage implements BitStorage {
  
      @Override
      public int get(int index) {
 -        Validate.inclusiveBetween(0L, (long) (this.size - 1), (long) index);
++        if (this.bits == 4) {
++            return (int) ((this.data[index >>> 4] >>> ((index & 15) << 2)) & 15L);
++        }
 +        if (index < 0 || index >= this.size) {
 +            throw new IllegalArgumentException("Index out of bounds: " + index);
 +        }
          int j = this.cellIndex(index);
          long k = this.data[j];
          int l = (index - j * this.valuesPerLong) * this.bits;
-@@ -162,7 +172,40 @@ public class SimpleBitStorage implements BitStorage {
+@@ -162,7 +190,40 @@ public class SimpleBitStorage implements BitStorage {
                  }
              }
          }
@@ -138,7 +156,7 @@ index 90bc42f..0a37439 100644
      }
  
      @Override
-@@ -191,7 +234,6 @@ public class SimpleBitStorage implements BitStorage {
+@@ -191,12 +252,11 @@ public class SimpleBitStorage implements BitStorage {
                  k1 >>= this.bits;
              }
          }
@@ -146,3 +164,9 @@ index 90bc42f..0a37439 100644
      }
  
      @Override
+     public BitStorage copy() {
+-        return new SimpleBitStorage(this.bits, this.size, (long[]) this.data.clone());
++        return new SimpleBitStorage(this.bits, this.size, this.data.clone());
+     }
+ 
+     public static class InitializationException extends RuntimeException {

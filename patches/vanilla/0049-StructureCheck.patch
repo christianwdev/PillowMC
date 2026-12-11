@@ -1,0 +1,67 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java b/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
+index 71dbe98..25eec0b 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
+@@ -78,7 +78,7 @@ public class StructureCheck {
+         this.fixerUpper = fixerUpper;
+     }
+ 
+-    public StructureCheckResult checkStart(ChunkPos pos, Structure structure, StructurePlacement placement, boolean requireUnreferenced) {
++    public synchronized StructureCheckResult checkStart(ChunkPos pos, Structure structure, StructurePlacement placement, boolean requireUnreferenced) {
+         long i = pos.pack();
+         Object2IntMap<Structure> object2intmap = (Object2IntMap) this.loadedChunks.get(i);
+ 
+@@ -143,7 +143,7 @@ public class StructureCheck {
+         if (tag instanceof CompoundTag compoundtag) {
+             int i = NbtUtils.getDataVersion(compoundtag);
+ 
+-            SimpleRegionStorage.injectDatafixingContext(compoundtag, ChunkMap.getChunkDataFixContextTag(this.dimension, this.chunkGenerator.getTypeNameForDataFixer()));
++            SimpleRegionStorage.injectDatafixingContext(compoundtag, ChunkMap.getChunkDataFixContextTag((ResourceKey) this.dimension, this.chunkGenerator.getTypeNameForDataFixer()));
+ 
+             CompoundTag compoundtag1;
+ 
+@@ -220,26 +220,31 @@ public class StructureCheck {
+ 
+     public void onStructureLoad(ChunkPos pos, Map<Structure, StructureStart> starts) {
+         long i = pos.pack();
+-        Object2IntMap<Structure> object2intmap = new Object2IntOpenHashMap();
+-
+-        starts.forEach((structure, structurestart) -> {
+-            if (structurestart.isValid()) {
+-                object2intmap.put(structure, structurestart.getReferences());
+-            }
+-
+-        });
++        Object2IntMap<Structure> object2intmap;
++        if (starts.isEmpty()) {
++            object2intmap = Object2IntMaps.emptyMap();
++        } else {
++            object2intmap = new Object2IntOpenHashMap();
++            starts.forEach((structure, structurestart) -> {
++                if (structurestart.isValid()) {
++                    object2intmap.put(structure, structurestart.getReferences());
++                }
++            });
++        }
+         this.storeFullResults(i, object2intmap);
+     }
+ 
+-    private void storeFullResults(long posKey, Object2IntMap<Structure> starts) {
++    private synchronized void storeFullResults(long posKey, Object2IntMap<Structure> starts) {
+         this.loadedChunks.put(posKey, deduplicateEmptyMap(starts));
+-        this.featureChecks.values().forEach((long2booleanmap) -> {
+-            long2booleanmap.remove(posKey);
+-        });
++        if (!this.featureChecks.isEmpty()) {
++            this.featureChecks.values().forEach((long2booleanmap) -> {
++                long2booleanmap.remove(posKey);
++            });
++        }
+         this.chunksWithoutStartsInStorage.remove(posKey);
+     }
+ 
+-    public void incrementReference(ChunkPos chunkPos, Structure structure) {
++    public synchronized void incrementReference(ChunkPos chunkPos, Structure structure) {
+         long i = chunkPos.pack();
+ 
+         this.loadedChunks.compute(i, (olong, object2intmap) -> {

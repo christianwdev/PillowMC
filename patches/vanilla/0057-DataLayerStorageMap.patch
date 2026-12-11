@@ -1,0 +1,200 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java b/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java
+index 25dfe36..b144c0e 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java
++++ b/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java
+@@ -1,15 +1,23 @@
+ package net.minecraft.world.level.lighting;
+ 
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.longs.LongIterator;
++import it.unimi.dsi.fastutil.longs.LongSet;
++import java.util.concurrent.locks.ReentrantReadWriteLock;
+ import net.minecraft.world.level.chunk.DataLayer;
+ import org.jspecify.annotations.Nullable;
+ 
+ public abstract class DataLayerStorageMap<M extends DataLayerStorageMap<M>> {
+ 
+-    private static final int CACHE_SIZE = 2;
+-    private final long[] lastSectionKeys = new long[2];
+-    private final @Nullable DataLayer[] lastSections = new DataLayer[2];
++    private static final int CACHE_SIZE = 512;
++    private static final int CACHE_MASK = CACHE_SIZE - 1;
++    private long lastKey0 = Long.MAX_VALUE;
++    private @Nullable DataLayer lastLayer0 = null;
++    private final long[] lastSectionKeys = new long[CACHE_SIZE];
++    private final @Nullable DataLayer[] lastSections = new DataLayer[CACHE_SIZE];
+     private boolean cacheEnabled;
++    protected boolean lockedVisible;
++    protected final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
+     protected final Long2ObjectOpenHashMap<DataLayer> map;
+ 
+     protected DataLayerStorageMap(Long2ObjectOpenHashMap<DataLayer> map) {
+@@ -18,62 +26,143 @@ public abstract class DataLayerStorageMap<M extends DataLayerStorageMap<M>> {
+         this.cacheEnabled = true;
+     }
+ 
++    private static int cacheSlot(long key) {
++        long h = key * 0x9E3779B97F4A7C15L;
++        return (int) (h ^ (h >>> 32)) & CACHE_MASK;
++    }
++
+     public abstract M copy();
+ 
++    public void markVisible() {
++        this.cacheEnabled = false;
++        this.lockedVisible = true;
++    }
++
++    /**
++     * Fork optimization: incremental O(changedSections) sync into visible map,
++     * eliminating O(N) Long2ObjectOpenHashMap.clone() on every light update / chunk load.
++     */
++    public void applyDelta(LongSet changedSections, M updating) {
++        this.rwLock.writeLock().lock();
++        try {
++            LongIterator it = changedSections.iterator();
++            while (it.hasNext()) {
++                long key = it.nextLong();
++                DataLayer val = updating.map.get(key);
++                if (val != null) {
++                    this.map.put(key, val);
++                } else {
++                    this.map.remove(key);
++                }
++            }
++        } finally {
++            this.rwLock.writeLock().unlock();
++        }
++    }
++
+     public DataLayer copyDataLayer(long sectionNode) {
+-        DataLayer datalayer = ((DataLayer) this.map.get(sectionNode)).copy();
++        DataLayer datalayer = this.map.get(sectionNode).copy();
+ 
+         this.map.put(sectionNode, datalayer);
+-        this.clearCache();
++        if (this.cacheEnabled) {
++            if (this.lastKey0 == sectionNode) {
++                this.lastLayer0 = datalayer;
++            }
++            int slot = cacheSlot(sectionNode);
++            if (this.lastSectionKeys[slot] == sectionNode) {
++                this.lastSections[slot] = datalayer;
++            }
++        }
+         return datalayer;
+     }
+ 
+     public boolean hasLayer(long sectionNode) {
++        if (this.lockedVisible) {
++            this.rwLock.readLock().lock();
++            try {
++                return this.map.containsKey(sectionNode);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++        if (this.cacheEnabled) {
++            if (sectionNode == this.lastKey0) {
++                return this.lastLayer0 != null;
++            }
++            int slot = cacheSlot(sectionNode);
++            if (sectionNode == this.lastSectionKeys[slot]) {
++                return this.lastSections[slot] != null;
++            }
++        }
+         return this.map.containsKey(sectionNode);
+     }
+ 
+     public @Nullable DataLayer getLayer(long sectionNode) {
+-        if (this.cacheEnabled) {
+-            for (int j = 0; j < 2; ++j) {
+-                if (sectionNode == this.lastSectionKeys[j]) {
+-                    return this.lastSections[j];
+-                }
++        if (this.lockedVisible) {
++            this.rwLock.readLock().lock();
++            try {
++                return this.map.get(sectionNode);
++            } finally {
++                this.rwLock.readLock().unlock();
+             }
+         }
+-
+-        DataLayer datalayer = (DataLayer) this.map.get(sectionNode);
+-
+-        if (datalayer == null) {
+-            return null;
+-        } else {
+-            if (this.cacheEnabled) {
+-                for (int k = 1; k > 0; --k) {
+-                    this.lastSectionKeys[k] = this.lastSectionKeys[k - 1];
+-                    this.lastSections[k] = this.lastSections[k - 1];
+-                }
+-
+-                this.lastSectionKeys[0] = sectionNode;
+-                this.lastSections[0] = datalayer;
++        if (this.cacheEnabled) {
++            if (sectionNode == this.lastKey0) {
++                return this.lastLayer0;
+             }
+-
++            int slot = cacheSlot(sectionNode);
++            if (sectionNode == this.lastSectionKeys[slot]) {
++                DataLayer hit = this.lastSections[slot];
++                this.lastKey0 = sectionNode;
++                this.lastLayer0 = hit;
++                return hit;
++            }
++            DataLayer datalayer = this.map.get(sectionNode);
++            this.lastSectionKeys[slot] = sectionNode;
++            this.lastSections[slot] = datalayer;
++            this.lastKey0 = sectionNode;
++            this.lastLayer0 = datalayer;
+             return datalayer;
+         }
++
++        return this.map.get(sectionNode);
+     }
+ 
+     public @Nullable DataLayer removeLayer(long sectionNode) {
+-        return (DataLayer) this.map.remove(sectionNode);
++        if (this.cacheEnabled) {
++            if (this.lastKey0 == sectionNode) {
++                this.lastKey0 = Long.MAX_VALUE;
++                this.lastLayer0 = null;
++            }
++            int slot = cacheSlot(sectionNode);
++            if (this.lastSectionKeys[slot] == sectionNode) {
++                this.lastSectionKeys[slot] = Long.MAX_VALUE;
++                this.lastSections[slot] = null;
++            }
++        }
++        return this.map.remove(sectionNode);
+     }
+ 
+     public void setLayer(long sectionNode, DataLayer layer) {
+         this.map.put(sectionNode, layer);
++        if (this.cacheEnabled) {
++            if (this.lastKey0 == sectionNode) {
++                this.lastLayer0 = layer;
++            }
++            int slot = cacheSlot(sectionNode);
++            if (this.lastSectionKeys[slot] == sectionNode) {
++                this.lastSections[slot] = layer;
++            }
++        }
+     }
+ 
+     public void clearCache() {
+-        for (int i = 0; i < 2; ++i) {
++        this.lastKey0 = Long.MAX_VALUE;
++        this.lastLayer0 = null;
++        for (int i = 0; i < CACHE_SIZE; ++i) {
+             this.lastSectionKeys[i] = Long.MAX_VALUE;
+             this.lastSections[i] = null;
+         }
+-
+     }
+ 
+     public void disableCache() {

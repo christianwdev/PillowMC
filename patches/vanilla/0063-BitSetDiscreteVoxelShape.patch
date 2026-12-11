@@ -1,0 +1,157 @@
+diff --git a/src/main/java/net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.java b/src/main/java/net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.java
+index 5f4defe..f44f245 100644
+--- a/src/main/java/net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.java
++++ b/src/main/java/net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.java
+@@ -13,6 +13,26 @@ public final class BitSetDiscreteVoxelShape extends DiscreteVoxelShape {
+     private int yMax;
+     private int zMax;
+ 
++    // PillowMC: thread-local primitive index arrays eliminate 3 nested capturing lambdas + boolean[1] allocations in join()
++    private static final class JoinScratch {
++        int[] xf = new int[64], xs = new int[64], xo = new int[64];
++        int[] yf = new int[64], ys = new int[64], yo = new int[64];
++        int[] zf = new int[64], zs = new int[64], zo = new int[64];
++        int xLen, yLen, zLen;
++
++        void ensureX(int n) {
++            if (xf.length < n) { int s = Math.max(n, xf.length << 1); xf = new int[s]; xs = new int[s]; xo = new int[s]; }
++        }
++        void ensureY(int n) {
++            if (yf.length < n) { int s = Math.max(n, yf.length << 1); yf = new int[s]; ys = new int[s]; yo = new int[s]; }
++        }
++        void ensureZ(int n) {
++            if (zf.length < n) { int s = Math.max(n, zf.length << 1); zf = new int[s]; zs = new int[s]; zo = new int[s]; }
++        }
++    }
++
++    private static final ThreadLocal<JoinScratch> JOIN_SCRATCH = ThreadLocal.withInitial(JoinScratch::new);
++
+     public BitSetDiscreteVoxelShape(int xSize, int ySize, int zSize) {
+         super(xSize, ySize, zSize);
+         this.storage = new BitSet(xSize * ySize * zSize);
+@@ -21,6 +41,17 @@ public final class BitSetDiscreteVoxelShape extends DiscreteVoxelShape {
+         this.zMin = zSize;
+     }
+ 
++    private BitSetDiscreteVoxelShape(int xSize, int ySize, int zSize, BitSet storage, int xMin, int yMin, int zMin, int xMax, int yMax, int zMax) {
++        super(xSize, ySize, zSize);
++        this.storage = storage;
++        this.xMin = xMin;
++        this.yMin = yMin;
++        this.zMin = zMin;
++        this.xMax = xMax;
++        this.yMax = yMax;
++        this.zMax = zMax;
++    }
++
+     public static BitSetDiscreteVoxelShape withFilledBounds(int xSize, int ySize, int zSize, int xMin, int yMin, int zMin, int xMax, int yMax, int zMax) {
+         BitSetDiscreteVoxelShape bitsetdiscretevoxelshape = new BitSetDiscreteVoxelShape(xSize, ySize, zSize);
+ 
+@@ -111,47 +142,70 @@ public final class BitSetDiscreteVoxelShape extends DiscreteVoxelShape {
+     }
+ 
+     public static BitSetDiscreteVoxelShape join(DiscreteVoxelShape first, DiscreteVoxelShape second, IndexMerger xMerger, IndexMerger yMerger, IndexMerger zMerger, BooleanOp op) {
+-        BitSetDiscreteVoxelShape bitsetdiscretevoxelshape = new BitSetDiscreteVoxelShape(xMerger.size() - 1, yMerger.size() - 1, zMerger.size() - 1);
+-        int[] aint = new int[]{Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
+-
+-        xMerger.forMergedIndexes((i, j, k) -> {
+-            boolean[] aboolean = new boolean[]{false};
+-
+-            yMerger.forMergedIndexes((l, i1, j1) -> {
+-                boolean[] aboolean1 = new boolean[]{false};
+-
+-                zMerger.forMergedIndexes((k1, l1, i2) -> {
+-                    if (op.apply(first.isFullWide(i, l, k1), second.isFullWide(j, i1, l1))) {
+-                        bitsetdiscretevoxelshape.storage.set(bitsetdiscretevoxelshape.getIndex(k, j1, i2));
+-                        aint[2] = Math.min(aint[2], i2);
+-                        aint[5] = Math.max(aint[5], i2);
+-                        aboolean1[0] = true;
++        final int outX = xMerger.size() - 1;
++        final int outY = yMerger.size() - 1;
++        final int outZ = zMerger.size() - 1;
++        final JoinScratch scratch = JOIN_SCRATCH.get();
++        scratch.ensureX(outX + 1);
++        scratch.ensureY(outY + 1);
++        scratch.ensureZ(outZ + 1);
++        scratch.xLen = 0;
++        scratch.yLen = 0;
++        scratch.zLen = 0;
++
++        final int[] xf = scratch.xf, xs = scratch.xs, xo = scratch.xo;
++        final int[] yf = scratch.yf, ys = scratch.ys, yo = scratch.yo;
++        final int[] zf = scratch.zf, zs = scratch.zs, zo = scratch.zo;
++
++        xMerger.forMergedIndexes((a, b, c) -> { int n = scratch.xLen++; xf[n] = a; xs[n] = b; xo[n] = c; return true; });
++        yMerger.forMergedIndexes((a, b, c) -> { int n = scratch.yLen++; yf[n] = a; ys[n] = b; yo[n] = c; return true; });
++        zMerger.forMergedIndexes((a, b, c) -> { int n = scratch.zLen++; zf[n] = a; zs[n] = b; zo[n] = c; return true; });
++
++        final int xLen = scratch.xLen;
++        final int yLen = scratch.yLen;
++        final int zLen = scratch.zLen;
++        final int totalBits = outX * outY * outZ;
++        final int wordCount = (totalBits + 63) >>> 6;
++        final long[] words = new long[wordCount];
++
++        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
++        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
++
++        for (int xi = 0; xi < xLen; ++xi) {
++            final int i = xf[xi], j = xs[xi], k = xo[xi];
++            final int xOff = k * outY;
++            boolean xHit = false;
++
++            for (int yi = 0; yi < yLen; ++yi) {
++                final int l = yf[yi], i1 = ys[yi], j1 = yo[yi];
++                final int xyOff = (xOff + j1) * outZ;
++                boolean yHit = false;
++
++                for (int zi = 0; zi < zLen; ++zi) {
++                    if (op.apply(first.isFullWide(i, l, zf[zi]), second.isFullWide(j, i1, zs[zi]))) {
++                        int i2 = zo[zi];
++                        int bitIdx = xyOff + i2;
++                        words[bitIdx >>> 6] |= (1L << bitIdx);
++                        if (i2 < minZ) minZ = i2;
++                        if (i2 > maxZ) maxZ = i2;
++                        yHit = true;
+                     }
+-
+-                    return true;
+-                });
+-                if (aboolean1[0]) {
+-                    aint[1] = Math.min(aint[1], j1);
+-                    aint[4] = Math.max(aint[4], j1);
+-                    aboolean[0] = true;
+                 }
+-
+-                return true;
+-            });
+-            if (aboolean[0]) {
+-                aint[0] = Math.min(aint[0], k);
+-                aint[3] = Math.max(aint[3], k);
++                if (yHit) {
++                    if (j1 < minY) minY = j1;
++                    if (j1 > maxY) maxY = j1;
++                    xHit = true;
++                }
++            }
++            if (xHit) {
++                if (k < minX) minX = k;
++                if (k > maxX) maxX = k;
+             }
++        }
+ 
+-            return true;
+-        });
+-        bitsetdiscretevoxelshape.xMin = aint[0];
+-        bitsetdiscretevoxelshape.yMin = aint[1];
+-        bitsetdiscretevoxelshape.zMin = aint[2];
+-        bitsetdiscretevoxelshape.xMax = aint[3] + 1;
+-        bitsetdiscretevoxelshape.yMax = aint[4] + 1;
+-        bitsetdiscretevoxelshape.zMax = aint[5] + 1;
+-        return bitsetdiscretevoxelshape;
++        return maxX >= 0
++                ? new BitSetDiscreteVoxelShape(outX, outY, outZ, BitSet.valueOf(words), minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1)
++                : new BitSetDiscreteVoxelShape(outX, outY, outZ, BitSet.valueOf(words), outX, outY, outZ, 0, 0, 0);
+     }
+ 
+     static void forAllBoxes(DiscreteVoxelShape voxelShape, DiscreteVoxelShape.IntLineConsumer consumer, boolean mergeNeighbors) {

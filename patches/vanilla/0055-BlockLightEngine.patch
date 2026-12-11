@@ -1,0 +1,199 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/BlockLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/BlockLightEngine.java
+index 07d02b4..cb501db 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/BlockLightEngine.java
++++ b/src/main/java/net/minecraft/world/level/lighting/BlockLightEngine.java
+@@ -7,6 +7,7 @@ import net.minecraft.core.SectionPos;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.DataLayer;
+ import net.minecraft.world.level.chunk.LightChunk;
+ import net.minecraft.world.level.chunk.LightChunkGetter;
+ 
+@@ -49,38 +50,137 @@ public final class BlockLightEngine extends LightEngine<BlockLightSectionStorage
+ 
+     @Override
+     protected void propagateIncrease(long fromNode, long increaseData, int fromLevel) {
+-        BlockState blockstate = null;
++        final int fx = BlockPos.getX(fromNode);
++        final int fy = BlockPos.getY(fromNode);
++        final int fz = BlockPos.getZ(fromNode);
++        final int fromSecX = fx >> 4;
++        final int fromSecY = fy >> 4;
++        final int fromSecZ = fz >> 4;
++        final long fromSecKey = SectionPos.asLong(fromSecX, fromSecY, fromSecZ);
++        final boolean fromEmptyShape = LightEngine.QueueEntry.isFromEmptyShape(increaseData);
++        BlockState blockstate = fromEmptyShape ? AIR_STATE : null;
+ 
+-        for (Direction direction : BlockLightEngine.PROPAGATION_DIRECTIONS) {
+-            if (LightEngine.QueueEntry.shouldPropagateInDirection(increaseData, direction)) {
+-                long l = BlockPos.offset(fromNode, direction);
+-
+-                if (((BlockLightSectionStorage) this.storage).storingLightForSection(SectionPos.blockToSection(l))) {
+-                    int i1 = ((BlockLightSectionStorage) this.storage).getStoredLevel(l);
+-                    int j1 = fromLevel - 1;
+-
+-                    if (j1 > i1) {
+-                        this.mutablePos.set(l);
+-                        BlockState blockstate1 = this.getState(this.mutablePos);
+-                        int k1 = fromLevel - this.getOpacity(blockstate1);
++        final BlockLightSectionStorage st = this.storage;
++        final int maxNewLevel = fromLevel - 1;
++        DataLayer fromLayer = (fromSecKey == this.currentFromSecKey) ? this.currentFromLayer : null;
++        boolean fromLayerWritable = false;
++        LightChunk fromChunk = null;
++        net.minecraft.world.level.chunk.LevelChunkSection fromSection = null;
++        BlockState fromSingleState = null;
++        boolean fromChunkLoaded = false;
+ 
+-                        if (k1 > i1) {
+-                            if (blockstate == null) {
+-                                blockstate = LightEngine.QueueEntry.isFromEmptyShape(increaseData) ? Blocks.AIR.defaultBlockState() : this.getState(this.mutablePos.set(fromNode));
+-                            }
++        for (Direction direction : BlockLightEngine.PROPAGATION_DIRECTIONS) {
++            if (!LightEngine.QueueEntry.shouldPropagateInDirection(increaseData, direction)) {
++                continue;
++            }
++            final int nx = fx + direction.getStepX();
++            final int ny = fy + direction.getStepY();
++            final int nz = fz + direction.getStepZ();
++            int distToCenter = 0;
++            if (this.centerPruneEnabled) {
++                int dx = nx < this.centerMinX ? this.centerMinX - nx : (nx > this.centerMaxX ? nx - this.centerMaxX : 0);
++                int dz = nz < this.centerMinZ ? this.centerMinZ - nz : (nz > this.centerMaxZ ? nz - this.centerMaxZ : 0);
++                distToCenter = dx + dz;
++                if (maxNewLevel <= distToCenter) {
++                    continue;
++                }
++            }
++            final boolean sameSec = (((fx ^ nx) | (fy ^ ny) | (fz ^ nz)) & ~15) == 0;
+ 
+-                            if (!this.shapeOccludes(blockstate, blockstate1, direction)) {
+-                                ((BlockLightSectionStorage) this.storage).setStoredLevel(l, k1);
+-                                if (k1 > 1) {
+-                                    this.enqueueIncrease(l, LightEngine.QueueEntry.increaseSkipOneDirection(k1, isEmptyShape(blockstate1), direction.getOpposite()));
+-                                }
+-                            }
++            if (sameSec) {
++                if (fromLayer == null) {
++                    fromLayer = st.getDataLayer(fromSecKey, true);
++                    if (fromLayer == null) {
++                        continue;
++                    }
++                }
++                final int nlx = nx & 15;
++                final int nly = ny & 15;
++                final int nlz = nz & 15;
++                final int curLevel = fromLayer.get(nlx, nly, nlz);
++                if (maxNewLevel <= curLevel) {
++                    continue;
++                }
++                if (!fromChunkLoaded) {
++                    fromChunkLoaded = true;
++                    fromChunk = this.getChunk(fromSecX, fromSecZ);
++                    fromSection = this.getChunkSection(fromChunk, fromSecY);
++                    fromSingleState = fromSection != null ? fromSection.getSingleBlockState() : null;
++                }
++                final BlockState toState = fromSingleState != null ? fromSingleState : this.getStateDirect(fromChunk, fromSection, nx, ny, nz, this.mutablePos);
++                final int damp = toState.getLightDampening();
++                final int newLevel = fromLevel - (damp > 1 ? damp : 1);
++                if (newLevel <= curLevel || newLevel <= distToCenter) {
++                    continue;
++                }
++                final boolean toEmpty = isEmptyShape(toState);
++                if (!fromEmptyShape || !toEmpty) {
++                    if (blockstate == null) {
++                        blockstate = fromSingleState != null ? fromSingleState : this.getStateDirect(fromChunk, fromSection, fx, fy, fz, this.mutablePos);
++                    }
++                    if (this.shapeOccludes(blockstate, toState, direction)) {
++                        continue;
++                    }
++                }
++                if (!fromLayerWritable) {
++                    fromLayer = st.getDataLayerToWrite(fromSecKey);
++                    fromLayerWritable = true;
++                }
++                final long toNode = BlockPos.asLong(nx, ny, nz);
++                fromLayer.set(nlx, nly, nlz, newLevel);
++                st.markAffectedFast(fromSecKey, nlx, nly, nlz, toNode);
++                if (newLevel > 1) {
++                    this.enqueueIncrease(toNode, LightEngine.QueueEntry.increaseSkipOneDirection(newLevel, toEmpty, direction.getOpposite()));
++                }
++            } else {
++                final int toSecX = nx >> 4;
++                final int toSecY = ny >> 4;
++                final int toSecZ = nz >> 4;
++                final long toSecKey = SectionPos.asLong(toSecX, toSecY, toSecZ);
++                DataLayer toLayer = st.getDataLayer(toSecKey, true);
++                if (toLayer == null) {
++                    continue;
++                }
++                final int nlx = nx & 15;
++                final int nly = ny & 15;
++                final int nlz = nz & 15;
++                final int curLevel = toLayer.get(nlx, nly, nlz);
++                if (maxNewLevel <= curLevel) {
++                    continue;
++                }
++                final LightChunk toChunk = (toSecX == fromSecX && toSecZ == fromSecZ && fromChunkLoaded) ? fromChunk : this.getChunk(toSecX, toSecZ);
++                final net.minecraft.world.level.chunk.LevelChunkSection toSection = this.getChunkSection(toChunk, toSecY);
++                final BlockState toSingle = toSection != null ? toSection.getSingleBlockState() : null;
++                final BlockState toState = toSingle != null ? toSingle : this.getStateDirect(toChunk, toSection, nx, ny, nz, this.mutablePos);
++                final int damp = toState.getLightDampening();
++                final int newLevel = fromLevel - (damp > 1 ? damp : 1);
++                if (newLevel <= curLevel || newLevel <= distToCenter) {
++                    continue;
++                }
++                final boolean toEmpty = isEmptyShape(toState);
++                if (!fromEmptyShape || !toEmpty) {
++                    if (blockstate == null) {
++                        if (!fromChunkLoaded) {
++                            fromChunkLoaded = true;
++                            fromChunk = this.getChunk(fromSecX, fromSecZ);
++                            fromSection = this.getChunkSection(fromChunk, fromSecY);
++                            fromSingleState = fromSection != null ? fromSection.getSingleBlockState() : null;
+                         }
++                        blockstate = fromSingleState != null ? fromSingleState : this.getStateDirect(fromChunk, fromSection, fx, fy, fz, this.mutablePos);
+                     }
++                    if (this.shapeOccludes(blockstate, toState, direction)) {
++                        continue;
++                    }
++                }
++                final long toNode = BlockPos.asLong(nx, ny, nz);
++                toLayer = st.getDataLayerToWrite(toSecKey);
++                toLayer.set(nlx, nly, nlz, newLevel);
++                st.markAffectedFast(toSecKey, nlx, nly, nlz, toNode);
++                if (newLevel > 1) {
++                    this.enqueueIncrease(toNode, LightEngine.QueueEntry.increaseSkipOneDirection(newLevel, toEmpty, direction.getOpposite()));
+                 }
+             }
+         }
+-
+     }
+ 
+     @Override
+@@ -137,4 +237,24 @@ public final class BlockLightEngine extends LightEngine<BlockLightSectionStorage
+         }
+ 
+     }
++
++    // PillowMC: pruned neighbor block-light seeding for ParallelChunkLighter
++    void propagateLightSourcesNeighbor(ChunkPos pos, int centerMinX, int centerMaxX, int centerMinZ, int centerMaxZ) {
++        this.setLightEnabled(pos, true);
++        LightChunk lightchunk = this.chunkSource.getChunkForLighting(pos.x(), pos.z());
++
++        if (lightchunk != null) {
++            lightchunk.findBlockLightSources((blockpos, blockstate) -> {
++                int wx = blockpos.getX();
++                int wz = blockpos.getZ();
++                int dx = wx < centerMinX ? centerMinX - wx : (wx > centerMaxX ? wx - centerMaxX : 0);
++                int dz = wz < centerMinZ ? centerMinZ - wz : (wz > centerMaxZ ? wz - centerMaxZ : 0);
++                int i = blockstate.getLightEmission();
++
++                if (i > dx + dz) {
++                    this.enqueueIncrease(blockpos.asLong(), LightEngine.QueueEntry.increaseLightFromEmission(i, isEmptyShape(blockstate)));
++                }
++            });
++        }
++    }
+ }

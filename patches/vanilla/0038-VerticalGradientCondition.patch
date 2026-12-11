@@ -1,0 +1,81 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java b/src/main/java/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
+index ec97485..bd0c236 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/condition/VerticalGradientCondition.java
+@@ -2,7 +2,6 @@ package net.minecraft.world.level.levelgen.material.condition;
+ 
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+-import java.util.Objects;
+ import net.minecraft.resources.Identifier;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+@@ -23,30 +22,48 @@ public record VerticalGradientCondition(Identifier randomName, VerticalAnchor tr
+ 
+     @Override
+     public ConditionEvaluator compile(MaterialRuleContext ruleContext) {
+-        final int i = ruleContext.resolveAnchorY(this.trueAtAndBelow);
+-        final int j = ruleContext.resolveAnchorY(this.falseAtAndAbove);
+-        final PositionalRandomFactory positionalrandomfactory = ruleContext.getOrCreateRandomFactory(this.randomName);
++        final int trueY = ruleContext.resolveAnchorY(this.trueAtAndBelow);
++        final int falseY = ruleContext.resolveAnchorY(this.falseAtAndAbove);
++        final PositionalRandomFactory randomFactory = ruleContext.getOrCreateRandomFactory(this.randomName);
+ 
+-        return new MaterialRuleContext.LazyYCondition(ruleContext) {
+-            {
+-                Objects.requireNonNull(VerticalGradientCondition.this);
+-            }
++        return new GradEval(ruleContext, trueY, falseY, randomFactory);
++    }
+ 
+-            @Override
+-            protected boolean compute() {
+-                int k = this.context.blockY();
++    public static final class GradEval implements ConditionEvaluator {
++        private final MaterialRuleContext ruleContext;
++        public final int trueY;
++        public final int falseY;
++        public final PositionalRandomFactory randomFactory;
+ 
+-                if (k <= i) {
+-                    return true;
+-                } else if (k >= j) {
+-                    return false;
+-                } else {
+-                    double d0 = Mth.map((double) k, (double) i, (double) j, 1.0D, 0.0D);
+-                    RandomSource randomsource = positionalrandomfactory.at(this.context.blockX(), k, this.context.blockZ());
++        GradEval(MaterialRuleContext ruleContext, int trueY, int falseY, PositionalRandomFactory randomFactory) {
++            this.ruleContext = ruleContext;
++            this.trueY = trueY;
++            this.falseY = falseY;
++            this.randomFactory = randomFactory;
++        }
+ 
+-                    return (double) randomsource.nextFloat() < d0;
+-                }
++        @Override
++        public boolean test() {
++            int k = this.ruleContext.blockY();
++            if (k <= this.trueY) {
++                return true;
++            }
++            if (k >= this.falseY) {
++                return false;
+             }
+-        };
++            double d0 = Mth.map((double) k, (double) this.trueY, (double) this.falseY, 1.0D, 0.0D);
++            RandomSource randomsource = this.randomFactory.at(this.ruleContext.blockX(), k, this.ruleContext.blockZ());
++            return (double) randomsource.nextFloat() < d0;
++        }
++
++        @Override
++        public int maxActiveY() {
++            return Math.max(this.trueY, this.falseY - 1);
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
+     }
+ }

@@ -1,0 +1,105 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 6971ac60d..5d20c1fde 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -43,6 +43,10 @@ public class LevelChunkSection {
+         return (BlockState) this.states.get(sectionX, sectionY, sectionZ);
+     }
+ 
++    public @org.jspecify.annotations.Nullable BlockState getSingleBlockState() {
++        return this.states.getSingleValue();
++    }
++
+     public FluidState getFluidState(int sectionX, int sectionY, int sectionZ) {
+         return ((BlockState) this.states.get(sectionX, sectionY, sectionZ)).getFluidState();
+     }
+@@ -68,6 +72,10 @@ public class LevelChunkSection {
+             blockstate1 = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
+         }
+ 
++        if (blockstate1 == state) {
++            return blockstate1;
++        }
++
+         if (!blockstate1.isAir()) {
+             --this.nonEmptyBlockCount;
+             if (blockstate1.isRandomlyTicking()) {
+@@ -103,6 +111,70 @@ public class LevelChunkSection {
+         return blockstate1;
+     }
+ 
++    // PillowMC: O(1) bulk fill for all-solid sections during terrain generation (SingleValuePalette, zero BitStorage alloc)
++    public void fillAll(BlockState state) {
++        this.states.fillAll(state);
++        if (state.isAir()) {
++            this.nonEmptyBlockCount = 0;
++            this.fluidCount = 0;
++            this.tickingBlockCount = 0;
++            this.tickingFluidCount = 0;
++        } else {
++            this.nonEmptyBlockCount = 4096;
++            this.tickingBlockCount = state.isRandomlyTicking() ? (short) 4096 : 0;
++            FluidState fluidstate = state.getFluidState();
++            if (!fluidstate.isEmpty()) {
++                this.fluidCount = 4096;
++                this.tickingFluidCount = fluidstate.isRandomlyTicking() ? (short) 4096 : 0;
++            } else {
++                this.fluidCount = 0;
++                this.tickingFluidCount = 0;
++            }
++        }
++    }
++
++    // PillowMC: zero-dispatch direct 4-bit raw array writer for NoiseBasedChunkGenerator.doFill on initially-empty sections
++    public long @org.jspecify.annotations.Nullable [] beginFastAirFill(BlockState airState, BlockState defaultBlock) {
++        return this.states.beginFast4BitFill(airState, defaultBlock);
++    }
++
++    public int getOrAddFastFillId(BlockState state) {
++        return this.states.getOrAddFast4BitId(state);
++    }
++
++    public void finishFastAirFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid) {
++        this.nonEmptyBlockCount = (short) nonEmpty;
++        this.fluidCount = (short) fluid;
++        this.tickingBlockCount = (short) tickingBlock;
++        this.tickingFluidCount = (short) tickingFluid;
++    }
++
++    // PillowMC: zero-read-back write into an initially-empty section for plain non-air/non-fluid/non-ticking defaultBlock
++    public void setSolidBlockFromAir(int sectionX, int sectionY, int sectionZ, BlockState state) {
++        this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
++        ++this.nonEmptyBlockCount;
++    }
++
++    // PillowMC: zero-read-back write into an initially-empty section for general blocks (e.g. water/lava from Aquifer)
++    public void setBlockStateFromAir(int sectionX, int sectionY, int sectionZ, BlockState state) {
++        this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
++        if (!state.isAir()) {
++            ++this.nonEmptyBlockCount;
++            if (state.isRandomlyTicking()) {
++                ++this.tickingBlockCount;
++            }
++
++            FluidState fluidstate = state.getFluidState();
++
++            if (!fluidstate.isEmpty()) {
++                ++this.fluidCount;
++                if (fluidstate.isRandomlyTicking()) {
++                    ++this.tickingFluidCount;
++                }
++            }
++        }
++    }
++
+     public boolean hasOnlyAir() {
+         return this.nonEmptyBlockCount == 0;
+     }
+@@ -217,7 +289,6 @@ public class LevelChunkSection {
+ 
+     public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
+         PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();
+-        int l = 4;
+ 
+         for (int i1 = 0; i1 < 4; ++i1) {
+             for (int j1 = 0; j1 < 4; ++j1) {

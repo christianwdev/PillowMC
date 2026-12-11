@@ -1,0 +1,42 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java b/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
+index da7a73e..1eb653c 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
+@@ -28,14 +28,33 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
+ 
+         if (set != null) {
+             if (this.canNeverMatch(set)) {
+-                return () -> {
+-                    return false;
+-                };
++                return ConditionEvaluator.ALWAYS_FALSE;
+             }
+ 
+             if (this.willAlwaysMatch(set)) {
++                return ConditionEvaluator.ALWAYS_TRUE;
++            }
++
++            // Fork optimization: specialize to the exact subset of chunk biomes that match (usually 1 or 2!)
++            // eliminating ImmutableCollections$SetN.probe() hash lookups per block.
++            java.util.ArrayList<Holder<Biome>> matched = new java.util.ArrayList<>(4);
++            for (Holder<Biome> holder : set) {
++                if (this.biomes.contains(holder)) {
++                    matched.add(holder);
++                }
++            }
++            if (matched.size() == 1) {
++                final Holder<Biome> target = matched.get(0);
++                return () -> {
++                    Holder<Biome> cur = ruleContext.getBiome();
++                    return cur == target || cur.equals(target);
++                };
++            } else if (matched.size() == 2) {
++                final Holder<Biome> t0 = matched.get(0);
++                final Holder<Biome> t1 = matched.get(1);
+                 return () -> {
+-                    return true;
++                    Holder<Biome> cur = ruleContext.getBiome();
++                    return cur == t0 || cur == t1 || cur.equals(t0) || cur.equals(t1);
+                 };
+             }
+         }

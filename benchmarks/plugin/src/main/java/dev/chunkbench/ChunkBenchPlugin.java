@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,6 +32,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
@@ -40,12 +42,26 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.phys.AABB;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.World;
+import org.bukkit.WorldCreator;
 import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.world.ChunkLoadEvent;
+import org.bukkit.event.world.ChunkPopulateEvent;
+import org.bukkit.generator.BiomeProvider;
+import org.bukkit.generator.BlockPopulator;
+import org.bukkit.generator.ChunkGenerator;
+import org.bukkit.generator.LimitedRegion;
+import org.bukkit.generator.WorldInfo;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
@@ -92,6 +108,10 @@ public class ChunkBenchPlugin extends JavaPlugin {
             case "burst" -> runBurst(level, chunkSource);
             case "worldgen" -> runWorldgenBench(level, chunkSource);
             case "parity" -> runParity(level, chunkSource);
+            case "wg-parity" -> runWorldgenParity(level, chunkSource);
+            case "wg-parity-exact" -> runWorldgenParityExact(level, chunkSource);
+            case "terrain-parity" -> runTerrainParity(level, chunkSource);
+            case "plugin-compat" -> runPluginCompat();
             default -> {
                 getLogger().severe("[ChunkBench] Unknown mode: " + mode);
                 Bukkit.shutdown();
@@ -400,33 +420,696 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
     private void runWorldgenBench(ServerLevel level, ServerChunkCache chunkSource) {
         String label = System.getProperty("bench.label", "worldgen");
+        String outFile = System.getProperty("bench.out", "");
+        int centerX = Integer.getInteger("bench.wgCenterX", 120);
+        int centerZ = Integer.getInteger("bench.wgCenterZ", 120);
         int radius = Integer.getInteger("bench.wgRadius", 16); // 33x33 = 1,089 chunks
         int totalChunks = (2 * radius + 1) * (2 * radius + 1);
+
+        int preloaded = 0;
+        for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+            for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                if (chunkSource.getChunkNow(cx, cz) != null) {
+                    preloaded++;
+                }
+            }
+        }
+
         System.gc();
-        try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+        try { Thread.sleep(150); } catch (InterruptedException ignored) {}
 
         GcSnapshot gc0 = GcSnapshot.capture();
         long alloc0 = totalAllocatedBytes();
+        long cpu0 = totalCpuNanos();
         long t0 = System.nanoTime();
-        CompletableFuture<?> f = chunkSource.addTicketAndLoadWithRadius(
-                TicketType.FORCED, new ChunkPos(80, 80), radius);
+        CompletableFuture<?> f;
+        if (radius <= 32) {
+            f = chunkSource.addTicketAndLoadWithRadius(
+                    TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
+        } else {
+            // Tile into sub-squares with r <= 32 (vanilla TicketType max single-ticket radius is 33)
+            int tileR = 32;
+            int step = tileR * 2;
+            List<CompletableFuture<?>> tileFutures = new ArrayList<>();
+            for (int tx = centerX - radius + tileR; tx <= centerX + radius; tx += step) {
+                int cxTile = Math.min(tx, centerX + radius - tileR);
+                for (int tz = centerZ - radius + tileR; tz <= centerZ + radius; tz += step) {
+                    int czTile = Math.min(tz, centerZ + radius - tileR);
+                    tileFutures.add(chunkSource.addTicketAndLoadWithRadius(
+                            TicketType.FORCED, new ChunkPos(cxTile, czTile), tileR));
+                }
+            }
+            f = CompletableFuture.allOf(tileFutures.toArray(new CompletableFuture[0]));
+        }
+        int idleSpins = 0;
         while (!f.isDone()) {
-            if (!chunkSource.pollTask()) {
+            if (chunkSource.pollTask()) {
+                idleSpins = 0;
+            } else if (++idleSpins < 16) {
                 Thread.onSpinWait();
+            } else {
+                java.util.concurrent.locks.LockSupport.parkNanos(50_000L);
             }
         }
         f.join();
         long t1 = System.nanoTime();
+        long cpu1 = totalCpuNanos();
         GcSnapshot gc1 = GcSnapshot.capture();
         long alloc1 = totalAllocatedBytes();
 
+        int verified = 0;
+        for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+            for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                if (chunkSource.getChunkNow(cx, cz) != null) {
+                    verified++;
+                }
+            }
+        }
+
         double sec = (t1 - t0) / 1e9;
+        double cpuSec = Math.max(0L, cpu1 - cpu0) / 1e9;
+        double cps = verified / sec;
+        long gcCount = gc1.count - gc0.count;
+        long gcMs = gc1.timeMs - gc0.timeMs;
+        double allocMb = Math.max(0L, alloc1 - alloc0) / (1024.0 * 1024.0);
+        double allocKbPerChunk = (allocMb * 1024.0) / Math.max(1, verified);
+
         getLogger().info(String.format(Locale.ROOT,
-                "[ChunkBench] [%s] WORLDGEN: %d chunks in %.2fs (%.1f chunks/s) | GC: %d (%d ms) | Alloc: %.1f MB",
-                label, totalChunks, sec, totalChunks / sec,
-                gc1.count - gc0.count, gc1.timeMs - gc0.timeMs,
-                Math.max(0L, alloc1 - alloc0) / (1024.0 * 1024.0)));
+                "[ChunkBench] [%s] WORLDGEN: %d/%d chunks (preloaded=%d, seed=%d) in %.3fs (%.1f chunks/s) | CPU: %.2fs (%.2fx) | GC: %d (%d ms) | Alloc: %.1f MB (%.1f KB/chunk)",
+                label, verified, totalChunks, preloaded, level.getSeed(), sec, cps,
+                cpuSec, cpuSec / Math.max(1e-6, sec), gcCount, gcMs, allocMb, allocKbPerChunk));
+
+        if (!outFile.isEmpty()) {
+            String json = String.format(Locale.ROOT,
+                    "{\n"
+                    + "  \"label\": \"%s\",\n"
+                    + "  \"seed\": %d,\n"
+                    + "  \"center_x\": %d,\n"
+                    + "  \"center_z\": %d,\n"
+                    + "  \"radius\": %d,\n"
+                    + "  \"chunks\": %d,\n"
+                    + "  \"preloaded\": %d,\n"
+                    + "  \"wall_sec\": %.4f,\n"
+                    + "  \"chunks_per_sec\": %.2f,\n"
+                    + "  \"cpu_sec\": %.4f,\n"
+                    + "  \"parallelism\": %.3f,\n"
+                    + "  \"gc_count\": %d,\n"
+                    + "  \"gc_ms\": %d,\n"
+                    + "  \"alloc_mb\": %.2f,\n"
+                    + "  \"alloc_kb_per_chunk\": %.2f\n"
+                    + "}\n",
+                    label, level.getSeed(), centerX, centerZ, radius, verified, preloaded,
+                    sec, cps, cpuSec, cpuSec / Math.max(1e-6, sec), gcCount, gcMs, allocMb, allocKbPerChunk);
+            try {
+                Path outPath = Path.of(outFile);
+                if (outPath.getParent() != null) {
+                    Files.createDirectories(outPath.getParent());
+                }
+                Files.writeString(outPath, json, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                getLogger().severe("[ChunkBench] Failed writing worldgen report: " + e);
+            }
+        }
         Bukkit.shutdown();
+    }
+
+    private void runWorldgenParity(ServerLevel level, ServerChunkCache chunkSource) {
+        String outFile = System.getProperty("bench.parityOut", "wg_parity_hashes.txt");
+        int centerX = Integer.getInteger("bench.wgCenterX", 120);
+        int centerZ = Integer.getInteger("bench.wgCenterZ", 120);
+        int radius = Integer.getInteger("bench.wgRadius", 12); // 25x25 = 625 chunks (61.44M blocks)
+        getLogger().info("[ChunkBench] Running Fresh Worldgen 1:1 Parity Verification (seed=" + level.getSeed()
+                + ", center=(" + centerX + "," + centerZ + "), radius=" + radius + ")...");
+        level.getServer().tickRateManager().setFrozen(true);
+
+        CompletableFuture<?> future = chunkSource.addTicketAndLoadWithRadius(
+                TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
+        while (!future.isDone()) {
+            if (!chunkSource.pollTask()) {
+                Thread.onSpinWait();
+            }
+        }
+        future.join();
+        // Drain any remaining main thread tasks after all chunks reach FULL
+        while (chunkSource.pollTask()) {}
+
+        try {
+            ParityResult result = verifyRegionParity(level, chunkSource, centerX, centerZ, radius, Path.of(outFile));
+            getLogger().info("[ChunkBench] WG-PARITY verified " + result.chunks + " chunks (" + result.blocks + " blocks) | "
+                    + "BLOCKS=" + result.blocksSha + " BIOMES=" + result.biomesSha
+                    + " HEIGHTMAPS=" + result.heightmapsSha + " LIGHT=" + result.lightSha
+                    + " BE=" + result.beSha + " STRUCT=" + result.structSha
+                    + " PKT=" + result.pktSha + " MASTER_SHA256=" + result.masterSha);
+            getLogger().info("[ChunkBench] WG-PARITY entities=" + result.entityCounts);
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] WG-PARITY error: " + e);
+            e.printStackTrace();
+            throw new RuntimeException(e);
+        } finally {
+            Bukkit.shutdown();
+        }
+    }
+
+    private void runWorldgenParityExact(ServerLevel level, ServerChunkCache chunkSource) {
+        String outFile = System.getProperty("bench.parityOut", "wg_parity_exact.txt");
+        int centerX = Integer.getInteger("bench.wgCenterX", 120);
+        int centerZ = Integer.getInteger("bench.wgCenterZ", 120);
+        int radius = Integer.getInteger("bench.wgRadius", 7); // 15x15 = 225 chunks (22.1M blocks)
+        getLogger().info("[ChunkBench] Running Sequential Exact 1:1 Parity (seed=" + level.getSeed()
+                + ", center=(" + centerX + "," + centerZ + "), radius=" + radius + ")...");
+        level.getServer().tickRateManager().setFrozen(true);
+
+        // Strictly deterministic chunk-by-chunk generation order so even order-dependent FEATURES are 100% deterministic
+        for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+            for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                chunkSource.getChunk(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
+            }
+        }
+        while (chunkSource.pollTask()) {}
+
+        try {
+            ParityResult result = verifyRegionParity(level, chunkSource, centerX, centerZ, radius, Path.of(outFile));
+            getLogger().info("[ChunkBench] WG-PARITY-EXACT verified " + result.chunks + " chunks (" + result.blocks + " blocks) | "
+                    + "BLOCKS=" + result.blocksSha + " BIOMES=" + result.biomesSha
+                    + " HEIGHTMAPS=" + result.heightmapsSha + " LIGHT=" + result.lightSha
+                    + " BE=" + result.beSha + " STRUCT=" + result.structSha
+                    + " PKT=" + result.pktSha + " MASTER_SHA256=" + result.masterSha);
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] WG-PARITY-EXACT error: " + e);
+            e.printStackTrace();
+            throw new RuntimeException(e);
+        } finally {
+            Bukkit.shutdown();
+        }
+    }
+
+    private void runTerrainParity(ServerLevel level, ServerChunkCache chunkSource) {
+        String outFile = System.getProperty("bench.parityOut", "terrain_parity.txt");
+        int centerX = Integer.getInteger("bench.wgCenterX", 120);
+        int centerZ = Integer.getInteger("bench.wgCenterZ", 120);
+        int radius = Integer.getInteger("bench.wgRadius", 10); // 21x21 = 441 chunks (43.35M blocks)
+        getLogger().info("[ChunkBench] Running Parallel TERRAIN 1:1 Parity (seed=" + level.getSeed()
+                + ", center=(" + centerX + "," + centerZ + "), radius=" + radius + ")...");
+        level.getServer().tickRateManager().setFrozen(true);
+
+        // Generate all chunks to TERRAIN in parallel using ChunkMap scheduling, then verify every block/biome/heightmap/structure
+        List<CompletableFuture<?>> futures = new ArrayList<>();
+        for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+            for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                futures.add(chunkSource.getChunkFuture(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN, true));
+            }
+        }
+        CompletableFuture<?> all = CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
+        while (!all.isDone()) {
+            if (!chunkSource.pollTask()) Thread.onSpinWait();
+        }
+        all.join();
+
+        try {
+            MessageDigest blocksDigest = MessageDigest.getInstance("SHA-256");
+            MessageDigest biomesDigest = MessageDigest.getInstance("SHA-256");
+            MessageDigest hmDigest = MessageDigest.getInstance("SHA-256");
+            BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+            ByteBuffer intBuf = ByteBuffer.allocate(8);
+            int minY = level.getMinY();
+            int maxY = level.getMaxY();
+            int minQy = minY >> 2;
+            int maxQy = maxY >> 2;
+            long totalBlocks = 0;
+            int totalChunks = 0;
+            for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+                for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                    var chunk = chunkSource.getChunk(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN, false);
+                    if (chunk == null) throw new IllegalStateException("Missing TERRAIN chunk " + cx + "," + cz);
+                    int baseX = cx << 4, baseZ = cz << 4;
+                    for (int y = minY; y < maxY; y++) {
+                        for (int lz = 0; lz < 16; lz++) {
+                            for (int lx = 0; lx < 16; lx++) {
+                                mpos.set(baseX + lx, y, baseZ + lz);
+                                int id = Block.getId(chunk.getBlockState(mpos));
+                                intBuf.clear();
+                                intBuf.putInt(id);
+                                blocksDigest.update(intBuf.array(), 0, 4);
+                                totalBlocks++;
+                            }
+                        }
+                    }
+                    for (int qy = minQy; qy < maxQy; qy++) {
+                        for (int qz = 0; qz < 4; qz++) {
+                            for (int qx = 0; qx < 4; qx++) {
+                                biomesDigest.update(chunk.getNoiseBiome(qx, qy, qz).getRegisteredName().getBytes(StandardCharsets.UTF_8));
+                                biomesDigest.update((byte) 0);
+                            }
+                        }
+                    }
+                    for (Heightmap.Types type : Heightmap.Types.values()) {
+                        if (chunk.hasPrimedHeightmap(type)) {
+                            hmDigest.update(type.name().getBytes(StandardCharsets.UTF_8));
+                            for (long l : chunk.getOrCreateHeightmapUnprimed(type).getRawData()) {
+                                intBuf.clear(); intBuf.putLong(l);
+                                hmDigest.update(intBuf.array(), 0, 8);
+                            }
+                        }
+                    }
+                    totalChunks++;
+                }
+            }
+            HexFormat hf = HexFormat.of();
+            String summary = "CHUNKS=" + totalChunks + "\nBLOCKS=" + hf.formatHex(blocksDigest.digest())
+                    + "\nBIOMES=" + hf.formatHex(biomesDigest.digest())
+                    + "\nHEIGHTMAPS=" + hf.formatHex(hmDigest.digest()) + "\n";
+            Path outPath = Path.of(outFile);
+            if (outPath.getParent() != null) Files.createDirectories(outPath.getParent());
+            Files.writeString(outPath, summary, StandardCharsets.UTF_8);
+            getLogger().info("[ChunkBench] TERRAIN-PARITY (" + totalChunks + " chunks, " + totalBlocks + " blocks):\n" + summary);
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] TERRAIN-PARITY error: " + e);
+            e.printStackTrace();
+            throw new RuntimeException(e);
+        } finally {
+            Bukkit.shutdown();
+        }
+    }
+
+    private record ParityResult(int chunks, long blocks, String blocksSha, String biomesSha, String heightmapsSha,
+                                String lightSha, String beSha, String structSha, String pktSha, String masterSha,
+                                Map<String, Integer> entityCounts) {}
+
+    private ParityResult verifyRegionParity(ServerLevel level, ServerChunkCache chunkSource,
+                                            int centerX, int centerZ, int radius, Path outPath) throws Exception {
+        MessageDigest masterDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest blocksDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest biomesDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest heightmapsDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest lightDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest beDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest structDigest = MessageDigest.getInstance("SHA-256");
+        MessageDigest pktDigest = MessageDigest.getInstance("SHA-256");
+
+        LevelLightEngine lightEngine = chunkSource.getLightEngine();
+        ByteBuf rawBuf = Unpooled.buffer(65536);
+        RegistryFriendlyByteBuf regBuf = new RegistryFriendlyByteBuf(rawBuf, level.registryAccess());
+        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+        ByteBuffer intBuf = ByteBuffer.allocate(8);
+        int minY = level.getMinY();
+        int maxY = level.getMaxY();
+        int minLightSec = lightEngine.getMinLightSection();
+        int maxLightSec = lightEngine.getMaxLightSection();
+        var structReg = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.STRUCTURE);
+
+        if (outPath.getParent() != null) {
+            Files.createDirectories(outPath.getParent());
+        }
+
+        int totalChunks = 0;
+        long totalBlocks = 0;
+        Map<String, Integer> entityCounts = new TreeMap<>();
+
+        try (BufferedWriter w = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
+            for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+                for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                    LevelChunk chunk = chunkSource.getChunkNow(cx, cz);
+                    if (chunk == null) {
+                        throw new IllegalStateException("Chunk missing during wg-parity check: " + cx + "," + cz);
+                    }
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    MessageDigest cBlocks = MessageDigest.getInstance("SHA-256");
+                    MessageDigest cLight = MessageDigest.getInstance("SHA-256");
+
+                    // 1. Every block state in chunk
+                    int baseX = cx << 4;
+                    int baseZ = cz << 4;
+                    for (int y = minY; y < maxY; y++) {
+                        for (int lz = 0; lz < 16; lz++) {
+                            for (int lx = 0; lx < 16; lx++) {
+                                mpos.set(baseX + lx, y, baseZ + lz);
+                                BlockState state = chunk.getBlockState(mpos);
+                                int id = Block.getId(state);
+                                intBuf.clear();
+                                intBuf.putInt(id);
+                                byte[] arr = intBuf.array();
+                                md.update(arr, 0, 4);
+                                cBlocks.update(arr, 0, 4);
+                                blocksDigest.update(arr, 0, 4);
+                                totalBlocks++;
+                            }
+                        }
+                    }
+
+                    // 2. Every biome quart entry
+                    int minQy = minY >> 2;
+                    int maxQy = maxY >> 2;
+                    for (int qy = minQy; qy < maxQy; qy++) {
+                        for (int qz = 0; qz < 4; qz++) {
+                            for (int qx = 0; qx < 4; qx++) {
+                                Holder<Biome> biome = chunk.getNoiseBiome(qx, qy, qz);
+                                byte[] keyBytes = biome.getRegisteredName().getBytes(StandardCharsets.UTF_8);
+                                md.update(keyBytes);
+                                md.update((byte) 0);
+                                biomesDigest.update(keyBytes);
+                                biomesDigest.update((byte) 0);
+                            }
+                        }
+                    }
+
+                    // 3. All Heightmaps
+                    for (Heightmap.Types type : Heightmap.Types.values()) {
+                        if (chunk.hasPrimedHeightmap(type)) {
+                            byte[] nb = type.name().getBytes(StandardCharsets.UTF_8);
+                            md.update(nb);
+                            heightmapsDigest.update(nb);
+                            long[] raw = chunk.getOrCreateHeightmapUnprimed(type).getRawData();
+                            for (long l : raw) {
+                                intBuf.clear();
+                                intBuf.putLong(l);
+                                byte[] arr = intBuf.array();
+                                md.update(arr, 0, 8);
+                                heightmapsDigest.update(arr, 0, 8);
+                            }
+                        }
+                    }
+
+                    // 4. All SkyLight & BlockLight DataLayers
+                    ChunkPos cp = chunk.getPos();
+                    for (int sy = minLightSec; sy < maxLightSec; sy++) {
+                        SectionPos sp = SectionPos.of(cp, sy);
+                        DataLayer blockLight = lightEngine.getLayerListener(LightLayer.BLOCK).getDataLayerData(sp);
+                        DataLayer skyLight = lightEngine.getLayerListener(LightLayer.SKY).getDataLayerData(sp);
+                        byte hb = (byte) (blockLight != null ? 1 : 0);
+                        md.update(hb); cLight.update(hb); lightDigest.update(hb);
+                        if (blockLight != null) {
+                            byte[] d = blockLight.getData();
+                            md.update(d); cLight.update(d); lightDigest.update(d);
+                        }
+                        byte hs = (byte) (skyLight != null ? 1 : 0);
+                        md.update(hs); cLight.update(hs); lightDigest.update(hs);
+                        if (skyLight != null) {
+                            byte[] d = skyLight.getData();
+                            md.update(d); cLight.update(d); lightDigest.update(d);
+                        }
+                    }
+
+                    // 5. All BlockEntities (sorted by position)
+                    List<BlockPos> bePositions = new ArrayList<>(chunk.getBlockEntitiesPos());
+                    bePositions.sort(Comparator.comparingLong(BlockPos::asLong));
+                    for (BlockPos bp : bePositions) {
+                        BlockEntity be = chunk.getBlockEntity(bp);
+                        if (be != null) {
+                            CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
+                            byte[] tb = tag.toString().getBytes(StandardCharsets.UTF_8);
+                            md.update(tb); md.update((byte) '\n');
+                            beDigest.update(tb); beDigest.update((byte) '\n');
+                        }
+                    }
+
+                    // 6. Chunk metadata, structure starts & structure references
+                    byte lc = (byte) (chunk.isLightCorrect() ? 1 : 0);
+                    md.update(lc);
+                    lightDigest.update(lc);
+                    byte[] ps = chunk.getPersistedStatus().getName().getBytes(StandardCharsets.UTF_8);
+                    md.update(ps);
+
+                    Map<String, String> structSummary = new TreeMap<>();
+                    for (Map.Entry<Structure, StructureStart> e : chunk.getAllStarts().entrySet()) {
+                        var key = structReg.getKey(e.getKey());
+                        String kStr = key != null ? key.toString() : e.getKey().getClass().getName();
+                        StructureStart st = e.getValue();
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(st.getPieces().size()).append(':').append(st.getBoundingBox());
+                        for (StructurePiece piece : st.getPieces()) {
+                            BoundingBox bb = piece.getBoundingBox();
+                            sb.append('[').append(bb.minX()).append(',').append(bb.minY()).append(',').append(bb.minZ())
+                              .append("..").append(bb.maxX()).append(',').append(bb.maxY()).append(',').append(bb.maxZ()).append(']');
+                        }
+                        structSummary.put(kStr, sb.toString());
+                    }
+                    byte[] ssBytes = structSummary.toString().getBytes(StandardCharsets.UTF_8);
+                    md.update(ssBytes);
+                    structDigest.update(ssBytes);
+
+                    Map<String, String> refSummary = new TreeMap<>();
+                    for (var e : chunk.getAllReferences().entrySet()) {
+                        var key = structReg.getKey(e.getKey());
+                        String kStr = key != null ? key.toString() : e.getKey().getClass().getName();
+                        long[] refs = e.getValue().toLongArray();
+                        Arrays.sort(refs);
+                        refSummary.put(kStr, Arrays.toString(refs));
+                    }
+                    byte[] rsBytes = refSummary.toString().getBytes(StandardCharsets.UTF_8);
+                    md.update(rsBytes);
+                    structDigest.update(rsBytes);
+
+                    // 7. Exact chunk & light packet payload
+                    ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
+                    Map<Heightmap.Types, long[]> pktHms = pkt.chunkData().getHeightmaps();
+                    for (Heightmap.Types ht : Heightmap.Types.values()) {
+                        long[] vals = pktHms.get(ht);
+                        if (vals != null) {
+                            byte[] nb = ht.name().getBytes(StandardCharsets.UTF_8);
+                            md.update(nb); pktDigest.update(nb);
+                            for (long v : vals) {
+                                intBuf.clear();
+                                intBuf.putLong(v);
+                                byte[] arr = intBuf.array();
+                                md.update(arr, 0, 8); pktDigest.update(arr, 0, 8);
+                            }
+                        }
+                    }
+                    var secBuf = pkt.chunkData().getReadBuffer();
+                    byte[] secBytes = new byte[secBuf.readableBytes()];
+                    secBuf.readBytes(secBytes);
+                    md.update(secBytes); pktDigest.update(secBytes);
+                    rawBuf.clear();
+                    net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
+                    byte[] lightBytes = new byte[rawBuf.readableBytes()];
+                    rawBuf.readBytes(lightBytes);
+                    md.update(lightBytes); pktDigest.update(lightBytes);
+
+                    // Count entities inside chunk
+                    AABB chunkBox = new AABB(baseX, minY, baseZ, baseX + 16, maxY, baseZ + 16);
+                    for (Entity ent : level.getEntities((Entity) null, chunkBox, e -> true)) {
+                        String ename = ent.getType().toShortString();
+                        entityCounts.merge(ename, 1, Integer::sum);
+                    }
+
+                    byte[] digest = md.digest();
+                    String hex = HexFormat.of().formatHex(digest);
+                    String bHex = HexFormat.of().formatHex(cBlocks.digest()).substring(0, 12);
+                    String lHex = HexFormat.of().formatHex(cLight.digest()).substring(0, 12);
+                    w.write(cx + "," + cz + "=" + hex + " blk=" + bHex + " lgt=" + lHex);
+                    w.newLine();
+                    masterDigest.update(digest);
+                    totalChunks++;
+                }
+            }
+            HexFormat hf = HexFormat.of();
+            String blocksSha = hf.formatHex(blocksDigest.digest());
+            String biomesSha = hf.formatHex(biomesDigest.digest());
+            String heightmapsSha = hf.formatHex(heightmapsDigest.digest());
+            String lightSha = hf.formatHex(lightDigest.digest());
+            String beSha = hf.formatHex(beDigest.digest());
+            String structSha = hf.formatHex(structDigest.digest());
+            String pktSha = hf.formatHex(pktDigest.digest());
+            String masterSha = hf.formatHex(masterDigest.digest());
+            w.write("BLOCKS=" + blocksSha); w.newLine();
+            w.write("BIOMES=" + biomesSha); w.newLine();
+            w.write("HEIGHTMAPS=" + heightmapsSha); w.newLine();
+            w.write("LIGHT=" + lightSha); w.newLine();
+            w.write("BLOCKENTITIES=" + beSha); w.newLine();
+            w.write("STRUCTURES=" + structSha); w.newLine();
+            w.write("PACKETS=" + pktSha); w.newLine();
+            w.write("ENTITIES=" + entityCounts); w.newLine();
+            w.write("MASTER=" + masterSha); w.newLine();
+            rawBuf.release();
+            return new ParityResult(totalChunks, totalBlocks, blocksSha, biomesSha, heightmapsSha,
+                    lightSha, beSha, structSha, pktSha, masterSha, entityCounts);
+        }
+    }
+
+    private void runPluginCompat() {
+        String outFile = System.getProperty("bench.parityOut", "plugin_compat.txt");
+        long seed = Long.getLong("bench.seed", 114862964781274189L);
+        int radius = Integer.getInteger("bench.wgRadius", 4); // 9x9 = 81 chunks per test world
+
+        AtomicInteger loadEvents = new AtomicInteger();
+        AtomicInteger newChunkEvents = new AtomicInteger();
+        AtomicInteger populateEvents = new AtomicInteger();
+        AtomicInteger hybridPopulatorCalls = new AtomicInteger();
+        AtomicInteger customPopulatorCalls = new AtomicInteger();
+
+        Bukkit.getPluginManager().registerEvents(new Listener() {
+            @EventHandler
+            public void onChunkLoad(ChunkLoadEvent e) {
+                if (e.getWorld().getName().startsWith("compat_")) {
+                    loadEvents.incrementAndGet();
+                    if (e.isNewChunk()) {
+                        newChunkEvents.incrementAndGet();
+                    }
+                }
+            }
+
+            @EventHandler
+            public void onChunkPopulate(ChunkPopulateEvent e) {
+                if (e.getWorld().getName().startsWith("compat_")) {
+                    populateEvents.incrementAndGet();
+                }
+            }
+        }, this);
+
+        try {
+            // World 1: Hybrid vanilla worldgen + custom Bukkit BlockPopulator
+            World hybridWorld = new WorldCreator("compat_hybrid")
+                    .seed(seed)
+                    .generator(new HybridTestGenerator(hybridPopulatorCalls))
+                    .createWorld();
+            // World 2: Full custom Bukkit ChunkGenerator + BiomeProvider + BlockPopulator
+            World customWorld = new WorldCreator("compat_custom")
+                    .seed(seed)
+                    .generator(new FullCustomTestGenerator(customPopulatorCalls))
+                    .biomeProvider(new TestBiomeProvider())
+                    .createWorld();
+
+            if (hybridWorld == null || customWorld == null) {
+                throw new IllegalStateException("Failed creating plugin-compat worlds");
+            }
+
+            ServerLevel hLevel = ((CraftWorld) hybridWorld).getHandle();
+            ServerLevel cLevel = ((CraftWorld) customWorld).getHandle();
+            hLevel.getServer().tickRateManager().setFrozen(true);
+
+            int cx0 = 20, cz0 = 20;
+            CompletableFuture<?> fh = hLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(cx0, cz0), radius);
+            while (!fh.isDone()) { if (!hLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+            fh.join();
+            while (hLevel.getChunkSource().pollTask()) {}
+
+            CompletableFuture<?> fc = cLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(cx0, cz0), radius);
+            while (!fc.isDone()) { if (!cLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+            fc.join();
+            while (cLevel.getChunkSource().pollTask()) {}
+
+            // Verify populator marker blocks actually placed in both worlds
+            int hybridMarkers = 0, customMarkers = 0;
+            int expected = (2 * radius + 1) * (2 * radius + 1);
+            for (int cx = cx0 - radius; cx <= cx0 + radius; cx++) {
+                for (int cz = cz0 - radius; cz <= cz0 + radius; cz++) {
+                    if (hybridWorld.getBlockAt((cx << 4) + 7, 250, (cz << 4) + 7).getType() == Material.DIAMOND_BLOCK) {
+                        hybridMarkers++;
+                    }
+                    if (customWorld.getBlockAt((cx << 4) + 8, 80, (cz << 4) + 8).getType() == Material.EMERALD_BLOCK) {
+                        customMarkers++;
+                    }
+                }
+            }
+
+            Path baseOut = Path.of(outFile);
+            Path hybridHashPath = baseOut.resolveSibling("compat_hybrid_parity.txt");
+            Path customHashPath = baseOut.resolveSibling("compat_custom_parity.txt");
+            ParityResult hRes = verifyRegionParity(hLevel, hLevel.getChunkSource(), cx0, cz0, radius, hybridHashPath);
+            ParityResult cRes = verifyRegionParity(cLevel, cLevel.getChunkSource(), cx0, cz0, radius, customHashPath);
+
+            String summary = "HYBRID_MASTER=" + hRes.masterSha + "\n"
+                    + "HYBRID_BLOCKS=" + hRes.blocksSha + "\n"
+                    + "HYBRID_LIGHT=" + hRes.lightSha + "\n"
+                    + "CUSTOM_MASTER=" + cRes.masterSha + "\n"
+                    + "CUSTOM_BLOCKS=" + cRes.blocksSha + "\n"
+                    + "CUSTOM_BIOMES=" + cRes.biomesSha + "\n"
+                    + "CUSTOM_LIGHT=" + cRes.lightSha + "\n"
+                    + "HYBRID_MARKERS=" + hybridMarkers + "/" + expected + "\n"
+                    + "CUSTOM_MARKERS=" + customMarkers + "/" + expected + "\n"
+                    + "EVENTS_LOAD=" + loadEvents.get() + " NEW=" + newChunkEvents.get() + " POPULATE=" + populateEvents.get() + "\n"
+                    + "POPULATOR_CALLS_HYBRID=" + hybridPopulatorCalls.get() + " CUSTOM=" + customPopulatorCalls.get() + "\n";
+
+            if (baseOut.getParent() != null) Files.createDirectories(baseOut.getParent());
+            Files.writeString(baseOut, summary, StandardCharsets.UTF_8);
+            getLogger().info("[ChunkBench] PLUGIN-COMPAT:\n" + summary);
+
+            if (hybridMarkers != expected || customMarkers != expected) {
+                throw new AssertionError("Marker mismatch: hybrid=" + hybridMarkers + " custom=" + customMarkers + " expected=" + expected);
+            }
+            if (populateEvents.get() < expected * 2 || newChunkEvents.get() < expected * 2) {
+                throw new AssertionError("Missing Bukkit chunk events: populate=" + populateEvents.get() + " new=" + newChunkEvents.get());
+            }
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] PLUGIN-COMPAT FAILED: " + e);
+            e.printStackTrace();
+            throw new RuntimeException(e);
+        } finally {
+            Bukkit.shutdown();
+        }
+    }
+
+    private static final class HybridTestGenerator extends ChunkGenerator {
+        private final AtomicInteger calls;
+        HybridTestGenerator(AtomicInteger calls) { this.calls = calls; }
+        @Override public boolean shouldGenerateNoise() { return true; }
+        @Override public boolean shouldGenerateSurface() { return true; }
+        @Override public boolean shouldGenerateCaves() { return true; }
+        @Override public boolean shouldGenerateDecorations() { return true; }
+        @Override public boolean shouldGenerateMobs() { return true; }
+        @Override public boolean shouldGenerateStructures() { return true; }
+        @Override public List<BlockPopulator> getDefaultPopulators(World world) {
+            return List.of(new BlockPopulator() {
+                @Override
+                public void populate(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, LimitedRegion limitedRegion) {
+                    calls.incrementAndGet();
+                    int bx = (chunkX << 4) + 7;
+                    int bz = (chunkZ << 4) + 7;
+                    limitedRegion.setType(bx, 250, bz, Material.DIAMOND_BLOCK);
+                    if (random.nextInt(3) == 0) {
+                        limitedRegion.setType(bx + 1, 250, bz, Material.GOLD_BLOCK);
+                    }
+                }
+            });
+        }
+    }
+
+    private static final class FullCustomTestGenerator extends ChunkGenerator {
+        private final AtomicInteger calls;
+        FullCustomTestGenerator(AtomicInteger calls) { this.calls = calls; }
+        @Override
+        public void generateNoise(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, ChunkData chunkData) {
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
+                    int h = 60 + ((chunkX * 16 + x) ^ (chunkZ * 16 + z)) % 12;
+                    for (int y = worldInfo.getMinHeight(); y < h; y++) {
+                        chunkData.setBlock(x, y, z, y == worldInfo.getMinHeight() ? Material.BEDROCK : Material.STONE);
+                    }
+                }
+            }
+        }
+        @Override
+        public void generateSurface(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, ChunkData chunkData) {
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
+                    int h = 60 + ((chunkX * 16 + x) ^ (chunkZ * 16 + z)) % 12;
+                    chunkData.setBlock(x, h, z, Material.GRASS_BLOCK);
+                }
+            }
+        }
+        @Override
+        public List<BlockPopulator> getDefaultPopulators(World world) {
+            return List.of(new BlockPopulator() {
+                @Override
+                public void populate(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, LimitedRegion limitedRegion) {
+                    calls.incrementAndGet();
+                    limitedRegion.setType((chunkX << 4) + 8, 80, (chunkZ << 4) + 8, Material.EMERALD_BLOCK);
+                }
+            });
+        }
+    }
+
+    private static final class TestBiomeProvider extends BiomeProvider {
+        private static final List<org.bukkit.block.Biome> BIOMES = List.of(
+                org.bukkit.block.Biome.PLAINS, org.bukkit.block.Biome.DESERT, org.bukkit.block.Biome.TAIGA);
+        @Override
+        public org.bukkit.block.Biome getBiome(WorldInfo worldInfo, int x, int y, int z) {
+            return BIOMES.get(Math.floorMod((x >> 4) + (z >> 4), BIOMES.size()));
+        }
+        @Override
+        public List<org.bukkit.block.Biome> getBiomes(WorldInfo worldInfo) {
+            return BIOMES;
+        }
     }
 
     private void runParity(ServerLevel level, ServerChunkCache chunkSource) {
@@ -604,6 +1287,22 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 Bukkit.shutdown();
             }
         }));
+    }
+
+    private static long totalCpuNanos() {
+        var bean = ManagementFactory.getThreadMXBean();
+        if (bean.isThreadCpuTimeSupported()) {
+            if (!bean.isThreadCpuTimeEnabled()) {
+                bean.setThreadCpuTimeEnabled(true);
+            }
+            long sum = 0;
+            for (long id : bean.getAllThreadIds()) {
+                long t = bean.getThreadCpuTime(id);
+                if (t > 0) sum += t;
+            }
+            return sum;
+        }
+        return 0L;
     }
 
     private static long totalAllocatedBytes() {

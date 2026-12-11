@@ -1,0 +1,98 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java b/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
+index 86f6335..e636468 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
++++ b/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
+@@ -13,9 +13,12 @@ import org.jspecify.annotations.Nullable;
+ public class BulkSectionAccess implements AutoCloseable {
+ 
+     private final LevelAccessor level;
+-    private final Long2ObjectMap<LevelChunkSection> acquiredSections = new Long2ObjectOpenHashMap();
++    private @Nullable Long2ObjectMap<LevelChunkSection> acquiredSections;
++    private final long[] inlineKeys = new long[4];
++    private final LevelChunkSection[] inlineSections = new LevelChunkSection[4];
++    private int inlineCount;
+     private @Nullable LevelChunkSection lastSection;
+-    private long lastSectionKey;
++    private long lastSectionKey = Long.MAX_VALUE;
+ 
+     public BulkSectionAccess(LevelAccessor level) {
+         this.level = level;
+@@ -27,18 +30,45 @@ public class BulkSectionAccess implements AutoCloseable {
+         if (i >= 0 && i < this.level.getSectionsCount()) {
+             long j = SectionPos.asLong(pos);
+ 
+-            if (this.lastSection == null || this.lastSectionKey != j) {
+-                this.lastSection = (LevelChunkSection) this.acquiredSections.computeIfAbsent(j, (k) -> {
+-                    ChunkAccess chunkaccess = this.level.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
+-                    LevelChunkSection levelchunksection = chunkaccess.getSection(i);
+-
+-                    levelchunksection.acquire();
+-                    return levelchunksection;
+-                });
+-                this.lastSectionKey = j;
++            if (this.lastSection != null && this.lastSectionKey == j) {
++                return this.lastSection;
++            }
++            // PillowMC: 4-slot inline array cache avoids Long2ObjectOpenHashMap + lambda allocation on ~95% of ore veins
++            final int cnt = this.inlineCount;
++            final long[] keys = this.inlineKeys;
++            for (int idx = 0; idx < cnt; ++idx) {
++                if (keys[idx] == j) {
++                    LevelChunkSection sec = this.inlineSections[idx];
++                    this.lastSection = sec;
++                    this.lastSectionKey = j;
++                    return sec;
++                }
++            }
++            if (this.acquiredSections != null) {
++                LevelChunkSection sec = this.acquiredSections.get(j);
++                if (sec != null) {
++                    this.lastSection = sec;
++                    this.lastSectionKey = j;
++                    return sec;
++                }
+             }
+ 
+-            return this.lastSection;
++            ChunkAccess chunkaccess = this.level.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
++            LevelChunkSection levelchunksection = chunkaccess.getSection(i);
++            levelchunksection.acquire();
++            if (cnt < 4) {
++                this.inlineKeys[cnt] = j;
++                this.inlineSections[cnt] = levelchunksection;
++                this.inlineCount = cnt + 1;
++            } else {
++                if (this.acquiredSections == null) {
++                    this.acquiredSections = new Long2ObjectOpenHashMap<>(8);
++                }
++                this.acquiredSections.put(j, levelchunksection);
++            }
++            this.lastSection = levelchunksection;
++            this.lastSectionKey = j;
++            return levelchunksection;
+         } else {
+             return null;
+         }
+@@ -59,13 +89,17 @@ public class BulkSectionAccess implements AutoCloseable {
+     }
+ 
+     public void close() {
+-        ObjectIterator objectiterator = this.acquiredSections.values().iterator();
++        for (int idx = 0, cnt = this.inlineCount; idx < cnt; ++idx) {
++            this.inlineSections[idx].release();
++        }
++        if (this.acquiredSections != null) {
++            ObjectIterator objectiterator = this.acquiredSections.values().iterator();
+ 
+-        while (objectiterator.hasNext()) {
+-            LevelChunkSection levelchunksection = (LevelChunkSection) objectiterator.next();
++            while (objectiterator.hasNext()) {
++                LevelChunkSection levelchunksection = (LevelChunkSection) objectiterator.next();
+ 
+-            levelchunksection.release();
++                levelchunksection.release();
++            }
+         }
+-
+     }
+ }

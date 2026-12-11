@@ -1,0 +1,227 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+index 3aa7b12..e6545f1 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
+@@ -64,53 +64,83 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+ 
+             try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
+                 this.sampleWithBlockStep(context, scopeddensitybuffer, densityvolume1);
++                final float[] src = scopeddensitybuffer.rawValues();
++                final float[] dst = outputBuffer.rawValues();
++                final int stepX = volume.stepBlockX();
++                final int stepY = volume.stepBlockY();
++                final int stepZ = volume.stepBlockZ();
+ 
+                 for (int i = 0; i < volume.sizeZ(); ++i) {
+                     for (int j = 0; j < volume.sizeX(); ++j) {
+                         for (int k = 0; k < volume.sizeY(); ++k) {
+-                            float f = scopeddensitybuffer.get(densityvolume1.indexUnchecked(j * volume.stepBlockX(), k * volume.stepBlockY(), i * volume.stepBlockZ()));
+-
+-                            outputBuffer.set(volume.indexUnchecked(j, k, i), f);
++                            dst[volume.indexUnchecked(j, k, i)] = src[densityvolume1.indexUnchecked(j * stepX, k * stepY, i * stepZ)];
+                         }
+                     }
+                 }
+             }
+-
+         }
+ 
+         private void sampleWithBlockStep(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+-            int i = Mth.floorDiv(volume.minBlockX(), this.cellSizeXz);
+-            int j = Mth.floorDiv(volume.minBlockY(), this.cellSizeY);
+-            int k = Mth.floorDiv(volume.minBlockZ(), this.cellSizeXz);
+-            int l = Mth.floorDiv(volume.maxBlockX(), this.cellSizeXz);
+-            int i1 = Mth.floorDiv(volume.maxBlockY(), this.cellSizeY);
+-            int j1 = Mth.floorDiv(volume.maxBlockZ(), this.cellSizeXz);
++            final int cXz = this.cellSizeXz;
++            final int cY = this.cellSizeY;
++            int i = Mth.floorDiv(volume.minBlockX(), cXz);
++            int j = Mth.floorDiv(volume.minBlockY(), cY);
++            int k = Mth.floorDiv(volume.minBlockZ(), cXz);
++            int l = Mth.floorDiv(volume.maxBlockX(), cXz);
++            int i1 = Mth.floorDiv(volume.maxBlockY(), cY);
++            int j1 = Mth.floorDiv(volume.maxBlockZ(), cXz);
+             int k1 = l - i + 1;
+             int l1 = i1 - j + 1;
+             int i2 = j1 - k + 1;
+-            DensityVolume densityvolume1 = new DensityVolume(Math.floorMod(volume.maxBlockX(), this.cellSizeXz) == 0 ? k1 : k1 + 1, Math.floorMod(volume.maxBlockY(), this.cellSizeY) == 0 ? l1 : l1 + 1, Math.floorMod(volume.maxBlockZ(), this.cellSizeXz) == 0 ? i2 : i2 + 1, i * this.cellSizeXz, j * this.cellSizeY, k * this.cellSizeXz, this.cellSizeXz, this.cellSizeY, this.cellSizeXz);
++            int cellSizeXCount = Math.floorMod(volume.maxBlockX(), cXz) == 0 ? k1 : k1 + 1;
++            int cellSizeYCount = Math.floorMod(volume.maxBlockY(), cY) == 0 ? l1 : l1 + 1;
++            int cellSizeZCount = Math.floorMod(volume.maxBlockZ(), cXz) == 0 ? i2 : i2 + 1;
++            DensityVolume densityvolume1 = new DensityVolume(cellSizeXCount, cellSizeYCount, cellSizeZCount, i * cXz, j * cY, k * cXz, cXz, cY, cXz);
++
++            final float[] out = outputBuffer.rawValues();
++            final int outSizeX = volume.sizeX();
++            final int outSizeY = volume.sizeY();
++            final int outSizeZ = volume.sizeZ();
++            final int outMinX = volume.minBlockX();
++            final int outMinY = volume.minBlockY();
++            final int outMinZ = volume.minBlockZ();
++            final int cellMinX = densityvolume1.minBlockX();
++            final int cellMinY = densityvolume1.minBlockY();
++            final int cellMinZ = densityvolume1.minBlockZ();
+ 
+             try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
+                 this.input.sampleVolume(context, scopeddensitybuffer, densityvolume1);
++                final float[] cells = scopeddensitybuffer.rawValues();
+ 
+                 for (int j2 = 0; j2 < i2; ++j2) {
+-                    int k2 = Math.min(j2 + 1, densityvolume1.sizeZ() - 1);
++                    int k2 = Math.min(j2 + 1, cellSizeZCount - 1);
++                    int zBase0 = j2 * cellSizeXCount;
++                    int zBase1 = k2 * cellSizeXCount;
+ 
+                     for (int l2 = 0; l2 < k1; ++l2) {
+-                        int i3 = Math.min(l2 + 1, densityvolume1.sizeX() - 1);
+-                        float f = scopeddensitybuffer.get(densityvolume1.indexUnchecked(l2, 0, j2));
+-                        float f1 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(i3, 0, j2));
+-                        float f2 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(l2, 0, k2));
+-                        float f3 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(i3, 0, k2));
++                        int i3 = Math.min(l2 + 1, cellSizeXCount - 1);
++                        int c00 = (l2 + zBase0) * cellSizeYCount;
++                        int c10 = (i3 + zBase0) * cellSizeYCount;
++                        int c01 = (l2 + zBase1) * cellSizeYCount;
++                        int c11 = (i3 + zBase1) * cellSizeYCount;
++
++                        float f = cells[c00];
++                        float f1 = cells[c10];
++                        float f2 = cells[c01];
++                        float f3 = cells[c11];
++
++                        int baseL = (cellMinX + l2 * cXz) - outMinX;
++                        int baseJ1 = (cellMinZ + j2 * cXz) - outMinZ;
+ 
+                         for (int j3 = 0; j3 < l1; ++j3) {
+-                            int k3 = Math.min(j3 + 1, densityvolume1.sizeY() - 1);
+-                            float f4 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(l2, k3, j2));
+-                            float f5 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(i3, k3, j2));
+-                            float f6 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(l2, k3, k2));
+-                            float f7 = scopeddensitybuffer.get(densityvolume1.indexUnchecked(i3, k3, k2));
++                            int k3 = Math.min(j3 + 1, cellSizeYCount - 1);
++                            float f4 = cells[c00 + k3];
++                            float f5 = cells[c10 + k3];
++                            float f6 = cells[c01 + k3];
++                            float f7 = cells[c11 + k3];
+ 
+-                            this.fillCell(outputBuffer, volume, densityvolume1, l2, j3, j2, f, f1, f4, f5, f2, f3, f6, f7);
++                            int baseI1 = (cellMinY + j3 * cY) - outMinY;
++                            this.fillCellRaw(out, outSizeX, outSizeY, outSizeZ, baseL, baseI1, baseJ1, f, f1, f4, f5, f2, f3, f6, f7);
+                             f = f4;
+                             f1 = f5;
+                             f2 = f6;
+@@ -119,44 +149,101 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+                     }
+                 }
+             }
+-
+         }
+ 
+-        private void fillCell(DensityBuffer outputBuffer, DensityVolume outputVolume, DensityVolume cellVolume, int cellX, int cellY, int cellZ, float v000, float v100, float v010, float v110, float v001, float v101, float v011, float v111) {
+-            int l = cellVolume.blockX(cellX) - outputVolume.minBlockX();
+-            int i1 = cellVolume.blockY(cellY) - outputVolume.minBlockY();
+-            int j1 = cellVolume.blockZ(cellZ) - outputVolume.minBlockZ();
++        private void fillCellRaw(float[] out, int outSizeX, int outSizeY, int outSizeZ, int l, int i1, int j1, float v000, float v100, float v010, float v110, float v001, float v101, float v011, float v111) {
++            final int cXz = this.cellSizeXz;
++            final int cY = this.cellSizeY;
++            final float xzInv = this.cellSizeXzInv;
++            final float yInv = this.cellSizeYInv;
++
++            // PillowMC: fast unrolled path for full aligned 4x8x4 cells (99.9% of Overworld chunk volume)
++            if (l >= 0 && i1 >= 0 && j1 >= 0 && l + cXz <= outSizeX && i1 + cY <= outSizeY && j1 + cXz <= outSizeZ) {
++                if (cY == 8) {
++                    for (int i3 = 0; i3 < cXz; ++i3) {
++                        float f8 = (float) i3 * xzInv;
++                        float f9 = Mth.lerp(f8, v000, v001);
++                        float f10 = Mth.lerp(f8, v010, v011);
++                        float f11 = Mth.lerp(f8, v100, v101);
++                        float f12 = Mth.lerp(f8, v110, v111);
++                        int zOff = (j1 + i3) * outSizeX;
++
++                        for (int k3 = 0; k3 < cXz; ++k3) {
++                            float f13 = (float) k3 * xzInv;
++                            float f14 = Mth.lerp(f13, f9, f11);
++                            float f15 = Mth.lerp(f13, f10, f12);
++                            float f16 = (f15 - f14) * yInv;
++                            float f17 = f14;
++                            int idx = i1 + (l + k3 + zOff) * outSizeY;
++
++                            out[idx] = f17; f17 += f16;
++                            out[idx + 1] = f17; f17 += f16;
++                            out[idx + 2] = f17; f17 += f16;
++                            out[idx + 3] = f17; f17 += f16;
++                            out[idx + 4] = f17; f17 += f16;
++                            out[idx + 5] = f17; f17 += f16;
++                            out[idx + 6] = f17; f17 += f16;
++                            out[idx + 7] = f17;
++                        }
++                    }
++                    return;
++                }
++                for (int i3 = 0; i3 < cXz; ++i3) {
++                    float f8 = (float) i3 * xzInv;
++                    float f9 = Mth.lerp(f8, v000, v001);
++                    float f10 = Mth.lerp(f8, v010, v011);
++                    float f11 = Mth.lerp(f8, v100, v101);
++                    float f12 = Mth.lerp(f8, v110, v111);
++                    int zOff = (j1 + i3) * outSizeX;
++
++                    for (int k3 = 0; k3 < cXz; ++k3) {
++                        float f13 = (float) k3 * xzInv;
++                        float f14 = Mth.lerp(f13, f9, f11);
++                        float f15 = Mth.lerp(f13, f10, f12);
++                        float f16 = (f15 - f14) * yInv;
++                        float f17 = f14;
++                        int idx = i1 + (l + k3 + zOff) * outSizeY;
++
++                        for (int j4 = 0; j4 < cY; ++j4) {
++                            out[idx + j4] = f17;
++                            f17 += f16;
++                        }
++                    }
++                }
++                return;
++            }
++
+             int k1 = Math.max(0, -l);
+             int l1 = Math.max(0, -i1);
+             int i2 = Math.max(0, -j1);
+-            int j2 = Math.min(this.cellSizeXz, outputVolume.sizeX() - l) - 1;
+-            int k2 = Math.min(this.cellSizeY, outputVolume.sizeY() - i1) - 1;
+-            int l2 = Math.min(this.cellSizeXz, outputVolume.sizeZ() - j1) - 1;
++            int j2 = Math.min(cXz, outSizeX - l) - 1;
++            int k2 = Math.min(cY, outSizeY - i1) - 1;
++            int l2 = Math.min(cXz, outSizeZ - j1) - 1;
+ 
+             for (int i3 = i2; i3 <= l2; ++i3) {
+                 int j3 = j1 + i3;
+-                float f8 = (float) i3 * this.cellSizeXzInv;
++                float f8 = (float) i3 * xzInv;
+                 float f9 = Mth.lerp(f8, v000, v001);
+                 float f10 = Mth.lerp(f8, v010, v011);
+                 float f11 = Mth.lerp(f8, v100, v101);
+                 float f12 = Mth.lerp(f8, v110, v111);
++                int zOff = j3 * outSizeX;
+ 
+                 for (int k3 = k1; k3 <= j2; ++k3) {
+                     int l3 = l + k3;
+-                    float f13 = (float) k3 * this.cellSizeXzInv;
++                    float f13 = (float) k3 * xzInv;
+                     float f14 = Mth.lerp(f13, f9, f11);
+                     float f15 = Mth.lerp(f13, f10, f12);
+-                    float f16 = (f15 - f14) * this.cellSizeYInv;
++                    float f16 = (f15 - f14) * yInv;
+                     float f17 = f14 + f16 * (float) l1;
+-                    int i4 = outputVolume.indexUnchecked(l3, i1 + l1, j3);
++                    int i4 = (i1 + l1) + (l3 + zOff) * outSizeY;
+ 
+                     for (int j4 = l1; j4 <= k2; ++j4) {
+-                        outputBuffer.set(i4++, f17);
++                        out[i4++] = f17;
+                         f17 += f16;
+                     }
+                 }
+             }
+-
+         }
+ 
+         @Override

@@ -1,0 +1,87 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
+index 80c413c..3cb6d06 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
+@@ -47,7 +47,7 @@ public class SamplerContext {
+             if (cacheId >= j) {
+                 int k = Mth.roundToward(cacheId + 1, 16);
+ 
+-                this.cacheCells = (SamplerContext.CacheCell[]) Arrays.copyOf(this.cacheCells, k);
++                this.cacheCells = Arrays.copyOf(this.cacheCells, k);
+ 
+                 for (int l = j; l < k; ++l) {
+                     this.cacheCells[l] = new SamplerContext.CacheCell();
+@@ -59,23 +59,61 @@ public class SamplerContext {
+     }
+ 
+     void sampleVolumeCached(int cacheId, DensitySampler input, DensityBuffer outputBuffer, DensityVolume volume) {
+-        SamplerContext.CacheCell samplercontext_cachecell = this.getCacheCell(cacheId);
++        SamplerContext.CacheCell cell = this.getCacheCell(cacheId);
+ 
+-        if (samplercontext_cachecell == null) {
++        if (cell == null) {
+             input.sampleVolume(this, outputBuffer, volume);
+-        } else {
+-            if (samplercontext_cachecell.buffer == null || !volume.equals(samplercontext_cachecell.volume)) {
+-                if (samplercontext_cachecell.buffer != null) {
+-                    samplercontext_cachecell.buffer.close();
+-                }
++            return;
++        }
+ 
+-                samplercontext_cachecell.volume = volume;
+-                samplercontext_cachecell.buffer = this.acquireBuffer(volume);
+-                input.sampleVolume(this, samplercontext_cachecell.buffer, volume);
++        DensityVolume cached = cell.volume;
++        ScopedDensityBuffer cachedBuf = cell.buffer;
++        if (cachedBuf != null && cached != null) {
++            if (volume.equals(cached)) {
++                System.arraycopy(cachedBuf.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
++                return;
+             }
+-
+-            outputBuffer.copyFrom(samplercontext_cachecell.buffer);
++            // PillowMC: serve sub-volume queries directly by slicing a cached superset volume without recomputing or evicting
++            int stepX = cached.stepBlockX();
++            int stepY = cached.stepBlockY();
++            int stepZ = cached.stepBlockZ();
++            if (stepX == volume.stepBlockX() && stepY == volume.stepBlockY() && stepZ == volume.stepBlockZ()) {
++                int dx = volume.minBlockX() - cached.minBlockX();
++                int dy = volume.minBlockY() - cached.minBlockY();
++                int dz = volume.minBlockZ() - cached.minBlockZ();
++                if (dx >= 0 && dy >= 0 && dz >= 0 && dx % stepX == 0 && dy % stepY == 0 && dz % stepZ == 0) {
++                    int ox = dx / stepX;
++                    int oy = dy / stepY;
++                    int oz = dz / stepZ;
++                    int vSizeX = volume.sizeX();
++                    int vSizeY = volume.sizeY();
++                    int vSizeZ = volume.sizeZ();
++                    if (ox + vSizeX <= cached.sizeX() && oy + vSizeY <= cached.sizeY() && oz + vSizeZ <= cached.sizeZ()) {
++                        float[] src = cachedBuf.rawValues();
++                        float[] dst = outputBuffer.rawValues();
++                        int cSizeX = cached.sizeX();
++                        int cSizeY = cached.sizeY();
++                        int dstOff = 0;
++                        for (int z = 0; z < vSizeZ; ++z) {
++                            int czBase = (oz + z) * cSizeX;
++                            for (int x = 0; x < vSizeX; ++x) {
++                                int srcOff = oy + (ox + x + czBase) * cSizeY;
++                                System.arraycopy(src, srcOff, dst, dstOff, vSizeY);
++                                dstOff += vSizeY;
++                            }
++                        }
++                        return;
++                    }
++                }
++            }
++            cachedBuf.close();
+         }
++
++        cell.volume = volume;
++        ScopedDensityBuffer fresh = this.acquireBuffer(volume);
++        cell.buffer = fresh;
++        input.sampleVolume(this, fresh, volume);
++        System.arraycopy(fresh.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
+     }
+ 
+     float sampleValueCached(int cacheId, DensitySampler input, int blockX, int blockY, int blockZ) {

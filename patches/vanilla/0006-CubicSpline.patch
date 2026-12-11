@@ -1,0 +1,284 @@
+diff --git a/src/main/java/net/minecraft/util/CubicSpline.java b/src/main/java/net/minecraft/util/CubicSpline.java
+index 0300312..a6205d9 100644
+--- a/src/main/java/net/minecraft/util/CubicSpline.java
++++ b/src/main/java/net/minecraft/util/CubicSpline.java
+@@ -32,115 +32,39 @@ public sealed interface CubicSpline<I> {
+     String parityString();
+ 
+     static <C, I extends BoundedFloatFunction<C>> float sample(CubicSpline<I> spline, C coordinate) {
+-        Objects.requireNonNull(spline);
+-        byte b0 = 0;
+-        float f;
+-
+-        //$FF: b0->value
+-        //0->net/minecraft/util/CubicSpline$Multipoint
+-        //1->net/minecraft/util/CubicSpline$Constant
+-        switch (spline.typeSwitch<invokedynamic>(spline, b0)) {
+-            case 0:
+-                CubicSpline.Multipoint<I> cubicspline_multipoint = (CubicSpline.Multipoint)spline;
+-
+-                f = CubicSpline.Multipoint.sample(cubicspline_multipoint, coordinate);
+-                break;
+-            case 1:
+-                CubicSpline.Constant<I> cubicspline_constant = (CubicSpline.Constant)spline;
+-
+-                f = cubicspline_constant.value();
+-                break;
+-            default:
+-                throw new MatchException((String)null, (Throwable)null);
++        if (spline instanceof CubicSpline.Constant<I> c) {
++            return c.value();
+         }
+-
+-        return f;
++        return CubicSpline.Multipoint.sample((CubicSpline.Multipoint<I>) spline, coordinate);
+     }
+ 
+     static <C, I extends BoundedFloatFunction<C>> BoundedFloatFunction<C> asSampler(CubicSpline<I> spline) {
+-        Objects.requireNonNull(spline);
+-        byte b0 = 0;
+-        BoundedFloatFunction boundedfloatfunction;
+-
+-        //$FF: b0->value
+-        //0->net/minecraft/util/CubicSpline$Multipoint
+-        //1->net/minecraft/util/CubicSpline$Constant
+-        switch (spline.typeSwitch<invokedynamic>(spline, b0)) {
+-            case 0:
+-                final CubicSpline.Multipoint<I> cubicspline_multipoint = (CubicSpline.Multipoint)spline;
+-
+-                boundedfloatfunction = new BoundedFloatFunction<C>() {
+-                    @Override
+-                    public float apply(C c) {
+-                        return CubicSpline.Multipoint.sample(cubicspline_multipoint, c);
+-                    }
+-
+-                    @Override
+-                    public Interval range() {
+-                        return cubicspline_multipoint.range();
+-                    }
+-                };
+-                break;
+-            case 1:
+-                CubicSpline.Constant<I> cubicspline_constant = (CubicSpline.Constant)spline;
+-
+-                boundedfloatfunction = BoundedFloatFunction.constant(cubicspline_constant.value());
+-                break;
+-            default:
+-                throw new MatchException((String)null, (Throwable)null);
++        if (spline instanceof CubicSpline.Constant<I> c) {
++            return BoundedFloatFunction.constant(c.value());
+         }
++        final CubicSpline.Multipoint<I> mp = (CubicSpline.Multipoint<I>) spline;
++        return new BoundedFloatFunction<C>() {
++            @Override
++            public float apply(C c) {
++                return CubicSpline.Multipoint.sample(mp, c);
++            }
+ 
+-        return boundedfloatfunction;
++            @Override
++            public Interval range() {
++                return mp.range();
++            }
++        };
+     }
+ 
+     static <I extends BoundedFloatFunction<?>> Codec<CubicSpline<I>> codec(Codec<I> coordinateCodec) {
+         return Codec.recursive("CubicSpline", (codec1) -> {
+             return Codec.either(Codec.FLOAT, CubicSpline.Multipoint.codec(coordinateCodec, codec1)).xmap((either) -> {
+-                return (CubicSpline)either.map(CubicSpline.Constant::new, (cubicspline_multipoint) -> {
+-                    return cubicspline_multipoint;
+-                });
++                return (CubicSpline<I>) either.map(CubicSpline.Constant::new, (mp) -> mp);
+             }, (cubicspline) -> {
+-                Objects.requireNonNull(cubicspline);
+-                CubicSpline cubicspline1 = cubicspline;
+-                int i = 0;
+-
+-                while(true) {
+-                    Either either;
+-
+-                    //$FF: i->value
+-                    //0->net/minecraft/util/CubicSpline$Constant
+-                    //1->net/minecraft/util/CubicSpline$Multipoint
+-                    switch (cubicspline1.typeSwitch<invokedynamic>(cubicspline1, i)) {
+-                        case 0:
+-                            CubicSpline.Constant cubicspline_constant = (CubicSpline.Constant)cubicspline1;
+-                            CubicSpline.Constant cubicspline_constant1 = cubicspline_constant;
+-
+-                            try {
+-                                f = cubicspline_constant1.value();
+-                            } catch (Throwable throwable) {
+-                                throw new MatchException(throwable.toString(), throwable);
+-                            }
+-
+-                            float f1 = f;
+-
+-                            if (false) {
+-                                i = 1;
+-                                continue;
+-                            }
+-
+-                            either = Either.left(f1);
+-                            break;
+-                        case 1:
+-                            CubicSpline.Multipoint<I> cubicspline_multipoint = (CubicSpline.Multipoint)cubicspline1;
+-
+-                            either = Either.right(cubicspline_multipoint);
+-                            break;
+-                        default:
+-                            throw new MatchException((String)null, (Throwable)null);
+-                    }
+-
+-                    return either;
++                if (cubicspline instanceof CubicSpline.Constant<I> c) {
++                    return Either.left(c.value());
+                 }
++                return Either.right((CubicSpline.Multipoint<I>) cubicspline);
+             });
+         });
+     }
+@@ -175,7 +99,7 @@ public sealed interface CubicSpline<I> {
+                 return interval;
+             } else {
+                 if (interval.min() < this.locations[0]) {
+-                    Interval interval1 = ((CubicSpline) this.values.getFirst()).range();
++                    Interval interval1 = ((CubicSpline<?>) this.values.getFirst()).range();
+                     float f2 = linearExtend(interval.min(), this.locations, interval1.min(), this.derivatives, 0);
+                     float f3 = linearExtend(interval.min(), this.locations, interval1.max(), this.derivatives, 0);
+ 
+@@ -184,7 +108,7 @@ public sealed interface CubicSpline<I> {
+                 }
+ 
+                 if (interval.max() > this.locations[i]) {
+-                    Interval interval2 = ((CubicSpline) this.values.get(i)).range();
++                    Interval interval2 = ((CubicSpline<?>) this.values.get(i)).range();
+                     float f4 = linearExtend(interval.max(), this.locations, interval2.min(), this.derivatives, i);
+                     float f5 = linearExtend(interval.max(), this.locations, interval2.max(), this.derivatives, i);
+ 
+@@ -203,8 +127,8 @@ public sealed interface CubicSpline<I> {
+                     float f6 = this.locations[j];
+                     float f7 = this.locations[j + 1];
+                     float f8 = f7 - f6;
+-                    Interval interval4 = (Interval) list.get(j);
+-                    Interval interval5 = (Interval) list.get(j + 1);
++                    Interval interval4 = list.get(j);
++                    Interval interval5 = list.get(j + 1);
+                     float f9 = interval4.min();
+                     float f10 = interval4.max();
+                     float f11 = interval5.min();
+@@ -259,15 +183,15 @@ public sealed interface CubicSpline<I> {
+             int j = locations.length - 1;
+ 
+             if (i < 0) {
+-                return linearExtend(f, locations, CubicSpline.sample((CubicSpline) values.getFirst(), c), derivatives, 0);
++                return linearExtend(f, locations, CubicSpline.sample(values.get(0), c), derivatives, 0);
+             } else if (i == j) {
+-                return linearExtend(f, locations, CubicSpline.sample((CubicSpline) values.get(j), c), derivatives, j);
++                return linearExtend(f, locations, CubicSpline.sample(values.get(j), c), derivatives, j);
+             } else {
+                 float f1 = locations[i];
+                 float f2 = locations[i + 1];
+                 float f3 = (f - f1) / (f2 - f1);
+-                CubicSpline<I> cubicspline = (CubicSpline) values.get(i);
+-                CubicSpline<I> cubicspline1 = (CubicSpline) values.get(i + 1);
++                CubicSpline<I> cubicspline = values.get(i);
++                CubicSpline<I> cubicspline1 = values.get(i + 1);
+                 float f4 = derivatives[i];
+                 float f5 = derivatives[i + 1];
+                 float f6 = CubicSpline.sample(cubicspline, c);
+@@ -280,10 +204,28 @@ public sealed interface CubicSpline<I> {
+             }
+         }
+ 
++        // PillowMC: allocation-free binary/linear search (eliminates capturing lambda in Mth.binarySearch)
+         private static int findIntervalStart(float[] locations, float input) {
+-            return Mth.binarySearch(0, locations.length, (i) -> {
+-                return input < locations[i];
+-            }) - 1;
++            int len = locations.length;
++            if (len <= 8) {
++                for (int i = 0; i < len; ++i) {
++                    if (input < locations[i]) {
++                        return i - 1;
++                    }
++                }
++                return len - 1;
++            }
++            int lo = 0;
++            int hi = len;
++            while (lo < hi) {
++                int mid = (lo + hi) >>> 1;
++                if (input < locations[mid]) {
++                    hi = mid;
++                } else {
++                    lo = mid + 1;
++                }
++            }
++            return lo - 1;
+         }
+ 
+         @VisibleForTesting
+@@ -295,7 +237,7 @@ public sealed interface CubicSpline<I> {
+         }
+ 
+         private static String toString(float[] arr) {
+-            Stream stream = IntStream.range(0, arr.length).mapToDouble((i) -> {
++            Stream<String> stream = IntStream.range(0, arr.length).mapToDouble((i) -> {
+                 return (double) arr[i];
+             }).mapToObj((d0) -> {
+                 return String.format(Locale.ROOT, "%.3f", d0);
+@@ -316,7 +258,7 @@ public sealed interface CubicSpline<I> {
+ 
+         @Override
+         public <R extends BoundedFloatFunction<?>> CubicSpline<R> mapCoordinates(Function<I, R> mapper) {
+-            return new CubicSpline.Multipoint<R>((BoundedFloatFunction) mapper.apply(this.coordinate), this.locations, this.values.stream().map((cubicspline) -> {
++            return new CubicSpline.Multipoint<R>(mapper.apply(this.coordinate), this.locations, this.values.stream().map((cubicspline) -> {
+                 return cubicspline.mapCoordinates(mapper);
+             }).toList(), this.derivatives);
+         }
+@@ -341,10 +283,10 @@ public sealed interface CubicSpline<I> {
+ 
+         private List<CubicSpline.Multipoint.Point<I>> packToPoints() {
+             int i = this.locations.length;
+-            List<CubicSpline.Multipoint.Point<I>> list = new ArrayList(i);
++            List<CubicSpline.Multipoint.Point<I>> list = new ArrayList<>(i);
+ 
+             for (int j = 0; j < i; ++j) {
+-                list.add(new CubicSpline.Multipoint.Point(this.locations[j], (CubicSpline) this.values.get(j), this.derivatives[j]));
++                list.add(new CubicSpline.Multipoint.Point<>(this.locations[j], this.values.get(j), this.derivatives[j]));
+             }
+ 
+             return list;
+@@ -357,7 +299,7 @@ public sealed interface CubicSpline<I> {
+             float[] afloat1 = new float[i];
+ 
+             for (int j = 0; j < i; ++j) {
+-                CubicSpline.Multipoint.Point<I> cubicspline_multipoint_point = (CubicSpline.Multipoint.Point) points.get(j);
++                CubicSpline.Multipoint.Point<I> cubicspline_multipoint_point = points.get(j);
+ 
+                 afloat[j] = cubicspline_multipoint_point.location();
+                 immutablelist_builder.add(cubicspline_multipoint_point.value());
+@@ -395,7 +337,7 @@ public sealed interface CubicSpline<I> {
+ 
+         @Override
+         public <R extends BoundedFloatFunction<?>> CubicSpline<R> mapCoordinates(Function<I, R> mapper) {
+-            return this;
++            return (CubicSpline<R>) this;
+         }
+     }
+ 
+@@ -420,11 +362,11 @@ public sealed interface CubicSpline<I> {
+         }
+ 
+         public CubicSpline.Builder<I> addPoint(float location, float value) {
+-            return this.addPoint(location, new CubicSpline.Constant((Float) this.valueTransformer.apply(value)), 0.0F);
++            return this.addPoint(location, new CubicSpline.Constant<>(this.valueTransformer.get(value)), 0.0F);
+         }
+ 
+         public CubicSpline.Builder<I> addPoint(float location, float value, float derivative) {
+-            return this.addPoint(location, new CubicSpline.Constant((Float) this.valueTransformer.apply(value)), derivative);
++            return this.addPoint(location, new CubicSpline.Constant<>(this.valueTransformer.get(value)), derivative);
+         }
+ 
+         public CubicSpline.Builder<I> addPoint(float location, CubicSpline<I> sampler) {

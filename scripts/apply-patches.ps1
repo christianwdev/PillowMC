@@ -19,34 +19,27 @@ if (-not $decompile) {
 Write-Host "Using Spigot-Server: $spigotSrv"
 Write-Host "Using Decompile dir: $decompile"
 
-# 1. Copy untouched vanilla files targeted by patches/vanilla/*.patch into Spigot-Server
-$vanillaFiles = @(
-    "net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java",
-    "net/minecraft/server/level/ChunkGenerationTask.java",
-    "net/minecraft/server/level/ChunkTaskDispatcher.java",
-    "net/minecraft/server/level/ThreadedLevelLightEngine.java",
-    "net/minecraft/util/SimpleBitStorage.java",
-    "net/minecraft/util/thread/AbstractConsecutiveExecutor.java",
-    "net/minecraft/world/level/chunk/PalettedContainer.java",
-    "net/minecraft/world/level/chunk/storage/IOWorker.java",
-    "net/minecraft/world/level/chunk/storage/RegionFileStorage.java",
-    "net/minecraft/world/level/chunk/storage/SectionStorage.java",
-    "net/minecraft/world/level/lighting/ChunkSkyLightSources.java",
-    "net/minecraft/world/level/lighting/DataLayerStorageMap.java",
-    "net/minecraft/world/level/lighting/LayerLightSectionStorage.java",
-    "net/minecraft/world/level/lighting/SkyLightSectionStorage.java"
-)
+# 1. Copy untouched vanilla files listed in patches/vanilla/manifest.txt into Spigot-Server
+$manifestPath = "$repoRoot\patches\vanilla\manifest.txt"
+if (-not (Test-Path $manifestPath)) {
+    throw "Vanilla patch manifest not found: $manifestPath"
+}
+$vanillaFiles = @(Get-Content $manifestPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 
 foreach ($rel in $vanillaFiles) {
     $src = "$decompile\$($rel -replace '/', '\')"
     $dst = "$spigotSrv\src\main\java\$($rel -replace '/', '\')"
+    if (-not (Test-Path $src)) {
+        throw "Expected vanilla source missing in decompile dir: $src"
+    }
     $dstDir = Split-Path $dst -Parent
     New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
     Copy-Item $src $dst -Force
 }
 
 # 2. Apply all unified patches (Spigot + Vanilla)
-$allPatches = @(Get-ChildItem "$repoRoot\patches\spigot\*.patch") + @(Get-ChildItem "$repoRoot\patches\vanilla\*.patch")
+$allPatches = @(Get-ChildItem "$repoRoot\patches\spigot\*.patch" | Sort-Object Name) +
+              @(Get-ChildItem "$repoRoot\patches\vanilla\*.patch" | Sort-Object Name)
 foreach ($p in $allPatches) {
     Write-Host "Applying $($p.Name)..."
     git -C $spigotSrv apply --ignore-whitespace --whitespace=nowarn $p.FullName
@@ -55,17 +48,26 @@ foreach ($p in $allPatches) {
     }
 }
 
-# 3. Copy original PillowMC sources
-Copy-Item "$repoRoot\src\main\java\net\minecraft\world\level\chunk\storage\FastChunkDeserializer.java" `
-          "$spigotSrv\src\main\java\net\minecraft\world\level\chunk\storage\FastChunkDeserializer.java" -Force
+# 3. Copy all original PillowMC sources from src/main/java/
+$origSrcRoot = "$repoRoot\src\main\java"
+if (Test-Path $origSrcRoot) {
+    $origFiles = Get-ChildItem -Recurse -File $origSrcRoot -Filter "*.java"
+    foreach ($f in $origFiles) {
+        $rel = $f.FullName.Substring($origSrcRoot.Length).TrimStart('\', '/')
+        $dst = Join-Path "$spigotSrv\src\main\java" $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+        Copy-Item $f.FullName $dst -Force
+        Write-Host "Copied original PillowMC class: $rel"
+    }
+}
 
-Write-Host "All PillowMC patches applied cleanly!"
+Write-Host "All PillowMC patches applied cleanly! ($($allPatches.Count) patches)"
 
 if (-not $SkipBuild) {
     $mvn = (Get-ChildItem "$bt\apache-maven-*\bin\mvn.cmd" | Select-Object -First 1).FullName
     if (-not $mvn) { $mvn = "mvn" }
     Write-Host "Building PillowMC server jar..."
-    & $mvn -f "$spigotSrv\pom.xml" package -DskipTests
+    & $mvn -f "$spigotSrv\pom.xml" package -DskipTests -T 1C
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "Built: $spigotSrv\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar"
 }

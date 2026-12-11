@@ -1,0 +1,49 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
+index 0096019..7a46d15 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
+@@ -12,9 +12,11 @@ import net.minecraft.core.Direction;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.block.state.BlockBehaviour;
+ import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.BulkSectionAccess;
+ 
+ public abstract class AbstractOreFeature implements Feature {
+ 
++    private static final Direction[] DIRECTIONS = Direction.values();
+     protected final List<BlockReplacement> targetStates;
+     protected final int size;
+     protected final float discardChanceOnAirExposure;
+@@ -50,6 +52,23 @@ public abstract class AbstractOreFeature implements Feature {
+         return !targetState.target().test(state, orePos, random) ? false : (shouldSkipAirCheck(random, this.discardChanceOnAirExposure) ? true : !isAdjacentToAir(blockGetter, orePos));
+     }
+ 
++    // PillowMC: allocation-free fast overload avoiding method-ref lambda, MutableBlockPos, and Direction.values() clone per block
++    protected boolean canPlaceOreFast(BlockState state, BulkSectionAccess sectionAccess, RandomSource random, BlockReplacement targetState, BlockPos.MutableBlockPos orePos, BlockPos.MutableBlockPos neighborScratch) {
++        if (!targetState.target().test(state, orePos, random)) {
++            return false;
++        }
++        if (shouldSkipAirCheck(random, this.discardChanceOnAirExposure)) {
++            return true;
++        }
++        for (Direction direction : DIRECTIONS) {
++            neighborScratch.setWithOffset(orePos, direction);
++            if (sectionAccess.getBlockState(neighborScratch).isAir()) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     public static boolean isAdjacentToAir(Function<BlockPos, BlockState> blockGetter, BlockPos pos) {
+         return checkNeighbors(blockGetter, pos, BlockBehaviour.BlockStateBase::isAir);
+     }
+@@ -57,7 +76,7 @@ public abstract class AbstractOreFeature implements Feature {
+     public static boolean checkNeighbors(Function<BlockPos, BlockState> blockGetter, BlockPos pos, Predicate<BlockState> predicate) {
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+ 
+-        for (Direction direction : Direction.values()) {
++        for (Direction direction : DIRECTIONS) {
+             blockpos_mutableblockpos.setWithOffset(pos, direction);
+             if (predicate.test((BlockState) blockGetter.apply(blockpos_mutableblockpos))) {
+                 return true;

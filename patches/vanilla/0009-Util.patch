@@ -1,0 +1,106 @@
+diff --git a/src/main/java/net/minecraft/util/Util.java b/src/main/java/net/minecraft/util/Util.java
+index c3a05be..0a287d4 100644
+--- a/src/main/java/net/minecraft/util/Util.java
++++ b/src/main/java/net/minecraft/util/Util.java
+@@ -183,8 +183,9 @@ public class Util {
+         return Collectors.toCollection(Lists::newArrayList);
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T extends Comparable<T>> String getPropertyName(Property<T> key, Object value) {
+-        return key.getName((Comparable) value);
++        return key.getName((T) value);
+     }
+ 
+     public static String makeDescriptionId(String prefix, @Nullable Identifier location) {
+@@ -234,6 +235,7 @@ public class Util {
+         } else {
+             AtomicInteger atomicinteger = new AtomicInteger(1);
+ 
++            // PillowMC: cap maximumPoolSize == parallelism so blocking IO .join() calls never spawn 100+ runaway ForkJoinPool compensator threads
+             executorservice = new ForkJoinPool(i, (forkjoinpool) -> {
+                 final String s1 = "Worker-" + name + "-" + atomicinteger.getAndIncrement();
+                 ForkJoinWorkerThread forkjoinworkerthread = new ForkJoinWorkerThread(forkjoinpool) {
+@@ -255,7 +257,7 @@ public class Util {
+ 
+                 forkjoinworkerthread.setName(s1);
+                 return forkjoinworkerthread;
+-            }, Util::onThreadException, true);
++            }, Util::onThreadException, true, i, i, 0, (pool) -> true, 60L, TimeUnit.SECONDS);
+         }
+ 
+         return new TracingExecutor(executorservice);
+@@ -418,8 +420,9 @@ public class Util {
+         };
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T> Predicate<T> allOf(Predicate<? super T> condition) {
+-        return condition;
++        return (Predicate<T>) condition;
+     }
+ 
+     public static <T> Predicate<T> allOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
+@@ -498,8 +501,9 @@ public class Util {
+         };
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T> Predicate<T> anyOf(Predicate<? super T> condition1) {
+-        return condition1;
++        return (Predicate<T>) condition1;
+     }
+ 
+     public static <T> Predicate<T> anyOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
+@@ -694,7 +698,7 @@ public class Util {
+     public static <K extends Enum<K>, V> Map<K, V> makeEnumMap(Class<K> keyType, Function<K, V> function) {
+         EnumMap<K, V> enummap = new EnumMap(keyType);
+ 
+-        for (K k0 : (Enum[]) keyType.getEnumConstants()) {
++        for (K k0 : keyType.getEnumConstants()) {
+             enummap.put(k0, function.apply(k0));
+         }
+ 
+@@ -756,11 +760,12 @@ public class Util {
+         CompletableFuture<?>[] acompletablefuture = new CompletableFuture[futures.size()];
+ 
+         for (int i = 0; i < futures.size(); ++i) {
+-            acompletablefuture[i] = ((CompletableFuture) futures.get(i)).whenComplete((object, throwable) -> {
++            final int idx = i;
++            acompletablefuture[i] = futures.get(i).whenComplete((object, throwable) -> {
+                 if (throwable != null) {
+                     failureHandler.accept(throwable);
+                 } else {
+-                    objectarraylist.set(i, object);
++                    objectarraylist.set(idx, object);
+                 }
+ 
+             });
+@@ -1265,15 +1270,15 @@ public class Util {
+     }
+ 
+     public static <T> List<T> copyAndAdd(List<T> list, T element) {
+-        return ImmutableList.builderWithExpectedSize(list.size() + 1).addAll(list).add(element).build();
++        return ImmutableList.<T>builderWithExpectedSize(list.size() + 1).addAll(list).add(element).build();
+     }
+ 
+     public static <T> List<T> copyAndAdd(List<T> list, T... elements) {
+-        return ImmutableList.builderWithExpectedSize(list.size() + elements.length).addAll(list).add(elements).build();
++        return ImmutableList.<T>builderWithExpectedSize(list.size() + elements.length).addAll(list).add(elements).build();
+     }
+ 
+     public static <T> List<T> copyAndAdd(T element, List<T> list) {
+-        return ImmutableList.builderWithExpectedSize(list.size() + 1).add(element).addAll(list).build();
++        return ImmutableList.<T>builderWithExpectedSize(list.size() + 1).add(element).addAll(list).build();
+     }
+ 
+     public static <T> List<T> join(Collection<T> first, Collection<T> second) {
+@@ -1301,7 +1306,7 @@ public class Util {
+     }
+ 
+     public static <K, V> Map<K, V> copyAndPut(Map<K, V> map, K key, V value) {
+-        return ImmutableMap.builderWithExpectedSize(map.size() + 1).putAll(map).put(key, value).buildKeepingLast();
++        return ImmutableMap.<K, V>builderWithExpectedSize(map.size() + 1).putAll(map).put(key, value).buildKeepingLast();
+     }
+ 
+     public static enum OS {

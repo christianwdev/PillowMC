@@ -1,0 +1,84 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
+index 4d1ff11..39a6800 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
++++ b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
+@@ -46,18 +46,31 @@ public class LevelLightEngine implements LightEventListener {
+         return this.skyEngine != null && this.skyEngine.hasLightWork() ? true : this.blockEngine != null && this.blockEngine.hasLightWork();
+     }
+ 
++    private static final boolean PARALLEL_LIGHT_LAYERS = net.minecraft.util.Util.maxAllowedExecutorThreads() >= 4;
++
+     @Override
+     public int runLightUpdates() {
+-        int i = 0;
++        boolean hasBlock = this.blockEngine != null && this.blockEngine.hasLightWork();
++        boolean hasSky = this.skyEngine != null && this.skyEngine.hasLightWork();
++
++        if (PARALLEL_LIGHT_LAYERS && hasBlock && hasSky) {
++            // Fork optimization: BlockLight and SkyLight storages are completely disjoint; run propagation in parallel!
++            java.util.concurrent.CompletableFuture<Integer> blockFuture = java.util.concurrent.CompletableFuture.supplyAsync(
++                    this.blockEngine::runLightWorkOnly, net.minecraft.util.Util.backgroundExecutor().forName("blockLight"));
++            int skyOps = this.skyEngine.runLightWorkOnly();
++            int blockOps = blockFuture.join();
++            this.blockEngine.swapSectionMapOnly();
++            this.skyEngine.swapSectionMapOnly();
++            return blockOps + skyOps;
++        }
+ 
+-        if (this.blockEngine != null) {
++        int i = 0;
++        if (hasBlock) {
+             i += this.blockEngine.runLightUpdates();
+         }
+-
+-        if (this.skyEngine != null) {
++        if (hasSky) {
+             i += this.skyEngine.runLightUpdates();
+         }
+-
+         return i;
+     }
+ 
+@@ -169,4 +182,42 @@ public class LevelLightEngine implements LightEventListener {
+     public int getMaxLightSection() {
+         return this.getMinLightSection() + this.getLightSectionCount();
+     }
++
++    public boolean hasSkyLight() {
++        return this.skyEngine != null;
++    }
++
++    public boolean hasBlockLight() {
++        return this.blockEngine != null;
++    }
++
++    // PillowMC: O(1) installation of parallel-computed chunk DataLayers (skips all light propagation on the single light thread)
++    protected void installPrecomputedChunkLight(ChunkPos pos, DataLayer @Nullable [] skyLayers, DataLayer @Nullable [] blockLayers, int minLightSec) {
++        final int cx = pos.x();
++        final int cz = pos.z();
++        final long zeroNode = SectionPos.getZeroNode(cx, cz);
++
++        if (this.skyEngine != null && skyLayers != null) {
++            this.skyEngine.storage.setLightEnabled(zeroNode, true);
++            for (int i = 0; i < skyLayers.length; ++i) {
++                DataLayer dl = skyLayers[i];
++                if (dl != null) {
++                    this.skyEngine.storage.installPrecomputedSection(SectionPos.asLong(cx, minLightSec + i, cz), dl);
++                }
++            }
++        }
++        if (this.blockEngine != null && blockLayers != null) {
++            this.blockEngine.storage.setLightEnabled(zeroNode, true);
++            for (int i = 0; i < blockLayers.length; ++i) {
++                DataLayer dl = blockLayers[i];
++                if (dl != null) {
++                    long secKey = SectionPos.asLong(cx, minLightSec + i, cz);
++                    DataLayer existing = this.blockEngine.storage.getDataLayer(secKey, true);
++                    if (existing != null && (!dl.isEmpty() || !existing.isEmpty())) {
++                        this.blockEngine.storage.installPrecomputedSection(secKey, dl);
++                    }
++                }
++            }
++        }
++    }
+ }

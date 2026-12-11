@@ -1,0 +1,81 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/condition/YCondition.java b/src/main/java/net/minecraft/world/level/levelgen/material/condition/YCondition.java
+index 4694e31..5916d25 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/condition/YCondition.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/condition/YCondition.java
+@@ -20,15 +20,68 @@ public record YCondition(VerticalAnchor anchor, int surfaceDepthMultiplier, bool
+ 
+     @Override
+     public ConditionEvaluator compile(MaterialRuleContext ruleContext) {
+-        return new MaterialRuleContext.LazyYCondition(ruleContext) {
+-            {
+-                Objects.requireNonNull(YCondition.this);
++        final int anchorY = ruleContext.resolveAnchorY(this.anchor);
++        final int mult = this.surfaceDepthMultiplier;
++        final boolean addStone = this.addStoneDepth;
++        if (mult == 0) {
++            if (addStone) {
++                return () -> ruleContext.blockY() + ruleContext.stoneDepthAbove() >= anchorY;
+             }
++            return new SimpleYEval(ruleContext, anchorY);
++        }
++        if (addStone) {
++            return () -> ruleContext.blockY() + ruleContext.stoneDepthAbove() >= anchorY + ruleContext.surfaceDepth() * mult;
++        }
++        return () -> ruleContext.blockY() >= anchorY + ruleContext.surfaceDepth() * mult;
++    }
+ 
+-            @Override
+-            protected boolean compute() {
+-                return this.context.blockY() + (YCondition.this.addStoneDepth ? this.context.stoneDepthAbove() : 0) >= this.context.resolveAnchorY(YCondition.this.anchor) + this.context.surfaceDepth() * YCondition.this.surfaceDepthMultiplier;
+-            }
+-        };
++    public static final class SimpleYEval implements ConditionEvaluator {
++        private final MaterialRuleContext ruleContext;
++        public final int anchorY;
++
++        SimpleYEval(MaterialRuleContext ruleContext, int anchorY) {
++            this.ruleContext = ruleContext;
++            this.anchorY = anchorY;
++        }
++
++        @Override
++        public boolean test() {
++            return this.ruleContext.blockY() >= this.anchorY;
++        }
++
++        @Override
++        public int minActiveY() {
++            return this.anchorY;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
++    }
++
++    public static final class BelowYEval implements ConditionEvaluator {
++        private final MaterialRuleContext ruleContext;
++        public final int anchorY;
++
++        public BelowYEval(MaterialRuleContext ruleContext, int anchorY) {
++            this.ruleContext = ruleContext;
++            this.anchorY = anchorY;
++        }
++
++        @Override
++        public boolean test() {
++            return this.ruleContext.blockY() < this.anchorY;
++        }
++
++        @Override
++        public int maxActiveY() {
++            return this.anchorY - 1;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
+     }
+ }

@@ -1,0 +1,216 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java b/src/main/java/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java
+index 8e7aade..693bf96 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/rule/SequenceRule.java
+@@ -19,26 +19,199 @@ public record SequenceRule(List<MaterialRule> sequence) implements MaterialRule
+ 
+     @Override
+     public RuleEvaluator compile(MaterialRuleContext context) {
+-        if (this.sequence.size() == 1) {
+-            return ((MaterialRule) this.sequence.getFirst()).compile(context);
+-        } else {
+-            RuleEvaluator[] aruleevaluator = new RuleEvaluator[this.sequence.size()];
++        java.util.ArrayList<RuleEvaluator> flat = new java.util.ArrayList<>(this.sequence.size());
++        collectFlattened(this.sequence, context, flat);
++        int size = flat.size();
++        if (size == 0) {
++            return RuleEvaluator.NEVER;
++        }
++        if (size == 1) {
++            return flat.get(0);
++        }
++        final RuleEvaluator[] aruleevaluator = flat.toArray(new RuleEvaluator[size]);
++        return new FlatSequenceEvaluator(aruleevaluator);
++    }
+ 
+-            for (int i = 0; i < aruleevaluator.length; ++i) {
+-                aruleevaluator[i] = ((MaterialRule) this.sequence.get(i)).compile(context);
++    private static boolean collectFlattened(List<MaterialRule> rules, MaterialRuleContext context, java.util.ArrayList<RuleEvaluator> out) {
++        for (int i = 0, len = rules.size(); i < len; ++i) {
++            MaterialRule rule = rules.get(i);
++            if (rule instanceof SequenceRule nested) {
++                if (collectFlattened(nested.sequence(), context, out)) {
++                    return true;
++                }
++            } else {
++                RuleEvaluator eval = rule.compile(context);
++                if (eval == RuleEvaluator.NEVER) {
++                    continue;
++                }
++                if (eval instanceof FlatSequenceEvaluator nestedEval) {
++                    for (RuleEvaluator sub : nestedEval.evaluators) {
++                        out.add(sub);
++                        if (sub instanceof BlockRule) {
++                            return true;
++                        }
++                    }
++                } else {
++                    out.add(eval);
++                    if (eval instanceof BlockRule) {
++                        return true;
++                    }
++                }
+             }
++        }
++        return false;
++    }
++
++    private static final class FlatSequenceEvaluator implements RuleEvaluator {
++        final RuleEvaluator[] evaluators;
++        private final int[] minYs;
++        private final int[] maxYs;
++        private final int overallMinY;
++        private final int overallMaxY;
++        private final boolean allAboveSurf;
++        private final boolean anyUsesDepth;
++        private final int maxSubSurfY;
++        private final boolean subSurfUsesDepth;
++        private final RuleEvaluator subSurfEval;
+ 
+-            return (j, k, l) -> {
+-                for (RuleEvaluator ruleevaluator : aruleevaluator) {
+-                    BlockState blockstate = ruleevaluator.tryApply(j, k, l);
++        FlatSequenceEvaluator(RuleEvaluator[] evaluators) {
++            this(evaluators, true);
++        }
+ 
+-                    if (blockstate != null) {
+-                        return blockstate;
++        private FlatSequenceEvaluator(RuleEvaluator[] evaluators, boolean buildSubSurface) {
++            this.evaluators = evaluators;
++            int len = evaluators.length;
++            this.minYs = new int[len];
++            this.maxYs = new int[len];
++            int minY = Integer.MAX_VALUE;
++            int maxY = Integer.MIN_VALUE;
++            boolean above = true;
++            boolean depth = false;
++            int maxSub = Integer.MIN_VALUE;
++            boolean subDepth = false;
++            int subCount = 0;
++
++            for (int i = 0; i < len; ++i) {
++                RuleEvaluator e = evaluators[i];
++                int lo = e.minActiveY();
++                int hi = e.maxActiveY();
++                this.minYs[i] = lo;
++                this.maxYs[i] = hi;
++                if (lo < minY) minY = lo;
++                if (hi > maxY) maxY = hi;
++                if (!e.requiresAbovePreliminarySurface()) {
++                    above = false;
++                    ++subCount;
++                    int sHi = e.maxSubSurfaceY();
++                    if (sHi > maxSub) maxSub = sHi;
++                    if (e.subSurfaceUsesDepthOrWater()) subDepth = true;
++                }
++                if (e.usesDepthOrWater()) depth = true;
++            }
++
++            this.overallMinY = minY;
++            this.overallMaxY = maxY;
++            this.allAboveSurf = above;
++            this.anyUsesDepth = depth;
++            this.maxSubSurfY = maxSub;
++            this.subSurfUsesDepth = subDepth;
++
++            if (!buildSubSurface || subCount == len) {
++                this.subSurfEval = this;
++            } else if (subCount == 0) {
++                this.subSurfEval = RuleEvaluator.NEVER;
++            } else if (subCount == 1) {
++                RuleEvaluator single = RuleEvaluator.NEVER;
++                for (int i = 0; i < len; ++i) {
++                    if (!evaluators[i].requiresAbovePreliminarySurface()) {
++                        single = evaluators[i].subSurfaceEvaluator();
++                        break;
+                     }
+                 }
++                this.subSurfEval = single;
++            } else {
++                RuleEvaluator[] subs = new RuleEvaluator[subCount];
++                int idx = 0;
++                for (int i = 0; i < len; ++i) {
++                    if (!evaluators[i].requiresAbovePreliminarySurface()) {
++                        subs[idx++] = evaluators[i].subSurfaceEvaluator();
++                    }
++                }
++                this.subSurfEval = new FlatSequenceEvaluator(subs, false);
++            }
++        }
+ 
++        @Override
++        public BlockState tryApply(int j, int k, int l) {
++            if (k < this.overallMinY || k > this.overallMaxY) {
+                 return null;
+-            };
++            }
++            final RuleEvaluator[] arr = this.evaluators;
++            final int[] lo = this.minYs;
++            final int[] hi = this.maxYs;
++            for (int i = 0, len = arr.length; i < len; ++i) {
++                if (k < lo[i] || k > hi[i]) {
++                    continue;
++                }
++                BlockState blockstate = arr[i].tryApply(j, k, l);
++                if (blockstate != null) {
++                    return blockstate;
++                }
++            }
++            return null;
++        }
++
++        @Override
++        public int minActiveY() {
++            return this.overallMinY;
++        }
++
++        @Override
++        public int maxActiveY() {
++            return this.overallMaxY;
++        }
++
++        @Override
++        public boolean requiresAbovePreliminarySurface() {
++            return this.allAboveSurf;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return this.anyUsesDepth;
++        }
++
++        @Override
++        public int maxSubSurfaceY() {
++            return this.maxSubSurfY;
++        }
++
++        @Override
++        public boolean subSurfaceUsesDepthOrWater() {
++            return this.subSurfUsesDepth;
++        }
++
++        @Override
++        public RuleEvaluator subSurfaceEvaluator() {
++            return this.subSurfEval;
++        }
++
++        @Override
++        public BlockState constantStateForYRange(int minY, int maxY) {
++            final RuleEvaluator[] arr = this.evaluators;
++            final int[] lo = this.minYs;
++            final int[] hi = this.maxYs;
++            for (int i = 0, len = arr.length; i < len; ++i) {
++                if (hi[i] < minY || lo[i] > maxY) {
++                    continue;
++                }
++                BlockState c = arr[i].constantStateForYRange(minY, maxY);
++                if (c != null) {
++                    return c;
++                }
++                return null;
++            }
++            return null;
+         }
+     }
+ }
