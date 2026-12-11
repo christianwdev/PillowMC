@@ -40,7 +40,24 @@ All worldgen benchmarks generate **100% fresh Overworld chunks** (`preloaded=0`,
 | **PillowMC v0.6** *(measured here)* | **i5-12600K (10C/16T) · Windows** | **`179.7 c/s`** *(`r=32` warm, pk `184.2`; `169.1` cold)* | **`1,142.5–1,187.1 c/s`** *(`r=64`, 16T; `723.7 c/s` live `/pillow pregen` to `.mca`)* | **Beats Paper 32T Linux by +43–49% & Paper/C2ME 1T by `2.0–2.2×` on 10C Windows**; extrapolates to `~2,900–3,300+ c/s` on 24C/32T |
 | Calcite 26.3 *(Calx, Calcite chart)* | i9-13900K (24C/32T) · Linux | `484.9 c/s` | `3,824.4 c/s` *(32T)* | From-scratch Calx native engine (no Bukkit/Spigot JVM runtime) |
 
-### Same-Hardware Head-to-Head vs. Calcite 26.3 (Core Ultra 9 185H · 16C/22T · Seed `114862964781274189`)
+### Same-Hardware Head-to-Head vs. Calcite 26.3 (`nightly-26.3`, Seed `114862964781274189`)
+
+#### 1. Intel Core i5-12600K (6P+4E = 10C/16T · PillowMC v0.6 vs. Calcite `nightly-26.3`)
+
+Measured on both **Native Windows 11** and **WSL2 Docker Linux (`Ubuntu 24.04`, `--tmpfs /work`)** using [benchmarks/docker/](benchmarks/docker/) (`3`-pass medians; Stock `1` pass; results saved in [linux_tmpfs_i5_12600k_v06.json](benchmarks/results/linux_tmpfs_i5_12600k_v06.json)):
+
+| Environment & Workload | Stock Spigot 26.3 | PillowMC v0.6 (`/pillow pregen`, disk) | PillowMC v0.6 (`ChunkBench`) | Calcite 26.3 (`pregen`, disk) | PillowMC vs. Calcite |
+|---|---:|---:|---:|---:|---|
+| **Windows Native · All-T** (`r=64`, ~16.4k–16.6k ch) | `255.7 c/s` | **`723.7 c/s`** *(NTFS `.mca`)* | **`1,156.3 c/s`** *(pk `1,187.1`, `8.46 ms/ch` Java CPU)* | `1,324.3 c/s` *(pk `1,354.2`, `9.36 ms/ch`)* | **`87.3%`** (`ChunkBench`, **-9.6% Java CPU/ch**) · `54.6%` (NTFS pregen) |
+| **Windows Native · 1T Warm** (`r=32`, ~4.1k–4.2k ch) | `61.9 c/s` | — | **`179.7 c/s`** *(pk `184.2`, `1.01×` CPU, **`5.61 ms/ch`**)* | `230.3 c/s` *(`1.56×` CPU, `6.76 ms/ch`)* | **`78.0%` wall** · **-17.0% Java CPU/ch** (`1.01×` vs `1.56×` threads) |
+| **WSL2 Docker (`tmpfs`) · All-T** (`r=64`, ~16.4k–16.6k ch) | — | **`910.2 c/s`** *(pk **`921.0`**, `3G` heap, `3.7 GB` RSS)* | — *(WSL2 6 GB VM cap)* | `1,200.3 c/s` *(pk `1,222.0`, `2.5 GB` RSS)* | **`75.8%` on 1:1 disk-saving pregen** (`~6.6×` Chunky) |
+| **WSL2 Docker (`tmpfs`) · All-T** (`r=32`, ~4.1k–4.2k ch) | `201.9 c/s` (`27.89 ms/ch`) | **`600.0 c/s`** *(pk `655.9`)* | **`871.1 c/s`** *(pk **`914.1`**, `12.08 ms/ch`)* | `1,138.4 c/s` (`10.19 ms/ch`) | **`76.5%`** (pk `80.3%`, **`4.32×` Stock**) |
+| **WSL2 Docker (`tmpfs`) · Strict 1-Core** (`cpuset=0`, `r=32`) | `52.0 c/s` (`16.95 ms/ch`) | **`83.4 c/s`** *(`1.00×` CPU, `11.99 ms/ch`)* | **`113.8 c/s`** *(pk **`115.1`**, **`6.10 ms/ch`** Java CPU)* | `139.4 c/s` *(`1.00×` CPU, `7.17 ms/ch`)* | **`81.6%` wall** (**`2.19×` Stock** · **-14.9% Java CPU/ch**) |
+| **WSL2 Docker (`tmpfs`) · Unpinned 1-Worker** (`r=32`) | — | **`136.0 c/s`** *(`1.48×` CPU, `10.88 ms/ch`)* | **`180.8 c/s`** *(pk **`183.1`**, `1.05×` CPU, **`5.80 ms/ch`**)* | `241.2 c/s` *(`1.63×` CPU, `6.77 ms/ch`)* | **`75.0%` wall** · **-14.3% Java CPU/ch** (`1.05×` vs `1.63×` threads) |
+
+> *Why Calcite's `--threads 1` wall speed exceeds strict 1-core (`241.2` vs `139.4 c/s`): Calcite runs async lighting & I/O on additional threads (`1.63×` CPU utilization in `--threads 1` mode), whereas PillowMC's `ChunkBench` runs at `1.01–1.05×` Java CPU. Under strict single-core pinning (`--cpuset-cpus=0`), v0.6's spin fix + warm-up doubled PillowMC's single-core wall speed (`57.2` → **`113.8 c/s`**, `81.6%` of Calcite) with **14.9% lower per-chunk Java CPU (`6.10` vs `7.17 ms/ch`)** — the remaining wall gap on 1 core is native C2 JIT & G1GC CPU sharing the single core.*
+
+#### 2. Intel Core Ultra 9 185H (16C/22T · Earlier v0.5 Baseline)
 
 Direct same-machine, same-seed, same-MC-version (`26.3`) comparison against Calcite `nightly-26.3` (`65da8b7`) on both **Native Windows 11** and **WSL2 Docker Linux (`Ubuntu 24.04`, `--tmpfs /work`)** using [benchmarks/docker/](benchmarks/docker/) (3-pass medians, Stock 1 pass):
 

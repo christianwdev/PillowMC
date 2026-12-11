@@ -60,10 +60,14 @@ function Invoke-Bench {
         "pillowmc-bench:26.3"
     ) + $ArgsList
 
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $output = & docker @dockerArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $dockerExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($dockerExit -ne 0) {
         $output | ForEach-Object { Write-Host $_ }
-        throw "Benchmark failed for $Group pass $Pass (exit $LASTEXITCODE)"
+        throw "Benchmark failed for $Group pass $Pass (exit $dockerExit)"
     }
     $jsonLine = ($output | ForEach-Object { $_.ToString() } | Where-Object { $_ -like "BENCH_JSON:*" } | Select-Object -Last 1)
     if (-not $jsonLine) {
@@ -83,7 +87,7 @@ function Invoke-Bench {
 # 1. All-Threads (r=64 chunks / 1024 blocks)
 for ($p = 1; $p -le $Passes; $p++) {
     Invoke-Bench -Group "allT_calcite"       -Pass $p -CpuSet $allCpuSet -MemLimit "12g" -TmpfsSize "3g" -ArgsList @("--target", "calcite",       "--threads", "$AllThreads", "--radius-chunks", "64", "--warmup-chunks", "32")
-    Invoke-Bench -Group "allT_pillow_pregen" -Pass $p -CpuSet $allCpuSet -MemLimit "12g" -TmpfsSize "3g" -ArgsList @("--target", "pillow-pregen", "--threads", "0",           "--radius-chunks", "64", "--warmup-chunks", "32", "--heap-gb", "8")
+    Invoke-Bench -Group "allT_pillow_pregen" -Pass $p -CpuSet $allCpuSet -MemLimit "12g" -TmpfsSize "3g" -ArgsList @("--target", "pillow-pregen", "--threads", "0",           "--radius-chunks", "64", "--warmup-chunks", "32", "--heap-gb", "6")
     Invoke-Bench -Group "allT_pillow_cb"     -Pass $p -CpuSet $allCpuSet -MemLimit "12g" -TmpfsSize "1g" -ArgsList @("--target", "pillow-cb",     "--threads", "0",           "--radius-chunks", "64", "--warmup-chunks", "32", "--heap-gb", "8")
 }
 Invoke-Bench -Group "allT_stock_cb" -Pass 1 -CpuSet $allCpuSet -MemLimit "12g" -TmpfsSize "1g" -ArgsList @("--target", "stock-cb", "--threads", "0", "--radius-chunks", "64", "--warmup-chunks", "32", "--heap-gb", "8")
