@@ -1,0 +1,85 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/LinearPalette.java b/src/main/java/net/minecraft/world/level/chunk/LinearPalette.java
+index dbcd64d..57bd0e4 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/LinearPalette.java
++++ b/src/main/java/net/minecraft/world/level/chunk/LinearPalette.java
+@@ -12,6 +12,8 @@ public class LinearPalette<T> implements Palette<T> {
+     private final T[] values;
+     private final int bits;
+     private int size;
++    private T lastValue;
++    private int lastId = -1;
+ 
+     private LinearPalette(int bits, List<T> paletteEntries) {
+         this.values = (T[]) (new Object[1 << bits]);
+@@ -35,20 +37,44 @@ public class LinearPalette<T> implements Palette<T> {
+         return new LinearPalette<A>(bits, paletteEntries);
+     }
+ 
++    // PillowMC: direct backing array for zero-dispatch PalettedContainer.get fast path
++    T[] rawValues() {
++        return this.values;
++    }
++
+     @Override
+     public int idFor(T value, PaletteResize<T> resizeHandler) {
+-        for (int i = 0; i < this.size; ++i) {
+-            if (this.values[i] == value) {
+-                return i;
++        if (value == this.lastValue && this.lastId >= 0) {
++            return this.lastId;
++        }
++        final T[] vals = this.values;
++        final int sz = this.size;
++        if (sz > 0) {
++            if (vals[0] == value) { this.lastValue = value; this.lastId = 0; return 0; }
++            if (sz > 1) {
++                if (vals[1] == value) { this.lastValue = value; this.lastId = 1; return 1; }
++                if (sz > 2) {
++                    if (vals[2] == value) { this.lastValue = value; this.lastId = 2; return 2; }
++                    if (sz > 3) {
++                        if (vals[3] == value) { this.lastValue = value; this.lastId = 3; return 3; }
++                        for (int i = 4; i < sz; ++i) {
++                            if (vals[i] == value) {
++                                this.lastValue = value;
++                                this.lastId = i;
++                                return i;
++                            }
++                        }
++                    }
++                }
+             }
+         }
+ 
+-        int j = this.size;
+-
+-        if (j < this.values.length) {
+-            this.values[j] = value;
+-            ++this.size;
+-            return j;
++        if (sz < vals.length) {
++            vals[sz] = value;
++            this.size = sz + 1;
++            this.lastValue = value;
++            this.lastId = sz;
++            return sz;
+         } else {
+             return resizeHandler.onResize(this.bits + 1, value);
+         }
+@@ -68,7 +94,7 @@ public class LinearPalette<T> implements Palette<T> {
+     @Override
+     public T valueFor(int index) {
+         if (index >= 0 && index < this.size) {
+-            return (T) this.values[index];
++            return this.values[index];
+         } else {
+             throw new MissingPaletteEntryException(index);
+         }
+@@ -76,6 +102,8 @@ public class LinearPalette<T> implements Palette<T> {
+ 
+     @Override
+     public void read(FriendlyByteBuf buffer, IdMap<T> globalMap) {
++        this.lastValue = null;
++        this.lastId = -1;
+         this.size = buffer.readVarInt();
+ 
+         for (int i = 0; i < this.size; ++i) {

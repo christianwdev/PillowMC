@@ -1,0 +1,235 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
+index f57d3e9..94e6ed6 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
++++ b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
+@@ -11,6 +11,7 @@ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.DataLayer;
++import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.chunk.LightChunk;
+ import net.minecraft.world.level.chunk.LightChunkGetter;
+ import net.minecraft.world.phys.shapes.Shapes;
+@@ -29,9 +30,26 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+     private final LongOpenHashSet blockNodesToCheck = new LongOpenHashSet(512, 0.5F);
+     private final LongArrayFIFOQueue decreaseQueue = new LongArrayFIFOQueue();
+     private final LongArrayFIFOQueue increaseQueue = new LongArrayFIFOQueue();
+-    private static final int CACHE_SIZE = 2;
+-    private final long[] lastChunkPos = new long[2];
+-    private final LightChunk[] lastChunk = new LightChunk[2];
++    private static final int CACHE_SIZE = 4;
++    private final long[] lastChunkPos = new long[CACHE_SIZE];
++    private final LightChunk[] lastChunk = new LightChunk[CACHE_SIZE];
++    protected static final BlockState AIR_STATE = Blocks.AIR.defaultBlockState();
++    protected static final BlockState BEDROCK_STATE = Blocks.BEDROCK.defaultBlockState();
++    // PillowMC: pass already-fetched DataLayer + writable flag from propagateIncreases() straight into propagateIncrease()
++    protected long currentFromSecKey = Long.MAX_VALUE;
++    protected @Nullable DataLayer currentFromLayer = null;
++    protected boolean currentFromLayerWritable = false;
++    // PillowMC: 1-slot section cache across consecutive popped BFS nodes in the same section
++    protected long cachedSecKey = Long.MAX_VALUE;
++    protected @Nullable LightChunk cachedSecChunk = null;
++    protected @Nullable LevelChunkSection cachedSecObj = null;
++    protected @Nullable BlockState cachedSecSingle = null;
++    // PillowMC: optional exact center-chunk horizontal distance pruning for ParallelChunkLighter
++    protected boolean centerPruneEnabled;
++    protected int centerMinX;
++    protected int centerMaxX;
++    protected int centerMinZ;
++    protected int centerMaxZ;
+ 
+     protected LightEngine(LightChunkGetter chunkSource, S storage) {
+         this.chunkSource = chunkSource;
+@@ -87,27 +105,68 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+     protected @Nullable LightChunk getChunk(int chunkX, int chunkZ) {
+         long k = ChunkPos.pack(chunkX, chunkZ);
+ 
+-        for (int l = 0; l < 2; ++l) {
+-            if (k == this.lastChunkPos[l]) {
+-                return this.lastChunk[l];
+-            }
+-        }
++        if (k == this.lastChunkPos[0]) return this.lastChunk[0];
++        if (k == this.lastChunkPos[1]) return this.lastChunk[1];
++        if (k == this.lastChunkPos[2]) return this.lastChunk[2];
++        if (k == this.lastChunkPos[3]) return this.lastChunk[3];
+ 
+         LightChunk lightchunk = this.chunkSource.getChunkForLighting(chunkX, chunkZ);
+ 
+-        for (int i1 = 1; i1 > 0; --i1) {
+-            this.lastChunkPos[i1] = this.lastChunkPos[i1 - 1];
+-            this.lastChunk[i1] = this.lastChunk[i1 - 1];
+-        }
+-
++        this.lastChunkPos[3] = this.lastChunkPos[2];
++        this.lastChunk[3] = this.lastChunk[2];
++        this.lastChunkPos[2] = this.lastChunkPos[1];
++        this.lastChunk[2] = this.lastChunk[1];
++        this.lastChunkPos[1] = this.lastChunkPos[0];
++        this.lastChunk[1] = this.lastChunk[0];
+         this.lastChunkPos[0] = k;
+         this.lastChunk[0] = lightchunk;
+         return lightchunk;
+     }
+ 
++    protected @Nullable LevelChunkSection getChunkSection(@Nullable LightChunk chunk, int secY) {
++        if (chunk instanceof net.minecraft.world.level.chunk.ChunkAccess ca) {
++            int idx = secY - ca.getMinSectionY();
++            LevelChunkSection[] secs = ca.getSections();
++            if (idx >= 0 && idx < secs.length) {
++                return secs[idx];
++            }
++        }
++        return null;
++    }
++
++    protected BlockState getStateDirect(@Nullable LightChunk chunk, @Nullable LevelChunkSection section, int bx, int by, int bz, BlockPos.MutableBlockPos mpos) {
++        if (section != null) {
++            return section.hasOnlyAir() ? AIR_STATE : section.getBlockState(bx & 15, by & 15, bz & 15);
++        }
++        if (chunk == null) {
++            return BEDROCK_STATE;
++        }
++        return chunk.getBlockState(mpos.set(bx, by, bz));
++    }
++
+     private void clearChunkCache() {
+         Arrays.fill(this.lastChunkPos, ChunkPos.INVALID_CHUNK_POS);
+         Arrays.fill(this.lastChunk, (Object) null);
++        this.cachedSecKey = Long.MAX_VALUE;
++        this.cachedSecChunk = null;
++        this.cachedSecObj = null;
++        this.cachedSecSingle = null;
++    }
++
++    void setCenterPruneBounds(int chunkX, int chunkZ) {
++        this.centerPruneEnabled = true;
++        this.centerMinX = chunkX << 4;
++        this.centerMaxX = this.centerMinX + 15;
++        this.centerMinZ = chunkZ << 4;
++        this.centerMaxZ = this.centerMinZ + 15;
++    }
++
++    void clearForReuse() {
++        this.blockNodesToCheck.clear();
++        this.decreaseQueue.clear();
++        this.increaseQueue.clear();
++        this.clearChunkCache();
++        this.storage.clearForReuse();
+     }
+ 
+     @Override
+@@ -135,42 +194,93 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+ 
+     @Override
+     public int runLightUpdates() {
+-        LongIterator longiterator = this.blockNodesToCheck.iterator();
++        int i = this.runLightWorkOnly();
++        this.storage.swapSectionMap();
++        return i;
++    }
+ 
+-        while (longiterator.hasNext()) {
+-            this.checkNode(longiterator.nextLong());
+-        }
++    public int runLightWorkOnly() {
++        if (!this.blockNodesToCheck.isEmpty()) {
++            LongIterator longiterator = this.blockNodesToCheck.iterator();
+ 
+-        this.blockNodesToCheck.clear();
+-        this.blockNodesToCheck.trim(512);
++            while (longiterator.hasNext()) {
++                this.checkNode(longiterator.nextLong());
++            }
++
++            this.blockNodesToCheck.clear();
++            this.blockNodesToCheck.trim(512);
++        }
+         int i = 0;
+ 
+-        i += this.propagateDecreases();
+-        i += this.propagateIncreases();
++        if (!this.decreaseQueue.isEmpty()) {
++            i += this.propagateDecreases();
++        }
++        if (!this.increaseQueue.isEmpty()) {
++            i += this.propagateIncreases();
++        }
+         this.clearChunkCache();
+         this.storage.markNewInconsistencies(this);
+-        this.storage.swapSectionMap();
+         return i;
+     }
+ 
++    public void swapSectionMapOnly() {
++        this.storage.swapSectionMap();
++    }
++
+     private int propagateIncreases() {
+         int i;
++        long prevSecKey = Long.MAX_VALUE;
++        DataLayer prevLayer = null;
++        boolean prevWritable = false;
+ 
+         for (i = 0; !this.increaseQueue.isEmpty(); ++i) {
+             long j = this.increaseQueue.dequeueLong();
+             long k = this.increaseQueue.dequeueLong();
+-            int l = this.storage.getStoredLevel(j);
++            long secKey = SectionPos.blockToSection(j);
++            DataLayer fromLayer;
++            boolean writable;
++            if (secKey == prevSecKey) {
++                fromLayer = prevLayer;
++                writable = prevWritable;
++            } else {
++                fromLayer = this.storage.getDataLayer(secKey, true);
++                prevSecKey = secKey;
++                prevLayer = fromLayer;
++                prevWritable = false;
++                writable = false;
++            }
++            int lx = BlockPos.getX(j) & 15;
++            int ly = BlockPos.getY(j) & 15;
++            int lz = BlockPos.getZ(j) & 15;
++            int l = fromLayer.get(lx, ly, lz);
+             int i1 = LightEngine.QueueEntry.getFromLevel(k);
+ 
+             if (LightEngine.QueueEntry.isIncreaseFromEmission(k) && l < i1) {
+-                this.storage.setStoredLevel(j, i1);
++                if (!writable) {
++                    fromLayer = this.storage.getDataLayerToWrite(secKey);
++                    prevLayer = fromLayer;
++                    prevWritable = true;
++                    writable = true;
++                }
++                fromLayer.set(lx, ly, lz, i1);
++                this.storage.markAffectedFast(secKey, lx, ly, lz, j);
+                 l = i1;
+             }
+ 
+             if (l == i1) {
++                this.currentFromSecKey = secKey;
++                this.currentFromLayer = fromLayer;
++                this.currentFromLayerWritable = writable;
+                 this.propagateIncrease(j, k, l);
++                if (this.currentFromLayerWritable && !writable) {
++                    prevLayer = this.currentFromLayer;
++                    prevWritable = true;
++                }
+             }
+         }
++        this.currentFromSecKey = Long.MAX_VALUE;
++        this.currentFromLayer = null;
++        this.currentFromLayerWritable = false;
+ 
+         return i;
+     }
+@@ -200,7 +310,7 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+ 
+     @Override
+     public boolean hasLightWork() {
+-        return this.storage.hasInconsistencies() || !this.blockNodesToCheck.isEmpty() || !this.decreaseQueue.isEmpty() || !this.increaseQueue.isEmpty();
++        return this.storage.hasInconsistencies() || !this.storage.changedSections.isEmpty() || !this.blockNodesToCheck.isEmpty() || !this.decreaseQueue.isEmpty() || !this.increaseQueue.isEmpty();
+     }
+ 
+     @Override

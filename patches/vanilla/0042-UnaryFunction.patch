@@ -1,0 +1,318 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
+index ce25bab..82bc7a5 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
+@@ -16,47 +16,20 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     @Override
+     public DensitySampler compileSampler(DensityFunction.CompileContext context) {
+         DensitySampler densitysampler = this.input.compileSampler(context);
+-        Object object;
+-
+-        switch (this.type.ordinal()) {
+-            case 0:
+-                object = new UnaryFunction.AbsSampler(densitysampler);
+-                break;
+-            case 1:
+-                object = new UnaryFunction.SquareSampler(densitysampler);
+-                break;
+-            case 2:
+-                object = new UnaryFunction.CubeSampler(densitysampler);
+-                break;
+-            case 3:
+-                object = new UnaryFunction.SqrtSampler(densitysampler);
+-                break;
+-            case 4:
+-                object = new UnaryFunction.LeakyReLUSampler(densitysampler, 0.5F);
+-                break;
+-            case 5:
+-                object = new UnaryFunction.LeakyReLUSampler(densitysampler, 0.25F);
+-                break;
+-            case 6:
+-                object = new UnaryFunction.ReciprocalSampler(densitysampler);
+-                break;
+-            case 7:
+-                object = new UnaryFunction.NegateSampler(densitysampler);
+-                break;
+-            case 8:
+-                object = new UnaryFunction.SqueezeSampler(densitysampler);
+-                break;
+-            case 9:
+-                object = new UnaryFunction.LogSampler(densitysampler);
+-                break;
+-            case 10:
+-                object = new UnaryFunction.SignSampler(densitysampler);
+-                break;
+-            default:
+-                throw new MatchException((String) null, (Throwable) null);
+-        }
+ 
+-        return (DensitySampler) object;
++        return switch (this.type) {
++            case ABS -> new UnaryFunction.AbsSampler(densitysampler);
++            case SQUARE -> new UnaryFunction.SquareSampler(densitysampler);
++            case CUBE -> new UnaryFunction.CubeSampler(densitysampler);
++            case SQRT -> new UnaryFunction.SqrtSampler(densitysampler);
++            case HALF_NEGATIVE -> new UnaryFunction.LeakyReLUSampler(densitysampler, 0.5F);
++            case QUARTER_NEGATIVE -> new UnaryFunction.LeakyReLUSampler(densitysampler, 0.25F);
++            case RECIPROCAL -> new UnaryFunction.ReciprocalSampler(densitysampler);
++            case NEGATE -> new UnaryFunction.NegateSampler(densitysampler);
++            case SQUEEZE -> new UnaryFunction.SqueezeSampler(densitysampler);
++            case LOG -> new UnaryFunction.LogSampler(densitysampler);
++            case SIGN -> new UnaryFunction.SignSampler(densitysampler);
++        };
+     }
+ 
+     @Override
+@@ -74,51 +47,20 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+     @Override
+     public Interval range() {
+         Interval interval = this.input.range();
+-        Interval interval1;
+-
+-        switch (this.type.ordinal()) {
+-            case 0:
+-                interval1 = Interval.abs(interval);
+-                break;
+-            case 1:
+-                interval1 = Interval.square(interval);
+-                break;
+-            case 2:
+-                interval1 = Interval.mapMonotonic(interval, Mth::cube);
+-                break;
+-            case 3:
+-                interval1 = Interval.pow(interval, Interval.ofExact(0.5F));
+-                break;
+-            case 4:
+-                interval1 = Interval.mapMonotonic(interval, (f) -> {
+-                    return UnaryFunction.LeakyReLUSampler.apply(0.5F, f);
+-                });
+-                break;
+-            case 5:
+-                interval1 = Interval.mapMonotonic(interval, (f) -> {
+-                    return UnaryFunction.LeakyReLUSampler.apply(0.25F, f);
+-                });
+-                break;
+-            case 6:
+-                interval1 = Interval.reciprocal(interval);
+-                break;
+-            case 7:
+-                interval1 = Interval.sub(Interval.ofExact(0.0F), interval);
+-                break;
+-            case 8:
+-                interval1 = Interval.mapMonotonic(interval, UnaryFunction.SqueezeSampler::apply);
+-                break;
+-            case 9:
+-                interval1 = Interval.log(interval);
+-                break;
+-            case 10:
+-                interval1 = Interval.sign(interval);
+-                break;
+-            default:
+-                throw new MatchException((String) null, (Throwable) null);
+-        }
+ 
+-        return interval1;
++        return switch (this.type) {
++            case ABS -> Interval.abs(interval);
++            case SQUARE -> Interval.square(interval);
++            case CUBE -> Interval.mapMonotonic(interval, Mth::cube);
++            case SQRT -> Interval.pow(interval, Interval.ofExact(0.5F));
++            case HALF_NEGATIVE -> Interval.mapMonotonic(interval, (f) -> UnaryFunction.LeakyReLUSampler.apply(0.5F, f));
++            case QUARTER_NEGATIVE -> Interval.mapMonotonic(interval, (f) -> UnaryFunction.LeakyReLUSampler.apply(0.25F, f));
++            case RECIPROCAL -> Interval.reciprocal(interval);
++            case NEGATE -> Interval.sub(Interval.ofExact(0.0F), interval);
++            case SQUEEZE -> Interval.mapMonotonic(interval, UnaryFunction.SqueezeSampler::apply);
++            case LOG -> Interval.log(interval);
++            case SIGN -> Interval.sign(interval);
++        };
+     }
+ 
+     @Override
+@@ -147,11 +89,12 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, Math.abs(outputBuffer.get(i)));
++            for (int i = 0; i < len; ++i) {
++                out[i] = Math.abs(out[i]);
+             }
+-
+         }
+ 
+         @Override
+@@ -165,11 +108,13 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, Mth.square(outputBuffer.get(i)));
++            for (int i = 0; i < len; ++i) {
++                float v = out[i];
++                out[i] = v * v;
+             }
+-
+         }
+ 
+         @Override
+@@ -183,11 +128,12 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, Mth.sqrt(outputBuffer.get(i)));
++            for (int i = 0; i < len; ++i) {
++                out[i] = Mth.sqrt(out[i]);
+             }
+-
+         }
+ 
+         @Override
+@@ -201,11 +147,12 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, 1.0F / outputBuffer.get(i));
++            for (int i = 0; i < len; ++i) {
++                out[i] = 1.0F / out[i];
+             }
+-
+         }
+ 
+         @Override
+@@ -219,11 +166,12 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, -outputBuffer.get(i));
++            for (int i = 0; i < len; ++i) {
++                out[i] = -out[i];
+             }
+-
+         }
+ 
+         @Override
+@@ -237,11 +185,13 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, Mth.cube(outputBuffer.get(i)));
++            for (int i = 0; i < len; ++i) {
++                float v = out[i];
++                out[i] = v * v * v;
+             }
+-
+         }
+ 
+         @Override
+@@ -259,11 +209,16 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+-
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, apply(this.negativeFactor, outputBuffer.get(i)));
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++            final float nf = this.negativeFactor;
++
++            for (int i = 0; i < len; ++i) {
++                float v = out[i];
++                if (v <= 0.0F) {
++                    out[i] = v * nf;
++                }
+             }
+-
+         }
+ 
+         @Override
+@@ -283,17 +238,32 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+-
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, apply(outputBuffer.get(i)));
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++
++            for (int i = 0; i < len; ++i) {
++                float f1 = out[i];
++                if (f1 < -1.0F) {
++                    f1 = -1.0F;
++                } else if (f1 > 1.0F) {
++                    f1 = 1.0F;
++                }
++                out[i] = f1 / 2.0F - (f1 * f1 * f1) / 24.0F;
+             }
+-
+         }
+ 
+         @Override
+         public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
+             return apply(this.input.sampleValue(context, blockX, blockY, blockZ));
+         }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
++            if (minBound == Float.NEGATIVE_INFINITY) {
++                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, Float.NEGATIVE_INFINITY);
++            }
++            return volume.maxBlockY();
++        }
+     }
+ 
+     public static record LogSampler(DensitySampler input) implements DensitySampler {
+@@ -301,11 +271,12 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, (float) Math.log((double) outputBuffer.get(i)));
++            for (int i = 0; i < len; ++i) {
++                out[i] = (float) Math.log((double) out[i]);
+             }
+-
+         }
+ 
+         @Override
+@@ -319,11 +290,12 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+ 
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, Math.signum(outputBuffer.get(i)));
++            for (int i = 0; i < len; ++i) {
++                out[i] = Math.signum(out[i]);
+             }
+-
+         }
+ 
+         @Override

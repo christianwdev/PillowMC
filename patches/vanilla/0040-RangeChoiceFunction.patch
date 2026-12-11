@@ -1,0 +1,660 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+index da29cb7..9992b11 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
+@@ -22,43 +22,23 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+     @Override
+     public DensitySampler compileSampler(DensityFunction.CompileContext context) {
+         DensitySampler densitysampler = this.input.compileSampler(context);
+-        DensityFunction densityfunction = this.whenInRange;
++        boolean yOnly = this.input.domainAxes() == DensityFunction.AXIS_Y;
+ 
+-        if (densityfunction instanceof ConstantFunction constantfunction) {
+-            ConstantFunction constantfunction1 = constantfunction;
+-
+-            try {
+-                f = constantfunction1.value();
+-            } catch (Throwable throwable) {
+-                throw new MatchException(throwable.toString(), throwable);
+-            }
+-
+-            float f1 = f;
+-
+-            if (true) {
+-                float f2 = f1;
+-
+-                densityfunction = this.whenOutOfRange;
+-                if (densityfunction instanceof ConstantFunction) {
+-                    ConstantFunction constantfunction2 = (ConstantFunction) densityfunction;
+-
+-                    constantfunction1 = constantfunction2;
+-
+-                    try {
+-                        f3 = constantfunction1.value();
+-                    } catch (Throwable throwable1) {
+-                        throw new MatchException(throwable1.toString(), throwable1);
+-                    }
+-
+-                    f1 = f3;
+-                    if (true) {
+-                        return new RangeChoiceFunction.ConstSampler(densitysampler, this.minInclusive, this.maxExclusive, f2, f1);
+-                    }
+-                }
+-            }
++        if (this.whenInRange instanceof ConstantFunction c1 && this.whenOutOfRange instanceof ConstantFunction c2) {
++            return new RangeChoiceFunction.ConstSampler(densitysampler, this.minInclusive, this.maxExclusive, c1.value(), c2.value());
++        }
++        if (this.whenInRange instanceof ConstantFunction c1) {
++            boolean outIsInput = this.whenOutOfRange.equals(this.input);
++            return new RangeChoiceFunction.ConstInSampler(densitysampler, this.minInclusive, this.maxExclusive, c1.value(), outIsInput ? densitysampler : this.whenOutOfRange.compileSampler(context), yOnly, outIsInput);
++        }
++        if (this.whenOutOfRange instanceof ConstantFunction c2) {
++            return new RangeChoiceFunction.ConstOutSampler(densitysampler, this.minInclusive, this.maxExclusive, this.whenInRange.compileSampler(context), c2.value(), yOnly);
+         }
+ 
+-        return new RangeChoiceFunction.Sampler(densitysampler, this.minInclusive, this.maxExclusive, this.whenInRange.compileSampler(context), this.whenOutOfRange.compileSampler(context));
++        DensitySampler whenInSampler = this.whenInRange.compileSampler(context);
++        boolean inAtMostInput = (this.whenInRange instanceof BinaryFunction bf && bf.type() == BinaryFunction.Type.MIN && (bf.left().equals(this.input) || bf.right().equals(this.input)))
++                || (whenInSampler instanceof BinaryFunction.MinSampler ms && (ms.left().equals(densitysampler) || ms.right().equals(densitysampler)));
++        return new RangeChoiceFunction.Sampler(densitysampler, this.minInclusive, this.maxExclusive, whenInSampler, this.whenOutOfRange.compileSampler(context), inAtMostInput);
+     }
+ 
+     @Override
+@@ -85,28 +65,170 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+         return RangeChoiceFunction.CODEC;
+     }
+ 
+-    private static record Sampler(DensitySampler input, float minInclusive, float maxExclusive, DensitySampler whenInRange, DensitySampler whenOutOfRange) implements DensitySampler {
++    private static record Sampler(DensitySampler input, float minInclusive, float maxExclusive, DensitySampler whenInRange, DensitySampler whenOutOfRange, boolean inBranchAtMostInput) implements DensitySampler {
+ 
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+-            this.whenInRange.sampleVolume(context, outputBuffer, volume);
++            // PillowMC: evaluate input FIRST, skip unused branch completely, or shrink each branch to its active aligned Y sub-volume
++            final float minInc = this.minInclusive;
++            final float maxExc = this.maxExclusive;
++            final int sizeY = volume.sizeY();
++            final int sizeX = volume.sizeX();
++            final int sizeZ = volume.sizeZ();
++            final int columns = sizeX * sizeZ;
++            final float[] out = outputBuffer.rawValues();
++
++            try (ScopedDensityBuffer inputBuf = context.acquireBuffer(volume)) {
++                this.input.sampleVolume(context, inputBuf, volume);
++                final float[] in = inputBuf.rawValues();
++
++                int minInY = sizeY;
++                int maxInY = -1;
++                int minOutY = sizeY;
++                int maxOutY = -1;
++                final int lastY = sizeY - 1;
++
++                for (int c = 0; c < columns; ++c) {
++                    int base = c * sizeY;
++                    for (int y = 0; y < sizeY; ++y) {
++                        float f = in[base + y];
++                        if (f >= minInc && f < maxExc) {
++                            if (y < minInY) minInY = y;
++                            if (y > maxInY) maxInY = y;
++                        } else {
++                            if (y < minOutY) minOutY = y;
++                            if (y > maxOutY) maxOutY = y;
++                        }
++                    }
++                    if (minInY == 0 && maxInY == lastY && minOutY == 0 && maxOutY == lastY) {
++                        break;
++                    }
++                }
+ 
+-            try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(volume)) {
+-                this.input.sampleVolume(context, scopeddensitybuffer, volume);
++                if (maxOutY < 0) {
++                    // 100% in range: skip whenOutOfRange completely
++                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
++                    return;
++                }
++                if (maxInY < 0) {
++                    // 100% out of range: skip whenInRange completely
++                    this.whenOutOfRange.sampleVolume(context, outputBuffer, volume);
++                    return;
++                }
+ 
+-                try (ScopedDensityBuffer scopeddensitybuffer1 = context.acquireBuffer(volume)) {
+-                    this.whenOutOfRange.sampleVolume(context, scopeddensitybuffer1, volume);
++                final int stepY = volume.stepBlockY();
++                final boolean canShrinkY = (stepY == 1 && sizeY > 32) || (stepY > 1 && sizeY > 8);
++                int inY0 = 0;
++                int inSubSizeY = sizeY;
++                boolean shrinkIn = false;
++                if (canShrinkY) {
++                    if (stepY == 1) {
++                        int alignedWorld = (volume.minBlockY() + minInY) & ~15;
++                        inY0 = Math.max(0, alignedWorld - volume.minBlockY());
++                        inSubSizeY = maxInY - inY0 + 1;
++                        shrinkIn = inSubSizeY <= sizeY - 16;
++                    } else {
++                        inY0 = minInY;
++                        inSubSizeY = maxInY - minInY + 1;
++                        shrinkIn = inSubSizeY <= sizeY - 4;
++                    }
++                }
+ 
+-                    for (int i = 0; i < outputBuffer.size(); ++i) {
+-                        float f = scopeddensitybuffer.get(i);
++                int outY0 = 0;
++                int outSubSizeY = sizeY;
++                boolean shrinkOut = false;
++                if (canShrinkY) {
++                    if (stepY == 1) {
++                        int alignedWorld = (volume.minBlockY() + minOutY) & ~15;
++                        outY0 = Math.max(0, alignedWorld - volume.minBlockY());
++                        outSubSizeY = maxOutY - outY0 + 1;
++                        shrinkOut = outSubSizeY <= sizeY - 16;
++                    } else {
++                        outY0 = minOutY;
++                        outSubSizeY = maxOutY - minOutY + 1;
++                        shrinkOut = outSubSizeY <= sizeY - 4;
++                    }
++                }
+ 
+-                        if (f < this.minInclusive || f >= this.maxExclusive) {
+-                            outputBuffer.set(i, scopeddensitybuffer1.get(i));
++                if (!shrinkIn && !shrinkOut) {
++                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
++                    try (ScopedDensityBuffer outBuf = context.acquireBuffer(volume)) {
++                        this.whenOutOfRange.sampleVolume(context, outBuf, volume);
++                        final float[] outVals = outBuf.rawValues();
++                        final int total = outputBuffer.size();
++                        for (int i = 0; i < total; ++i) {
++                            float f = in[i];
++                            if (f < minInc || f >= maxExc) {
++                                out[i] = outVals[i];
++                            }
+                         }
+                     }
++                    return;
++                }
++
++                // Evaluate whenInRange (shrunk or full)
++                if (shrinkIn) {
++                    DensityVolume subInVol = new DensityVolume(sizeX, inSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + inY0 * stepY, volume.minBlockZ(), volume.stepBlockX(), stepY, volume.stepBlockZ());
++                    try (ScopedDensityBuffer subInBuf = context.acquireBuffer(subInVol)) {
++                        this.whenInRange.sampleVolume(context, subInBuf, subInVol);
++                        final float[] inVals = subInBuf.rawValues();
++                        final int pureInEnd = Math.max(0, Math.min(inSubSizeY, minOutY - inY0));
++                        for (int c = 0; c < columns; ++c) {
++                            int colBase = c * sizeY + inY0;
++                            int subBase = c * inSubSizeY;
++                            if (pureInEnd > 0) {
++                                System.arraycopy(inVals, subBase, out, colBase, pureInEnd);
++                            }
++                            for (int dy = pureInEnd; dy < inSubSizeY; ++dy) {
++                                int dstIdx = colBase + dy;
++                                float f = in[dstIdx];
++                                if (f >= minInc && f < maxExc) {
++                                    out[dstIdx] = inVals[subBase + dy];
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
+                 }
+-            }
+ 
++                // Evaluate whenOutOfRange (shrunk or full)
++                if (shrinkOut) {
++                    DensityVolume subOutVol = new DensityVolume(sizeX, outSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + outY0 * stepY, volume.minBlockZ(), volume.stepBlockX(), stepY, volume.stepBlockZ());
++                    try (ScopedDensityBuffer subOutBuf = context.acquireBuffer(subOutVol)) {
++                        this.whenOutOfRange.sampleVolume(context, subOutBuf, subOutVol);
++                        final float[] outVals = subOutBuf.rawValues();
++                        final int ovEnd = Math.max(0, Math.min(outSubSizeY, maxInY - outY0 + 1));
++                        final int pureOutLen = outSubSizeY - ovEnd;
++                        for (int c = 0; c < columns; ++c) {
++                            int colBase = c * sizeY + outY0;
++                            int subBase = c * outSubSizeY;
++                            for (int dy = 0; dy < ovEnd; ++dy) {
++                                int dstIdx = colBase + dy;
++                                float f = in[dstIdx];
++                                if (f < minInc || f >= maxExc) {
++                                    out[dstIdx] = outVals[subBase + dy];
++                                }
++                            }
++                            if (pureOutLen > 0) {
++                                System.arraycopy(outVals, subBase + ovEnd, out, colBase + ovEnd, pureOutLen);
++                            }
++                        }
++                    }
++                } else {
++                    try (ScopedDensityBuffer outBuf = context.acquireBuffer(volume)) {
++                        this.whenOutOfRange.sampleVolume(context, outBuf, volume);
++                        final float[] outVals = outBuf.rawValues();
++                        final int total = outputBuffer.size();
++                        for (int i = 0; i < total; ++i) {
++                            float f = in[i];
++                            if (f < minInc || f >= maxExc) {
++                                out[i] = outVals[i];
++                            }
++                        }
++                    }
++                }
++            }
+         }
+ 
+         @Override
+@@ -115,6 +237,14 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+ 
+             return f >= this.minInclusive && f < this.maxExclusive ? this.whenInRange.sampleValue(context, blockX, blockY, blockZ) : this.whenOutOfRange.sampleValue(context, blockX, blockY, blockZ);
+         }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
++            if (this.inBranchAtMostInput && minBound == Float.NEGATIVE_INFINITY && this.minInclusive <= 0.0F && this.maxExclusive > 0.0F) {
++                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, this.minInclusive);
++            }
++            return volume.maxBlockY();
++        }
+     }
+ 
+     private static record ConstSampler(DensitySampler input, float minInclusive, float maxExclusive, float whenInRange, float whenOutOfRange) implements DensitySampler {
+@@ -126,11 +256,33 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+             this.input.sampleVolume(context, outputBuffer, volume);
+-
+-            for (int i = 0; i < outputBuffer.size(); ++i) {
+-                outputBuffer.set(i, this.choose(outputBuffer.get(i)));
++            final float[] out = outputBuffer.rawValues();
++            final int total = outputBuffer.size();
++            final float minInc = this.minInclusive;
++            final float maxExc = this.maxExclusive;
++            final float inVal = this.whenInRange;
++            final float outVal = this.whenOutOfRange;
++
++            for (int i = 0; i < total; ++i) {
++                float f = out[i];
++                out[i] = f >= minInc && f < maxExc ? inVal : outVal;
+             }
++        }
+ 
++        @Override
++        public float constantValueForVolume(SamplerContext context, DensityVolume volume) {
++            int coarse = this.input.checkRangeCoarse(context, volume, this.minInclusive, this.maxExclusive);
++            if (coarse == 1) {
++                return this.whenInRange;
++            }
++            if (coarse == 2) {
++                return this.whenOutOfRange;
++            }
++            float inConst = this.input.constantValueForVolume(context, volume);
++            if (!Float.isNaN(inConst)) {
++                return this.choose(inConst);
++            }
++            return Float.NaN;
+         }
+ 
+         @Override
+@@ -138,4 +290,363 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+             return this.choose(this.input.sampleValue(context, blockX, blockY, blockZ));
+         }
+     }
++
++    // PillowMC: specialized RangeChoice when whenInRange is constant (NOODLE, ORE_VEIN_MASK, PILLARS)
++    private static record ConstInSampler(DensitySampler input, float minInclusive, float maxExclusive, float whenInRange, DensitySampler whenOutOfRange, boolean inputIsYOnly, boolean outIsInput) implements DensitySampler {
++
++        @Override
++        public float constantValueForVolume(SamplerContext context, DensityVolume volume) {
++            int coarse = this.input.checkRangeCoarse(context, volume, this.minInclusive, this.maxExclusive);
++            if (coarse == 1) {
++                return this.whenInRange;
++            }
++            if (coarse == 2) {
++                return this.outIsInput ? Float.NaN : this.whenOutOfRange.constantValueForVolume(context, volume);
++            }
++            float inConst = this.input.constantValueForVolume(context, volume);
++            if (!Float.isNaN(inConst)) {
++                if (inConst >= this.minInclusive && inConst < this.maxExclusive) {
++                    return this.whenInRange;
++                }
++                return this.outIsInput ? inConst : this.whenOutOfRange.constantValueForVolume(context, volume);
++            }
++            return Float.NaN;
++        }
++
++        @Override
++        public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            final float minInc = this.minInclusive;
++            final float maxExc = this.maxExclusive;
++            final float inConst = this.whenInRange;
++
++            int coarse = this.input.checkRangeCoarse(context, volume, minInc, maxExc);
++            if (coarse == 1) {
++                outputBuffer.fill(inConst);
++                return;
++            }
++            if (coarse == 2) {
++                this.whenOutOfRange.sampleVolume(context, outputBuffer, volume);
++                return;
++            }
++
++            if (this.outIsInput) {
++                this.input.sampleVolume(context, outputBuffer, volume);
++                final float[] out = outputBuffer.rawValues();
++                final int total = outputBuffer.size();
++                for (int i = 0; i < total; ++i) {
++                    float f = out[i];
++                    if (f >= minInc && f < maxExc) {
++                        out[i] = inConst;
++                    }
++                }
++                return;
++            }
++
++            final int sizeY = volume.sizeY();
++            final int sizeX = volume.sizeX();
++            final int sizeZ = volume.sizeZ();
++            final int columns = sizeX * sizeZ;
++            final float[] out = outputBuffer.rawValues();
++
++            try (ScopedDensityBuffer inputBuf = context.acquireBuffer(volume)) {
++                this.input.sampleVolume(context, inputBuf, volume);
++                final float[] in = inputBuf.rawValues();
++
++                int minOutY = sizeY;
++                int maxOutY = -1;
++                boolean anyIn = false;
++                final int lastY = sizeY - 1;
++
++                for (int c = 0; c < columns; ++c) {
++                    int base = c * sizeY;
++                    for (int y = 0; y < sizeY; ++y) {
++                        float f = in[base + y];
++                        if (f >= minInc && f < maxExc) {
++                            anyIn = true;
++                        } else {
++                            if (y < minOutY) minOutY = y;
++                            if (y > maxOutY) maxOutY = y;
++                        }
++                    }
++                    if (anyIn && minOutY == 0 && maxOutY == lastY) {
++                        break;
++                    }
++                }
++
++                if (maxOutY < 0) {
++                    outputBuffer.fill(inConst);
++                    return;
++                }
++                if (!anyIn) {
++                    this.whenOutOfRange.sampleVolume(context, outputBuffer, volume);
++                    return;
++                }
++
++                if (volume.stepBlockY() == 1 && sizeY > 32) {
++                    int alignedWorld = (volume.minBlockY() + minOutY) & ~15;
++                    int outY0 = Math.max(0, alignedWorld - volume.minBlockY());
++                    int outSubSizeY = maxOutY - outY0 + 1;
++                    if (outSubSizeY <= sizeY - 16) {
++                        outputBuffer.fill(inConst);
++                        DensityVolume subOutVol = new DensityVolume(sizeX, outSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + outY0, volume.minBlockZ(), volume.stepBlockX(), 1, volume.stepBlockZ());
++                        try (ScopedDensityBuffer subOutBuf = context.acquireBuffer(subOutVol)) {
++                            this.whenOutOfRange.sampleVolume(context, subOutBuf, subOutVol);
++                            final float[] outVals = subOutBuf.rawValues();
++                            for (int c = 0; c < columns; ++c) {
++                                int colBase = c * sizeY + outY0;
++                                int subBase = c * outSubSizeY;
++                                for (int dy = 0; dy < outSubSizeY; ++dy) {
++                                    int dstIdx = colBase + dy;
++                                    float f = in[dstIdx];
++                                    if (f < minInc || f >= maxExc) {
++                                        out[dstIdx] = outVals[subBase + dy];
++                                    }
++                                }
++                            }
++                        }
++                        return;
++                    }
++                }
++
++                this.whenOutOfRange.sampleVolume(context, outputBuffer, volume);
++                final int total = outputBuffer.size();
++                for (int i = 0; i < total; ++i) {
++                    float f = in[i];
++                    if (f >= minInc && f < maxExc) {
++                        out[i] = inConst;
++                    }
++                }
++            }
++        }
++
++        @Override
++        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            float f = this.input.sampleValue(context, blockX, blockY, blockZ);
++            return f >= this.minInclusive && f < this.maxExclusive ? this.whenInRange : (this.outIsInput ? f : this.whenOutOfRange.sampleValue(context, blockX, blockY, blockZ));
++        }
++    }
++
++    // PillowMC: specialized RangeChoice when whenOutOfRange is constant (yLimitedInterpolatable, ORE_VEIN_COPPER/IRON)
++    private static record ConstOutSampler(DensitySampler input, float minInclusive, float maxExclusive, DensitySampler whenInRange, float whenOutOfRange, boolean inputIsYOnly) implements DensitySampler {
++
++        @Override
++        public float constantValueForVolume(SamplerContext context, DensityVolume volume) {
++            final float minInc = this.minInclusive;
++            final float maxExc = this.maxExclusive;
++            final float outConst = this.whenOutOfRange;
++
++            if (this.inputIsYOnly) {
++                final int sizeY = volume.sizeY();
++                int minInY = sizeY;
++                int maxInY = -1;
++                int bx = volume.minBlockX();
++                int bz = volume.minBlockZ();
++                for (int y = 0; y < sizeY; ++y) {
++                    float f = this.input.sampleValue(context, bx, volume.blockY(y), bz);
++                    if (f >= minInc && f < maxExc) {
++                        if (y < minInY) minInY = y;
++                        if (y > maxInY) maxInY = y;
++                    }
++                }
++                if (maxInY < 0) {
++                    return outConst;
++                }
++                DensityVolume subVol = (minInY == 0 && maxInY == sizeY - 1)
++                        ? volume
++                        : new DensityVolume(volume.sizeX(), maxInY - minInY + 1, volume.sizeZ(), volume.minBlockX(), volume.blockY(minInY), volume.minBlockZ(), volume.stepBlockX(), volume.stepBlockY(), volume.stepBlockZ());
++                float inC = this.whenInRange.constantValueForVolume(context, subVol);
++                if (!Float.isNaN(inC) && inC == outConst) {
++                    return outConst;
++                }
++                if (minInY == 0 && maxInY == sizeY - 1) {
++                    return inC;
++                }
++                return Float.NaN;
++            }
++
++            int coarse = this.input.checkRangeCoarse(context, volume, minInc, maxExc);
++            if (coarse == 2) {
++                return outConst;
++            }
++            if (coarse == 1) {
++                return this.whenInRange.constantValueForVolume(context, volume);
++            }
++            float inConst = this.input.constantValueForVolume(context, volume);
++            if (!Float.isNaN(inConst)) {
++                if (inConst < minInc || inConst >= maxExc) {
++                    return outConst;
++                }
++                return this.whenInRange.constantValueForVolume(context, volume);
++            }
++            return Float.NaN;
++        }
++
++        @Override
++        public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            final float minInc = this.minInclusive;
++            final float maxExc = this.maxExclusive;
++            final float outConst = this.whenOutOfRange;
++            final int sizeY = volume.sizeY();
++            final int sizeX = volume.sizeX();
++            final int sizeZ = volume.sizeZ();
++            final int columns = sizeX * sizeZ;
++            final float[] out = outputBuffer.rawValues();
++
++            if (this.inputIsYOnly) {
++                int minInY = sizeY;
++                int maxInY = -1;
++                boolean allIn = true;
++                int bx = volume.minBlockX();
++                int bz = volume.minBlockZ();
++                boolean[] yInMask = null;
++                for (int y = 0; y < sizeY; ++y) {
++                    float f = this.input.sampleValue(context, bx, volume.blockY(y), bz);
++                    if (f >= minInc && f < maxExc) {
++                        if (y < minInY) minInY = y;
++                        if (y > maxInY) maxInY = y;
++                    } else {
++                        allIn = false;
++                    }
++                }
++                if (maxInY < 0) {
++                    outputBuffer.fill(outConst);
++                    return;
++                }
++                if (allIn) {
++                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
++                    return;
++                }
++                // Check if in-range Y indices are a single contiguous band [minInY..maxInY] (always true for Y!)
++                boolean contiguous = true;
++                for (int y = minInY + 1; y < maxInY; ++y) {
++                    float f = this.input.sampleValue(context, bx, volume.blockY(y), bz);
++                    if (f < minInc || f >= maxExc) {
++                        contiguous = false;
++                        break;
++                    }
++                }
++                int subSizeY = maxInY - minInY + 1;
++                DensityVolume subVol = new DensityVolume(sizeX, subSizeY, sizeZ, volume.minBlockX(), volume.blockY(minInY), volume.minBlockZ(), volume.stepBlockX(), volume.stepBlockY(), volume.stepBlockZ());
++                float inC = this.whenInRange.constantValueForVolume(context, subVol);
++                if (!Float.isNaN(inC) && inC == outConst) {
++                    outputBuffer.fill(outConst);
++                    return;
++                }
++                if (!contiguous) {
++                    yInMask = new boolean[subSizeY];
++                    for (int dy = 0; dy < subSizeY; ++dy) {
++                        float f = this.input.sampleValue(context, bx, volume.blockY(minInY + dy), bz);
++                        yInMask[dy] = f >= minInc && f < maxExc;
++                    }
++                }
++                outputBuffer.fill(outConst);
++                try (ScopedDensityBuffer subBuf = context.acquireBuffer(subVol)) {
++                    this.whenInRange.sampleVolume(context, subBuf, subVol);
++                    final float[] inVals = subBuf.rawValues();
++                    if (contiguous) {
++                        for (int c = 0; c < columns; ++c) {
++                            System.arraycopy(inVals, c * subSizeY, out, c * sizeY + minInY, subSizeY);
++                        }
++                    } else {
++                        for (int c = 0; c < columns; ++c) {
++                            int dstBase = c * sizeY + minInY;
++                            int srcBase = c * subSizeY;
++                            for (int dy = 0; dy < subSizeY; ++dy) {
++                                if (yInMask[dy]) {
++                                    out[dstBase + dy] = inVals[srcBase + dy];
++                                }
++                            }
++                        }
++                    }
++                }
++                return;
++            }
++
++            int coarse = this.input.checkRangeCoarse(context, volume, minInc, maxExc);
++            if (coarse == 2) {
++                outputBuffer.fill(outConst);
++                return;
++            }
++            if (coarse == 1) {
++                this.whenInRange.sampleVolume(context, outputBuffer, volume);
++                return;
++            }
++
++            try (ScopedDensityBuffer inputBuf = context.acquireBuffer(volume)) {
++                this.input.sampleVolume(context, inputBuf, volume);
++                final float[] in = inputBuf.rawValues();
++
++                int minInY = sizeY;
++                int maxInY = -1;
++                boolean anyOut = false;
++                final int lastY = sizeY - 1;
++
++                for (int c = 0; c < columns; ++c) {
++                    int base = c * sizeY;
++                    for (int y = 0; y < sizeY; ++y) {
++                        float f = in[base + y];
++                        if (f >= minInc && f < maxExc) {
++                            if (y < minInY) minInY = y;
++                            if (y > maxInY) maxInY = y;
++                        } else {
++                            anyOut = true;
++                        }
++                    }
++                    if (anyOut && minInY == 0 && maxInY == lastY) {
++                        break;
++                    }
++                }
++
++                if (maxInY < 0) {
++                    outputBuffer.fill(outConst);
++                    return;
++                }
++                if (!anyOut) {
++                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
++                    return;
++                }
++
++                if (volume.stepBlockY() == 1 && sizeY > 32) {
++                    int alignedWorld = (volume.minBlockY() + minInY) & ~15;
++                    int inY0 = Math.max(0, alignedWorld - volume.minBlockY());
++                    int inSubSizeY = maxInY - inY0 + 1;
++                    if (inSubSizeY <= sizeY - 16) {
++                        outputBuffer.fill(outConst);
++                        DensityVolume subInVol = new DensityVolume(sizeX, inSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + inY0, volume.minBlockZ(), volume.stepBlockX(), 1, volume.stepBlockZ());
++                        try (ScopedDensityBuffer subInBuf = context.acquireBuffer(subInVol)) {
++                            this.whenInRange.sampleVolume(context, subInBuf, subInVol);
++                            final float[] inVals = subInBuf.rawValues();
++                            for (int c = 0; c < columns; ++c) {
++                                int colBase = c * sizeY + inY0;
++                                int subBase = c * inSubSizeY;
++                                for (int dy = 0; dy < inSubSizeY; ++dy) {
++                                    int dstIdx = colBase + dy;
++                                    float f = in[dstIdx];
++                                    if (f >= minInc && f < maxExc) {
++                                        out[dstIdx] = inVals[subBase + dy];
++                                    }
++                                }
++                            }
++                        }
++                        return;
++                    }
++                }
++
++                this.whenInRange.sampleVolume(context, outputBuffer, volume);
++                final int total = outputBuffer.size();
++                for (int i = 0; i < total; ++i) {
++                    float f = in[i];
++                    if (f < minInc || f >= maxExc) {
++                        out[i] = outConst;
++                    }
++                }
++            }
++        }
++
++        @Override
++        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            float f = this.input.sampleValue(context, blockX, blockY, blockZ);
++            return f >= this.minInclusive && f < this.maxExclusive ? this.whenInRange.sampleValue(context, blockX, blockY, blockZ) : this.whenOutOfRange;
++        }
++    }
+ }

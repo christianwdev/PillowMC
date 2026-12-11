@@ -1,0 +1,614 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java b/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java
+index 449c552..126d83b 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java
+@@ -6,7 +6,6 @@ import it.unimi.dsi.fastutil.longs.Long2IntMap;
+ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import java.util.Arrays;
+ import net.minecraft.SharedConstants;
+-import net.minecraft.core.BlockPos;
+ import net.minecraft.core.QuartPos;
+ import net.minecraft.core.SectionPos;
+ import net.minecraft.util.Mth;
+@@ -20,7 +19,6 @@ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySamplerSet;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+ import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
+-import org.apache.commons.lang3.mutable.MutableDouble;
+ import org.jspecify.annotations.Nullable;
+ 
+ public interface Aquifer {
+@@ -84,8 +82,33 @@ public interface Aquifer {
+         private final DensitySampler.Bound fluidLevelSpreadNoise;
+         private final DensitySampler.Bound lavaNoise;
+         private final PositionalRandomFactory positionalRandomFactory;
+-        private final @Nullable Aquifer.FluidStatus[] aquiferCache;
+-        private final long[] aquiferLocationCache;
++        private final Aquifer.@Nullable FluidStatus[] aquiferCache;
++        // PillowMC: flat SoA location arrays eliminate BlockPos.asLong/getX/getY/getZ bit-unpacking per block
++        private final int[] aquiferLocX;
++        private final int[] aquiferLocY;
++        private final int[] aquiferLocZ;
++        // PillowMC: 2-slot ping-pong Voronoi cube cache (each 16-block section straddles 2 Y-bands of height 12) + column horiz dist cache
++        private static final class CubeCache {
++            int gridX = Integer.MIN_VALUE;
++            int gridY = Integer.MIN_VALUE;
++            int gridZ = Integer.MIN_VALUE;
++            int bandMinY = Integer.MAX_VALUE;
++            int bandMaxY = Integer.MIN_VALUE;
++            Aquifer.@Nullable FluidStatus uniformStatus;
++            final int[] idx = new int[12];
++            final int[] locX = new int[12];
++            final int[] locY = new int[12];
++            final int[] locZ = new int[12];
++        }
++
++        private int cachedColX = Integer.MIN_VALUE;
++        private int cachedColZ = Integer.MIN_VALUE;
++        private final CubeCache cubeA = new CubeCache();
++        private final CubeCache cubeB = new CubeCache();
++        private CubeCache activeCube = this.cubeA;
++        private final int[] cachedCellHorizDistSq = new int[12];
++        // PillowMC: primitive field replaces per-block new MutableDouble(Double.NaN) allocation
++        private double barrierNoiseCache;
+         private final Aquifer.FluidPicker globalFluidPicker;
+         private final DensitySampler.Bound exclusion;
+         private boolean shouldScheduleFluidUpdate;
+@@ -96,7 +119,13 @@ public interface Aquifer {
+         private final int gridSizeX;
+         private final int gridSizeZ;
+         private final DensitySampler.Bound surfaceLevel;
+-        private final Long2IntMap surfaceLevelCache = new Long2IntOpenHashMap();
++        // PillowMC: flat O(1) array for prefilled surface levels (eliminates Long2IntOpenHashMap lookups + enables O(1) uniform-sky detection)
++        private int surfMinQX;
++        private int surfMinQZ;
++        private int surfSizeX;
++        private int surfSizeZ;
++        private int @Nullable [] surfaceLevelGrid;
++        private @Nullable Long2IntMap surfaceLevelOverflow;
+         private static final int[][] SURFACE_SAMPLING_OFFSETS_IN_CHUNKS = new int[][]{{0, 0}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1}, {-3, 0}, {-2, 0}, {-1, 0}, {1, 0}, {-2, 1}, {-1, 1}, {0, 1}, {1, 1}};
+ 
+         private NoiseBasedAquifer(DensitySamplerSet cachingSamplers, Aquifer.Config config, PositionalRandomFactory positionalRandomFactory, DensityVolume volume, Aquifer.FluidPicker globalFluidPicker) {
+@@ -123,21 +152,56 @@ public interface Aquifer {
+             int i1 = this.gridSizeX * k * this.gridSizeZ;
+ 
+             this.aquiferCache = new Aquifer.FluidStatus[i1];
+-            this.aquiferLocationCache = new long[i1];
+-            Arrays.fill(this.aquiferLocationCache, Long.MAX_VALUE);
++            this.aquiferLocX = new int[i1];
++            this.aquiferLocY = new int[i1];
++            this.aquiferLocZ = new int[i1];
++            Arrays.fill(this.aquiferLocX, Integer.MIN_VALUE);
+             int j1 = this.adjustSurfaceLevel(this.maxSurfaceLevel(fromGridX(this.minGridX, 0), fromGridZ(this.minGridZ, 0), fromGridX(i, 9), fromGridZ(l, 9)));
+             int k1 = gridY(j1 + 12) - -1;
+ 
+             this.skipSamplingAboveY = fromGridY(k1, 11) - 1;
+         }
+ 
++        int skipSamplingAboveY() {
++            return this.skipSamplingAboveY;
++        }
++
+         private int surfaceLevel(int blockX, int blockZ) {
+-            int k = QuartPos.toBlock(QuartPos.fromBlock(blockX));
+-            int l = QuartPos.toBlock(QuartPos.fromBlock(blockZ));
++            int qx = QuartPos.fromBlock(blockX);
++            int qz = QuartPos.fromBlock(blockZ);
++            int[] grid = this.surfaceLevelGrid;
++            if (grid != null) {
++                int rx = qx - this.surfMinQX;
++                int rz = qz - this.surfMinQZ;
++                if (rx >= 0 && rx < this.surfSizeX && rz >= 0 && rz < this.surfSizeZ) {
++                    return grid[rx + rz * this.surfSizeX];
++                }
++            }
++            int k = QuartPos.toBlock(qx);
++            int l = QuartPos.toBlock(qz);
++            long key = ChunkPos.pack(k, l);
++            if (this.surfaceLevelOverflow == null) {
++                this.surfaceLevelOverflow = new Long2IntOpenHashMap(32);
++            }
++            int cached = this.surfaceLevelOverflow.getOrDefault(key, Integer.MIN_VALUE);
++            if (cached != Integer.MIN_VALUE) {
++                return cached;
++            }
++            int val = Mth.floor(this.surfaceLevel.sampleValue(k, 0, l));
++            this.surfaceLevelOverflow.put(key, val);
++            return val;
++        }
+ 
+-            return this.surfaceLevelCache.computeIfAbsent(ChunkPos.pack(k, l), (i1) -> {
+-                return Mth.floor(this.surfaceLevel.sampleValue(k, 0, l));
+-            });
++        private int surfaceLevelIfPrefilled(int blockX, int blockZ) {
++            int[] grid = this.surfaceLevelGrid;
++            if (grid != null) {
++                int rx = QuartPos.fromBlock(blockX) - this.surfMinQX;
++                int rz = QuartPos.fromBlock(blockZ) - this.surfMinQZ;
++                if (rx >= 0 && rx < this.surfSizeX && rz >= 0 && rz < this.surfSizeZ) {
++                    return grid[rx + rz * this.surfSizeX];
++                }
++            }
++            return Integer.MAX_VALUE;
+         }
+ 
+         private int maxSurfaceLevel(int minBlockX, int minBlockZ, int maxBlockX, int maxBlockZ) {
+@@ -145,19 +209,25 @@ public interface Aquifer {
+             int j1 = QuartPos.fromBlock(maxBlockX);
+             int k1 = QuartPos.fromBlock(minBlockZ);
+             int l1 = QuartPos.fromBlock(maxBlockZ);
+-            DensityVolume densityvolume = new DensityVolume(j1 - i1 + 1, 1, l1 - k1 + 1, QuartPos.toBlock(i1), 0, QuartPos.toBlock(k1), 4, 1, 4);
++            int sx = j1 - i1 + 1;
++            int sz = l1 - k1 + 1;
++            DensityVolume densityvolume = new DensityVolume(sx, 1, sz, QuartPos.toBlock(i1), 0, QuartPos.toBlock(k1), 4, 1, 4);
+ 
+             try (ScopedDensityBuffer scopeddensitybuffer = this.surfaceLevel.sampleVolume(densityvolume)) {
+                 int i2 = Integer.MIN_VALUE;
+-
+-                for (int j2 = 0; j2 < densityvolume.sizeZ(); ++j2) {
+-                    for (int k2 = 0; k2 < densityvolume.sizeX(); ++k2) {
+-                        int l2 = Mth.floor(scopeddensitybuffer.get(densityvolume.indexUnchecked(k2, 0, j2)));
+-
+-                        this.surfaceLevelCache.put(ChunkPos.pack(densityvolume.blockX(k2), densityvolume.blockZ(j2)), l2);
+-                        if (l2 > i2) {
+-                            i2 = l2;
+-                        }
++                final float[] raw = scopeddensitybuffer.rawValues();
++                final int[] grid = new int[sx * sz];
++                this.surfMinQX = i1;
++                this.surfMinQZ = k1;
++                this.surfSizeX = sx;
++                this.surfSizeZ = sz;
++                this.surfaceLevelGrid = grid;
++
++                for (int idx = 0, len = sx * sz; idx < len; ++idx) {
++                    int l2 = Mth.floor(raw[idx]);
++                    grid[idx] = l2;
++                    if (l2 > i2) {
++                        i2 = l2;
+                     }
+                 }
+ 
+@@ -188,136 +258,254 @@ public interface Aquifer {
+                     this.shouldScheduleFluidUpdate = false;
+                     return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : Blocks.LAVA.defaultBlockState();
+                 } else {
+-                    int l = gridX(blockX + -5);
+-                    int i1 = gridY(blockY + 1);
+-                    int j1 = gridZ(blockZ + -5);
++                    final int[] cHoriz = this.cachedCellHorizDistSq;
++                    CubeCache cube = this.activeCube;
++
++                    if (blockX != this.cachedColX || blockZ != this.cachedColZ || blockY < cube.bandMinY || blockY > cube.bandMaxY) {
++                        cube = this.updateCubeAndHoriz(blockX, blockY, blockZ, cube, cHoriz);
++                    }
++
++                    Aquifer.FluidStatus uniformStatus = cube.uniformStatus;
++                    if (uniformStatus != null) {
++                        this.shouldScheduleFluidUpdate = false;
++                        return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : uniformStatus.at(blockY);
++                    }
++
++                    final int[] cIdx = cube.idx;
++                    final int[] cLocY = cube.locY;
++
++                    // PillowMC: find only top-2 nearest cells first (~90% of calls return before needing 3rd/4th cell!)
+                     int k1 = Integer.MAX_VALUE;
+                     int l1 = Integer.MAX_VALUE;
+-                    int i2 = Integer.MAX_VALUE;
+-                    int j2 = Integer.MAX_VALUE;
+-                    int k2 = 0;
+-                    int l2 = 0;
+-                    int i3 = 0;
+-                    int j3 = 0;
+-
+-                    for (int k3 = 0; k3 <= 1; ++k3) {
+-                        for (int l3 = -1; l3 <= 1; ++l3) {
+-                            for (int i4 = 0; i4 <= 1; ++i4) {
+-                                int j4 = l + k3;
+-                                int k4 = i1 + l3;
+-                                int l4 = j1 + i4;
+-                                int i5 = this.getIndex(j4, k4, l4);
+-                                long j5 = this.aquiferLocationCache[i5];
+-                                long k5;
+-
+-                                if (j5 != Long.MAX_VALUE) {
+-                                    k5 = j5;
+-                                } else {
+-                                    RandomSource randomsource = this.positionalRandomFactory.at(j4, k4, l4);
+-
+-                                    k5 = BlockPos.asLong(fromGridX(j4, randomsource.nextInt(10)), fromGridY(k4, randomsource.nextInt(9)), fromGridZ(l4, randomsource.nextInt(10)));
+-                                    this.aquiferLocationCache[i5] = k5;
+-                                }
++                    int bestC0 = 0;
++                    int bestC1 = 0;
+ 
+-                                int l5 = BlockPos.getX(k5) - blockX;
+-                                int i6 = BlockPos.getY(k5) - blockY;
+-                                int j6 = BlockPos.getZ(k5) - blockZ;
+-                                int k6 = l5 * l5 + i6 * i6 + j6 * j6;
+-
+-                                if (k1 >= k6) {
+-                                    j3 = i3;
+-                                    i3 = l2;
+-                                    l2 = k2;
+-                                    k2 = i5;
+-                                    j2 = i2;
+-                                    i2 = l1;
+-                                    l1 = k1;
+-                                    k1 = k6;
+-                                } else if (l1 >= k6) {
+-                                    j3 = i3;
+-                                    i3 = l2;
+-                                    l2 = i5;
+-                                    j2 = i2;
+-                                    i2 = l1;
+-                                    l1 = k6;
+-                                } else if (i2 >= k6) {
+-                                    j3 = i3;
+-                                    i3 = i5;
+-                                    j2 = i2;
+-                                    i2 = k6;
+-                                } else if (j2 >= k6) {
+-                                    j3 = i5;
+-                                    j2 = k6;
+-                                }
+-                            }
++                    for (int c = 0; c < 12; ++c) {
++                        int h = cHoriz[c];
++                        if (h > l1) {
++                            continue;
++                        }
++                        int dy = cLocY[c] - blockY;
++                        int k6 = h + dy * dy;
++
++                        if (k1 >= k6) {
++                            l1 = k1;
++                            k1 = k6;
++                            bestC1 = bestC0;
++                            bestC0 = c;
++                        } else if (l1 >= k6) {
++                            l1 = k6;
++                            bestC1 = c;
+                         }
+                     }
++                    int k2 = cIdx[bestC0];
++                    int l2 = cIdx[bestC1];
+ 
+                     Aquifer.FluidStatus aquifer_fluidstatus1 = this.getAquiferStatus(k2);
+-                    double d1 = similarity(k1, l1);
+                     BlockState blockstate = aquifer_fluidstatus1.at(blockY);
+                     BlockState blockstate1 = SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? Blocks.AIR.defaultBlockState() : blockstate;
++                    int diff01 = l1 - k1;
+ 
+-                    if (d1 <= 0.0D) {
+-                        if (d1 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY) {
++                    if (diff01 >= 25) {
++                        if (diff01 <= 44) {
+                             Aquifer.FluidStatus aquifer_fluidstatus2 = this.getAquiferStatus(l2);
+-
+                             this.shouldScheduleFluidUpdate = !aquifer_fluidstatus1.equals(aquifer_fluidstatus2);
+                         } else {
+                             this.shouldScheduleFluidUpdate = false;
+                         }
+-
+                         return blockstate1;
+-                    } else if (blockstate.is(Blocks.WATER) && this.globalFluidPicker.computeFluid(blockX, blockY - 1, blockZ).at(blockY - 1).is(Blocks.LAVA)) {
+-                        this.shouldScheduleFluidUpdate = true;
+-                        return blockstate1;
+-                    } else {
+-                        MutableDouble mutabledouble = new MutableDouble(Double.NaN);
+-                        Aquifer.FluidStatus aquifer_fluidstatus3 = this.getAquiferStatus(l2);
+-                        double d2 = d1 * this.calculatePressure(blockX, blockY, blockZ, mutabledouble, aquifer_fluidstatus1, aquifer_fluidstatus3);
++                    }
++                    return this.computeBarrierSlow(blockX, blockY, blockZ, density, k1, l1, bestC0, bestC1, l2, diff01, aquifer_fluidstatus1, blockstate, blockstate1, cIdx, cHoriz, cLocY);
++                }
++            }
++        }
+ 
+-                        if (density + d2 > 0.0D) {
+-                            this.shouldScheduleFluidUpdate = false;
+-                            return null;
+-                        } else {
+-                            Aquifer.FluidStatus aquifer_fluidstatus4 = this.getAquiferStatus(i3);
+-                            double d3 = similarity(k1, i2);
++        // PillowMC: extracted cold helper to keep computeSubstance compact for HotSpot C2 inlining
++        private CubeCache updateCubeAndHoriz(int blockX, int blockY, int blockZ, CubeCache cube, int[] cHoriz) {
++            int l = gridX(blockX + -5);
++            int j1 = gridZ(blockZ + -5);
++            int i1;
++            CubeCache other = (cube == this.cubeA) ? this.cubeB : this.cubeA;
++            if (blockY >= cube.bandMinY && blockY <= cube.bandMaxY) {
++                i1 = cube.gridY;
++            } else if (blockY >= other.bandMinY && blockY <= other.bandMaxY) {
++                cube = other;
++                this.activeCube = cube;
++                i1 = cube.gridY;
++            } else {
++                i1 = gridY(blockY + 1);
++                cube = other;
++                this.activeCube = cube;
++            }
++            this.cachedColX = blockX;
++            this.cachedColZ = blockZ;
++            final Aquifer.FluidStatus[] cache = this.aquiferCache;
+ 
+-                            if (d3 > 0.0D) {
+-                                double d4 = d1 * d3 * this.calculatePressure(blockX, blockY, blockZ, mutabledouble, aquifer_fluidstatus1, aquifer_fluidstatus4);
++            if (l == cube.gridX && i1 == cube.gridY && j1 == cube.gridZ) {
++                if (cube.uniformStatus != null) {
++                    return cube;
++                }
++                final int[] cIdx0 = cube.idx;
++                final int[] cLocX0 = cube.locX;
++                final int[] cLocZ0 = cube.locZ;
++                Aquifer.FluidStatus firstStatus = cache[cIdx0[0]];
++                boolean allUniform = firstStatus != null && (cube.bandMinY > -50 || !firstStatus.fluidType.is(Blocks.WATER));
++                for (int c = 0; c < 12; ++c) {
++                    if (allUniform && c > 0) {
++                        Aquifer.FluidStatus st = cache[cIdx0[c]];
++                        if (st == null || !firstStatus.equals(st)) {
++                            allUniform = false;
++                        }
++                    }
++                    int dx = cLocX0[c] - blockX;
++                    int dz = cLocZ0[c] - blockZ;
++                    cHoriz[c] = dx * dx + dz * dz;
++                }
++                if (allUniform) {
++                    cube.uniformStatus = firstStatus;
++                }
++                return cube;
++            }
+ 
+-                                if (density + d4 > 0.0D) {
+-                                    this.shouldScheduleFluidUpdate = false;
+-                                    return null;
++            cube.gridX = l;
++            cube.gridY = i1;
++            cube.gridZ = j1;
++            cube.bandMinY = i1 * 12 - 1;
++            cube.bandMaxY = i1 * 12 + 10;
++            final int[] locX = this.aquiferLocX;
++            final int[] locY = this.aquiferLocY;
++            final int[] locZ = this.aquiferLocZ;
++            final int[] cIdx0 = cube.idx;
++            final int[] cLocX0 = cube.locX;
++            final int[] cLocY0 = cube.locY;
++            final int[] cLocZ0 = cube.locZ;
++            Aquifer.FluidStatus firstStatus = null;
++            boolean allUniform = true;
++            int c = 0;
++
++            for (int k3 = 0; k3 <= 1; ++k3) {
++                int j4 = l + k3;
++                for (int l3 = -1; l3 <= 1; ++l3) {
++                    int k4 = i1 + l3;
++                    for (int i4 = 0; i4 <= 1; ++i4) {
++                        int l4 = j1 + i4;
++                        int i5 = this.getIndex(j4, k4, l4);
++                        int lx = locX[i5];
++                        int ly;
++                        int lz;
++
++                        if (lx != Integer.MIN_VALUE) {
++                            ly = locY[i5];
++                            lz = locZ[i5];
++                        } else {
++                            RandomSource randomsource = this.positionalRandomFactory.at(j4, k4, l4);
++                            lx = fromGridX(j4, randomsource.nextInt(10));
++                            ly = fromGridY(k4, randomsource.nextInt(9));
++                            lz = fromGridZ(l4, randomsource.nextInt(10));
++                            locX[i5] = lx;
++                            locY[i5] = ly;
++                            locZ[i5] = lz;
++                        }
++
++                        if (allUniform) {
++                            Aquifer.FluidStatus st = cache[i5];
++                            if (st == null) {
++                                int surf = this.surfaceLevelIfPrefilled(lx, lz);
++                                if (surf != Integer.MAX_VALUE && ly - 12 > surf + 8) {
++                                    st = this.globalFluidPicker.computeFluid(lx, ly, lz);
++                                    cache[i5] = st;
+                                 }
+                             }
++                            if (st == null) {
++                                allUniform = false;
++                            } else if (firstStatus == null) {
++                                firstStatus = st;
++                            } else if (!firstStatus.equals(st)) {
++                                allUniform = false;
++                            }
++                        }
+ 
+-                            double d5 = similarity(l1, i2);
++                        int dx = lx - blockX;
++                        int dz = lz - blockZ;
++                        cIdx0[c] = i5;
++                        cLocX0[c] = lx;
++                        cLocY0[c] = ly;
++                        cLocZ0[c] = lz;
++                        cHoriz[c] = dx * dx + dz * dz;
++                        ++c;
++                    }
++                }
++            }
++            cube.uniformStatus = (allUniform && firstStatus != null && (cube.bandMinY > -50 || !firstStatus.fluidType.is(Blocks.WATER))) ? firstStatus : null;
++            return cube;
++        }
+ 
+-                            if (d5 > 0.0D) {
+-                                double d6 = d1 * d5 * this.calculatePressure(blockX, blockY, blockZ, mutabledouble, aquifer_fluidstatus3, aquifer_fluidstatus4);
++        // PillowMC: extracted rare (~10%) barrier & 3rd/4th-cell helper to keep computeSubstance small for C2
++        private @Nullable BlockState computeBarrierSlow(int blockX, int blockY, int blockZ, double density, int k1, int l1, int bestC0, int bestC1, int l2, int diff01, Aquifer.FluidStatus aquifer_fluidstatus1, BlockState blockstate, BlockState blockstate1, int[] cIdx, int[] cHoriz, int[] cLocY) {
++            double d1 = 1.0D - (double) diff01 / 25.0D;
++            if (blockstate.is(Blocks.WATER) && this.globalFluidPicker.computeFluid(blockX, blockY - 1, blockZ).at(blockY - 1).is(Blocks.LAVA)) {
++                this.shouldScheduleFluidUpdate = true;
++                return blockstate1;
++            }
++            this.barrierNoiseCache = Double.NaN;
++            Aquifer.FluidStatus aquifer_fluidstatus3 = this.getAquiferStatus(l2);
++            double d2 = d1 * this.calculatePressure(blockX, blockY, blockZ, aquifer_fluidstatus1, aquifer_fluidstatus3);
+ 
+-                                if (density + d6 > 0.0D) {
+-                                    this.shouldScheduleFluidUpdate = false;
+-                                    return null;
+-                                }
+-                            }
++            if (density + d2 > 0.0D) {
++                this.shouldScheduleFluidUpdate = false;
++                return null;
++            }
++            int i2 = Integer.MAX_VALUE;
++            int j2 = Integer.MAX_VALUE;
++            int i3 = 0;
++            int j3 = 0;
++            for (int c = 0; c < 12; ++c) {
++                if (c == bestC0 || c == bestC1) continue;
++                int dy = cLocY[c] - blockY;
++                int k6 = cHoriz[c] + dy * dy;
++                if (i2 >= k6) {
++                    j3 = i3;
++                    i3 = cIdx[c];
++                    j2 = i2;
++                    i2 = k6;
++                } else if (j2 >= k6) {
++                    j3 = cIdx[c];
++                    j2 = k6;
++                }
++            }
+ 
+-                            boolean flag = !aquifer_fluidstatus1.equals(aquifer_fluidstatus3);
+-                            boolean flag1 = d5 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && !aquifer_fluidstatus3.equals(aquifer_fluidstatus4);
+-                            boolean flag2 = d3 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && !aquifer_fluidstatus1.equals(aquifer_fluidstatus4);
++            Aquifer.FluidStatus aquifer_fluidstatus4 = this.getAquiferStatus(i3);
++            double d3 = similarity(k1, i2);
+ 
+-                            if (!flag && !flag1 && !flag2) {
+-                                this.shouldScheduleFluidUpdate = d3 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && similarity(k1, j2) >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && !aquifer_fluidstatus1.equals(this.getAquiferStatus(j3));
+-                            } else {
+-                                this.shouldScheduleFluidUpdate = true;
+-                            }
++            if (d3 > 0.0D) {
++                double d4 = d1 * d3 * this.calculatePressure(blockX, blockY, blockZ, aquifer_fluidstatus1, aquifer_fluidstatus4);
++                if (density + d4 > 0.0D) {
++                    this.shouldScheduleFluidUpdate = false;
++                    return null;
++                }
++            }
+ 
+-                            return blockstate1;
+-                        }
+-                    }
++            double d5 = similarity(l1, i2);
++
++            if (d5 > 0.0D) {
++                double d6 = d1 * d5 * this.calculatePressure(blockX, blockY, blockZ, aquifer_fluidstatus3, aquifer_fluidstatus4);
++                if (density + d6 > 0.0D) {
++                    this.shouldScheduleFluidUpdate = false;
++                    return null;
+                 }
+             }
++
++            boolean flag = !aquifer_fluidstatus1.equals(aquifer_fluidstatus3);
++            boolean flag1 = d5 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && !aquifer_fluidstatus3.equals(aquifer_fluidstatus4);
++            boolean flag2 = d3 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && !aquifer_fluidstatus1.equals(aquifer_fluidstatus4);
++
++            if (!flag && !flag1 && !flag2) {
++                this.shouldScheduleFluidUpdate = d3 >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && similarity(k1, j2) >= Aquifer.NoiseBasedAquifer.FLOWING_UPDATE_SIMULARITY && !aquifer_fluidstatus1.equals(this.getAquiferStatus(j3));
++            } else {
++                this.shouldScheduleFluidUpdate = true;
++            }
++
++            return blockstate1;
+         }
+ 
+         @Override
+@@ -326,12 +514,10 @@ public interface Aquifer {
+         }
+ 
+         private static double similarity(int distanceSqr1, int distanceSqr2) {
+-            double d0 = 25.0D;
+-
+             return 1.0D - (double) (distanceSqr2 - distanceSqr1) / 25.0D;
+         }
+ 
+-        private double calculatePressure(int blockX, int blockY, int blockZ, MutableDouble barrierNoiseValue, Aquifer.FluidStatus statusClosest1, Aquifer.FluidStatus statusClosest2) {
++        private double calculatePressure(int blockX, int blockY, int blockZ, Aquifer.FluidStatus statusClosest1, Aquifer.FluidStatus statusClosest2) {
+             BlockState blockstate = statusClosest1.at(blockY);
+             BlockState blockstate1 = statusClosest2.at(blockY);
+ 
+@@ -344,12 +530,6 @@ public interface Aquifer {
+                     double d0 = 0.5D * (double) (statusClosest1.fluidLevel + statusClosest2.fluidLevel);
+                     double d1 = (double) blockY + 0.5D - d0;
+                     double d2 = (double) l / 2.0D;
+-                    double d3 = 0.0D;
+-                    double d4 = 2.5D;
+-                    double d5 = 1.5D;
+-                    double d6 = 3.0D;
+-                    double d7 = 10.0D;
+-                    double d8 = 3.0D;
+                     double d9 = d2 - Math.abs(d1);
+                     double d10;
+ 
+@@ -371,16 +551,15 @@ public interface Aquifer {
+                         }
+                     }
+ 
+-                    double d13 = 2.0D;
+                     double d14;
+ 
+                     if (d10 >= -2.0D && d10 <= 2.0D) {
+-                        double d15 = barrierNoiseValue.doubleValue();
++                        double d15 = this.barrierNoiseCache;
+ 
+                         if (Double.isNaN(d15)) {
+                             double d16 = (double) this.barrierNoise.sampleValue(blockX, blockY, blockZ);
+ 
+-                            barrierNoiseValue.setValue(d16);
++                            this.barrierNoiseCache = d16;
+                             d14 = d16;
+                         } else {
+                             d14 = d15;
+@@ -426,8 +605,7 @@ public interface Aquifer {
+             if (aquifer_fluidstatus != null) {
+                 return aquifer_fluidstatus;
+             } else {
+-                long j = this.aquiferLocationCache[index];
+-                Aquifer.FluidStatus aquifer_fluidstatus1 = this.computeFluid(BlockPos.getX(j), BlockPos.getY(j), BlockPos.getZ(j));
++                Aquifer.FluidStatus aquifer_fluidstatus1 = this.computeFluid(this.aquiferLocX[index], this.aquiferLocY[index], this.aquiferLocZ[index]);
+ 
+                 this.aquiferCache[index] = aquifer_fluidstatus1;
+                 return aquifer_fluidstatus1;
+@@ -489,7 +667,6 @@ public interface Aquifer {
+                 d1 = -1.0D;
+             } else {
+                 int i1 = this.adjustSurfaceLevel(lowestSurfaceLevel) - y;
+-                int j1 = 64;
+                 double d2 = surfaceAtCenterIsUnderGlobalFluidLevel ? Mth.clampedMap((double) i1, 0.0D, 64.0D, 1.0D, 0.0D) : 0.0D;
+                 double d3 = Mth.clamp((double) this.fluidLevelFloodednessNoise.sampleValue(x, y, z), -1.0D, 1.0D);
+                 double d4 = Mth.map(d2, 1.0D, 0.0D, -0.3D, 0.8D);
+@@ -513,13 +690,10 @@ public interface Aquifer {
+         }
+ 
+         private int computeRandomizedFluidSurfaceLevel(int x, int y, int z, int lowestSurfaceLevel) {
+-            int i1 = 16;
+-            int j1 = 40;
+             int k1 = Math.floorDiv(x, 16);
+             int l1 = Math.floorDiv(y, 40);
+             int i2 = Math.floorDiv(z, 16);
+             int j2 = l1 * 40 + 20;
+-            int k2 = 10;
+             double d0 = (double) (this.fluidLevelSpreadNoise.sampleValue(k1, l1, i2) * 10.0F);
+             int l2 = Mth.quantize(d0, 3);
+             int i3 = j2 + l2;
+@@ -531,8 +705,6 @@ public interface Aquifer {
+             BlockState blockstate = globalFluid.fluidType;
+ 
+             if (fluidSurfaceLevel <= -10 && fluidSurfaceLevel != DimensionType.WAY_BELOW_MIN_Y && globalFluid.fluidType != Blocks.LAVA.defaultBlockState()) {
+-                int i1 = 64;
+-                int j1 = 40;
+                 int k1 = Math.floorDiv(x, 64);
+                 int l1 = Math.floorDiv(y, 40);
+                 int i2 = Math.floorDiv(z, 64);

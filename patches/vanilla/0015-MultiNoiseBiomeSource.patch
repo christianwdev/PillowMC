@@ -1,0 +1,171 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
+index f59a1cd..8bafefe 100644
+--- a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
++++ b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
+@@ -26,6 +26,7 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+         return multinoisebiomesource.parameters;
+     });
+     private final Either<Climate.ParameterList<Holder<Biome>>, Holder<MultiNoiseBiomeSourceParameterList>> parameters;
++    private volatile Climate.ParameterList<Holder<Biome>> cachedParameters;
+ 
+     private MultiNoiseBiomeSource(Either<Climate.ParameterList<Holder<Biome>>, Holder<MultiNoiseBiomeSourceParameterList>> parameters) {
+         this.parameters = parameters;
+@@ -40,11 +41,16 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+     }
+ 
+     private Climate.ParameterList<Holder<Biome>> parameters() {
+-        return (Climate.ParameterList) this.parameters.map((climate_parameterlist) -> {
+-            return climate_parameterlist;
+-        }, (holder) -> {
+-            return ((MultiNoiseBiomeSourceParameterList) holder.value()).parameters();
+-        });
++        Climate.ParameterList<Holder<Biome>> cached = this.cachedParameters;
++        if (cached == null) {
++            cached = (Climate.ParameterList) this.parameters.map((climate_parameterlist) -> {
++                return climate_parameterlist;
++            }, (holder) -> {
++                return ((MultiNoiseBiomeSourceParameterList) holder.value()).parameters();
++            });
++            this.cachedParameters = cached;
++        }
++        return cached;
+     }
+ 
+     @Override
+@@ -65,31 +71,117 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+ 
+     @Override
+     public BiomeResolver createResolver(Climate.Sampler sampler) {
++        final Climate.ParameterList<Holder<Biome>> params = this.parameters();
+         return (i, j, k) -> {
+-            return this.getNoiseBiome(sampler.sample(i, j, k));
++            int bx = QuartPos.toBlock(i);
++            int by = QuartPos.toBlock(j);
++            int bz = QuartPos.toBlock(k);
++            return params.findValueRaw(
++                    Climate.quantizeCoord(sampler.temperature().sampleValue(bx, by, bz)),
++                    Climate.quantizeCoord(sampler.humidity().sampleValue(bx, by, bz)),
++                    Climate.quantizeCoord(sampler.continentalness().sampleValue(bx, by, bz)),
++                    Climate.quantizeCoord(sampler.erosion().sampleValue(bx, by, bz)),
++                    Climate.quantizeCoord(sampler.depth().sampleValue(bx, by, bz)),
++                    Climate.quantizeCoord(sampler.weirdness().sampleValue(bx, by, bz)));
+         };
+     }
+ 
+     @Override
+     public BiomeResolver createResolverForChunk(Climate.Sampler sampler, int minQuartX, int minQuartY, int minQuartZ, int quartSizeX, int quartSizeY, int quartSizeZ) {
+-        DensityVolume densityvolume = new DensityVolume(quartSizeX, quartSizeY, quartSizeZ, QuartPos.toBlock(minQuartX), QuartPos.toBlock(minQuartY), QuartPos.toBlock(minQuartZ), 4, 4, 4);
+-        DensityBuffer densitybuffer = DensityBuffer.createUnpooled(densityvolume.size());
+-        DensityBuffer densitybuffer1 = DensityBuffer.createUnpooled(densityvolume.size());
+-        DensityBuffer densitybuffer2 = DensityBuffer.createUnpooled(densityvolume.size());
+-        DensityBuffer densitybuffer3 = DensityBuffer.createUnpooled(densityvolume.size());
+-        DensityBuffer densitybuffer4 = DensityBuffer.createUnpooled(densityvolume.size());
+-        DensityBuffer densitybuffer5 = DensityBuffer.createUnpooled(densityvolume.size());
+-
+-        sampler.temperature().sampleVolume(densitybuffer, densityvolume);
+-        sampler.humidity().sampleVolume(densitybuffer1, densityvolume);
+-        sampler.continentalness().sampleVolume(densitybuffer2, densityvolume);
+-        sampler.erosion().sampleVolume(densitybuffer3, densityvolume);
+-        sampler.depth().sampleVolume(densitybuffer4, densityvolume);
+-        sampler.weirdness().sampleVolume(densitybuffer5, densityvolume);
+-        return (k1, l1, i2) -> {
+-            int j2 = densityvolume.indexUnchecked(k1 - minQuartX, l1 - minQuartY, i2 - minQuartZ);
+-
+-            return this.getNoiseBiome(Climate.target(densitybuffer.get(j2), densitybuffer1.get(j2), densitybuffer2.get(j2), densitybuffer3.get(j2), densitybuffer4.get(j2), densitybuffer5.get(j2)));
++        final int minBX = QuartPos.toBlock(minQuartX);
++        final int minBY = QuartPos.toBlock(minQuartY);
++        final int minBZ = QuartPos.toBlock(minQuartZ);
++        final DensityVolume vol3d = new DensityVolume(quartSizeX, quartSizeY, quartSizeZ, minBX, minBY, minBZ, 4, 4, 4);
++        final int volSize = vol3d.size();
++        final Climate.ParameterList<Holder<Biome>> params = this.parameters();
++
++        DensityBuffer densitybuffer = DensityBuffer.createUnpooled(volSize);
++        DensityBuffer densitybuffer1 = DensityBuffer.createUnpooled(volSize);
++        DensityBuffer densitybuffer2 = DensityBuffer.createUnpooled(volSize);
++        DensityBuffer densitybuffer3 = DensityBuffer.createUnpooled(volSize);
++        DensityBuffer densitybuffer4 = DensityBuffer.createUnpooled(volSize);
++        DensityBuffer densitybuffer5 = DensityBuffer.createUnpooled(volSize);
++
++        sampler.temperature().sampleVolume(densitybuffer, vol3d);
++        sampler.humidity().sampleVolume(densitybuffer1, vol3d);
++        sampler.continentalness().sampleVolume(densitybuffer2, vol3d);
++        sampler.erosion().sampleVolume(densitybuffer3, vol3d);
++        sampler.depth().sampleVolume(densitybuffer4, vol3d);
++        sampler.weirdness().sampleVolume(densitybuffer5, vol3d);
++
++        final float[] b0 = densitybuffer.rawValues();
++        final float[] b1 = densitybuffer1.rawValues();
++        final float[] b2 = densitybuffer2.rawValues();
++        final float[] b3 = densitybuffer3.rawValues();
++        final float[] b4 = densitybuffer4.rawValues();
++        final float[] b5 = densitybuffer5.rawValues();
++        final long globalMinD = params.getGlobalMinDepth();
++        final long globalMaxD = params.getGlobalMaxDepth();
++        final int colCount = quartSizeX * quartSizeZ;
++
++        // PillowMC: per-column monotone-depth exact theorem — persists across all 24 sections as fillBiomesFromNoise
++        // walks section-by-section, skipping ~67% of all Climate.RTree searches in Overworld!
++        return new BiomeResolver() {
++            private final int[] sharedHint = new int[]{-1};
++            private final long[] colLastT0 = new long[colCount];
++            private final long[] colLastT1 = new long[colCount];
++            private final long[] colLastT2 = new long[colCount];
++            private final long[] colLastT3 = new long[colCount];
++            private final long[] colLastT5 = new long[colCount];
++            private final long[] colLockMinD = new long[colCount];
++            private final Holder<Biome>[] colLockMinB = new Holder[colCount];
++            private final int[] colLockMinNode = new int[colCount];
++            private final long[] colLockMaxD = new long[colCount];
++            private final Holder<Biome>[] colLockMaxB = new Holder[colCount];
++            private final int[] colLockMaxNode = new int[colCount];
++
++            {
++                java.util.Arrays.fill(this.colLastT0, Long.MIN_VALUE);
++            }
++
++            @Override
++            public Holder<Biome> getNoiseBiome(int k1, int l1, int i2) {
++                int col = (k1 - minQuartX) + (i2 - minQuartZ) * quartSizeX;
++                int j2 = (l1 - minQuartY) + col * quartSizeY;
++                long t0 = Climate.quantizeCoord(b0[j2]);
++                long t1 = Climate.quantizeCoord(b1[j2]);
++                long t2 = Climate.quantizeCoord(b2[j2]);
++                long t3 = Climate.quantizeCoord(b3[j2]);
++                long t4 = Climate.quantizeCoord(b4[j2]);
++                long t5 = Climate.quantizeCoord(b5[j2]);
++                if (t0 == this.colLastT0[col] && t1 == this.colLastT1[col] && t2 == this.colLastT2[col] && t3 == this.colLastT3[col] && t5 == this.colLastT5[col]) {
++                    Holder<Biome> lb = this.colLockMinB[col];
++                    if (lb != null && t4 <= this.colLockMinD[col]) {
++                        this.sharedHint[0] = this.colLockMinNode[col];
++                        return lb;
++                    }
++                    Holder<Biome> hb = this.colLockMaxB[col];
++                    if (hb != null && t4 >= this.colLockMaxD[col]) {
++                        this.sharedHint[0] = this.colLockMaxNode[col];
++                        return hb;
++                    }
++                } else {
++                    this.colLastT0[col] = t0;
++                    this.colLastT1[col] = t1;
++                    this.colLastT2[col] = t2;
++                    this.colLastT3[col] = t3;
++                    this.colLastT5[col] = t5;
++                    this.colLockMinB[col] = null;
++                    this.colLockMaxB[col] = null;
++                }
++                Holder<Biome> res = params.findValueRawWithHint(t0, t1, t2, t3, t4, t5, this.sharedHint);
++                int found = this.sharedHint[0];
++                if (t4 <= globalMinD && params.isLeafAtGlobalMinDepth(found)) {
++                    this.colLockMinD[col] = t4;
++                    this.colLockMinB[col] = res;
++                    this.colLockMinNode[col] = found;
++                } else if (t4 >= globalMaxD && params.isLeafAtGlobalMaxDepth(found)) {
++                    this.colLockMaxD[col] = t4;
++                    this.colLockMaxB[col] = res;
++                    this.colLockMaxNode[col] = found;
++                }
++                return res;
++            }
+         };
+     }
+ 

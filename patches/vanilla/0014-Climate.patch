@@ -1,0 +1,242 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
+index cf4ff2c..3631f50 100644
+--- a/src/main/java/net/minecraft/world/level/biome/Climate.java
++++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
+@@ -54,10 +54,185 @@ public class Climate {
+ 
+         private static final int CHILDREN_PER_NODE = 19;
+         private final Climate.RTree.Node<T> root;
+-        private final ThreadLocal<@Nullable Climate.RTree.Leaf<T>> lastResult = new ThreadLocal();
++        private final ThreadLocal<Climate.RTree.@Nullable Leaf<T>> lastResult = new ThreadLocal();
++        // Fork optimization: flat BFS-ordered primitive arrays eliminate 3 levels of pointer chasing,
++        // long[7] allocation, and virtual distanceMetric calls during biome R-tree lookup.
++        private final long[] flatBounds;      // 12 longs per node: min0,max0, min1,max1, ..., min5,max5
++        private final long[] flatOffsetSq;    // precomputed distance^2 for dimension 6 (target=0)
++        private final int[] flatChildStart;   // >=0: first child index; <0: leaf (~leafIndex)
++        private final int[] flatChildEnd;     // exclusive end child index for internal nodes
++        private final Object[] flatLeaves;
++        private final long globalMinDepth;
++        private final long globalMaxDepth;
++        private final ThreadLocal<int[]> flatLastLeaf = ThreadLocal.withInitial(() -> new int[]{-1});
+ 
+         private RTree(Climate.RTree.Node<T> root) {
+             this.root = root;
++            // Flatten tree in BFS order so sibling nodes are contiguous in memory
++            ArrayList<Climate.RTree.Node<T>> queue = new ArrayList<>(256);
++            queue.add(root);
++            int qHead = 0;
++            int leafCount = 0;
++            while (qHead < queue.size()) {
++                Climate.RTree.Node<T> n = queue.get(qHead++);
++                if (n instanceof Climate.RTree.SubTree<T> st) {
++                    for (Climate.RTree.Node<T> ch : st.children) {
++                        queue.add(ch);
++                    }
++                } else {
++                    leafCount++;
++                }
++            }
++            int nodeCount = queue.size();
++            this.flatBounds = new long[nodeCount * 12];
++            this.flatOffsetSq = new long[nodeCount];
++            this.flatChildStart = new int[nodeCount];
++            this.flatChildEnd = new int[nodeCount];
++            this.flatLeaves = new Object[leafCount];
++
++            // Assign child index ranges using second BFS pass
++            int nextChild = 1;
++            int nextLeaf = 0;
++            long minD4 = Long.MAX_VALUE;
++            long maxD4 = Long.MIN_VALUE;
++            for (int idx = 0; idx < nodeCount; ++idx) {
++                Climate.RTree.Node<T> n = queue.get(idx);
++                int base = idx * 12;
++                Climate.Parameter[] ps = n.parameterSpace;
++                for (int d = 0; d < 6; ++d) {
++                    this.flatBounds[base + (d << 1)] = ps[d].min();
++                    this.flatBounds[base + (d << 1) + 1] = ps[d].max();
++                }
++                long offD = ps[6].distance(0L);
++                this.flatOffsetSq[idx] = offD * offD;
++                if (n instanceof Climate.RTree.SubTree<T> st) {
++                    int len = st.children.length;
++                    this.flatChildStart[idx] = nextChild;
++                    this.flatChildEnd[idx] = nextChild + len;
++                    nextChild += len;
++                } else {
++                    Climate.RTree.Leaf<T> lf = (Climate.RTree.Leaf<T>) n;
++                    this.flatLeaves[nextLeaf] = lf.value;
++                    this.flatChildStart[idx] = ~nextLeaf;
++                    this.flatChildEnd[idx] = -1;
++                    if (ps[4].min() < minD4) minD4 = ps[4].min();
++                    if (ps[4].max() > maxD4) maxD4 = ps[4].max();
++                    nextLeaf++;
++                }
++            }
++            this.globalMinDepth = minD4;
++            this.globalMaxDepth = maxD4;
++        }
++
++        public long getGlobalMinDepth() {
++            return this.globalMinDepth;
++        }
++
++        public long getGlobalMaxDepth() {
++            return this.globalMaxDepth;
++        }
++
++        public boolean isLeafAtGlobalMinDepth(int nodeIdx) {
++            return nodeIdx >= 0 && this.flatBounds[nodeIdx * 12 + 8] == this.globalMinDepth;
++        }
++
++        public boolean isLeafAtGlobalMaxDepth(int nodeIdx) {
++            return nodeIdx >= 0 && this.flatBounds[nodeIdx * 12 + 9] == this.globalMaxDepth;
++        }
++
++        @SuppressWarnings("unchecked")
++        public T searchFast(long t0, long t1, long t2, long t3, long t4, long t5) {
++            return this.searchFastWithHint(t0, t1, t2, t3, t4, t5, this.flatLastLeaf.get());
++        }
++
++        @SuppressWarnings("unchecked")
++        public T searchFastWithHint(long t0, long t1, long t2, long t3, long t4, long t5, int[] lastArr) {
++            int bestNode = lastArr[0];
++            long bestDist;
++            if (bestNode >= 0) {
++                bestDist = nodeDistFull(this.flatBounds, this.flatOffsetSq, bestNode, t0, t1, t2, t3, t4, t5);
++                if (bestDist == 0L) {
++                    return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                }
++                // PillowMC: exact mathematical lower bound for out-of-range depth (e.g. all sky/deep-underground Y levels)
++                if (t4 <= this.globalMinDepth) {
++                    long dd = this.globalMinDepth - t4;
++                    if (bestDist == dd * dd) {
++                        return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
++                } else if (t4 >= this.globalMaxDepth) {
++                    long dd = t4 - this.globalMaxDepth;
++                    if (bestDist == dd * dd) {
++                        return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
++                }
++            } else {
++                bestDist = Long.MAX_VALUE;
++            }
++            long[] bestDistRef = new long[]{bestDist};
++            int found = this.searchFlatNode(0, t0, t1, t2, t3, t4, t5, bestNode, bestDistRef);
++            lastArr[0] = found;
++            return (T) this.flatLeaves[~this.flatChildStart[found]];
++        }
++
++        private static long nodeDistFull(long[] bounds, long[] offsetSq, int idx, long t0, long t1, long t2, long t3, long t4, long t5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(t4 - bounds[b + 9], bounds[b + 8] - t4), 0L); sum += d * d;
++            d = Math.max(Math.max(t0 - bounds[b + 1], bounds[b] - t0), 0L); sum += d * d;
++            d = Math.max(Math.max(t1 - bounds[b + 3], bounds[b + 2] - t1), 0L); sum += d * d;
++            d = Math.max(Math.max(t2 - bounds[b + 5], bounds[b + 4] - t2), 0L); sum += d * d;
++            d = Math.max(Math.max(t3 - bounds[b + 7], bounds[b + 6] - t3), 0L); sum += d * d;
++            d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L); sum += d * d;
++            return sum;
++        }
++
++        private int searchFlatNode(int nodeIdx, long t0, long t1, long t2, long t3, long t4, long t5, int bestNode, long[] bestDistRef) {
++            int start = this.flatChildStart[nodeIdx];
++            if (start < 0) {
++                return nodeIdx;
++            }
++            final int end = this.flatChildEnd[nodeIdx];
++            final long[] bounds = this.flatBounds;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            long bestDist = bestDistRef[0];
++
++            for (int c = start; c < end; ++c) {
++                int b = c * 12;
++                long sum = offSq[c];
++                if (sum >= bestDist) continue;
++                // PillowMC: branchless cmov distance + depth (t4) checked FIRST for 3D biome pruning
++                long d = Math.max(Math.max(t4 - bounds[b + 9], bounds[b + 8] - t4), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t0 - bounds[b + 1], bounds[b] - t0), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t1 - bounds[b + 3], bounds[b + 2] - t1), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t2 - bounds[b + 5], bounds[b + 4] - t2), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t3 - bounds[b + 7], bounds[b + 6] - t3), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++
++                if (childStart[c] < 0) {
++                    bestDist = sum;
++                    bestDistRef[0] = sum;
++                    bestNode = c;
++                } else {
++                    bestNode = this.searchFlatNode(c, t0, t1, t2, t3, t4, t5, bestNode, bestDistRef);
++                    bestDist = bestDistRef[0];
++                }
++            }
++            return bestNode;
+         }
+ 
+         public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
+@@ -185,7 +360,7 @@ public class Climate {
+                 List<Climate.Parameter> list1 = Lists.newArrayList();
+ 
+                 for (int j = 0; j < 7; ++j) {
+-                    list1.add((Object) null);
++                    list1.add((Climate.Parameter) null);
+                 }
+ 
+                 for (Climate.RTree.Node<T> climate_rtree_node : children) {
+@@ -290,7 +465,7 @@ public class Climate {
+         private final Climate.RTree<T> index;
+ 
+         public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
+-            return ExtraCodecs.nonEmptyList(RecordCodecBuilder.create((instance) -> {
++            return ExtraCodecs.nonEmptyList(RecordCodecBuilder.<Pair<Climate.ParameterPoint, T>>create((instance) -> {
+                 return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
+             }).listOf()).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
+         }
+@@ -338,7 +513,31 @@ public class Climate {
+         }
+ 
+         public T findValueIndex(Climate.TargetPoint target) {
+-            return (T) this.findValueIndex(target, Climate.RTree.Node::distance);
++            return this.index.searchFast(target.temperature(), target.humidity(), target.continentalness(), target.erosion(), target.depth(), target.weirdness());
++        }
++
++        public T findValueRaw(long temperature, long humidity, long continentalness, long erosion, long depth, long weirdness) {
++            return this.index.searchFast(temperature, humidity, continentalness, erosion, depth, weirdness);
++        }
++
++        public T findValueRawWithHint(long temperature, long humidity, long continentalness, long erosion, long depth, long weirdness, int[] lastLeafHint) {
++            return this.index.searchFastWithHint(temperature, humidity, continentalness, erosion, depth, weirdness, lastLeafHint);
++        }
++
++        public long getGlobalMinDepth() {
++            return this.index.getGlobalMinDepth();
++        }
++
++        public long getGlobalMaxDepth() {
++            return this.index.getGlobalMaxDepth();
++        }
++
++        public boolean isLeafAtGlobalMinDepth(int nodeIdx) {
++            return this.index.isLeafAtGlobalMinDepth(nodeIdx);
++        }
++
++        public boolean isLeafAtGlobalMaxDepth(int nodeIdx) {
++            return this.index.isLeafAtGlobalMaxDepth(nodeIdx);
+         }
+ 
+         protected T findValueIndex(Climate.TargetPoint target, Climate.DistanceMetric<T> distanceMetric) {

@@ -1,0 +1,171 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
+index 2e56888..d65d18d 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
+@@ -187,71 +187,119 @@ public record TreeFeature(Holder<BlockStateProvider> trunkProvider, TrunkPlacer
+         }
+     }
+ 
+-    private static DiscreteVoxelShape updateLeaves(LevelAccessor level, BoundingBox bounds, Set<BlockPos> logs, Set<BlockPos> decorationSet, Set<BlockPos> rootPositions) {
+-        DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(bounds.getXSpan(), bounds.getYSpan(), bounds.getZSpan());
+-        int i = 7;
+-        List<Set<BlockPos>> list = Lists.newArrayList();
++    private static final Direction[] TREE_DIRECTIONS = Direction.values();
+ 
++    private static DiscreteVoxelShape updateLeaves(LevelAccessor level, BoundingBox bounds, Set<BlockPos> logs, Set<BlockPos> decorationSet, Set<BlockPos> rootPositions) {
++        final int xSpan = bounds.getXSpan();
++        final int ySpan = bounds.getYSpan();
++        final int zSpan = bounds.getZSpan();
++        final int minX = bounds.minX();
++        final int minY = bounds.minY();
++        final int minZ = bounds.minZ();
++        final int total = xSpan * ySpan * zSpan;
++        DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(xSpan, ySpan, zSpan);
++
++        // PillowMC: zero-allocation primitive int[] Dial's buckets replace 7 HashSet<BlockPos> + Iterator + Direction.values() + BlockPos.immutable()
++        final byte[] bestDist = new byte[total];
++        java.util.Arrays.fill(bestDist, (byte) 7);
++        final int[][] buckets = new int[7][];
++        final int[] bucketSizes = new int[7];
++        final int initCap = Math.max(16, Math.min(256, total >> 2));
+         for (int j = 0; j < 7; ++j) {
+-            list.add(Sets.newHashSet());
++            buckets[j] = new int[initCap];
+         }
+ 
+-        for (BlockPos blockpos : Lists.newArrayList(Sets.union(decorationSet, rootPositions))) {
++        for (BlockPos blockpos : decorationSet) {
+             if (bounds.isInside(blockpos)) {
+-                discretevoxelshape.fill(blockpos.getX() - bounds.minX(), blockpos.getY() - bounds.minY(), blockpos.getZ() - bounds.minZ());
++                discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
++            }
++        }
++        for (BlockPos blockpos : rootPositions) {
++            if (bounds.isInside(blockpos)) {
++                discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
+             }
+         }
+ 
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+-        int k = 0;
++        final int yzStride = ySpan * zSpan;
++        for (BlockPos lp : logs) {
++            if (bounds.isInside(lp)) {
++                int lx = lp.getX() - minX;
++                int ly = lp.getY() - minY;
++                int lz = lp.getZ() - minZ;
++                int idx = lx * yzStride + ly * zSpan + lz;
++                if (bestDist[idx] > 0) {
++                    bestDist[idx] = 0;
++                    int sz = bucketSizes[0];
++                    if (sz == buckets[0].length) {
++                        buckets[0] = java.util.Arrays.copyOf(buckets[0], sz << 1);
++                    }
++                    buckets[0][sz] = idx;
++                    bucketSizes[0] = sz + 1;
++                }
++            }
++        }
+ 
+-        ((Set) list.get(0)).addAll(logs);
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        BlockPos.MutableBlockPos npos = new BlockPos.MutableBlockPos();
++        int k = 0;
+ 
+         while (true) {
+-            while (k >= 7 || !((Set) ((List) list).get(k)).isEmpty()) {
+-                if (k >= 7) {
+-                    return discretevoxelshape;
++            while (k < 7 && bucketSizes[k] == 0) {
++                ++k;
++            }
++            if (k >= 7) {
++                return discretevoxelshape;
++            }
++            int sz = --bucketSizes[k];
++            int idx = buckets[k][sz];
++            int lx = idx / yzStride;
++            int rem = idx - lx * yzStride;
++            int ly = rem / zSpan;
++            int lz = rem - ly * zSpan;
++            if (discretevoxelshape.isFull(lx, ly, lz)) {
++                continue;
++            }
++            int bx = minX + lx;
++            int by = minY + ly;
++            int bz = minZ + lz;
++            if (k != 0) {
++                mpos.set(bx, by, bz);
++                BlockState blockstate = level.getBlockState(mpos);
++                if (blockstate.getValue(BlockStateProperties.DISTANCE) != k) {
++                    setBlockKnownShape(level, mpos, (BlockState) blockstate.setValue(BlockStateProperties.DISTANCE, k));
+                 }
+-
+-                Iterator<BlockPos> iterator = ((Set) list.get(k)).iterator();
+-                BlockPos blockpos1 = (BlockPos) iterator.next();
+-
+-                iterator.remove();
+-                if (bounds.isInside(blockpos1)) {
+-                    if (k != 0) {
+-                        BlockState blockstate = level.getBlockState(blockpos1);
+-
+-                        setBlockKnownShape(level, blockpos1, (BlockState) blockstate.setValue(BlockStateProperties.DISTANCE, k));
+-                    }
+-
+-                    discretevoxelshape.fill(blockpos1.getX() - bounds.minX(), blockpos1.getY() - bounds.minY(), blockpos1.getZ() - bounds.minZ());
+-
+-                    for (Direction direction : Direction.values()) {
+-                        blockpos_mutableblockpos.setWithOffset(blockpos1, direction);
+-                        if (bounds.isInside(blockpos_mutableblockpos)) {
+-                            int l = blockpos_mutableblockpos.getX() - bounds.minX();
+-                            int i1 = blockpos_mutableblockpos.getY() - bounds.minY();
+-                            int j1 = blockpos_mutableblockpos.getZ() - bounds.minZ();
+-
+-                            if (!discretevoxelshape.isFull(l, i1, j1)) {
+-                                BlockState blockstate1 = level.getBlockState(blockpos_mutableblockpos);
+-                                OptionalInt optionalint = LeavesBlock.getOptionalDistanceAt(blockstate1);
+-
+-                                if (!optionalint.isEmpty()) {
+-                                    int k1 = Math.min(optionalint.getAsInt(), k + 1);
+-
+-                                    if (k1 < 7) {
+-                                        ((Set) list.get(k1)).add(blockpos_mutableblockpos.immutable());
+-                                        k = Math.min(k, k1);
+-                                    }
++            }
++            discretevoxelshape.fill(lx, ly, lz);
++
++            for (int d = 0; d < 6; ++d) {
++                Direction direction = TREE_DIRECTIONS[d];
++                int nlx = lx + direction.getStepX();
++                int nly = ly + direction.getStepY();
++                int nlz = lz + direction.getStepZ();
++                if (nlx >= 0 && nlx < xSpan && nly >= 0 && nly < ySpan && nlz >= 0 && nlz < zSpan && !discretevoxelshape.isFull(nlx, nly, nlz)) {
++                    npos.set(minX + nlx, minY + nly, minZ + nlz);
++                    BlockState blockstate1 = level.getBlockState(npos);
++                    OptionalInt optionalint = LeavesBlock.getOptionalDistanceAt(blockstate1);
++                    if (optionalint.isPresent()) {
++                        int k1 = Math.min(optionalint.getAsInt(), k + 1);
++                        if (k1 < 7) {
++                            int nidx = nlx * yzStride + nly * zSpan + nlz;
++                            if (k1 < bestDist[nidx]) {
++                                bestDist[nidx] = (byte) k1;
++                                int nsz = bucketSizes[k1];
++                                if (nsz == buckets[k1].length) {
++                                    buckets[k1] = java.util.Arrays.copyOf(buckets[k1], nsz << 1);
+                                 }
++                                buckets[k1][nsz] = nidx;
++                                bucketSizes[k1] = nsz + 1;
++                            }
++                            if (k1 < k) {
++                                k = k1;
+                             }
+                         }
+                     }
+                 }
+             }
+-
+-            ++k;
+         }
+     }
+ 

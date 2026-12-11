@@ -1,0 +1,610 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+index a50adba..ae0420a 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+@@ -12,8 +12,71 @@ public class PerlinNoise extends GradientNoise {
+     public static final Interval RANGE = Interval.ofSymmetric(2.0F);
+     public static final double STANDARD_DEVIATION = 0.2702247831245211D;
+ 
++    // PillowMC: thread-local precomputed axis scratch to hoist X/Y wrap, floor, smoothstep, and permute out of inner loops
++    protected static final class VolumeScratch {
++        int[] yFloor = new int[512];
++        float[] yFrac = new float[512];
++        float[] ySmooth = new float[512];
++        int[] runYFloor = new int[512];
++        int[] runEnd = new int[512];
++        float[] v0 = new float[512];
++        float[] v1 = new float[512];
++        float[] v2 = new float[512];
++        float[] v3 = new float[512];
++        float[] v4 = new float[512];
++        float[] v5 = new float[512];
++        float[] v6 = new float[512];
++        float[] v7 = new float[512];
++        int[] xPerm0 = new int[64];
++        int[] xPerm1 = new int[64];
++        float[] xFrac = new float[64];
++        float[] xSmooth = new float[64];
++
++        void ensureY(int sizeY) {
++            if (this.yFloor.length < sizeY) {
++                int n = Math.max(sizeY, this.yFloor.length << 1);
++                this.yFloor = new int[n];
++                this.yFrac = new float[n];
++                this.ySmooth = new float[n];
++                this.runYFloor = new int[n];
++                this.runEnd = new int[n];
++                this.v0 = new float[n];
++                this.v1 = new float[n];
++                this.v2 = new float[n];
++                this.v3 = new float[n];
++                this.v4 = new float[n];
++                this.v5 = new float[n];
++                this.v6 = new float[n];
++                this.v7 = new float[n];
++            }
++        }
++
++        void ensureX(int sizeX) {
++            if (this.xPerm0.length < sizeX) {
++                int n = Math.max(sizeX, this.xPerm0.length << 1);
++                this.xPerm0 = new int[n];
++                this.xPerm1 = new int[n];
++                this.xFrac = new float[n];
++                this.xSmooth = new float[n];
++            }
++        }
++    }
++
++    protected static final ThreadLocal<VolumeScratch> VOLUME_SCRATCH = ThreadLocal.withInitial(VolumeScratch::new);
++    // PillowMC: precomputed Y=0 constants for 2D/sliced noise calls (avoids wrap/floor/smoothstep on every octave)
++    private final int y0Floor;
++    private final float y0Frac;
++    private final float y0FracM1;
++    private final float y0Smooth;
++
+     public PerlinNoise(RandomSource random) {
+         super(random);
++        int j = Mth.floor(this.offsetY);
++        float yf = (float) (this.offsetY - (double) j);
++        this.y0Floor = j & 255;
++        this.y0Frac = yf;
++        this.y0FracM1 = yf - 1.0F;
++        this.y0Smooth = Mth.smoothstep(yf);
+     }
+ 
+     @Override
+@@ -23,11 +86,59 @@ public class PerlinNoise extends GradientNoise {
+ 
+     @Override
+     public float get(double x, double y) {
+-        return this.get(wrap(x), 0.0D, wrap(y));
++        return this.getAtY0(wrap(x), wrap(y));
++    }
++
++    public float getAtY0(double _x, double _z) {
++        double d3 = wrap(_x) + this.offsetX;
++        double d5 = wrap(_z) + this.offsetZ;
++        int i = Mth.floor(d3);
++        int k = Mth.floor(d5);
++        float rx = (float) (d3 - (double) i);
++        float rz = (float) (d5 - (double) k);
++        float rx1 = rx - 1.0F;
++        float rz1 = rz - 1.0F;
++        final int[] p = this.perm512;
++        final float[] pgx = this.permGx;
++        final float[] pgy = this.permGy;
++        final float[] pgz = this.permGz;
++        final int xm = i & 255;
++        final int ym = this.y0Floor;
++        final int zm = k & 255;
++        final float ry = this.y0Frac;
++        final float ry1 = this.y0FracM1;
++        final int l = p[xm];
++        final int i1 = p[xm + 1];
++        final int idx0 = p[l + ym] + zm;
++        final int idx2 = p[l + ym + 1] + zm;
++        final int idx1 = p[i1 + ym] + zm;
++        final int idx3 = p[i1 + ym + 1] + zm;
++
++        float a0 = pgx[idx0] * rx + pgy[idx0] * ry + pgz[idx0] * rz;
++        float a4 = pgx[idx0 + 1] * rx + pgy[idx0 + 1] * ry + pgz[idx0 + 1] * rz1;
++        float a1 = pgx[idx1] * rx1 + pgy[idx1] * ry + pgz[idx1] * rz;
++        float a5 = pgx[idx1 + 1] * rx1 + pgy[idx1 + 1] * ry + pgz[idx1 + 1] * rz1;
++        float a2 = pgx[idx2] * rx + pgy[idx2] * ry1 + pgz[idx2] * rz;
++        float a6 = pgx[idx2 + 1] * rx + pgy[idx2 + 1] * ry1 + pgz[idx2 + 1] * rz1;
++        float a3 = pgx[idx3] * rx1 + pgy[idx3] * ry1 + pgz[idx3] * rz;
++        float a7 = pgx[idx3 + 1] * rx1 + pgy[idx3 + 1] * ry1 + pgz[idx3 + 1] * rz1;
++
++        float sx = Mth.smoothstep(rx);
++        float sz = Mth.smoothstep(rz);
++        float x0 = a0 + sx * (a1 - a0);
++        float x1 = a2 + sx * (a3 - a2);
++        float x2 = a4 + sx * (a5 - a4);
++        float x3 = a6 + sx * (a7 - a6);
++        float y0 = x0 + this.y0Smooth * (x1 - x0);
++        float y1 = x2 + this.y0Smooth * (x3 - x2);
++        return y0 + sz * (y1 - y0);
+     }
+ 
+     @Override
+     public float get(double _x, double _y, double _z) {
++        if (_y == 0.0D) {
++            return this.getAtY0(_x, _z);
++        }
+         double d3 = wrap(_x) + this.offsetX;
+         double d4 = wrap(_y) + this.offsetY;
+         double d5 = wrap(_z) + this.offsetZ;
+@@ -56,20 +167,36 @@ public class PerlinNoise extends GradientNoise {
+     }
+ 
+     protected float sampleAndLerp(int x, int y, int z, float relativeX, float relativeY, float relativeZ, float originalRelativeY) {
+-        int l = this.permute(x);
+-        int i1 = this.permute(x + 1);
+-        int j1 = this.permute(l + y);
+-        int k1 = this.permute(l + y + 1);
+-        int l1 = this.permute(i1 + y);
+-        int i2 = this.permute(i1 + y + 1);
+-        float f4 = gradDot(this.permute(j1 + z), relativeX, relativeY, relativeZ);
+-        float f5 = gradDot(this.permute(l1 + z), relativeX - 1.0F, relativeY, relativeZ);
+-        float f6 = gradDot(this.permute(k1 + z), relativeX, relativeY - 1.0F, relativeZ);
+-        float f7 = gradDot(this.permute(i2 + z), relativeX - 1.0F, relativeY - 1.0F, relativeZ);
+-        float f8 = gradDot(this.permute(j1 + z + 1), relativeX, relativeY, relativeZ - 1.0F);
+-        float f9 = gradDot(this.permute(l1 + z + 1), relativeX - 1.0F, relativeY, relativeZ - 1.0F);
+-        float f10 = gradDot(this.permute(k1 + z + 1), relativeX, relativeY - 1.0F, relativeZ - 1.0F);
+-        float f11 = gradDot(this.permute(i2 + z + 1), relativeX - 1.0F, relativeY - 1.0F, relativeZ - 1.0F);
++        final int[] p = this.perm512;
++        final int xm = x & 255;
++        final int ym = y & 255;
++        final int zm = z & 255;
++        final int l = p[xm];
++        final int i1 = p[xm + 1];
++        final int j1 = p[l + ym];
++        final int k1 = p[l + ym + 1];
++        final int l1 = p[i1 + ym];
++        final int i2 = p[i1 + ym + 1];
++        final float rx1 = relativeX - 1.0F;
++        final float ry1 = relativeY - 1.0F;
++        final float rz1 = relativeZ - 1.0F;
++        final float[] pgx = this.permGx;
++        final float[] pgy = this.permGy;
++        final float[] pgz = this.permGz;
++
++        int idx0 = j1 + zm;
++        float f4 = pgx[idx0] * relativeX + pgy[idx0] * relativeY + pgz[idx0] * relativeZ;
++        float f8 = pgx[idx0 + 1] * relativeX + pgy[idx0 + 1] * relativeY + pgz[idx0 + 1] * rz1;
++        int idx1 = l1 + zm;
++        float f5 = pgx[idx1] * rx1 + pgy[idx1] * relativeY + pgz[idx1] * relativeZ;
++        float f9 = pgx[idx1 + 1] * rx1 + pgy[idx1 + 1] * relativeY + pgz[idx1 + 1] * rz1;
++        int idx2 = k1 + zm;
++        float f6 = pgx[idx2] * relativeX + pgy[idx2] * ry1 + pgz[idx2] * relativeZ;
++        float f10 = pgx[idx2 + 1] * relativeX + pgy[idx2 + 1] * ry1 + pgz[idx2 + 1] * rz1;
++        int idx3 = i2 + zm;
++        float f7 = pgx[idx3] * rx1 + pgy[idx3] * ry1 + pgz[idx3] * relativeZ;
++        float f11 = pgx[idx3 + 1] * rx1 + pgy[idx3 + 1] * ry1 + pgz[idx3 + 1] * rz1;
++
+         float f12 = Mth.smoothstep(relativeX);
+         float f13 = Mth.smoothstep(originalRelativeY);
+         float f14 = Mth.smoothstep(relativeZ);
+@@ -79,122 +206,258 @@ public class PerlinNoise extends GradientNoise {
+ 
+     @Override
+     public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
+-        float f1 = 0.0F;
+-        float f2 = 0.0F;
+-        float f3 = 0.0F;
+-        float f4 = 0.0F;
+-        float f5 = 0.0F;
+-        float f6 = 0.0F;
+-        float f7 = 0.0F;
+-        float f8 = 0.0F;
+-        float f9 = 0.0F;
+-        float f10 = 0.0F;
+-        float f11 = 0.0F;
+-        float f12 = 0.0F;
+-        float f13 = 0.0F;
+-        float f14 = 0.0F;
+-        float f15 = 0.0F;
+-        float f16 = 0.0F;
+-        int i = 0;
+-
+-        for (int j = 0; j < volume.sizeZ(); ++j) {
+-            double d2 = wrap((double) volume.blockZ(j) * xzScale) + this.offsetZ;
++        this.addToVolumeWithScratch(buffer, volume, xzScale, yScale, amplitude, VOLUME_SCRATCH.get());
++    }
++
++    static VolumeScratch borrowScratch() {
++        return VOLUME_SCRATCH.get();
++    }
++
++    void addToVolumeWithScratch(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, VolumeScratch scratch) {
++        final float[] raw = buffer.rawValues();
++        final int sizeX = volume.sizeX();
++        final int sizeY = volume.sizeY();
++        final int sizeZ = volume.sizeZ();
++        final int[] p = this.perm512;
++        final float[] pgx = this.permGx;
++        final float[] pgy = this.permGy;
++        final float[] pgz = this.permGz;
++
++        scratch.ensureX(sizeX);
++        final int[] xPerm0 = scratch.xPerm0;
++        final int[] xPerm1 = scratch.xPerm1;
++        final float[] xFrac = scratch.xFrac;
++        final float[] xSmooth = scratch.xSmooth;
++
++        final int minBX = volume.minBlockX();
++        final int stepBX = volume.stepBlockX();
++        final int minBY = volume.minBlockY();
++        final int stepBY = volume.stepBlockY();
++        final int minBZ = volume.minBlockZ();
++        final int stepBZ = volume.stepBlockZ();
++
++        for (int l = 0; l < sizeX; ++l) {
++            double d3 = wrap((double) (minBX + l * stepBX) * xzScale) + this.offsetX;
++            int i1 = Mth.floor(d3);
++            float f19 = (float) (d3 - (double) i1);
++            int xm = i1 & 255;
++            xPerm0[l] = p[xm];
++            xPerm1[l] = p[xm + 1];
++            xFrac[l] = f19;
++            xSmooth[l] = Mth.smoothstep(f19);
++        }
++
++        // Fast path for 2D noise (yScale == 0.0D): value is constant along Y for each (x, z) column
++        if (yScale == 0.0D) {
++            this.addToVolume2D(raw, sizeX, sizeY, sizeZ, minBZ, stepBZ, xzScale, amplitude, xPerm0, xPerm1, xFrac, xSmooth);
++            return;
++        }
++
++        // General 3D path: precompute Y wrap/floor/frac/smoothstep and contiguous Y-cell runs once (enables branchless AVX2 SuperWord!)
++        scratch.ensureY(sizeY);
++        final float[] yFrac = scratch.yFrac;
++        final float[] ySmooth = scratch.ySmooth;
++        final int[] runYFloor = scratch.runYFloor;
++        final int[] runEnd = scratch.runEnd;
++        int runCount = 0;
++        int prevFloor = Integer.MIN_VALUE;
++
++        for (int i2 = 0; i2 < sizeY; ++i2) {
++            double d4 = wrap((double) (minBY + i2 * stepBY) * yScale) + this.offsetY;
++            int j2 = Mth.floor(d4);
++            float f21 = (float) (d4 - (double) j2);
++            yFrac[i2] = f21;
++            ySmooth[i2] = Mth.smoothstep(f21);
++            if (j2 != prevFloor) {
++                if (runCount > 0) {
++                    runEnd[runCount - 1] = i2;
++                }
++                runYFloor[runCount++] = j2 & 255;
++                prevFloor = j2;
++            }
++        }
++        if (runCount > 0) {
++            runEnd[runCount - 1] = sizeY;
++        }
++
++        if (runCount == sizeY && sizeY >= 8) {
++            final float[] av0 = scratch.v0;
++            final float[] av1 = scratch.v1;
++            final float[] av2 = scratch.v2;
++            final float[] av3 = scratch.v3;
++            final float[] av4 = scratch.v4;
++            final float[] av5 = scratch.v5;
++            final float[] av6 = scratch.v6;
++            final float[] av7 = scratch.v7;
++            int colBase = 0;
++            for (int j = 0; j < sizeZ; ++j) {
++                double d2 = wrap((double) (minBZ + j * stepBZ) * xzScale) + this.offsetZ;
++                int k = Mth.floor(d2);
++                float f17 = (float) (d2 - (double) k);
++                float f17m1 = f17 - 1.0F;
++                float f18 = Mth.smoothstep(f17);
++                int kz = k & 255;
++
++                for (int l = 0; l < sizeX; ++l) {
++                    int j1 = xPerm0[l];
++                    int k1 = xPerm1[l];
++                    float f19 = xFrac[l];
++                    float f19m1 = f19 - 1.0F;
++                    float f20 = xSmooth[l];
++
++                    // Pass 1: gather 8 corner dot products using direct permGx/Gy/Gz (no dependent p[] -> &15 -> GRAD chase)
++                    for (int i2 = 0; i2 < sizeY; ++i2) {
++                        int j2m = runYFloor[i2];
++                        float y = yFrac[i2];
++                        float ym1 = y - 1.0F;
++                        int idx0 = p[j1 + j2m] + kz;
++                        int idx2 = p[j1 + j2m + 1] + kz;
++                        int idx1 = p[k1 + j2m] + kz;
++                        int idx3 = p[k1 + j2m + 1] + kz;
++                        av0[i2] = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
++                        av4[i2] = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
++                        av1[i2] = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
++                        av5[i2] = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * y;
++                        av2[i2] = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * ym1;
++                        av6[i2] = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * ym1;
++                        av3[i2] = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * ym1;
++                        av7[i2] = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * ym1;
++                    }
++                    // Pass 2: pure branchless counted float loop -> C2 SuperWord 8-wide AVX2!
++                    for (int i2 = 0; i2 < sizeY; ++i2) {
++                        float ys = ySmooth[i2];
++                        float a0 = av0[i2];
++                        float a2 = av2[i2];
++                        float a4 = av4[i2];
++                        float a6 = av6[i2];
++                        float x0 = a0 + f20 * (av1[i2] - a0);
++                        float x1 = a2 + f20 * (av3[i2] - a2);
++                        float x2 = a4 + f20 * (av5[i2] - a4);
++                        float x3 = a6 + f20 * (av7[i2] - a6);
++                        float y0 = x0 + ys * (x1 - x0);
++                        float y1 = x2 + ys * (x3 - x2);
++                        raw[colBase + i2] += amplitude * (y0 + f18 * (y1 - y0));
++                    }
++                    colBase += sizeY;
++                }
++            }
++            return;
++        }
++
++        int colBase = 0;
++        for (int j = 0; j < sizeZ; ++j) {
++            double d2 = wrap((double) (minBZ + j * stepBZ) * xzScale) + this.offsetZ;
+             int k = Mth.floor(d2);
+             float f17 = (float) (d2 - (double) k);
++            float f17m1 = f17 - 1.0F;
+             float f18 = Mth.smoothstep(f17);
++            int kz = k & 255;
+ 
+-            for (int l = 0; l < volume.sizeX(); ++l) {
+-                double d3 = wrap((double) volume.blockX(l) * xzScale) + this.offsetX;
+-                int i1 = Mth.floor(d3);
+-                float f19 = (float) (d3 - (double) i1);
+-                int j1 = this.permute(i1);
+-                int k1 = this.permute(i1 + 1);
+-                float f20 = Mth.smoothstep(f19);
+-                int l1 = Integer.MIN_VALUE;
+-
+-                for (int i2 = 0; i2 < volume.sizeY(); ++i2) {
+-                    double d4 = wrap((double) volume.blockY(i2) * yScale) + this.offsetY;
+-                    int j2 = Mth.floor(d4);
+-                    float f21 = (float) (d4 - (double) j2);
+-                    float f22 = Mth.smoothstep(f21);
+-
+-                    if (l1 != j2) {
+-                        int k2 = this.permute(j1 + j2);
+-                        int l2 = this.permute(j1 + j2 + 1);
+-                        int i3 = this.permute(k1 + j2);
+-                        int j3 = this.permute(k1 + j2 + 1);
+-                        GradientNoise.Gradient gradientnoise_gradient = this.permuteToGrad(k2 + k);
+-
+-                        f1 = gradientnoise_gradient.dotXz(f19, f17);
+-                        f9 = (float) gradientnoise_gradient.y();
+-                        GradientNoise.Gradient gradientnoise_gradient1 = this.permuteToGrad(i3 + k);
+-
+-                        f2 = gradientnoise_gradient1.dotXz(f19 - 1.0F, f17);
+-                        f10 = (float) gradientnoise_gradient1.y();
+-                        GradientNoise.Gradient gradientnoise_gradient2 = this.permuteToGrad(l2 + k);
+-
+-                        f3 = gradientnoise_gradient2.dotXz(f19, f17);
+-                        f11 = (float) gradientnoise_gradient2.y();
+-                        GradientNoise.Gradient gradientnoise_gradient3 = this.permuteToGrad(j3 + k);
+-
+-                        f4 = gradientnoise_gradient3.dotXz(f19 - 1.0F, f17);
+-                        f12 = (float) gradientnoise_gradient3.y();
+-                        GradientNoise.Gradient gradientnoise_gradient4 = this.permuteToGrad(k2 + k + 1);
+-
+-                        f5 = gradientnoise_gradient4.dotXz(f19, f17 - 1.0F);
+-                        f13 = (float) gradientnoise_gradient4.y();
+-                        GradientNoise.Gradient gradientnoise_gradient5 = this.permuteToGrad(i3 + k + 1);
+-
+-                        f6 = gradientnoise_gradient5.dotXz(f19 - 1.0F, f17 - 1.0F);
+-                        f14 = (float) gradientnoise_gradient5.y();
+-                        GradientNoise.Gradient gradientnoise_gradient6 = this.permuteToGrad(l2 + k + 1);
+-
+-                        f7 = gradientnoise_gradient6.dotXz(f19, f17 - 1.0F);
+-                        f15 = (float) gradientnoise_gradient6.y();
+-                        GradientNoise.Gradient gradientnoise_gradient7 = this.permuteToGrad(j3 + k + 1);
+-
+-                        f8 = gradientnoise_gradient7.dotXz(f19 - 1.0F, f17 - 1.0F);
+-                        f16 = (float) gradientnoise_gradient7.y();
+-                        l1 = j2;
+-                    }
++            for (int l = 0; l < sizeX; ++l) {
++                int j1 = xPerm0[l];
++                int k1 = xPerm1[l];
++                float f19 = xFrac[l];
++                float f19m1 = f19 - 1.0F;
++                float f20 = xSmooth[l];
++
++                int runStart = 0;
++                for (int r = 0; r < runCount; ++r) {
++                    int j2m = runYFloor[r];
++                    int idx0 = p[j1 + j2m] + kz;
++                    int idx2 = p[j1 + j2m + 1] + kz;
++                    int idx1 = p[k1 + j2m] + kz;
++                    int idx3 = p[k1 + j2m + 1] + kz;
++
++                    float f1 = pgx[idx0] * f19 + pgz[idx0] * f17;
++                    float f9 = pgy[idx0];
++                    float f5 = pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1;
++                    float f13 = pgy[idx0 + 1];
++
++                    float f2 = pgx[idx1] * f19m1 + pgz[idx1] * f17;
++                    float f10 = pgy[idx1];
++                    float f6 = pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1;
++                    float f14 = pgy[idx1 + 1];
+ 
+-                    buffer.addTo(i, amplitude * Mth.lerp3(f20, f22, f18, f1 + f9 * f21, f2 + f10 * f21, f3 + f11 * (f21 - 1.0F), f4 + f12 * (f21 - 1.0F), f5 + f13 * f21, f6 + f14 * f21, f7 + f15 * (f21 - 1.0F), f8 + f16 * (f21 - 1.0F)));
+-                    ++i;
++                    float f3 = pgx[idx2] * f19 + pgz[idx2] * f17;
++                    float f11 = pgy[idx2];
++                    float f7 = pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1;
++                    float f15 = pgy[idx2 + 1];
++
++                    float f4 = pgx[idx3] * f19m1 + pgz[idx3] * f17;
++                    float f12 = pgy[idx3];
++                    float f8 = pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1;
++                    float f16 = pgy[idx3 + 1];
++
++                    int end = runEnd[r];
++                    for (int i2 = runStart; i2 < end; ++i2) {
++                        float y = yFrac[i2];
++                        float ym1 = y - 1.0F;
++                        float ys = ySmooth[i2];
++                        float a0 = f1 + f9 * y;
++                        float a1 = f2 + f10 * y;
++                        float a2 = f3 + f11 * ym1;
++                        float a3 = f4 + f12 * ym1;
++                        float a4 = f5 + f13 * y;
++                        float a5 = f6 + f14 * y;
++                        float a6 = f7 + f15 * ym1;
++                        float a7 = f8 + f16 * ym1;
++                        float x0 = a0 + f20 * (a1 - a0);
++                        float x1 = a2 + f20 * (a3 - a2);
++                        float x2 = a4 + f20 * (a5 - a4);
++                        float x3 = a6 + f20 * (a7 - a6);
++                        float y0 = x0 + ys * (x1 - x0);
++                        float y1 = x2 + ys * (x3 - x2);
++                        raw[colBase + i2] += amplitude * (y0 + f18 * (y1 - y0));
++                    }
++                    runStart = end;
+                 }
++                colBase += sizeY;
+             }
+         }
+-
+     }
+ 
+     private float sampleWithDerivative(int x, int y, int z, float xr, float yr, float zr, float[] derivativeOut) {
+-        int l = this.permute(x);
+-        int i1 = this.permute(x + 1);
+-        int j1 = this.permute(l + y);
+-        int k1 = this.permute(l + y + 1);
+-        int l1 = this.permute(i1 + y);
+-        int i2 = this.permute(i1 + y + 1);
+-        GradientNoise.Gradient gradientnoise_gradient = this.permuteToGrad(j1 + z);
+-        GradientNoise.Gradient gradientnoise_gradient1 = this.permuteToGrad(l1 + z);
+-        GradientNoise.Gradient gradientnoise_gradient2 = this.permuteToGrad(k1 + z);
+-        GradientNoise.Gradient gradientnoise_gradient3 = this.permuteToGrad(i2 + z);
+-        GradientNoise.Gradient gradientnoise_gradient4 = this.permuteToGrad(j1 + z + 1);
+-        GradientNoise.Gradient gradientnoise_gradient5 = this.permuteToGrad(l1 + z + 1);
+-        GradientNoise.Gradient gradientnoise_gradient6 = this.permuteToGrad(k1 + z + 1);
+-        GradientNoise.Gradient gradientnoise_gradient7 = this.permuteToGrad(i2 + z + 1);
+-        float f3 = gradientnoise_gradient.dot(xr, yr, zr);
+-        float f4 = gradientnoise_gradient1.dot(xr - 1.0F, yr, zr);
+-        float f5 = gradientnoise_gradient2.dot(xr, yr - 1.0F, zr);
+-        float f6 = gradientnoise_gradient3.dot(xr - 1.0F, yr - 1.0F, zr);
+-        float f7 = gradientnoise_gradient4.dot(xr, yr, zr - 1.0F);
+-        float f8 = gradientnoise_gradient5.dot(xr - 1.0F, yr, zr - 1.0F);
+-        float f9 = gradientnoise_gradient6.dot(xr, yr - 1.0F, zr - 1.0F);
+-        float f10 = gradientnoise_gradient7.dot(xr - 1.0F, yr - 1.0F, zr - 1.0F);
++        final int[] p = this.perm512;
++        final int xm = x & 255;
++        final int ym = y & 255;
++        final int zm = z & 255;
++        final int l = p[xm];
++        final int i1 = p[xm + 1];
++        final int j1 = p[l + ym];
++        final int k1 = p[l + ym + 1];
++        final int l1 = p[i1 + ym];
++        final int i2 = p[i1 + ym + 1];
++        final float[] gx = GRAD_X;
++        final float[] gy = GRAD_Y;
++        final float[] gz = GRAD_Z;
++
++        int h0 = p[j1 + zm] & 15;
++        int h1 = p[l1 + zm] & 15;
++        int h2 = p[k1 + zm] & 15;
++        int h3 = p[i2 + zm] & 15;
++        int h4 = p[j1 + zm + 1] & 15;
++        int h5 = p[l1 + zm + 1] & 15;
++        int h6 = p[k1 + zm + 1] & 15;
++        int h7 = p[i2 + zm + 1] & 15;
++
++        float xr1 = xr - 1.0F;
++        float yr1 = yr - 1.0F;
++        float zr1 = zr - 1.0F;
++        float f3 = gx[h0] * xr + gy[h0] * yr + gz[h0] * zr;
++        float f4 = gx[h1] * xr1 + gy[h1] * yr + gz[h1] * zr;
++        float f5 = gx[h2] * xr + gy[h2] * yr1 + gz[h2] * zr;
++        float f6 = gx[h3] * xr1 + gy[h3] * yr1 + gz[h3] * zr;
++        float f7 = gx[h4] * xr + gy[h4] * yr + gz[h4] * zr1;
++        float f8 = gx[h5] * xr1 + gy[h5] * yr + gz[h5] * zr1;
++        float f9 = gx[h6] * xr + gy[h6] * yr1 + gz[h6] * zr1;
++        float f10 = gx[h7] * xr1 + gy[h7] * yr1 + gz[h7] * zr1;
++
+         float f11 = Mth.smoothstep(xr);
+         float f12 = Mth.smoothstep(yr);
+         float f13 = Mth.smoothstep(zr);
+-        float f14 = Mth.lerp3(f11, f12, f13, (float) gradientnoise_gradient.x(), (float) gradientnoise_gradient1.x(), (float) gradientnoise_gradient2.x(), (float) gradientnoise_gradient3.x(), (float) gradientnoise_gradient4.x(), (float) gradientnoise_gradient5.x(), (float) gradientnoise_gradient6.x(), (float) gradientnoise_gradient7.x());
+-        float f15 = Mth.lerp3(f11, f12, f13, (float) gradientnoise_gradient.y(), (float) gradientnoise_gradient1.y(), (float) gradientnoise_gradient2.y(), (float) gradientnoise_gradient3.y(), (float) gradientnoise_gradient4.y(), (float) gradientnoise_gradient5.y(), (float) gradientnoise_gradient6.y(), (float) gradientnoise_gradient7.y());
+-        float f16 = Mth.lerp3(f11, f12, f13, (float) gradientnoise_gradient.z(), (float) gradientnoise_gradient1.z(), (float) gradientnoise_gradient2.z(), (float) gradientnoise_gradient3.z(), (float) gradientnoise_gradient4.z(), (float) gradientnoise_gradient5.z(), (float) gradientnoise_gradient6.z(), (float) gradientnoise_gradient7.z());
++        float f14 = Mth.lerp3(f11, f12, f13, gx[h0], gx[h1], gx[h2], gx[h3], gx[h4], gx[h5], gx[h6], gx[h7]);
++        float f15 = Mth.lerp3(f11, f12, f13, gy[h0], gy[h1], gy[h2], gy[h3], gy[h4], gy[h5], gy[h6], gy[h7]);
++        float f16 = Mth.lerp3(f11, f12, f13, gz[h0], gz[h1], gz[h2], gz[h3], gz[h4], gz[h5], gz[h6], gz[h7]);
+         float f17 = Mth.lerp2(f12, f13, f4 - f3, f6 - f5, f8 - f7, f10 - f9);
+         float f18 = Mth.lerp2(f13, f11, f5 - f3, f9 - f7, f6 - f4, f10 - f8);
+         float f19 = Mth.lerp2(f11, f12, f7 - f3, f8 - f4, f9 - f5, f10 - f6);
+@@ -211,6 +474,60 @@ public class PerlinNoise extends GradientNoise {
+         return Mth.lerp3(f11, f12, f13, f3, f4, f5, f6, f7, f8, f9, f10);
+     }
+ 
++    private void addToVolume2D(float[] raw, int sizeX, int sizeY, int sizeZ, int minBZ, int stepBZ, double xzScale, float amplitude, int[] xPerm0, int[] xPerm1, float[] xFrac, float[] xSmooth) {
++        final int[] p = this.perm512;
++        final float[] pgx = this.permGx;
++        final float[] pgy = this.permGy;
++        final float[] pgz = this.permGz;
++        final int j2m = this.y0Floor;
++        final float f21 = this.y0Frac;
++        final float f21m1 = this.y0FracM1;
++        final float f22 = this.y0Smooth;
++
++        int idx = 0;
++        for (int j = 0; j < sizeZ; ++j) {
++            double d2 = wrap((double) (minBZ + j * stepBZ) * xzScale) + this.offsetZ;
++            int k = Mth.floor(d2);
++            float f17 = (float) (d2 - (double) k);
++            float f17m1 = f17 - 1.0F;
++            float f18 = Mth.smoothstep(f17);
++            int kz = k & 255;
++
++            for (int l = 0; l < sizeX; ++l) {
++                int j1 = xPerm0[l];
++                int k1 = xPerm1[l];
++                float f19 = xFrac[l];
++                float f19m1 = f19 - 1.0F;
++                float f20 = xSmooth[l];
++
++                int idx0 = p[j1 + j2m] + kz;
++                int idx2 = p[j1 + j2m + 1] + kz;
++                int idx1 = p[k1 + j2m] + kz;
++                int idx3 = p[k1 + j2m + 1] + kz;
++
++                float v0 = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * f21;
++                float v4 = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * f21;
++                float v1 = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * f21;
++                float v5 = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * f21;
++                float v2 = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * f21m1;
++                float v6 = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * f21m1;
++                float v3 = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * f21m1;
++                float v7 = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * f21m1;
++
++                float val = amplitude * Mth.lerp3(f20, f22, f18, v0, v1, v2, v3, v4, v5, v6, v7);
++                if (sizeY == 1) {
++                    raw[idx++] += val;
++                } else {
++                    int end = idx + sizeY;
++                    for (int t = idx; t < end; ++t) {
++                        raw[t] += val;
++                    }
++                    idx = end;
++                }
++            }
++        }
++    }
++
+     @VisibleForTesting
+     public void parityConfigString(StringBuilder sb) {
+         NoiseUtils.parityNoiseOctaveConfigString(sb, this.offsetX, this.offsetY, this.offsetZ, this.perms);

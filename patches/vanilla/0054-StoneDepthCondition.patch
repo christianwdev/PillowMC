@@ -1,0 +1,68 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/condition/StoneDepthCondition.java b/src/main/java/net/minecraft/world/level/levelgen/material/condition/StoneDepthCondition.java
+index c183e16..70db5ab 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/condition/StoneDepthCondition.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/condition/StoneDepthCondition.java
+@@ -22,6 +22,19 @@ public record StoneDepthCondition(int offset, boolean addSurfaceDepth, int secon
+     @Override
+     public ConditionEvaluator compile(MaterialRuleContext ruleContext) {
+         final boolean flag = this.surfaceType == CaveSurface.CEILING;
++        final int baseThreshold = 1 + this.offset;
++        final boolean addSurf = this.addSurfaceDepth;
++        final int secRange = this.secondaryDepthRange;
++
++        if (secRange == 0) {
++            if (flag) {
++                return addSurf
++                        ? () -> ruleContext.isStoneDepthBelowAtMost(baseThreshold + ruleContext.surfaceDepth())
++                        : () -> ruleContext.isStoneDepthBelowAtMost(baseThreshold);
++            } else {
++                return new FloorDepthEval(ruleContext, baseThreshold, addSurf);
++            }
++        }
+ 
+         return new MaterialRuleContext.LazyYCondition(ruleContext) {
+             {
+@@ -30,12 +43,38 @@ public record StoneDepthCondition(int offset, boolean addSurfaceDepth, int secon
+ 
+             @Override
+             protected boolean compute() {
+-                int i = flag ? this.context.stoneDepthBelow() : this.context.stoneDepthAbove();
+-                int j = StoneDepthCondition.this.addSurfaceDepth ? this.context.surfaceDepth() : 0;
+-                int k = StoneDepthCondition.this.secondaryDepthRange == 0 ? 0 : (int) Mth.map(this.context.getSurfaceSecondary(), -1.0D, 1.0D, 0.0D, (double) StoneDepthCondition.this.secondaryDepthRange);
+-
+-                return i <= 1 + StoneDepthCondition.this.offset + j + k;
++                int j = addSurf ? this.context.surfaceDepth() : 0;
++                int k = (int) Mth.map(this.context.getSurfaceSecondary(), -1.0D, 1.0D, 0.0D, (double) secRange);
++                int limit = baseThreshold + j + k;
++                return flag ? this.context.isStoneDepthBelowAtMost(limit) : this.context.stoneDepthAbove() <= limit;
+             }
+         };
+     }
++
++    private static final class FloorDepthEval implements ConditionEvaluator {
++        private final MaterialRuleContext ctx;
++        private final int baseThreshold;
++        private final boolean addSurf;
++
++        FloorDepthEval(MaterialRuleContext ctx, int baseThreshold, boolean addSurf) {
++            this.ctx = ctx;
++            this.baseThreshold = baseThreshold;
++            this.addSurf = addSurf;
++        }
++
++        @Override
++        public boolean test() {
++            return this.ctx.stoneDepthAbove() <= (this.addSurf ? this.baseThreshold + this.ctx.surfaceDepth() : this.baseThreshold);
++        }
++
++        @Override
++        public int maxFloorDepthBase() {
++            return this.baseThreshold;
++        }
++
++        @Override
++        public boolean maxFloorDepthAddsSurface() {
++            return this.addSurf;
++        }
++    }
+ }

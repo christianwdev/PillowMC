@@ -1,0 +1,362 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java
+index d52318e..b5927ee 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java
++++ b/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java
+@@ -20,6 +20,11 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+     private static final long ADD_SKY_SOURCE_ENTRY = LightEngine.QueueEntry.increaseSkipOneDirection(15, false, Direction.UP);
+     private final BlockPos.MutableBlockPos mutablePos;
+     private final ChunkSkyLightSources emptyChunkSources;
++    private final int[] centerLowestScratch = new int[256];
++    private final int[] northEdgeScratch = new int[16];
++    private final int[] southEdgeScratch = new int[16];
++    private final int[] westEdgeScratch = new int[16];
++    private final int[] eastEdgeScratch = new int[16];
+ 
+     public SkyLightEngine(LightChunkGetter chunkSource) {
+         this(chunkSource, new SkyLightSectionStorage(chunkSource));
+@@ -144,41 +149,173 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+ 
+     @Override
+     protected void propagateIncrease(long fromNode, long increaseData, int fromLevel) {
+-        BlockState blockstate = null;
+-        int l = this.countEmptySectionsBelowIfAtBorder(fromNode);
++        final int fx = BlockPos.getX(fromNode);
++        final int fy = BlockPos.getY(fromNode);
++        final int fz = BlockPos.getZ(fromNode);
++        final int fromSecX = fx >> 4;
++        final int fromSecY = fy >> 4;
++        final int fromSecZ = fz >> 4;
++        final long fromSecKey = SectionPos.asLong(fromSecX, fromSecY, fromSecZ);
++        final boolean fromEmptyShape = LightEngine.QueueEntry.isFromEmptyShape(increaseData);
++        BlockState blockstate = fromEmptyShape ? AIR_STATE : null;
++        final int emptyBelow = ((fy & 15) == 0 && ((fx & 15) == 0 || (fx & 15) == 15 || (fz & 15) == 0 || (fz & 15) == 15))
++                ? this.countEmptySectionsBelowIfAtBorder(fromNode) : 0;
++
++        final SkyLightSectionStorage st = this.storage;
++        final int maxNewLevel = fromLevel - 1;
++        final boolean matchedFrom = (fromSecKey == this.currentFromSecKey);
++        DataLayer fromLayer = matchedFrom ? this.currentFromLayer : null;
++        boolean fromLayerWritable = matchedFrom && this.currentFromLayerWritable;
++        LightChunk fromChunk = null;
++        net.minecraft.world.level.chunk.LevelChunkSection fromSection = null;
++        BlockState fromSingleState = null;
++        boolean fromChunkLoaded = false;
+ 
+         for (Direction direction : SkyLightEngine.PROPAGATION_DIRECTIONS) {
+-            if (LightEngine.QueueEntry.shouldPropagateInDirection(increaseData, direction)) {
+-                long i1 = BlockPos.offset(fromNode, direction);
+-
+-                if (((SkyLightSectionStorage) this.storage).storingLightForSection(SectionPos.blockToSection(i1))) {
+-                    int j1 = ((SkyLightSectionStorage) this.storage).getStoredLevel(i1);
+-                    int k1 = fromLevel - 1;
+-
+-                    if (k1 > j1) {
+-                        this.mutablePos.set(i1);
+-                        BlockState blockstate1 = this.getState(this.mutablePos);
+-                        int l1 = fromLevel - this.getOpacity(blockstate1);
+-
+-                        if (l1 > j1) {
+-                            if (blockstate == null) {
+-                                blockstate = LightEngine.QueueEntry.isFromEmptyShape(increaseData) ? Blocks.AIR.defaultBlockState() : this.getState(this.mutablePos.set(fromNode));
+-                            }
+-
+-                            if (!this.shapeOccludes(blockstate, blockstate1, direction)) {
+-                                ((SkyLightSectionStorage) this.storage).setStoredLevel(i1, l1);
+-                                if (l1 > 1) {
+-                                    this.enqueueIncrease(i1, LightEngine.QueueEntry.increaseSkipOneDirection(l1, isEmptyShape(blockstate1), direction.getOpposite()));
+-                                }
+-
+-                                this.propagateFromEmptySections(i1, direction, l1, true, l);
+-                            }
++            if (!LightEngine.QueueEntry.shouldPropagateInDirection(increaseData, direction)) {
++                continue;
++            }
++            final int nx = fx + direction.getStepX();
++            final int ny = fy + direction.getStepY();
++            final int nz = fz + direction.getStepZ();
++            final boolean sameSec = (((fx ^ nx) | (fy ^ ny) | (fz ^ nz)) & ~15) == 0;
++
++            if (sameSec) {
++                if (fromLayer == null) {
++                    fromLayer = st.getDataLayer(fromSecKey, true);
++                    if (fromLayer == null) {
++                        continue;
++                    }
++                }
++                final int nlx = nx & 15;
++                final int nly = ny & 15;
++                final int nlz = nz & 15;
++                final int curLevel = fromLayer.get(nlx, nly, nlz);
++                if (maxNewLevel <= curLevel) {
++                    continue;
++                }
++                if (!fromChunkLoaded) {
++                    fromChunkLoaded = true;
++                    if (fromSecKey == this.cachedSecKey) {
++                        fromChunk = this.cachedSecChunk;
++                        fromSection = this.cachedSecObj;
++                        fromSingleState = this.cachedSecSingle;
++                    } else {
++                        fromChunk = this.getChunk(fromSecX, fromSecZ);
++                        fromSection = this.getChunkSection(fromChunk, fromSecY);
++                        fromSingleState = fromSection != null ? fromSection.getSingleBlockState() : null;
++                        this.cachedSecKey = fromSecKey;
++                        this.cachedSecChunk = fromChunk;
++                        this.cachedSecObj = fromSection;
++                        this.cachedSecSingle = fromSingleState;
++                    }
++                }
++                final int newLevel;
++                final boolean toEmpty;
++                if (fromSingleState == AIR_STATE || (fromSection != null && fromSection.hasOnlyAir())) {
++                    newLevel = maxNewLevel;
++                    toEmpty = true;
++                } else {
++                    final BlockState toState = fromSingleState != null ? fromSingleState : this.getStateDirect(fromChunk, fromSection, nx, ny, nz, this.mutablePos);
++                    final int damp = toState.getLightDampening();
++                    newLevel = fromLevel - (damp > 1 ? damp : 1);
++                    if (newLevel <= curLevel) {
++                        continue;
++                    }
++                    toEmpty = isEmptyShape(toState);
++                    if (!fromEmptyShape || !toEmpty) {
++                        if (blockstate == null) {
++                            blockstate = fromSingleState != null ? fromSingleState : this.getStateDirect(fromChunk, fromSection, fx, fy, fz, this.mutablePos);
++                        }
++                        if (this.shapeOccludes(blockstate, toState, direction)) {
++                            continue;
+                         }
+                     }
+                 }
++                if (!fromLayerWritable) {
++                    fromLayer = st.getDataLayerToWrite(fromSecKey);
++                    fromLayerWritable = true;
++                    if (matchedFrom) {
++                        this.currentFromLayer = fromLayer;
++                        this.currentFromLayerWritable = true;
++                    }
++                }
++                final long toNode = BlockPos.asLong(nx, ny, nz);
++                fromLayer.set(nlx, nly, nlz, newLevel);
++                st.markAffectedFast(fromSecKey, nlx, nly, nlz, toNode);
++                if (newLevel > 1) {
++                    this.enqueueIncrease(toNode, LightEngine.QueueEntry.increaseSkipOneDirection(newLevel, toEmpty, direction.getOpposite()));
++                }
++                if (emptyBelow != 0) {
++                    this.propagateFromEmptySections(toNode, direction, newLevel, true, emptyBelow);
++                }
++            } else {
++                blockstate = this.propagateCrossSection(st, direction, fx, fy, fz, nx, ny, nz, fromSecX, fromSecY, fromSecZ, fromLevel, maxNewLevel, fromEmptyShape, blockstate, fromChunkLoaded ? fromChunk : null, emptyBelow);
+             }
+         }
++    }
+ 
++    // PillowMC: extracted cold (~6%) cross-section neighbor path so propagateIncrease stays compact for C2 inlining
++    private BlockState propagateCrossSection(
++            SkyLightSectionStorage st, Direction direction,
++            int fx, int fy, int fz, int nx, int ny, int nz,
++            int fromSecX, int fromSecY, int fromSecZ,
++            int fromLevel, int maxNewLevel, boolean fromEmptyShape, BlockState blockstate,
++            LightChunk knownFromChunk, int emptyBelow) {
++        final int toSecX = nx >> 4;
++        final int toSecY = ny >> 4;
++        final int toSecZ = nz >> 4;
++        final long toSecKey = SectionPos.asLong(toSecX, toSecY, toSecZ);
++        DataLayer toLayer = st.getDataLayer(toSecKey, true);
++        if (toLayer == null) {
++            return blockstate;
++        }
++        final int nlx = nx & 15;
++        final int nly = ny & 15;
++        final int nlz = nz & 15;
++        final int curLevel = toLayer.get(nlx, nly, nlz);
++        if (maxNewLevel <= curLevel) {
++            return blockstate;
++        }
++        final LightChunk toChunk = (toSecX == fromSecX && toSecZ == fromSecZ && knownFromChunk != null) ? knownFromChunk : this.getChunk(toSecX, toSecZ);
++        final net.minecraft.world.level.chunk.LevelChunkSection toSection = this.getChunkSection(toChunk, toSecY);
++        final BlockState toSingle = toSection != null ? toSection.getSingleBlockState() : null;
++        final int newLevel;
++        final boolean toEmpty;
++        if (toSingle == AIR_STATE || (toSection != null && toSection.hasOnlyAir())) {
++            newLevel = maxNewLevel;
++            toEmpty = true;
++        } else {
++            final BlockState toState = toSingle != null ? toSingle : this.getStateDirect(toChunk, toSection, nx, ny, nz, this.mutablePos);
++            final int damp = toState.getLightDampening();
++            newLevel = fromLevel - (damp > 1 ? damp : 1);
++            if (newLevel <= curLevel) {
++                return blockstate;
++            }
++            toEmpty = isEmptyShape(toState);
++            if (!fromEmptyShape || !toEmpty) {
++                if (blockstate == null) {
++                    LightChunk fc = knownFromChunk != null ? knownFromChunk : this.getChunk(fromSecX, fromSecZ);
++                    net.minecraft.world.level.chunk.LevelChunkSection fs = this.getChunkSection(fc, fromSecY);
++                    BlockState fSingle = fs != null ? fs.getSingleBlockState() : null;
++                    blockstate = fSingle != null ? fSingle : this.getStateDirect(fc, fs, fx, fy, fz, this.mutablePos);
++                }
++                if (this.shapeOccludes(blockstate, toState, direction)) {
++                    return blockstate;
++                }
++            }
++        }
++        final long toNode = BlockPos.asLong(nx, ny, nz);
++        toLayer = st.getDataLayerToWrite(toSecKey);
++        toLayer.set(nlx, nly, nlz, newLevel);
++        st.markAffectedFast(toSecKey, nlx, nly, nlz, toNode);
++        if (newLevel > 1) {
++            this.enqueueIncrease(toNode, LightEngine.QueueEntry.increaseSkipOneDirection(newLevel, toEmpty, direction.getOpposite()));
++        }
++        if (emptyBelow != 0) {
++            this.propagateFromEmptySections(toNode, direction, newLevel, true, emptyBelow);
++        }
++        return blockstate;
+     }
+ 
+     @Override
+@@ -325,6 +462,109 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+ 
+     @Override
+     public void propagateLightSources(ChunkPos pos) {
++        final int cx = pos.x();
++        final int cz = pos.z();
++        long i = SectionPos.getZeroNode(cx, cz);
++
++        ((SkyLightSectionStorage) this.storage).setLightEnabled(i, true);
++        ChunkSkyLightSources centerSrc = (ChunkSkyLightSources) Objects.requireNonNullElse(this.getChunkSources(cx, cz), this.emptyChunkSources);
++        ChunkSkyLightSources northSrc = (ChunkSkyLightSources) Objects.requireNonNullElse(this.getChunkSources(cx, cz - 1), this.emptyChunkSources);
++        ChunkSkyLightSources southSrc = (ChunkSkyLightSources) Objects.requireNonNullElse(this.getChunkSources(cx, cz + 1), this.emptyChunkSources);
++        ChunkSkyLightSources westSrc = (ChunkSkyLightSources) Objects.requireNonNullElse(this.getChunkSources(cx - 1, cz), this.emptyChunkSources);
++        ChunkSkyLightSources eastSrc = (ChunkSkyLightSources) Objects.requireNonNullElse(this.getChunkSources(cx + 1, cz), this.emptyChunkSources);
++
++        // PillowMC: unpack 256 center heights + 64 neighbor edge heights once (eliminating ~25,000 SimpleBitStorage.get calls/chunk)
++        final int[] ch = this.centerLowestScratch;
++        final int[] nEdge = this.northEdgeScratch;
++        final int[] sEdge = this.southEdgeScratch;
++        final int[] wEdge = this.westEdgeScratch;
++        final int[] eEdge = this.eastEdgeScratch;
++        int maxCenterH = Integer.MIN_VALUE;
++        int minCenterH = Integer.MAX_VALUE;
++        for (int z = 0; z < 16; ++z) {
++            int row = z << 4;
++            for (int x = 0; x < 16; ++x) {
++                int h = centerSrc.getLowestSourceY(x, z);
++                ch[row | x] = h;
++                if (h > maxCenterH) maxCenterH = h;
++                if (h < minCenterH) minCenterH = h;
++            }
++        }
++        int maxAllH = maxCenterH;
++        for (int idx = 0; idx < 16; ++idx) {
++            int nh = northSrc.getLowestSourceY(idx, 15);
++            int sh = southSrc.getLowestSourceY(idx, 0);
++            int wh = westSrc.getLowestSourceY(15, idx);
++            int eh = eastSrc.getLowestSourceY(0, idx);
++            nEdge[idx] = nh;
++            sEdge[idx] = sh;
++            wEdge[idx] = wh;
++            eEdge[idx] = eh;
++            if (nh > maxAllH) maxAllH = nh;
++            if (sh > maxAllH) maxAllH = sh;
++            if (wh > maxAllH) maxAllH = wh;
++            if (eh > maxAllH) maxAllH = eh;
++        }
++
++        int j = ((SkyLightSectionStorage) this.storage).getTopSectionY(i);
++        int k = ((SkyLightSectionStorage) this.storage).getBottomSectionY();
++        int l = SectionPos.sectionToBlockCoord(cx);
++        int i1 = SectionPos.sectionToBlockCoord(cz);
++
++        for (int j1 = j - 1; j1 >= k; --j1) {
++            long k1 = SectionPos.asLong(cx, j1, cz);
++            DataLayer datalayer = ((SkyLightSectionStorage) this.storage).getDataLayerToWrite(k1);
++
++            if (datalayer != null) {
++                int l1 = SectionPos.sectionToBlockCoord(j1);
++                int i2 = l1 + 15;
++
++                // PillowMC: O(1) zero-allocation full-sky section fill when strictly above all center & neighbor lowest-source heights
++                if (l1 > maxAllH) {
++                    datalayer.fill(15);
++                    continue;
++                }
++
++                boolean flag = false;
++
++                for (int j2 = 0; j2 < 16; ++j2) {
++                    int row = j2 << 4;
++                    for (int k2 = 0; k2 < 16; ++k2) {
++                        int l2 = ch[row | k2];
++
++                        if (l2 <= i2) {
++                            int i3 = j2 == 0 ? nEdge[k2] : ch[row - 16 + k2];
++                            int j3 = j2 == 15 ? sEdge[k2] : ch[row + 16 + k2];
++                            int k3 = k2 == 0 ? wEdge[j2] : ch[row + k2 - 1];
++                            int l3 = k2 == 15 ? eEdge[j2] : ch[row + k2 + 1];
++                            int i4 = Math.max(Math.max(i3, j3), Math.max(k3, l3));
++
++                            int yBot = Math.max(l1, l2);
++                            for (int j4 = i2; j4 >= yBot; --j4) {
++                                datalayer.set(k2, j4 & 15, j2, 15);
++                                if (j4 == l2 || j4 < i4) {
++                                    long k4 = BlockPos.asLong(l + k2, j4, i1 + j2);
++
++                                    this.enqueueIncrease(k4, LightEngine.QueueEntry.increaseSkySourceInDirections(j4 == l2, j4 < i3, j4 < j3, j4 < k3, j4 < l3));
++                                }
++                            }
++
++                            if (l2 < l1) {
++                                flag = true;
++                            }
++                        }
++                    }
++                }
++
++                if (!flag) {
++                    break;
++                }
++            }
++        }
++    }
++
++    // PillowMC: pruned neighbor sky-source seeding for ParallelChunkLighter (only columns with Manhattan distance <= 14 to center chunk)
++    void propagateLightSourcesNeighbor(ChunkPos pos, int centerMinX, int centerMaxX, int centerMinZ, int centerMaxZ) {
+         long i = SectionPos.getZeroNode(pos.x(), pos.z());
+ 
+         ((SkyLightSectionStorage) this.storage).setLightEnabled(i, true);
+@@ -348,7 +588,18 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+                 boolean flag = false;
+ 
+                 for (int j2 = 0; j2 < 16; ++j2) {
++                    int wz = i1 + j2;
++                    int dz = wz < centerMinZ ? centerMinZ - wz : (wz > centerMaxZ ? wz - centerMaxZ : 0);
++                    if (dz > 14) {
++                        continue;
++                    }
++                    int maxDx = 14 - dz;
+                     for (int k2 = 0; k2 < 16; ++k2) {
++                        int wx = l + k2;
++                        int dx = wx < centerMinX ? centerMinX - wx : (wx > centerMaxX ? wx - centerMaxX : 0);
++                        if (dx > maxDx) {
++                            continue;
++                        }
+                         int l2 = chunkskylightsources.getLowestSourceY(k2, j2);
+ 
+                         if (l2 <= i2) {
+@@ -361,7 +612,7 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+                             for (int j4 = i2; j4 >= Math.max(l1, l2); --j4) {
+                                 datalayer.set(k2, SectionPos.sectionRelative(j4), j2, 15);
+                                 if (j4 == l2 || j4 < i4) {
+-                                    long k4 = BlockPos.asLong(l + k2, j4, i1 + j2);
++                                    long k4 = BlockPos.asLong(wx, j4, wz);
+ 
+                                     this.enqueueIncrease(k4, LightEngine.QueueEntry.increaseSkySourceInDirections(j4 == l2, j4 < i3, j4 < j3, j4 < k3, j4 < l3));
+                                 }
+@@ -379,6 +630,5 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+                 }
+             }
+         }
+-
+     }
+ }

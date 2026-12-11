@@ -1,0 +1,56 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+index 89bcf9e..6f131a2 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/GradientFunction.java
+@@ -18,7 +18,7 @@ import net.minecraft.world.level.levelgen.densityfunction.TilingMode;
+ 
+ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromCoordinate, int toCoordinate, float fromValue, float toValue) implements DensityFunction {
+ 
+-    public static final MapCodec<GradientFunction> CODEC = RecordCodecBuilder.mapCodec((instance) -> {
++    public static final MapCodec<GradientFunction> CODEC = RecordCodecBuilder.<GradientFunction>mapCodec((instance) -> {
+         return instance.group(Direction.Axis.CODEC.fieldOf("axis").forGetter(GradientFunction::axis), TilingMode.CODEC.optionalFieldOf("tiling", TilingMode.CLAMP_TO_EDGE).forGetter(GradientFunction::tiling), Codec.INT.fieldOf("from_coordinate").forGetter(GradientFunction::fromCoordinate), Codec.INT.fieldOf("to_coordinate").forGetter(GradientFunction::toCoordinate), DensityFunctions.NOISE_VALUE_CODEC.fieldOf("from_value").forGetter(GradientFunction::fromValue), DensityFunctions.NOISE_VALUE_CODEC.fieldOf("to_value").forGetter(GradientFunction::toValue)).apply(instance, GradientFunction::new);
+     }).validate(GradientFunction::validate);
+ 
+@@ -88,14 +88,14 @@ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromC
+                     }
+                     break;
+                 case Y:
+-                    for (int k = 0; k < volume.sizeY(); ++k) {
+-                        float f1 = sampler.compute(volume.blockY(k));
+-
+-                        for (int l = 0; l < volume.sizeZ(); ++l) {
+-                            for (int i1 = 0; i1 < volume.sizeX(); ++i1) {
+-                                output.set(volume.indexUnchecked(i1, k, l), f1);
+-                            }
+-                        }
++                    final float[] raw = output.rawValues();
++                    final int sizeY = volume.sizeY();
++                    final int columns = volume.sizeX() * volume.sizeZ();
++                    for (int k = 0; k < sizeY; ++k) {
++                        raw[k] = sampler.compute(volume.blockY(k));
++                    }
++                    for (int c = 1; c < columns; ++c) {
++                        System.arraycopy(raw, 0, raw, c * sizeY, sizeY);
+                     }
+                     break;
+                 case Z:
+@@ -131,6 +131,19 @@ public record GradientFunction(Direction.Axis axis, TilingMode tiling, int fromC
+ 
+             return this.fromValue + (float) j * this.coordinateFactor;
+         }
++
++        @Override
++        public float constantValueForVolume(SamplerContext context, DensityVolume volume) {
++            if (this.axis == Direction.Axis.Y) {
++                if (volume.minBlockY() >= this.maxCoordinate) {
++                    return this.compute(this.maxCoordinate);
++                }
++                if (volume.maxBlockY() <= this.minCoordinate) {
++                    return this.compute(this.minCoordinate);
++                }
++            }
++            return Float.NaN;
++        }
+     }
+ 
+     private static record RepeatSampler(Direction.Axis axis, int fromCoordinate, int coordinateRange, float fromValue, float coordinateFactor) implements GradientFunction.GradientSampler {

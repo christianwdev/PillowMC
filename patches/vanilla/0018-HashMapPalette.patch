@@ -1,0 +1,66 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java b/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java
+index 39d8f80..1e92d13 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java
++++ b/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java
+@@ -14,6 +14,8 @@ public class HashMapPalette<T> implements Palette<T> {
+ 
+     private final CrudeIncrementalIntIdentityHashBiMap<T> values;
+     private final int bits;
++    private T lastValue;
++    private int lastId = -1;
+ 
+     public HashMapPalette(int bits, List<T> values) {
+         this(bits);
+@@ -38,15 +40,20 @@ public class HashMapPalette<T> implements Palette<T> {
+ 
+     @Override
+     public int idFor(T value, PaletteResize<T> resizeHandler) {
++        if (value == this.lastValue && this.lastId >= 0) {
++            return this.lastId;
++        }
+         int i = this.values.getId(value);
+ 
+         if (i == -1) {
+             i = this.values.add(value);
+             if (i >= 1 << this.bits) {
+-                i = resizeHandler.onResize(this.bits + 1, value);
++                return resizeHandler.onResize(this.bits + 1, value);
+             }
+         }
+ 
++        this.lastValue = value;
++        this.lastId = i;
+         return i;
+     }
+ 
+@@ -72,8 +79,19 @@ public class HashMapPalette<T> implements Palette<T> {
+         }
+     }
+ 
++    public T valueForFast(int index) {
++        T t0 = (T) this.values.byId(index);
++        return t0 != null ? t0 : this.throwMissing(index);
++    }
++
++    private T throwMissing(int index) {
++        throw new MissingPaletteEntryException(index);
++    }
++
+     @Override
+     public void read(FriendlyByteBuf buffer, IdMap<T> globalMap) {
++        this.lastValue = null;
++        this.lastId = -1;
+         this.values.clear();
+         int i = buffer.readVarInt();
+ 
+@@ -107,8 +125,8 @@ public class HashMapPalette<T> implements Palette<T> {
+     }
+ 
+     public List<T> getEntries() {
+-        ArrayList<T> arraylist = new ArrayList();
+-        Iterator iterator = this.values.iterator();
++        ArrayList<T> arraylist = new ArrayList<>();
++        Iterator<T> iterator = this.values.iterator();
+ 
+         Objects.requireNonNull(arraylist);
+         iterator.forEachRemaining(arraylist::add);

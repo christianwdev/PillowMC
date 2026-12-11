@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-index e37904285..27f0c5e69 100644
+index e37904285..2381996fd 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 @@ -93,6 +93,9 @@ public abstract class ChunkGenerator {
@@ -12,7 +12,7 @@ index e37904285..27f0c5e69 100644
  
      public ChunkGenerator(BiomeSource biomeSource) {
          this(biomeSource, (holder) -> {
-@@ -324,25 +327,34 @@ public abstract class ChunkGenerator {
+@@ -324,26 +327,40 @@ public abstract class ChunkGenerator {
              SectionPos sectionpos = SectionPos.of(chunkpos, level.getMinSectionY());
              BlockPos blockpos = sectionpos.origin();
              Registry<Structure> registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
@@ -56,9 +56,15 @@ index e37904285..27f0c5e69 100644
 -            });
 +            }
              set.retainAll(this.biomeSource.possibleBiomes());
++            BiomeGenerationSettings[] chunkBiomeSettings = new BiomeGenerationSettings[set.size()];
++            int bgsIdx = 0;
++            for (Holder<Biome> bHolder : set) {
++                chunkBiomeSettings[bgsIdx++] = (BiomeGenerationSettings) this.generationSettingsGetter.apply(bHolder);
++            }
              int j = list.size();
              FeaturePlacer featureplacer = new FeaturePlacer(level, this);
-@@ -392,9 +404,9 @@ public abstract class ChunkGenerator {
+ 
+@@ -392,9 +409,9 @@ public abstract class ChunkGenerator {
                                  HolderSet<PlacedFeature> holderset = (HolderSet) list1.get(l);
                                  FeatureSorter.StepFeatureData featuresorter_stepfeaturedata = (FeatureSorter.StepFeatureData) list.get(l);
  
@@ -71,7 +77,25 @@ index e37904285..27f0c5e69 100644
                              }
                          }
  
-@@ -457,17 +469,21 @@ public abstract class ChunkGenerator {
+@@ -418,7 +435,16 @@ public abstract class ChunkGenerator {
+ 
+                             try {
+                                 level.setCurrentlyGenerating(supplier1);
+-                                featureplacer.placeWithBiomeCheck(placedfeature, worldgenrandom, blockpos);
++                                boolean allBiomesHave = true;
++                                if (chunkBiomeSettings.length > 1) {
++                                    for (int bi = 0; bi < chunkBiomeSettings.length; ++bi) {
++                                        if (!chunkBiomeSettings[bi].hasFeature(placedfeature)) {
++                                            allBiomesHave = false;
++                                            break;
++                                        }
++                                    }
++                                }
++                                featureplacer.placeWithBiomeCheck(placedfeature, worldgenrandom, blockpos, allBiomesHave, cx0, cz0);
+                             } catch (Exception exception1) {
+                                 CrashReport crashreport1 = CrashReport.forThrowable(exception1, "Feature placement");
+                                 CrashReportCategory crashreportcategory1 = crashreport1.addCategory("Feature");
+@@ -457,17 +483,21 @@ public abstract class ChunkGenerator {
  
          org.bukkit.World world = worldgenlevel.getMinecraftWorld().getWorld();
          // only call when a populator is present (prevents unnecessary entity conversion)

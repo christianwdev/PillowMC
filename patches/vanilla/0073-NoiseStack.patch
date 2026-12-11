@@ -1,0 +1,207 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+index 91eaccc..af7992e 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
+@@ -70,6 +70,10 @@ public class NoiseStack implements Noise {
+ 
+     }
+ 
++    public void addToVolumeMasked(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, float[] mask, float skipValue) {
++        this.addToVolume(buffer, volume, xzScale, yScale, amplitude);
++    }
++
+     @VisibleForTesting
+     public Noise getLayer(int index) {
+         return this.layers[index].noise;
+@@ -77,7 +81,7 @@ public class NoiseStack implements Noise {
+ 
+     public static class Builder {
+ 
+-        private final List<NoiseStack.Layer> layers = new ArrayList();
++        private final List<NoiseStack.Layer> layers = new ArrayList<>();
+ 
+         private Builder() {}
+ 
+@@ -95,75 +99,152 @@ public class NoiseStack implements Noise {
+         }
+ 
+         public NoiseStack build() {
+-            NoiseStack.Layer[] anoisestack_layer = (NoiseStack.Layer[]) this.layers.toArray((i) -> {
+-                return new NoiseStack.Layer[i];
+-            });
+-
+-            return (NoiseStack) (this.layers.stream().allMatch((noisestack_layer) -> {
+-                return noisestack_layer.noise.getClass() == PerlinNoise.class;
+-            }) ? new NoiseStack.Perlin(anoisestack_layer) : (this.layers.stream().allMatch((noisestack_layer) -> {
+-                return noisestack_layer.noise.getClass() == SmearedPerlinNoise.class;
+-            }) ? new NoiseStack.SmearedPerlin(anoisestack_layer) : new NoiseStack(anoisestack_layer)));
++            NoiseStack.Layer[] anoisestack_layer = this.layers.toArray(NoiseStack.Layer[]::new);
++
++            boolean allPerlin = true;
++            boolean allSmeared = true;
++            for (NoiseStack.Layer l : anoisestack_layer) {
++                Class<?> c = l.noise.getClass();
++                if (c != PerlinNoise.class) allPerlin = false;
++                if (c != SmearedPerlinNoise.class) allSmeared = false;
++            }
++            return allPerlin ? new NoiseStack.Perlin(anoisestack_layer) : (allSmeared ? new NoiseStack.SmearedPerlin(anoisestack_layer) : new NoiseStack(anoisestack_layer));
+         }
+     }
+ 
+-    private static class Perlin extends NoiseStack {
++    // PillowMC: SoA typed arrays eliminate interface dispatch and Layer record dereferencing in hot loops
++    private static final class Perlin extends NoiseStack {
++
++        private final PerlinNoise[] noises;
++        private final double[] frequencies;
++        private final float[] amplitudes;
+ 
+         private Perlin(NoiseStack.Layer[] layers) {
+             super(layers);
++            int n = layers.length;
++            this.noises = new PerlinNoise[n];
++            this.frequencies = new double[n];
++            this.amplitudes = new float[n];
++            for (int i = 0; i < n; ++i) {
++                this.noises[i] = (PerlinNoise) layers[i].noise;
++                this.frequencies[i] = layers[i].frequency;
++                this.amplitudes[i] = layers[i].amplitude;
++            }
+         }
+ 
+         @Override
+         public float get(double x, double y, double z) {
++            final PerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
+             float f = 0.0F;
+-
+-            for (NoiseStack.Layer noisestack_layer : this.layers) {
+-                double d3 = noisestack_layer.frequency;
+-
+-                f += noisestack_layer.amplitude * noisestack_layer.noise.get(x * d3, y * d3, z * d3);
++            if (y == 0.0D) {
++                for (int i = 0, n = ns.length; i < n; ++i) {
++                    double d3 = freqs[i];
++                    f += amps[i] * ns[i].getAtY0(x * d3, z * d3);
++                }
++                return f;
+             }
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d3 = freqs[i];
++                f += amps[i] * ns[i].get(x * d3, y * d3, z * d3);
++            }
++            return f;
++        }
+ 
++        @Override
++        public float get(double x, double y) {
++            final PerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            float f = 0.0F;
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d2 = freqs[i];
++                f += amps[i] * ns[i].get(x * d2, y * d2);
++            }
+             return f;
+         }
+ 
+         @Override
+         public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
+-            for (NoiseStack.Layer noisestack_layer : this.layers) {
+-                double d2 = noisestack_layer.frequency;
+-
+-                noisestack_layer.noise.addToVolume(buffer, volume, xzScale * d2, yScale * d2, amplitude * noisestack_layer.amplitude);
++            final PerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            final PerlinNoise.VolumeScratch scratch = PerlinNoise.borrowScratch();
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d2 = freqs[i];
++                ns[i].addToVolumeWithScratch(buffer, volume, xzScale * d2, yScale * d2, amplitude * amps[i], scratch);
+             }
+-
+         }
+     }
+ 
+-    private static class SmearedPerlin extends NoiseStack {
++    private static final class SmearedPerlin extends NoiseStack {
++
++        private final SmearedPerlinNoise[] noises;
++        private final double[] frequencies;
++        private final float[] amplitudes;
+ 
+         private SmearedPerlin(NoiseStack.Layer[] layers) {
+             super(layers);
++            int n = layers.length;
++            this.noises = new SmearedPerlinNoise[n];
++            this.frequencies = new double[n];
++            this.amplitudes = new float[n];
++            for (int i = 0; i < n; ++i) {
++                this.noises[i] = (SmearedPerlinNoise) layers[i].noise;
++                this.frequencies[i] = layers[i].frequency;
++                this.amplitudes[i] = layers[i].amplitude;
++            }
+         }
+ 
+         @Override
+         public float get(double x, double y, double z) {
++            final SmearedPerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
+             float f = 0.0F;
+-
+-            for (NoiseStack.Layer noisestack_layer : this.layers) {
+-                double d3 = noisestack_layer.frequency;
+-
+-                f += noisestack_layer.amplitude * noisestack_layer.noise.get(x * d3, y * d3, z * d3);
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d3 = freqs[i];
++                f += amps[i] * ns[i].get(x * d3, y * d3, z * d3);
+             }
++            return f;
++        }
+ 
++        @Override
++        public float get(double x, double y) {
++            final SmearedPerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            float f = 0.0F;
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d2 = freqs[i];
++                f += amps[i] * ns[i].get(x * d2, y * d2);
++            }
+             return f;
+         }
+ 
+         @Override
+         public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
+-            for (NoiseStack.Layer noisestack_layer : this.layers) {
+-                double d2 = noisestack_layer.frequency;
+-
+-                noisestack_layer.noise.addToVolume(buffer, volume, xzScale * d2, yScale * d2, amplitude * noisestack_layer.amplitude);
++            final SmearedPerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            final PerlinNoise.VolumeScratch scratch = PerlinNoise.borrowScratch();
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d2 = freqs[i];
++                ns[i].addToVolumeWithScratch(buffer, volume, xzScale * d2, yScale * d2, amplitude * amps[i], scratch);
+             }
++        }
+ 
++        @Override
++        public void addToVolumeMasked(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, float[] mask, float skipValue) {
++            final SmearedPerlinNoise[] ns = this.noises;
++            final double[] freqs = this.frequencies;
++            final float[] amps = this.amplitudes;
++            final PerlinNoise.VolumeScratch scratch = PerlinNoise.borrowScratch();
++            for (int i = 0, n = ns.length; i < n; ++i) {
++                double d2 = freqs[i];
++                ns[i].addToVolumeMaskedWithScratch(buffer, volume, xzScale * d2, yScale * d2, amplitude * amps[i], scratch, mask, skipValue);
++            }
+         }
+     }
+ 

@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..5a4235a9f 100644
+index 29f5faf05..a92c6a1ad 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-@@ -404,23 +404,183 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -404,23 +404,196 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer aquifer = noiseChunk.aquifer();
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          DensityVolume densityvolume = noiseChunk.volume();
@@ -10,24 +10,36 @@ index 29f5faf05..5a4235a9f 100644
 +        NoiseGeneratorSettings genSettings = this.settings.value();
 +        BlockState defaultBlock = genSettings.defaultBlock();
 +        DensitySampler.Bound densitysampler_bound = noiseChunk.cachingSamplers().get(genSettings.noiseRouter().finalDensity());
- 
-         try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
++
++        // PillowMC: fast section-level fill path with top-down open-sky pruning (skips evaluating finalDensity above max provable terrain+aquifer Y)
++        final boolean useFastPath = !SharedConstants.DEBUG_AQUIFERS && !SharedConstants.DEBUG_DISABLE_FLUID_GENERATION
++                && densityvolume.sizeX() == 16 && densityvolume.sizeZ() == 16
++                && densityvolume.stepBlockX() == 1 && densityvolume.stepBlockY() == 1 && densityvolume.stepBlockZ() == 1
++                && defaultBlock != NoiseBasedChunkGenerator.AIR;
++        final int seaLevel = genSettings.seaLevel();
++        final int airAboveY = (aquifer instanceof Aquifer.NoiseBasedAquifer nba) ? Math.max(nba.skipSamplingAboveY(), seaLevel - 1) : (seaLevel - 1);
++        DensityVolume sampleVol = densityvolume;
++        if (useFastPath && densityvolume.sizeY() > 64) {
++            int prunedY = densitysampler_bound.highestOutsideNegRangeY(densityvolume, airAboveY + 1, Float.NEGATIVE_INFINITY);
++            int topNeededY = Math.max(airAboveY, prunedY);
++            int alignedMaxY = Math.min(densityvolume.maxBlockY(), topNeededY | 15);
++            if (alignedMaxY >= densityvolume.minBlockY() && alignedMaxY <= densityvolume.maxBlockY() - 16) {
++                sampleVol = new DensityVolume(16, alignedMaxY - densityvolume.minBlockY() + 1, 16, densityvolume.minBlockX(), densityvolume.minBlockY(), densityvolume.minBlockZ(), 1, 1, 1);
++            }
++        }
++
++        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(sampleVol)) {
 +            final float[] raw = scopeddensitybuffer.rawValues();
-+            final int sizeX = densityvolume.sizeX();
-+            final int sizeY = densityvolume.sizeY();
-+            final int sizeZ = densityvolume.sizeZ();
-+            final int minBlockX = densityvolume.minBlockX();
-+            final int minBlockY = densityvolume.minBlockY();
-+            final int minBlockZ = densityvolume.minBlockZ();
++            final int sizeX = sampleVol.sizeX();
++            final int sizeY = sampleVol.sizeY();
++            final int sizeZ = sampleVol.sizeZ();
++            final int minBlockX = sampleVol.minBlockX();
++            final int minBlockY = sampleVol.minBlockY();
++            final int minBlockZ = sampleVol.minBlockZ();
 +
 +            // PillowMC: fast section-level fill path for standard 16xNx16 chunk volumes without debug flags
-+            if (!SharedConstants.DEBUG_AQUIFERS && !SharedConstants.DEBUG_DISABLE_FLUID_GENERATION && sizeX == 16 && sizeZ == 16
-+                    && densityvolume.stepBlockX() == 1 && densityvolume.stepBlockY() == 1 && densityvolume.stepBlockZ() == 1
-+                    && defaultBlock != NoiseBasedChunkGenerator.AIR) {
++            if (useFastPath) {
 +                final boolean defaultPlainSolid = !defaultBlock.isAir() && !defaultBlock.isRandomlyTicking() && defaultBlock.getFluidState().isEmpty();
-+                final int seaLevel = genSettings.seaLevel();
-+                final int airAboveY = (aquifer instanceof Aquifer.NoiseBasedAquifer nba) ? Math.max(nba.skipSamplingAboveY(), seaLevel - 1) : (seaLevel - 1);
 +
 +                final LevelChunkSection[] sections = chunk.getSections();
 +                final int minSecY = chunk.getMinSectionY();
@@ -169,7 +181,9 @@ index 29f5faf05..5a4235a9f 100644
 +                }
 +                return;
 +            }
-+
+ 
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
 +            // Fallback path for debug modes or non-standard volumes
 +            for (int i = 0; i < sizeZ; ++i) {
                  int j = densityvolume.blockZ(i);
@@ -192,12 +206,12 @@ index 29f5faf05..5a4235a9f 100644
                          }
  
                          blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
-@@ -437,7 +597,165 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -437,7 +610,165 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                  }
              }
          }
 +    }
- 
++
 +    // PillowMC: dedicated small JIT-friendly method for direct 4-bit raw section fill (avoids C2 huge-method deopt in doFill)
 +    private static boolean doFillMixedSectionFast(
 +            ChunkAccess chunk,
@@ -324,7 +338,7 @@ index 29f5faf05..5a4235a9f 100644
 +        }
 +        return mask;
 +    }
-+
+ 
 +    private static boolean finishMixedSectionFallback(
 +            ChunkAccess chunk, LevelChunkSection section, Aquifer aquifer, BlockState defaultBlock,
 +            Heightmap oceanFloor, Heightmap worldSurface, float[] raw, int sizeY,

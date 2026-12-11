@@ -1,0 +1,66 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/GradientNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/GradientNoise.java
+index 1a30015..ba20afc 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/synth/GradientNoise.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/synth/GradientNoise.java
+@@ -6,9 +6,19 @@ import net.minecraft.util.RandomSource;
+ public abstract class GradientNoise implements Noise {
+ 
+     protected static final GradientNoise.Gradient[] GRADIENT = new GradientNoise.Gradient[]{new GradientNoise.Gradient(1, 1, 0), new GradientNoise.Gradient(-1, 1, 0), new GradientNoise.Gradient(1, -1, 0), new GradientNoise.Gradient(-1, -1, 0), new GradientNoise.Gradient(1, 0, 1), new GradientNoise.Gradient(-1, 0, 1), new GradientNoise.Gradient(1, 0, -1), new GradientNoise.Gradient(-1, 0, -1), new GradientNoise.Gradient(0, 1, 1), new GradientNoise.Gradient(0, -1, 1), new GradientNoise.Gradient(0, 1, -1), new GradientNoise.Gradient(0, -1, -1), new GradientNoise.Gradient(1, 1, 0), new GradientNoise.Gradient(0, -1, 1), new GradientNoise.Gradient(-1, 1, 0), new GradientNoise.Gradient(0, -1, -1)};
++    // PillowMC: flat primitive gradient tables (zero object dereferencing, bit-exact IEEE-754 parity with Gradient.dot)
++    protected static final float[] GRAD_X = new float[]{1.0F, -1.0F, 1.0F, -1.0F, 1.0F, -1.0F, 1.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, -1.0F, 0.0F};
++    protected static final float[] GRAD_Y = new float[]{1.0F, 1.0F, -1.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, -1.0F, 1.0F, -1.0F, 1.0F, -1.0F, 1.0F, -1.0F};
++    protected static final float[] GRAD_Z = new float[]{0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 1.0F, -1.0F, -1.0F, 1.0F, 1.0F, -1.0F, -1.0F, 0.0F, 1.0F, 0.0F, -1.0F};
+     private static final int ROUND_OFF = 33554432;
+     private static final double HALF_ROUND_OFF = Math.nextDown(1.6777216E7D);
+     protected final byte[] perms;
++    // PillowMC: doubled unsigned permutation table (512 entries, eliminates & 255 on perm[a + b] and perm[a + b + 1])
++    protected final int[] perm512;
++    // PillowMC: direct gradient lookup indexed by perm slot (eliminates dependent perm[idx] -> &15 -> GRAD_X/Y/Z pointer chase)
++    protected final float[] permGx;
++    protected final float[] permGy;
++    protected final float[] permGz;
+     protected final double offsetX;
+     protected final double offsetY;
+     protected final double offsetZ;
+@@ -35,18 +45,38 @@ public abstract class GradientNoise implements Noise {
+             this.perms[k + j] = b0;
+         }
+ 
++        this.perm512 = new int[512];
++        this.permGx = new float[512];
++        this.permGy = new float[512];
++        this.permGz = new float[512];
++        for (int i = 0; i < 256; ++i) {
++            int v = this.perms[i] & 255;
++            int h = v & 15;
++            float gx = GRAD_X[h];
++            float gy = GRAD_Y[h];
++            float gz = GRAD_Z[h];
++            this.perm512[i] = v;
++            this.perm512[i + 256] = v;
++            this.permGx[i] = gx;
++            this.permGx[i + 256] = gx;
++            this.permGy[i] = gy;
++            this.permGy[i + 256] = gy;
++            this.permGz[i] = gz;
++            this.permGz[i + 256] = gz;
++        }
+     }
+ 
+     protected int permute(int x) {
+-        return this.perms[x & 255] & 255;
++        return this.perm512[x & 255];
+     }
+ 
+     protected GradientNoise.Gradient permuteToGrad(int x) {
+-        return GradientNoise.GRADIENT[this.permute(x) & 15];
++        return GradientNoise.GRADIENT[this.perm512[x & 255] & 15];
+     }
+ 
+     protected static float gradDot(int hash, float x, float y, float z) {
+-        return GradientNoise.GRADIENT[hash & 15].dot(x, y, z);
++        int h = hash & 15;
++        return GRAD_X[h] * x + GRAD_Y[h] * y + GRAD_Z[h] * z;
+     }
+ 
+     protected static double wrap(double x) {

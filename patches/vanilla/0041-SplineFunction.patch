@@ -1,0 +1,62 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+index 8556fdd..45ebe65 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+@@ -27,7 +27,8 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+ 
+     @Override
+     public DensitySampler compileSampler(DensityFunction.CompileContext context) {
+-        return new SplineFunction.Sampler(context, this.spline);
++        boolean yInvariant = (this.domainAxes() & DensityFunction.AXIS_Y) == 0;
++        return new SplineFunction.Sampler(context, this.spline, yInvariant);
+     }
+ 
+     @Override
+@@ -90,8 +91,9 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+ 
+         private final BoundedFloatFunction<SplineFunction.SplineInput> sampler;
+         private final int coordinateCount;
++        private final boolean yInvariant;
+ 
+-        public Sampler(DensityFunction.CompileContext context, CubicSpline<SplineFunction.Coordinate> spline) {
++        public Sampler(DensityFunction.CompileContext context, CubicSpline<SplineFunction.Coordinate> spline, boolean yInvariant) {
+             Map<DensityFunction, SplineFunction.SamplerCoordinate> map = new HashMap();
+ 
+             this.sampler = CubicSpline.asSampler(spline.mapCoordinates((splinefunction_coordinate) -> {
+@@ -103,14 +105,34 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+                 });
+             }));
+             this.coordinateCount = map.size();
++            this.yInvariant = yInvariant;
+         }
+ 
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            final int sizeY = volume.sizeY();
++            // PillowMC: 2D splines (offset, factor, jaggedness) depend only on (X, Z) — evaluate once per column instead of sizeY times!
++            if (this.yInvariant && sizeY > 1) {
++                final int columns = volume.sizeX() * volume.sizeZ();
++                DensityVolume vol2d = new DensityVolume(volume.sizeX(), 1, volume.sizeZ(), volume.minBlockX(), volume.minBlockY(), volume.minBlockZ(), volume.stepBlockX(), 1, volume.stepBlockZ());
++                final float[] out = outputBuffer.rawValues();
++                try (SplineFunction.BufferSplineInput splineInput = new SplineFunction.BufferSplineInput(context, vol2d, this.coordinateCount)) {
++                    int outOff = 0;
++                    for (int c = 0; c < columns; ++c) {
++                        splineInput.index = c;
++                        float val = this.sampler.apply(splineInput);
++                        Arrays.fill(out, outOff, outOff + sizeY, val);
++                        outOff += sizeY;
++                    }
++                }
++                return;
++            }
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+             try (SplineFunction.BufferSplineInput splinefunction_buffersplineinput = new SplineFunction.BufferSplineInput(context, volume, this.coordinateCount)) {
+-                for (int i = 0; i < outputBuffer.size(); ++i) {
++                for (int i = 0; i < len; ++i) {
+                     splinefunction_buffersplineinput.index = i;
+-                    outputBuffer.set(i, this.sampler.apply(splinefunction_buffersplineinput));
++                    out[i] = this.sampler.apply(splinefunction_buffersplineinput);
+                 }
+             }
+ 
