@@ -1,0 +1,129 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
+index bd0673b..86a62bf 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
++++ b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
+@@ -56,6 +56,10 @@ public class SectionStorage<R, P> implements AutoCloseable {
+     private final ChunkIOErrorReporter errorReporter;
+     protected final LevelHeightAccessor levelHeightAccessor;
+     private final LongSet loadedChunks = new LongOpenHashSet();
++    // PillowMC: per-chunk 32-bit bitmask of sections that contain a present value in `storage` (eliminates 24 map lookups/chunk on empty POI chunks!)
++    private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap nonEmptySectionMask = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
++    private final boolean useSectionMask;
++    private final int maskMinSectionY;
+     private final Long2ObjectMap<CompletableFuture<Optional<SectionStorage.PackedChunk<P>>>> pendingLoads = new Long2ObjectOpenHashMap();
+     private final Object loadLock = new Object();
+ 
+@@ -68,6 +72,32 @@ public class SectionStorage<R, P> implements AutoCloseable {
+         this.registryAccess = registryAccess;
+         this.errorReporter = errorReporter;
+         this.levelHeightAccessor = levelHeightAccessor;
++        this.maskMinSectionY = levelHeightAccessor.getMinSectionY();
++        int secCount = levelHeightAccessor.getMaxSectionY() - this.maskMinSectionY + 1;
++        this.useSectionMask = secCount > 0 && secCount <= 32;
++        this.nonEmptySectionMask.defaultReturnValue(0);
++    }
++
++    private void markSectionNonEmpty(int cx, int sy, int cz) {
++        if (this.useSectionMask) {
++            int bit = sy - this.maskMinSectionY;
++            if (bit >= 0 && bit < 32) {
++                long ck = ChunkPos.pack(cx, cz);
++                this.nonEmptySectionMask.put(ck, this.nonEmptySectionMask.get(ck) | (1 << bit));
++            }
++        }
++    }
++
++    protected final boolean supportsSectionMask() {
++        return this.useSectionMask;
++    }
++
++    protected final int getChunkSectionMask(int cx, int cz) {
++        long ck = ChunkPos.pack(cx, cz);
++        if (!this.loadedChunks.contains(ck)) {
++            this.unpackChunk(new ChunkPos(cx, cz));
++        }
++        return this.nonEmptySectionMask.get(ck);
+     }
+ 
+     protected void tick(BooleanSupplier haveTime) {
+@@ -94,7 +124,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+                 if (optional != null) {
+                     long i = long2objectmap_entry.getLongKey();
+ 
+-                    this.unpackChunk(ChunkPos.unpack(i), (SectionStorage.PackedChunk) optional.orElse((Object) null));
++                    this.unpackChunk(ChunkPos.unpack(i), optional.orElse(null));
+                     iterator.remove();
+                     this.loadedChunks.add(i);
+                 }
+@@ -161,6 +191,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+                 });
+ 
+                 this.storage.put(sectionPos, Optional.of(r0));
++                this.markSectionNonEmpty(SectionPos.x(sectionPos), SectionPos.y(sectionPos), SectionPos.z(sectionPos));
+                 return r0;
+             }
+         }
+@@ -196,14 +227,35 @@ public class SectionStorage<R, P> implements AutoCloseable {
+         }
+     }
+ 
++    /**
++     * Fork optimization: unpacks chunk once and reports whether ANY section in this chunk has stored data.
++     * Allows SerializableChunkData.read() to skip 24 main-thread PoiManager checks when both disk POI and block POI mask are empty.
++     */
++    public boolean ensureChunkUnpackedHasData(ChunkPos chunkPos) {
++        this.unpackChunk(chunkPos);
++        if (this.useSectionMask) {
++            return this.nonEmptySectionMask.get(chunkPos.pack()) != 0;
++        }
++        int minSec = this.levelHeightAccessor.getMinSectionY();
++        int maxSec = this.levelHeightAccessor.getMaxSectionY();
++        for (int y = minSec; y <= maxSec; ++y) {
++            Optional<R> opt = this.get(getKey(chunkPos, y));
++            if (opt != null && opt.isPresent()) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     private CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> tryRead(ChunkPos chunkPos) {
+         RegistryOps<Tag> registryops = this.registryAccess.<Tag>createSerializationContext(NbtOps.INSTANCE);
+ 
+-        return this.simpleRegionStorage.read(chunkPos).thenApplyAsync((optional) -> {
++        // Fork optimization: run inline on the parallel ChunkIO-Reader thread (zero extra ForkJoinPool hop for 98% empty POI chunks)
++        return this.simpleRegionStorage.read(chunkPos).thenApply((optional) -> {
+             return optional.map((compoundtag) -> {
+                 return SectionStorage.PackedChunk.parse(this.codec, registryops, compoundtag, this.simpleRegionStorage, this.levelHeightAccessor);
+             });
+-        }, Util.backgroundExecutor().forName("parseSection")).exceptionally((throwable) -> {
++        }).exceptionally((throwable) -> {
+             if (throwable instanceof CompletionException) {
+                 throwable = throwable.getCause();
+             }
+@@ -235,13 +287,13 @@ public class SectionStorage<R, P> implements AutoCloseable {
+                 });
+ 
+                 this.storage.put(k, optional);
+-                optional.ifPresent((object) -> {
++                if (optional.isPresent()) {
++                    this.markSectionNonEmpty(pos.x(), j, pos.z());
+                     this.onSectionLoad(k);
+                     if (flag) {
+                         this.setDirty(k);
+                     }
+-
+-                });
++                }
+             }
+         }
+ 
+@@ -323,7 +375,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+ 
+             for (int i = levelHeightAccessor.getMinSectionY(); i <= levelHeightAccessor.getMaxSectionY(); ++i) {
+                 Optional<T> optional = optionaldynamic.get(Integer.toString(i)).result().flatMap((dynamic2) -> {
+-                    DataResult dataresult = codec.parse(dynamic2);
++                    DataResult<T> dataresult = codec.parse(dynamic2);
+                     Logger logger = SectionStorage.LOGGER;
+ 
+                     Objects.requireNonNull(logger);

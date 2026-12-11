@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
-index a473014de..93154e53d 100644
+index a473014de..77f6c3faa 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
 @@ -14,6 +14,7 @@ import net.minecraft.server.level.ThreadedLevelLightEngine;
@@ -10,7 +10,16 @@ index a473014de..93154e53d 100644
  import net.minecraft.world.entity.EntitySpawnReason;
  import net.minecraft.world.entity.EntityType;
  import net.minecraft.world.level.ChunkPos;
-@@ -45,13 +46,35 @@ public class ChunkStatusTasks {
+@@ -32,6 +33,8 @@ import org.slf4j.Logger;
+ public class ChunkStatusTasks {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
++    // PillowMC: optional strict-FIFO feature execution flag for deterministic 1:1 wg-parity-exact verification against Stock
++    public static final boolean SERIAL_FEATURES = Boolean.getBoolean("pillowmc.serialFeatures");
+ 
+     public ChunkStatusTasks() {}
+ 
+@@ -45,13 +48,35 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateStructureStarts(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
@@ -51,7 +60,7 @@ index a473014de..93154e53d 100644
      }
  
      public static CompletableFuture<ChunkAccess> loadStructureStarts(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache, ChunkAccess chunk) {
-@@ -61,10 +84,17 @@ public class ChunkStatusTasks {
+@@ -61,10 +86,17 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateStructureReferences(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
@@ -73,21 +82,29 @@ index a473014de..93154e53d 100644
      }
  
      public static CompletableFuture<ChunkAccess> generateBiomes(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
-@@ -111,35 +141,64 @@ public class ChunkStatusTasks {
+@@ -111,35 +143,72 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateFeatures(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
 -        WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
-+        ChunkPos pos = chunk.getPos();
- 
+-
 -        if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
 -            context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
--        }
-+        return serverlevel.getChunkSource().chunkMap.worldgenLock.runWithWriteLock(pos.x(), pos.z(), 1, Util.backgroundExecutor().forName("features"), () -> {
++        if (SERIAL_FEATURES) {
 +            WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
++            if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
++                context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
++            }
++            Blender.generateBorderTicks(worldgenregion, chunk);
++            return CompletableFuture.completedFuture(chunk);
+         }
++        ChunkPos pos = chunk.getPos();
  
 -        Blender.generateBorderTicks(worldgenregion, chunk);
 -        return CompletableFuture.completedFuture(chunk);
++        return serverlevel.getChunkSource().chunkMap.worldgenLock.runWithWriteLock(pos.x(), pos.z(), 1, Util.backgroundExecutor().forName("features"), () -> {
++            WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
++
 +            if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
 +                context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
 +            }
@@ -152,7 +169,7 @@ index a473014de..93154e53d 100644
          }
  
          return CompletableFuture.completedFuture(chunk);
-@@ -157,6 +216,8 @@ public class ChunkStatusTasks {
+@@ -157,6 +226,8 @@ public class ChunkStatusTasks {
              if (protochunk instanceof ImposterProtoChunk imposterprotochunk) {
                  levelchunk = imposterprotochunk.getWrapped();
              } else {

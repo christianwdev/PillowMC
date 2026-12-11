@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
-index dff5816..f937ecb 100644
+index dff5816..2c56d7b 100644
 --- a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
 +++ b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
-@@ -31,9 +31,12 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -31,9 +31,14 @@ public class WalkNodeEvaluator extends NodeEvaluator {
  
      public static final double SPACE_BETWEEN_WALL_POSTS = 0.5D;
      private static final double DEFAULT_MOB_JUMP_HEIGHT = 1.125D;
@@ -12,10 +12,12 @@ index dff5816..f937ecb 100644
      private final Object2BooleanMap<AABB> collisionCache = new Object2BooleanOpenHashMap();
      private final Node[] reusableNeighbors;
 +    private final BlockPos.MutableBlockPos floorPos = new BlockPos.MutableBlockPos();
++    private final BlockPos.MutableBlockPos floorBelowPos = new BlockPos.MutableBlockPos();
++    private final BlockPos.MutableBlockPos acceptedNodePos = new BlockPos.MutableBlockPos();
  
      public WalkNodeEvaluator() {
          this.reusableNeighbors = new Node[Direction.Plane.HORIZONTAL.length()];
-@@ -134,9 +137,9 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -134,9 +139,9 @@ public class WalkNodeEvaluator extends NodeEvaluator {
              j = Mth.floor(Math.max(1.0F, this.mob.maxUpStep()));
          }
  
@@ -27,7 +29,7 @@ index dff5816..f937ecb 100644
              Node node1 = this.findAcceptedNode(pos.x + direction.getStepX(), pos.y, pos.z + direction.getStepZ(), j, d0, direction, pathtype1);
  
              this.reusableNeighbors[direction.get2DDataValue()] = node1;
-@@ -145,7 +148,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -145,7 +150,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
              }
          }
  
@@ -36,7 +38,31 @@ index dff5816..f937ecb 100644
              Direction direction2 = direction1.getClockWise();
  
              if (this.isDiagonalValid(pos, this.reusableNeighbors[direction1.get2DDataValue()], this.reusableNeighbors[direction2.get2DDataValue()])) {
-@@ -348,32 +351,73 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -210,7 +215,13 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     protected double getFloorLevel(BlockPos pos) {
+         BlockGetter blockgetter = this.currentContext.level();
+ 
+-        return (this.canFloat() || this.isAmphibious()) && blockgetter.getFluidState(pos).is(FluidTags.ENTITY_FLOATABLE) ? (double) pos.getY() + 0.5D : getFloorLevel(blockgetter, pos);
++        if ((this.canFloat() || this.isAmphibious()) && blockgetter.getFluidState(pos).is(FluidTags.ENTITY_FLOATABLE)) {
++            return (double) pos.getY() + 0.5D;
++        }
++        BlockPos.MutableBlockPos below = this.floorBelowPos.set(pos.getX(), pos.getY() - 1, pos.getZ());
++        VoxelShape voxelshape = blockgetter.getBlockState(below).getCollisionShape(blockgetter, below);
++
++        return (double) below.getY() + (voxelshape.isEmpty() ? 0.0D : voxelshape.max(Direction.Axis.Y));
+     }
+ 
+     public static double getFloorLevel(BlockGetter level, BlockPos pos) {
+@@ -226,7 +237,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+     protected @Nullable Node findAcceptedNode(int x, int y, int z, int jumpSize, double nodeHeight, Direction travelDirection, PathType blockPathTypeCurrent) {
+         Node node = null;
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
++        BlockPos.MutableBlockPos blockpos_mutableblockpos = this.acceptedNodePos;
+         double d1 = this.getFloorLevel(blockpos_mutableblockpos.set(x, y, z));
+ 
+         if (d1 - nodeHeight > this.getMobJumpHeight()) {
+@@ -348,32 +359,73 @@ public class WalkNodeEvaluator extends NodeEvaluator {
      }
  
      private boolean hasCollisions(AABB aabb) {
@@ -122,7 +148,7 @@ index dff5816..f937ecb 100644
                  float f1 = mob.getPathfindingMalus(pathtype1);
  
                  if (f1 < 0.0F) {
-@@ -387,7 +431,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -387,7 +439,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
              }
  
              PathType pathtype2 = this.getPathType(context, x, y, z);
@@ -131,7 +157,7 @@ index dff5816..f937ecb 100644
  
              if (flag) {
                  boolean flag1 = mob.getPathfindingMalus(pathtype2) < f;
-@@ -435,17 +479,19 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -435,17 +487,19 @@ public class WalkNodeEvaluator extends NodeEvaluator {
  
      @Override
      public PathType getPathType(PathfindingContext context, int x, int y, int z) {
@@ -156,7 +182,42 @@ index dff5816..f937ecb 100644
          PathType pathtype = context.getPathTypeFromState(i, j, k);
  
          if (pathtype == PathType.OPEN && j >= context.level().getMinY() + 1) {
-@@ -533,7 +579,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -516,8 +570,34 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         return blockPathType;
+     }
+ 
++    // PillowMC: tag-epoch-guarded O(1) BlockState -> PathType cache eliminates 18 tag/instanceof/fluid checks in PathTypeCache.compute
++    private static volatile PathType @Nullable [] SID_PATH_TYPE;
++    private static volatile int SID_PATH_TYPE_EPOCH = -1;
++
+     protected static PathType getPathTypeFromState(BlockGetter level, BlockPos pos) {
+         BlockState blockstate = level.getBlockState(pos);
++        int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(blockstate);
++        if (sid >= 0) {
++            int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++            PathType[] cache = SID_PATH_TYPE;
++            if (cache == null || SID_PATH_TYPE_EPOCH != epoch || sid >= cache.length) {
++                int len = Math.max(sid + 1, net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable().length);
++                cache = new PathType[len];
++                SID_PATH_TYPE = cache;
++                SID_PATH_TYPE_EPOCH = epoch;
++            }
++            PathType cached = cache[sid];
++            if (cached != null) {
++                return cached;
++            }
++            PathType computed = computePathTypeFromState(blockstate);
++            cache[sid] = computed;
++            return computed;
++        }
++        return computePathTypeFromState(blockstate);
++    }
++
++    private static PathType computePathTypeFromState(BlockState blockstate) {
+         Block block = blockstate.getBlock();
+ 
+         if (blockstate.isAir()) {
+@@ -533,7 +613,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
                  } else if (!blockstate.is(Blocks.WITHER_ROSE) && !blockstate.is(BlockTags.SPELEOTHEMS)) {
                      FluidState fluidstate = blockstate.getFluidState();
  
@@ -165,7 +226,7 @@ index dff5816..f937ecb 100644
                          return PathType.LAVA;
                      } else if (isBurningBlock(blockstate)) {
                          return PathType.FIRE;
-@@ -542,7 +588,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -542,7 +622,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
  
                          return (Boolean) blockstate.getValue(DoorBlock.OPEN) ? PathType.DOOR_OPEN : (doorblock.type().canOpenByHand() ? PathType.DOOR_WOOD_CLOSED : PathType.DOOR_IRON_CLOSED);
                      } else {

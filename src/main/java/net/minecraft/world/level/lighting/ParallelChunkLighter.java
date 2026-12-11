@@ -53,6 +53,7 @@ public final class ParallelChunkLighter {
     private static final int[] DIR_DX = { 0, 0, 0, 0, -1, 1 };
     private static final int[] DIR_DY = { -1, 1, 0, 0, 0, 0 };
     private static final int[] DIR_DZ = { 0, 0, -1, 1, 0, 0 };
+    private static final int[] DIR_OFF_DELTA = { -256, 256, -16, 16, -1, 1 };
     private static final int[] DIR_SKIP_OPPOSITE = {
         ALL_DIRS & ~DIR_UP,    // after DOWN
         ALL_DIRS & ~DIR_DOWN,  // after UP
@@ -409,8 +410,21 @@ public final class ParallelChunkLighter {
             final int fx = gx & 15;
             final int fy = gy & 15;
             final int fz = gz & 15;
-            final int curFromLevel = getLight(secFill, secBufs, fromSlot, fx, fy, fz);
+            final int fromOff = (fy << 8) | (fz << 4) | fx;
+            final byte[] fromBuf = secBufs[fromSlot];
+            final int curFromLevel = (fromBuf != null) ? (fromBuf[fromOff] & 0xFF) : (secFill[fromSlot] == FILL_FIFTEEN ? 15 : 0);
             if (curFromLevel != fromLevel) {
+                continue;
+            }
+
+            final int maxNewLevel = fromLevel - 1;
+            final int fromWorldSec = fromLsy - 1;
+            final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
+            final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
+
+            // PillowMC: interior-section fast path (~75% of BFS nodes) — all 6 neighbors share the same section & flatIds array!
+            if (fromSecFlat != null && fromBuf != null && fx > 0 && fx < 15 && fy > 0 && fy < 15 && fz > 0 && fz < 15) {
+                propagateInteriorFlat(ws, fromBuf, fromSecFlat, fromOff, gx, gy, gz, fromCidx, fromLevel, maxNewLevel, dirMask, fromEmptyShape, dampTable, emptyShapeTable, byIdTable);
                 continue;
             }
 
@@ -418,13 +432,9 @@ public final class ParallelChunkLighter {
                     ? countEmptySectionsBelow(ws, fromCidx, fromLsy, lightSecCount)
                     : 0;
 
-            final int maxNewLevel = fromLevel - 1;
             BlockState fromState = fromEmptyShape ? AIR_STATE : null;
             boolean fromEmptyResolved = fromEmptyShape;
-            final int fromWorldSec = fromLsy - 1;
-            final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
             final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
-            final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
             final int gxBase = gx & ~15;
             final int gyBase = gy & ~15;
             final int gzBase = gz & ~15;
@@ -540,6 +550,104 @@ public final class ParallelChunkLighter {
                 if (emptyBelow != 0) {
                     propagateFromEmptySections(ws, nx, ny, nz, d, newLevel, emptyBelow, lightSecCount, dist);
                 }
+            }
+        }
+    }
+
+    // Shared interior-section BFS step when all 6 neighbors live inside the same flat-staged section (fx,fy,fz in 1..14)
+    private static void propagateInteriorFlat(
+            WorkState ws, byte[] fromBuf, short[] fromSecFlat, int fromOff,
+            int gx, int gy, int gz, int fromCidx, int fromLevel, int maxNewLevel,
+            int dirMask, boolean fromEmptyShape, byte[] dampTable, boolean[] emptyShapeTable, BlockState[] byIdTable) {
+        if (fromCidx == 4) {
+            BlockState fromState = fromEmptyShape ? AIR_STATE : null;
+            boolean fromEmptyResolved = fromEmptyShape;
+            for (int rem = dirMask; rem != 0; rem &= rem - 1) {
+                final int d = Integer.numberOfTrailingZeros(rem);
+                final int nOff = fromOff + DIR_OFF_DELTA[d];
+                final int curLevel = fromBuf[nOff] & 0xFF;
+                if (maxNewLevel <= curLevel) {
+                    continue;
+                }
+                final int toSid = fromSecFlat[nOff] & 0xFFFF;
+                if (toSid == 0 && fromEmptyShape) {
+                    fromBuf[nOff] = (byte) maxNewLevel;
+                    if (maxNewLevel > 1) {
+                        ws.enqueue(packEntry(gx + DIR_DX[d], gz + DIR_DZ[d], gy + DIR_DY[d], maxNewLevel, DIR_SKIP_OPPOSITE[d], true));
+                    }
+                    continue;
+                }
+                final int newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+                if (newLevel <= curLevel) {
+                    continue;
+                }
+                final boolean toEmpty = emptyShapeTable[toSid];
+                if (!fromEmptyShape || !toEmpty) {
+                    if (!fromEmptyResolved) {
+                        fromEmptyResolved = true;
+                        int fSid = fromSecFlat[fromOff] & 0xFFFF;
+                        fromState = byIdTable[fSid];
+                        fromEmptyShape = emptyShapeTable[fSid];
+                    }
+                    if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, null, toSid, byIdTable, d)) {
+                        continue;
+                    }
+                }
+                fromBuf[nOff] = (byte) newLevel;
+                if (newLevel > 1) {
+                    ws.enqueue(packEntry(gx + DIR_DX[d], gz + DIR_DZ[d], gy + DIR_DY[d], newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
+                }
+            }
+            return;
+        }
+        final int baseDist = (gx < 16 ? 16 - gx : (gx > 31 ? gx - 31 : 0))
+                + (gz < 16 ? 16 - gz : (gz > 31 ? gz - 31 : 0));
+        if (maxNewLevel <= baseDist - 1) {
+            return;
+        }
+        BlockState fromState = fromEmptyShape ? AIR_STATE : null;
+        boolean fromEmptyResolved = fromEmptyShape;
+        for (int rem = dirMask; rem != 0; rem &= rem - 1) {
+            final int d = Integer.numberOfTrailingZeros(rem);
+            final int nOff = fromOff + DIR_OFF_DELTA[d];
+            final int curLevel = fromBuf[nOff] & 0xFF;
+            if (maxNewLevel <= curLevel) {
+                continue;
+            }
+            final int nx = gx + DIR_DX[d];
+            final int nz = gz + DIR_DZ[d];
+            final int dist = (nx < 16 ? 16 - nx : (nx > 31 ? nx - 31 : 0))
+                    + (nz < 16 ? 16 - nz : (nz > 31 ? nz - 31 : 0));
+            if (maxNewLevel <= dist) {
+                continue;
+            }
+            final int toSid = fromSecFlat[nOff] & 0xFFFF;
+            if (toSid == 0 && fromEmptyShape) {
+                fromBuf[nOff] = (byte) maxNewLevel;
+                if (maxNewLevel > 1 && maxNewLevel > dist) {
+                    ws.enqueue(packEntry(nx, nz, gy + DIR_DY[d], maxNewLevel, DIR_SKIP_OPPOSITE[d], true));
+                }
+                continue;
+            }
+            final int newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+            if (newLevel <= curLevel) {
+                continue;
+            }
+            final boolean toEmpty = emptyShapeTable[toSid];
+            if (!fromEmptyShape || !toEmpty) {
+                if (!fromEmptyResolved) {
+                    fromEmptyResolved = true;
+                    int fSid = fromSecFlat[fromOff] & 0xFFFF;
+                    fromState = byIdTable[fSid];
+                    fromEmptyShape = emptyShapeTable[fSid];
+                }
+                if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, null, toSid, byIdTable, d)) {
+                    continue;
+                }
+            }
+            fromBuf[nOff] = (byte) newLevel;
+            if (newLevel > 1 && newLevel > dist) {
+                ws.enqueue(packEntry(nx, nz, gy + DIR_DY[d], newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
             }
         }
     }
@@ -770,18 +878,27 @@ public final class ParallelChunkLighter {
             final int fx = gx & 15;
             final int fy = gy & 15;
             final int fz = gz & 15;
-            final int curFromLevel = getLight(secFill, secBufs, fromSlot, fx, fy, fz);
+            final int fromOff = (fy << 8) | (fz << 4) | fx;
+            final byte[] fromBuf = secBufs[fromSlot];
+            final int curFromLevel = (fromBuf != null) ? (fromBuf[fromOff] & 0xFF) : (secFill[fromSlot] & 0xFF);
             if (curFromLevel != fromLevel) {
                 continue;
             }
 
             final int maxNewLevel = fromLevel - 1;
-            BlockState fromState = fromEmptyShape ? AIR_STATE : null;
-            boolean fromEmptyResolved = fromEmptyShape;
             final int fromWorldSec = fromLsy - 1;
             final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
-            final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
             final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
+
+            // PillowMC: interior-section fast path for BlockLight BFS (same section & flatIds array)
+            if (fromSecFlat != null && fromBuf != null && fx > 0 && fx < 15 && fy > 0 && fy < 15 && fz > 0 && fz < 15) {
+                propagateInteriorFlat(ws, fromBuf, fromSecFlat, fromOff, gx, gy, gz, fromCidx, fromLevel, maxNewLevel, dirMask, fromEmptyShape, dampTable, emptyShapeTable, byIdTable);
+                continue;
+            }
+
+            BlockState fromState = fromEmptyShape ? AIR_STATE : null;
+            boolean fromEmptyResolved = fromEmptyShape;
+            final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
             final int gxBase = gx & ~15;
             final int gyBase = gy & ~15;
             final int gzBase = gz & ~15;

@@ -23,6 +23,7 @@ import net.minecraft.world.level.block.state.StateHolder;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.jspecify.annotations.Nullable;
@@ -37,6 +38,10 @@ final class FastChunkDeserializer {
     private static volatile @Nullable Map<String, Block> BLOCK_BY_NAME;
     private static volatile @Nullable Map<String, ChunkStatus> STATUS_BY_NAME;
     private static final ConcurrentHashMap<IdMap<Holder<Biome>>, Map<String, Holder<Biome>>> BIOME_CACHE = new ConcurrentHashMap<>();
+    // PillowMC: cached NBT palette tags per BlockState and Biome for zero-DFU Anvil chunk saving
+    private static final Tag[] BLOCK_STATE_TAG_CACHE = new Tag[65536];
+    private static final ConcurrentHashMap<BlockState, Tag> BLOCK_STATE_TAG_OVERFLOW = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Holder<Biome>, StringTag> BIOME_TAG_CACHE = new ConcurrentHashMap<>();
 
     private FastChunkDeserializer() {}
 
@@ -203,5 +208,89 @@ final class FastChunkDeserializer {
     private static <T extends Comparable<T>> @Nullable BlockState setPropertyValue(BlockState state, Property<T> property, String valueName) {
         Optional<T> val = property.getValue(valueName);
         return val.isPresent() ? state.setValue(property, val.get()) : null;
+    }
+
+    private static @Nullable Tag getOrCreateBlockStateTag(BlockState state) {
+        int id = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(state);
+        Tag cached = (id >= 0 && id < BLOCK_STATE_TAG_CACHE.length) ? BLOCK_STATE_TAG_CACHE[id] : BLOCK_STATE_TAG_OVERFLOW.get(state);
+        if (cached != null) {
+            return cached instanceof CompoundTag ct ? ct.copy() : cached;
+        }
+        Block block = state.getBlock();
+        Identifier key = BuiltInRegistries.BLOCK.getKey(block);
+        if (key == null) {
+            return null;
+        }
+        Tag built;
+        if (state == block.defaultBlockState()) {
+            built = StringTag.valueOf(key.toString());
+        } else {
+            CompoundTag ct = new CompoundTag();
+            ct.putString(StateHolder.ID_TAG, key.toString());
+            if (!state.isSingletonState()) {
+                CompoundTag props = new CompoundTag();
+                for (Property<?> prop : state.getProperties()) {
+                    props.putString(prop.getName(), net.minecraft.util.Util.getPropertyName(prop, state.getValue(prop)));
+                }
+                ct.put(StateHolder.PROPERTIES_TAG, props);
+            }
+            built = ct;
+        }
+        if (id >= 0 && id < BLOCK_STATE_TAG_CACHE.length) {
+            BLOCK_STATE_TAG_CACHE[id] = built;
+        } else {
+            BLOCK_STATE_TAG_OVERFLOW.put(state, built);
+        }
+        return built instanceof CompoundTag ct ? ct.copy() : built;
+    }
+
+    static @Nullable CompoundTag writeBlockStates(PalettedContainerFactory factory, PalettedContainer<BlockState> container) {
+        PalettedContainer.FastPacked<BlockState> packed = container.packFast(factory.blockStatesStrategy());
+        List<BlockState> entries = packed.paletteEntries();
+        int size = entries.size();
+        ListTag paletteTag = new ListTag();
+        for (int i = 0; i < size; ++i) {
+            Tag encoded = getOrCreateBlockStateTag(entries.get(i));
+            if (encoded == null) {
+                return null;
+            }
+            paletteTag.add(encoded);
+        }
+        CompoundTag out = new CompoundTag();
+        out.put("palette", paletteTag);
+        long[] raw = packed.rawStorage();
+        if (raw != null) {
+            out.put("data", new LongArrayTag(raw));
+        }
+        return out;
+    }
+
+    static @Nullable CompoundTag writeBiomes(PalettedContainerFactory factory, PalettedContainerRO<Holder<Biome>> container) {
+        if (!(container instanceof PalettedContainer<Holder<Biome>> pc)) {
+            return null;
+        }
+        PalettedContainer.FastPacked<Holder<Biome>> packed = pc.packFast(factory.biomeStrategy());
+        List<Holder<Biome>> entries = packed.paletteEntries();
+        int size = entries.size();
+        ListTag paletteTag = new ListTag();
+        for (int i = 0; i < size; ++i) {
+            Holder<Biome> holder = entries.get(i);
+            StringTag tag = BIOME_TAG_CACHE.get(holder);
+            if (tag == null) {
+                if (holder.unwrapKey().isEmpty()) {
+                    return null;
+                }
+                tag = StringTag.valueOf(holder.getRegisteredName());
+                BIOME_TAG_CACHE.put(holder, tag);
+            }
+            paletteTag.add(tag);
+        }
+        CompoundTag out = new CompoundTag();
+        out.put("palette", paletteTag);
+        long[] raw = packed.rawStorage();
+        if (raw != null) {
+            out.put("data", new LongArrayTag(raw));
+        }
+        return out;
     }
 }

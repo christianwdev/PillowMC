@@ -1,0 +1,54 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiSection.java b/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiSection.java
+index f7a8740..0e71af4 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiSection.java
++++ b/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiSection.java
+@@ -58,6 +58,40 @@ public class PoiSection {
+         }).filter(occupancy.getTest());
+     }
+ 
++    // PillowMC: allocation-free direct iteration over matching PoiRecords (zero Stream/flatMap pipeline)
++    public void forEachRecord(Predicate<Holder<PoiType>> predicate, PoiManager.Occupancy occupancy, Consumer<PoiRecord> consumer) {
++        if (this.byType.isEmpty()) {
++            return;
++        }
++        Predicate<? super PoiRecord> occTest = occupancy.getTest();
++        for (Map.Entry<Holder<PoiType>, Set<PoiRecord>> entry : this.byType.entrySet()) {
++            if (predicate.test(entry.getKey())) {
++                for (PoiRecord record : entry.getValue()) {
++                    if (occTest.test(record)) {
++                        consumer.accept(record);
++                    }
++                }
++            }
++        }
++    }
++
++    public boolean hasAnyRecord(Predicate<Holder<PoiType>> predicate, PoiManager.Occupancy occupancy) {
++        if (this.byType.isEmpty()) {
++            return false;
++        }
++        Predicate<? super PoiRecord> occTest = occupancy.getTest();
++        for (Map.Entry<Holder<PoiType>, Set<PoiRecord>> entry : this.byType.entrySet()) {
++            if (predicate.test(entry.getKey())) {
++                for (PoiRecord record : entry.getValue()) {
++                    if (occTest.test(record)) {
++                        return true;
++                    }
++                }
++            }
++        }
++        return false;
++    }
++
+     public @Nullable PoiRecord add(BlockPos blockPos, Holder<PoiType> type) {
+         PoiRecord poirecord = new PoiRecord(blockPos, type, this.setDirty);
+ 
+@@ -150,7 +184,7 @@ public class PoiSection {
+             Short2ObjectMap<PoiRecord> short2objectmap = new Short2ObjectOpenHashMap(this.records);
+ 
+             this.clear();
+-            updater.accept((BiConsumer) (blockpos, holder) -> {
++            updater.accept((blockpos, holder) -> {
+                 short short0 = SectionPos.sectionRelativePos(blockpos);
+                 PoiRecord poirecord = (PoiRecord) short2objectmap.computeIfAbsent(short0, (short1) -> {
+                     return new PoiRecord(blockpos, holder, this.setDirty);

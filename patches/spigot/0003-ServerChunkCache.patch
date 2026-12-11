@@ -1,19 +1,129 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-index 803f9a1a2..3095a6977 100644
+index 803f9a1a2..48258404e 100644
 --- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 +++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-@@ -697,6 +697,19 @@ public class ServerChunkCache extends ChunkSource {
+@@ -69,6 +69,13 @@ public class ServerChunkCache extends ChunkSource {
+     private final long[] lastChunkPos = new long[4];
+     private final @Nullable ChunkStatus[] lastChunkStatus = new ChunkStatus[4];
+     private final @Nullable ChunkAccess[] lastChunk = new ChunkAccess[4];
++    // PillowMC: 64-slot (8x8 zero-collision tile) direct-mapped FULL LevelChunk cache, cleared with clearCache()
++    private static final int FAST_CACHE_BITS = 3;
++    private static final int FAST_CACHE_MASK = (1 << FAST_CACHE_BITS) - 1;
++    private static final int FAST_CACHE_SIZE = 1 << (FAST_CACHE_BITS * 2);
++    private static final int FULL_CHUNK_TICKET_LEVEL = ChunkLevel.byStatus(ChunkStatus.FULL);
++    private final long[] fastFullChunkPos = new long[FAST_CACHE_SIZE];
++    private final @Nullable LevelChunk[] fastFullChunks = new LevelChunk[FAST_CACHE_SIZE];
+     private final List<LevelChunk> spawningChunks = new ObjectArrayList();
+     private final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceOpenHashSet();
+     @VisibleForDebug
+@@ -115,6 +122,11 @@ public class ServerChunkCache extends ChunkSource {
+     }
+ 
+     private void storeInCache(long pos, @Nullable ChunkAccess chunk, ChunkStatus status) {
++        if (status == ChunkStatus.FULL && chunk instanceof LevelChunk lc) {
++            int slot = ((int) pos & FAST_CACHE_MASK) | (((int) (pos >>> 32) & FAST_CACHE_MASK) << FAST_CACHE_BITS);
++            this.fastFullChunkPos[slot] = pos;
++            this.fastFullChunks[slot] = lc;
++        }
+         for (int j = 3; j > 0; --j) {
+             this.lastChunkPos[j] = this.lastChunkPos[j - 1];
+             this.lastChunkStatus[j] = this.lastChunkStatus[j - 1];
+@@ -138,6 +150,25 @@ public class ServerChunkCache extends ChunkSource {
+             profilerfiller.incrementCounter("getChunk");
+             long k = ChunkPos.pack(x, z);
+ 
++            if (targetStatus == ChunkStatus.FULL) {
++                int slot = (x & FAST_CACHE_MASK) | ((z & FAST_CACHE_MASK) << FAST_CACHE_BITS);
++                if (this.fastFullChunkPos[slot] == k) {
++                    LevelChunk cached = this.fastFullChunks[slot];
++                    if (cached != null) {
++                        return cached;
++                    }
++                }
++                ChunkHolder holder = this.getVisibleChunkIfPresent(k);
++                if (holder != null) {
++                    LevelChunk full = holder.getFullChunkNow();
++                    if (full != null && (!loadOrGenerate || holder.getTicketLevel() < FULL_CHUNK_TICKET_LEVEL)) {
++                        this.fastFullChunkPos[slot] = k;
++                        this.fastFullChunks[slot] = full;
++                        return full;
++                    }
++                }
++            }
++
+             for (int l = 0; l < 4; ++l) {
+                 if (k == this.lastChunkPos[l] && targetStatus == this.lastChunkStatus[l]) {
+                     ChunkAccess chunkaccess = this.lastChunk[l];
+@@ -175,21 +206,11 @@ public class ServerChunkCache extends ChunkSource {
+         } else {
+             Profiler.get().incrementCounter("getChunkNow");
+             long k = ChunkPos.pack(x, z);
+-
+-            for (int l = 0; l < 4; ++l) {
+-                if (k == this.lastChunkPos[l] && this.lastChunkStatus[l] == ChunkStatus.FULL) {
+-                    ChunkAccess chunkaccess = this.lastChunk[l];
+-                    LevelChunk levelchunk;
+-
+-                    if (chunkaccess instanceof LevelChunk) {
+-                        LevelChunk levelchunk1 = (LevelChunk) chunkaccess;
+-
+-                        levelchunk = levelchunk1;
+-                    } else {
+-                        levelchunk = null;
+-                    }
+-
+-                    return levelchunk;
++            int slot = (x & FAST_CACHE_MASK) | ((z & FAST_CACHE_MASK) << FAST_CACHE_BITS);
++            if (this.fastFullChunkPos[slot] == k) {
++                LevelChunk cached = this.fastFullChunks[slot];
++                if (cached != null) {
++                    return cached;
+                 }
+             }
+ 
+@@ -200,13 +221,10 @@ public class ServerChunkCache extends ChunkSource {
+             } else {
+                 ChunkAccess chunkaccess1 = chunkholder.getChunkIfPresent(ChunkStatus.FULL);
+ 
+-                if (chunkaccess1 != null) {
+-                    this.storeInCache(k, chunkaccess1, ChunkStatus.FULL);
+-                    if (chunkaccess1 instanceof LevelChunk) {
+-                        LevelChunk levelchunk2 = (LevelChunk) chunkaccess1;
+-
+-                        return levelchunk2;
+-                    }
++                if (chunkaccess1 instanceof LevelChunk levelchunk2) {
++                    this.fastFullChunkPos[slot] = k;
++                    this.fastFullChunks[slot] = levelchunk2;
++                    return levelchunk2;
+                 }
+ 
+                 return null;
+@@ -218,6 +236,8 @@ public class ServerChunkCache extends ChunkSource {
+         Arrays.fill(this.lastChunkPos, ChunkPos.INVALID_CHUNK_POS);
+         Arrays.fill(this.lastChunkStatus, (Object) null);
+         Arrays.fill(this.lastChunk, (Object) null);
++        Arrays.fill(this.fastFullChunkPos, ChunkPos.INVALID_CHUNK_POS);
++        Arrays.fill(this.fastFullChunks, null);
+     }
+ 
+     public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFuture(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
+@@ -697,6 +717,23 @@ public class ServerChunkCache extends ChunkSource {
              super.doRunTask(task);
          }
  
++        private static final boolean MULTI_CORE = Runtime.getRuntime().availableProcessors() > 1;
++
 +        @Override
 +        protected void waitForTasks() {
-+            // Fork optimization: brief spin before LockSupport.parkNanos avoids ~1.5ms OS timer-quantum stalls on Windows during sync chunk loads
-+            for (int i = 0; i < 64; ++i) {
-+                if (this.getPendingTasksCount() > 0) {
-+                    return;
++            // PillowMC: brief spin on multi-core avoids Windows timer-quantum stalls; skip spinning on 1-vCPU hosts so we don't starve workers
++            if (MULTI_CORE) {
++                for (int i = 0; i < 64; ++i) {
++                    if (this.getPendingTasksCount() > 0) {
++                        return;
++                    }
++                    Thread.onSpinWait();
 +                }
-+                Thread.onSpinWait();
 +            }
 +            ServerChunkCache.this.lightEngine.tryScheduleUpdate();
 +            super.waitForTasks();

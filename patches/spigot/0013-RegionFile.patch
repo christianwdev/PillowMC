@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..e9466141e 100644
+index 8ea795818..f738f7316 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-@@ -5,20 +5,29 @@ import com.google.common.annotations.VisibleForTesting;
+@@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
  import com.mojang.logging.LogUtils;
  import java.io.ByteArrayInputStream;
  import java.io.ByteArrayOutputStream;
@@ -26,25 +26,27 @@ index 8ea795818..e9466141e 100644
  import java.util.Objects;
 +import java.util.concurrent.locks.ReentrantReadWriteLock;
 +import java.util.zip.DataFormatException;
++import java.util.zip.Deflater;
 +import java.util.zip.Inflater;
 +import net.minecraft.nbt.CompoundTag;
 +import net.minecraft.nbt.NbtIo;
  import net.minecraft.resources.Identifier;
  import net.minecraft.util.Util;
  import net.minecraft.util.profiling.jfr.JvmProfiler;
-@@ -39,6 +48,11 @@ public class RegionFile implements AutoCloseable {
+@@ -39,6 +49,12 @@ public class RegionFile implements AutoCloseable {
      private static final int EXTERNAL_STREAM_FLAG = 128;
      private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
      private static final int CHUNK_NOT_PRESENT = 0;
 +
-+    // Fork optimization: thread-local reusable buffers + Inflater for zero-allocation parallel decompression
++    // Fork optimization: thread-local reusable buffers + Inflater/Deflater for zero-allocation parallel compression/decompression
 +    private static final ThreadLocal<ReadScratch> READ_SCRATCH = ThreadLocal.withInitial(ReadScratch::new);
++    private static final ThreadLocal<WriteScratch> WRITE_SCRATCH = ThreadLocal.withInitial(WriteScratch::new);
 +
 +    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
      private final RegionStorageInfo info;
      private final Path path;
      private final FileChannel file;
-@@ -115,7 +129,6 @@ public class RegionFile implements AutoCloseable {
+@@ -115,7 +131,6 @@ public class RegionFile implements AutoCloseable {
                      }
                  }
              }
@@ -52,7 +54,7 @@ index 8ea795818..e9466141e 100644
          }
      }
  
-@@ -130,57 +143,162 @@ public class RegionFile implements AutoCloseable {
+@@ -130,57 +145,162 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -109,15 +111,7 @@ index 8ea795818..e9466141e 100644
 +            if (bytesRead < 5) {
 +                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, byteCount, bytesRead});
 +                return null;
-             }
--            // Spigot end
--            int l = k * 4096;
--            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
--
--            this.file.read(bytebuffer, (long) (j * 4096));
--            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
--            if (bytebuffer.remaining() < 5) {
--                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
++            }
 +            int declaredLen = ((rawBuf[0] & 0xFF) << 24)
 +                    | ((rawBuf[1] & 0xFF) << 16)
 +                    | ((rawBuf[2] & 0xFF) << 8)
@@ -125,17 +119,18 @@ index 8ea795818..e9466141e 100644
 +            versionId = rawBuf[4];
 +            if (declaredLen == 0) {
 +                RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
-                 return null;
-+            }
++                return null;
+             }
+-            // Spigot end
+-            int l = k * 4096;
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
 +            compressedLen = declaredLen - 1;
 +            external = isExternalStreamChunk(versionId);
 +            if (external) {
 +                if (compressedLen != 0) {
 +                    RegionFile.LOGGER.warn("Chunk has both internal and external streams");
 +                }
-             } else {
--                int i1 = bytebuffer.getInt();
--                byte b0 = bytebuffer.get();
++            } else {
 +                if (compressedLen > bytesRead - 5) {
 +                    RegionFile.LOGGER.error("Chunk {} stream is truncated: expected {} but read {}", new Object[]{pos, compressedLen, bytesRead - 5});
 +                    return null;
@@ -155,9 +150,7 @@ index 8ea795818..e9466141e 100644
 +                return dis == null ? null : NbtIo.read((DataInput) dis);
 +            }
 +        }
- 
--                if (i1 == 0) {
--                    RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
++
 +        // Fast path 1: VERSION_DEFLATE (id == 2, standard Anvil compression)
 +        if (versionId == 2) {
 +            int inflatedLen = scratch.inflate(scratch.compressedBuf, 5, compressedLen);
@@ -165,7 +158,11 @@ index 8ea795818..e9466141e 100644
 +            input.reset(scratch.inflatedBuf, 0, inflatedLen);
 +            return NbtIo.read((DataInput) input);
 +        }
-+
+ 
+-            this.file.read(bytebuffer, (long) (j * 4096));
+-            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-            if (bytebuffer.remaining() < 5) {
+-                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
 +        // Fast path 2: VERSION_NONE (id == 3)
 +        if (versionId == 3) {
 +            FastByteArrayDataInput input = scratch.dataInput;
@@ -185,8 +182,10 @@ index 8ea795818..e9466141e 100644
 +            int i = this.getOffset(pos);
 +
 +            if (i == 0) {
-+                return null;
-+            } else {
+                 return null;
+             } else {
+-                int i1 = bytebuffer.getInt();
+-                byte b0 = bytebuffer.get();
 +                int j = getSectorNumber(i);
 +                int k = getNumSectors(i);
 +                // Spigot start
@@ -198,7 +197,9 @@ index 8ea795818..e9466141e 100644
 +                // Spigot end
 +                int l = k * 4096;
 +                ByteBuffer bytebuffer = ByteBuffer.allocate(l);
-+
+ 
+-                if (i1 == 0) {
+-                    RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
 +                readFully(this.file, bytebuffer, (long) j * 4096L);
 +                ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
 +                if (bytebuffer.remaining() < 5) {
@@ -252,7 +253,7 @@ index 8ea795818..e9466141e 100644
          }
      }
  
-@@ -250,53 +368,58 @@ public class RegionFile implements AutoCloseable {
+@@ -250,53 +370,58 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean doesChunkExist(ChunkPos pos) {
@@ -348,7 +349,7 @@ index 8ea795818..e9466141e 100644
          }
      }
  
-@@ -305,58 +428,72 @@ public class RegionFile implements AutoCloseable {
+@@ -305,58 +430,79 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void flush() throws IOException {
@@ -438,9 +439,14 @@ index 8ea795818..e9466141e 100644
 +                this.file.write(bytebuffer1, (long) (k1 * 4096));
 +            } else {
 +                k1 = this.usedSectors.allocate(j1);
-+                regionfile_commitop = () -> {
-+                    Files.deleteIfExists(this.getExternalChunkPath(pos));
-+                };
++                // PillowMC: an external .mcc file can only exist if the prior slot held a 1-sector external stub (k != 0 && l == 1)
++                if (k != 0 && l == 1) {
++                    regionfile_commitop = () -> {
++                        Files.deleteIfExists(this.getExternalChunkPath(pos));
++                    };
++                } else {
++                    regionfile_commitop = null;
++                }
 +                this.file.write(data, (long) (k1 * 4096));
 +            }
  
@@ -453,7 +459,9 @@ index 8ea795818..e9466141e 100644
 +            this.offsets.put(i, this.packSectorOffset(k1, j1));
 +            this.timestamps.put(i, getTimestamp());
 +            this.writeHeader();
-+            regionfile_commitop.run();
++            if (regionfile_commitop != null) {
++                regionfile_commitop.run();
++            }
 +            if (k != 0) {
 +                this.usedSectors.free(k, l);
 +            }
@@ -464,7 +472,7 @@ index 8ea795818..e9466141e 100644
      }
  
      private ByteBuffer createExternalStub() {
-@@ -391,7 +528,12 @@ public class RegionFile implements AutoCloseable {
+@@ -391,7 +537,12 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean hasChunk(ChunkPos pos) {
@@ -478,7 +486,7 @@ index 8ea795818..e9466141e 100644
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,16 +541,20 @@ public class RegionFile implements AutoCloseable {
+@@ -399,16 +550,20 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -504,7 +512,7 @@ index 8ea795818..e9466141e 100644
      }
  
      private void padToFullSector() throws IOException {
-@@ -421,7 +567,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +576,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -512,10 +520,274 @@ index 8ea795818..e9466141e 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +598,217 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +607,481 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
++
++    public static byte @Nullable [] tryCompressChunk(@Nullable CompoundTag tag) {
++        if (tag == null || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
++            return null;
++        }
++        try {
++            return WRITE_SCRATCH.get().compressDeflate(tag, RegionFileVersion.VERSION_DEFLATE.getId());
++        } catch (IOException e) {
++            return null;
++        }
++    }
++
++    public boolean writePrecompressed(ChunkPos pos, byte[] precompressed) throws IOException {
++        if (this.version != RegionFileVersion.VERSION_DEFLATE) {
++            return false;
++        }
++        int payloadLen = precompressed.length - 4;
++        JvmProfiler.INSTANCE.onRegionFileWrite(this.info, pos, this.version, payloadLen);
++        this.write(pos, ByteBuffer.wrap(precompressed));
++        return true;
++    }
++
++    private static final class WriteScratch {
++        private final FastByteArrayDataOutput nbtOut = new FastByteArrayDataOutput(32768);
++        private final Deflater deflater = new Deflater();
++        private byte[] outBuf = new byte[16384];
++
++        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
++            this.nbtOut.reset();
++            NbtIo.write(tag, (java.io.DataOutput) this.nbtOut);
++            int rawLen = this.nbtOut.size();
++            byte[] rawBuf = this.nbtOut.backingArray();
++
++            Deflater def = this.deflater;
++            def.reset();
++            def.setInput(rawBuf, 0, rawLen);
++            def.finish();
++
++            int total = 5;
++            while (!def.finished()) {
++                if (total == this.outBuf.length) {
++                    this.outBuf = Arrays.copyOf(this.outBuf, this.outBuf.length << 1);
++                }
++                int n = def.deflate(this.outBuf, total, this.outBuf.length - total);
++                if (n == 0 && def.needsInput()) {
++                    break;
++                }
++                total += n;
++            }
++
++            byte[] result = Arrays.copyOf(this.outBuf, total);
++            int headerLen = total - 4; // compressedLen + 1 (version byte)
++            result[0] = (byte) (headerLen >>> 24);
++            result[1] = (byte) (headerLen >>> 16);
++            result[2] = (byte) (headerLen >>> 8);
++            result[3] = (byte) headerLen;
++            result[4] = (byte) versionId;
++            return result;
++        }
++    }
++
++    /**
++     * Unsynchronized, zero-allocation DataOutput over a growable byte[] with fast ASCII writeUTF.
++     * Exact byte-for-byte parity with DataOutputStream(ByteArrayOutputStream).
++     */
++    private static final class FastByteArrayDataOutput implements java.io.DataOutput {
++        private byte[] buf;
++        private int count;
++
++        FastByteArrayDataOutput(int initialCapacity) {
++            this.buf = new byte[initialCapacity];
++        }
++
++        void reset() {
++            this.count = 0;
++        }
++
++        int size() {
++            return this.count;
++        }
++
++        byte[] backingArray() {
++            return this.buf;
++        }
++
++        private void ensure(int extra) {
++            int needed = this.count + extra;
++            if (needed > this.buf.length) {
++                int next = Math.max(needed, this.buf.length << 1);
++                this.buf = Arrays.copyOf(this.buf, next);
++            }
++        }
++
++        @Override
++        public void write(int b) {
++            ensure(1);
++            this.buf[this.count++] = (byte) b;
++        }
++
++        @Override
++        public void write(byte[] b) {
++            write(b, 0, b.length);
++        }
++
++        @Override
++        public void write(byte[] b, int off, int len) {
++            ensure(len);
++            System.arraycopy(b, off, this.buf, this.count, len);
++            this.count += len;
++        }
++
++        @Override
++        public void writeBoolean(boolean v) {
++            ensure(1);
++            this.buf[this.count++] = (byte) (v ? 1 : 0);
++        }
++
++        @Override
++        public void writeByte(int v) {
++            ensure(1);
++            this.buf[this.count++] = (byte) v;
++        }
++
++        @Override
++        public void writeShort(int v) {
++            ensure(2);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (v >>> 8);
++            b[p + 1] = (byte) v;
++            this.count = p + 2;
++        }
++
++        @Override
++        public void writeChar(int v) {
++            writeShort(v);
++        }
++
++        @Override
++        public void writeInt(int v) {
++            ensure(4);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (v >>> 24);
++            b[p + 1] = (byte) (v >>> 16);
++            b[p + 2] = (byte) (v >>> 8);
++            b[p + 3] = (byte) v;
++            this.count = p + 4;
++        }
++
++        @Override
++        public void writeLong(long v) {
++            ensure(8);
++            int p = this.count;
++            byte[] b = this.buf;
++            b[p] = (byte) (v >>> 56);
++            b[p + 1] = (byte) (v >>> 48);
++            b[p + 2] = (byte) (v >>> 40);
++            b[p + 3] = (byte) (v >>> 32);
++            b[p + 4] = (byte) (v >>> 24);
++            b[p + 5] = (byte) (v >>> 16);
++            b[p + 6] = (byte) (v >>> 8);
++            b[p + 7] = (byte) v;
++            this.count = p + 8;
++        }
++
++        @Override
++        public void writeFloat(float v) {
++            writeInt(Float.floatToIntBits(v));
++        }
++
++        @Override
++        public void writeDouble(double v) {
++            writeLong(Double.doubleToLongBits(v));
++        }
++
++        @Override
++        public void writeBytes(String s) {
++            int len = s.length();
++            ensure(len);
++            int p = this.count;
++            byte[] b = this.buf;
++            for (int i = 0; i < len; ++i) {
++                b[p + i] = (byte) s.charAt(i);
++            }
++            this.count = p + len;
++        }
++
++        @Override
++        public void writeChars(String s) {
++            int len = s.length();
++            ensure(len << 1);
++            int p = this.count;
++            byte[] b = this.buf;
++            for (int i = 0; i < len; ++i) {
++                char c = s.charAt(i);
++                b[p++] = (byte) (c >>> 8);
++                b[p++] = (byte) c;
++            }
++            this.count = p;
++        }
++
++        @Override
++        public void writeUTF(String s) throws IOException {
++            int strlen = s.length();
++            ensure(2 + strlen);
++            int p = this.count + 2;
++            byte[] b = this.buf;
++            int i = 0;
++            // Fast path: 1-byte modified UTF-8 (0x0001..0x007F)
++            for (; i < strlen; ++i) {
++                char c = s.charAt(i);
++                if (c < 0x0001 || c > 0x007F) {
++                    break;
++                }
++                b[p++] = (byte) c;
++            }
++            if (i == strlen) {
++                if (strlen > 65535) {
++                    throw new java.io.UTFDataFormatException("encoded string too long: " + strlen + " bytes");
++                }
++                int start = this.count;
++                b[start] = (byte) (strlen >>> 8);
++                b[start + 1] = (byte) strlen;
++                this.count = p;
++                return;
++            }
++            // Slow path: modified UTF-8 for remaining characters
++            int utflen = i;
++            for (int j = i; j < strlen; ++j) {
++                char c = s.charAt(j);
++                if (c >= 0x0001 && c <= 0x007F) {
++                    utflen += 1;
++                } else if (c > 0x07FF) {
++                    utflen += 3;
++                } else {
++                    utflen += 2;
++                }
++            }
++            if (utflen > 65535) {
++                throw new java.io.UTFDataFormatException("encoded string too long: " + utflen + " bytes");
++            }
++            ensure(2 + utflen);
++            b = this.buf;
++            int start = this.count;
++            b[start] = (byte) (utflen >>> 8);
++            b[start + 1] = (byte) utflen;
++            p = start + 2 + i;
++            for (int j = i; j < strlen; ++j) {
++                char c = s.charAt(j);
++                if (c >= 0x0001 && c <= 0x007F) {
++                    b[p++] = (byte) c;
++                } else if (c > 0x07FF) {
++                    b[p++] = (byte) (0xE0 | ((c >> 12) & 0x0F));
++                    b[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
++                    b[p++] = (byte) (0x80 | (c & 0x3F));
++                } else {
++                    b[p++] = (byte) (0xC0 | ((c >> 6) & 0x1F));
++                    b[p++] = (byte) (0x80 | (c & 0x3F));
++                }
++            }
++            this.count = p;
++        }
++    }
 +
 +    private static final class ReadScratch {
 +        byte[] compressedBuf = new byte[32768];

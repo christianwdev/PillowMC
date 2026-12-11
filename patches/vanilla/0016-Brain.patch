@@ -1,9 +1,33 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/Brain.java b/src/main/java/net/minecraft/world/entity/ai/Brain.java
-index 4729d49..9117436 100644
+index 4729d49..2aafc6b 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/Brain.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/Brain.java
-@@ -48,6 +48,11 @@ public class Brain<E extends LivingEntity> {
-     private final Set<Activity> activeActivities = Sets.newHashSet();
+@@ -10,6 +10,8 @@ import com.mojang.datafixers.util.Pair;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
++import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+ import java.util.Collection;
+ import java.util.List;
+ import java.util.Map;
+@@ -38,16 +40,21 @@ import org.jspecify.annotations.Nullable;
+ public class Brain<E extends LivingEntity> {
+ 
+     private static final int SCHEDULE_UPDATE_DELAY = 20;
+-    private final Map<MemoryModuleType<?>, MemorySlot<?>> memories = Maps.newHashMap();
++    private final Map<MemoryModuleType<?>, MemorySlot<?>> memories = new Reference2ObjectOpenHashMap<>(16, 0.5F);
+     private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = Maps.newLinkedHashMap();
+     private final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> availableBehaviorsByPriority = Maps.newTreeMap();
+     private @Nullable EnvironmentAttribute<Activity> schedule;
+-    private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = Maps.newHashMap();
+-    private final Map<Activity, Set<MemoryModuleType<?>>> activityMemoriesToEraseWhenStopped = Maps.newHashMap();
+-    private Set<Activity> coreActivities = Sets.newHashSet();
+-    private final Set<Activity> activeActivities = Sets.newHashSet();
++    private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = new Reference2ObjectOpenHashMap<>();
++    private final Map<Activity, Set<MemoryModuleType<?>>> activityMemoriesToEraseWhenStopped = new Reference2ObjectOpenHashMap<>();
++    private Set<Activity> coreActivities = new ReferenceOpenHashSet<>();
++    private final Set<Activity> activeActivities = new ReferenceOpenHashSet<>();
      private Activity defaultActivity;
      private long lastScheduleUpdate;
 +    // PillowMC: flat lazy caches eliminate 3-level TreeMap/HashMap/LinkedHashSet & ObjectArrayList churn on every Brain.tick()
@@ -14,7 +38,7 @@ index 4729d49..9117436 100644
  
      public static <E extends LivingEntity> Brain.Provider<E> provider(Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
          return new Brain.Provider<E>(ImmutableList.of(), sensorTypes, (livingentity) -> {
-@@ -98,7 +103,9 @@ public class Brain<E extends LivingEntity> {
+@@ -98,7 +105,9 @@ public class Brain<E extends LivingEntity> {
      }
  
      private void registerMemory(MemoryModuleType<?> memoryType) {
@@ -25,7 +49,7 @@ index 4729d49..9117436 100644
      }
  
      public Brain() {
-@@ -178,7 +185,7 @@ public class Brain<E extends LivingEntity> {
+@@ -178,7 +187,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      public <U> void setMemory(MemoryModuleType<U> type, Optional<? extends U> optionalValue) {
@@ -34,7 +58,23 @@ index 4729d49..9117436 100644
      }
  
      private <U> void setMemoryInternal(MemoryMap.Value<U> value) {
-@@ -247,7 +254,7 @@ public class Brain<E extends LivingEntity> {
+@@ -227,13 +236,13 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     public <U> Optional<U> getMemory(MemoryModuleType<U> type) {
+-        return Optional.ofNullable(this.getMemorySlot(type).value());
++        return this.getMemorySlot(type).asOptional();
+     }
+ 
+     public <U> @Nullable Optional<U> getMemoryInternal(MemoryModuleType<U> type) {
+         MemorySlot<U> memoryslot = this.<U>getMemorySlotIfPresent(type);
+ 
+-        return memoryslot == null ? null : Optional.ofNullable(memoryslot.value());
++        return memoryslot == null ? null : memoryslot.asOptional();
+     }
+ 
+     public <U> long getTimeUntilExpiry(MemoryModuleType<U> type) {
+@@ -247,7 +256,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      private static <U> void callVisitor(Brain.Visitor visitor, MemoryModuleType<U> memoryModuleType, MemorySlot<?> slot) {
@@ -43,7 +83,7 @@ index 4729d49..9117436 100644
      }
  
      public <U> boolean isMemoryValue(MemoryModuleType<U> memoryType, U value) {
-@@ -325,6 +332,7 @@ public class Brain<E extends LivingEntity> {
+@@ -325,6 +334,7 @@ public class Brain<E extends LivingEntity> {
              this.activeActivities.clear();
              this.activeActivities.addAll(this.coreActivities);
              this.activeActivities.add(activity);
@@ -51,7 +91,7 @@ index 4729d49..9117436 100644
          }
      }
  
-@@ -391,12 +399,16 @@ public class Brain<E extends LivingEntity> {
+@@ -391,12 +401,16 @@ public class Brain<E extends LivingEntity> {
                  return Sets.newLinkedHashSet();
              })).add(behaviorcontrol);
          }
@@ -68,7 +108,7 @@ index 4729d49..9117436 100644
      }
  
      public boolean isActive(Activity activity) {
-@@ -410,59 +422,103 @@ public class Brain<E extends LivingEntity> {
+@@ -410,59 +424,103 @@ public class Brain<E extends LivingEntity> {
          this.tickEachRunningBehavior(level, body);
      }
  

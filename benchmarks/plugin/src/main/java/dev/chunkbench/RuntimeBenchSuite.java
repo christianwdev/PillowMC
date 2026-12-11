@@ -72,6 +72,11 @@ public final class RuntimeBenchSuite {
         String outFile = System.getProperty("bench.out", "runtime_bench.json");
         long seed = Long.getLong("bench.seed", 114862964781274189L);
 
+        if (suite.equals("live_server")) {
+            runLiveServerBench(plugin, label, outFile, seed);
+            return;
+        }
+
         try {
             StringBuilder json = new StringBuilder();
             json.append("{\n");
@@ -173,6 +178,230 @@ public final class RuntimeBenchSuite {
         } finally {
             Bukkit.shutdown();
         }
+    }
+
+    /**
+     * Realistic live-ticking SMP server benchmark running on the real MinecraftServer tick loop
+     * (natural game ticks ENABLED via vanilla /tick sprint, NO frozen ticks):
+     * - Real Overworld terrain (81-chunk SMP hub, vanilla randomTickSpeed=3)
+     * - 320 active mixed mobs (Zombies, Skeletons, Villagers w/ POIs, Cows, Sheep, Iron Golems)
+     * - 120 active hoppers (chest chains, hopper-to-hopper loops, open-top item-sucking hoppers + 80 Item entities)
+     * - 16 live redstone clocks + 8 flowing water cascades
+     * - Concurrent async Overworld chunk exploration + packet encoding + trailing chunk unloads/saves
+     */
+    private static void runLiveServerBench(JavaPlugin plugin, String label, String outFile, long seed) {
+        World world = Bukkit.getWorlds().get(0);
+        ServerLevel level = ((CraftWorld) world).getHandle();
+        ServerChunkCache chunkSource = level.getChunkSource();
+        net.minecraft.server.MinecraftServer server = level.getServer();
+
+        // Real vanilla game cycle ENABLED (not frozen!), vanilla randomTickSpeed=3
+        server.tickRateManager().setFrozen(false);
+        world.setTime(18000L); // Midnight so undead mobs don't immediately burn in sunlight
+        level.getGameRules().set(GameRules.ADVANCE_WEATHER, false, level);
+        level.getGameRules().set(GameRules.SPAWN_MOBS, false, level);
+        level.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 0, level);
+        level.getGameRules().set(GameRules.RANDOM_TICK_SPEED, 3, level);
+
+        // Load 9x9 = 81 chunk SMP hub around (0, 0)
+        forceLoadRadius(level, 0, 0, 4);
+
+        // 1. Place workstations/beds (POIs) & 16 live redstone clocks + 8 water cascades on real Overworld surface
+        for (int i = 0; i < 16; i++) {
+            int ox = -48 + (i % 4) * 24;
+            int oz = -48 + (i / 4) * 24;
+            int oy = Math.max(64, world.getHighestBlockYAt(ox + 3, oz + 1) + 4);
+            buildRedstoneClock(world, ox, oy, oz);
+            world.getBlockAt(ox + 1, oy, oz + 3).setType((i & 1) == 0 ? Material.COMPOSTER : Material.LECTERN, false);
+        }
+        for (int i = 0; i < 8; i++) {
+            int wx = -42 + i * 12;
+            int wz = 52;
+            int wy = Math.max(66, world.getHighestBlockYAt(wx, wz) + 5);
+            world.getBlockAt(wx, wy, wz).setType(Material.WATER, true);
+        }
+
+        // 2. Build 120 active hoppers (40 hopper->chest, 40 hopper<->hopper loops, 40 open item-sucking hoppers + 80 Item entities)
+        List<Entity> allEntities = new ArrayList<>(420);
+        int baseY = Math.max(68, world.getHighestBlockYAt(0, 0) + 12);
+        // Platform for hopper farm at (x = -30..30, z = -30..-10)
+        for (int i = 0; i < 40; i++) {
+            int hx = -28 + (i % 10) * 6;
+            int hz = -28 + (i / 10) * 4;
+            // Hopper -> Chest chain
+            org.bukkit.block.Block chestBlk = world.getBlockAt(hx + 1, baseY, hz);
+            chestBlk.setType(Material.CHEST, false);
+            org.bukkit.block.Block hopBlk = world.getBlockAt(hx, baseY, hz);
+            hopBlk.setType(Material.HOPPER, false);
+            var hData = (org.bukkit.block.data.type.Hopper) hopBlk.getBlockData();
+            hData.setFacing(BlockFace.EAST);
+            hopBlk.setBlockData(hData, false);
+            if (hopBlk.getState() instanceof org.bukkit.block.Hopper hopState) {
+                hopState.getInventory().setItem(0, new ItemStack(Material.COBBLESTONE, 64));
+                hopState.getInventory().setItem(1, new ItemStack(Material.IRON_INGOT, 64));
+            }
+
+            // Hopper <-> Hopper loop (2 hoppers facing each other)
+            org.bukkit.block.Block hA = world.getBlockAt(hx + 3, baseY, hz);
+            org.bukkit.block.Block hB = world.getBlockAt(hx + 4, baseY, hz);
+            hA.setType(Material.HOPPER, false);
+            hB.setType(Material.HOPPER, false);
+            var dA = (org.bukkit.block.data.type.Hopper) hA.getBlockData();
+            dA.setFacing(BlockFace.EAST);
+            hA.setBlockData(dA, false);
+            var dB = (org.bukkit.block.data.type.Hopper) hB.getBlockData();
+            dB.setFacing(BlockFace.WEST);
+            hB.setBlockData(dB, false);
+            if (hA.getState() instanceof org.bukkit.block.Hopper sA) {
+                sA.getInventory().setItem(0, new ItemStack(Material.GOLD_INGOT, 32));
+            }
+            if (hB.getState() instanceof org.bukkit.block.Hopper sB) {
+                sB.getInventory().setItem(0, new ItemStack(Material.REDSTONE, 32));
+            }
+
+            // Open-top item-collection hopper with 2 un-suckable/full-inventory Item entities resting above it
+            org.bukkit.block.Block hOpen = world.getBlockAt(hx, baseY, hz + 2);
+            hOpen.setType(Material.HOPPER, false);
+            if (hOpen.getState() instanceof org.bukkit.block.Hopper sOpen) {
+                // Fill all 5 slots with non-stackable stone swords so hopper continuously scans items above every tick!
+                for (int sl = 0; sl < 5; sl++) {
+                    sOpen.getInventory().setItem(sl, new ItemStack(Material.WOODEN_SWORD, 1));
+                }
+            }
+            for (int k = 0; k < 2; k++) {
+                Item item = world.dropItem(new Location(world, hx + 0.35 + k * 0.3, baseY + 1.15, hz + 2.5), new ItemStack(Material.DIAMOND, 1));
+                item.setUnlimitedLifetime(true);
+                item.setPickupDelay(999999);
+                allEntities.add(((CraftEntity) item).getHandle());
+            }
+        }
+
+        // 3. Spawn 320 active mixed mobs across real Overworld terrain
+        Random rng = new Random(seed ^ 0x51A1E57L);
+        EntityType[] mix = {
+            EntityType.ZOMBIE, EntityType.ZOMBIE, EntityType.ZOMBIE,
+            EntityType.SKELETON, EntityType.SKELETON,
+            EntityType.VILLAGER, EntityType.VILLAGER, EntityType.VILLAGER,
+            EntityType.SHEEP, EntityType.SHEEP,
+            EntityType.COW, EntityType.IRON_GOLEM
+        };
+        for (int i = 0; i < 320; i++) {
+            int bx = -44 + rng.nextInt(89);
+            int bz = -44 + rng.nextInt(89);
+            int by = Math.max(64, world.getHighestBlockYAt(bx, bz) + 1);
+            org.bukkit.entity.Entity e = world.spawnEntity(new Location(world, bx + 0.5, by, bz + 0.5), mix[i % mix.length]);
+            if (e instanceof LivingEntity le) {
+                le.setRemoveWhenFarAway(false);
+                le.setPersistent(true);
+            }
+            allEntities.add(((CraftEntity) e).getHandle());
+        }
+
+        final int warmupTicks = 40;
+        final int measureTicks = 200;
+        final long[] tickNs = new long[measureTicks];
+        final int[] step = {0};
+        final int[] exploreIdx = {0};
+        final int[] prevExplore = {Integer.MIN_VALUE, Integer.MIN_VALUE};
+        final int exploreR = 3; // 7x7 = 49 chunks per moving player window
+        final AtomicInteger liveChunksLoaded = new AtomicInteger();
+        final AtomicInteger livePacketsEncoded = new AtomicInteger();
+        final long[] startMetrics = new long[4]; // wall0, cpu0, alloc0, gcCount0
+        final long[] gcTime0 = new long[1];
+
+        // Start real natural game sprint (runs full MinecraftServer.tickServer() loop without idle 50ms sleep)
+        server.tickRateManager().requestGameToSprint(warmupTicks + measureTicks + 10);
+
+        Bukkit.getScheduler().runTaskTimer(plugin, task -> {
+            int cur = step[0];
+            keepAllActive(allEntities);
+
+            if (cur == warmupTicks) {
+                GcSnapshot gc0 = GcSnapshot.capture();
+                startMetrics[0] = System.nanoTime();
+                startMetrics[1] = totalCpuNanos();
+                startMetrics[2] = totalAllocatedBytes();
+                startMetrics[3] = gc0.count;
+                gcTime0[0] = gc0.timeMs;
+            } else if (cur > warmupTicks && cur <= warmupTicks + measureTicks) {
+                long[] ring = server.getTickTimesNanos();
+                int prevSlot = Math.floorMod(server.getTickCount() - 1, ring.length);
+                tickNs[cur - warmupTicks - 1] = ring[prevSlot];
+            }
+
+            // Concurrent live Overworld chunk exploration + packet encoding every 15 ticks during measured window
+            if (cur >= warmupTicks && cur < warmupTicks + measureTicks && ((cur - warmupTicks) % 15 == 0)) {
+                int idx = exploreIdx[0]++;
+                int ex = 40 + idx * 4;
+                int ez = 40 + (idx & 1) * 4;
+                if (prevExplore[0] != Integer.MIN_VALUE) {
+                    chunkSource.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(prevExplore[0], prevExplore[1]), exploreR);
+                }
+                prevExplore[0] = ex;
+                prevExplore[1] = ez;
+                CompletableFuture<?> f = chunkSource.addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(ex, ez), exploreR);
+                f.whenComplete((v, err) -> {
+                    if (err != null) return;
+                    Bukkit.getScheduler().runTask(plugin, () -> {
+                        LevelLightEngine lightEngine = chunkSource.getLightEngine();
+                        ByteBuf rawBuf = Unpooled.buffer(65536);
+                        RegistryFriendlyByteBuf regBuf = new RegistryFriendlyByteBuf(rawBuf, level.registryAccess());
+                        try {
+                            for (int cx = ex - exploreR; cx <= ex + exploreR; cx++) {
+                                for (int cz = ez - exploreR; cz <= ez + exploreR; cz++) {
+                                    LevelChunk lc = chunkSource.getChunkNow(cx, cz);
+                                    if (lc != null) {
+                                        liveChunksLoaded.incrementAndGet();
+                                        rawBuf.clear();
+                                        ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(lc, lightEngine, null, null);
+                                        ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(regBuf, pkt);
+                                        livePacketsEncoded.incrementAndGet();
+                                    }
+                                }
+                            }
+                        } finally {
+                            rawBuf.release();
+                        }
+                    });
+                });
+            }
+
+            step[0] = cur + 1;
+            if (cur >= warmupTicks + measureTicks) {
+                task.cancel();
+                long wallNs = System.nanoTime() - startMetrics[0];
+                long cpuNs = totalCpuNanos() - startMetrics[1];
+                long allocBytes = totalAllocatedBytes() - startMetrics[2];
+                GcSnapshot gc1 = GcSnapshot.capture();
+                if (prevExplore[0] != Integer.MIN_VALUE) {
+                    chunkSource.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(prevExplore[0], prevExplore[1]), exploreR);
+                }
+                int alive = 0;
+                for (Entity e : allEntities) {
+                    if (!e.isRemoved()) alive++;
+                }
+                String detail = "ticks=" + measureTicks + ",alive=" + alive + "/" + allEntities.size()
+                        + ",hoppers=120,liveChunks=" + liveChunksLoaded.get() + ",livePkts=" + livePacketsEncoded.get();
+                BenchMetrics m = BenchMetrics.fromTicks(tickNs, wallNs, cpuNs, allocBytes,
+                        gc1.count - startMetrics[3], gc1.timeMs - gcTime0[0], detail);
+                plugin.getLogger().info(String.format(Locale.ROOT,
+                        "[ChunkBench] [%s] LIVE_SERVER: %.2f mspt mean (p95=%.2f, max=%.2f, capTPS=%.1f) | total=%.3fs | CPU=%.2fs | GC=%d (%dms) | Alloc=%.1f MB | %s",
+                        label, m.meanMspt, m.p95Mspt, m.maxMspt, Math.min(20.0, m.opsPerSec),
+                        m.wallSec, m.cpuSec, m.gcCount, m.gcMs, m.allocMb, m.detail));
+                try {
+                    StringBuilder json = new StringBuilder();
+                    json.append("{\n  \"label\": \"").append(label).append("\",\n  \"suite\": \"live_server\",\n");
+                    appendMetrics(json, "live_server", m);
+                    json.append("\n}\n");
+                    Path outPath = Path.of(outFile);
+                    if (outPath.getParent() != null) Files.createDirectories(outPath.getParent());
+                    Files.writeString(outPath, json.toString(), StandardCharsets.UTF_8);
+                } catch (Exception e) {
+                    plugin.getLogger().severe("[ChunkBench] Failed writing live_server report: " + e);
+                }
+                Bukkit.shutdown();
+            }
+        }, 1L, 1L);
     }
 
     private static BenchMetrics benchMobAi(JavaPlugin plugin, long seed) {
@@ -634,9 +863,13 @@ public final class RuntimeBenchSuite {
         wf.join();
         while (chunkSource.pollTask()) {}
 
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        MessageDigest mdChunk = MessageDigest.getInstance("SHA-256");
+        MessageDigest mdLight = MessageDigest.getInstance("SHA-256");
         ByteBuf rawBuf = Unpooled.buffer(131072);
         RegistryFriendlyByteBuf regBuf = new RegistryFriendlyByteBuf(rawBuf, level.registryAccess());
+        ByteBuffer intBuf = ByteBuffer.allocate(8);
+        var biomeRegistry = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+        var palettedFactory = level.palettedContainerFactory();
         for (int cx = cx0 - radius; cx <= cx0 + radius; cx++) {
             for (int cz = cz0 - radius; cz <= cz0 + radius; cz++) {
                 LevelChunk lc = chunkSource.getChunkNow(cx, cz);
@@ -644,14 +877,64 @@ public final class RuntimeBenchSuite {
                 rawBuf.clear();
                 ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(lc, lightEngine, null, null);
                 ClientboundLevelChunkPacketData.STREAM_CODEC.encode(regBuf, pkt.chunkData());
+                ClientboundLevelChunkPacketData decoded = ClientboundLevelChunkPacketData.STREAM_CODEC.decode(regBuf);
+                // Hash canonical heightmaps (EnumMap order)
+                for (var entry : decoded.getHeightmaps().entrySet()) {
+                    intBuf.clear();
+                    intBuf.putInt(entry.getKey().ordinal());
+                    mdChunk.update(intBuf.array(), 0, 4);
+                    for (long v : entry.getValue()) {
+                        intBuf.clear();
+                        intBuf.putLong(v);
+                        mdChunk.update(intBuf.array(), 0, 8);
+                    }
+                }
+                // Decode every section from the wire buffer (verifies exact wire framing + every block/biome regardless of palette slot ordering)
+                net.minecraft.network.FriendlyByteBuf secBuf = decoded.getReadBuffer();
+                int numSections = lc.getSections().length;
+                for (int s = 0; s < numSections; s++) {
+                    net.minecraft.world.level.chunk.LevelChunkSection tmpSec = new net.minecraft.world.level.chunk.LevelChunkSection(palettedFactory);
+                    tmpSec.read(secBuf);
+                    for (int y = 0; y < 16; y++) {
+                        for (int z = 0; z < 16; z++) {
+                            for (int x = 0; x < 16; x++) {
+                                intBuf.clear();
+                                intBuf.putInt(Block.getId(tmpSec.getBlockState(x, y, z)));
+                                mdChunk.update(intBuf.array(), 0, 4);
+                            }
+                        }
+                    }
+                    for (int by = 0; by < 4; by++) {
+                        for (int bz = 0; bz < 4; bz++) {
+                            for (int bx = 0; bx < 4; bx++) {
+                                intBuf.clear();
+                                intBuf.putInt(biomeRegistry.getId(tmpSec.getNoiseBiome(bx, by, bz).value()));
+                                mdChunk.update(intBuf.array(), 0, 4);
+                            }
+                        }
+                    }
+                }
+                if (secBuf.readableBytes() != 0) {
+                    throw new IllegalStateException("Trailing chunk section bytes: " + secBuf.readableBytes());
+                }
+                decoded.forEachBlockEntityTag(cx, cz, (bp, type, tag) -> {
+                    intBuf.clear();
+                    intBuf.putLong(bp.asLong());
+                    mdChunk.update(intBuf.array(), 0, 8);
+                    if (tag != null) {
+                        mdChunk.update(tag.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                });
+
+                rawBuf.clear();
                 ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
-                byte[] bytes = new byte[rawBuf.readableBytes()];
-                rawBuf.readBytes(bytes);
-                md.update(bytes);
+                byte[] lightBytes = new byte[rawBuf.readableBytes()];
+                rawBuf.readBytes(lightBytes);
+                mdLight.update(lightBytes);
             }
         }
         rawBuf.release();
-        return HexFormat.of().formatHex(md.digest());
+        return "chunk=" + HexFormat.of().formatHex(mdChunk.digest()) + " light=" + HexFormat.of().formatHex(mdLight.digest());
     }
 
     // ---- Shared World & Arena Builders ----

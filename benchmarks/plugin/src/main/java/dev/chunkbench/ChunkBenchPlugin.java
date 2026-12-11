@@ -430,7 +430,29 @@ public class ChunkBenchPlugin extends JavaPlugin {
         int centerX = Integer.getInteger("bench.wgCenterX", 120);
         int centerZ = Integer.getInteger("bench.wgCenterZ", 120);
         int radius = Integer.getInteger("bench.wgRadius", 16); // 33x33 = 1,089 chunks
+        int warmupRadius = Integer.getInteger("bench.wgWarmupRadius", 0);
         int totalChunks = (2 * radius + 1) * (2 * radius + 1);
+
+        if (warmupRadius > 0) {
+            // Choose a disjoint warmup region so measured region starts 100% ungenerated (preloaded=0)
+            int minSep = radius + warmupRadius + 32;
+            int wx = (Math.abs(centerX) >= minSep || Math.abs(centerZ) >= minSep) ? 0 : centerX + minSep + 32;
+            int wz = (Math.abs(centerX) >= minSep || Math.abs(centerZ) >= minSep) ? 0 : centerZ + minSep + 32;
+            int warmChunks = (2 * warmupRadius + 1) * (2 * warmupRadius + 1);
+            long wt0 = System.nanoTime();
+            CompletableFuture<?> wf = loadSquare(chunkSource, wx, wz, warmupRadius);
+            drainFuture(chunkSource, wf);
+            wf.join();
+            removeSquareTickets(chunkSource, wx, wz, warmupRadius);
+            // Flush warmup unloads + async region saves BEFORE starting the timed measured window
+            chunkSource.tick(() -> true, false);
+            while (chunkSource.pollTask()) {}
+            chunkSource.chunkMap.synchronize(false).join();
+            double warmSec = (System.nanoTime() - wt0) / 1e9;
+            getLogger().info(String.format(Locale.ROOT,
+                    "[ChunkBench] [%s] WARMUP: %d chunks (r=%d at %d,%d) in %.3fs (%.1f chunks/s)",
+                    label, warmChunks, warmupRadius, wx, wz, warmSec, warmChunks / Math.max(1e-6, warmSec)));
+        }
 
         int preloaded = 0;
         for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
@@ -447,38 +469,13 @@ public class ChunkBenchPlugin extends JavaPlugin {
         GcSnapshot gc0 = GcSnapshot.capture();
         long alloc0 = totalAllocatedBytes();
         long cpu0 = totalCpuNanos();
+        long procCpu0 = processCpuNanos();
         long t0 = System.nanoTime();
-        CompletableFuture<?> f;
-        if (radius <= 32) {
-            f = chunkSource.addTicketAndLoadWithRadius(
-                    TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
-        } else {
-            // Tile into sub-squares with r <= 32 (vanilla TicketType max single-ticket radius is 33)
-            int tileR = 32;
-            int step = tileR * 2;
-            List<CompletableFuture<?>> tileFutures = new ArrayList<>();
-            for (int tx = centerX - radius + tileR; tx <= centerX + radius; tx += step) {
-                int cxTile = Math.min(tx, centerX + radius - tileR);
-                for (int tz = centerZ - radius + tileR; tz <= centerZ + radius; tz += step) {
-                    int czTile = Math.min(tz, centerZ + radius - tileR);
-                    tileFutures.add(chunkSource.addTicketAndLoadWithRadius(
-                            TicketType.FORCED, new ChunkPos(cxTile, czTile), tileR));
-                }
-            }
-            f = CompletableFuture.allOf(tileFutures.toArray(new CompletableFuture[0]));
-        }
-        int idleSpins = 0;
-        while (!f.isDone()) {
-            if (chunkSource.pollTask()) {
-                idleSpins = 0;
-            } else if (++idleSpins < 16) {
-                Thread.onSpinWait();
-            } else {
-                java.util.concurrent.locks.LockSupport.parkNanos(50_000L);
-            }
-        }
+        CompletableFuture<?> f = loadSquare(chunkSource, centerX, centerZ, radius);
+        drainFuture(chunkSource, f);
         f.join();
         long t1 = System.nanoTime();
+        long procCpu1 = processCpuNanos();
         long cpu1 = totalCpuNanos();
         GcSnapshot gc1 = GcSnapshot.capture();
         long alloc1 = totalAllocatedBytes();
@@ -494,6 +491,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
         double sec = (t1 - t0) / 1e9;
         double cpuSec = Math.max(0L, cpu1 - cpu0) / 1e9;
+        double procCpuSec = Math.max(0L, procCpu1 - procCpu0) / 1e9;
         double cps = verified / sec;
         long gcCount = gc1.count - gc0.count;
         long gcMs = gc1.timeMs - gc0.timeMs;
@@ -501,9 +499,10 @@ public class ChunkBenchPlugin extends JavaPlugin {
         double allocKbPerChunk = (allocMb * 1024.0) / Math.max(1, verified);
 
         getLogger().info(String.format(Locale.ROOT,
-                "[ChunkBench] [%s] WORLDGEN: %d/%d chunks (preloaded=%d, seed=%d) in %.3fs (%.1f chunks/s) | CPU: %.2fs (%.2fx) | GC: %d (%d ms) | Alloc: %.1f MB (%.1f KB/chunk)",
+                "[ChunkBench] [%s] WORLDGEN: %d/%d chunks (preloaded=%d, seed=%d) in %.3fs (%.1f chunks/s) | CPU: %.2fs (%.2fx) | ProcCPU: %.2fs (%.2fx) | GC: %d (%d ms) | Alloc: %.1f MB (%.1f KB/chunk)",
                 label, verified, totalChunks, preloaded, level.getSeed(), sec, cps,
-                cpuSec, cpuSec / Math.max(1e-6, sec), gcCount, gcMs, allocMb, allocKbPerChunk));
+                cpuSec, cpuSec / Math.max(1e-6, sec), procCpuSec, procCpuSec / Math.max(1e-6, sec),
+                gcCount, gcMs, allocMb, allocKbPerChunk));
 
         if (!outFile.isEmpty()) {
             String json = String.format(Locale.ROOT,
@@ -513,19 +512,24 @@ public class ChunkBenchPlugin extends JavaPlugin {
                     + "  \"center_x\": %d,\n"
                     + "  \"center_z\": %d,\n"
                     + "  \"radius\": %d,\n"
+                    + "  \"warmup_radius\": %d,\n"
                     + "  \"chunks\": %d,\n"
                     + "  \"preloaded\": %d,\n"
                     + "  \"wall_sec\": %.4f,\n"
                     + "  \"chunks_per_sec\": %.2f,\n"
                     + "  \"cpu_sec\": %.4f,\n"
                     + "  \"parallelism\": %.3f,\n"
+                    + "  \"process_cpu_sec\": %.4f,\n"
+                    + "  \"process_parallelism\": %.3f,\n"
                     + "  \"gc_count\": %d,\n"
                     + "  \"gc_ms\": %d,\n"
                     + "  \"alloc_mb\": %.2f,\n"
                     + "  \"alloc_kb_per_chunk\": %.2f\n"
                     + "}\n",
-                    label, level.getSeed(), centerX, centerZ, radius, verified, preloaded,
-                    sec, cps, cpuSec, cpuSec / Math.max(1e-6, sec), gcCount, gcMs, allocMb, allocKbPerChunk);
+                    label, level.getSeed(), centerX, centerZ, radius, warmupRadius, verified, preloaded,
+                    sec, cps, cpuSec, cpuSec / Math.max(1e-6, sec),
+                    procCpuSec, procCpuSec / Math.max(1e-6, sec),
+                    gcCount, gcMs, allocMb, allocKbPerChunk);
             try {
                 Path outPath = Path.of(outFile);
                 if (outPath.getParent() != null) {
@@ -537,6 +541,64 @@ public class ChunkBenchPlugin extends JavaPlugin {
             }
         }
         Bukkit.shutdown();
+    }
+
+    private static CompletableFuture<?> loadSquare(ServerChunkCache chunkSource, int centerX, int centerZ, int radius) {
+        if (radius <= 32) {
+            return chunkSource.addTicketAndLoadWithRadius(
+                    TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
+        }
+        // Tile into sub-squares with r <= 32 (vanilla TicketType max single-ticket radius is 33)
+        int tileR = 32;
+        int step = tileR * 2;
+        List<CompletableFuture<?>> tileFutures = new ArrayList<>();
+        for (int tx = centerX - radius + tileR; tx <= centerX + radius; tx += step) {
+            int cxTile = Math.min(tx, centerX + radius - tileR);
+            for (int tz = centerZ - radius + tileR; tz <= centerZ + radius; tz += step) {
+                int czTile = Math.min(tz, centerZ + radius - tileR);
+                tileFutures.add(chunkSource.addTicketAndLoadWithRadius(
+                        TicketType.FORCED, new ChunkPos(cxTile, czTile), tileR));
+            }
+        }
+        return CompletableFuture.allOf(tileFutures.toArray(new CompletableFuture[0]));
+    }
+
+    private static void removeSquareTickets(ServerChunkCache chunkSource, int centerX, int centerZ, int radius) {
+        if (radius <= 32) {
+            chunkSource.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
+            return;
+        }
+        int tileR = 32;
+        int step = tileR * 2;
+        for (int tx = centerX - radius + tileR; tx <= centerX + radius; tx += step) {
+            int cxTile = Math.min(tx, centerX + radius - tileR);
+            for (int tz = centerZ - radius + tileR; tz <= centerZ + radius; tz += step) {
+                int czTile = Math.min(tz, centerZ + radius - tileR);
+                chunkSource.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(cxTile, czTile), tileR);
+            }
+        }
+    }
+
+    private static void drainFuture(ServerChunkCache chunkSource, CompletableFuture<?> f) {
+        final Thread waiter = Thread.currentThread();
+        f.whenComplete((v, ex) -> java.util.concurrent.locks.LockSupport.unpark(waiter));
+        final boolean multiCore = Runtime.getRuntime().availableProcessors() > 1;
+        int idle = 0;
+        while (!f.isDone()) {
+            if (chunkSource.pollTask()) {
+                idle = 0;
+            } else if (multiCore) {
+                if (++idle < 16) {
+                    Thread.onSpinWait();
+                } else {
+                    java.util.concurrent.locks.LockSupport.parkNanos(idle < 64 ? 50_000L : 200_000L);
+                }
+            } else {
+                // On 1-vCPU hosts, avoid busy-spinning or 20kHz wakeups that steal CPU from Worker-Main-1
+                ++idle;
+                java.util.concurrent.locks.LockSupport.parkNanos(idle < 4 ? 250_000L : 1_000_000L);
+            }
+        }
     }
 
     private void runWorldgenParity(ServerLevel level, ServerChunkCache chunkSource) {
@@ -1775,6 +1837,15 @@ public class ChunkBenchPlugin extends JavaPlugin {
             e.printStackTrace();
             Bukkit.shutdown();
         }
+    }
+
+    private static long processCpuNanos() {
+        var osBean = ManagementFactory.getOperatingSystemMXBean();
+        if (osBean instanceof com.sun.management.OperatingSystemMXBean sunOs) {
+            long t = sunOs.getProcessCpuTime();
+            if (t >= 0) return t;
+        }
+        return 0L;
     }
 
     private static long totalCpuNanos() {

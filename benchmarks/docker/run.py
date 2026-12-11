@@ -240,6 +240,7 @@ def run_chunkbench(
     server_jar: str,
     engine_name: str,
     threads: int,
+    warmup_chunks: int,
     radius_chunks: int,
     heap_gb: int,
     avx2: bool,
@@ -266,6 +267,7 @@ def run_chunkbench(
         "-Dbench.mode=worldgen",
         f"-Dbench.label={engine_name}",
         f"-Dbench.wgRadius={radius_chunks}",
+        f"-Dbench.wgWarmupRadius={warmup_chunks}",
         f"-Dbench.out={out_json}",
         "-jar", server_jar, "--nogui",
     ])
@@ -296,16 +298,21 @@ def run_chunkbench(
     wall_s = float(data["wall_sec"])
     cps = float(data["chunks_per_sec"])
     bench_cpu_s = float(data["cpu_sec"])
+    proc_cpu_s = float(data.get("process_cpu_sec", 0.0))
     return {
         "engine": engine_name,
         "mode": "chunkbench-mem",
         "threads": threads,
+        "warmup_chunks": warmup_chunks,
         "chunks": chunks,
         "wall_s": round(wall_s, 3),
         "cps": round(cps, 2),
         "bench_cpu_s": round(bench_cpu_s, 2),
         "parallelism": round(float(data.get("parallelism", bench_cpu_s / wall_s)), 2),
+        "process_cpu_s": round(proc_cpu_s, 2),
+        "process_parallelism": round(float(data.get("process_parallelism", proc_cpu_s / wall_s if wall_s else 0.0)), 2),
         "cpu_ms_per_chunk": round((bench_cpu_s * 1000.0) / chunks, 2) if chunks else 0,
+        "process_cpu_ms_per_chunk": round((proc_cpu_s * 1000.0) / chunks, 2) if chunks else 0,
         "alloc_mb": round(float(data.get("alloc_mb", 0)), 1),
         "alloc_kb_per_chunk": round(float(data.get("alloc_kb_per_chunk", 0)), 1),
         "gc_count": int(data.get("gc_count", 0)),
@@ -421,10 +428,112 @@ update-interval: 1
     }
 
 
+def run_pillow_pregen(
+    server_jar: str,
+    engine_name: str,
+    threads: int,
+    warmup_blk: int,
+    measured_blk: int,
+    heap_gb: int,
+    avx2: bool,
+    seed: str,
+) -> dict:
+    workdir = "/work/pillow_pregen_run"
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(workdir, exist_ok=True)
+    write_spigot_configs(workdir, seed)
+
+    cmd = [
+        "java",
+        f"-Xms{heap_gb}G",
+        f"-Xmx{heap_gb}G",
+        "-XX:+UseCompactObjectHeaders",
+    ]
+    if avx2:
+        cmd.append("--add-modules=jdk.incubator.vector")
+    if threads > 0:
+        cmd.append(f"-Dmax.bg.threads={threads}")
+    cmd.extend(["-jar", server_jar, "--nogui"])
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=workdir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    ready_re = re.compile(r"Done \(")
+    done_re = re.compile(r"\[PillowMC\] Pregen \S+ done:\s*(\d+)\s+chunks")
+    state = "boot"
+    measured_start = 0.0
+    measured_wall = 0.0
+    measured_chunks = 0
+    cpu_before = 0.0
+    cpu_after = 0.0
+    tail = []
+
+    assert proc.stdout is not None and proc.stdin is not None
+    for line in proc.stdout:
+        line_s = line.rstrip("\r\n")
+        tail.append(line_s)
+        if len(tail) > 40:
+            tail.pop(0)
+
+        if state == "boot" and ready_re.search(line_s):
+            if warmup_blk > 0:
+                state = "warmup"
+                proc.stdin.write(f"pillow pregen 0 0 {warmup_blk}\n")
+                proc.stdin.flush()
+            else:
+                state = "measured"
+                cpu_before = read_proc_cpu_sec(proc.pid)
+                measured_start = time.monotonic()
+                proc.stdin.write(f"pillow pregen 1000000 1000000 {measured_blk}\n")
+                proc.stdin.flush()
+        elif state == "warmup" and done_re.search(line_s):
+            state = "measured"
+            cpu_before = read_proc_cpu_sec(proc.pid)
+            measured_start = time.monotonic()
+            proc.stdin.write(f"pillow pregen 1000000 1000000 {measured_blk}\n")
+            proc.stdin.flush()
+        elif state == "measured":
+            m = done_re.search(line_s)
+            if m:
+                measured_wall = time.monotonic() - measured_start
+                cpu_after = read_proc_cpu_sec(proc.pid)
+                measured_chunks = int(m.group(1))
+                state = "stopping"
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+
+    exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
+    if state != "stopping" or measured_chunks == 0:
+        raise RuntimeError(f"PillowMC pregen failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
+
+    bench_cpu_s = max(0.0, cpu_after - cpu_before)
+    cps = measured_chunks / measured_wall
+    return {
+        "engine": engine_name,
+        "mode": "pillow-pregen-disk",
+        "threads": threads,
+        "chunks": measured_chunks,
+        "wall_s": round(measured_wall, 3),
+        "cps": round(cps, 2),
+        "bench_cpu_s": round(bench_cpu_s, 2),
+        "parallelism": round(bench_cpu_s / measured_wall, 2) if measured_wall > 0 else 0,
+        "cpu_ms_per_chunk": round((bench_cpu_s * 1000.0) / measured_chunks, 2),
+        "total_cpu_s": round(total_cpu_sec, 2),
+        "peak_rss_mb": round(peak_rss_mb, 1),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True, choices=[
-        "calcite", "pillow-cb", "pillow-chunky", "stock-cb"
+        "calcite", "pillow-cb", "pillow-pregen", "pillow-chunky", "stock-cb"
     ])
     ap.add_argument("--threads", type=int, default=22)
     ap.add_argument("--radius-chunks", type=int, default=64)
@@ -441,7 +550,19 @@ def main():
             "/opt/servers/spigot-pillow.jar",
             "pillowmc-avx2" if not args.no_avx2 else "pillowmc-default",
             args.threads,
+            args.warmup_chunks,
             args.radius_chunks,
+            args.heap_gb,
+            not args.no_avx2,
+            args.seed,
+        )
+    elif args.target == "pillow-pregen":
+        res = run_pillow_pregen(
+            "/opt/servers/spigot-pillow.jar",
+            "pillowmc-pregen-avx2" if not args.no_avx2 else "pillowmc-pregen-default",
+            args.threads,
+            args.warmup_chunks * 16,
+            args.radius_chunks * 16,
             args.heap_gb,
             not args.no_avx2,
             args.seed,
@@ -462,6 +583,7 @@ def main():
             "/opt/servers/spigot-stock.jar",
             "stock-spigot-26.3",
             args.threads,
+            args.warmup_chunks,
             args.radius_chunks,
             args.heap_gb,
             False,

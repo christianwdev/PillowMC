@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index 9724af5..6ce2942 100644
+index 9724af5..212fb1a 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -3,7 +3,6 @@ package net.minecraft.world.level.levelgen.feature;
@@ -10,7 +10,7 @@ index 9724af5..6ce2942 100644
  import net.minecraft.core.BlockPos;
  import net.minecraft.core.SectionPos;
  import net.minecraft.util.Mth;
-@@ -20,8 +19,97 @@ public class OreFeature extends AbstractOreFeature {
+@@ -20,8 +19,125 @@ public class OreFeature extends AbstractOreFeature {
  
      public static final MapCodec<OreFeature> CODEC = makeCodec(OreFeature::new);
  
@@ -45,6 +45,10 @@ index 9724af5..6ce2942 100644
 +    private final int yBoundCount;
 +    private final int yBound0;
 +    private final int yBound1;
++    private final int yBound2;
++    private final int yBoundMin;
++    private final int yBoundMax;
++    private final byte @org.jspecify.annotations.Nullable [] yBandLut;
 +    private final boolean[] replPlainSolid;
 +    private final BlockState[] replStates;
 +    private volatile short[] replPlainSids;
@@ -92,6 +96,30 @@ index 9724af5..6ce2942 100644
 +        this.yBoundCount = boundsArr == null ? 0 : boundsArr.length;
 +        this.yBound0 = boundsArr != null && boundsArr.length >= 1 ? boundsArr[0] : 0;
 +        this.yBound1 = boundsArr != null && boundsArr.length >= 2 ? boundsArr[1] : 0;
++        this.yBound2 = boundsArr != null && boundsArr.length >= 3 ? boundsArr[2] : 0;
++        if (boundsArr != null && boundsArr.length > 0) {
++            // Clamp LUT span to buildable world range [-128..384] so sentinel bounds like Integer.MIN_VALUE/MAX_VALUE never overflow span
++            int minB = Math.max(boundsArr[0], -128);
++            int maxB = Math.min(boundsArr[boundsArr.length - 1], 384);
++            if (minB <= maxB) {
++                int span = maxB - minB + 1;
++                byte[] lut = new byte[span];
++                for (int y = minB; y <= maxB; ++y) {
++                    lut[y - minB] = (byte) computeYBandSlow(boundsArr, y);
++                }
++                this.yBoundMin = minB;
++                this.yBoundMax = maxB;
++                this.yBandLut = lut;
++            } else {
++                this.yBoundMin = 0;
++                this.yBoundMax = 0;
++                this.yBandLut = null;
++            }
++        } else {
++            this.yBoundMin = 0;
++            this.yBoundMax = 0;
++            this.yBandLut = null;
++        }
 +        this.sidMatchCache = det ? new int[512] : null;
 +    }
 +
@@ -108,7 +136,7 @@ index 9724af5..6ce2942 100644
      }
  
      public OreFeature(List<BlockReplacement> targetStates, int size) {
-@@ -46,7 +134,6 @@ public class OreFeature extends AbstractOreFeature {
+@@ -46,7 +162,6 @@ public class OreFeature extends AbstractOreFeature {
          double d1 = (double) origin.getX() - Math.sin((double) f) * (double) f1;
          double d2 = (double) origin.getZ() + Math.cos((double) f) * (double) f1;
          double d3 = (double) origin.getZ() - Math.cos((double) f) * (double) f1;
@@ -116,7 +144,7 @@ index 9724af5..6ce2942 100644
          double d4 = (double) (origin.getY() + random.nextInt(3) - 2);
          double d5 = (double) (origin.getY() + random.nextInt(3) - 2);
          int k = origin.getX() - Mth.ceil(f1) - i;
-@@ -68,38 +155,46 @@ public class OreFeature extends AbstractOreFeature {
+@@ -68,38 +183,46 @@ public class OreFeature extends AbstractOreFeature {
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
          int j1 = 0;
@@ -183,11 +211,11 @@ index 9724af5..6ce2942 100644
                              }
                          }
                      }
-@@ -107,68 +202,221 @@ public class OreFeature extends AbstractOreFeature {
+@@ -107,68 +230,291 @@ public class OreFeature extends AbstractOreFeature {
              }
          }
  
-+        final int strideZ = sizeXZ * sizeY;
++        final int strideX = sizeY * sizeXZ;
 +
          try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
 -            for (int j2 = 0; j2 < this.size; ++j2) {
@@ -241,9 +269,8 @@ index 9724af5..6ce2942 100644
 -                                                    }
 -                                                }
 -                                            }
--                                        }
 +            j1 = this.placeVeinSpheres(level, bulksectionaccess, random, adouble, visitedBits, blockpos_mutableblockpos, neighborScratch,
-+                    oreSize, xStart, yStart, zStart, sizeXZ, strideZ);
++                    oreSize, xStart, yStart, zStart, sizeXZ, strideX);
 +        }
 +
 +        return j1 > 0;
@@ -268,11 +295,11 @@ index 9724af5..6ce2942 100644
 +        return sids;
 +    }
 +
-+    // PillowMC: compact JIT-friendly sphere placement loop with flat short[4096] fast path & analytical Z bounds
++    // PillowMC: chunk-section-sliced sphere placement loop with Z-contiguous visitedBits, register-cached sid lookup, and flat short[4096] fast path
 +    private int placeVeinSpheres(
 +            WorldGenLevel level, BulkSectionAccess bulksectionaccess, RandomSource random,
 +            double[] adouble, long[] visitedBits, BlockPos.MutableBlockPos mpos, BlockPos.MutableBlockPos neighborScratch,
-+            int oreSize, int xStart, int yStart, int zStart, int sizeXZ, int strideZ) {
++            int oreSize, int xStart, int yStart, int zStart, int sizeXZ, int strideX) {
 +        final List<BlockReplacement> targets = this.targetStates;
 +        final int targetCount = targets.size();
 +        final boolean det = this.deterministicTargets;
@@ -280,6 +307,10 @@ index 9724af5..6ce2942 100644
 +        final int yBoundCount = this.yBoundCount;
 +        final int yBound0 = this.yBound0;
 +        final int yBound1 = this.yBound1;
++        final int yBound2 = this.yBound2;
++        final int yBoundMin = this.yBoundMin;
++        final int yBoundMax = this.yBoundMax;
++        final byte[] yBandLut = this.yBandLut;
 +        final int[] sidCache = this.sidMatchCache;
 +        if (det) {
 +            int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
@@ -306,9 +337,9 @@ index 9724af5..6ce2942 100644
 +        int lastSecZ = Integer.MIN_VALUE;
 +        LevelChunkSection lastSection = null;
 +        short[] lastFlatIds = null;
-+        BlockState lastTestedState = null;
-+        int lastTestedYBand = -1;
-+        int lastMatchedIdx = -2;
++        int lastFlatSid = -1;
++        int lastFlatYBand = -1;
++        int lastFlatMatchIdx = -2;
 +
 +        for (int j2 = 0; j2 < oreSize; ++j2) {
 +            int b = j2 << 2;
@@ -330,7 +361,7 @@ index 9724af5..6ce2942 100644
 +                double d19 = ((double) i4 + 0.5D - d16) / d15;
 +                double d19sq = d19 * d19;
 +                if (d19sq >= 1.0D) continue;
-+                int xOff = i4 - xStart;
++                int xBitBase = (i4 - xStart) * strideX;
 +                int cx = i4 >> 4;
 +                int lx = i4 & 15;
 +                for (int j4 = l2; j4 <= k3; ++j4) {
@@ -338,109 +369,125 @@ index 9724af5..6ce2942 100644
 +                    double d1920sq = d19sq + d20 * d20;
 +                    if (d1920sq >= 1.0D) continue;
 +                    double zSpan = Math.sqrt(1.0D - d1920sq) * d15;
-+                    int zMin = Math.max(i3, Mth.floor(d18 - zSpan) - 1);
-+                    int zMax = Math.min(l3, Mth.floor(d18 + zSpan) + 1);
-+                    int xyOff = xOff + (j4 - yStart) * sizeXZ;
++                    int zMin = Math.max(i3, Mth.floor(d18 - zSpan - 0.5D));
++                    int zMax = Math.min(l3, Mth.floor(d18 + zSpan - 0.5D) + 1);
++                    if (zMin > zMax) continue;
++                    // Strictly interior Z voxels satisfy d1920sq + ((k4 + 0.5 - d18)/d15)^2 < 1.0 without divsd
++                    int zSafeMin = Math.max(zMin, Mth.ceil(d18 - zSpan - 0.5D + 1.0e-7D));
++                    int zSafeMax = Math.min(zMax, Mth.floor(d18 + zSpan - 0.5D - 1.0e-7D));
++                    int xyBitBase = xBitBase + (j4 - yStart) * sizeXZ - zStart;
 +                    int sy = j4 >> 4;
 +                    int ly = j4 & 15;
 +                    int lyShift = ly << 8;
-+                    int yBand;
++                    final int yBand;
 +                    if (!det || yBoundCount == 0) {
 +                        yBand = 0;
++                    } else if (yBandLut != null && j4 >= yBoundMin && j4 <= yBoundMax) {
++                        yBand = yBandLut[j4 - yBoundMin];
++                    } else if (yBoundCount == 1) {
++                        yBand = j4 < yBound0 ? 0 : 1;
 +                    } else if (yBoundCount == 2) {
 +                        yBand = j4 < yBound0 ? 0 : (j4 < yBound1 ? 1 : 2);
++                    } else if (yBoundCount == 3) {
++                        yBand = j4 < yBound0 ? 0 : (j4 < yBound1 ? 1 : (j4 < yBound2 ? 2 : 3));
 +                    } else {
 +                        yBand = computeYBandSlow(yBounds, j4);
 +                    }
 +                    int yBandShift = yBand << 16;
 +                    int yBandMix = yBand * 73;
-+                    for (int k4 = zMin; k4 <= zMax; ++k4) {
-+                        double d21 = ((double) k4 + 0.5D - d18) / d15;
-+                        if (d1920sq + d21 * d21 >= 1.0D) continue;
-+                        int l4 = xyOff + (k4 - zStart) * strideZ;
-+                        int wordIdx = l4 >>> 6;
-+                        long bitMask = 1L << l4;
-+                        if ((visitedBits[wordIdx] & bitMask) != 0L) continue;
-+                        visitedBits[wordIdx] |= bitMask;
 +
-+                        int cz = k4 >> 4;
++                    // Process Z in chunk-section slices so ensureCanWrite, getSection, and flat[] checks run ONCE per slice
++                    int zCur = zMin;
++                    while (zCur <= zMax) {
++                        int cz = zCur >> 4;
++                        int zEnd = Math.min(zMax, (cz << 4) + 15);
++
 +                        if (cx != lastAllowCX || cz != lastAllowCZ) {
 +                            lastAllowCX = cx;
 +                            lastAllowCZ = cz;
-+                            lastAllow = level.ensureCanWrite(mpos.set(i4, j4, k4));
++                            lastAllow = level.ensureCanWrite(mpos.set(i4, j4, zCur));
 +                        }
-+                        if (!lastAllow) continue;
++                        if (!lastAllow) {
++                            zCur = zEnd + 1;
++                            continue;
++                        }
 +
 +                        if (cx != lastSecX || sy != lastSecY || cz != lastSecZ) {
 +                            lastSecX = cx;
 +                            lastSecY = sy;
 +                            lastSecZ = cz;
-+                            lastSection = bulksectionaccess.getSection(mpos.set(i4, j4, k4));
++                            lastSection = bulksectionaccess.getSection(mpos.set(i4, j4, zCur));
 +                            lastFlatIds = (lastSection != null && !lastSection.hasOnlyAir()) ? lastSection.getFlatIdsOrNull() : null;
 +                        }
 +                        LevelChunkSection sec = lastSection;
-+                        if (sec == null || sec.hasOnlyAir()) continue;
++                        if (sec == null || sec.hasOnlyAir()) {
++                            zCur = zEnd + 1;
++                            continue;
++                        }
 +
-+                        int lz = k4 & 15;
 +                        short[] flat = lastFlatIds;
-+                        if (flat != null) {
-+                            int flatIdx = lyShift | (lz << 4) | lx;
++                        if (flat == null) {
++                            placed += this.placeSliceNonFlat(bulksectionaccess, sec, random, visitedBits, mpos, neighborScratch,
++                                    targets, targetCount, det, yBand, replStates, replPlain, noAirDiscard,
++                                    d15, d18, d1920sq, i4, j4, lx, ly, zCur, zEnd, zSafeMin, zSafeMax, xyBitBase);
++                            // Refresh flatIds immediately if a SingleValuePalette section just materialized its flat staging array!
++                            lastFlatIds = sec.getFlatIdsOrNull();
++                            zCur = zEnd + 1;
++                            continue;
++                        }
++
++                        int flatIdx = lyShift | ((zCur & 15) << 4) | lx;
++                        for (int k4 = zCur; k4 <= zEnd; ++k4, flatIdx += 16) {
++                            if (k4 < zSafeMin || k4 > zSafeMax) {
++                                double d21 = ((double) k4 + 0.5D - d18) / d15;
++                                if (d1920sq + d21 * d21 >= 1.0D) continue;
++                            }
++                            int bitIdx = xyBitBase + k4;
++                            int wordIdx = bitIdx >>> 6;
++                            long bitMask = 1L << bitIdx;
++                            long word = visitedBits[wordIdx];
++                            if ((word & bitMask) != 0L) continue;
++                            visitedBits[wordIdx] = word | bitMask;
++
 +                            int sid = flat[flatIdx] & 0xFFFF;
 +                            if (sid == 0) continue; // AIR
 +                            int matchIdx;
 +                            if (det) {
-+                                int slot = (sid ^ yBandMix) & 511;
-+                                int entry = sidCache[slot];
-+                                int expectedKey = ((yBandShift | sid) + 1) << 8;
-+                                if ((entry & 0xFFFFFF00) == expectedKey) {
-+                                    matchIdx = (entry & 0xFF) - 1;
++                                if (sid == lastFlatSid && yBand == lastFlatYBand) {
++                                    matchIdx = lastFlatMatchIdx;
 +                                } else {
-+                                    BlockState bs = byIdTable[sid];
-+                                    matchIdx = bs.isAir() ? -1 : this.matchTarget(targets, targetCount, bs, mpos.set(i4, j4, k4), random);
-+                                    if (matchIdx < 254) {
-+                                        sidCache[slot] = expectedKey | (matchIdx + 1);
++                                    int slot = (sid ^ yBandMix) & 511;
++                                    int entry = sidCache[slot];
++                                    int expectedKey = ((yBandShift | sid) + 1) << 8;
++                                    if ((entry & 0xFFFFFF00) == expectedKey) {
++                                        matchIdx = (entry & 0xFF) - 1;
++                                    } else {
++                                        BlockState bs = byIdTable[sid];
++                                        matchIdx = bs.isAir() ? -1 : this.matchTarget(targets, targetCount, bs, mpos.set(i4, j4, k4), random);
++                                        if (matchIdx < 254) {
++                                            sidCache[slot] = expectedKey | (matchIdx + 1);
+                                         }
                                      }
++                                    lastFlatSid = sid;
++                                    lastFlatYBand = yBand;
++                                    lastFlatMatchIdx = matchIdx;
                                  }
 +                            } else {
 +                                BlockState bs = byIdTable[sid];
 +                                if (bs.isAir()) continue;
 +                                matchIdx = this.matchTarget(targets, targetCount, bs, mpos.set(i4, j4, k4), random);
 +                            }
-+                            if (matchIdx >= 0 && (noAirDiscard || this.checkAirExposureFast(bulksectionaccess, sec, lx, ly, lz, random, mpos.set(i4, j4, k4), neighborScratch))) {
++                            if (matchIdx >= 0 && (noAirDiscard || this.checkAirExposureFast(bulksectionaccess, sec, lx, ly, k4 & 15, random, mpos.set(i4, j4, k4), neighborScratch))) {
 +                                short rSid = replSids[matchIdx];
 +                                if (rSid >= 0 && plainSolidTable[sid]) {
 +                                    flat[flatIdx] = rSid;
 +                                } else {
-+                                    sec.setBlockState(lx, ly, lz, replStates[matchIdx], false);
++                                    sec.setBlockState(lx, ly, k4 & 15, replStates[matchIdx], false);
 +                                }
 +                                ++placed;
-+                            }
-+                            continue;
-+                        }
-+
-+                        BlockState bs = sec.getBlockState(lx, ly, lz);
-+                        if (bs.isAir()) continue;
-+
-+                        int matchIdx;
-+                        if (det && bs == lastTestedState && yBand == lastTestedYBand) {
-+                            matchIdx = lastMatchedIdx;
-+                        } else {
-+                            matchIdx = this.matchTarget(targets, targetCount, bs, mpos.set(i4, j4, k4), random);
-+                            if (det) {
-+                                lastTestedState = bs;
-+                                lastTestedYBand = yBand;
-+                                lastMatchedIdx = matchIdx;
                              }
                          }
-+                        if (matchIdx >= 0 && (noAirDiscard || this.checkAirExposureFast(bulksectionaccess, sec, lx, ly, lz, random, mpos.set(i4, j4, k4), neighborScratch))) {
-+                            BlockState repl = replStates[matchIdx];
-+                            if (replPlain[matchIdx] && (bs == STONE_STATE || bs == DEEPSLATE_STATE || (!bs.isRandomlyTicking() && bs.getFluidState().isEmpty()))) {
-+                                sec.setSolidReplacingSolid(lx, ly, lz, repl);
-+                            } else {
-+                                sec.setBlockState(lx, ly, lz, repl, false);
-+                            }
-+                            ++placed;
-+                        }
++                        zCur = zEnd + 1;
                      }
                  }
              }
@@ -449,6 +496,56 @@ index 9724af5..6ce2942 100644
 +    }
  
 -        return j1 > 0;
++    // PillowMC: extracted cold fallback for un-materialized SingleValuePalette sections so hot flat loop stays register-tight for C2
++    private int placeSliceNonFlat(
++            BulkSectionAccess bulksectionaccess, LevelChunkSection sec, RandomSource random,
++            long[] visitedBits, BlockPos.MutableBlockPos mpos, BlockPos.MutableBlockPos neighborScratch,
++            List<BlockReplacement> targets, int targetCount, boolean det, int yBand,
++            BlockState[] replStates, boolean[] replPlain, boolean noAirDiscard,
++            double d15, double d18, double d1920sq, int i4, int j4, int lx, int ly,
++            int zCur, int zEnd, int zSafeMin, int zSafeMax, int xyBitBase) {
++        int placed = 0;
++        BlockState lastTestedState = null;
++        int lastMatchedIdx = -2;
++        for (int k4 = zCur; k4 <= zEnd; ++k4) {
++            if (k4 < zSafeMin || k4 > zSafeMax) {
++                double d21 = ((double) k4 + 0.5D - d18) / d15;
++                if (d1920sq + d21 * d21 >= 1.0D) continue;
++            }
++            int bitIdx = xyBitBase + k4;
++            int wordIdx = bitIdx >>> 6;
++            long bitMask = 1L << bitIdx;
++            long word = visitedBits[wordIdx];
++            if ((word & bitMask) != 0L) continue;
++            visitedBits[wordIdx] = word | bitMask;
++
++            int lz = k4 & 15;
++            BlockState bs = sec.getBlockState(lx, ly, lz);
++            if (bs.isAir()) continue;
++
++            int matchIdx;
++            if (det && bs == lastTestedState) {
++                matchIdx = lastMatchedIdx;
++            } else {
++                matchIdx = this.matchTarget(targets, targetCount, bs, mpos.set(i4, j4, k4), random);
++                if (det) {
++                    lastTestedState = bs;
++                    lastMatchedIdx = matchIdx;
++                }
++            }
++            if (matchIdx >= 0 && (noAirDiscard || this.checkAirExposureFast(bulksectionaccess, sec, lx, ly, lz, random, mpos.set(i4, j4, k4), neighborScratch))) {
++                BlockState repl = replStates[matchIdx];
++                if (replPlain[matchIdx] && (bs == STONE_STATE || bs == DEEPSLATE_STATE || (!bs.isRandomlyTicking() && bs.getFluidState().isEmpty()))) {
++                    sec.setSolidReplacingSolid(lx, ly, lz, repl);
++                } else {
++                    sec.setBlockState(lx, ly, lz, repl, false);
++                }
++                ++placed;
++            }
++        }
++        return placed;
++    }
++
 +    private int matchTarget(List<BlockReplacement> targets, int targetCount, BlockState bs, BlockPos.MutableBlockPos mpos, RandomSource random) {
 +        for (int t = 0; t < targetCount; ++t) {
 +            if (targets.get(t).target().test(bs, mpos, random)) {

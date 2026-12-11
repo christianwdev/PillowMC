@@ -1,0 +1,59 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeSupplier.java b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeSupplier.java
+index 24e13c4..2398e14 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeSupplier.java
++++ b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeSupplier.java
+@@ -1,6 +1,7 @@
+ package net.minecraft.world.entity.ai.attributes;
+ 
+ import com.google.common.collect.ImmutableMap;
++import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
+ import java.util.Map;
+ import java.util.function.Consumer;
+ import net.minecraft.core.Holder;
+@@ -10,13 +11,22 @@ import org.jspecify.annotations.Nullable;
+ public class AttributeSupplier {
+ 
+     private final Map<Holder<Attribute>, AttributeInstance> instances;
++    // PillowMC: O(1) identity-keyed fast lookup for registry Holder.Reference keys (falls back to instances for Holder.Direct)
++    private final Reference2ObjectOpenHashMap<Holder<Attribute>, AttributeInstance> fastInstances;
+ 
+     private AttributeSupplier(Map<Holder<Attribute>, AttributeInstance> instances) {
+         this.instances = instances;
++        this.fastInstances = new Reference2ObjectOpenHashMap<>(instances.size(), 0.5F);
++        this.fastInstances.putAll(instances);
++    }
++
++    private @Nullable AttributeInstance lookupInstance(Holder<Attribute> attribute) {
++        AttributeInstance inst = this.fastInstances.get(attribute);
++        return inst != null ? inst : this.instances.get(attribute);
+     }
+ 
+     private AttributeInstance getAttributeInstance(Holder<Attribute> attribute) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.instances.get(attribute);
++        AttributeInstance attributeinstance = this.lookupInstance(attribute);
+ 
+         if (attributeinstance == null) {
+             throw new IllegalArgumentException("Can't find attribute " + attribute.getRegisteredName());
+@@ -46,7 +56,7 @@ public class AttributeSupplier {
+     }
+ 
+     public @Nullable AttributeInstance createInstance(Consumer<AttributeInstance> onDirty, Holder<Attribute> attribute) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.instances.get(attribute);
++        AttributeInstance attributeinstance = this.lookupInstance(attribute);
+ 
+         if (attributeinstance == null) {
+             return null;
+@@ -63,11 +73,11 @@ public class AttributeSupplier {
+     }
+ 
+     public boolean hasAttribute(Holder<Attribute> attribute) {
+-        return this.instances.containsKey(attribute);
++        return this.fastInstances.containsKey(attribute) || this.instances.containsKey(attribute);
+     }
+ 
+     public boolean hasModifier(Holder<Attribute> attribute, Identifier modifier) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.instances.get(attribute);
++        AttributeInstance attributeinstance = this.lookupInstance(attribute);
+ 
+         return attributeinstance != null && attributeinstance.getModifier(modifier) != null;
+     }

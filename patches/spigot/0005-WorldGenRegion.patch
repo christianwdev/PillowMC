@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/server/level/WorldGenRegion.java b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
-index 94545deaa..c71646449 100644
+index 94545deaa..4294299ee 100644
 --- a/src/main/java/net/minecraft/server/level/WorldGenRegion.java
 +++ b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
-@@ -92,6 +92,11 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -92,6 +92,13 @@ public class WorldGenRegion implements WorldGenLevel {
      private final int centerChunkX;
      private final int centerChunkZ;
      private final int writeRadius;
@@ -10,11 +10,13 @@ index 94545deaa..c71646449 100644
 +    private final ChunkStatus[] depStatuses;
 +    private final @Nullable ChunkStatus centerMaxStatus;
 +    private final @Nullable ChunkStatus radius1MaxStatus;
++    private final boolean centerHasBiomes;
++    private final boolean radius1HasBiomes;
 +    private final @Nullable ChunkAccess @Nullable [] writeZone3x3;
  
      public WorldGenRegion(ServerLevel level, StaticCache2D<GenerationChunkHolder> cache, ChunkStep generatingStep, ChunkAccess center) {
          this.generatingStep = generatingStep;
-@@ -116,6 +121,25 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -116,6 +123,28 @@ public class WorldGenRegion implements WorldGenLevel {
          this.centerChunkX = chunkpos.x();
          this.centerChunkZ = chunkpos.z();
          this.writeRadius = generatingStep.blockStateWriteRadius();
@@ -26,6 +28,7 @@ index 94545deaa..c71646449 100644
 +        }
 +        this.centerMaxStatus = this.depSize > 0 ? this.depStatuses[0] : null;
 +        this.radius1MaxStatus = this.depSize > 1 ? this.depStatuses[1] : null;
++        this.centerHasBiomes = this.centerMaxStatus != null && ChunkStatus.BIOMES.isOrBefore(this.centerMaxStatus);
 +        if (this.depSize >= 2) {
 +            ChunkAccess[] grid = new ChunkAccess[9];
 +            for (int dz = -1; dz <= 1; ++dz) {
@@ -34,13 +37,15 @@ index 94545deaa..c71646449 100644
 +                }
 +            }
 +            this.writeZone3x3 = grid;
++            this.radius1HasBiomes = this.radius1MaxStatus != null && ChunkStatus.BIOMES.isOrBefore(this.radius1MaxStatus);
 +        } else {
 +            this.writeZone3x3 = null;
++            this.radius1HasBiomes = false;
 +        }
          this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
      }
  
-@@ -134,13 +158,42 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -134,13 +163,42 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public ChunkAccess getChunk(int chunkX, int chunkZ) {
@@ -85,7 +90,33 @@ index 94545deaa..c71646449 100644
          ChunkAccess chunkaccess;
  
          if (chunkstatus1 != null) {
-@@ -188,8 +241,20 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -179,6 +237,25 @@ public class WorldGenRegion implements WorldGenLevel {
+         throw new ReportedException(crashreport);
+     }
+ 
++    @Override
++    public Holder<Biome> getNoiseBiome(int quartX, int quartY, int quartZ) {
++        int cx = quartX >> 2;
++        int cz = quartZ >> 2;
++        int dx = cx - this.centerChunkX;
++        int dz = cz - this.centerChunkZ;
++        if ((dx | dz) == 0 && this.centerHasBiomes) {
++            return this.center.getNoiseBiome(quartX, quartY, quartZ);
++        }
++        if (this.radius1HasBiomes && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess c = this.writeZone3x3[(dx + 1) * 3 + (dz + 1)];
++            if (c != null) {
++                return c.getNoiseBiome(quartX, quartY, quartZ);
++            }
++        }
++        ChunkAccess chunkaccess = this.getChunk(cx, cz, ChunkStatus.BIOMES, false);
++        return chunkaccess != null ? chunkaccess.getNoiseBiome(quartX, quartY, quartZ) : this.getUncachedNoiseBiome(quartX, quartY, quartZ);
++    }
++
+     @Override
+     public boolean hasChunk(int chunkX, int chunkZ) {
+         int k = this.center.getPos().getChessboardDistance(chunkX, chunkZ);
+@@ -188,8 +265,20 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public BlockState getBlockState(BlockPos pos) {
@@ -108,7 +139,7 @@ index 94545deaa..c71646449 100644
  
          this.warnIfReadOutsideWriteZone(i, j);
          return this.getChunk(i, j).getBlockState(pos);
-@@ -197,8 +262,20 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -197,8 +286,20 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public FluidState getFluidState(BlockPos pos) {
@@ -131,7 +162,7 @@ index 94545deaa..c71646449 100644
  
          this.warnIfReadOutsideWriteZone(i, j);
          return this.getChunk(i, j).getFluidState(pos);
-@@ -224,6 +301,19 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -224,6 +325,19 @@ public class WorldGenRegion implements WorldGenLevel {
          return this.uncachedBiomeResolver.getNoiseBiome(quartX, quartY, quartZ);
      }
  
@@ -151,7 +182,7 @@ index 94545deaa..c71646449 100644
      @Override
      public LevelLightEngine getLightEngine() {
          return this.level.getLightEngine();
-@@ -477,8 +567,20 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -477,8 +591,20 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
      public int getHeight(Heightmap.Types type, int x, int z) {

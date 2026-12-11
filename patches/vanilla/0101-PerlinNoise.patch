@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
-index a50adba..0893a02 100644
+index a50adba..7ba1119 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
-@@ -12,8 +12,107 @@ public class PerlinNoise extends GradientNoise {
+@@ -12,8 +12,118 @@ public class PerlinNoise extends GradientNoise {
      public static final Interval RANGE = Interval.ofSymmetric(2.0F);
      public static final double STANDARD_DEVIATION = 0.2702247831245211D;
  
@@ -77,6 +77,8 @@ index a50adba..0893a02 100644
 +    private final int[] y0P1;
 +    private final float[] pgyY0;
 +    private final float[] pgyY0M1;
++    // PillowMC: interleaved [gx, gy0, gy1, gz] per perm index (16B/entry -> both idx and idx+1 sit in one 64B cache line!)
++    private final float[] y0Grad4;
 +
      public PerlinNoise(RandomSource random) {
          super(random);
@@ -101,16 +103,25 @@ index a50adba..0893a02 100644
 +        final float[] gy0 = new float[512];
 +        final float[] gy1 = new float[512];
 +        final float yfm1 = this.y0FracM1;
++        final float[] pgxInit = this.permGx;
++        final float[] pgzInit = this.permGz;
++        final float[] g4 = new float[512 * 4];
 +        for (int k = 0; k < 512; ++k) {
 +            gy0[k] = pgy[k] * yf;
 +            gy1[k] = pgy[k] * yfm1;
++            int o = k << 2;
++            g4[o] = pgxInit[k];
++            g4[o + 1] = gy0[k];
++            g4[o + 2] = gy1[k];
++            g4[o + 3] = pgzInit[k];
 +        }
 +        this.pgyY0 = gy0;
 +        this.pgyY0M1 = gy1;
++        this.y0Grad4 = g4;
      }
  
      @Override
-@@ -23,11 +122,103 @@ public class PerlinNoise extends GradientNoise {
+@@ -23,11 +133,97 @@ public class PerlinNoise extends GradientNoise {
  
      @Override
      public float get(double x, double y) {
@@ -127,25 +138,22 @@ index a50adba..0893a02 100644
 +        float rz = (float) (d5 - (double) k);
 +        float rx1 = rx - 1.0F;
 +        float rz1 = rz - 1.0F;
-+        final float[] pgx = this.permGx;
-+        final float[] gy0 = this.pgyY0;
-+        final float[] gy1 = this.pgyY0M1;
-+        final float[] pgz = this.permGz;
++        final float[] g4 = this.y0Grad4;
 +        final int xm = i & 255;
 +        final int zm = k & 255;
-+        final int idx0 = this.y0P0[xm] + zm;
-+        final int idx2 = this.y0P1[xm] + zm;
-+        final int idx1 = this.y0P0[xm + 1] + zm;
-+        final int idx3 = this.y0P1[xm + 1] + zm;
++        final int o0 = (this.y0P0[xm] + zm) << 2;
++        final int o2 = (this.y0P1[xm] + zm) << 2;
++        final int o1 = (this.y0P0[xm + 1] + zm) << 2;
++        final int o3 = (this.y0P1[xm + 1] + zm) << 2;
 +
-+        float a0 = pgx[idx0] * rx + gy0[idx0] + pgz[idx0] * rz;
-+        float a4 = pgx[idx0 + 1] * rx + gy0[idx0 + 1] + pgz[idx0 + 1] * rz1;
-+        float a1 = pgx[idx1] * rx1 + gy0[idx1] + pgz[idx1] * rz;
-+        float a5 = pgx[idx1 + 1] * rx1 + gy0[idx1 + 1] + pgz[idx1 + 1] * rz1;
-+        float a2 = pgx[idx2] * rx + gy1[idx2] + pgz[idx2] * rz;
-+        float a6 = pgx[idx2 + 1] * rx + gy1[idx2 + 1] + pgz[idx2 + 1] * rz1;
-+        float a3 = pgx[idx3] * rx1 + gy1[idx3] + pgz[idx3] * rz;
-+        float a7 = pgx[idx3 + 1] * rx1 + gy1[idx3 + 1] + pgz[idx3 + 1] * rz1;
++        float a0 = g4[o0] * rx + g4[o0 + 1] + g4[o0 + 3] * rz;
++        float a4 = g4[o0 + 4] * rx + g4[o0 + 5] + g4[o0 + 7] * rz1;
++        float a1 = g4[o1] * rx1 + g4[o1 + 1] + g4[o1 + 3] * rz;
++        float a5 = g4[o1 + 4] * rx1 + g4[o1 + 5] + g4[o1 + 7] * rz1;
++        float a2 = g4[o2] * rx + g4[o2 + 2] + g4[o2 + 3] * rz;
++        float a6 = g4[o2 + 4] * rx + g4[o2 + 6] + g4[o2 + 7] * rz1;
++        float a3 = g4[o3] * rx1 + g4[o3 + 2] + g4[o3 + 3] * rz;
++        float a7 = g4[o3 + 4] * rx1 + g4[o3 + 6] + g4[o3 + 7] * rz1;
 +
 +        float sx = Mth.smoothstep(rx);
 +        float sz = Mth.smoothstep(rz);
@@ -158,12 +166,9 @@ index a50adba..0893a02 100644
 +        return y0 + sz * (y1 - y0);
 +    }
 +
-+    // PillowMC: octave-outer batched 2D shifted evaluation keeps this octave's 4 KB tables 100% resident in L1 cache!
++    // PillowMC: octave-outer batched 2D shifted evaluation keeps this octave's interleaved 8 KB table resident in L1 cache!
 +    public void addShiftedAtY0(double[] xs, double[] zs, float[] out, int count, double freq, float amp) {
-+        final float[] pgx = this.permGx;
-+        final float[] gy0 = this.pgyY0;
-+        final float[] gy1 = this.pgyY0M1;
-+        final float[] pgz = this.permGz;
++        final float[] g4 = this.y0Grad4;
 +        final int[] p0 = this.y0P0;
 +        final int[] p1 = this.y0P1;
 +        final double ox = this.offsetX;
@@ -181,19 +186,19 @@ index a50adba..0893a02 100644
 +            float rz1 = rz - 1.0F;
 +            int xm = i & 255;
 +            int zm = k & 255;
-+            int idx0 = p0[xm] + zm;
-+            int idx2 = p1[xm] + zm;
-+            int idx1 = p0[xm + 1] + zm;
-+            int idx3 = p1[xm + 1] + zm;
++            int o0 = (p0[xm] + zm) << 2;
++            int o2 = (p1[xm] + zm) << 2;
++            int o1 = (p0[xm + 1] + zm) << 2;
++            int o3 = (p1[xm + 1] + zm) << 2;
 +
-+            float a0 = pgx[idx0] * rx + gy0[idx0] + pgz[idx0] * rz;
-+            float a4 = pgx[idx0 + 1] * rx + gy0[idx0 + 1] + pgz[idx0 + 1] * rz1;
-+            float a1 = pgx[idx1] * rx1 + gy0[idx1] + pgz[idx1] * rz;
-+            float a5 = pgx[idx1 + 1] * rx1 + gy0[idx1 + 1] + pgz[idx1 + 1] * rz1;
-+            float a2 = pgx[idx2] * rx + gy1[idx2] + pgz[idx2] * rz;
-+            float a6 = pgx[idx2 + 1] * rx + gy1[idx2 + 1] + pgz[idx2 + 1] * rz1;
-+            float a3 = pgx[idx3] * rx1 + gy1[idx3] + pgz[idx3] * rz;
-+            float a7 = pgx[idx3 + 1] * rx1 + gy1[idx3 + 1] + pgz[idx3 + 1] * rz1;
++            float a0 = g4[o0] * rx + g4[o0 + 1] + g4[o0 + 3] * rz;
++            float a4 = g4[o0 + 4] * rx + g4[o0 + 5] + g4[o0 + 7] * rz1;
++            float a1 = g4[o1] * rx1 + g4[o1 + 1] + g4[o1 + 3] * rz;
++            float a5 = g4[o1 + 4] * rx1 + g4[o1 + 5] + g4[o1 + 7] * rz1;
++            float a2 = g4[o2] * rx + g4[o2 + 2] + g4[o2 + 3] * rz;
++            float a6 = g4[o2 + 4] * rx + g4[o2 + 6] + g4[o2 + 7] * rz1;
++            float a3 = g4[o3] * rx1 + g4[o3 + 2] + g4[o3 + 3] * rz;
++            float a7 = g4[o3 + 4] * rx1 + g4[o3 + 6] + g4[o3 + 7] * rz1;
 +
 +            float sx = Mth.smoothstep(rx);
 +            float sz = Mth.smoothstep(rz);
@@ -215,7 +220,7 @@ index a50adba..0893a02 100644
          double d3 = wrap(_x) + this.offsetX;
          double d4 = wrap(_y) + this.offsetY;
          double d5 = wrap(_z) + this.offsetZ;
-@@ -56,20 +247,36 @@ public class PerlinNoise extends GradientNoise {
+@@ -56,20 +252,36 @@ public class PerlinNoise extends GradientNoise {
      }
  
      protected float sampleAndLerp(int x, int y, int z, float relativeX, float relativeY, float relativeZ, float originalRelativeY) {
@@ -266,7 +271,7 @@ index a50adba..0893a02 100644
          float f12 = Mth.smoothstep(relativeX);
          float f13 = Mth.smoothstep(originalRelativeY);
          float f14 = Mth.smoothstep(relativeZ);
-@@ -79,122 +286,262 @@ public class PerlinNoise extends GradientNoise {
+@@ -79,122 +291,272 @@ public class PerlinNoise extends GradientNoise {
  
      @Override
      public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
@@ -389,38 +394,48 @@ index a50adba..0893a02 100644
 +                    float f19m1 = f19 - 1.0F;
 +                    float f20 = xSmooth[l];
 +
-+                    // Pass 1: gather 8 corner dot products using direct permGx/Gy/Gz (no dependent p[] -> &15 -> GRAD chase)
-+                    for (int i2 = 0; i2 < sizeY; ++i2) {
-+                        int j2m = runYFloor[i2];
-+                        float y = yFrac[i2];
-+                        float ym1 = y - 1.0F;
-+                        int idx0 = p[j1 + j2m] + kz;
-+                        int idx2 = p[j1 + j2m + 1] + kz;
-+                        int idx1 = p[k1 + j2m] + kz;
-+                        int idx3 = p[k1 + j2m + 1] + kz;
-+                        av0[i2] = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
-+                        av4[i2] = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
-+                        av1[i2] = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
-+                        av5[i2] = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * y;
-+                        av2[i2] = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * ym1;
-+                        av6[i2] = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * ym1;
-+                        av3[i2] = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * ym1;
-+                        av7[i2] = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * ym1;
-+                    }
-+                    // Pass 2: pure branchless counted float loop -> optional 8-wide AVX2 FloatVector or inline C2 SuperWord!
 +                    if (NoiseVectorOps.AVX2_ACTIVE) {
++                        for (int i2 = 0; i2 < sizeY; ++i2) {
++                            int j2m = runYFloor[i2];
++                            float y = yFrac[i2];
++                            float ym1 = y - 1.0F;
++                            int idx0 = p[j1 + j2m] + kz;
++                            int idx2 = p[j1 + j2m + 1] + kz;
++                            int idx1 = p[k1 + j2m] + kz;
++                            int idx3 = p[k1 + j2m + 1] + kz;
++                            av0[i2] = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
++                            av4[i2] = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
++                            av1[i2] = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
++                            av5[i2] = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * y;
++                            av2[i2] = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * ym1;
++                            av6[i2] = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * ym1;
++                            av3[i2] = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * ym1;
++                            av7[i2] = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * ym1;
++                        }
 +                        NoiseVectorOps.trilinearLerpAdd(raw, colBase, sizeY, av0, av1, av2, av3, av4, av5, av6, av7, ySmooth, f20, f18, amplitude);
 +                    } else {
++                        // PillowMC: fused single-pass scalar path keeps a0..a7 in registers (eliminates 16 scratch array loads/stores per sample)
 +                        for (int i2 = 0; i2 < sizeY; ++i2) {
++                            int j2m = runYFloor[i2];
++                            float y = yFrac[i2];
++                            float ym1 = y - 1.0F;
 +                            float ys = ySmooth[i2];
-+                            float a0 = av0[i2];
-+                            float a2 = av2[i2];
-+                            float a4 = av4[i2];
-+                            float a6 = av6[i2];
-+                            float x0 = a0 + f20 * (av1[i2] - a0);
-+                            float x1 = a2 + f20 * (av3[i2] - a2);
-+                            float x2 = a4 + f20 * (av5[i2] - a4);
-+                            float x3 = a6 + f20 * (av7[i2] - a6);
++                            int idx0 = p[j1 + j2m] + kz;
++                            int idx2 = p[j1 + j2m + 1] + kz;
++                            int idx1 = p[k1 + j2m] + kz;
++                            int idx3 = p[k1 + j2m + 1] + kz;
++                            float a0 = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
++                            float a4 = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
++                            float a1 = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
++                            float a5 = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * y;
++                            float a2 = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * ym1;
++                            float a6 = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * ym1;
++                            float a3 = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * ym1;
++                            float a7 = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * ym1;
++                            float x0 = a0 + f20 * (a1 - a0);
++                            float x1 = a2 + f20 * (a3 - a2);
++                            float x2 = a4 + f20 * (a5 - a4);
++                            float x3 = a6 + f20 * (a7 - a6);
 +                            float y0 = x0 + ys * (x1 - x0);
 +                            float y1 = x2 + ys * (x3 - x2);
 +                            raw[colBase + i2] += amplitude * (y0 + f18 * (y1 - y0));
@@ -631,7 +646,7 @@ index a50adba..0893a02 100644
          float f17 = Mth.lerp2(f12, f13, f4 - f3, f6 - f5, f8 - f7, f10 - f9);
          float f18 = Mth.lerp2(f13, f11, f5 - f3, f9 - f7, f6 - f4, f10 - f8);
          float f19 = Mth.lerp2(f11, f12, f7 - f3, f8 - f4, f9 - f5, f10 - f6);
-@@ -211,6 +558,60 @@ public class PerlinNoise extends GradientNoise {
+@@ -211,6 +573,60 @@ public class PerlinNoise extends GradientNoise {
          return Mth.lerp3(f11, f12, f13, f3, f4, f5, f6, f7, f8, f9, f10);
      }
  

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java b/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java
-index c6fc796..b630b84 100644
+index c6fc796..6e66e38 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java
 @@ -26,6 +26,17 @@ import org.jspecify.annotations.Nullable;
@@ -29,7 +29,7 @@ index c6fc796..b630b84 100644
              return instance.group(elementCodec.mapResult(ExtraCodecs.orElsePartial(defaultValue)).listOf().fieldOf("palette").forGetter(PalettedContainerRO.PackedData::paletteEntries), Codec.LONG_STREAM.lenientOptionalFieldOf("data").forGetter(PalettedContainerRO.PackedData::storage)).apply(instance, PalettedContainerRO.PackedData::new);
          }).comapFlatMap((palettedcontainerro_packeddata) -> {
              return unpacker.read(strategy, palettedcontainerro_packeddata);
-@@ -122,10 +133,229 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -122,10 +133,264 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
      }
  
      private T getAndSet(int index, T value) {
@@ -66,31 +66,47 @@ index c6fc796..b630b84 100644
 +        }
 +        d.storage.set(index, j);
 +    }
-+
-+    public void fillAll(T value) {
-+        PalettedContainer.Data<T> d = this.createOrReuseData((PalettedContainer.Data) null, 0);
  
 -        return this.data.palette.valueFor(k);
++    public void fillAll(T value) {
++        PalettedContainer.Data<T> d = this.createOrReuseData((PalettedContainer.Data) null, 0);
++
 +        d.palette.idFor(value, this);
 +        this.data = d;
 +    }
 +
 +    // PillowMC: single-pass optimal packing from primitive short[4096] state IDs into SingleValue / 4-bit Linear / 5-8-bit HashMap / Global palette
 +    public void packFromFlatIds(short[] flatIds, T[] byId) {
++        // Fast path for uniform sections (common in sky/bedrock/stone/deepslate): zero ids[4096] writes!
++        final short firstRaw = flatIds[0];
++        int firstDiff = 1;
++        while (firstDiff < 4096 && flatIds[firstDiff] == firstRaw) {
++            ++firstDiff;
++        }
++        if (firstDiff == 4096) {
++            PalettedContainer.Data<T> d = this.createOrReuseData((PalettedContainer.Data) null, 0);
++            d.palette.idFor(byId[firstRaw & 0xFFFF], PaletteResize.noResizeExpected());
++            this.data = d;
++            return;
++        }
++
 +        final PackScratch sc = PACK_SCRATCH.get();
 +        final int[] palIds = sc.palIds;
 +        final short[] ids = sc.ids;
 +
-+        int palSize = 0;
-+        int last0 = -1;
-+        int lastId0 = -1;
++        final int firstVal = firstRaw & 0xFFFF;
++        palIds[0] = firstVal;
++        int palSize = 1;
++        Arrays.fill(ids, 0, firstDiff, (short) 0);
++        int last0 = firstVal;
++        int lastId0 = 0;
 +        int last1 = -1;
 +        int lastId1 = -1;
 +        boolean usingHash = false;
 +        int[] htKeys = null;
 +        short[] htVals = null;
 +
-+        for (int i = 0; i < 4096; ++i) {
++        for (int i = firstDiff; i < 4096; ++i) {
 +            int val = flatIds[i] & 0xFFFF;
 +            if (val == last0) {
 +                ids[i] = (short) lastId0;
@@ -226,8 +242,27 @@ index c6fc796..b630b84 100644
 +            for (int p = 0; p < palSize; ++p) {
 +                d.palette.idFor(byId[palIds[p]], noResize);
 +            }
-+            for (int i = 0; i < 4096; ++i) {
-+                d.storage.set(i, ids[i]);
++            // Fast sequential long-word packing for 5..8 bit SimpleBitStorage (avoids 4,096 virtual calls + unsigned divides)
++            long[] raw = d.storage.getRaw();
++            int perLong = 64 / bits;
++            int w = 0;
++            int i = 0;
++            int fullWords = 4096 / perLong;
++            for (; w < fullWords; ++w) {
++                long acc = 0L;
++                int shift = 0;
++                for (int k = 0; k < perLong; ++k, ++i, shift += bits) {
++                    acc |= ((long) ids[i]) << shift;
++                }
++                raw[w] = acc;
++            }
++            if (i < 4096) {
++                long acc = 0L;
++                int shift = 0;
++                for (; i < 4096; ++i, shift += bits) {
++                    acc |= ((long) ids[i]) << shift;
++                }
++                raw[w] = acc;
 +            }
 +        }
 +        this.data = d;
@@ -262,7 +297,7 @@ index c6fc796..b630b84 100644
      }
  
      public void set(int x, int y, int z, T value) {
-@@ -136,7 +366,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -136,7 +401,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          } finally {
              this.release();
          }
@@ -270,7 +305,7 @@ index c6fc796..b630b84 100644
      }
  
      private void set(int index, T value) {
-@@ -151,16 +380,80 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -151,16 +415,80 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
      }
  
      protected T get(int index) {
@@ -320,8 +355,7 @@ index c6fc796..b630b84 100644
 +        }
 +        return d.palette.valueFor(d.storage.get(index));
 +    }
- 
--        return palettedcontainer_data.palette.valueFor(palettedcontainer_data.storage.get(index));
++
 +    public @Nullable T getSingleValue() {
 +        SingleValuePalette<T> sp = this.data.fastSinglePalette;
 +        return sp != null ? sp.rawValue() : null;
@@ -335,7 +369,8 @@ index c6fc796..b630b84 100644
 +    public Object @Nullable [] fastLinearValuesOrNull() {
 +        return this.data.fastLinearValues;
 +    }
-+
+ 
+-        return palettedcontainer_data.palette.valueFor(palettedcontainer_data.storage.get(index));
 +    public int fastPaletteSize() {
 +        return this.data.palette.getSize();
      }
@@ -355,7 +390,7 @@ index c6fc796..b630b84 100644
  
          Objects.requireNonNull(intset);
          bitstorage.getAll(intset::add);
-@@ -182,7 +475,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -182,7 +510,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          } finally {
              this.release();
          }
@@ -363,7 +398,7 @@ index c6fc796..b630b84 100644
      }
  
      @Override
-@@ -194,7 +486,54 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -194,7 +521,54 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          } finally {
              this.release();
          }
@@ -418,7 +453,7 @@ index c6fc796..b630b84 100644
      }
  
      @VisibleForTesting
-@@ -234,10 +573,15 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -234,10 +608,15 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
                          Palette<T> palette1 = new HashMapPalette<T>(j, list);
                          SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, along);
                          Palette<T> palette2 = configuration.<T>createPalette(strategy, list);
@@ -436,7 +471,7 @@ index c6fc796..b630b84 100644
                      }
                  } catch (SimpleBitStorage.InitializationException simplebitstorage_initializationexception) {
                      return DataResult.error(() -> {
-@@ -259,15 +603,23 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -259,15 +638,23 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          try {
              BitStorage bitstorage = this.data.storage;
              Palette<T> palette = this.data.palette;
@@ -462,13 +497,44 @@ index c6fc796..b630b84 100644
  
                  optional = Optional.of(Arrays.stream(simplebitstorage.getRaw()));
              } else {
-@@ -282,15 +634,29 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -282,15 +669,61 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          return palettedcontainerro_packeddata;
      }
  
 -    private static <T> int[] reencodeContents(BitStorage storage, Palette<T> oldPalette, Palette<T> newPalette) {
 -        int[] aint = new int[storage.getSize()];
--
++    // PillowMC: zero-Stream fast packing for zero-DFU Anvil chunk serialization (100% identical repacking semantics to pack())
++    public record FastPacked<T>(List<T> paletteEntries, long @Nullable [] rawStorage) {}
+ 
++    public FastPacked<T> packFast(Strategy<T> strategy) {
++        this.acquire();
++        try {
++            BitStorage bitstorage = this.data.storage;
++            Palette<T> palette = this.data.palette;
++            if (palette.getSize() == 1) {
++                return new FastPacked<>(List.of(palette.valueFor(0)), null);
++            }
++            HashMapPalette<T> hashmappalette = new HashMapPalette<T>(bitstorage.getBits());
++            int i = strategy.entryCount();
++            int[] scratch = UNPACK_SCRATCH.get();
++            if (scratch.length < i) {
++                scratch = new int[i];
++                UNPACK_SCRATCH.set(scratch);
++            }
++            reencodeContentsInto(bitstorage, palette, hashmappalette, scratch);
++            Configuration configuration = strategy.getConfigurationForPaletteSize(hashmappalette.getSize());
++            int j = configuration.bitsInStorage();
++            long[] raw = null;
++            if (j != 0) {
++                SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, scratch);
++                raw = simplebitstorage.getRaw();
++            }
++            return new FastPacked<>(hashmappalette.getEntries(), raw);
++        } finally {
++            this.release();
++        }
++    }
++
 +    private static <T> void reencodeContentsInto(BitStorage storage, Palette<T> oldPalette, Palette<T> newPalette, int[] aint) {
          storage.unpack(aint);
          PaletteResize<T> paletteresize = PaletteResize.<T>noResizeExpected();
@@ -496,7 +562,7 @@ index c6fc796..b630b84 100644
              int l = aint[k];
  
              if (l != i) {
-@@ -300,8 +666,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -300,8 +733,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
              aint[k] = j;
          }
@@ -505,7 +571,7 @@ index c6fc796..b630b84 100644
      }
  
      @Override
-@@ -324,7 +688,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -324,7 +755,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          for (int i = 0; i < this.data.palette.getSize(); ++i) {
              consumer.accept(this.data.palette.valueFor(i));
          }
@@ -513,7 +579,7 @@ index c6fc796..b630b84 100644
      }
  
      @Override
-@@ -339,21 +702,115 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -339,21 +769,115 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
      @Override
      public void count(PalettedContainer.CountConsumer<T> output) {
@@ -534,7 +600,7 @@ index c6fc796..b630b84 100644
 +        if (paletteSize == 1) {
 +            output.accept(palette.valueFor(0), d.storage.getSize());
 +            return;
-         }
++        }
 +        // Fork optimization: flat array histogram eliminates Int2IntOpenHashMap + 4096 hash probes per section
 +        if (d.storage instanceof SimpleBitStorage sbs) {
 +            final int maxIds = 1 << sbs.getBits();
@@ -551,7 +617,7 @@ index c6fc796..b630b84 100644
 +                }
 +                return;
 +            }
-+        }
+         }
 +        Int2IntOpenHashMap int2intopenhashmap = new Int2IntOpenHashMap();
 +        d.storage.getAll((i) -> {
 +            int2intopenhashmap.addTo(i, 1);
@@ -641,7 +707,7 @@ index c6fc796..b630b84 100644
  
          public void copyFrom(Palette<T> oldPalette, BitStorage oldStorage) {
              PaletteResize<T> paletteresize = PaletteResize.<T>noResizeExpected();
-@@ -363,6 +820,21 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -363,6 +887,21 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
                  this.storage.fill(this.palette.idFor(t0, paletteresize));
              } else {
@@ -663,7 +729,7 @@ index c6fc796..b630b84 100644
                  int i = -1;
                  int j = -1;
  
-@@ -378,7 +850,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -378,7 +917,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
                      this.storage.set(k, j);
                  }
@@ -671,7 +737,7 @@ index c6fc796..b630b84 100644
              }
          }
  
-@@ -386,10 +857,31 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -386,10 +924,31 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
              return 1 + this.palette.getSerializedSize(globalMap) + this.storage.getRaw().length * 8;
          }
  

@@ -1,0 +1,294 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+index 74d6b93..e34ac5e 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java
++++ b/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java
+@@ -63,7 +63,14 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+     }
+ 
+     public long getCountInRange(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.getInRange(predicate, center, radius, occupancy).count();
++        final long[] count = new long[1];
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            if (rec.getPos().distSqr(center) <= rSq) {
++                ++count[0];
++            }
++        });
++        return count[0];
+     }
+ 
+     public boolean existsAtPosition(ResourceKey<PoiType> poiType, BlockPos blockPos) {
+@@ -72,51 +79,122 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+         });
+     }
+ 
+-    public Stream<PoiRecord> getInSquare(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        int j = Math.floorDiv(radius, 16) + 1;
++    // PillowMC: direct non-empty-section bitmask collector replaces nested ChunkPos.rangeClosed + IntStream.boxed() streams
++    private void collectInChunk(Predicate<Holder<PoiType>> predicate, int cx, int cz, PoiManager.Occupancy occupancy, java.util.function.Consumer<PoiRecord> out) {
++        if (this.supportsSectionMask()) {
++            int mask = this.getChunkSectionMask(cx, cz);
++            if (mask == 0) {
++                return;
++            }
++            int minSec = this.levelHeightAccessor.getMinSectionY();
++            for (int m = mask; m != 0; m &= m - 1) {
++                int sy = minSec + Integer.numberOfTrailingZeros(m);
++                Optional<PoiSection> opt = this.get(SectionPos.asLong(cx, sy, cz));
++                if (opt != null && opt.isPresent()) {
++                    opt.get().forEachRecord(predicate, occupancy, out);
++                }
++            }
++        } else {
++            int minSec = this.levelHeightAccessor.getMinSectionY();
++            int maxSec = this.levelHeightAccessor.getMaxSectionY();
++            for (int sy = minSec; sy <= maxSec; ++sy) {
++                Optional<PoiSection> opt = this.getOrLoad(SectionPos.asLong(cx, sy, cz));
++                if (opt.isPresent()) {
++                    opt.get().forEachRecord(predicate, occupancy, out);
++                }
++            }
++        }
++    }
+ 
+-        return ChunkPos.rangeClosed(ChunkPos.containing(center), j).flatMap((chunkpos) -> {
+-            return this.getInChunk(predicate, chunkpos, occupancy);
+-        }).filter((poirecord) -> {
+-            BlockPos blockpos1 = poirecord.getPos();
++    private void collectInSquare(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy, java.util.function.Consumer<PoiRecord> out) {
++        int j = Math.floorDiv(radius, 16) + 1;
++        int centerCx = SectionPos.blockToSectionCoord(center.getX());
++        int centerCz = SectionPos.blockToSectionCoord(center.getZ());
++        int minCx = centerCx - j;
++        int maxCx = centerCx + j;
++        int minCz = centerCz - j;
++        int maxCz = centerCz + j;
++        int centerX = center.getX();
++        int centerZ = center.getZ();
++        // Exact same (z outer, x inner) iteration order as ChunkPos.rangeClosed(center, j)
++        java.util.function.Consumer<PoiRecord> filtered = (rec) -> {
++            BlockPos p = rec.getPos();
++            if (Math.abs(p.getX() - centerX) <= radius && Math.abs(p.getZ() - centerZ) <= radius) {
++                out.accept(rec);
++            }
++        };
++        for (int cz = minCz; cz <= maxCz; ++cz) {
++            for (int cx = minCx; cx <= maxCx; ++cx) {
++                this.collectInChunk(predicate, cx, cz, occupancy, filtered);
++            }
++        }
++    }
+ 
+-            return Math.abs(blockpos1.getX() - center.getX()) <= radius && Math.abs(blockpos1.getZ() - center.getZ()) <= radius;
++    private java.util.ArrayList<PoiRecord> listInRange(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
++        java.util.ArrayList<PoiRecord> res = new java.util.ArrayList<>();
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            if (rec.getPos().distSqr(center) <= rSq) {
++                res.add(rec);
++            }
+         });
++        return res;
+     }
+ 
+-    public Stream<PoiRecord> getInRange(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        int j = radius * radius;
++    public Stream<PoiRecord> getInSquare(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
++        java.util.ArrayList<PoiRecord> res = new java.util.ArrayList<>();
++        this.collectInSquare(predicate, center, radius, occupancy, res::add);
++        return res.stream();
++    }
+ 
+-        return this.getInSquare(predicate, center, radius, occupancy).filter((poirecord) -> {
+-            return poirecord.getPos().distSqr(center) <= (double) j;
+-        });
++    public Stream<PoiRecord> getInRange(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
++        return this.listInRange(predicate, center, radius, occupancy).stream();
+     }
+ 
+     @VisibleForDebug
+     public Stream<PoiRecord> getInChunk(Predicate<Holder<PoiType>> predicate, ChunkPos chunkPos, PoiManager.Occupancy occupancy) {
+-        return IntStream.rangeClosed(this.levelHeightAccessor.getMinSectionY(), this.levelHeightAccessor.getMaxSectionY()).boxed().map((integer) -> {
+-            return this.getOrLoad(SectionPos.of(chunkPos, integer).asLong());
+-        }).filter(Optional::isPresent).flatMap((optional) -> {
+-            return ((PoiSection) optional.get()).getRecords(predicate, occupancy);
+-        });
++        java.util.ArrayList<PoiRecord> res = new java.util.ArrayList<>();
++        this.collectInChunk(predicate, chunkPos.x(), chunkPos.z(), occupancy, res::add);
++        return res.stream();
+     }
+ 
+     public Stream<BlockPos> findAll(Predicate<Holder<PoiType>> predicate, Predicate<BlockPos> filter, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.getInRange(predicate, center, radius, occupancy).map(PoiRecord::getPos).filter(filter);
++        java.util.ArrayList<BlockPos> res = new java.util.ArrayList<>();
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            BlockPos p = rec.getPos();
++            if (p.distSqr(center) <= rSq && filter.test(p)) {
++                res.add(p);
++            }
++        });
++        return res.stream();
+     }
+ 
+     public Stream<Pair<Holder<PoiType>, BlockPos>> findAllWithType(Predicate<Holder<PoiType>> predicate, Predicate<BlockPos> filter, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.getInRange(predicate, center, radius, occupancy).filter((poirecord) -> {
+-            return filter.test(poirecord.getPos());
+-        }).map((poirecord) -> {
+-            return Pair.of(poirecord.getPoiType(), poirecord.getPos());
++        java.util.ArrayList<Pair<Holder<PoiType>, BlockPos>> res = new java.util.ArrayList<>();
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            BlockPos p = rec.getPos();
++            if (p.distSqr(center) <= rSq && filter.test(p)) {
++                res.add(Pair.of(rec.getPoiType(), p));
++            }
+         });
++        return res.stream();
+     }
+ 
+     public Stream<Pair<Holder<PoiType>, BlockPos>> findAllClosestFirstWithType(Predicate<Holder<PoiType>> predicate, Predicate<BlockPos> filter, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.findAllWithType(predicate, filter, center, radius, occupancy).sorted(Comparator.comparingDouble((pair) -> {
+-            return ((BlockPos) pair.getSecond()).distSqr(center);
+-        }));
++        java.util.ArrayList<Pair<Holder<PoiType>, BlockPos>> res = new java.util.ArrayList<>();
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            BlockPos p = rec.getPos();
++            if (p.distSqr(center) <= rSq && filter.test(p)) {
++                res.add(Pair.of(rec.getPoiType(), p));
++            }
++        });
++        if (res.size() > 1) {
++            res.sort(Comparator.comparingDouble((pair) -> pair.getSecond().distSqr(center)));
++        }
++        return res.stream();
+     }
+ 
+     public Optional<BlockPos> find(Predicate<Holder<PoiType>> predicate, Predicate<BlockPos> filter, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+@@ -124,23 +202,47 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+     }
+ 
+     public Optional<BlockPos> findClosest(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.getInRange(predicate, center, radius, occupancy).map(PoiRecord::getPos).min(Comparator.comparingDouble((blockpos1) -> {
+-            return blockpos1.distSqr(center);
+-        }));
++        final BlockPos[] best = new BlockPos[1];
++        final double[] bestDist = new double[]{Double.POSITIVE_INFINITY};
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            BlockPos p = rec.getPos();
++            double d = p.distSqr(center);
++            if (d <= rSq && d < bestDist[0]) {
++                bestDist[0] = d;
++                best[0] = p;
++            }
++        });
++        return Optional.ofNullable(best[0]);
+     }
+ 
+     public Optional<Pair<Holder<PoiType>, BlockPos>> findClosestWithType(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.getInRange(predicate, center, radius, occupancy).min(Comparator.comparingDouble((poirecord) -> {
+-            return poirecord.getPos().distSqr(center);
+-        })).map((poirecord) -> {
+-            return Pair.of(poirecord.getPoiType(), poirecord.getPos());
++        final PoiRecord[] best = new PoiRecord[1];
++        final double[] bestDist = new double[]{Double.POSITIVE_INFINITY};
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            double d = rec.getPos().distSqr(center);
++            if (d <= rSq && d < bestDist[0]) {
++                bestDist[0] = d;
++                best[0] = rec;
++            }
+         });
++        return best[0] == null ? Optional.empty() : Optional.of(Pair.of(best[0].getPoiType(), best[0].getPos()));
+     }
+ 
+     public Optional<BlockPos> findClosest(Predicate<Holder<PoiType>> predicate, Predicate<BlockPos> filter, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
+-        return this.getInRange(predicate, center, radius, occupancy).map(PoiRecord::getPos).filter(filter).min(Comparator.comparingDouble((blockpos1) -> {
+-            return blockpos1.distSqr(center);
+-        }));
++        final BlockPos[] best = new BlockPos[1];
++        final double[] bestDist = new double[]{Double.POSITIVE_INFINITY};
++        double rSq = (double) (radius * radius);
++        this.collectInSquare(predicate, center, radius, occupancy, (rec) -> {
++            BlockPos p = rec.getPos();
++            double d = p.distSqr(center);
++            if (d <= rSq && d < bestDist[0] && filter.test(p)) {
++                bestDist[0] = d;
++                best[0] = p;
++            }
++        });
++        return Optional.ofNullable(best[0]);
+     }
+ 
+     public Optional<BlockPos> take(Predicate<Holder<PoiType>> predicate, BiPredicate<Holder<PoiType>, BlockPos> filter, BlockPos center, int radius) {
+@@ -182,9 +284,9 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+ 
+     @VisibleForDebug
+     public @Nullable DebugPoiInfo getDebugPoiInfo(BlockPos pos) {
+-        return (DebugPoiInfo) this.getOrLoad(SectionPos.asLong(pos)).flatMap((poisection) -> {
++        return this.getOrLoad(SectionPos.asLong(pos)).flatMap((poisection) -> {
+             return poisection.getDebugPoiInfo(pos);
+-        }).orElse((Object) null);
++        }).orElse(null);
+     }
+ 
+     public int sectionsToVillage(SectionPos sectionPos) {
+@@ -195,11 +297,7 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+     private boolean isVillageCenter(long sectionPos) {
+         Optional<PoiSection> optional = this.get(sectionPos);
+ 
+-        return optional == null ? false : (Boolean) optional.map((poisection) -> {
+-            return poisection.getRecords((holder) -> {
+-                return holder.is(PoiTypeTags.VILLAGE);
+-            }, PoiManager.Occupancy.IS_OCCUPIED).findAny().isPresent();
+-        }).orElse(false);
++        return optional != null && optional.isPresent() && optional.get().hasAnyRecord((holder) -> holder.is(PoiTypeTags.VILLAGE), PoiManager.Occupancy.IS_OCCUPIED);
+     }
+ 
+     @Override
+@@ -253,17 +351,31 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+     }
+ 
+     public void ensureLoadedAndValid(LevelReader reader, BlockPos center, int radius) {
+-        SectionPos.aroundChunk(ChunkPos.containing(center), Math.floorDiv(radius, 16), this.levelHeightAccessor.getMinSectionY(), this.levelHeightAccessor.getMaxSectionY()).map((sectionpos) -> {
+-            return Pair.of(sectionpos, this.getOrLoad(sectionpos.asLong()));
+-        }).filter((pair) -> {
+-            return !(Boolean) ((Optional) pair.getSecond()).map(PoiSection::isValid).orElse(false);
+-        }).map((pair) -> {
+-            return ((SectionPos) pair.getFirst()).chunk();
+-        }).filter((chunkpos) -> {
+-            return this.loadedChunks.add(chunkpos.pack());
+-        }).forEach((chunkpos) -> {
+-            reader.getChunk(chunkpos.x(), chunkpos.z(), ChunkStatus.EMPTY);
+-        });
++        // PillowMC: skip already-loaded chunks in O(1) before scanning 24 sections + allocating SectionPos/Pair streams!
++        int chunkRadius = Math.floorDiv(radius, 16);
++        int centerCx = SectionPos.blockToSectionCoord(center.getX());
++        int centerCz = SectionPos.blockToSectionCoord(center.getZ());
++        int minSec = this.levelHeightAccessor.getMinSectionY();
++        int maxSec = this.levelHeightAccessor.getMaxSectionY();
++        for (int cz = centerCz - chunkRadius; cz <= centerCz + chunkRadius; ++cz) {
++            for (int cx = centerCx - chunkRadius; cx <= centerCx + chunkRadius; ++cx) {
++                long chunkKey = ChunkPos.pack(cx, cz);
++                if (this.loadedChunks.contains(chunkKey)) {
++                    continue;
++                }
++                boolean anyInvalid = false;
++                for (int sy = minSec; sy <= maxSec; ++sy) {
++                    Optional<PoiSection> opt = this.getOrLoad(SectionPos.asLong(cx, sy, cz));
++                    if (!opt.isPresent() || !opt.get().isValid()) {
++                        anyInvalid = true;
++                        break;
++                    }
++                }
++                if (anyInvalid && this.loadedChunks.add(chunkKey)) {
++                    reader.getChunk(cx, cz, ChunkStatus.EMPTY);
++                }
++            }
++        }
+     }
+ 
+     public static enum Occupancy {

@@ -4,6 +4,7 @@ param(
     [ValidateSet("worldgen", "wg-parity", "wg-parity-exact", "terrain-parity", "plugin-compat", "light-parity")][string]$Mode = "worldgen",
     [int]$Runs = 3,
     [int]$Radius = 16,
+    [int]$WarmupRadius = 0,
     [int]$Threads = 0,
     [string]$Seed = "114862964781274189",
     [switch]$Jfr,
@@ -144,6 +145,7 @@ if ($Mode -eq "worldgen") {
             "-Dbench.mode=worldgen",
             "-Dbench.label=${Label}_run${i}",
             "-Dbench.wgRadius=$Radius",
+            "-Dbench.wgWarmupRadius=$WarmupRadius",
             "-Dbench.out=$outJson",
             "-jar", $jarPath, "--nogui"
         )

@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Label,
     [Parameter(Mandatory=$true)][string]$ServerJar,
     [ValidateSet("runtime-bench", "runtime-parity")][string]$Mode = "runtime-bench",
-    [ValidateSet("all", "mob_ai", "entity_collision", "netcode_packets", "block_ticks")][string]$Suite = "all",
+    [ValidateSet("all", "mob_ai", "entity_collision", "netcode_packets", "block_ticks", "live_server")][string]$Suite = "all",
     [int]$Runs = 2,
     [string]$Seed = "114862964781274189",
     [switch]$Jfr,
