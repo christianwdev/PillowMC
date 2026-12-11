@@ -5,6 +5,7 @@ import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.util.zip.InflaterInputStream;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
 
 /** Validate the benchmark's default zlib Anvil files independently of the running chunk cache. */
@@ -46,12 +47,65 @@ public class VerifyPregen {
         file.readFully(payload);
         try (var in = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(payload)))) {
             CompoundTag tag = NbtIo.read(in);
-            if (in.read() != -1 || tag.getIntOr("xPos", Integer.MIN_VALUE) != x
-                    || tag.getIntOr("zPos", Integer.MIN_VALUE) != z
-                    || !"minecraft:full".equals(tag.getStringOr("Status", ""))) {
-                throw new IOException("Invalid coordinates, trailing bytes or incomplete chunk at " + x + "," + z);
+            if (in.read() != -1) throw new IOException("Trailing NBT data at " + x + "," + z);
+            int actualX = tag.getIntOr("xPos", Integer.MIN_VALUE);
+            int actualZ = tag.getIntOr("zPos", Integer.MIN_VALUE);
+            if (actualX != x || actualZ != z) {
+                throw new IOException("Expected chunk " + x + "," + z + ", found " + actualX + "," + actualZ);
             }
+            String status = tag.getStringOr("Status", "<missing>");
+            if (!"minecraft:full".equals(status)) {
+                throw new IOException("Incomplete chunk at " + x + "," + z + " with status " + status);
+            }
+            verifySections(tag, x, z);
         }
         return count;
+    }
+
+    // This benchmark generates a fresh default Overworld. Its 24 sections span
+    // Y=-4..19, with optional light-only entries just outside the build range.
+    private static void verifySections(CompoundTag chunk, int x, int z) throws IOException {
+        ListTag sections = chunk.getListOrEmpty("sections");
+        int seen = 0;
+        for (int i = 0; i < sections.size(); i++) {
+            CompoundTag section = sections.getCompoundOrEmpty(i);
+            int y = section.getByteOr("Y", Byte.MIN_VALUE);
+            if ((y == -5 || y == 20) && !section.contains("block_states")) continue;
+            if (y < -4 || y > 19 || (seen & (1 << (y + 4))) != 0) {
+                throw new IOException("Invalid or duplicate section at " + x + "," + y + "," + z);
+            }
+            seen |= 1 << (y + 4);
+            if (!validBlockStates(section.getCompoundOrEmpty("block_states"))) {
+                throw new IOException("Invalid block palette or packed data at " + x + "," + y + "," + z);
+            }
+        }
+        if (seen != 0xffffff) throw new IOException("Missing section at " + x + "," + z);
+    }
+
+    // Spigot's packer adds entries on first use in storage order. Check the
+    // encoded output independently, without using the server's palette reader.
+    private static boolean validBlockStates(CompoundTag states) {
+        int count = states.getListOrEmpty("palette").size();
+        if (count == 1) return !states.contains("data");
+        if (count < 2 || count > 4096) return false;
+        int bits = Math.max(4, Integer.SIZE - Integer.numberOfLeadingZeros(count - 1));
+        int perWord = Long.SIZE / bits;
+        int mask = (1 << bits) - 1;
+        long[] words = states.getLongArray("data").orElse(null);
+        if (words == null || words.length != Math.ceilDiv(4096, perWord)) return false;
+        int nextId = 0;
+        int remaining = 4096;
+        for (long word : words) {
+            int cells = Math.min(remaining, perWord);
+            for (int i = 0; i < cells; ++i) {
+                int id = (int) word & mask;
+                if (id > nextId) return false;
+                if (id == nextId) nextId++;
+                word >>>= bits;
+            }
+            if (word != 0) return false;
+            remaining -= cells;
+        }
+        return nextId == count;
     }
 }

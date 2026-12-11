@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index 9724af5..1ea2d50 100644
+index 9724af5..98dcbc1 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -3,15 +3,13 @@ package net.minecraft.world.level.levelgen.feature;
@@ -19,13 +19,14 @@ index 9724af5..1ea2d50 100644
  import net.minecraft.world.level.chunk.LevelChunkSection;
  import net.minecraft.world.level.levelgen.Heightmap;
  import net.minecraft.world.level.levelgen.structure.templatesystem.RuleTest;
-@@ -20,8 +18,112 @@ public class OreFeature extends AbstractOreFeature {
+@@ -20,8 +18,124 @@ public class OreFeature extends AbstractOreFeature {
  
      public static final MapCodec<OreFeature> CODEC = makeCodec(OreFeature::new);
  
 +    private static final class OreScratch {
 +        long[] visitedBits = new long[512];
 +        double[] zSquared = new double[16];
++        double[] ySquared = new double[16];
 +        double[] coords = new double[256];
 +        final BlockPos.MutableBlockPos orePos = new BlockPos.MutableBlockPos();
 +        final BlockPos.MutableBlockPos neighborPos = new BlockPos.MutableBlockPos();
@@ -47,6 +48,8 @@ index 9724af5..1ea2d50 100644
 +    }
 +
 +    private static final ThreadLocal<OreScratch> SCRATCH = ThreadLocal.withInitial(OreScratch::new);
++    private final float[] fractions;
++    private final float[] radiusFactors;
 +    private final boolean deterministicTargets;
 +    private final int[] yBoundaries; // sorted ascending Y split points (empty if Y-independent)
 +    private final int yBoundCount;
@@ -62,6 +65,15 @@ index 9724af5..1ea2d50 100644
 +
      public OreFeature(List<BlockReplacement> targetStates, int size, float discardChanceOnAirExposure) {
          super(targetStates, size, discardChanceOnAirExposure);
++        // All veins of this feature use the same interpolation points and sine
++        // factors. Leave the random draw and its arithmetic in generation order.
++        this.fractions = new float[size];
++        this.radiusFactors = new float[size];
++        for (int i = 0; i < size; ++i) {
++            float fraction = (float) i / (float) size;
++            this.fractions[i] = fraction;
++            this.radiusFactors[i] = Mth.sin((double) ((float) Math.PI * fraction)) + 1.0F;
++        }
 +        int n = targetStates.size();
 +        this.replStates = new BlockState[n];
 +        boolean det = true;
@@ -132,7 +144,7 @@ index 9724af5..1ea2d50 100644
      }
  
      public OreFeature(List<BlockReplacement> targetStates, int size) {
-@@ -46,7 +148,6 @@ public class OreFeature extends AbstractOreFeature {
+@@ -46,7 +160,6 @@ public class OreFeature extends AbstractOreFeature {
          double d1 = (double) origin.getX() - Math.sin((double) f) * (double) f1;
          double d2 = (double) origin.getZ() + Math.cos((double) f) * (double) f1;
          double d3 = (double) origin.getZ() - Math.cos((double) f) * (double) f1;
@@ -140,7 +152,7 @@ index 9724af5..1ea2d50 100644
          double d4 = (double) (origin.getY() + random.nextInt(3) - 2);
          double d5 = (double) (origin.getY() + random.nextInt(3) - 2);
          int k = origin.getX() - Mth.ceil(f1) - i;
-@@ -67,39 +168,45 @@ public class OreFeature extends AbstractOreFeature {
+@@ -67,39 +180,45 @@ public class OreFeature extends AbstractOreFeature {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
@@ -159,13 +171,14 @@ index 9724af5..1ea2d50 100644
 -        for (int k1 = 0; k1 < this.size; ++k1) {
 -            float f = (float) k1 / (float) this.size;
 +        for (int k1 = 0; k1 < oreSize; ++k1) {
-+            float f = (float) k1 / (float) oreSize;
++            float f = this.fractions[k1];
              double d6 = Mth.lerp((double) f, x0, x1);
              double d7 = Mth.lerp((double) f, y0, y1);
              double d8 = Mth.lerp((double) f, z0, z1);
 -            double d9 = random.nextDouble() * (double) this.size / 16.0D;
+-            double d10 = ((double) (Mth.sin((double) ((float) Math.PI * f)) + 1.0F) * d9 + 1.0D) / 2.0D;
 +            double d9 = random.nextDouble() * (double) oreSize / 16.0D;
-             double d10 = ((double) (Mth.sin((double) ((float) Math.PI * f)) + 1.0F) * d9 + 1.0D) / 2.0D;
++            double d10 = ((double) this.radiusFactors[k1] * d9 + 1.0D) / 2.0D;
  
 -            adouble[k1 * 4 + 0] = d6;
 -            adouble[k1 * 4 + 1] = d7;
@@ -207,7 +220,7 @@ index 9724af5..1ea2d50 100644
                              }
                          }
                      }
-@@ -108,67 +215,187 @@ public class OreFeature extends AbstractOreFeature {
+@@ -108,67 +227,193 @@ public class OreFeature extends AbstractOreFeature {
          }
  
          try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
@@ -339,43 +352,49 @@ index 9724af5..1ea2d50 100644
 +            int maxY = Math.min(Math.max(Mth.floor(centerY + radius), minY), maxBuildY);
 +            int maxZ = Math.max(Mth.floor(centerZ + radius), minZ);
 +
-+            // Reuse vanilla's exact normalized Z distances across all X/Y rows of this sphere.
-+            // Avoid sqrt, epsilon thresholds and divisions in the innermost loop.
++            if (minY > maxY) continue;
++            // These values are shared by all rows of the sphere. Keep vanilla's
++            // double divisions and addition order at the boundary.
 +            int width = maxZ - minZ + 1;
++            int height = maxY - minY + 1;
 +            if (scratch.zSquared.length < width) scratch.zSquared = new double[width];
++            if (scratch.ySquared.length < height) scratch.ySquared = new double[height];
 +            double[] zSquared = scratch.zSquared;
++            double[] ySquared = scratch.ySquared;
 +            for (int dz = 0; dz < width; ++dz) {
 +                double z = (minZ + dz + 0.5D - centerZ) / radius;
 +                zSquared[dz] = z * z;
 +            }
++            for (int dy = 0; dy < height; ++dy) {
++                double y = (minY + dy + 0.5D - centerY) / radius;
++                ySquared[dy] = y * y;
++            }
 +
++            int firstWord = (minZ - zStart) >>> 6;
++            int lastWord = (maxZ - zStart) >>> 6;
++            long firstMask = -1L << ((minZ - zStart) & 63);
++            long lastMask = -1L >>> (63 - ((maxZ - zStart) & 63));
 +            for (int x = minX; x <= maxX; ++x) {
 +                double dx = (x + 0.5D - centerX) / radius;
 +                double xSq = dx * dx;
 +                if (xSq >= 1.0D) continue;
 +                for (int y = minY; y <= maxY; ++y) {
-+                    double dy = (y + 0.5D - centerY) / radius;
-+                    double xySq = xSq + dy * dy;
++                    double xySq = xSq + ySquared[y - minY];
 +                    if (xySq >= 1.0D) continue;
-+
 +                    int row = ((x - xStart) * rowsPerX + y - yStart) * rowWords;
-+                    for (int start = minZ; start <= maxZ;) {
-+                        int word = (start - zStart) >>> 6;
-+                        int baseZ = zStart + (word << 6);
-+                        int end = Math.min(maxZ, baseZ + 63);
-+                        long inside = 0L;
-+                        for (int z = start; z <= end; ++z) {
-+                            if (xySq + zSquared[z - minZ] < 1.0D) inside |= 1L << (z - baseZ);
-+                        }
-+                        start = end + 1;
-+                        long fresh = inside & ~visitedBits[row + word];
++                    for (int word = firstWord; word <= lastWord; ++word) {
++                        // Skip cells already covered by earlier spheres before
++                        // testing distance. Visit low bits first to preserve RNG order.
++                        long fresh = ~visitedBits[row + word];
++                        if (word == firstWord) fresh &= firstMask;
++                        if (word == lastWord) fresh &= lastMask;
 +                        if (fresh == 0L) continue;
-+                        visitedBits[row + word] |= fresh;
-+
++                        int baseZ = zStart + (word << 6);
 +                        int band = bandAt(y);
-+                        // Increasing Z preserves the vanilla order of RuleTest and exposure RNG calls.
 +                        for (; fresh != 0L; fresh &= fresh - 1) {
 +                            int z = baseZ + Long.numberOfTrailingZeros(fresh);
++                            if (!(xySq + zSquared[z - minZ] < 1.0D)) continue;
++                            visitedBits[row + word] |= Long.lowestOneBit(fresh);
 +                            pos.set(x, y, z);
 +                            if (!level.ensureCanWrite(pos)) continue;
 +                            LevelChunkSection section = access.getSection(pos);
@@ -409,10 +428,10 @@ index 9724af5..1ea2d50 100644
                                      }
 +                                    lastKey = key;
 +                                    lastMatch = match;
-+                                }
+                                 }
 +                            } else {
 +                                match = matchTarget(state, pos, random);
-+                            }
+                             }
 +                            if (match < 0) continue;
 +                            if (discardChanceOnAirExposure > 0.0F &&
 +                                    !checkAirExposureFast(access, section, lx, ly, lz, random, pos, scratch.neighborPos)) {
@@ -420,7 +439,7 @@ index 9724af5..1ea2d50 100644
 +                                while (++match < targetStates.size()) {
 +                                    if (canPlaceOreFast(state, access, section, lx, ly, lz, random,
 +                                            targetStates.get(match), pos, scratch.neighborPos)) break;
-                                 }
++                                }
 +                                if (match == targetStates.size()) continue;
 +                            }
 +                            short replacement = replSids[match];
@@ -428,7 +447,7 @@ index 9724af5..1ea2d50 100644
 +                                section.setFlatId(flat, index, replacement);
 +                            } else {
 +                                section.setBlockState(lx, ly, lz, replStates[match], false);
-                             }
++                            }
 +                            ++placed;
                          }
                      }

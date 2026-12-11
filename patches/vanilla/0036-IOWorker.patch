@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index 3f69cb4..cc80131 100644
+index 3f69cb4..8fc2e86 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 @@ -10,7 +10,12 @@ import java.util.Map;
@@ -15,7 +15,7 @@ index 3f69cb4..cc80131 100644
  import java.util.function.Function;
  import java.util.function.Supplier;
  import net.minecraft.nbt.CompoundTag;
-@@ -33,10 +38,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -33,10 +38,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return null;
      };
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -35,19 +35,20 @@ index 3f69cb4..cc80131 100644
      private final PriorityConsecutiveExecutor consecutiveExecutor;
      private final RegionFileStorage storage;
      private final SequencedMap<ChunkPos, IOWorker.PendingStore> pendingWrites = new LinkedHashMap();
-+    // Concurrent mirror of pendingWrites for lock-free read-your-own-writes consistency from parallel reader threads
-+    private final ConcurrentHashMap<ChunkPos, IOWorker.PendingStore> pendingWritesView = new ConcurrentHashMap<>();
++    // Publish the newest submission for each position, including the time spent
++    // waiting for serialization. A reload must not see an older protochunk.
++    private final ConcurrentHashMap<ChunkPos, CompletableFuture<PendingStore>> pendingWritesView = new ConcurrentHashMap<>();
 +    private final Phaser activeReads = new Phaser(1);
      private final Long2ObjectLinkedOpenHashMap<CompletableFuture<BitSet>> regionCacheForBlender = new Long2ObjectLinkedOpenHashMap();
      private static final int REGION_CACHE_SIZE = 1024;
- 
-@@ -80,12 +100,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+
+@@ -80,12 +101,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          long k = ChunkPos.pack(regionX, regionZ);
- 
+
          synchronized (this.regionCacheForBlender) {
 -            CompletableFuture<BitSet> completablefuture = (CompletableFuture) this.regionCacheForBlender.getAndMoveToFirst(k);
 +            CompletableFuture<BitSet> completablefuture = this.regionCacheForBlender.getAndMoveToFirst(k);
- 
+
              if (completablefuture == null) {
                  completablefuture = this.createOldDataForRegion(regionX, regionZ);
                  this.regionCacheForBlender.putAndMoveToFirst(k, completablefuture);
@@ -56,10 +57,10 @@ index 3f69cb4..cc80131 100644
                      this.regionCacheForBlender.removeLast();
                  }
              }
-@@ -94,7 +114,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -94,7 +115,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          }
      }
- 
+
 +    private static final BitSet EMPTY_BITSET = new BitSet(0);
 +
      private CompletableFuture<BitSet> createOldDataForRegion(int regionX, int regionZ) {
@@ -83,7 +84,7 @@ index 3f69cb4..cc80131 100644
          return CompletableFuture.supplyAsync(() -> {
              ChunkPos chunkpos = ChunkPos.minFromRegion(regionX, regionZ);
              ChunkPos chunkpos1 = ChunkPos.maxFromRegion(regionX, regionZ);
-@@ -119,10 +158,9 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -119,10 +159,9 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
                          bitset.set(k);
                      }
                  }
@@ -93,70 +94,67 @@ index 3f69cb4..cc80131 100644
 -        }, Util.backgroundExecutor());
 +        }, Util.ioPool());
      }
- 
+
      private boolean isOldChunk(CompoundTag tag) {
-@@ -137,42 +175,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
- 
+@@ -136,43 +175,67 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+     }
+
      public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
-         return this.submitTask(() -> {
+-        return this.submitTask(() -> {
 -            CompoundTag compoundtag = (CompoundTag) supplier.get();
 -            IOWorker.PendingStore ioworker_pendingstore = (IOWorker.PendingStore) this.pendingWrites.computeIfAbsent(pos, (chunkpos1) -> {
 -                return new IOWorker.PendingStore(compoundtag);
-+            CompoundTag compoundtag = supplier.get();
-+            IOWorker.PendingStore pending = this.pendingWrites.computeIfAbsent(pos, (chunkpos1) -> {
-+                return new IOWorker.PendingStore(compoundtag, null);
-             });
- 
+-            });
++        return this.storePrecompressed(pos, () -> new PrecompressedChunk(supplier.get(), null));
++    }
+
 -            ioworker_pendingstore.data = compoundtag;
 -            return ioworker_pendingstore.result;
-+            pending.data = compoundtag;
-+            pending.precompressed = null;
-+            this.pendingWritesView.put(pos, pending);
-+            return pending.result;
-         }).thenCompose(Function.identity());
+-        }).thenCompose(Function.identity());
++    public record PrecompressedChunk(@Nullable CompoundTag tag, byte @Nullable [] compressed) {}
++
++    public synchronized CompletableFuture<Void> storePrecompressed(ChunkPos pos, Supplier<PrecompressedChunk> supplier) {
++        if (this.shutdownRequested.get()) {
++            return CompletableFuture.failedFuture(new IllegalStateException("IOWorker is closing"));
++        }
++        // Keep submission and publication in the same order across writers.
++        // Only the consecutive executor accesses the coalescing map.
++        CompletableFuture<PendingStore> ready = this.submitThrowingTask(() -> {
++            PrecompressedChunk chunk = supplier.get();
++            PendingStore previous = this.pendingWrites.get(pos);
++            // Coalesce disk writes, but keep the snapshot for intervening reads.
++            PendingStore pending = new PendingStore(chunk == null ? null : chunk.tag(),
++                    chunk == null ? null : chunk.compressed(), previous == null ? new CompletableFuture<>() : previous.result);
++            this.pendingWrites.put(pos, pending);
++            return pending;
++        });
++        this.pendingWritesView.put(pos, ready);
++        CompletableFuture<Void> written = ready.thenCompose(pending -> pending.result);
++        written.whenComplete((ignored, error) -> this.pendingWritesView.remove(pos, ready));
++        return written.copy(); // Caller cancellation must not unpublish a pending write.
      }
- 
--    public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
+
+     public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
 -        return this.<Optional<CompoundTag>>submitThrowingTask(() -> {
 -            IOWorker.PendingStore ioworker_pendingstore = (IOWorker.PendingStore) this.pendingWrites.get(pos);
-+    // PillowMC: accept off-thread NBT + zlib precompressed payload so IOWorker only performs fast FileChannel.write()
-+    public record PrecompressedChunk(@Nullable CompoundTag tag, byte @Nullable [] compressed) {}
- 
+-
 -            if (ioworker_pendingstore != null) {
 -                return Optional.ofNullable(ioworker_pendingstore.copyData());
 -            } else {
 -                try {
 -                    CompoundTag compoundtag = this.storage.read(pos);
-+    public CompletableFuture<Void> storePrecompressed(ChunkPos pos, Supplier<PrecompressedChunk> supplier) {
-+        return this.submitTask(() -> {
-+            PrecompressedChunk chunk = supplier.get();
-+            CompoundTag compoundtag = chunk != null ? chunk.tag() : null;
-+            byte[] compressed = chunk != null ? chunk.compressed() : null;
-+            IOWorker.PendingStore pending = this.pendingWrites.computeIfAbsent(pos, (chunkpos1) -> {
-+                return new IOWorker.PendingStore(compoundtag, compressed);
-+            });
- 
++        if (this.shutdownRequested.get()) {
++            return CompletableFuture.completedFuture(Optional.empty());
++        }
++        CompletableFuture<PendingStore> pending = this.pendingWritesView.get(pos);
++        if (pending != null) {
++            return pending.thenApplyAsync(write -> Optional.ofNullable(write.copyData()), PARALLEL_READ_POOL);
++        }
+
 -                    return Optional.ofNullable(compoundtag);
 -                } catch (Exception exception) {
 -                    IOWorker.LOGGER.warn("Failed to read chunk {}", pos, exception);
 -                    throw exception;
-+            pending.data = compoundtag;
-+            pending.precompressed = compressed;
-+            this.pendingWritesView.put(pos, pending);
-+            return pending.result;
-+        }).thenCompose(Function.identity());
-+    }
-+
-+    public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
-+        if (this.shutdownRequested.get()) {
-+            return CompletableFuture.completedFuture(Optional.empty());
-+        }
-+        // Fast path: check concurrent view of pending writes first
-+        IOWorker.PendingStore pending = this.pendingWritesView.get(pos);
-+        if (pending != null) {
-+            return CompletableFuture.completedFuture(Optional.ofNullable(pending.copyData()));
-+        }
-+
 +        // Dispatch disk read + zlib inflate + NBT decode onto multi-threaded reader pool
 +        this.activeReads.register();
 +        CompletableFuture<Optional<CompoundTag>> future = new CompletableFuture<>();
@@ -166,11 +164,6 @@ index 3f69cb4..cc80131 100644
 +                    future.complete(Optional.empty());
 +                    return;
                  }
-+                IOWorker.PendingStore pendingNow = this.pendingWritesView.get(pos);
-+                if (pendingNow != null) {
-+                    future.complete(Optional.ofNullable(pendingNow.copyData()));
-+                    return;
-+                }
 +                CompoundTag compoundtag = this.storage.read(pos);
 +                future.complete(Optional.ofNullable(compoundtag));
 +            } catch (Exception exception) {
@@ -182,7 +175,7 @@ index 3f69cb4..cc80131 100644
          });
 +        return future;
      }
- 
+
      public CompletableFuture<Void> synchronize(boolean flush) {
          CompletableFuture<Void> completablefuture = this.submitTask(() -> {
 -            return CompletableFuture.allOf((CompletableFuture[]) this.pendingWrites.values().stream().map((ioworker_pendingstore) -> {
@@ -193,23 +186,22 @@ index 3f69cb4..cc80131 100644
 -            }));
 +            }).toArray(CompletableFuture[]::new));
          }).thenCompose(Function.identity());
- 
+
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,24 +268,41 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
- 
+@@ -194,55 +257,55 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
 -        return this.<Void>submitThrowingTask(() -> {
 +        if (this.shutdownRequested.get()) {
 +            return CompletableFuture.completedFuture(null);
 +        }
-+        IOWorker.PendingStore pending = this.pendingWritesView.get(pos);
++        CompletableFuture<PendingStore> pending = this.pendingWritesView.get(pos);
 +        if (pending != null) {
-+            CompoundTag copy = pending.copyData();
-+            if (copy != null) {
-+                copy.acceptAsRoot(visitor);
-+            }
-+            return CompletableFuture.completedFuture(null);
++            return pending.thenAcceptAsync(write -> {
++                CompoundTag copy = write.copyData();
++                if (copy != null) copy.acceptAsRoot(visitor);
++            }, PARALLEL_READ_POOL);
 +        }
 +        this.activeReads.register();
 +        CompletableFuture<Void> future = new CompletableFuture<>();
@@ -220,18 +212,10 @@ index 3f69cb4..cc80131 100644
 -                if (ioworker_pendingstore != null) {
 -                    if (ioworker_pendingstore.data != null) {
 -                        ioworker_pendingstore.data.acceptAsRoot(visitor);
-+                if (!this.shutdownRequested.get()) {
-+                    IOWorker.PendingStore pendingNow = this.pendingWritesView.get(pos);
-+                    if (pendingNow != null) {
-+                        CompoundTag copy = pendingNow.copyData();
-+                        if (copy != null) {
-+                            copy.acceptAsRoot(visitor);
-+                        }
-+                    } else {
-+                        this.storage.scanChunk(pos, visitor);
-                     }
+-                    }
 -                } else {
--                    this.storage.scanChunk(pos, visitor);
++                if (!this.shutdownRequested.get()) {
+                     this.storage.scanChunk(pos, visitor);
                  }
 -
 -                return null;
@@ -246,81 +230,112 @@ index 3f69cb4..cc80131 100644
          });
 +        return future;
      }
- 
+
      private <T> CompletableFuture<T> submitThrowingTask(IOWorker.ThrowingSupplier<T> task) {
-@@ -242,7 +333,7 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+         return this.consecutiveExecutor.<T>scheduleWithResult(IOWorker.Priority.FOREGROUND.ordinal(), (completablefuture) -> {
+-            if (!this.shutdownRequested.get()) {
+-                try {
+-                    completablefuture.complete(task.get());
+-                } catch (Exception exception) {
+-                    completablefuture.completeExceptionally(exception);
+-                }
++            // Tasks accepted before close must finish before the shutdown barrier.
++            try {
++                completablefuture.complete(task.get());
++            } catch (Exception exception) {
++                completablefuture.completeExceptionally(exception);
+             }
+-
+             this.tellStorePending();
+         });
+     }
+
+     private <T> CompletableFuture<T> submitTask(Supplier<T> task) {
+-        return this.consecutiveExecutor.<T>scheduleWithResult(IOWorker.Priority.FOREGROUND.ordinal(), (completablefuture) -> {
+-            if (!this.shutdownRequested.get()) {
+-                completablefuture.complete(task.get());
+-            }
+-
+-            this.tellStorePending();
+-        });
++        return this.submitThrowingTask(task::get);
+     }
+
+     private void storePendingChunk() {
          Map.Entry<ChunkPos, IOWorker.PendingStore> map_entry = this.pendingWrites.pollFirstEntry();
- 
+
          if (map_entry != null) {
 -            this.runStore((ChunkPos) map_entry.getKey(), (IOWorker.PendingStore) map_entry.getValue());
 +            this.runStore(map_entry.getKey(), map_entry.getValue());
              this.tellStorePending();
          }
      }
-@@ -253,26 +344,30 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
- 
+@@ -253,26 +316,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
 -            this.storage.write(pos, write.data);
 -            write.result.complete((Object) null);
 +            this.storage.writePrecompressed(pos, write.data, write.precompressed);
-+            write.precompressed = null;
-+            this.pendingWritesView.remove(pos, write);
 +            write.result.complete(null);
          } catch (Exception exception) {
              IOWorker.LOGGER.error("Failed to store chunk {}", pos, exception);
-+            write.precompressed = null;
-+            this.pendingWritesView.remove(pos, write);
              write.result.completeExceptionally(exception);
          }
 -
      }
- 
+
      public void close() throws IOException {
-         if (this.shutdownRequested.compareAndSet(false, true)) {
-             this.waitForShutdown();
-             this.consecutiveExecutor.close();
-+            // Wait for any in-flight parallel reads before closing RegionFile channels
-+            this.activeReads.arriveAndAwaitAdvance();
- 
-             try {
-                 this.storage.close();
-             } catch (Exception exception) {
-                 IOWorker.LOGGER.error("Failed to close storage", exception);
-             }
+-        if (this.shutdownRequested.compareAndSet(false, true)) {
+-            this.waitForShutdown();
+-            this.consecutiveExecutor.close();
 -
+-            try {
+-                this.storage.close();
+-            } catch (Exception exception) {
+-                IOWorker.LOGGER.error("Failed to close storage", exception);
+-            }
+-
++        synchronized (this) {
++            if (!this.shutdownRequested.compareAndSet(false, true)) return;
++        }
++        this.waitForShutdown();
++        this.consecutiveExecutor.close();
++        this.activeReads.arriveAndAwaitAdvance();
++        try {
++            this.storage.close();
++        } catch (Exception exception) {
++            IOWorker.LOGGER.error("Failed to close storage", exception);
          }
      }
- 
-@@ -295,24 +390,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
- 
-     private static class PendingStore {
- 
+
+@@ -293,26 +355,16 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+         private Priority() {}
+     }
+
+-    private static class PendingStore {
+-
 -        private @Nullable CompoundTag data;
-+        private volatile @Nullable CompoundTag data;
-+        private volatile byte @Nullable [] precompressed;
-         private final CompletableFuture<Void> result = new CompletableFuture();
- 
+-        private final CompletableFuture<Void> result = new CompletableFuture();
+-
 -        public PendingStore(@Nullable CompoundTag data) {
-+        public PendingStore(@Nullable CompoundTag data, byte @Nullable [] precompressed) {
-             this.data = data;
-+            this.precompressed = precompressed;
-         }
- 
+-            this.data = data;
+-        }
+-
 -        private @Nullable CompoundTag copyData() {
 -            CompoundTag compoundtag = this.data;
 -
 -            return compoundtag == null ? null : compoundtag.copy();
++    private record PendingStore(@Nullable CompoundTag data, byte @Nullable [] precompressed, CompletableFuture<Void> result) {
 +        @Nullable
 +        CompoundTag copyData() {
-+            CompoundTag d = this.data;
-+            return d == null ? null : d.copy();
++            return this.data == null ? null : this.data.copy();
          }
      }
- 
+
      @FunctionalInterface
      private interface ThrowingSupplier<T> {
- 
+
 -        @Nullable
          T get() throws Exception;
      }

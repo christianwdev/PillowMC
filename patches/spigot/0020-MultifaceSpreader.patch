@@ -1,0 +1,169 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/MultifaceSpreader.java b/src/main/java/net/minecraft/world/level/block/MultifaceSpreader.java
+index 10e08652c..4140c62c1 100644
+--- a/src/main/java/net/minecraft/world/level/block/MultifaceSpreader.java
++++ b/src/main/java/net/minecraft/world/level/block/MultifaceSpreader.java
+@@ -1,7 +1,6 @@
+ package net.minecraft.world.level.block;
+
+ import com.google.common.annotations.VisibleForTesting;
+-import java.util.Objects;
+ import java.util.Optional;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+@@ -14,7 +13,9 @@ import org.jspecify.annotations.Nullable;
+ public class MultifaceSpreader {
+
+     public static final MultifaceSpreader.SpreadType[] DEFAULT_SPREAD_ORDER = new MultifaceSpreader.SpreadType[]{MultifaceSpreader.SpreadType.SAME_POSITION, MultifaceSpreader.SpreadType.SAME_PLANE, MultifaceSpreader.SpreadType.WRAP_AROUND};
++    private static final Direction[] DIRECTIONS = Direction.values();
+     private final MultifaceSpreader.SpreadConfig config;
++    private final SpreadPredicate canSpreadInto;
+
+     public MultifaceSpreader(MultifaceBlock multifaceBlock) {
+         this((MultifaceSpreader.SpreadConfig) (new MultifaceSpreader.DefaultSpreaderConfig(multifaceBlock)));
+@@ -22,15 +23,14 @@ public class MultifaceSpreader {
+
+     public MultifaceSpreader(MultifaceSpreader.SpreadConfig config) {
+         this.config = config;
++        this.canSpreadInto = config::canSpreadInto;
+     }
+
+     public boolean canSpreadInAnyDirection(BlockState state, BlockGetter level, BlockPos pos, Direction startingFace) {
+-        return Direction.stream().anyMatch((direction1) -> {
+-            MultifaceSpreader.SpreadConfig multifacespreader_spreadconfig = this.config;
+-
+-            Objects.requireNonNull(this.config);
+-            return this.getSpreadFromFaceTowardDirection(state, level, pos, startingFace, direction1, multifacespreader_spreadconfig::canSpreadInto).isPresent();
+-        });
++        for (Direction direction : DIRECTIONS) {
++            if (this.getSpreadFromFaceTowardDirection(state, level, pos, startingFace, direction, this.canSpreadInto).isPresent()) return true;
++        }
++        return false;
+     }
+
+     public Optional<MultifaceSpreader.SpreadPos> spreadFromRandomFaceTowardRandomDirection(BlockState state, LevelAccessor level, BlockPos pos, RandomSource random) {
+@@ -42,11 +42,15 @@ public class MultifaceSpreader {
+     }
+
+     public long spreadAll(BlockState state, LevelAccessor level, BlockPos pos, boolean postProcess) {
+-        return (Long) Direction.stream().filter((direction) -> {
+-            return this.config.canSpreadFrom(state, direction);
+-        }).map((direction) -> {
+-            return this.spreadFromFaceTowardAllDirections(state, level, pos, direction, postProcess);
+-        }).reduce(0L, Long::sum);
++        // Direction.stream() follows enum order. Each placement can affect the next one.
++        long count = 0;
++        for (Direction from : DIRECTIONS) {
++            if (!this.config.canSpreadFrom(state, from)) continue;
++            for (Direction toward : DIRECTIONS) {
++                if (this.spreadFromFaceTowardDirection(state, level, pos, from, toward, postProcess).isPresent()) ++count;
++            }
++        }
++        return count;
+     }
+
+     public Optional<MultifaceSpreader.SpreadPos> spreadFromFaceTowardRandomDirection(BlockState state, LevelAccessor level, BlockPos pos, Direction startingFace, RandomSource random, boolean postProcess) {
+@@ -55,31 +59,28 @@ public class MultifaceSpreader {
+         }).filter(Optional::isPresent).findFirst().orElse(Optional.empty());
+     }
+
+-    private long spreadFromFaceTowardAllDirections(BlockState state, LevelAccessor level, BlockPos pos, Direction startingFace, boolean postProcess) {
+-        return Direction.stream().map((direction1) -> {
+-            return this.spreadFromFaceTowardDirection(state, level, pos, startingFace, direction1, postProcess);
+-        }).filter(Optional::isPresent).count();
+-    }
+-
+     @VisibleForTesting
+     public Optional<MultifaceSpreader.SpreadPos> spreadFromFaceTowardDirection(BlockState state, LevelAccessor level, BlockPos pos, Direction fromFace, Direction spreadDirection, boolean postProcess) {
+-        MultifaceSpreader.SpreadConfig multifacespreader_spreadconfig = this.config;
+-
+-        Objects.requireNonNull(this.config);
+-        return this.getSpreadFromFaceTowardDirection(state, level, pos, fromFace, spreadDirection, multifacespreader_spreadconfig::canSpreadInto).flatMap((multifacespreader_spreadpos) -> {
+-            return this.spreadToFace(level, multifacespreader_spreadpos, postProcess);
+-        });
++        Optional<SpreadPos> target = this.getSpreadFromFaceTowardDirection(state, level, pos, fromFace, spreadDirection, this.canSpreadInto);
++        return target.isPresent() ? this.spreadToFace(level, target.get(), postProcess) : Optional.empty();
+     }
+
+     public Optional<MultifaceSpreader.SpreadPos> getSpreadFromFaceTowardDirection(BlockState state, BlockGetter level, BlockPos pos, Direction startingFace, Direction spreadDirection, MultifaceSpreader.SpreadPredicate canSpreadInto) {
+         if (spreadDirection.getAxis() == startingFace.getAxis()) {
+             return Optional.empty();
+         } else if (this.config.isOtherBlockValidAsSource(state) || this.config.hasFace(state, startingFace) && !this.config.hasFace(state, spreadDirection)) {
+-            for (MultifaceSpreader.SpreadType multifacespreader_spreadtype : this.config.getSpreadTypes()) {
+-                MultifaceSpreader.SpreadPos multifacespreader_spreadpos = multifacespreader_spreadtype.getSpreadPos(pos, spreadDirection, startingFace);
+-
+-                if (canSpreadInto.test(level, pos, multifacespreader_spreadpos)) {
+-                    return Optional.of(multifacespreader_spreadpos);
++            for (SpreadType type : this.config.getSpreadTypes()) {
++                // Only the built-in sculk check opts in. External predicates may
++                // observe the identity of the record even on a failed attempt.
++                if (canSpreadInto == this.canSpreadInto && this.config instanceof DirectSpreadConfig direct) {
++                    BlockPos target = type.target(pos, spreadDirection, startingFace);
++                    Direction face = type.face(spreadDirection, startingFace);
++                    if (direct.canSpreadIntoAt(level, pos, target, face)) {
++                        return Optional.of(new SpreadPos(target, face, pos));
++                    }
++                } else {
++                    SpreadPos candidate = type.getSpreadPos(pos, spreadDirection, startingFace);
++                    if (canSpreadInto.test(level, pos, candidate)) return Optional.of(candidate);
+                 }
+             }
+
+@@ -156,36 +157,36 @@ public class MultifaceSpreader {
+
+         @Override
+         public boolean canSpreadInto(BlockGetter level, BlockPos sourcePos, MultifaceSpreader.SpreadPos spreadPos) {
+-            BlockState blockstate = level.getBlockState(spreadPos.pos());
++            return this.canSpreadIntoAt(level, sourcePos, spreadPos.pos(), spreadPos.face());
++        }
+
+-            return this.stateCanBeReplaced(level, sourcePos, spreadPos.pos(), spreadPos.face(), blockstate) && this.block.isValidStateForPlacement(level, blockstate, spreadPos.pos(), spreadPos.face());
++        public boolean canSpreadIntoAt(BlockGetter level, BlockPos source, BlockPos target, Direction face) {
++            BlockState state = level.getBlockState(target);
++            return this.stateCanBeReplaced(level, source, target, face, state) && this.block.isValidStateForPlacement(level, state, target, face);
+         }
+     }
+
++    interface DirectSpreadConfig extends SpreadConfig {
++        boolean canSpreadIntoAt(BlockGetter level, BlockPos source, BlockPos target, Direction face);
++    }
++
+     public static enum SpreadType {
++        SAME_POSITION, SAME_PLANE, WRAP_AROUND;
+
+-        SAME_POSITION {
+-            @Override
+-            public MultifaceSpreader.SpreadPos getSpreadPos(BlockPos pos, Direction spreadDirection, Direction fromFace) {
+-                return new MultifaceSpreader.SpreadPos(pos, spreadDirection, pos); // CraftBukkit
+-            }
+-        },
+-        SAME_PLANE {
+-            @Override
+-            public MultifaceSpreader.SpreadPos getSpreadPos(BlockPos pos, Direction spreadDirection, Direction fromFace) {
+-                return new MultifaceSpreader.SpreadPos(pos.relative(spreadDirection), fromFace, pos); // CraftBukkit
+-            }
+-        },
+-        WRAP_AROUND {
+-            @Override
+-            public MultifaceSpreader.SpreadPos getSpreadPos(BlockPos pos, Direction spreadDirection, Direction fromFace) {
+-                return new MultifaceSpreader.SpreadPos(pos.relative(spreadDirection).relative(fromFace), spreadDirection.getOpposite(), pos); // CraftBukkit
+-            }
+-        };
++        private BlockPos target(BlockPos pos, Direction toward, Direction from) {
++            if (this == SAME_POSITION) return pos;
++            BlockPos adjacent = pos.relative(toward);
++            return this == SAME_PLANE ? adjacent : adjacent.relative(from);
++        }
+
+-        private SpreadType() {}
++        private Direction face(Direction toward, Direction from) {
++            if (this == SAME_POSITION) return toward;
++            return this == SAME_PLANE ? from : toward.getOpposite();
++        }
+
+-        public abstract MultifaceSpreader.SpreadPos getSpreadPos(BlockPos pos, Direction spreadDirection, Direction fromFace);
++        public MultifaceSpreader.SpreadPos getSpreadPos(BlockPos pos, Direction spreadDirection, Direction fromFace) {
++            return new SpreadPos(this.target(pos, spreadDirection, fromFace), this.face(spreadDirection, fromFace), pos);
++        }
+     }
+
+     @FunctionalInterface

@@ -4,13 +4,37 @@ PillowMC is a Java 25 performance fork of **Spigot 26.3**. Its goal is faster wo
 
 ## Current development build
 
-### Bulk generation and plugin parity
+### Chunk saves, ore placement and sculk
+
+A parallel chunk read could reach disk while a newer save was waiting for compression. One 16,641-chunk pregen left two targets at intermediate generation stages after shutdown. The new [queued-write regression](scripts/tools/VerifyPendingWrites.java) exposed stale reads on the preceding build and on the intermediate ore and palette build. It holds a save open while issuing loads, a scan and another save. It also checks that a different chunk remains readable.
+
+PillowMC now publishes each pending save when it is submitted. Loads and scans wait for the snapshot at that coordinate. Two saves can still share one disk write, and a read between them retains the first snapshot. The [disk verifier](scripts/tools/VerifyPregen.java) checks FULL status, coordinates and all 24 block sections before shutdown, including palette order, packed lengths and padding.
+
+Four-bit block sections now remap pairs of cells in storage order and reuse repeated packed words. Ore generation reuses interpolation factors and skips positions visited by earlier spheres while keeping the order of random draws. Sculk spreading checks faces in enum order and constructs placement records only for accepted candidates. Bukkit still handles the spread event.
+
+The [measurements and parity hashes](benchmarks/results/speed_i5_12600k.json) include five successful saves of 16,641 chunks each. Two ran concurrently with plugin tests and count only as stress tests. The other three reached 787.86, 999.84 and 959.18 chunks/s on Windows with default workers. The previous build reached 997.17 in one run. These results do not establish a multiworker speedup. The four-bit encoding benchmark alone improved from 6.36 to 2.91 µs per section at the median.
+
+With the [entire server pinned to one logical CPU](benchmarks/docker/README.md#pin-the-entire-server-to-one-logical-cpu), median throughput rose **5.9%**. The final build was **13.8% below Calcite** in this session. The historical 19% gap below used one sample per engine in an earlier session.
+
+| Linux tmpfs, radius 32 warmup and measurement | All runs, chunks/s | Median chunks/s | Median CPU ms/chunk |
+| --- | --- | ---: | ---: |
+| Previous PillowMC | 111.57, 115.32, 113.93 | 113.93 | 8.78 |
+| Current PillowMC | 118.37, 122.74, 120.61 | 120.61 | 8.29 |
+| Calcite 26.3 | 140.21, 139.49 | 139.85 | 7.15 |
+
+Use the linked Docker commands with `--warmup-chunks 32` and the corresponding server jar. Each fresh process generated a new target after warmup. Timing includes JIT compilation and stops at each engine's completion message. PillowMC includes both edges and reports 4,225 chunks. Calcite reports 4,096. The final runs followed the baseline runs, so machine conditions could affect the comparison. Live tick time needs a separate measurement.
+
+Separate Java Flight Recorder runs estimated 10.00 GB allocated on the previous build and 8.53 GB on the current one during the measured pregen. The estimate for `MultifaceSpreader.SpreadPos` fell from 743 MB to 14 MB, while `BlockPos` rose from 1.79 GB to 2.46 GB. These are sampled allocation weights from one profile per build. The throughput table excludes these runs.
+
+Stock Spigot and PillowMC matched on both terrain seeds, all 81 fresh chunks, 81 reloaded chunks, dynamic lighting, sequential plugin generation and both recorded decoration orders. Unrestricted bulk generation varied on stock alone. The replays compare servers using the same order and do not promise identical worlds across arbitrary schedules.
+
+### Earlier bulk generation and plugin parity
 
 The [decoration tests](benchmarks/results/decoration_i5_12600k.json) include three fresh runs of **stock Spigot alone** using the same seed, plugin, request area and one background worker. All three runs produced different decoration orders, blocks, lighting and packet bytes. Comparing the first run with the other two found different block hashes in 26 and 23 of the 81 chunks. All nine deterministic plugin checks agreed.
 
 The trace records the order of 121 populator callbacks, including the one-chunk border. Neighboring decorators can write into the same chunk. Replaying a trace requests those FEATURES coordinates in order, then loads the area to FULL. This controls one source of variation. The exact timing of lighting and chunk completion can still differ from the original bulk run.
 
-On the final build, both engines matched on every inspected chunk when replaying the stock order and again when replaying the PillowMC order. The result file includes the exact traces under `decoration_traces_by_sha256`. Fresh generation, lighting, sequential plugin generation and both terrain seeds also passed.
+On the structure cache build, both engines matched on every inspected chunk when replaying the stock order and again when replaying the PillowMC order. The result file includes the exact traces under `decoration_traces_by_sha256`. Fresh generation, lighting, sequential plugin generation and both terrain seeds also passed.
 
 PillowMC keeps Spigot's scheduling for Bukkit generators. The server now publishes the structure registry and its grouped structures as one cache entry. Concurrent readers could previously observe a registry paired with another registry's structures. The stock variation above was reproducible independently of this cache.
 
@@ -231,7 +255,7 @@ All v0.1 Anvil disk-loading optimizations remain intact (`seed=20260420`, pristi
 
 ## Architecture and source layout
 
-PillowMC distributes 19 Spigot patches and 120 vanilla patches, plus seven original PillowMC classes under [src/main/java/](src/main/java/). The build obtains Mojang source files locally.
+PillowMC distributes 20 Spigot patches and 120 vanilla patches, plus seven original PillowMC classes under [src/main/java/](src/main/java/). The build obtains Mojang source files locally.
 - [PillowCommand.java](src/main/java/org/spigotmc/PillowCommand.java) — built-in `/pillow pregen <centerBlockX> <centerBlockZ> <radiusBlocks> [world]` (alias `/pillowmc`, plus `status`/`cancel`) streaming tiled async pregenerator with bounded memory and parallel `.mca` flushing
 - [ChunkWorldgenLock.java](src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) — non-blocking async 2D spatial R/W lock
 - [ParallelChunkLighter.java](src/main/java/net/minecraft/world/level/lighting/ParallelChunkLighter.java) — previous per-chunk solver, currently unused because it enables neighboring sources too early.
@@ -292,16 +316,17 @@ Rebuild ChunkBench first. The [paired test](scripts/test-worldgen-parity.ps1) ru
 The bulk check compares deterministic plugin outputs directly. When hybrid hashes differ, the harness repeats stock in a fresh world and reports which fields also varied on stock. It warns about any differences the stock control did not reproduce. It replays each distinct order from the original stock and PillowMC runs on both engines. A mismatch in a controlled replay fails the test, including a difference in any individual chunk record.
 
 ```powershell
-.\scripts\test-worldgen-parity.ps1 -StockJar benchmarks\spigot-stock-26.3.jar -ServerJar benchmarks\pillow-order.jar
+.\scripts\test-worldgen-parity.ps1 -StockJar benchmarks\spigot-stock-26.3.jar -ServerJar benchmarks\pillow-io.jar
 ```
 
-The [palette regression test](scripts/tools/VerifyFlatPalette.java) compares the encoded bytes of staged and ordinary writes across 39 workloads, including overwrites and transitions to the global palette. After the paired run, use JDK 25 with the unpacked server libraries.
+The [palette regression test](scripts/tools/VerifyFlatPalette.java) checks 39 wire encodings and compares 103 Anvil palettes and packed arrays with the standard packer. It includes overwrites, unused states, repeated rows and transitions to the global palette. The optional `--bench` argument times a mix of 256 four-bit sections. After the paired run, use JDK 25 with the unpacked server libraries.
 
 ```powershell
 $bundler = 'benchmarks\run_wg_parity_fresh_pillow\bundler'
 $cp = "$bundler\versions\*;$bundler\libraries\*;.tools\palette-test"
-javac -proc:none -cp $cp -d .tools\palette-test scripts\tools\VerifyFlatPalette.java
-java -cp $cp net.minecraft.world.level.chunk.VerifyFlatPalette
+javac -proc:none -cp $cp -d .tools\palette-test scripts\tools\VerifyFlatPalette.java scripts\tools\VerifyPendingWrites.java
+java -cp $cp net.minecraft.world.level.chunk.storage.VerifyPendingWrites
+java -Xms512M -Xmx512M -XX:+UseCompactObjectHeaders -cp $cp net.minecraft.world.level.chunk.VerifyFlatPalette --bench
 ```
 
 For individual runs, use the same ChunkBench build on both servers. The optional JVM property `-Dbench.orderedFeatures=true` requests each new neighboring decorator before advancing to FULL in the exact check. Sequential plugin checks do this automatically.
