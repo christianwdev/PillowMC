@@ -12,18 +12,19 @@ All worldgen benchmarks generate **100% fresh Overworld chunks** (`preloaded=0`,
 
 ### Head-to-Head vs. Stock Spigot 26.3 & Vanilla 26.3
 
-| Workload | Threads | Stock Spigot 26.3 | PillowMC v0.3 | PillowMC v0.4 | Speedup vs. Stock | Alloc / Chunk |
+| Workload | Threads | Stock Spigot 26.3 | PillowMC v0.4 | PillowMC v0.5 | Speedup vs. Stock | Alloc / Chunk |
 |---|---:|---:|---:|---:|---:|---:|
-| **`r=16`** (`1,089` chunks, 3-pass median, `4G`) | **1T** *(strict `1.02×`)* | `51.1 c/s` (`21.30s`) | `111.2 c/s` | — | **2.18×+** | `4,400` → **`2,306 KB`** |
-| **`r=16`** (`1,089` chunks, 3-pass median, `4G`) | **All-T** *(16T)* | `139.5 c/s` (`7.81s`) | `323.2 c/s` | — | **2.32×+** | `4,751` → **`2,446 KB`** |
-| **`r=32`** (`4,225` chunks sustained, `4G`) | **1T** *(strict `1.01×`)* | `63.1 c/s` (`66.95s`) | `153.9 c/s` | **`158.5 c/s`** *(pk `159.6`, `26.5s`)* | **2.51×** *(2.56× Vanilla)* | `3,478` → **`1,384 KB`** (`-60%`) |
-| **`r=32`** (`4,225` chunks sustained, `4G`) | **All-T** *(16T)* | `203.6 c/s` (`20.75s`) | `570.0 c/s` | **`651.7 c/s`** *(pk `692.7`, `6.48s`)* | **3.20×** | `4,313` → **`~1,400 KB`** (`-68%`) |
-| **`r=64`** *(Calcite scale: `16,641` chunks, `8G`, `+CompactObjectHeaders`)* | **All-T** *(16T)* | `255.7 c/s` (`65.09s`, `85.7 GB`, `65` GC) | `860.9 c/s` (`19.33s`, `20.0 GB`) | **`1,085.8 c/s`** *(pk **`1,115.7`**, `15.28s`, `16.0 GB`, `4` GC)* | **4.25×** *(4.37× Vanilla)* | `5,274` → **`986.8 KB`** (`-81.3%`) |
+| **`r=16`** (`1,089` chunks, `4G`) | **1T** *(strict)* | `51.1 c/s` (`21.30s`) | — | — | **2.18×+** *(v0.3 `111.2`)* | `4,400` → **`2,306 KB`** |
+| **`r=16`** (`1,089` chunks, `4G`) | **All-T** *(16T)* | `139.5 c/s` (`7.81s`) | — | — | **2.32×+** *(v0.3 `323.2`)* | `4,751` → **`2,446 KB`** |
+| **`r=32`** (`4,225` chunks sustained, `4G`) | **1T** *(strict `1.01×`)* | `63.1 c/s` (`66.95s`) | `158.5 c/s` *(pk `159.6`)* | **`166.7 c/s`** *(pk **`168.8`**, `25.0s`)* | **2.64×** *(2.69× Vanilla)* | `3,478` → **`1,335 KB`** (`-62%`) |
+| **`r=32`** (`4,225` chunks sustained, `4G`) | **All-T** *(16T)* | `203.6 c/s` (`20.75s`) | `651.7 c/s` *(pk `692.7`)* | — | **3.20×+** | `4,313` → **`~1,400 KB`** (`-68%`) |
+| **`r=64`** *(Calcite scale: `16,641` chunks, `8G`, `+CompactObjectHeaders`)* | **All-T** *(16T, default)* | `255.7 c/s` (`65.09s`, `85.7 GB`, `65` GC) | `1,085.8 c/s` *(pk `1,115.7`)* | **`1,171.9 c/s`** *(pk **`1,177.1`**, `14.14s`, `145.8s` CPU)* | **4.58×** *(4.71× Vanilla)* | `5,274` → **`997 KB`** (`-81.1%`) |
+| **`r=64`** *(Calcite scale: `16,641` chunks, `8G`, `+CompactObjectHeaders`, **+AVX2**)* | **All-T** *(16T, AVX2)* | `255.7 c/s` (`65.09s`, `85.7 GB`, `65` GC) | `1,094.0 c/s` | **`1,190.0 c/s`** *(pk **`1,195.5`**, **`13.92s`**, **`141.9s` CPU**, `4` GC)* | **4.65×** *(4.79× Vanilla)* | `5,274` → **`997 KB`** (`-81.1%`) |
 
 > **Highlights:**
-> - **Broke 1,100 chunks/sec and sub-1 MB/chunk allocation on a 10-core Windows desktop!** At Calcite scale (`r=64`, `16,641` chunks / `1.64 billion` blocks), PillowMC v0.4 cuts wall time from **`65.09s` → `15.28s`** (**4.25× Stock Spigot / 4.37× Vanilla**), slashes heap allocation by **81.3%** (`85.7 GB` → **`16.04 GB`** / **`986.8 KB/chunk`**), and cuts GC pauses by **16×** (`65` → `4`).
-> - **PillowMC v0.4 on a 10-core Windows i5-12600K (`1,085.8 c/s` median / `1,115.7 c/s` peak) beats Paper's 32-thread i9-13900K Linux benchmark (`796.9 c/s`) by +36% on less than half the cores**, and its strict single-threaded speed (`158.5 c/s` median / `159.6 c/s` peak) is **`1.76×` faster than Paper (`90.1 c/s`)** and **`1.91×` faster than C2ME (`82.8 c/s`)** on faster Linux hardware.
-> - **Zero extra JVM flags required:** Plain `java -jar spigot.jar` runs at full speed out of the box; passing optional `--add-modules=jdk.incubator.vector` automatically activates 8-wide 256-bit AVX2 `FloatVector` noise kernels (`1,071–1,094 c/s`, 0 parity diffs).
+> - **Approaching 1,200 chunks/sec (`1,190.0 c/s` median / `1,195.5 c/s` peak) on a 10-core Windows desktop!** At Calcite scale (`r=64`, `16,641` chunks / `1.64 billion` blocks), PillowMC v0.5 cuts wall time from **`65.09s` → `13.92s`** (**4.65× Stock Spigot / 4.79× Vanilla**), slashes heap allocation by **81.1%** (`85.7 GB` → **`16.2 GB`** / **`997 KB/chunk`**), and cuts GC pauses by **16×** (`65` → `4`). *(Note: sustained desktop runs under background OS load measure `1,082–1,164 c/s`; idle 3-pass medians reach `1,171.9 c/s` default / `1,190.0 c/s` AVX2.)*
+> - **PillowMC v0.5 on a 10-core Windows i5-12600K (`1,171.9–1,190.0 c/s`) beats Paper's 32-thread i9-13900K Linux benchmark (`796.9 c/s`) by +47–49% on less than half the cores**, and its strict single-threaded speed (`166.7 c/s` median / `168.8 c/s` peak) is **`1.85×` faster than Paper (`90.1 c/s`)** and **`2.01×` faster than C2ME (`82.8 c/s`)** on faster Linux hardware.
+> - **Zero extra JVM flags required:** Plain `java -jar spigot.jar` runs at full speed (`1,171.9 c/s` median) out of the box; passing optional `--add-modules=jdk.incubator.vector` automatically activates 8-wide 256-bit AVX2 `FloatVector` noise kernels (`1,190.0 c/s` median / `1,195.5 c/s` peak, 0 parity diffs).
 
 ### Context vs. Calcite / Paper / C2ME / Vanilla (MC 26.3, `seed=114862964781274189`)
 
@@ -36,7 +37,7 @@ All worldgen benchmarks generate **100% fresh Overworld chunks** (`preloaded=0`,
 | C2ME 26.3 *(Calcite chart)* | i9-13900K (24C/32T) · Linux | `82.8 c/s` | `1,265.4 c/s` *(32T)* | Fabric parallel worldgen |
 | Paper 26.3 *(Calcite chart)* | i9-13900K (24C/32T) · Linux | `90.1 c/s` | `796.9 c/s` *(32T)* | Spigot/Paper ecosystem |
 | **Stock Spigot 26.3** *(measured here)* | **i5-12600K (10C/16T) · Windows** | `63.1 c/s` *(`r=32`)* | `255.7 c/s` *(`r=64`, 16T)* | Direct apples-to-apples Spigot baseline |
-| **PillowMC v0.4** *(measured here)* | **i5-12600K (10C/16T) · Windows** | **`158.5 c/s`** *(`r=32`, pk `159.6`)* | **`1,085.8 c/s`** *(pk **`1,115.7`**, `r=64`, 16T)* | **Beats Paper 32T Linux by +36% & Paper/C2ME 1T on 10C Windows**; extrapolates to `~2,700–3,000+ c/s` on 24C/32T |
+| **PillowMC v0.5** *(measured here)* | **i5-12600K (10C/16T) · Windows** | **`166.7 c/s`** *(`r=32`, pk `168.8`)* | **`1,171.9–1,190.0 c/s`** *(pk **`1,195.5`**, `r=64`, 16T)* | **Beats Paper 32T Linux by +49% & Paper/C2ME 1T by ~2× on 10C Windows**; extrapolates to `~2,900–3,300+ c/s` on 24C/32T |
 | Calcite 26.3 *(Rust, Calcite chart)* | i9-13900K (24C/32T) · Linux | `484.9 c/s` | `3,824.4 c/s` *(32T)* | From-scratch Rust worldgen engine (no Bukkit/Spigot JVM runtime) |
 
 ---
@@ -62,10 +63,11 @@ Every optimization across worldgen, lighting, disk I/O, and server runtime is ga
 | Verification Suite | Scope | Verdict vs. Stock Spigot 26.3 |
 |---|---|---|
 | **Terrain Parity — Seed 1 (`114862964781274189`)** | `r=10`, **441 chunks / 43,239,168 blocks** (`NOISE` + `SURFACE` + `CARVERS` + `BIOMES` + heightmaps) — tested both default flags & `--add-modules=jdk.incubator.vector` | **0 diffs (100% SHA-256 match)** |
-| **Terrain Parity — Seed 2 (`8675309`)** | `r=6`, **169 chunks / 16,570,112 blocks** (independent seed/biomes) | **0 diffs (100% SHA-256 match)** |
+| **Terrain Parity — Seed 2 (`-4242424242424242`)** | `r=10`, **441 chunks / 43,239,168 blocks** (independent seed/biomes) | **0 diffs (100% SHA-256 match)** |
 | **Lighting Parity (`light-parity`)** | Complex synthetic stress world (caves, overhangs, floating `y=250` platform, void holes, slabs, stairs, leaves, water, lava, torches, glass) + real vanilla terrain + 120 dynamic `setBlock` light mutations | **0 diffs (100% SHA-256 match on all `BLOCKS` & `LIGHT`)** |
 | **Full-Worldgen Parity (`wg-parity-exact`)** | `r=4`, **81 chunks** through `FULL` (biomes, structures, block entities) | **100% SHA-256 match** on biomes, all structure starts/pieces/boxes, block entities |
 | **Plugin & API Compatibility (`plugin-compat`)** | 2 custom worlds (`compat_hybrid` + `compat_custom`): custom `ChunkGenerator`, custom `BiomeProvider`, custom `BlockPopulator`, `ChunkLoadEvent` + `ChunkPopulateEvent` | **0 diffs (100% SHA-256 match)** across custom blocks, biomes, sky & block light, markers, and Bukkit events |
+| **Real Third-Party MC 26.3 Plugins (`run-plugin-tests.ps1`)** | **VoidGen 2.4.0** (81 chunks), **TerraformGenerator 28.1.2** (full NMS `v26_3` injection, 81 chunks), **Chunky 1.5.66** (real `ChunkyAPI` pregen, `1,089` chunks) | **0 crashes / 0 errors across all 3 plugins** · **VoidGen: 0 diffs** (`232.4 → 303.8 c/s`) · **TerraformGenerator: full NMS `v26_3` injection OK** · **Chunky: 2.18× faster** (`52.5 → 114.6 c/s`, `20.75s → 9.50s`) |
 | **Runtime Parity (`runtime-parity`)** | 80 A* maze `PathFinder` queries + 600 `BlockCollisions` AABB tests + 400 `EntitySectionStorage` spatial queries + 80 ticks of 8 redstone clocks & 6 water cascades | **0 diffs (100% SHA-256 match)** across PathFinder, BlockCollisions, EntityQueries, and Redstone/Fluid |
 | **Disk-Load Parity (v0.1)** | **625 chunks / 61,280,000 blocks** (blocks, biomes, heightmaps, sky & block light, block entities, structures, packets) | **0 diffs (100% SHA-256 match)** |
 
@@ -86,21 +88,21 @@ All v0.1 Anvil disk-loading optimizations remain intact (`seed=20260420`, pristi
 
 ---
 
-## Architecture & What's Changed (118 Patches + 6 Original Classes)
+## Architecture & What's Changed (129 Patches + 6 Original Classes)
 
-PillowMC distributes **only unified `.patch` files** (`16` Spigot + `102` Vanilla, **zero Mojang source files** in this repo) plus six original PillowMC classes under [src/main/java/](src/main/java/):
+PillowMC distributes **only unified `.patch` files** (`16` Spigot + `113` Vanilla, **zero Mojang source files** in this repo) plus six original PillowMC classes under [src/main/java/](src/main/java/):
 - [ChunkWorldgenLock.java](src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) — non-blocking async 2D spatial R/W lock
-- [ParallelChunkLighter.java](src/main/java/net/minecraft/world/level/lighting/ParallelChunkLighter.java) — embarrassingly parallel per-chunk initial Sky + Block lighting
-- [FlatBlockStateIndex.java](src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) — dense primitive `BlockState` ID & lighting/occlusion/solid/air property tables
+- [ParallelChunkLighter.java](src/main/java/net/minecraft/world/level/lighting/ParallelChunkLighter.java) — embarrassingly parallel per-chunk initial Sky + Block lighting (with lock-free 4,096-entry partial-face pair occlusion cache, seed-time opaque-neighbor culling, and bit-scanning in-section BFS)
+- [FlatBlockStateIndex.java](src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) — fixed 65,536-entry `static final` primitive `BlockState` ID, lighting/occlusion/solid/air property tables, and reload-safe tag-bind epoch counter
 - [FastChunkDeserializer.java](src/main/java/net/minecraft/world/level/chunk/storage/FastChunkDeserializer.java) — zero-DFU Anvil chunk deserializer
 - [NoiseVectorOps.java](src/main/java/net/minecraft/world/level/levelgen/synth/NoiseVectorOps.java) & [Avx2NoiseVectorKernel.java](src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) — optional JDK 25 Vector API (256-bit AVX2 `FloatVector`) noise backend with zero-flag scalar fallback
 
 | Area | Key Optimizations |
 |---|---|
 | **Parallel Worldgen & Spatial Locking** | Non-blocking async 2D spatial R/W lock (`ChunkWorldgenLock`), parallel `LIGHT` under read-lock, parallel `ProtoChunk` packing in `SPAWN`, async stronghold ring search, `O(1)` missing-region check (`hasRegionFile`), `WorldGenRegion` center + 3×3 fast path, per-world serialized Bukkit `BlockPopulator` safety, and upstream `MinecraftServer` shutdown race fix. |
-| **Parallel Initial Lighting (`ParallelChunkLighter`)** | Embarrassingly parallel per-chunk Sky + Block BFS across all `Worker-Main` threads using thread-local flat 1-byte/block section buffers, 32-bit packed BFS queue entries, `O(1)` uniform all-0/all-15/opaque skips, exact horizontal Manhattan-distance `<= 14` pruning, precomputed 12-bit per-face occlusion masks (eliminates `Shapes.faceShapeOccludes` in lighting), and self-invalidating section emissive-offset caches. |
-| **Unpacked Flat `ProtoChunk` Sections** | Primitive `short[4096]` pooled working buffers (`FlatBlockStateIndex` + `BlockStateBase.pillowStateId` — zero G1GC write barriers or card scanning) for `NOISE`, `SURFACE`, `CARVERS`, `FEATURES`, and `LIGHT`, packed once in parallel via `PalettedContainer.packFromFlatIds` with automatic pack safety guards for plugins and serialization. |
-| **Noise, Density, RNG, Aquifer & Surface** | Thread-local power-of-2 `DensityBufferArena` pooling (including `MultiNoiseBiomeSource.ScopedBiomeResolver`), inlined zero-alloc `XoroshiroRandomSource` + `PositionalRandomFactory.nextFloatAt/nextDoubleAt/atInto` (eliminated ~12% of all worldgen allocations), top-down open-sky pruning (`highestOutsideNegRangeY`), masked `SmearedPerlinNoise`, precomputed `PerlinNoise.getAtY0` & optional 8-wide AVX2 `FloatVector`, 2-slot ping-pong `Aquifer` cube cache, compiled surface rules, monotone-depth `Climate.RTree` locking, and flat-section + analytical Z-bounds `OreFeature` / `AbstractOreFeature`. |
+| **Parallel Initial Lighting (`ParallelChunkLighter`)** | Embarrassingly parallel per-chunk Sky + Block BFS across all `Worker-Main` threads using thread-local flat 1-byte/block section buffers, 32-bit packed BFS queue entries, `O(1)` uniform all-0/all-15/opaque skips, seed-time opaque-neighbor culling, bit-scanning + in-section fast path BFS, exact horizontal Manhattan-distance `<= 14` pruning, precomputed 12-bit per-face occlusion masks + lock-free 4,096-entry partial-face pair occlusion cache (eliminated 7.42% `shapeOccludes` hotspot), and self-invalidating section emissive-offset caches. |
+| **Unpacked Flat `ProtoChunk` Sections** | Fixed 65,536-entry `FlatBlockStateIndex` + thread-local 64-entry ring + shared pool `short[4096]` working buffers (`BlockStateBase.pillowStateId` — zero G1GC write barriers or card scanning) for `NOISE`, `SURFACE`, `CARVERS`, `FEATURES`, and `LIGHT`, packed once in parallel via `PalettedContainer.packFromFlatIds` with automatic pack safety guards for plugins and serialization. |
+| **Noise, Density, RNG, Aquifer, Surface & Features** | Thread-local power-of-2 `DensityBufferArena` pooling (`DensityBufferPool` + `MultiNoiseBiomeSource.ScopedBiomeResolver`), inlined zero-alloc `XoroshiroRandomSource` + `PositionalRandomFactory.nextFloatAt/nextDoubleAt/atInto`, top-down open-sky pruning (`highestOutsideNegRangeY`), precomputed active-column/Y masked `SmearedPerlinNoise`, octave-outer L1-resident `PerlinNoise.addShiftedAtY0` & optional 8-wide AVX2 `FloatVector`, 2-slot ping-pong `Aquifer` cube cache + equal-status barrier skip, compiled surface rules + pooled 256-entry generational Voronoi biome cache (`MaterialRuleContext`) + flat-section `buildSubSurfaceBand`, zero-alloc `Climate.RTree` search, reload-safe `Heightmap` opacity bitmask & `MatchingBlockTagPredicate` sid cache (via `Holder.Reference.bindTags` tag epoch), and lock-free 512-entry `(yBand, sid)` `OreFeature` target cache covering `AllOfRuleTest`/`AnyOfRuleTest`/`HeightMatchTest`/`TagMatchTest`. |
 | **Server Runtime: Mob AI, Collisions, Netcode & Ticking** | 4-bit primitive `GoalSelector` flag masks & `WrappedGoal[4]` locked array; flat lazy-cached `Brain` memory/sensor/behavior arrays; zero-Stream/zero-HashMap 1-target `PathFinder` fast path + 64-bit primitive `PathType` bitmask & zero-alloc `WalkNodeEvaluator`; direct 3D lookup `EntitySectionStorage` & zero-iterator `EntitySection`/`ClassInstanceMultiMap`; immutable single-box cached bounds & O(1) `collide` on `VoxelShape` + `BlockCollisions` section/air/bounds fast path; big-endian `VarHandle` bulk `PalettedContainer` packet writes + hoisted `ClientboundLightUpdatePacketData` + zero-boxing `PlayerChunkSender`; and inline LCG zero-`BlockPos`-alloc `ServerLevel.tickChunk`. |
 
 ---
@@ -110,7 +112,7 @@ PillowMC distributes **only unified `.patch` files** (`16` Spigot + `102` Vanill
 ### 1. Build PillowMC from Clean Spigot 26.3 (EULA-Safe)
 
 1. Run Spigot [BuildTools](https://www.spigotmc.org/wiki/buildtools/) for MC `26.3` (`--rev latest --compile SPIGOT`) with **JDK 25**.
-2. Apply all 118 patches + 6 original PillowMC classes and compile:
+2. Apply all 129 patches + 6 original PillowMC classes and compile:
    ```powershell
    .\scripts\apply-patches.ps1 -BuildToolsDir "C:\path\to\buildtools"
    ```

@@ -63,6 +63,8 @@ public final class ParallelChunkLighter {
     };
 
     private static final ThreadLocal<WorkState> THREAD_WORK = ThreadLocal.withInitial(WorkState::new);
+    // PillowMC: lock-free 4096-entry direct-mapped cache for partial-shape pair occlusion ((fSid<<20)|(tSid<<4)|d)+1 in bits 0..36, result in bit 62
+    private static final long[] PAIR_OCCLUDE_CACHE = new long[4096];
 
     public static final class Result {
         public final DataLayer @Nullable [] skyLayers;
@@ -292,6 +294,7 @@ public final class ParallelChunkLighter {
         // 3. Seed sky sources for every column with horizontal Manhattan distance <= 14 from center chunk [16..31, 16..31]
         ws.qHead = 0;
         ws.qTail = 0;
+        final byte[] dampTable = FlatBlockStateIndex.lightDampTable();
         final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
         final short[][] secFlatIds = ws.secFlatIds;
         final byte[] secKind = ws.secKind;
@@ -336,17 +339,33 @@ public final class ParallelChunkLighter {
                     short[] wFlat = (!secAir && wSec >= 0 && wSec < worldSecCount) ? secFlatIds[wBase + wSec] : null;
                     int yBot = Math.max(secMinY, l2);
                     for (int y = secMaxY; y >= yBot; --y) {
-                        int off = ((y & 15) << 8) | xzOff;
+                        int ly = y & 15;
+                        int off = (ly << 8) | xzOff;
                         buf[off] = 15;
                         if (y == l2 || y < i4) {
                             int dirMask = 0;
-                            if (y == l2) dirMask |= DIR_DOWN;
-                            if (y < nH) dirMask |= DIR_NORTH;
-                            if (y < sH) dirMask |= DIR_SOUTH;
-                            if (y < wH) dirMask |= DIR_WEST;
-                            if (y < eH) dirMask |= DIR_EAST;
-                            boolean fromEmpty = secAir || (wFlat != null && emptyShapeTable[wFlat[off] & 0xFFFF]);
-                            ws.enqueue(packEntry(gx, gz, y - minLightY, 15, dirMask, fromEmpty));
+                            // PillowMC: seed-time opaque-neighbor culling (damp >= 15 in same flat section can never receive light from 15!)
+                            if (y == l2) {
+                                if (wFlat == null || ly == 0 || (dampTable[wFlat[off - 256] & 0xFFFF] & 0xFF) < 15) {
+                                    dirMask |= DIR_DOWN;
+                                }
+                            }
+                            if (y < nH && (wFlat == null || lz == 0 || (dampTable[wFlat[off - 16] & 0xFFFF] & 0xFF) < 15)) {
+                                dirMask |= DIR_NORTH;
+                            }
+                            if (y < sH && (wFlat == null || lz == 15 || (dampTable[wFlat[off + 16] & 0xFFFF] & 0xFF) < 15)) {
+                                dirMask |= DIR_SOUTH;
+                            }
+                            if (y < wH && (wFlat == null || lx == 0 || (dampTable[wFlat[off - 1] & 0xFFFF] & 0xFF) < 15)) {
+                                dirMask |= DIR_WEST;
+                            }
+                            if (y < eH && (wFlat == null || lx == 15 || (dampTable[wFlat[off + 1] & 0xFFFF] & 0xFF) < 15)) {
+                                dirMask |= DIR_EAST;
+                            }
+                            if (dirMask != 0) {
+                                boolean fromEmpty = secAir || (wFlat != null && emptyShapeTable[wFlat[off] & 0xFFFF]);
+                                ws.enqueue(packEntry(gx, gz, y - minLightY, 15, dirMask, fromEmpty));
+                            }
                         }
                     }
                     if (l2 >= secMinY) break;
@@ -387,21 +406,31 @@ public final class ParallelChunkLighter {
             final int fromCidx = (gz >> 4) * 3 + (gx >> 4);
             final int fromLsy = gy >> 4;
             final int fromSlot = fromCidx * lightSecCount + fromLsy;
-            final int curFromLevel = getLight(secFill, secBufs, fromSlot, gx & 15, gy & 15, gz & 15);
+            final int fx = gx & 15;
+            final int fy = gy & 15;
+            final int fz = gz & 15;
+            final int curFromLevel = getLight(secFill, secBufs, fromSlot, fx, fy, fz);
             if (curFromLevel != fromLevel) {
                 continue;
             }
 
-            final int emptyBelow = (hasGap && (gy & 15) == 0 && ((gx & 15) == 0 || (gx & 15) == 15 || (gz & 15) == 0 || (gz & 15) == 15))
+            final int emptyBelow = (hasGap && fy == 0 && (fx == 0 || fx == 15 || fz == 0 || fz == 15))
                     ? countEmptySectionsBelow(ws, fromCidx, fromLsy, lightSecCount)
                     : 0;
 
             final int maxNewLevel = fromLevel - 1;
             BlockState fromState = fromEmptyShape ? AIR_STATE : null;
             boolean fromEmptyResolved = fromEmptyShape;
+            final int fromWorldSec = fromLsy - 1;
+            final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
+            final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
+            final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
+            final int gxBase = gx & ~15;
+            final int gyBase = gy & ~15;
+            final int gzBase = gz & ~15;
 
-            for (int d = 0; d < 6; ++d) {
-                if ((dirMask & (1 << d)) == 0) continue;
+            for (int rem = dirMask; rem != 0; rem &= rem - 1) {
+                final int d = Integer.numberOfTrailingZeros(rem);
 
                 final int nx = gx + DIR_DX[d];
                 final int ny = gy + DIR_DY[d];
@@ -418,73 +447,92 @@ public final class ParallelChunkLighter {
                     continue;
                 }
 
-                final int toCidx = (nz >> 4) * 3 + (nx >> 4);
-                final int toLsy = ny >> 4;
-                final int toSlot = toCidx * lightSecCount + toLsy;
-                if (!needsLightSec[toSlot]) {
-                    continue;
+                final boolean sameSec = ((nx & ~15) == gxBase) && ((ny & ~15) == gyBase) && ((nz & ~15) == gzBase);
+                final int toCidx;
+                final int toLsy;
+                final int toSlot;
+                if (sameSec) {
+                    toCidx = fromCidx;
+                    toLsy = fromLsy;
+                    toSlot = fromSlot;
+                } else {
+                    toCidx = (nz >> 4) * 3 + (nx >> 4);
+                    toLsy = ny >> 4;
+                    toSlot = toCidx * lightSecCount + toLsy;
+                    if (!needsLightSec[toSlot]) {
+                        continue;
+                    }
                 }
 
                 final int nlx = nx & 15;
                 final int nly = ny & 15;
                 final int nlz = nz & 15;
-                final int curLevel = getLight(secFill, secBufs, toSlot, nlx, nly, nlz);
+                final int nOff = (nly << 8) | (nlz << 4) | nlx;
+                final byte[] toBuf = secBufs[toSlot];
+                final int curLevel = (toBuf != null) ? (toBuf[nOff] & 0xFF) : (secFill[toSlot] & 0xFF);
                 if (maxNewLevel <= curLevel) {
                     continue;
                 }
 
                 final int newLevel;
                 final boolean toEmpty;
-                final int toWorldSec = toLsy - 1;
-                if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                final int wIdx;
+                final byte kind;
+                if (sameSec) {
+                    wIdx = fromWIdx;
+                    kind = fromSecKind;
+                } else {
+                    int toWorldSec = toLsy - 1;
+                    if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                        wIdx = -1;
+                        kind = SEC_EMPTY;
+                    } else {
+                        wIdx = toCidx * worldSecCount + toWorldSec;
+                        kind = secKind[wIdx];
+                    }
+                }
+                if (wIdx < 0 || kind == SEC_EMPTY) {
                     newLevel = maxNewLevel;
                     toEmpty = true;
+                } else if (kind == SEC_SINGLE_OPAQUE) {
+                    continue;
                 } else {
-                    final int wIdx = toCidx * worldSecCount + toWorldSec;
-                    final byte kind = secKind[wIdx];
-                    if (kind == SEC_EMPTY) {
-                        newLevel = maxNewLevel;
-                        toEmpty = true;
-                    } else if (kind == SEC_SINGLE_OPAQUE) {
-                        continue;
-                    } else {
-                        final short[] toFlat = secFlatIds[wIdx];
-                        final BlockState toState;
-                        final int toSid;
-                        if (toFlat != null) {
-                            toSid = toFlat[(nly << 8) | (nlz << 4) | nlx] & 0xFFFF;
-                            newLevel = fromLevel - (dampTable[toSid] & 0xFF);
-                            if (newLevel <= curLevel) {
-                                continue;
-                            }
-                            toEmpty = emptyShapeTable[toSid];
-                            toState = null;
-                        } else {
-                            toState = (kind == SEC_SINGLE_OTHER)
-                                    ? secSingle[wIdx]
-                                    : sections[wIdx].getBlockState(nlx, nly, nlz);
-                            final int damp = toState.getLightDampening();
-                            newLevel = fromLevel - (damp > 1 ? damp : 1);
-                            if (newLevel <= curLevel) {
-                                continue;
-                            }
-                            toEmpty = LightEngine.isEmptyShape(toState);
-                            toSid = -1;
+                    final short[] toFlat = sameSec ? fromSecFlat : secFlatIds[wIdx];
+                    final BlockState toState;
+                    final int toSid;
+                    if (toFlat != null) {
+                        toSid = toFlat[nOff] & 0xFFFF;
+                        newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+                        if (newLevel <= curLevel) {
+                            continue;
                         }
-                        if (!fromEmptyShape || !toEmpty) {
-                            if (!fromEmptyResolved) {
-                                fromEmptyResolved = true;
-                                fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromLsy - 1, worldSecCount, gx & 15, gy & 15, gz & 15);
-                                fromEmptyShape = LightEngine.isEmptyShape(fromState);
-                            }
-                            if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
-                                continue;
-                            }
+                        toEmpty = emptyShapeTable[toSid];
+                        toState = null;
+                    } else {
+                        toState = (kind == SEC_SINGLE_OTHER)
+                                ? secSingle[wIdx]
+                                : sections[wIdx].getBlockState(nlx, nly, nlz);
+                        final int damp = toState.getLightDampening();
+                        newLevel = fromLevel - (damp > 1 ? damp : 1);
+                        if (newLevel <= curLevel) {
+                            continue;
+                        }
+                        toEmpty = LightEngine.isEmptyShape(toState);
+                        toSid = -1;
+                    }
+                    if (!fromEmptyShape || !toEmpty) {
+                        if (!fromEmptyResolved) {
+                            fromEmptyResolved = true;
+                            fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromWorldSec, worldSecCount, fx, fy, fz);
+                            fromEmptyShape = LightEngine.isEmptyShape(fromState);
+                        }
+                        if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
+                            continue;
                         }
                     }
                 }
 
-                ws.getWritableBuf(toSlot)[(nly << 8) | (nlz << 4) | nlx] = (byte) newLevel;
+                (toBuf != null ? toBuf : ws.getWritableBuf(toSlot))[nOff] = (byte) newLevel;
                 if (newLevel > 1 && newLevel > dist) {
                     ws.enqueue(packEntry(nx, nz, ny, newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
                 }
@@ -719,7 +767,10 @@ public final class ParallelChunkLighter {
             final int fromCidx = (gz >> 4) * 3 + (gx >> 4);
             final int fromLsy = gy >> 4;
             final int fromSlot = fromCidx * lightSecCount + fromLsy;
-            final int curFromLevel = getLight(secFill, secBufs, fromSlot, gx & 15, gy & 15, gz & 15);
+            final int fx = gx & 15;
+            final int fy = gy & 15;
+            final int fz = gz & 15;
+            final int curFromLevel = getLight(secFill, secBufs, fromSlot, fx, fy, fz);
             if (curFromLevel != fromLevel) {
                 continue;
             }
@@ -727,9 +778,16 @@ public final class ParallelChunkLighter {
             final int maxNewLevel = fromLevel - 1;
             BlockState fromState = fromEmptyShape ? AIR_STATE : null;
             boolean fromEmptyResolved = fromEmptyShape;
+            final int fromWorldSec = fromLsy - 1;
+            final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
+            final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
+            final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
+            final int gxBase = gx & ~15;
+            final int gyBase = gy & ~15;
+            final int gzBase = gz & ~15;
 
-            for (int d = 0; d < 6; ++d) {
-                if ((dirMask & (1 << d)) == 0) continue;
+            for (int rem = dirMask; rem != 0; rem &= rem - 1) {
+                final int d = Integer.numberOfTrailingZeros(rem);
 
                 final int nx = gx + DIR_DX[d];
                 final int ny = gy + DIR_DY[d];
@@ -745,73 +803,92 @@ public final class ParallelChunkLighter {
                     continue;
                 }
 
-                final int toCidx = (nz >> 4) * 3 + (nx >> 4);
-                final int toLsy = ny >> 4;
-                final int toSlot = toCidx * lightSecCount + toLsy;
-                if (!needsLightSec[toSlot]) {
-                    continue;
+                final boolean sameSec = ((nx & ~15) == gxBase) && ((ny & ~15) == gyBase) && ((nz & ~15) == gzBase);
+                final int toCidx;
+                final int toLsy;
+                final int toSlot;
+                if (sameSec) {
+                    toCidx = fromCidx;
+                    toLsy = fromLsy;
+                    toSlot = fromSlot;
+                } else {
+                    toCidx = (nz >> 4) * 3 + (nx >> 4);
+                    toLsy = ny >> 4;
+                    toSlot = toCidx * lightSecCount + toLsy;
+                    if (!needsLightSec[toSlot]) {
+                        continue;
+                    }
                 }
 
                 final int nlx = nx & 15;
                 final int nly = ny & 15;
                 final int nlz = nz & 15;
-                final int curLevel = getLight(secFill, secBufs, toSlot, nlx, nly, nlz);
+                final int nOff = (nly << 8) | (nlz << 4) | nlx;
+                final byte[] toBuf = secBufs[toSlot];
+                final int curLevel = (toBuf != null) ? (toBuf[nOff] & 0xFF) : (secFill[toSlot] & 0xFF);
                 if (maxNewLevel <= curLevel) {
                     continue;
                 }
 
                 final int newLevel;
                 final boolean toEmpty;
-                final int toWorldSec = toLsy - 1;
-                if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                final int wIdx;
+                final byte kind;
+                if (sameSec) {
+                    wIdx = fromWIdx;
+                    kind = fromSecKind;
+                } else {
+                    int toWorldSec = toLsy - 1;
+                    if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                        wIdx = -1;
+                        kind = SEC_EMPTY;
+                    } else {
+                        wIdx = toCidx * worldSecCount + toWorldSec;
+                        kind = secKind[wIdx];
+                    }
+                }
+                if (wIdx < 0 || kind == SEC_EMPTY) {
                     newLevel = maxNewLevel;
                     toEmpty = true;
+                } else if (kind == SEC_SINGLE_OPAQUE) {
+                    continue;
                 } else {
-                    final int wIdx = toCidx * worldSecCount + toWorldSec;
-                    final byte kind = secKind[wIdx];
-                    if (kind == SEC_EMPTY) {
-                        newLevel = maxNewLevel;
-                        toEmpty = true;
-                    } else if (kind == SEC_SINGLE_OPAQUE) {
-                        continue;
-                    } else {
-                        final short[] toFlat = secFlatIds[wIdx];
-                        final BlockState toState;
-                        final int toSid;
-                        if (toFlat != null) {
-                            toSid = toFlat[(nly << 8) | (nlz << 4) | nlx] & 0xFFFF;
-                            newLevel = fromLevel - (dampTable[toSid] & 0xFF);
-                            if (newLevel <= curLevel) {
-                                continue;
-                            }
-                            toEmpty = emptyShapeTable[toSid];
-                            toState = null;
-                        } else {
-                            toState = (kind == SEC_SINGLE_OTHER)
-                                    ? secSingle[wIdx]
-                                    : sections[wIdx].getBlockState(nlx, nly, nlz);
-                            final int damp = toState.getLightDampening();
-                            newLevel = fromLevel - (damp > 1 ? damp : 1);
-                            if (newLevel <= curLevel) {
-                                continue;
-                            }
-                            toEmpty = LightEngine.isEmptyShape(toState);
-                            toSid = -1;
+                    final short[] toFlat = sameSec ? fromSecFlat : secFlatIds[wIdx];
+                    final BlockState toState;
+                    final int toSid;
+                    if (toFlat != null) {
+                        toSid = toFlat[nOff] & 0xFFFF;
+                        newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+                        if (newLevel <= curLevel) {
+                            continue;
                         }
-                        if (!fromEmptyShape || !toEmpty) {
-                            if (!fromEmptyResolved) {
-                                fromEmptyResolved = true;
-                                fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromLsy - 1, worldSecCount, gx & 15, gy & 15, gz & 15);
-                                fromEmptyShape = LightEngine.isEmptyShape(fromState);
-                            }
-                            if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
-                                continue;
-                            }
+                        toEmpty = emptyShapeTable[toSid];
+                        toState = null;
+                    } else {
+                        toState = (kind == SEC_SINGLE_OTHER)
+                                ? secSingle[wIdx]
+                                : sections[wIdx].getBlockState(nlx, nly, nlz);
+                        final int damp = toState.getLightDampening();
+                        newLevel = fromLevel - (damp > 1 ? damp : 1);
+                        if (newLevel <= curLevel) {
+                            continue;
+                        }
+                        toEmpty = LightEngine.isEmptyShape(toState);
+                        toSid = -1;
+                    }
+                    if (!fromEmptyShape || !toEmpty) {
+                        if (!fromEmptyResolved) {
+                            fromEmptyResolved = true;
+                            fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromWorldSec, worldSecCount, fx, fy, fz);
+                            fromEmptyShape = LightEngine.isEmptyShape(fromState);
+                        }
+                        if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
+                            continue;
                         }
                     }
                 }
 
-                ws.getWritableBuf(toSlot)[(nly << 8) | (nlz << 4) | nlx] = (byte) newLevel;
+                (toBuf != null ? toBuf : ws.getWritableBuf(toSlot))[nOff] = (byte) newLevel;
                 if (newLevel > 1 && newLevel > dist) {
                     ws.enqueue(packEntry(nx, nz, ny, newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
                 }
@@ -886,22 +963,10 @@ public final class ParallelChunkLighter {
 
     private static boolean isEdgeOccludedFast(boolean fromEmpty, BlockState fromState, boolean toEmpty, BlockState toState, int toSid, BlockState[] byIdTable, int d) {
         final short[] faceMaskTable = FlatBlockStateIndex.faceOcclusionMaskTable();
-        final int fromMask;
-        if (fromEmpty) {
-            fromMask = 0;
-        } else {
-            int fSid = FlatBlockStateIndex.idOf(fromState);
-            fromMask = fSid >= 0 ? (faceMaskTable[fSid] & 0xFFFF) : -1;
-        }
-        final int toMask;
-        if (toEmpty) {
-            toMask = 0;
-        } else if (toSid >= 0) {
-            toMask = faceMaskTable[toSid] & 0xFFFF;
-        } else {
-            int tSid = FlatBlockStateIndex.idOf(toState);
-            toMask = tSid >= 0 ? (faceMaskTable[tSid] & 0xFFFF) : -1;
-        }
+        final int fSid = fromEmpty ? -1 : FlatBlockStateIndex.idOf(fromState);
+        final int fromMask = fromEmpty ? 0 : (fSid >= 0 ? (faceMaskTable[fSid] & 0xFFFF) : -1);
+        final int tSid = toEmpty ? -1 : (toSid >= 0 ? toSid : FlatBlockStateIndex.idOf(toState));
+        final int toMask = toEmpty ? 0 : (tSid >= 0 ? (faceMaskTable[tSid] & 0xFFFF) : -1);
         if (fromMask >= 0 && toMask >= 0) {
             final int dBit = 1 << d;
             final int oBit = 1 << (d ^ 1);
@@ -910,6 +975,20 @@ public final class ParallelChunkLighter {
             }
             if (((fromMask & dBit) == 0) || ((toMask & oBit) == 0)) {
                 return false;
+            }
+            // Both faces are partial non-empty, non-full shapes (e.g. adjacent SNOW layers / slabs / stairs):
+            // lock-free 4096-entry direct-mapped cache keyed by (fSid, tSid, d) eliminates Shapes.faceShapeOccludes!
+            if (fSid >= 0 && tSid >= 0) {
+                final long entryKey = (((long) fSid << 20) | ((long) tSid << 4) | d) + 1L;
+                final int slot = (int) (((entryKey ^ (entryKey >>> 17)) * 0x9E3779B97F4A7C15L) >>> 52);
+                final long cached = PAIR_OCCLUDE_CACHE[slot];
+                if ((cached & 0x3FFFFFFFFFFFFFFFL) == entryKey) {
+                    return (cached & (1L << 62)) != 0L;
+                }
+                final BlockState ts = toState != null ? toState : byIdTable[toSid];
+                final boolean occ = shapeOccludes(fromState, ts, DIRECTIONS[d]);
+                PAIR_OCCLUDE_CACHE[slot] = occ ? (entryKey | (1L << 62)) : entryKey;
+                return occ;
             }
         }
         final BlockState ts = toState != null ? toState : byIdTable[toSid];

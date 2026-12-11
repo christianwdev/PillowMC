@@ -1,12 +1,16 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6971ac60d..494b1688e 100644
+index 6971ac60d..d35be11b7 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -12,14 +12,175 @@ import net.minecraft.world.level.material.FluidState;
+@@ -12,14 +12,196 @@ import net.minecraft.world.level.material.FluidState;
  public class LevelChunkSection {
  
      public static final int BIOME_CONTAINER_BITS = 2;
-+    private static final int FLAT_POOL_MAX = 4096;
++    // PillowMC: thread-local fast ring (64) + shared overflow pool (8192) eliminates borrowFlat allocs & ConcurrentLinkedQueue contention
++    private static final int FLAT_POOL_MAX = 8192;
++    private static final int LOCAL_FLAT_CAP = 64;
++    private static final ThreadLocal<short[][]> LOCAL_FLAT_BUF = ThreadLocal.withInitial(() -> new short[LOCAL_FLAT_CAP][]);
++    private static final ThreadLocal<int[]> LOCAL_FLAT_CNT = ThreadLocal.withInitial(() -> new int[1]);
 +    private static final java.util.concurrent.ConcurrentLinkedQueue<short[]> FLAT_POOL = new java.util.concurrent.ConcurrentLinkedQueue<>();
 +    private static final java.util.concurrent.atomic.AtomicInteger FLAT_POOL_SIZE = new java.util.concurrent.atomic.AtomicInteger();
 +    private static final Predicate<BlockState> EMISSIVE_PREDICATE = (state) -> state.getLightEmission() != 0;
@@ -26,17 +30,34 @@ index 6971ac60d..494b1688e 100644
 +    private volatile short @org.jspecify.annotations.Nullable [] cachedEmissiveOffsets;
 +
 +    private static short[] borrowFlat(short fillId) {
-+        short[] arr = FLAT_POOL.poll();
-+        if (arr != null) {
-+            FLAT_POOL_SIZE.decrementAndGet();
++        int[] cnt = LOCAL_FLAT_CNT.get();
++        int c = cnt[0];
++        short[] arr;
++        if (c > 0) {
++            short[][] loc = LOCAL_FLAT_BUF.get();
++            arr = loc[--c];
++            loc[c] = null;
++            cnt[0] = c;
 +        } else {
-+            arr = new short[4096];
++            arr = FLAT_POOL.poll();
++            if (arr != null) {
++                FLAT_POOL_SIZE.decrementAndGet();
++            } else {
++                arr = new short[4096];
++            }
 +        }
 +        java.util.Arrays.fill(arr, fillId);
 +        return arr;
 +    }
 +
 +    private static void returnFlat(short[] arr) {
++        int[] cnt = LOCAL_FLAT_CNT.get();
++        int c = cnt[0];
++        if (c < LOCAL_FLAT_CAP) {
++            LOCAL_FLAT_BUF.get()[c] = arr;
++            cnt[0] = c + 1;
++            return;
++        }
 +        if (FLAT_POOL_SIZE.get() < FLAT_POOL_MAX) {
 +            FLAT_POOL_SIZE.incrementAndGet();
 +            FLAT_POOL.offer(arr);
@@ -178,7 +199,7 @@ index 6971ac60d..494b1688e 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -40,11 +201,56 @@ public class LevelChunkSection {
+@@ -40,11 +222,56 @@ public class LevelChunkSection {
      }
  
      public BlockState getBlockState(int sectionX, int sectionY, int sectionZ) {
@@ -236,7 +257,7 @@ index 6971ac60d..494b1688e 100644
      }
  
      public void acquire() {
-@@ -60,12 +266,57 @@ public class LevelChunkSection {
+@@ -60,12 +287,57 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
@@ -298,7 +319,7 @@ index 6971ac60d..494b1688e 100644
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +354,116 @@ public class LevelChunkSection {
+@@ -103,6 +375,116 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -415,7 +436,7 @@ index 6971ac60d..494b1688e 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,6 +485,9 @@ public class LevelChunkSection {
+@@ -124,6 +506,9 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
@@ -425,7 +446,7 @@ index 6971ac60d..494b1688e 100644
          class InnerBlockCounter implements PalettedContainer.CountConsumer<BlockState> {
  
              public int nonEmptyBlockCount;
-@@ -166,6 +530,9 @@ public class LevelChunkSection {
+@@ -166,6 +551,9 @@ public class LevelChunkSection {
      }
  
      public PalettedContainer<BlockState> getStates() {
@@ -435,7 +456,7 @@ index 6971ac60d..494b1688e 100644
          return this.states;
      }
  
-@@ -174,6 +541,13 @@ public class LevelChunkSection {
+@@ -174,6 +562,13 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
@@ -449,7 +470,7 @@ index 6971ac60d..494b1688e 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -191,6 +565,9 @@ public class LevelChunkSection {
+@@ -191,6 +586,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -459,7 +480,7 @@ index 6971ac60d..494b1688e 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -198,10 +575,28 @@ public class LevelChunkSection {
+@@ -198,10 +596,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {
@@ -488,7 +509,7 @@ index 6971ac60d..494b1688e 100644
          return this.states.maybeHas(predicate);
      }
  
-@@ -217,7 +612,6 @@ public class LevelChunkSection {
+@@ -217,7 +633,6 @@ public class LevelChunkSection {
  
      public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
          PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();

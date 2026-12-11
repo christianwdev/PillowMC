@@ -1,0 +1,38 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlockTagPredicate.java b/src/main/java/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlockTagPredicate.java
+index 89eed00..e42bf80 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlockTagPredicate.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/blockpredicates/MatchingBlockTagPredicate.java
+@@ -16,6 +16,9 @@ public class MatchingBlockTagPredicate extends StateTestingPredicate {
+         })).apply(instance, MatchingBlockTagPredicate::new);
+     });
+     private final TagKey<Block> tag;
++    // PillowMC: reload-safe 128-entry lock-free sid cache eliminates ImmutableCollections$SetN.probe in feature placement
++    private final int[] sidCache = new int[128];
++    private volatile int cachedTagEpoch;
+ 
+     protected MatchingBlockTagPredicate(Vec3i offset, TagKey<Block> tag) {
+         super(offset);
+@@ -24,6 +27,23 @@ public class MatchingBlockTagPredicate extends StateTestingPredicate {
+ 
+     @Override
+     protected boolean test(BlockState state) {
++        int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(state);
++        if (sid >= 0) {
++            int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++            if (epoch != this.cachedTagEpoch) {
++                java.util.Arrays.fill(this.sidCache, 0);
++                this.cachedTagEpoch = epoch;
++            }
++            int slot = sid & 127;
++            int entry = this.sidCache[slot];
++            int expectedKey = (sid + 1) << 1;
++            if ((entry & ~1) == expectedKey) {
++                return (entry & 1) != 0;
++            }
++            boolean match = state.is(this.tag);
++            this.sidCache[slot] = expectedKey | (match ? 1 : 0);
++            return match;
++        }
+         return state.is(this.tag);
+     }
+ 

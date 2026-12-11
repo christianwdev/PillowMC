@@ -1,0 +1,339 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
+index ae8b0f5..3db9294 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
+@@ -3,9 +3,7 @@ package net.minecraft.world.level.levelgen;
+ import com.mojang.logging.LogUtils;
+ import com.mojang.serialization.Codec;
+ import io.netty.buffer.ByteBuf;
+-import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+ import java.util.EnumSet;
+-import java.util.List;
+ import java.util.Set;
+ import java.util.function.IntFunction;
+ import java.util.function.Predicate;
+@@ -21,6 +19,7 @@ import net.minecraft.util.StringRepresentable;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
+ import org.slf4j.Logger;
+ 
+ public class Heightmap {
+@@ -32,59 +31,177 @@ public class Heightmap {
+     private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = (blockstate) -> {
+         return blockstate.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
+     };
++    // PillowMC: reload-safe 65536-entry heightmap opacity bitmask eliminates virtual Predicate + TagKey SetN.probe in Heightmap.update & primeHeightmaps
++    // Bit 0: populated, Bit 1: NOT_AIR, Bit 2: OCEAN_FLOOR, Bit 3: MOTION_BLOCKING, Bit 4: MOTION_BLOCKING_NO_LEAVES
++    private static final byte[] HM_FLAGS = new byte[65536];
++    private static volatile int HM_TAG_EPOCH;
++
++    private static byte getHeightmapFlags(int sid, BlockState state) {
++        int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++        if (epoch != HM_TAG_EPOCH) {
++            synchronized (HM_FLAGS) {
++                if (epoch != HM_TAG_EPOCH) {
++                    java.util.Arrays.fill(HM_FLAGS, (byte) 0);
++                    HM_TAG_EPOCH = epoch;
++                }
++            }
++        }
++        byte f = HM_FLAGS[sid];
++        if (f != 0) {
++            return f;
++        }
++        BlockState bs = state != null ? state : net.minecraft.world.level.chunk.FlatBlockStateIndex.byId(sid);
++        int bits = 1;
++        if (!bs.isAir()) bits |= 2;
++        boolean blocksMotion = bs.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
++        boolean hasFluid = !bs.getFluidState().isEmpty();
++        if (blocksMotion) bits |= 4;
++        if (blocksMotion || hasFluid) bits |= 8;
++        if (hasFluid || bs.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP_NO_LEAVES)) bits |= 16;
++        f = (byte) bits;
++        HM_FLAGS[sid] = f;
++        return f;
++    }
++
++    private static int bitForType(Heightmap.Types type) {
++        return switch (type) {
++            case WORLD_SURFACE_WG, WORLD_SURFACE -> 2;
++            case OCEAN_FLOOR_WG, OCEAN_FLOOR -> 4;
++            case MOTION_BLOCKING -> 8;
++            case MOTION_BLOCKING_NO_LEAVES -> 16;
++        };
++    }
++
+     private final BitStorage data;
++    private final short[] heights = new short[256];
++    private final int minY;
++    private boolean dirty;
+     private final Predicate<BlockState> isOpaque;
++    private final int opaqueFlagBit;
+     private final ChunkAccess chunk;
+ 
+     public Heightmap(ChunkAccess chunk, Heightmap.Types heightmapType) {
+         this.isOpaque = heightmapType.isOpaque();
++        this.opaqueFlagBit = bitForType(heightmapType);
+         this.chunk = chunk;
++        this.minY = chunk.getMinY();
+         int i = Mth.ceillog2(chunk.getHeight() + 1);
+ 
+         this.data = new SimpleBitStorage(i, 256);
+     }
+ 
+-    public static void primeHeightmaps(ChunkAccess chunk, Set<Heightmap.Types> types) {
+-        if (!types.isEmpty()) {
+-            int i = types.size();
+-            List<Heightmap> list = new ObjectArrayList(i);
+-
+-            for (Heightmap.Types heightmap_types : types) {
+-                list.add(chunk.getOrCreateHeightmapUnprimed(heightmap_types));
+-            }
+-
+-            List<Heightmap> list1 = new ObjectArrayList(i);
+-            int j = chunk.getHighestSectionPosition() + 16;
+-            BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+-
+-            for (int k = 0; k < 16; ++k) {
+-                for (int l = 0; l < 16; ++l) {
+-                    list1.clear();
+-                    list1.addAll(list);
++    private boolean testOpaqueFast(BlockState state) {
++        int bit = this.opaqueFlagBit;
++        if (bit == 2) {
++            return !state.isAir();
++        }
++        int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(state);
++        if (sid >= 0) {
++            return (getHeightmapFlags(sid, state) & bit) != 0;
++        }
++        return this.isOpaque.test(state);
++    }
+ 
+-                    for (int i1 = j - 1; i1 >= chunk.getMinY(); --i1) {
+-                        blockpos_mutableblockpos.set(k, i1, l);
+-                        BlockState blockstate = chunk.getBlockState(blockpos_mutableblockpos);
++    private boolean testOpaqueSid(int sid) {
++        int bit = this.opaqueFlagBit;
++        if (bit == 2) {
++            return sid != 0 && !net.minecraft.world.level.chunk.FlatBlockStateIndex.airTable()[sid];
++        }
++        return (getHeightmapFlags(sid, null) & bit) != 0;
++    }
+ 
+-                        if (!blockstate.is(Blocks.AIR)) {
+-                            for (int j1 = 0; j1 < ((List) list1).size(); ++j1) {
+-                                Heightmap heightmap = (Heightmap) list1.get(j1);
++    public static void primeHeightmaps(ChunkAccess chunk, Set<Heightmap.Types> types) {
++        if (types.isEmpty()) {
++            return;
++        }
++        // PillowMC: direct section-skipping single-pass priming (zero MutableBlockPos, skips all empty air sections + flatIds O(1) bitmask!)
++        final int count = types.size();
++        final Heightmap[] allMaps = new Heightmap[count];
++        final int[] allBits = new int[count];
++        int idx = 0;
++        for (Heightmap.Types type : types) {
++            Heightmap hm = chunk.getOrCreateHeightmapUnprimed(type);
++            allMaps[idx] = hm;
++            allBits[idx] = hm.opaqueFlagBit;
++            ++idx;
++        }
+ 
+-                                if (heightmap.isOpaque.test(blockstate)) {
+-                                    heightmap.setHeight(k, l, i1 + 1);
+-                                    list1.remove(j1);
+-                                    --j1;
++        final LevelChunkSection[] sections = chunk.getSections();
++        int topSecIdx = chunk.getHighestFilledSectionIndex();
++        if (topSecIdx < 0) {
++            return;
++        }
++        final int minSecY = chunk.getMinSectionY();
++        final BlockState air = Blocks.AIR.defaultBlockState();
++        final int fullMask = (1 << count) - 1;
++
++        for (int x = 0; x < 16; ++x) {
++            for (int z = 0; z < 16; ++z) {
++                int xzOff = (z << 4) | x;
++                int remainingMask = fullMask;
++                for (int secIdx = topSecIdx; secIdx >= 0 && remainingMask != 0; --secIdx) {
++                    LevelChunkSection section = sections[secIdx];
++                    if (section.hasOnlyAir()) {
++                        continue;
++                    }
++                    int baseY = (minSecY + secIdx) << 4;
++                    short[] flat = section.getFlatIdsOrNull();
++                    if (flat != null) {
++                        for (int ly = 15; ly >= 0; --ly) {
++                            int sid = flat[(ly << 8) | xzOff] & 0xFFFF;
++                            if (sid != 0) {
++                                int flags = getHeightmapFlags(sid, null);
++                                int mask = remainingMask;
++                                for (int m = 0; m < count; ++m) {
++                                    int bit = 1 << m;
++                                    if ((mask & bit) != 0 && (flags & allBits[m]) != 0) {
++                                        allMaps[m].setHeight(x, z, baseY + ly + 1);
++                                        remainingMask &= ~bit;
++                                    }
++                                }
++                                if (remainingMask == 0) {
++                                    break;
+                                 }
+                             }
+-
+-                            if (list1.isEmpty()) {
++                        }
++                        continue;
++                    }
++                    BlockState single = section.getSingleBlockState();
++                    if (single != null) {
++                        if (single != air && !single.is(Blocks.AIR)) {
++                            int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(single);
++                            int flags = sid >= 0 ? getHeightmapFlags(sid, single) : -1;
++                            int mask = remainingMask;
++                            for (int m = 0; m < count; ++m) {
++                                int bit = 1 << m;
++                                if ((mask & bit) != 0 && (flags >= 0 ? (flags & allBits[m]) != 0 : allMaps[m].isOpaque.test(single))) {
++                                    allMaps[m].setHeight(x, z, baseY + 16);
++                                    remainingMask &= ~bit;
++                                }
++                            }
++                        }
++                        continue;
++                    }
++                    for (int ly = 15; ly >= 0; --ly) {
++                        BlockState state = section.getBlockState(x, ly, z);
++                        if (state != air && !state.is(Blocks.AIR)) {
++                            int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(state);
++                            int flags = sid >= 0 ? getHeightmapFlags(sid, state) : -1;
++                            int mask = remainingMask;
++                            for (int m = 0; m < count; ++m) {
++                                int bit = 1 << m;
++                                if ((mask & bit) != 0 && (flags >= 0 ? (flags & allBits[m]) != 0 : allMaps[m].isOpaque.test(state))) {
++                                    allMaps[m].setHeight(x, z, baseY + ly + 1);
++                                    remainingMask &= ~bit;
++                                }
++                            }
++                            if (remainingMask == 0) {
+                                 break;
+                             }
+                         }
+                     }
+                 }
+             }
+-
+         }
+     }
+ 
+@@ -94,23 +211,60 @@ public class Heightmap {
+         if (localY <= l - 2) {
+             return false;
+         } else {
+-            if (this.isOpaque.test(state)) {
++            if (this.testOpaqueFast(state)) {
+                 if (localY >= l) {
+                     this.setHeight(localX, localZ, localY + 1);
+                     return true;
+                 }
+             } else if (l - 1 == localY) {
+-                BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+-
+-                for (int i1 = localY - 1; i1 >= this.chunk.getMinY(); --i1) {
+-                    blockpos_mutableblockpos.set(localX, i1, localZ);
+-                    if (this.isOpaque.test(this.chunk.getBlockState(blockpos_mutableblockpos))) {
+-                        this.setHeight(localX, localZ, i1 + 1);
+-                        return true;
++                final LevelChunkSection[] sections = this.chunk.getSections();
++                final int minSecY = this.chunk.getMinSectionY();
++                final int worldMinY = this.chunk.getMinY();
++                final int xzOff = (localZ << 4) | localX;
++                for (int y = localY - 1; y >= worldMinY; ) {
++                    int secIdx = (y >> 4) - minSecY;
++                    if (secIdx < 0 || secIdx >= sections.length) {
++                        --y;
++                        continue;
+                     }
++                    LevelChunkSection sec = sections[secIdx];
++                    if (sec.hasOnlyAir()) {
++                        y = ((minSecY + secIdx) << 4) - 1;
++                        continue;
++                    }
++                    int lyStart = y & 15;
++                    int secBaseY = (minSecY + secIdx) << 4;
++                    short[] flat = sec.getFlatIdsOrNull();
++                    if (flat != null) {
++                        for (int ly = lyStart; ly >= 0; --ly) {
++                            int sid = flat[(ly << 8) | xzOff] & 0xFFFF;
++                            if (sid != 0 && this.testOpaqueSid(sid)) {
++                                this.setHeight(localX, localZ, secBaseY + ly + 1);
++                                return true;
++                            }
++                        }
++                        y = secBaseY - 1;
++                        continue;
++                    }
++                    BlockState single = sec.getSingleBlockState();
++                    if (single != null) {
++                        if (this.testOpaqueFast(single)) {
++                            this.setHeight(localX, localZ, y + 1);
++                            return true;
++                        }
++                        y = secBaseY - 1;
++                        continue;
++                    }
++                    for (int ly = lyStart; ly >= 0; --ly) {
++                        if (this.testOpaqueFast(sec.getBlockState(localX, ly, localZ))) {
++                            this.setHeight(localX, localZ, secBaseY + ly + 1);
++                            return true;
++                        }
++                    }
++                    y = secBaseY - 1;
+                 }
+ 
+-                this.setHeight(localX, localZ, this.chunk.getMinY());
++                this.setHeight(localX, localZ, worldMinY);
+                 return true;
+             }
+ 
+@@ -127,11 +281,12 @@ public class Heightmap {
+     }
+ 
+     private int getFirstAvailable(int index) {
+-        return this.data.get(index) + this.chunk.getMinY();
++        return this.heights[index] + this.minY;
+     }
+ 
+     private void setHeight(int x, int z, int height) {
+-        this.data.set(getIndex(x, z), height - this.chunk.getMinY());
++        this.heights[getIndex(x, z)] = (short) (height - this.minY);
++        this.dirty = true;
+     }
+ 
+     public void setRawData(ChunkAccess chunk, Heightmap.Types type, long[] data) {
+@@ -139,6 +294,10 @@ public class Heightmap {
+ 
+         if (along1.length == data.length) {
+             System.arraycopy(data, 0, along1, 0, data.length);
++            for (int i = 0; i < 256; ++i) {
++                this.heights[i] = (short) this.data.get(i);
++            }
++            this.dirty = false;
+         } else {
+             Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), along1.length, data.length});
+             primeHeightmaps(chunk, EnumSet.of(type));
+@@ -146,6 +305,12 @@ public class Heightmap {
+     }
+ 
+     public long[] getRawData() {
++        if (this.dirty) {
++            for (int i = 0; i < 256; ++i) {
++                this.data.set(i, this.heights[i] & 0xFFFF);
++            }
++            this.dirty = false;
++        }
+         return this.data.getRaw();
+     }
+ 

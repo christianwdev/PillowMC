@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java
+index 5cacc30..152e33d 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java
+@@ -14,13 +14,48 @@ public class TagMatchTest extends RuleTest {
+         return tagmatchtest.tag;
+     });
+     private final TagKey<Block> tag;
++    private volatile int cachedTagEpoch;
++    private volatile Block[] cachedBlocks;
+ 
+     public TagMatchTest(TagKey<Block> tag) {
+         this.tag = tag;
+     }
+ 
++    @Override
++    public boolean isStateAndYDeterministic() {
++        return true;
++    }
++
+     @Override
+     public boolean test(BlockState blockState, BlockPos pos, RandomSource random) {
++        // PillowMC: small reload-safe Block[] identity scan eliminates ImmutableCollections$SetN.probe in OreFeature
++        int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++        Block[] arr = this.cachedTagEpoch == epoch ? this.cachedBlocks : null;
++        if (arr == null) {
++            var opt = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(this.tag);
++            if (opt.isPresent()) {
++                var named = opt.get();
++                int sz = named.size();
++                if (sz > 0 && sz <= 8) {
++                    Block[] built = new Block[sz];
++                    for (int i = 0; i < sz; ++i) {
++                        built[i] = named.get(i).value();
++                    }
++                    this.cachedBlocks = built;
++                    this.cachedTagEpoch = epoch;
++                    arr = built;
++                }
++            }
++        }
++        if (arr != null) {
++            Block b = blockState.getBlock();
++            for (int i = 0, len = arr.length; i < len; ++i) {
++                if (arr[i] == b) {
++                    return true;
++                }
++            }
++            return false;
++        }
+         return blockState.is(this.tag);
+     }
+ 

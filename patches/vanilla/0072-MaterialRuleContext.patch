@@ -1,0 +1,463 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+index 51cf799..db91734 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
+@@ -1,6 +1,8 @@
+ package net.minecraft.world.level.levelgen.material;
+ 
++import java.util.ArrayList;
+ import java.util.IdentityHashMap;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
+@@ -18,16 +20,29 @@ import net.minecraft.world.level.levelgen.RandomState;
+ import net.minecraft.world.level.levelgen.VerticalAnchor;
+ import net.minecraft.world.level.levelgen.WorldGenerationContext;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
++import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+ import net.minecraft.world.level.levelgen.densityfunction.DensitySamplerSet;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
++import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
+ import net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator;
+ import net.minecraft.world.level.levelgen.synth.Noise;
+ import net.minecraft.world.level.levelgen.synth.NormalNoise;
+ import org.jspecify.annotations.Nullable;
+ 
+-public final class MaterialRuleContext {
++public final class MaterialRuleContext implements AutoCloseable {
++
++    private static final class VoronoiCache {
++        final int[] stamps = new int[256];
++        final long[] keys = new long[256];
++        @SuppressWarnings("unchecked")
++        final Holder<Biome>[] vals = new Holder[256];
++        int stamp;
++        boolean inUse;
++    }
++
++    private static final ThreadLocal<VoronoiCache> VORONOI_CACHE = ThreadLocal.withInitial(VoronoiCache::new);
+ 
+     private static final int HOW_FAR_BELOW_PRELIMINARY_SURFACE_LEVEL_TO_BUILD_SURFACE = 8;
+     private final MaterialSystem system;
+@@ -35,8 +50,18 @@ public final class MaterialRuleContext {
+     private final DensityVolume expectedVolume;
+     private final DensitySamplerSet densitySamplers;
+     private final Function<BlockPos, Holder<Biome>> biomeGetter;
++    private final net.minecraft.world.level.biome.@Nullable BiomeManager biomeManager;
++    private final @Nullable VoronoiCache voronoiCache;
++    private final int voronoiStamp;
++    private int cachedVoronoiX = Integer.MIN_VALUE;
++    private int cachedVoronoiY = Integer.MIN_VALUE;
++    private int cachedVoronoiZ = Integer.MIN_VALUE;
++    private @Nullable Holder<Biome> cachedVoronoiBiome;
+     private final WorldGenerationContext context;
+     private final @Nullable Set<Holder<Biome>> possibleBiomes;
++    private final @Nullable Holder<Biome> singleBiome;
++    private final @Nullable DensityBufferPool bufferPool;
++    private @Nullable List<ScopedDensityBuffer> pooledBuffers;
+     private final DensityVolume preliminarySurfaceVolume;
+     private @Nullable DensityBuffer preliminarySurfaceBuffer;
+     private final Map<ResourceKey<NormalNoise>, DoubleSupplier> noiseSamplers2d = new IdentityHashMap();
+@@ -58,8 +83,19 @@ public final class MaterialRuleContext {
+     private int waterHeight;
+     private int stoneDepthBelow;
+     private int stoneDepthAbove;
++    private net.minecraft.world.level.chunk.LevelChunkSection @Nullable [] colSections;
++    private int colMinSecY;
++    private int colSecCount;
++    private int colLx;
++    private int colLz;
++    private int colWorldMinY;
++    private int stoneDepthBelowBase = Integer.MAX_VALUE;
+ 
+     MaterialRuleContext(MaterialSystem system, RandomState randomState, DensityVolume expectedVolume, DensitySamplerSet densitySamplers, Function<BlockPos, Holder<Biome>> biomeGetter, WorldGenerationContext context, @Nullable Set<Holder<Biome>> possibleBiomes) {
++        this(system, randomState, expectedVolume, densitySamplers, biomeGetter, null, context, possibleBiomes, null);
++    }
++
++    MaterialRuleContext(MaterialSystem system, RandomState randomState, DensityVolume expectedVolume, DensitySamplerSet densitySamplers, Function<BlockPos, Holder<Biome>> biomeGetter, net.minecraft.world.level.biome.@Nullable BiomeManager biomeManager, WorldGenerationContext context, @Nullable Set<Holder<Biome>> possibleBiomes, @Nullable DensityBufferPool bufferPool) {
+         this.lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
+         this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
+         this.lastUpdateY = -9223372036854775807L;
+@@ -69,11 +105,66 @@ public final class MaterialRuleContext {
+         this.expectedVolume = expectedVolume;
+         this.densitySamplers = densitySamplers;
+         this.biomeGetter = biomeGetter;
++        this.biomeManager = biomeManager;
+         this.context = context;
+         this.possibleBiomes = possibleBiomes;
++        this.singleBiome = (possibleBiomes != null && possibleBiomes.size() == 1) ? possibleBiomes.iterator().next() : null;
++        if (this.singleBiome == null && biomeManager != null) {
++            VoronoiCache vc = VORONOI_CACHE.get();
++            if (!vc.inUse) {
++                vc.inUse = true;
++                int st = ++vc.stamp;
++                if (st == 0) {
++                    java.util.Arrays.fill(vc.stamps, 0);
++                    st = ++vc.stamp;
++                }
++                this.voronoiCache = vc;
++                this.voronoiStamp = st;
++            } else {
++                this.voronoiCache = null;
++                this.voronoiStamp = 0;
++            }
++        } else {
++            this.voronoiCache = null;
++            this.voronoiStamp = 0;
++        }
++        this.bufferPool = bufferPool;
+         this.preliminarySurfaceVolume = new DensityVolume(expectedVolume.sizeX(), 1, expectedVolume.sizeZ(), expectedVolume.minBlockX(), 0, expectedVolume.minBlockZ());
+     }
+ 
++    public DensityBuffer acquireBuffer(int size) {
++        if (this.bufferPool != null) {
++            ScopedDensityBuffer buf = this.bufferPool.acquire(size);
++            if (this.pooledBuffers == null) {
++                this.pooledBuffers = new ArrayList<>(4);
++            }
++            this.pooledBuffers.add(buf);
++            return buf;
++        }
++        return DensityBuffer.createUnpooled(size);
++    }
++
++    @Override
++    public void close() {
++        if (this.voronoiCache != null) {
++            this.voronoiCache.inUse = false;
++        }
++        if (this.pooledBuffers != null) {
++            for (int i = this.pooledBuffers.size() - 1; i >= 0; --i) {
++                this.pooledBuffers.get(i).close();
++            }
++            this.pooledBuffers.clear();
++        }
++    }
++
++    public DensityVolume expectedVolume() {
++        return this.expectedVolume;
++    }
++
++    public DensitySampler.Bound getSampler(DensityFunction function) {
++        return this.densitySamplers.get(function);
++    }
++
+     void updateXZ(int blockX, int blockZ, int surfaceGradientX, int surfaceGradientZ) {
+         ++this.lastUpdateXZ;
+         ++this.lastUpdateY;
+@@ -84,6 +175,56 @@ public final class MaterialRuleContext {
+         this.surfaceDepth = this.system.getSurfaceDepth(blockX, blockZ);
+     }
+ 
++    void updateXZPrecomputed(int blockX, int blockZ, int surfaceGradientX, int surfaceGradientZ, int surfaceDepth, int minSurfaceLevel) {
++        ++this.lastUpdateXZ;
++        ++this.lastUpdateY;
++        this.blockX = blockX;
++        this.blockZ = blockZ;
++        this.surfaceGradientX = surfaceGradientX;
++        this.surfaceGradientZ = surfaceGradientZ;
++        this.surfaceDepth = surfaceDepth;
++        this.minSurfaceLevel = minSurfaceLevel;
++        this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ;
++    }
++
++    int precomputeColumnMinSurfaces(int chunkMinX, int chunkMinZ, int[] outSurfaceDepth, int[] outMinSurf) {
++        if (this.preliminarySurfaceBuffer == null) {
++            this.preliminarySurfaceBuffer = this.acquireBuffer(this.preliminarySurfaceVolume.size());
++            this.densitySamplers.get(this.system.preliminarySurfaceFunction()).sampleVolume(this.preliminarySurfaceBuffer, this.preliminarySurfaceVolume);
++        }
++        final float[] prelim = this.preliminarySurfaceBuffer.rawValues();
++        final boolean batchSurf = this.preliminarySurfaceVolume.sizeX() == 16 && this.preliminarySurfaceVolume.sizeZ() == 16
++                && this.preliminarySurfaceVolume.minBlockX() == chunkMinX && this.preliminarySurfaceVolume.minBlockZ() == chunkMinZ
++                && this.preliminarySurfaceVolume.stepBlockX() == 1 && this.preliminarySurfaceVolume.stepBlockZ() == 1;
++        float[] surfNoise = null;
++        if (batchSurf) {
++            DensityBuffer surfBuf = this.acquireBuffer(this.preliminarySurfaceVolume.size());
++            this.system.fillSurfaceNoiseChunk(surfBuf, this.preliminarySurfaceVolume);
++            surfNoise = surfBuf.rawValues();
++        }
++        int minAll = Integer.MAX_VALUE;
++        for (int k1 = 0; k1 < 16; ++k1) {
++            int wx = chunkMinX + k1;
++            int xBase = k1 << 4;
++            for (int l1 = 0; l1 < 16; ++l1) {
++                int wz = chunkMinZ + l1;
++                int col = xBase | l1;
++                int idx = batchSurf ? (k1 + (l1 << 4)) : this.preliminarySurfaceVolume.indexOfBlock(wx, 0, wz);
++                int sd = batchSurf
++                        ? this.system.computeSurfaceDepthFromNoise(wx, wz, (double) surfNoise[idx])
++                        : this.system.getSurfaceDepth(wx, wz);
++                float f = idx != -1 ? prelim[idx] : this.densitySamplers.sampleValue(this.system.preliminarySurfaceFunction(), wx, 0, wz);
++                int ms = Mth.floor(f) + sd - 8;
++                outSurfaceDepth[col] = sd;
++                outMinSurf[col] = ms;
++                if (ms < minAll) {
++                    minAll = ms;
++                }
++            }
++        }
++        return minAll;
++    }
++
+     void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight, int blockY) {
+         ++this.lastUpdateY;
+         this.biome = null;
+@@ -93,6 +234,77 @@ public final class MaterialRuleContext {
+         this.stoneDepthAbove = stoneDepthAbove;
+     }
+ 
++    void attachSurfaceColumn(net.minecraft.world.level.chunk.LevelChunkSection[] sections, int minSecY, int secCount, int lx, int lz, int worldMinY) {
++        this.colSections = sections;
++        this.colMinSecY = minSecY;
++        this.colSecCount = secCount;
++        this.colLx = lx;
++        this.colLz = lz;
++        this.colWorldMinY = worldMinY;
++        this.stoneDepthBelowBase = Integer.MAX_VALUE;
++    }
++
++    void resetStoneDepthBelow() {
++        this.stoneDepthBelowBase = Integer.MAX_VALUE;
++    }
++
++    void updateYLazy(int stoneDepthAbove, int waterHeight, int blockY) {
++        ++this.lastUpdateY;
++        this.biome = null;
++        this.blockY = blockY;
++        this.waterHeight = waterHeight;
++        this.stoneDepthAbove = stoneDepthAbove;
++    }
++
++    public boolean isStoneDepthBelowAtMost(int limit) {
++        if (this.colSections == null) {
++            return this.stoneDepthBelow <= limit;
++        }
++        if (limit <= 0) {
++            return false;
++        }
++        final int y = this.blockY;
++        if (this.stoneDepthBelowBase < y) {
++            return (y - this.stoneDepthBelowBase + 1) <= limit;
++        }
++        final net.minecraft.world.level.chunk.LevelChunkSection[] secs = this.colSections;
++        final int minSecY = this.colMinSecY;
++        final int secCount = this.colSecCount;
++        final int lx = this.colLx;
++        final int lz = this.colLz;
++        final int stopY = Math.max(this.colWorldMinY - 1, y - limit);
++        for (int ly = y - 1; ly >= stopY; --ly) {
++            int sIdx = (ly >> 4) - minSecY;
++            if (sIdx < 0 || sIdx >= secCount) {
++                this.stoneDepthBelowBase = ly + 1;
++                return true;
++            }
++            net.minecraft.world.level.chunk.LevelChunkSection sec = secs[sIdx];
++            if (sec.hasOnlyAir()) {
++                this.stoneDepthBelowBase = ly + 1;
++                return true;
++            }
++            BlockState single = sec.getSingleBlockState();
++            if (single != null) {
++                if (!single.isAir() && single.getFluidState().isEmpty()) {
++                    int secBot = (sIdx + minSecY) << 4;
++                    if (secBot < ly) {
++                        ly = Math.max(secBot, stopY);
++                    }
++                    continue;
++                }
++                this.stoneDepthBelowBase = ly + 1;
++                return true;
++            }
++            BlockState bs = sec.getBlockState(lx, ly & 15, lz);
++            if (bs.isAir() || !bs.getFluidState().isEmpty()) {
++                this.stoneDepthBelowBase = ly + 1;
++                return true;
++            }
++        }
++        return false;
++    }
++
+     public double getSurfaceSecondary() {
+         if (this.lastSurfaceDepth2Update != this.lastUpdateXZ) {
+             this.lastSurfaceDepth2Update = this.lastUpdateXZ;
+@@ -103,8 +315,41 @@ public final class MaterialRuleContext {
+     }
+ 
+     public Holder<Biome> getBiome() {
++        if (this.singleBiome != null) {
++            return this.singleBiome;
++        }
+         if (this.biome == null) {
+-            this.biome = (Holder) this.biomeGetter.apply(this.pos.set(this.blockX, this.blockY, this.blockZ));
++            net.minecraft.world.level.biome.BiomeManager bm = this.biomeManager;
++            if (bm != null) {
++                int k1 = (this.blockX - 2) >> 2;
++                int l1 = (this.blockY - 2) >> 2;
++                int i2 = (this.blockZ - 2) >> 2;
++                Holder<Biome> uniform;
++                VoronoiCache vc = this.voronoiCache;
++                if (vc != null) {
++                    int slot = ((k1 & 3) << 6) | ((i2 & 3) << 4) | (l1 & 15);
++                    long key = (((long) (k1 & 0x3FFFFFF)) << 38) | (((long) (i2 & 0x3FFFFFF)) << 12) | ((long) (l1 & 0xFFF));
++                    if (vc.stamps[slot] == this.voronoiStamp && vc.keys[slot] == key) {
++                        uniform = vc.vals[slot];
++                    } else {
++                        uniform = bm.getUniformVoronoiCellBiome(k1, l1, i2);
++                        vc.stamps[slot] = this.voronoiStamp;
++                        vc.keys[slot] = key;
++                        vc.vals[slot] = uniform;
++                    }
++                } else {
++                    if (k1 != this.cachedVoronoiX || l1 != this.cachedVoronoiY || i2 != this.cachedVoronoiZ) {
++                        this.cachedVoronoiX = k1;
++                        this.cachedVoronoiY = l1;
++                        this.cachedVoronoiZ = i2;
++                        this.cachedVoronoiBiome = bm.getUniformVoronoiCellBiome(k1, l1, i2);
++                    }
++                    uniform = this.cachedVoronoiBiome;
++                }
++                this.biome = uniform != null ? uniform : bm.getBiome(this.blockX, this.blockY, this.blockZ);
++            } else {
++                this.biome = (Holder) this.biomeGetter.apply(this.pos.set(this.blockX, this.blockY, this.blockZ));
++            }
+         }
+ 
+         return this.biome;
+@@ -122,7 +367,7 @@ public final class MaterialRuleContext {
+ 
+             if (i != -1) {
+                 if (this.preliminarySurfaceBuffer == null) {
+-                    this.preliminarySurfaceBuffer = DensityBuffer.createUnpooled(this.preliminarySurfaceVolume.size());
++                    this.preliminarySurfaceBuffer = this.acquireBuffer(this.preliminarySurfaceVolume.size());
+                     this.densitySamplers.get(this.system.preliminarySurfaceFunction()).sampleVolume(this.preliminarySurfaceBuffer, this.preliminarySurfaceVolume);
+                 }
+ 
+@@ -195,9 +440,28 @@ public final class MaterialRuleContext {
+         DensitySampler.Bound densitysampler_bound = this.densitySamplers.get(function);
+ 
+         if (prefill) {
+-            DensityBuffer densitybuffer = DensityBuffer.createUnpooled(this.expectedVolume.size());
++            DensityBuffer densitybuffer = this.acquireBuffer(this.expectedVolume.size());
+ 
+             densitysampler_bound.sampleVolume(densitybuffer, this.expectedVolume);
++            final float[] raw = densitybuffer.rawValues();
++            final int minX = this.expectedVolume.minBlockX();
++            final int minY = this.expectedVolume.minBlockY();
++            final int minZ = this.expectedVolume.minBlockZ();
++            final int sizeX = this.expectedVolume.sizeX();
++            final int sizeY = this.expectedVolume.sizeY();
++            final int sizeZ = this.expectedVolume.sizeZ();
++            final boolean unitStep = this.expectedVolume.stepBlockX() == 1 && this.expectedVolume.stepBlockY() == 1 && this.expectedVolume.stepBlockZ() == 1;
++            if (unitStep) {
++                return () -> {
++                    int lx = this.blockX - minX;
++                    int ly = this.blockY - minY;
++                    int lz = this.blockZ - minZ;
++                    if (lx >= 0 && ly >= 0 && lz >= 0 && lx < sizeX && ly < sizeY && lz < sizeZ) {
++                        return raw[ly + (lx + lz * sizeX) * sizeY];
++                    }
++                    return densitysampler_bound.sampleValue(this.blockX, this.blockY, this.blockZ);
++                };
++            }
+             return () -> {
+                 int i = this.expectedVolume.indexOfBlock(this.blockX, this.blockY, this.blockZ);
+ 
+@@ -219,7 +483,50 @@ public final class MaterialRuleContext {
+     }
+ 
+     public int stoneDepthBelow() {
+-        return this.stoneDepthBelow;
++        if (this.colSections == null) {
++            return this.stoneDepthBelow;
++        }
++        final int y = this.blockY;
++        if (this.stoneDepthBelowBase >= y) {
++            int found = net.minecraft.world.level.dimension.DimensionType.WAY_BELOW_MIN_Y;
++            final net.minecraft.world.level.chunk.LevelChunkSection[] secs = this.colSections;
++            final int minSecY = this.colMinSecY;
++            final int secCount = this.colSecCount;
++            final int lx = this.colLx;
++            final int lz = this.colLz;
++            final int stopY = this.colWorldMinY - 1;
++            for (int ly = y - 1; ly >= stopY; --ly) {
++                int sIdx = (ly >> 4) - minSecY;
++                if (sIdx < 0 || sIdx >= secCount) {
++                    found = ly + 1;
++                    break;
++                }
++                net.minecraft.world.level.chunk.LevelChunkSection sec = secs[sIdx];
++                if (sec.hasOnlyAir()) {
++                    found = ly + 1;
++                    break;
++                }
++                BlockState single = sec.getSingleBlockState();
++                if (single != null) {
++                    if (!single.isAir() && single.getFluidState().isEmpty()) {
++                        int secBot = (sIdx + minSecY) << 4;
++                        if (secBot < ly) {
++                            ly = secBot;
++                        }
++                        continue;
++                    }
++                    found = ly + 1;
++                    break;
++                }
++                BlockState bs = sec.getBlockState(lx, ly & 15, lz);
++                if (bs.isAir() || !bs.getFluidState().isEmpty()) {
++                    found = ly + 1;
++                    break;
++                }
++            }
++            this.stoneDepthBelowBase = found;
++        }
++        return y - this.stoneDepthBelowBase + 1;
+     }
+ 
+     public int surfaceDepth() {
+@@ -266,7 +573,7 @@ public final class MaterialRuleContext {
+ 
+         protected final MaterialRuleContext context;
+         private long lastUpdate;
+-        private @Nullable Boolean result;
++        private boolean result;
+ 
+         protected LazyXZCondition(MaterialRuleContext context) {
+             this.context = context;
+@@ -278,11 +585,7 @@ public final class MaterialRuleContext {
+             long i = this.context.lastUpdateXZ;
+ 
+             if (i == this.lastUpdate) {
+-                if (this.result == null) {
+-                    throw new IllegalStateException("Update triggered but the result is null");
+-                } else {
+-                    return this.result;
+-                }
++                return this.result;
+             } else {
+                 this.lastUpdate = i;
+                 this.result = this.compute();
+@@ -297,7 +600,7 @@ public final class MaterialRuleContext {
+ 
+         protected final MaterialRuleContext context;
+         private long lastUpdate;
+-        private @Nullable Boolean result;
++        private boolean result;
+ 
+         protected LazyYCondition(MaterialRuleContext context) {
+             this.context = context;
+@@ -309,11 +612,7 @@ public final class MaterialRuleContext {
+             long i = this.context.lastUpdateY;
+ 
+             if (i == this.lastUpdate) {
+-                if (this.result == null) {
+-                    throw new IllegalStateException("Update triggered but the result is null");
+-                } else {
+-                    return this.result;
+-                }
++                return this.result;
+             } else {
+                 this.lastUpdate = i;
+                 this.result = this.compute();

@@ -15,23 +15,35 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 public final class FlatBlockStateIndex {
 
     private static final Direction[] DIRECTIONS = Direction.values();
+    // Fixed 65536-entry final tables: matches unsigned 16-bit short range [0..65535] -> zero resize races & C2 eliminates bounds checks!
+    private static final int TABLE_SIZE = 65536;
 
-    private static volatile BlockState[] byId = new BlockState[32768];
-    private static volatile byte[] lightDamp = new byte[32768];
-    private static volatile byte[] lightEmission = new byte[32768];
-    private static volatile boolean[] emptyShape = new boolean[32768];
+    private static final BlockState[] byId = new BlockState[TABLE_SIZE];
+    private static final byte[] lightDamp = new byte[TABLE_SIZE];
+    private static final byte[] lightEmission = new byte[TABLE_SIZE];
+    private static final boolean[] emptyShape = new boolean[TABLE_SIZE];
     // Bits 0..5: face occlusion shape is non-empty for Direction.values()[d]
     // Bits 6..11: face occlusion shape is full unit square (faceShapeOccludes(face, empty) == true)
-    private static volatile short[] faceOcclusionMask = new short[32768];
+    private static final short[] faceOcclusionMask = new short[TABLE_SIZE];
     // !isAir && !isRandomlyTicking && getFluidState().isEmpty()
-    private static volatile boolean[] plainSolid = new boolean[32768];
-    private static volatile boolean[] air = new boolean[32768];
+    private static final boolean[] plainSolid = new boolean[TABLE_SIZE];
+    private static final boolean[] air = new boolean[TABLE_SIZE];
+    // Incremented whenever Holder.Reference.bindTags updates tag sets (automatic reload-safe invalidation)
+    private static volatile int tagEpoch = 1;
 
     static {
         air[0] = true;
     }
 
     private FlatBlockStateIndex() {}
+
+    public static int tagEpoch() {
+        return tagEpoch;
+    }
+
+    public static void bumpTagEpoch() {
+        ++tagEpoch;
+    }
 
     public static int idOf(BlockState state) {
         int id = state.pillowStateId;
@@ -81,30 +93,6 @@ public final class FlatBlockStateIndex {
         int id = Block.BLOCK_STATE_REGISTRY.getId(state);
         if (id < 0 || id >= 65535) {
             return -1;
-        }
-        if (id >= byId.length) {
-            int newLen = Math.min(65535, Math.max(id + 1, byId.length << 1));
-            BlockState[] nb = new BlockState[newLen];
-            byte[] nd = new byte[newLen];
-            byte[] ne = new byte[newLen];
-            boolean[] ns = new boolean[newLen];
-            short[] nf = new short[newLen];
-            boolean[] np = new boolean[newLen];
-            boolean[] na = new boolean[newLen];
-            System.arraycopy(byId, 0, nb, 0, byId.length);
-            System.arraycopy(lightDamp, 0, nd, 0, lightDamp.length);
-            System.arraycopy(lightEmission, 0, ne, 0, lightEmission.length);
-            System.arraycopy(emptyShape, 0, ns, 0, emptyShape.length);
-            System.arraycopy(faceOcclusionMask, 0, nf, 0, faceOcclusionMask.length);
-            System.arraycopy(plainSolid, 0, np, 0, plainSolid.length);
-            System.arraycopy(air, 0, na, 0, air.length);
-            byId = nb;
-            lightDamp = nd;
-            lightEmission = ne;
-            emptyShape = ns;
-            faceOcclusionMask = nf;
-            plainSolid = np;
-            air = na;
         }
         byId[id] = state;
         int damp = state.getLightDampening();

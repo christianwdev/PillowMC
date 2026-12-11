@@ -115,6 +115,8 @@ public class ChunkBenchPlugin extends JavaPlugin {
             case "light-parity" -> runLightParity();
             case "runtime-bench" -> RuntimeBenchSuite.runBench(this);
             case "runtime-parity" -> RuntimeBenchSuite.runParity(this);
+            case "third-party-gen" -> runThirdPartyGen();
+            case "chunky-bench" -> runChunkyBench(bukkitWorld, level, chunkSource);
             default -> {
                 getLogger().severe("[ChunkBench] Unknown mode: " + mode);
                 Bukkit.shutdown();
@@ -1504,6 +1506,167 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 Bukkit.shutdown();
             }
         }));
+    }
+
+    private void runThirdPartyGen() {
+        String genPlugin = System.getProperty("bench.genPlugin", "VoidGen");
+        int radius = Integer.getInteger("bench.genRadius", 4);
+        long seed = Long.getLong("bench.seed", 114862964781274189L);
+        String outFile = System.getProperty("bench.parityOut", "tp_" + genPlugin + ".txt");
+        String worldName = "tp_" + genPlugin.toLowerCase(Locale.ROOT);
+
+        getLogger().info("[ChunkBench] [ThirdParty] Creating world '" + worldName + "' with generator='" + genPlugin + "', seed=" + seed + ", radius=" + radius + "...");
+        try {
+            long createStart = System.nanoTime();
+            WorldCreator wc = new WorldCreator(worldName).seed(seed).generator(genPlugin);
+            World w = wc.createWorld();
+            if (w == null) {
+                throw new IllegalStateException("WorldCreator returned null for generator: " + genPlugin);
+            }
+            if (w.getGenerator() == null) {
+                throw new IllegalStateException("World created with null ChunkGenerator for plugin: " + genPlugin);
+            }
+            String genClass = w.getGenerator().getClass().getName();
+            double createMs = (System.nanoTime() - createStart) / 1e6;
+            getLogger().info("[ChunkBench] [ThirdParty] Created world using " + genClass + " in " + String.format(Locale.ROOT, "%.1f ms", createMs));
+
+            ServerLevel level = ((CraftWorld) w).getHandle();
+            ServerChunkCache chunkSource = level.getChunkSource();
+            level.getServer().tickRateManager().setFrozen(true);
+
+            int side = 2 * radius + 1;
+            int totalChunks = side * side;
+            long t0 = System.nanoTime();
+            long cpu0 = totalCpuNanos();
+            CompletableFuture<?> loadFuture = chunkSource.addTicketAndLoadWithRadius(
+                    TicketType.FORCED, new ChunkPos(0, 0), radius);
+
+            loadFuture.whenComplete((v, ex) -> Bukkit.getScheduler().runTask(this, () -> {
+                if (ex != null) {
+                    getLogger().severe("[ChunkBench] [ThirdParty] Generation failed for " + genPlugin + ": " + ex);
+                    ex.printStackTrace();
+                    Bukkit.shutdown();
+                    return;
+                }
+                double genMs = (System.nanoTime() - t0) / 1e6;
+                double cpuSec = (totalCpuNanos() - cpu0) / 1e9;
+                double cps = totalChunks / (genMs / 1000.0);
+                getLogger().info(String.format(Locale.ROOT,
+                        "[ChunkBench] [ThirdParty:%s] Generated %d chunks in %.1f ms (%.1f chunks/s) | CPU: %.2fs",
+                        genPlugin, totalChunks, genMs, cps, cpuSec));
+
+                try {
+                    Path detailOut = Path.of(outFile + ".detail.txt");
+                    ParityResult pr = verifyRegionParity(level, chunkSource, 0, 0, radius, detailOut);
+                    String summary = "PLUGIN=" + genPlugin + "\n"
+                            + "GENERATOR=" + genClass + "\n"
+                            + "CHUNKS=" + pr.chunks() + "\n"
+                            + "BLOCKS_COUNT=" + pr.blocks() + "\n"
+                            + "BLOCKS=" + pr.blocksSha() + "\n"
+                            + "BIOMES=" + pr.biomesSha() + "\n"
+                            + "HEIGHTMAPS=" + pr.heightmapsSha() + "\n"
+                            + "LIGHT=" + pr.lightSha() + "\n"
+                            + "BLOCK_ENTITIES=" + pr.beSha() + "\n"
+                            + "STRUCTURES=" + pr.structSha() + "\n"
+                            + "PACKETS=" + pr.pktSha() + "\n"
+                            + "MASTER=" + pr.masterSha() + "\n"
+                            + String.format(Locale.ROOT, "GEN_MS=%.2f\nGEN_CPS=%.2f\nCPU_SEC=%.2f\n", genMs, cps, cpuSec);
+                    Path outPath = Path.of(outFile);
+                    if (outPath.getParent() != null) Files.createDirectories(outPath.getParent());
+                    Files.writeString(outPath, summary, StandardCharsets.UTF_8);
+                    getLogger().info("[ChunkBench] [ThirdParty:" + genPlugin + "] PARITY SUMMARY:\n" + summary);
+                } catch (Exception e) {
+                    getLogger().severe("[ChunkBench] [ThirdParty:" + genPlugin + "] Parity verification failed: " + e);
+                    e.printStackTrace();
+                } finally {
+                    Bukkit.shutdown();
+                }
+            }));
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] [ThirdParty:" + genPlugin + "] Fatal error: " + e);
+            e.printStackTrace();
+            Bukkit.shutdown();
+        }
+    }
+
+    private void runChunkyBench(World bukkitWorld, ServerLevel level, ServerChunkCache chunkSource) {
+        int radiusBlocks = Integer.getInteger("bench.chunkyRadius", 256); // 33x33 = 1,089 chunks
+        String outFile = System.getProperty("bench.parityOut", "chunky_bench.txt");
+        int radiusChunks = radiusBlocks >> 4;
+        int totalChunks = (2 * radiusChunks + 1) * (2 * radiusChunks + 1);
+
+        try {
+            Class<?> apiClass = Class.forName("org.popcraft.chunky.api.ChunkyAPI");
+            Object chunkyApi = Bukkit.getServicesManager().load(apiClass);
+            if (chunkyApi == null) {
+                throw new IllegalStateException("ChunkyAPI service not registered!");
+            }
+            getLogger().info("[ChunkBench] [Chunky] Starting real Chunky pregen (radius=" + radiusBlocks + " blocks = " + totalChunks + " chunks)...");
+            level.getServer().tickRateManager().setFrozen(true);
+            long t0 = System.nanoTime();
+            long cpu0 = totalCpuNanos();
+            java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            java.lang.reflect.Method startMethod = apiClass.getMethod(
+                    "startTask", String.class, String.class, double.class, double.class, double.class, double.class, String.class);
+            java.lang.reflect.Method isRunningMethod = apiClass.getMethod("isRunning", String.class);
+            boolean started = (Boolean) startMethod.invoke(chunkyApi, bukkitWorld.getName(), "square", 0.0, 0.0, (double) radiusBlocks, (double) radiusBlocks, "concentric");
+            if (!started) {
+                throw new IllegalStateException("Chunky startTask returned false!");
+            }
+
+            Bukkit.getScheduler().runTaskTimer(this, task -> {
+                try {
+                    boolean running = (Boolean) isRunningMethod.invoke(chunkyApi, bukkitWorld.getName());
+                    if (!running && done.compareAndSet(false, true)) {
+                        task.cancel();
+                        double genMs = (System.nanoTime() - t0) / 1e6;
+                        double cpuSec = (totalCpuNanos() - cpu0) / 1e9;
+                        double cps = totalChunks / (genMs / 1000.0);
+                        getLogger().info(String.format(Locale.ROOT,
+                                "[ChunkBench] [Chunky] Completed %d chunks in %.2fs (%.1f chunks/s) | CPU: %.2fs",
+                                totalChunks, genMs / 1000.0, cps, cpuSec));
+
+                        // Verify 1:1 parity on r=4 (81 chunks) generated by Chunky
+                        level.getServer().tickRateManager().setFrozen(true);
+                        CompletableFuture<?> loadParity = chunkSource.addTicketAndLoadWithRadius(
+                                TicketType.FORCED, new ChunkPos(0, 0), 4);
+                        loadParity.whenComplete((v, ex) -> Bukkit.getScheduler().runTask(this, () -> {
+                            try {
+                                ParityResult pr = verifyRegionParity(level, chunkSource, 0, 0, 4, Path.of(outFile + ".detail.txt"));
+                                String summary = "PLUGIN=Chunky\n"
+                                        + "CHUNKY_RADIUS_BLOCKS=" + radiusBlocks + "\n"
+                                        + "CHUNKY_CHUNKS=" + totalChunks + "\n"
+                                        + String.format(Locale.ROOT, "GEN_MS=%.2f\nGEN_CPS=%.2f\nCPU_SEC=%.2f\n", genMs, cps, cpuSec)
+                                        + "BLOCKS=" + pr.blocksSha() + "\n"
+                                        + "BIOMES=" + pr.biomesSha() + "\n"
+                                        + "HEIGHTMAPS=" + pr.heightmapsSha() + "\n"
+                                        + "LIGHT=" + pr.lightSha() + "\n"
+                                        + "MASTER=" + pr.masterSha() + "\n";
+                                Path outPath = Path.of(outFile);
+                                if (outPath.getParent() != null) Files.createDirectories(outPath.getParent());
+                                Files.writeString(outPath, summary, StandardCharsets.UTF_8);
+                                getLogger().info("[ChunkBench] [Chunky] SUMMARY:\n" + summary);
+                            } catch (Exception e) {
+                                getLogger().severe("[ChunkBench] [Chunky] Parity check failed: " + e);
+                                e.printStackTrace();
+                            } finally {
+                                Bukkit.shutdown();
+                            }
+                        }));
+                    }
+                } catch (Exception e) {
+                    task.cancel();
+                    getLogger().severe("[ChunkBench] [Chunky] Poll error: " + e);
+                    e.printStackTrace();
+                    Bukkit.shutdown();
+                }
+            }, 5L, 5L);
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] [Chunky] Fatal error: " + e);
+            e.printStackTrace();
+            Bukkit.shutdown();
+        }
     }
 
     private static long totalCpuNanos() {
