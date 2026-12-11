@@ -1,0 +1,498 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 6971ac60d..494b1688e 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -12,14 +12,175 @@ import net.minecraft.world.level.material.FluidState;
+ public class LevelChunkSection {
+ 
+     public static final int BIOME_CONTAINER_BITS = 2;
++    private static final int FLAT_POOL_MAX = 4096;
++    private static final java.util.concurrent.ConcurrentLinkedQueue<short[]> FLAT_POOL = new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private static final java.util.concurrent.atomic.AtomicInteger FLAT_POOL_SIZE = new java.util.concurrent.atomic.AtomicInteger();
++    private static final Predicate<BlockState> EMISSIVE_PREDICATE = (state) -> state.getLightEmission() != 0;
++    private static final short[] NO_EMISSIVE = new short[0];
++    private static final ThreadLocal<short[]> EMISSIVE_SCAN_SCRATCH = ThreadLocal.withInitial(() -> new short[256]);
++
+     private short nonEmptyBlockCount;
+     private short fluidCount;
+     private short tickingBlockCount;
+     private short tickingFluidCount;
+     private final PalettedContainer<BlockState> states;
+     private PalettedContainer<Holder<Biome>> biomes; // CraftBukkit - read/write
++    // PillowMC: primitive short[4096] state-ID staging array during ProtoChunk worldgen (zero GC write barriers, packed once before FULL)
++    private volatile short @org.jspecify.annotations.Nullable [] flatIds;
++    private boolean allowFlatStaging;
++    private boolean flatHasEmissive;
++    private volatile short @org.jspecify.annotations.Nullable [] cachedEmissiveOffsets;
++
++    private static short[] borrowFlat(short fillId) {
++        short[] arr = FLAT_POOL.poll();
++        if (arr != null) {
++            FLAT_POOL_SIZE.decrementAndGet();
++        } else {
++            arr = new short[4096];
++        }
++        java.util.Arrays.fill(arr, fillId);
++        return arr;
++    }
++
++    private static void returnFlat(short[] arr) {
++        if (FLAT_POOL_SIZE.get() < FLAT_POOL_MAX) {
++            FLAT_POOL_SIZE.incrementAndGet();
++            FLAT_POOL.offer(arr);
++        }
++    }
++
++    public void enableFlatStaging() {
++        this.allowFlatStaging = true;
++    }
++
++    public short @org.jspecify.annotations.Nullable [] getFlatIdsOrNull() {
++        return this.flatIds;
++    }
++
++    public boolean maybeHasEmissive() {
++        if (this.flatIds != null) {
++            return this.flatHasEmissive;
++        }
++        return this.states.maybeHas(EMISSIVE_PREDICATE);
++    }
++
++    // PillowMC: cache emissive block offsets once (during INITIALIZE_LIGHT) so all 9 neighbor ParallelChunkLighter tasks skip scanning 4096 blocks!
++    public short[] getOrBuildEmissiveOffsets() {
++        short[] cached = this.cachedEmissiveOffsets;
++        if (cached != null) {
++            return cached;
++        }
++        if (this.hasOnlyAir() || !this.maybeHasEmissive()) {
++            this.cachedEmissiveOffsets = NO_EMISSIVE;
++            return NO_EMISSIVE;
++        }
++        short[] scratch = EMISSIVE_SCAN_SCRATCH.get();
++        int count = 0;
++        short[] flat = this.flatIds;
++        if (flat != null) {
++            byte[] emTable = FlatBlockStateIndex.lightEmissionTable();
++            for (int i = 0; i < 4096; ++i) {
++                if (emTable[flat[i] & 0xFFFF] != 0) {
++                    if (count == scratch.length) {
++                        scratch = java.util.Arrays.copyOf(scratch, scratch.length << 1);
++                        EMISSIVE_SCAN_SCRATCH.set(scratch);
++                    }
++                    scratch[count++] = (short) i;
++                }
++            }
++        } else {
++            for (int y = 0; y < 16; ++y) {
++                int yOff = y << 8;
++                for (int z = 0; z < 16; ++z) {
++                    int yzOff = yOff | (z << 4);
++                    for (int x = 0; x < 16; ++x) {
++                        if (this.states.get(x, y, z).getLightEmission() != 0) {
++                            if (count == scratch.length) {
++                                scratch = java.util.Arrays.copyOf(scratch, scratch.length << 1);
++                                EMISSIVE_SCAN_SCRATCH.set(scratch);
++                            }
++                            scratch[count++] = (short) (yzOff | x);
++                        }
++                    }
++                }
++            }
++        }
++        short[] res = count == 0 ? NO_EMISSIVE : java.util.Arrays.copyOf(scratch, count);
++        this.cachedEmissiveOffsets = res;
++        return res;
++    }
++
++    public short @org.jspecify.annotations.Nullable [] beginFastFlatFill(BlockState airState) {
++        if (!this.allowFlatStaging) {
++            return null;
++        }
++        int airId = FlatBlockStateIndex.idOf(airState);
++        if (airId < 0) {
++            return null;
++        }
++        short[] flat = this.flatIds;
++        if (flat == null) {
++            flat = borrowFlat((short) airId);
++            this.flatHasEmissive = false;
++            this.flatIds = flat;
++        } else {
++            java.util.Arrays.fill(flat, (short) airId);
++            this.flatHasEmissive = false;
++        }
++        return flat;
++    }
++
++    public void finishFastFlatFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid, boolean hasEmissive) {
++        this.nonEmptyBlockCount = (short) nonEmpty;
++        this.fluidCount = (short) fluid;
++        this.tickingBlockCount = (short) tickingBlock;
++        this.tickingFluidCount = (short) tickingFluid;
++        this.flatHasEmissive = hasEmissive;
++    }
++
++    public void packFlatStates(boolean recycleToPool) {
++        if (this.flatIds == null) {
++            this.allowFlatStaging = false;
++            return;
++        }
++        this.packFlatStatesSync(recycleToPool);
++    }
++
++    private synchronized void packFlatStatesSync(boolean recycleToPool) {
++        short[] flat = this.flatIds;
++        if (flat == null) {
++            this.allowFlatStaging = false;
++            return;
++        }
++        this.states.packFromFlatIds(flat, FlatBlockStateIndex.byIdTable());
++        this.flatIds = null;
++        this.allowFlatStaging = false;
++        if (recycleToPool) {
++            returnFlat(flat);
++        }
++    }
++
++    private short @org.jspecify.annotations.Nullable [] materializeFlatIfDifferent(BlockState newState) {
++        BlockState single = this.states.getSingleValue();
++        if (single == newState) {
++            return null;
++        }
++        if (single != null) {
++            int singleId = FlatBlockStateIndex.idOf(single);
++            if (singleId >= 0) {
++                short[] flat = borrowFlat((short) singleId);
++                this.flatHasEmissive = single.getLightEmission() != 0;
++                this.flatIds = flat;
++                return flat;
++            }
++        }
++        return null;
++    }
+ 
+     private LevelChunkSection(LevelChunkSection source) {
++        if (source.flatIds != null) {
++            source.packFlatStates(false);
++        }
+         this.nonEmptyBlockCount = source.nonEmptyBlockCount;
+         this.fluidCount = source.fluidCount;
+         this.tickingBlockCount = source.tickingBlockCount;
+@@ -40,11 +201,56 @@ public class LevelChunkSection {
+     }
+ 
+     public BlockState getBlockState(int sectionX, int sectionY, int sectionZ) {
++        short[] flat = this.flatIds;
++        if (flat != null) {
++            return FlatBlockStateIndex.byId(flat[(sectionY << 8) | (sectionZ << 4) | sectionX] & 0xFFFF);
++        }
+         return (BlockState) this.states.get(sectionX, sectionY, sectionZ);
+     }
+ 
++    public @org.jspecify.annotations.Nullable BlockState getSingleBlockState() {
++        if (this.flatIds != null) {
++            return null;
++        }
++        return this.states.getSingleValue();
++    }
++
++    public @org.jspecify.annotations.Nullable Holder<Biome> getSingleBiome() {
++        return this.biomes instanceof PalettedContainer<Holder<Biome>> pc ? pc.getSingleValue() : null;
++    }
++
++    // PillowMC: direct set when both old and new states are plain solid non-ticking non-fluid blocks (OreFeature / MaterialSystem)
++    public void setSolidReplacingSolid(int sectionX, int sectionY, int sectionZ, BlockState state) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        short[] flat = this.flatIds;
++        if (flat == null && this.allowFlatStaging) {
++            flat = this.materializeFlatIfDifferent(state);
++            if (flat == null && this.states.getSingleValue() == state) {
++                return;
++            }
++        }
++        if (flat != null) {
++            int id = FlatBlockStateIndex.idOf(state);
++            if (id >= 0) {
++                flat[(sectionY << 8) | (sectionZ << 4) | sectionX] = (short) id;
++                if (state.getLightEmission() != 0) {
++                    this.flatHasEmissive = true;
++                }
++                return;
++            }
++            this.packFlatStates(false);
++        }
++        this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
++    }
++
++    public boolean isAllNonAir() {
++        return this.nonEmptyBlockCount == 4096;
++    }
++
+     public FluidState getFluidState(int sectionX, int sectionY, int sectionZ) {
+-        return ((BlockState) this.states.get(sectionX, sectionY, sectionZ)).getFluidState();
++        return this.getBlockState(sectionX, sectionY, sectionZ).getFluidState();
+     }
+ 
+     public void acquire() {
+@@ -60,12 +266,57 @@ public class LevelChunkSection {
+     }
+ 
+     public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        short[] flat = this.flatIds;
++        if (flat == null && this.allowFlatStaging) {
++            BlockState single = this.states.getSingleValue();
++            if (single == state) {
++                return single;
++            }
++            if (single != null) {
++                int singleId = FlatBlockStateIndex.idOf(single);
++                if (singleId >= 0) {
++                    flat = borrowFlat((short) singleId);
++                    this.flatHasEmissive = single.getLightEmission() != 0;
++                    this.flatIds = flat;
++                }
++            }
++        }
+         BlockState blockstate1;
+-
+-        if (checkThreading) {
+-            blockstate1 = this.states.getAndSet(sectionX, sectionY, sectionZ, state);
++        if (flat != null) {
++            int newId = FlatBlockStateIndex.idOf(state);
++            if (newId < 0) {
++                this.packFlatStates(false);
++                blockstate1 = checkThreading
++                        ? this.states.getAndSet(sectionX, sectionY, sectionZ, state)
++                        : this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++                if (blockstate1 == state) {
++                    return blockstate1;
++                }
++            } else {
++                int idx = (sectionY << 8) | (sectionZ << 4) | sectionX;
++                int oldId = flat[idx] & 0xFFFF;
++                if (oldId == newId) {
++                    return state;
++                }
++                blockstate1 = FlatBlockStateIndex.byId(oldId);
++                flat[idx] = (short) newId;
++                if (state.getLightEmission() != 0) {
++                    this.flatHasEmissive = true;
++                }
++            }
+         } else {
+-            blockstate1 = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++            if (checkThreading) {
++                blockstate1 = this.states.getAndSet(sectionX, sectionY, sectionZ, state);
++            } else {
++                blockstate1 = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++            }
++
++            if (blockstate1 == state) {
++                return blockstate1;
++            }
+         }
+ 
+         if (!blockstate1.isAir()) {
+@@ -103,6 +354,116 @@ public class LevelChunkSection {
+         return blockstate1;
+     }
+ 
++    // PillowMC: O(1) bulk fill for all-solid sections during terrain generation (SingleValuePalette, zero BitStorage alloc)
++    public void fillAll(BlockState state) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        if (this.flatIds != null) {
++            this.flatIds = null;
++            this.flatHasEmissive = false;
++        }
++        this.states.fillAll(state);
++        if (state.isAir()) {
++            this.nonEmptyBlockCount = 0;
++            this.fluidCount = 0;
++            this.tickingBlockCount = 0;
++            this.tickingFluidCount = 0;
++        } else {
++            this.nonEmptyBlockCount = 4096;
++            this.tickingBlockCount = state.isRandomlyTicking() ? (short) 4096 : 0;
++            FluidState fluidstate = state.getFluidState();
++            if (!fluidstate.isEmpty()) {
++                this.fluidCount = 4096;
++                this.tickingFluidCount = fluidstate.isRandomlyTicking() ? (short) 4096 : 0;
++            } else {
++                this.fluidCount = 0;
++                this.tickingFluidCount = 0;
++            }
++        }
++    }
++
++    // PillowMC: zero-dispatch direct 4-bit raw array writer for NoiseBasedChunkGenerator.doFill on initially-empty sections
++    public long @org.jspecify.annotations.Nullable [] beginFastAirFill(BlockState airState, BlockState defaultBlock) {
++        return this.states.beginFast4BitFill(airState, defaultBlock);
++    }
++
++    public int getOrAddFastFillId(BlockState state) {
++        return this.states.getOrAddFast4BitId(state);
++    }
++
++    public void finishFastAirFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid) {
++        this.nonEmptyBlockCount = (short) nonEmpty;
++        this.fluidCount = (short) fluid;
++        this.tickingBlockCount = (short) tickingBlock;
++        this.tickingFluidCount = (short) tickingFluid;
++    }
++
++    // PillowMC: zero-read-back write into an initially-empty section for plain non-air/non-fluid/non-ticking defaultBlock
++    public void setSolidBlockFromAir(int sectionX, int sectionY, int sectionZ, BlockState state) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        short[] flat = this.flatIds;
++        if (flat == null && this.allowFlatStaging) {
++            flat = this.materializeFlatIfDifferent(state);
++        }
++        if (flat != null) {
++            int id = FlatBlockStateIndex.idOf(state);
++            if (id >= 0) {
++                flat[(sectionY << 8) | (sectionZ << 4) | sectionX] = (short) id;
++                if (state.getLightEmission() != 0) {
++                    this.flatHasEmissive = true;
++                }
++                ++this.nonEmptyBlockCount;
++                return;
++            }
++            this.packFlatStates(false);
++        }
++        this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
++        ++this.nonEmptyBlockCount;
++    }
++
++    // PillowMC: zero-read-back write into an initially-empty section for general blocks (e.g. water/lava from Aquifer)
++    public void setBlockStateFromAir(int sectionX, int sectionY, int sectionZ, BlockState state) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        short[] flat = this.flatIds;
++        if (flat == null && this.allowFlatStaging) {
++            flat = this.materializeFlatIfDifferent(state);
++        }
++        if (flat != null) {
++            int id = FlatBlockStateIndex.idOf(state);
++            if (id >= 0) {
++                flat[(sectionY << 8) | (sectionZ << 4) | sectionX] = (short) id;
++                if (state.getLightEmission() != 0) {
++                    this.flatHasEmissive = true;
++                }
++            } else {
++                this.packFlatStates(false);
++                this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
++            }
++        } else {
++            this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
++        }
++        if (!state.isAir()) {
++            ++this.nonEmptyBlockCount;
++            if (state.isRandomlyTicking()) {
++                ++this.tickingBlockCount;
++            }
++
++            FluidState fluidstate = state.getFluidState();
++
++            if (!fluidstate.isEmpty()) {
++                ++this.fluidCount;
++                if (fluidstate.isRandomlyTicking()) {
++                    ++this.tickingFluidCount;
++                }
++            }
++        }
++    }
++
+     public boolean hasOnlyAir() {
+         return this.nonEmptyBlockCount == 0;
+     }
+@@ -124,6 +485,9 @@ public class LevelChunkSection {
+     }
+ 
+     public void recalcBlockCounts() {
++        if (this.flatIds != null) {
++            this.packFlatStates(false);
++        }
+         class InnerBlockCounter implements PalettedContainer.CountConsumer<BlockState> {
+ 
+             public int nonEmptyBlockCount;
+@@ -166,6 +530,9 @@ public class LevelChunkSection {
+     }
+ 
+     public PalettedContainer<BlockState> getStates() {
++        if (this.flatIds != null) {
++            this.packFlatStates(false);
++        }
+         return this.states;
+     }
+ 
+@@ -174,6 +541,13 @@ public class LevelChunkSection {
+     }
+ 
+     public void read(FriendlyByteBuf buffer) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        if (this.flatIds != null) {
++            this.flatIds = null;
++            this.allowFlatStaging = false;
++        }
+         this.nonEmptyBlockCount = buffer.readShort();
+         this.fluidCount = buffer.readShort();
+         this.states.read(buffer);
+@@ -191,6 +565,9 @@ public class LevelChunkSection {
+     }
+ 
+     public void write(FriendlyByteBuf buffer) {
++        if (this.flatIds != null) {
++            this.packFlatStates(false);
++        }
+         buffer.writeShort(this.nonEmptyBlockCount);
+         buffer.writeShort(this.fluidCount);
+         this.states.write(buffer);
+@@ -198,10 +575,28 @@ public class LevelChunkSection {
+     }
+ 
+     public int getSerializedSize() {
++        if (this.flatIds != null) {
++            this.packFlatStates(false);
++        }
+         return 4 + this.states.getSerializedSize() + this.biomes.getSerializedSize();
+     }
+ 
+     public boolean maybeHas(Predicate<BlockState> predicate) {
++        short[] flat = this.flatIds;
++        if (flat != null) {
++            BlockState[] byId = FlatBlockStateIndex.byIdTable();
++            int prev = -1;
++            for (int i = 0; i < 4096; ++i) {
++                int id = flat[i] & 0xFFFF;
++                if (id != prev) {
++                    prev = id;
++                    if (predicate.test(byId[id])) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        }
+         return this.states.maybeHas(predicate);
+     }
+ 
+@@ -217,7 +612,6 @@ public class LevelChunkSection {
+ 
+     public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
+         PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();
+-        int l = 4;
+ 
+         for (int i1 = 0; i1 < 4; ++i1) {
+             for (int j1 = 0; j1 < 4; ++j1) {

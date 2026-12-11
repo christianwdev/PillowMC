@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Label,
     [Parameter(Mandatory=$true)][string]$ServerJar,
-    [ValidateSet("worldgen", "wg-parity", "wg-parity-exact", "terrain-parity", "plugin-compat")][string]$Mode = "worldgen",
+    [ValidateSet("worldgen", "wg-parity", "wg-parity-exact", "terrain-parity", "plugin-compat", "light-parity")][string]$Mode = "worldgen",
     [int]$Runs = 3,
     [int]$Radius = 16,
     [int]$Threads = 0,
@@ -112,7 +112,7 @@ Set-Content -Path "$runDir\spigot.yml" -Value $spigotYml -Encoding ASCII
 Copy-Item $pluginJar "$runDir\plugins\ChunkBench.jar" -Force
 
 function Clean-RunWorlds($dir) {
-    foreach ($w in @("world", "world_nether", "world_the_end", "compat_hybrid", "compat_custom")) {
+    foreach ($w in @("world", "world_nether", "world_the_end", "compat_hybrid", "compat_custom", "light_complex", "light_vanilla")) {
         $p = Join-Path $dir $w
         if (Test-Path $p) { Remove-Item -Recurse -Force $p }
     }
@@ -151,7 +151,7 @@ if ($Mode -eq "worldgen") {
         try {
             $prevErr = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            & $javaExe @argsList 2>&1 | ForEach-Object { $_.ToString() } | Select-String -Pattern "\[ChunkBench\]|Done \(|ERROR|Exception|Caused by"
+            & $javaExe @argsList 2>&1 | ForEach-Object { $_.ToString() } | Select-String -Pattern "\[ChunkBench\]|\[PillowMC\]|Done \(|ERROR|Exception|Caused by"
             $exitCode = $LASTEXITCODE
             $ErrorActionPreference = $prevErr
             if ($exitCode -ne 0) { throw "Java exited with code $exitCode" }
@@ -165,13 +165,14 @@ if ($Mode -eq "worldgen") {
     $sorted = $cpsList | Sort-Object
     $median = $sorted[[math]::Floor($sorted.Count / 2)]
     Write-Host ("=== [{0}] MEDIAN: {1:N2} chunks/s (runs: {2}) ===" -f $Label, $median, (($cpsList | ForEach-Object { "{0:N1}" -f $_ }) -join ", "))
-} elseif ($Mode -eq "wg-parity" -or $Mode -eq "wg-parity-exact" -or $Mode -eq "terrain-parity") {
+} elseif ($Mode -eq "wg-parity" -or $Mode -eq "wg-parity-exact" -or $Mode -eq "terrain-parity" -or $Mode -eq "light-parity") {
     Write-Host "=== [$Label] $Mode (radius=$Radius, threads=$Threads, seed=$Seed) ==="
     Clean-RunWorlds $runDir
     $parityOut = "$resultsDir\${Mode}_${Label}.txt"
     $argsList = @() + $baseJvm + @(
         "-Dbench.mode=$Mode",
         "-Dbench.wgRadius=$Radius",
+        "-Dbench.seed=$Seed",
         "-Dbench.parityOut=$parityOut",
         "-jar", $jarPath, "--nogui"
     )

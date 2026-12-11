@@ -1,0 +1,49 @@
+diff --git a/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java b/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java
+index 55ced82..6887bb6 100644
+--- a/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java
++++ b/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java
+@@ -36,6 +36,9 @@ public class EntitySectionStorage<T extends EntityAccess> {
+     }
+ 
+     public void forEachAccessibleNonEmptySection(AABB bb, AbortableIterationConsumer<EntitySection<T>> output) {
++        if (this.sections.isEmpty()) {
++            return;
++        }
+         int i = SectionPos.posToSectionCoord(bb.minX - 2.0D);
+         int j = SectionPos.posToSectionCoord(bb.minY - 4.0D);
+         int k = SectionPos.posToSectionCoord(bb.minZ - 2.0D);
+@@ -43,6 +46,25 @@ public class EntitySectionStorage<T extends EntityAccess> {
+         int i1 = SectionPos.posToSectionCoord(bb.maxY + 0.0D);
+         int j1 = SectionPos.posToSectionCoord(bb.maxZ + 2.0D);
+ 
++        // PillowMC: direct 3D section lookup for bounded queries (eliminates LongAVLTreeSet.subSet + iterator + full X-slice scan!)
++        long countX = (long) l - (long) i + 1L;
++        long countY = (long) i1 - (long) j + 1L;
++        long countZ = (long) j1 - (long) k + 1L;
++        if (countX <= 8L && countY <= 8L && countZ <= 8L && (countX * countY * countZ) <= 64L) {
++            final Long2ObjectMap<EntitySection<T>> map = this.sections;
++            for (int sx = i; sx <= l; ++sx) {
++                for (int sz = k; sz <= j1; ++sz) {
++                    for (int sy = j; sy <= i1; ++sy) {
++                        EntitySection<T> entitysection = map.get(SectionPos.asLong(sx, sy, sz));
++                        if (entitysection != null && !entitysection.isEmpty() && entitysection.getStatus().isAccessible() && output.accept(entitysection).shouldAbort()) {
++                            return;
++                        }
++                    }
++                }
++            }
++            return;
++        }
++
+         for (int k1 = i; k1 <= l; ++k1) {
+             long l1 = SectionPos.asLong(k1, 0, 0);
+             long i2 = SectionPos.asLong(k1, -1, -1);
+@@ -88,7 +110,7 @@ public class EntitySectionStorage<T extends EntityAccess> {
+ 
+     public Stream<EntitySection<T>> getExistingSectionsInChunk(long chunkKey) {
+         LongStream longstream = this.getExistingSectionPositionsInChunk(chunkKey);
+-        Long2ObjectMap long2objectmap = this.sections;
++        Long2ObjectMap<EntitySection<T>> long2objectmap = this.sections;
+ 
+         Objects.requireNonNull(this.sections);
+         return longstream.mapToObj(long2objectmap::get).filter(Objects::nonNull);

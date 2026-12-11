@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
+index 1575ea979..bcb837cf1 100644
+--- a/src/main/java/net/minecraft/server/level/ServerLevel.java
++++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
+@@ -634,24 +634,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 if (levelchunksection.isRandomlyTicking()) {
+                     int j1 = chunk.getSectionYFromSectionIndex(i1);
+                     int k1 = SectionPos.sectionToBlockCoord(j1);
++                    final boolean tickBlocks = levelchunksection.isRandomlyTickingBlocks();
++                    final boolean tickFluids = levelchunksection.isRandomlyTickingFluids();
+ 
++                    // PillowMC: inline getBlockRandomPos LCG & skip BlockPos/profiler alloc on non-ticking blocks (exact RNG parity!)
+                     for (int l1 = 0; l1 < tickSpeed; ++l1) {
+-                        BlockPos blockpos = this.getBlockRandomPos(j, k1, k, 15);
+-
+-                        profilerfiller.push("randomTick");
+-                        BlockState blockstate = levelchunksection.getBlockState(blockpos.getX() - j, blockpos.getY() - k1, blockpos.getZ() - k);
+-
+-                        if (blockstate.isRandomlyTicking()) {
+-                            blockstate.randomTick(this, blockpos, this.random);
+-                        }
+-
+-                        FluidState fluidstate = blockstate.getFluidState();
+-
+-                        if (fluidstate.isRandomlyTicking()) {
+-                            fluidstate.randomTick(this, blockpos, this.random);
++                        this.randValue = this.randValue * 3 + 1013904223;
++                        int r = this.randValue >> 2;
++                        int lx = r & 15;
++                        int ly = (r >> 16) & 15;
++                        int lz = (r >> 8) & 15;
++
++                        BlockState blockstate = levelchunksection.getBlockState(lx, ly, lz);
++                        boolean doBlock = tickBlocks && blockstate.isRandomlyTicking();
++                        FluidState fluidstate = tickFluids ? blockstate.getFluidState() : null;
++                        boolean doFluid = fluidstate != null && fluidstate.isRandomlyTicking();
++
++                        if (doBlock || doFluid) {
++                            BlockPos blockpos = new BlockPos(j + lx, k1 + ly, k + lz);
++                            profilerfiller.push("randomTick");
++                            if (doBlock) {
++                                blockstate.randomTick(this, blockpos, this.random);
++                            }
++                            if (doFluid) {
++                                fluidstate.randomTick(this, blockpos, this.random);
++                            }
++                            profilerfiller.pop();
+                         }
+-
+-                        profilerfiller.pop();
+                     }
+                 }
+             }

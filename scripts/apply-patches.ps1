@@ -64,6 +64,11 @@ if (Test-Path $origSrcRoot) {
 Write-Host "All PillowMC patches applied cleanly! ($($allPatches.Count) patches)"
 
 if (-not $SkipBuild) {
+    $localJdk = Get-ChildItem "$repoRoot\.tools\jdk25" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($localJdk) {
+        $env:JAVA_HOME = $localJdk.FullName
+        $env:PATH = "$($localJdk.FullName)\bin;$env:PATH"
+    }
     $mvn = (Get-ChildItem "$bt\apache-maven-*\bin\mvn.cmd" | Select-Object -First 1).FullName
     if (-not $mvn) { $mvn = "mvn" }
     Write-Host "Building PillowMC server jar..."

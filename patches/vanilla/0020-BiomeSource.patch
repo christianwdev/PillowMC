@@ -1,0 +1,120 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/BiomeSource.java b/src/main/java/net/minecraft/world/level/biome/BiomeSource.java
+index 2a16aef..c439fd7 100644
+--- a/src/main/java/net/minecraft/world/level/biome/BiomeSource.java
++++ b/src/main/java/net/minecraft/world/level/biome/BiomeSource.java
+@@ -81,46 +81,64 @@ public abstract class BiomeSource {
+         int k1 = QuartPos.fromBlock(originZ);
+         int l1 = QuartPos.fromBlock(searchRadius);
+         int i2 = QuartPos.fromBlock(originY);
+-        BiomeResolver biomeresolver = this.createCachingResolver(randomState);
+-        Pair<BlockPos, Holder<Biome>> pair = null;
+-        int j2 = 0;
+-        int k2 = findClosest ? 0 : l1;
++        BiomeResolver biomeresolver;
++        ScopedBiomeResolver scopedToClose = null;
++        // PillowMC: batch-evaluate full 2D search square via pooled createScopedResolverForChunk (uses vectorized 2D PerlinNoise.addToVolume + pooled DensityBufferArena!)
++        if (!findClosest && skipSteps == 1 && l1 >= 2 && l1 <= 64
++                && !SharedConstants.DEBUG_ONLY_GENERATE_HALF_THE_WORLD && !SharedConstants.debugGenerateSquareTerrainWithoutNoise) {
++            int span = l1 * 2 + 1;
++            SamplerContext ctx = SamplerContext.builder().enableCaches().build();
++            scopedToClose = this.createScopedResolverForChunk(randomState.createClimateSampler(ctx), j1 - l1, i2, k1 - l1, span, 1, span);
++            biomeresolver = scopedToClose;
++        } else {
++            biomeresolver = this.createCachingResolver(randomState);
++        }
+ 
+-        for (int l2 = k2; l2 <= l1; l2 += skipSteps) {
+-            for (int i3 = !SharedConstants.DEBUG_ONLY_GENERATE_HALF_THE_WORLD && !SharedConstants.debugGenerateSquareTerrainWithoutNoise ? -l2 : 0; i3 <= l2; i3 += skipSteps) {
+-                boolean flag1 = Math.abs(i3) == l2;
++        try {
++            Pair<BlockPos, Holder<Biome>> pair = null;
++            int j2 = 0;
++            int k2 = findClosest ? 0 : l1;
+ 
+-                for (int j3 = -l2; j3 <= l2; j3 += skipSteps) {
+-                    if (findClosest) {
+-                        boolean flag2 = Math.abs(j3) == l2;
++            for (int l2 = k2; l2 <= l1; l2 += skipSteps) {
++                for (int i3 = !SharedConstants.DEBUG_ONLY_GENERATE_HALF_THE_WORLD && !SharedConstants.debugGenerateSquareTerrainWithoutNoise ? -l2 : 0; i3 <= l2; i3 += skipSteps) {
++                    boolean flag1 = Math.abs(i3) == l2;
+ 
+-                        if (!flag2 && !flag1) {
+-                            continue;
++                    for (int j3 = -l2; j3 <= l2; j3 += skipSteps) {
++                        if (findClosest) {
++                            boolean flag2 = Math.abs(j3) == l2;
++
++                            if (!flag2 && !flag1) {
++                                continue;
++                            }
+                         }
+-                    }
+ 
+-                    int k3 = j1 + j3;
+-                    int l3 = k1 + i3;
+-                    Holder<Biome> holder = biomeresolver.getNoiseBiome(k3, i2, l3);
++                        int k3 = j1 + j3;
++                        int l3 = k1 + i3;
++                        Holder<Biome> holder = biomeresolver.getNoiseBiome(k3, i2, l3);
++
++                        if (allowed.test(holder)) {
++                            if (pair == null || random.nextInt(j2 + 1) == 0) {
++                                BlockPos blockpos = new BlockPos(QuartPos.toBlock(k3), originY, QuartPos.toBlock(l3));
+ 
+-                    if (allowed.test(holder)) {
+-                        if (pair == null || random.nextInt(j2 + 1) == 0) {
+-                            BlockPos blockpos = new BlockPos(QuartPos.toBlock(k3), originY, QuartPos.toBlock(l3));
++                                if (findClosest) {
++                                    return Pair.of(blockpos, holder);
++                                }
+ 
+-                            if (findClosest) {
+-                                return Pair.of(blockpos, holder);
++                                pair = Pair.of(blockpos, holder);
+                             }
+ 
+-                            pair = Pair.of(blockpos, holder);
++                            ++j2;
+                         }
+-
+-                        ++j2;
+                     }
+                 }
+             }
+-        }
+ 
+-        return pair;
++            return pair;
++        } finally {
++            if (scopedToClose != null) {
++                scopedToClose.close();
++            }
++        }
+     }
+ 
+     public final BiomeResolver createUncachedResolver(RandomState randomState) {
+@@ -139,5 +157,24 @@ public abstract class BiomeSource {
+         return this.createResolver(sampler);
+     }
+ 
++    // PillowMC: pooled variant for synchronous callers (ChunkGenerator.doCreateBiomes & BiomeSource.findBiomeHorizontal)
++    public interface ScopedBiomeResolver extends BiomeResolver, AutoCloseable {
++        @Override
++        void close();
++    }
++
++    public ScopedBiomeResolver createScopedResolverForChunk(Climate.Sampler sampler, int minQuartX, int minQuartY, int minQuartZ, int quartSizeX, int quartSizeY, int quartSizeZ) {
++        BiomeResolver delegate = this.createResolverForChunk(sampler, minQuartX, minQuartY, minQuartZ, quartSizeX, quartSizeY, quartSizeZ);
++        return new ScopedBiomeResolver() {
++            @Override
++            public Holder<Biome> getNoiseBiome(int x, int y, int z) {
++                return delegate.getNoiseBiome(x, y, z);
++            }
++
++            @Override
++            public void close() {}
++        };
++    }
++
+     public void addDebugInfo(List<String> result, BlockPos feetPos, Climate.Sampler sampler) {}
+ }

@@ -1,0 +1,106 @@
+diff --git a/src/main/java/net/minecraft/world/level/BlockCollisions.java b/src/main/java/net/minecraft/world/level/BlockCollisions.java
+index f0d08dd..ae11ac8 100644
+--- a/src/main/java/net/minecraft/world/level/BlockCollisions.java
++++ b/src/main/java/net/minecraft/world/level/BlockCollisions.java
+@@ -23,11 +23,14 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+     private final CollisionContext context;
+     private final Cursor3D cursor;
+     private final BlockPos.MutableBlockPos pos;
+-    private final VoxelShape entityShape;
++    private @Nullable VoxelShape entityShape;
+     private final CollisionGetter collisionGetter;
+     private final boolean onlySuffocatingBlocks;
+     private @Nullable BlockGetter cachedBlockGetter;
+     private long cachedBlockGetterPos;
++    private net.minecraft.world.level.chunk.@Nullable LevelChunk cachedLevelChunk;
++    private net.minecraft.world.level.chunk.@Nullable LevelChunkSection cachedSection;
++    private int cachedSectionIdx = Integer.MIN_VALUE;
+     private final BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider;
+ 
+     public BlockCollisions(CollisionGetter collisionGetter, @Nullable Entity source, AABB box, boolean onlySuffocatingBlocks, BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider) {
+@@ -37,7 +40,8 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+     public BlockCollisions(CollisionGetter collisionGetter, CollisionContext context, AABB box, boolean onlySuffocatingBlocks, BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider) {
+         this.context = context;
+         this.pos = new BlockPos.MutableBlockPos();
+-        this.entityShape = Shapes.create(box);
++        // PillowMC: lazy entityShape creation (never needed for air, full cubes, or single-box slabs/carpets/paths!)
++        this.entityShape = null;
+         this.collisionGetter = collisionGetter;
+         this.box = box;
+         this.onlySuffocatingBlocks = onlySuffocatingBlocks;
+@@ -64,6 +68,9 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+ 
+             this.cachedBlockGetter = blockgetter;
+             this.cachedBlockGetterPos = i1;
++            this.cachedLevelChunk = (blockgetter instanceof net.minecraft.world.level.chunk.LevelChunk lc) ? lc : null;
++            this.cachedSection = null;
++            this.cachedSectionIdx = Integer.MIN_VALUE;
+             return blockgetter;
+         }
+     }
+@@ -86,10 +93,36 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+                     continue;
+                 }
+ 
+-                this.pos.set(i, j, k);
+-                BlockState blockstate = blockgetter.getBlockState(this.pos);
++                // PillowMC: direct LevelChunkSection access skips all empty-air sections & virtual getBlockState lookup!
++                final BlockState blockstate;
++                net.minecraft.world.level.chunk.LevelChunk lc = this.cachedLevelChunk;
++                if (lc != null) {
++                    int secIdx = lc.getSectionIndex(j);
++                    if (secIdx != this.cachedSectionIdx) {
++                        this.cachedSectionIdx = secIdx;
++                        net.minecraft.world.level.chunk.LevelChunkSection[] secs = lc.getSections();
++                        this.cachedSection = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
++                    }
++                    net.minecraft.world.level.chunk.LevelChunkSection sec = this.cachedSection;
++                    if (sec == null || sec.hasOnlyAir()) {
++                        continue;
++                    }
++                    blockstate = sec.getBlockState(i & 15, j & 15, k & 15);
++                } else {
++                    this.pos.set(i, j, k);
++                    blockstate = blockgetter.getBlockState(this.pos);
++                }
+ 
+-                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos) || l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
++                if (blockstate.isAir()) {
++                    continue;
++                }
++
++                if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
++                    continue;
++                }
++
++                this.pos.set(i, j, k);
++                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos)) {
+                     continue;
+                 }
+ 
+@@ -103,11 +136,22 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+                     return (T) this.resultProvider.apply(this.pos, voxelshape.move((Vec3i) this.pos));
+                 }
+ 
+-                VoxelShape voxelshape1 = voxelshape.move((Vec3i) this.pos);
+-
+-                if (voxelshape1.isEmpty() || !Shapes.joinIsNotEmpty(voxelshape1, this.entityShape, BooleanOp.AND)) {
++                // PillowMC: O(1) zero-alloc bounding-box & single-box intersection test (eliminates IndirectMerger + BitSetDiscreteVoxelShape!)
++                int hit = voxelshape.testMovedIntersectsAABB((double) i, (double) j, (double) k, this.box);
++                if (hit < 0) {
+                     continue;
+                 }
++                VoxelShape voxelshape1 = voxelshape.move((Vec3i) this.pos);
++                if (hit == 0) {
++                    VoxelShape es = this.entityShape;
++                    if (es == null) {
++                        es = Shapes.create(this.box);
++                        this.entityShape = es;
++                    }
++                    if (!Shapes.joinIsNotEmpty(voxelshape1, es, BooleanOp.AND)) {
++                        continue;
++                    }
++                }
+ 
+                 return (T) this.resultProvider.apply(this.pos, voxelshape1);
+             }

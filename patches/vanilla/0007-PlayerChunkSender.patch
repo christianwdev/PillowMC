@@ -1,0 +1,80 @@
+diff --git a/src/main/java/net/minecraft/server/network/PlayerChunkSender.java b/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
+index 1846a74..08fe11d 100644
+--- a/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
++++ b/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
+@@ -93,28 +93,55 @@ public class PlayerChunkSender {
+     }
+ 
+     private List<LevelChunk> collectChunksToSend(ChunkMap chunkMap, ChunkPos playerPos) {
+-        int i = Mth.floor(this.batchQuota);
+-        List<LevelChunk> list;
+-
+-        if (!this.memoryConnection && this.pendingChunks.size() > i) {
+-            Stream stream = this.pendingChunks.stream();
+-
+-            Objects.requireNonNull(playerPos);
+-            LongStream longstream = ((List) stream.collect(Comparators.least(i, Comparator.comparingInt(playerPos::distanceSquared)))).stream().mapToLong(Long::longValue);
+-
+-            Objects.requireNonNull(chunkMap);
+-            list = longstream.mapToObj(chunkMap::getChunkToSend).filter(Objects::nonNull).toList();
+-        } else {
+-            LongStream longstream1 = this.pendingChunks.longStream();
+-
+-            Objects.requireNonNull(chunkMap);
+-            list = longstream1.mapToObj(chunkMap::getChunkToSend).filter(Objects::nonNull).sorted(Comparator.comparingInt((levelchunk) -> {
+-                return playerPos.distanceSquared(levelchunk.getPos());
+-            })).toList();
++        int maxCount = Mth.floor(this.batchQuota);
++        int pendingSize = this.pendingChunks.size();
++        if (pendingSize == 0 || maxCount <= 0) {
++            return List.of();
++        }
++        // PillowMC: zero-boxing primitive distance selection replaces Long-boxed Stream + Comparators.least!
++        final int px = playerPos.x();
++        final int pz = playerPos.z();
++        final boolean limit = !this.memoryConnection && pendingSize > maxCount;
++        final int cap = limit ? maxCount : pendingSize;
++        final long[] bestKeys = new long[cap];
++        final int[] bestDists = new int[cap];
++        int count = 0;
++
++        var it = this.pendingChunks.iterator();
++        while (it.hasNext()) {
++            long key = it.nextLong();
++            int dx = ChunkPos.getX(key) - px;
++            int dz = ChunkPos.getZ(key) - pz;
++            int dist = dx * dx + dz * dz;
++            if (count < cap) {
++                int ins = count;
++                while (ins > 0 && bestDists[ins - 1] > dist) {
++                    bestDists[ins] = bestDists[ins - 1];
++                    bestKeys[ins] = bestKeys[ins - 1];
++                    --ins;
++                }
++                bestDists[ins] = dist;
++                bestKeys[ins] = key;
++                ++count;
++            } else if (dist < bestDists[cap - 1]) {
++                int ins = cap - 1;
++                while (ins > 0 && bestDists[ins - 1] > dist) {
++                    bestDists[ins] = bestDists[ins - 1];
++                    bestKeys[ins] = bestKeys[ins - 1];
++                    --ins;
++                }
++                bestDists[ins] = dist;
++                bestKeys[ins] = key;
++            }
+         }
+ 
+-        for (LevelChunk levelchunk : list) {
+-            this.pendingChunks.remove(levelchunk.getPos().pack());
++        java.util.ArrayList<LevelChunk> list = new java.util.ArrayList<>(count);
++        for (int i = 0; i < count; ++i) {
++            LevelChunk lc = chunkMap.getChunkToSend(bestKeys[i]);
++            if (lc != null) {
++                list.add(lc);
++                this.pendingChunks.remove(bestKeys[i]);
++            }
+         }
+ 
+         return list;

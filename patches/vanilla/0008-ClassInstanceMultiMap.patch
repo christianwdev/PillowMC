@@ -1,0 +1,46 @@
+diff --git a/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java b/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
+index 9674892..1acf7b3 100644
+--- a/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
++++ b/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
+@@ -55,18 +55,32 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+     }
+ 
+     public <S> Collection<S> find(Class<S> index) {
++        return Collections.unmodifiableCollection(this.findRaw(index));
++    }
++
++    // PillowMC: allocation-free raw list lookup (avoids Stream + unmodifiableCollection + Iterator churn in EntitySection)
++    @SuppressWarnings("unchecked")
++    public <S> List<S> findRaw(Class<S> index) {
+         if (!this.baseClass.isAssignableFrom(index)) {
+             throw new IllegalArgumentException("Don't know how to search for " + String.valueOf(index));
+-        } else {
+-            List<? extends T> list = (List) this.byClass.computeIfAbsent(index, (oclass1) -> {
+-                Stream stream = this.allInstances.stream();
+-
+-                Objects.requireNonNull(oclass1);
+-                return (List) stream.filter(oclass1::isInstance).collect(Util.toMutableList());
+-            });
+-
+-            return Collections.unmodifiableCollection(list);
+         }
++        List<T> list = this.byClass.get(index);
++        if (list == null) {
++            List<T> all = this.allInstances;
++            list = new java.util.ArrayList<>();
++            for (int i = 0, n = all.size(); i < n; ++i) {
++                T inst = all.get(i);
++                if (index.isInstance(inst)) {
++                    list.add(inst);
++                }
++            }
++            this.byClass.put(index, list);
++        }
++        return (List<S>) list;
++    }
++
++    public List<T> getAllInstancesRaw() {
++        return this.allInstances;
+     }
+ 
+     public Iterator<T> iterator() {

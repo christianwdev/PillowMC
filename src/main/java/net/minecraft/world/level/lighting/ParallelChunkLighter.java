@@ -1,0 +1,1038 @@
+package net.minecraft.world.level.lighting;
+
+import java.util.Arrays;
+import java.util.function.Predicate;
+import net.minecraft.core.Direction;
+import net.minecraft.server.level.GenerationChunkHolder;
+import net.minecraft.util.StaticCache2D;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.FlatBlockStateIndex;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.phys.shapes.Shapes;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * PillowMC: Lock-free parallel per-chunk initial lighting engine.
+ *
+ * Computes exact SkyLight and BlockLight DataLayers for a center chunk on Worker-Main threads
+ * using the 3x3 chunk neighborhood (guaranteed >= INITIALIZE_LIGHT and read-locked against FEATURES).
+ * Uses flat thread-local 1-byte-per-block section buffers, 32-bit packed BFS queue entries,
+ * O(1) uniform-section skips, and exact horizontal Manhattan-distance pruning (<= 14 from center chunk).
+ * Produces 100% bit-for-bit identical light values to Vanilla SkyLightEngine & BlockLightEngine.
+ */
+public final class ParallelChunkLighter {
+
+    private static final BlockState AIR_STATE = Blocks.AIR.defaultBlockState();
+    private static final Predicate<BlockState> EMISSIVE_PREDICATE = (state) -> state.getLightEmission() != 0;
+
+    // Section classification tags
+    private static final byte SEC_EMPTY = 0;
+    private static final byte SEC_SINGLE_OPAQUE = 1;
+    private static final byte SEC_SINGLE_OTHER = 2;
+    private static final byte SEC_MIXED = 3;
+
+    // Light buffer fill states
+    private static final byte FILL_ZERO = 0;
+    private static final byte FILL_FIFTEEN = 1;
+    private static final byte FILL_ARRAY = 2;
+
+    // Direction bit masks matching Direction.ordinal(): DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5
+    private static final int DIR_DOWN = 1 << 0;
+    private static final int DIR_UP = 1 << 1;
+    private static final int DIR_NORTH = 1 << 2;
+    private static final int DIR_SOUTH = 1 << 3;
+    private static final int DIR_WEST = 1 << 4;
+    private static final int DIR_EAST = 1 << 5;
+    private static final int ALL_DIRS = 0x3F;
+
+    private static final Direction[] DIRECTIONS = Direction.values();
+    private static final int[] DIR_DX = { 0, 0, 0, 0, -1, 1 };
+    private static final int[] DIR_DY = { -1, 1, 0, 0, 0, 0 };
+    private static final int[] DIR_DZ = { 0, 0, -1, 1, 0, 0 };
+    private static final int[] DIR_SKIP_OPPOSITE = {
+        ALL_DIRS & ~DIR_UP,    // after DOWN
+        ALL_DIRS & ~DIR_DOWN,  // after UP
+        ALL_DIRS & ~DIR_SOUTH, // after NORTH
+        ALL_DIRS & ~DIR_NORTH, // after SOUTH
+        ALL_DIRS & ~DIR_EAST,  // after WEST
+        ALL_DIRS & ~DIR_WEST   // after EAST
+    };
+
+    private static final ThreadLocal<WorkState> THREAD_WORK = ThreadLocal.withInitial(WorkState::new);
+
+    public static final class Result {
+        public final DataLayer @Nullable [] skyLayers;
+        public final DataLayer @Nullable [] blockLayers;
+        public final int minLightSec;
+
+        Result(DataLayer @Nullable [] skyLayers, DataLayer @Nullable [] blockLayers, int minLightSec) {
+            this.skyLayers = skyLayers;
+            this.blockLayers = blockLayers;
+            this.minLightSec = minLightSec;
+        }
+    }
+
+    private ParallelChunkLighter() {}
+
+    public static @Nullable Result lightChunk(LevelLightEngine lightEngine, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess centerChunk) {
+        final int worldSecCount = centerChunk.getSectionsCount();
+        final int lightSecCount = worldSecCount + 2;
+        if (lightSecCount > 32) {
+            // 9-bit gy supports up to 512 blocks (32 light sections). Fallback to vanilla for ultra-tall custom worlds.
+            return null;
+        }
+
+        final boolean hasSky = lightEngine.hasSkyLight();
+        final boolean hasBlock = lightEngine.hasBlockLight();
+        if (!hasSky && !hasBlock) {
+            return new Result(null, null, centerChunk.getMinSectionY() - 1);
+        }
+
+        final ChunkPos centerPos = centerChunk.getPos();
+        final int cx = centerPos.x();
+        final int cz = centerPos.z();
+        final int minSec = centerChunk.getMinSectionY();
+        final int minLightSec = minSec - 1;
+
+        final WorkState ws = THREAD_WORK.get();
+        ws.prepare(worldSecCount, lightSecCount);
+
+        // 1. Gather 3x3 chunks and classify every world section
+        final ChunkAccess[] grid = ws.chunks;
+        final LevelChunkSection[] sections = ws.sections;
+        final byte[] secKind = ws.secKind;
+        final BlockState[] secSingle = ws.secSingle;
+        final short[][] secFlatIds = ws.secFlatIds;
+        final boolean[] secNonEmpty = ws.secNonEmpty;
+        Arrays.fill(secNonEmpty, 0, 9 * lightSecCount, false);
+
+        for (int dz = -1; dz <= 1; ++dz) {
+            int rowBase = (dz + 1) * 3;
+            for (int dx = -1; dx <= 1; ++dx) {
+                int cidx = rowBase + (dx + 1);
+                ChunkAccess c;
+                if (dx == 0 && dz == 0) {
+                    c = centerChunk;
+                } else {
+                    if (!chunks.contains(cx + dx, cz + dz)) {
+                        return null;
+                    }
+                    GenerationChunkHolder holder = chunks.get(cx + dx, cz + dz);
+                    c = holder != null ? holder.getLatestChunk() : null;
+                }
+                if (c == null) {
+                    return null;
+                }
+                grid[cidx] = c;
+                LevelChunkSection[] cSecs = c.getSections();
+                if (cSecs.length != worldSecCount) {
+                    return null;
+                }
+                int wBase = cidx * worldSecCount;
+                int lBase = cidx * lightSecCount;
+                for (int s = 0; s < worldSecCount; ++s) {
+                    LevelChunkSection sec = cSecs[s];
+                    sections[wBase + s] = sec;
+                    if (sec == null || sec.hasOnlyAir()) {
+                        secKind[wBase + s] = SEC_EMPTY;
+                        secSingle[wBase + s] = null;
+                        secFlatIds[wBase + s] = null;
+                    } else {
+                        secNonEmpty[lBase + s + 1] = true;
+                        short[] flat = sec.getFlatIdsOrNull();
+                        if (flat != null) {
+                            secKind[wBase + s] = SEC_MIXED;
+                            secSingle[wBase + s] = null;
+                            secFlatIds[wBase + s] = flat;
+                        } else {
+                            secFlatIds[wBase + s] = null;
+                            BlockState single = sec.getSingleBlockState();
+                            secSingle[wBase + s] = single;
+                            if (single != null) {
+                                if (single.getLightDampening() >= 15 && single.getLightEmission() == 0) {
+                                    secKind[wBase + s] = SEC_SINGLE_OPAQUE;
+                                } else {
+                                    secKind[wBase + s] = SEC_SINGLE_OTHER;
+                                }
+                            } else {
+                                secKind[wBase + s] = SEC_MIXED;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Compute exact 3x3x3 needsLightSec mask for every (cidx, lsy) and detect floating-section gaps
+        final boolean[] needsLightSec = ws.needsLightSec;
+        final int[] colTopSec = ws.colTopSec;
+        final int[] colBottomSec = ws.colBottomSec;
+        boolean hasGap = false;
+        int anyCenterNeeds = 0;
+
+        for (int gzC = 0; gzC < 3; ++gzC) {
+            for (int gxC = 0; gxC < 3; ++gxC) {
+                int cidx = gzC * 3 + gxC;
+                int lBase = cidx * lightSecCount;
+                int top = 0;
+                int bot = lightSecCount;
+                int nxMin = Math.max(0, gxC - 1);
+                int nxMax = Math.min(2, gxC + 1);
+                int nzMin = Math.max(0, gzC - 1);
+                int nzMax = Math.min(2, gzC + 1);
+
+                for (int lsy = 0; lsy < lightSecCount; ++lsy) {
+                    int yMin = Math.max(0, lsy - 1);
+                    int yMax = Math.min(lightSecCount - 1, lsy + 1);
+                    boolean needed = false;
+                    outer:
+                    for (int nzC = nzMin; nzC <= nzMax; ++nzC) {
+                        for (int nxC = nxMin; nxC <= nxMax; ++nxC) {
+                            int nBase = (nzC * 3 + nxC) * lightSecCount;
+                            for (int ny = yMin; ny <= yMax; ++ny) {
+                                if (secNonEmpty[nBase + ny]) {
+                                    needed = true;
+                                    break outer;
+                                }
+                            }
+                        }
+                    }
+                    needsLightSec[lBase + lsy] = needed;
+                    if (needed) {
+                        top = lsy + 1;
+                        if (lsy < bot) bot = lsy;
+                    }
+                }
+                colTopSec[cidx] = top;
+                colBottomSec[cidx] = bot;
+                if (cidx == 4 && top > 0) {
+                    anyCenterNeeds = top;
+                }
+                if (top > bot) {
+                    for (int lsy = bot; lsy < top; ++lsy) {
+                        if (!needsLightSec[lBase + lsy]) {
+                            hasGap = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (anyCenterNeeds == 0) {
+            return new Result(null, null, minLightSec);
+        }
+
+        DataLayer[] skyLayers = hasSky ? computeSkyLight(ws, minLightSec, worldSecCount, lightSecCount, hasGap) : null;
+        DataLayer[] blockLayers = hasBlock ? computeBlockLight(ws, minLightSec, worldSecCount, lightSecCount) : null;
+
+        return new Result(skyLayers, blockLayers, minLightSec);
+    }
+
+    private static DataLayer[] computeSkyLight(WorkState ws, int minLightSec, int worldSecCount, int lightSecCount, boolean hasGap) {
+        final int minLightY = minLightSec << 4;
+        final int maxLightHeight = lightSecCount << 4;
+        final ChunkAccess[] grid = ws.chunks;
+        final boolean[] needsLightSec = ws.needsLightSec;
+        final int[] colTopSec = ws.colTopSec;
+        final int[] skyH = ws.skyH;
+
+        // 1. Unpack lowestSourceY for gx in [1..46], gz in [1..46]
+        int maxAllH = Integer.MIN_VALUE;
+        int maxCenterAndEdgeH = Integer.MIN_VALUE;
+
+        for (int gzC = 0; gzC < 3; ++gzC) {
+            int zStart = (gzC == 0) ? 1 : 0;
+            int zEnd = (gzC == 2) ? 15 : 16;
+            int baseGz = gzC << 4;
+            for (int gxC = 0; gxC < 3; ++gxC) {
+                int xStart = (gxC == 0) ? 1 : 0;
+                int xEnd = (gxC == 2) ? 15 : 16;
+                int baseGx = gxC << 4;
+                ChunkSkyLightSources src = grid[gzC * 3 + gxC].getSkyLightSources();
+                for (int lz = zStart; lz < zEnd; ++lz) {
+                    int gz = baseGz + lz;
+                    int row = gz * 48;
+                    boolean zInCenterEdge = (gz >= 15 && gz <= 32);
+                    for (int lx = xStart; lx < xEnd; ++lx) {
+                        int gx = baseGx + lx;
+                        int h = src.getLowestSourceY(lx, lz);
+                        skyH[row + gx] = h;
+                        if (h > maxAllH) maxAllH = h;
+                        if (zInCenterEdge && gx >= 15 && gx <= 32 && h > maxCenterAndEdgeH) {
+                            maxCenterAndEdgeH = h;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Mark uniform all-15 sky sections above terrain in O(1)
+        final byte[] secFill = ws.secFill;
+        for (int cidx = 0; cidx < 9; ++cidx) {
+            int lBase = cidx * lightSecCount;
+            int top = colTopSec[cidx];
+            int cutoffH = (cidx == 4) ? maxCenterAndEdgeH : maxAllH;
+            for (int lsy = top - 1; lsy >= 0; --lsy) {
+                int slot = lBase + lsy;
+                if (!needsLightSec[slot]) continue;
+                int secMinY = minLightY + (lsy << 4);
+                if (secMinY > cutoffH) {
+                    secFill[slot] = FILL_FIFTEEN;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 3. Seed sky sources for every column with horizontal Manhattan distance <= 14 from center chunk [16..31, 16..31]
+        ws.qHead = 0;
+        ws.qTail = 0;
+        final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
+        final short[][] secFlatIds = ws.secFlatIds;
+        final byte[] secKind = ws.secKind;
+
+        for (int gz = 2; gz <= 45; ++gz) {
+            int dz = gz < 16 ? 16 - gz : (gz > 31 ? gz - 31 : 0);
+            int maxDx = 14 - dz;
+            int gxMin = Math.max(2, 16 - maxDx);
+            int gxMax = Math.min(45, 31 + maxDx);
+            int row = gz * 48;
+            int gzC = gz >> 4;
+            int lz = gz & 15;
+            int lzShift = lz << 4;
+
+            for (int gx = gxMin; gx <= gxMax; ++gx) {
+                int cidx = gzC * 3 + (gx >> 4);
+                int top = colTopSec[cidx];
+                if (top == 0) continue;
+
+                int l2 = skyH[row + gx];
+                int nH = skyH[row - 48 + gx];
+                int sH = skyH[row + 48 + gx];
+                int wH = skyH[row + gx - 1];
+                int eH = skyH[row + gx + 1];
+                int i4 = Math.max(Math.max(nH, sH), Math.max(wH, eH));
+                int lx = gx & 15;
+                int xzOff = lzShift | lx;
+                int lBase = cidx * lightSecCount;
+                int wBase = cidx * worldSecCount;
+
+                for (int lsy = top - 1; lsy >= 0; --lsy) {
+                    int slot = lBase + lsy;
+                    if (!needsLightSec[slot]) continue;
+                    int secMinY = minLightY + (lsy << 4);
+                    int secMaxY = secMinY + 15;
+                    if (l2 > secMaxY) break;
+                    if (secFill[slot] == FILL_FIFTEEN) continue;
+
+                    byte[] buf = ws.getWritableBuf(slot);
+                    int wSec = lsy - 1;
+                    boolean secAir = (wSec < 0 || wSec >= worldSecCount || secKind[wBase + wSec] == SEC_EMPTY);
+                    short[] wFlat = (!secAir && wSec >= 0 && wSec < worldSecCount) ? secFlatIds[wBase + wSec] : null;
+                    int yBot = Math.max(secMinY, l2);
+                    for (int y = secMaxY; y >= yBot; --y) {
+                        int off = ((y & 15) << 8) | xzOff;
+                        buf[off] = 15;
+                        if (y == l2 || y < i4) {
+                            int dirMask = 0;
+                            if (y == l2) dirMask |= DIR_DOWN;
+                            if (y < nH) dirMask |= DIR_NORTH;
+                            if (y < sH) dirMask |= DIR_SOUTH;
+                            if (y < wH) dirMask |= DIR_WEST;
+                            if (y < eH) dirMask |= DIR_EAST;
+                            boolean fromEmpty = secAir || (wFlat != null && emptyShapeTable[wFlat[off] & 0xFFFF]);
+                            ws.enqueue(packEntry(gx, gz, y - minLightY, 15, dirMask, fromEmpty));
+                        }
+                    }
+                    if (l2 >= secMinY) break;
+                }
+            }
+        }
+
+        // 4. Drain SkyLight BFS queue
+        drainSkyQueue(ws, worldSecCount, lightSecCount, maxLightHeight, hasGap);
+
+        // 5. Extract center chunk's sky DataLayers and reset work buffers
+        DataLayer[] result = extractCenterLayers(ws, lightSecCount, true);
+        ws.resetBuffers(lightSecCount);
+        return result;
+    }
+
+    private static void drainSkyQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight, boolean hasGap) {
+        final boolean[] needsLightSec = ws.needsLightSec;
+        final byte[] secFill = ws.secFill;
+        final byte[][] secBufs = ws.secBufs;
+        final LevelChunkSection[] sections = ws.sections;
+        final byte[] secKind = ws.secKind;
+        final BlockState[] secSingle = ws.secSingle;
+        final short[][] secFlatIds = ws.secFlatIds;
+        final byte[] dampTable = FlatBlockStateIndex.lightDampTable();
+        final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
+        final BlockState[] byIdTable = FlatBlockStateIndex.byIdTable();
+
+        while (ws.qHead < ws.qTail) {
+            final int entry = ws.queue[ws.qHead++];
+            final int gx = entry & 63;
+            final int gz = (entry >>> 6) & 63;
+            final int gy = (entry >>> 12) & 511;
+            final int fromLevel = (entry >>> 21) & 15;
+            final int dirMask = (entry >>> 25) & 63;
+            boolean fromEmptyShape = entry < 0;
+
+            final int fromCidx = (gz >> 4) * 3 + (gx >> 4);
+            final int fromLsy = gy >> 4;
+            final int fromSlot = fromCidx * lightSecCount + fromLsy;
+            final int curFromLevel = getLight(secFill, secBufs, fromSlot, gx & 15, gy & 15, gz & 15);
+            if (curFromLevel != fromLevel) {
+                continue;
+            }
+
+            final int emptyBelow = (hasGap && (gy & 15) == 0 && ((gx & 15) == 0 || (gx & 15) == 15 || (gz & 15) == 0 || (gz & 15) == 15))
+                    ? countEmptySectionsBelow(ws, fromCidx, fromLsy, lightSecCount)
+                    : 0;
+
+            final int maxNewLevel = fromLevel - 1;
+            BlockState fromState = fromEmptyShape ? AIR_STATE : null;
+            boolean fromEmptyResolved = fromEmptyShape;
+
+            for (int d = 0; d < 6; ++d) {
+                if ((dirMask & (1 << d)) == 0) continue;
+
+                final int nx = gx + DIR_DX[d];
+                final int ny = gy + DIR_DY[d];
+                final int nz = gz + DIR_DZ[d];
+                if (nx < 0 || nx >= 48 || nz < 0 || nz >= 48 || ny < 0 || ny >= maxLightHeight) {
+                    continue;
+                }
+
+                // Exact horizontal distance pruning to center chunk [16..31, 16..31]
+                final int dx = nx < 16 ? 16 - nx : (nx > 31 ? nx - 31 : 0);
+                final int dz = nz < 16 ? 16 - nz : (nz > 31 ? nz - 31 : 0);
+                final int dist = dx + dz;
+                if (maxNewLevel <= dist) {
+                    continue;
+                }
+
+                final int toCidx = (nz >> 4) * 3 + (nx >> 4);
+                final int toLsy = ny >> 4;
+                final int toSlot = toCidx * lightSecCount + toLsy;
+                if (!needsLightSec[toSlot]) {
+                    continue;
+                }
+
+                final int nlx = nx & 15;
+                final int nly = ny & 15;
+                final int nlz = nz & 15;
+                final int curLevel = getLight(secFill, secBufs, toSlot, nlx, nly, nlz);
+                if (maxNewLevel <= curLevel) {
+                    continue;
+                }
+
+                final int newLevel;
+                final boolean toEmpty;
+                final int toWorldSec = toLsy - 1;
+                if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                    newLevel = maxNewLevel;
+                    toEmpty = true;
+                } else {
+                    final int wIdx = toCidx * worldSecCount + toWorldSec;
+                    final byte kind = secKind[wIdx];
+                    if (kind == SEC_EMPTY) {
+                        newLevel = maxNewLevel;
+                        toEmpty = true;
+                    } else if (kind == SEC_SINGLE_OPAQUE) {
+                        continue;
+                    } else {
+                        final short[] toFlat = secFlatIds[wIdx];
+                        final BlockState toState;
+                        final int toSid;
+                        if (toFlat != null) {
+                            toSid = toFlat[(nly << 8) | (nlz << 4) | nlx] & 0xFFFF;
+                            newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+                            if (newLevel <= curLevel) {
+                                continue;
+                            }
+                            toEmpty = emptyShapeTable[toSid];
+                            toState = null;
+                        } else {
+                            toState = (kind == SEC_SINGLE_OTHER)
+                                    ? secSingle[wIdx]
+                                    : sections[wIdx].getBlockState(nlx, nly, nlz);
+                            final int damp = toState.getLightDampening();
+                            newLevel = fromLevel - (damp > 1 ? damp : 1);
+                            if (newLevel <= curLevel) {
+                                continue;
+                            }
+                            toEmpty = LightEngine.isEmptyShape(toState);
+                            toSid = -1;
+                        }
+                        if (!fromEmptyShape || !toEmpty) {
+                            if (!fromEmptyResolved) {
+                                fromEmptyResolved = true;
+                                fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromLsy - 1, worldSecCount, gx & 15, gy & 15, gz & 15);
+                                fromEmptyShape = LightEngine.isEmptyShape(fromState);
+                            }
+                            if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                ws.getWritableBuf(toSlot)[(nly << 8) | (nlz << 4) | nlx] = (byte) newLevel;
+                if (newLevel > 1 && newLevel > dist) {
+                    ws.enqueue(packEntry(nx, nz, ny, newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
+                }
+
+                if (emptyBelow != 0) {
+                    propagateFromEmptySections(ws, nx, ny, nz, d, newLevel, emptyBelow, lightSecCount, dist);
+                }
+            }
+        }
+    }
+
+    private static int countEmptySectionsBelow(WorkState ws, int cidx, int lsy, int lightSecCount) {
+        int lBase = cidx * lightSecCount;
+        int bot = ws.colBottomSec[cidx];
+        int count = 0;
+        for (int s = lsy - 1; s >= bot; --s) {
+            if (ws.needsLightSec[lBase + s]) {
+                break;
+            }
+            ++count;
+        }
+        return count;
+    }
+
+    private static void propagateFromEmptySections(WorkState ws, int nx, int ny, int nz, int dir, int toLevel, int emptyBelow, int lightSecCount, int dist) {
+        final int nlx = nx & 15;
+        final int nlz = nz & 15;
+        final boolean crossed = switch (dir) {
+            case 2 -> nlz == 15; // NORTH
+            case 3 -> nlz == 0;  // SOUTH
+            case 4 -> nlx == 15; // WEST
+            case 5 -> nlx == 0;  // EAST
+            default -> false;
+        };
+        if (!crossed) return;
+
+        final int toCidx = (nz >> 4) * 3 + (nx >> 4);
+        final int lBase = toCidx * lightSecCount;
+        final int startLsy = (ny >> 4) - 1;
+        final int endLsy = Math.max(0, startLsy - emptyBelow + 1);
+        final int xzOff = (nlz << 4) | nlx;
+        final int skipOpp = DIR_SKIP_OPPOSITE[dir];
+
+        for (int s = startLsy; s >= endLsy; --s) {
+            int slot = lBase + s;
+            if (!ws.needsLightSec[slot]) continue;
+            byte[] buf = ws.getWritableBuf(slot);
+            int baseGy = s << 4;
+            for (int ly = 15; ly >= 0; --ly) {
+                buf[(ly << 8) | xzOff] = (byte) toLevel;
+                if (toLevel > 1 && toLevel > dist) {
+                    ws.enqueue(packEntry(nx, nz, baseGy + ly, toLevel, skipOpp, true));
+                }
+            }
+        }
+    }
+
+    private static DataLayer @Nullable [] computeBlockLight(WorkState ws, int minLightSec, int worldSecCount, int lightSecCount) {
+        final int maxLightHeight = lightSecCount << 4;
+        final boolean[] needsLightSec = ws.needsLightSec;
+        final LevelChunkSection[] sections = ws.sections;
+        final byte[] secKind = ws.secKind;
+        final BlockState[] secSingle = ws.secSingle;
+
+        ws.qHead = 0;
+        ws.qTail = 0;
+        boolean anyCenterSource = false;
+
+        // 1. Seed emissive blocks from 3x3 neighborhood (skipping empty, solid-opaque, and non-emissive sections in O(1))
+        for (int gzC = 0; gzC < 3; ++gzC) {
+            int baseGz = gzC << 4;
+            int lzMin = (gzC == 0) ? 2 : 0;
+            int lzMax = (gzC == 2) ? 13 : 15;
+            for (int gxC = 0; gxC < 3; ++gxC) {
+                int baseGx = gxC << 4;
+                int lxMin = (gxC == 0) ? 2 : 0;
+                int lxMax = (gxC == 2) ? 13 : 15;
+                int cidx = gzC * 3 + gxC;
+                int wBase = cidx * worldSecCount;
+                int lBase = cidx * lightSecCount;
+
+                for (int s = 0; s < worldSecCount; ++s) {
+                    byte kind = secKind[wBase + s];
+                    if (kind == SEC_EMPTY || kind == SEC_SINGLE_OPAQUE) {
+                        continue;
+                    }
+                    int lsy = s + 1;
+                    int slot = lBase + lsy;
+                    if (!needsLightSec[slot]) {
+                        continue;
+                    }
+                    int baseGy = lsy << 4;
+
+                    if (kind == SEC_SINGLE_OTHER) {
+                        BlockState st = secSingle[wBase + s];
+                        int em = st.getLightEmission();
+                        if (em <= 0) continue;
+                        boolean emptyShape = LightEngine.isEmptyShape(st);
+                        byte[] buf = ws.getWritableBuf(slot);
+                        for (int lz = lzMin; lz <= lzMax; ++lz) {
+                            int gz = baseGz + lz;
+                            int dz = gz < 16 ? 16 - gz : (gz > 31 ? gz - 31 : 0);
+                            if (em <= dz) continue;
+                            for (int lx = lxMin; lx <= lxMax; ++lx) {
+                                int gx = baseGx + lx;
+                                int dx = gx < 16 ? 16 - gx : (gx > 31 ? gx - 31 : 0);
+                                int dist = dx + dz;
+                                if (em <= dist) continue;
+                                if (cidx == 4) anyCenterSource = true;
+                                int xzOff = (lz << 4) | lx;
+                                for (int ly = 0; ly < 16; ++ly) {
+                                    int off = (ly << 8) | xzOff;
+                                    if (em > (buf[off] & 0xFF)) {
+                                        buf[off] = (byte) em;
+                                    }
+                                    if (em > 1) {
+                                        ws.enqueue(packEntry(gx, gz, baseGy + ly, em, ALL_DIRS, emptyShape));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        LevelChunkSection sec = sections[wBase + s];
+                        if (!sec.maybeHasEmissive()) {
+                            continue;
+                        }
+                        short[] offsets = sec.getOrBuildEmissiveOffsets();
+                        if (offsets.length == 0) {
+                            continue;
+                        }
+                        short[] flatIds = ws.secFlatIds[wBase + s];
+                        byte[] buf = null;
+                        if (flatIds != null) {
+                            final byte[] emTable = FlatBlockStateIndex.lightEmissionTable();
+                            final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
+                            for (int oi = 0, olen = offsets.length; oi < olen; ++oi) {
+                                int off = offsets[oi] & 0xFFFF;
+                                int lx = off & 15;
+                                int lz = (off >>> 4) & 15;
+                                if (lx < lxMin || lx > lxMax || lz < lzMin || lz > lzMax) continue;
+                                int sid = flatIds[off] & 0xFFFF;
+                                int em = emTable[sid] & 0xFF;
+                                if (em == 0) continue;
+                                int gx = baseGx + lx;
+                                int gz = baseGz + lz;
+                                int dx = gx < 16 ? 16 - gx : (gx > 31 ? gx - 31 : 0);
+                                int dz = gz < 16 ? 16 - gz : (gz > 31 ? gz - 31 : 0);
+                                int dist = dx + dz;
+                                if (em > dist) {
+                                    if (buf == null) {
+                                        buf = ws.getWritableBuf(slot);
+                                    }
+                                    if (cidx == 4) anyCenterSource = true;
+                                    if (em > (buf[off] & 0xFF)) {
+                                        buf[off] = (byte) em;
+                                    }
+                                    if (em > 1) {
+                                        ws.enqueue(packEntry(gx, gz, baseGy + (off >>> 8), em, ALL_DIRS, emptyShapeTable[sid]));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int oi = 0, olen = offsets.length; oi < olen; ++oi) {
+                                int off = offsets[oi] & 0xFFFF;
+                                int lx = off & 15;
+                                int lz = (off >>> 4) & 15;
+                                if (lx < lxMin || lx > lxMax || lz < lzMin || lz > lzMax) continue;
+                                int ly = off >>> 8;
+                                BlockState st = sec.getBlockState(lx, ly, lz);
+                                int em = st.getLightEmission();
+                                if (em == 0) continue;
+                                int gx = baseGx + lx;
+                                int gz = baseGz + lz;
+                                int dx = gx < 16 ? 16 - gx : (gx > 31 ? gx - 31 : 0);
+                                int dz = gz < 16 ? 16 - gz : (gz > 31 ? gz - 31 : 0);
+                                int dist = dx + dz;
+                                if (em > dist) {
+                                    if (buf == null) {
+                                        buf = ws.getWritableBuf(slot);
+                                    }
+                                    if (cidx == 4) anyCenterSource = true;
+                                    if (em > (buf[off] & 0xFF)) {
+                                        buf[off] = (byte) em;
+                                    }
+                                    if (em > 1) {
+                                        ws.enqueue(packEntry(gx, gz, baseGy + ly, em, ALL_DIRS, LightEngine.isEmptyShape(st)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ws.qTail == 0 && !anyCenterSource) {
+            // Fast path: zero emissive blocks can reach center chunk (common ~60% of Overworld chunks)
+            ws.resetBuffers(lightSecCount);
+            return null;
+        }
+
+        // 2. Drain BlockLight BFS queue
+        drainBlockQueue(ws, worldSecCount, lightSecCount, maxLightHeight);
+
+        // 3. Extract center chunk's block DataLayers and reset work buffers
+        DataLayer[] result = extractCenterLayers(ws, lightSecCount, false);
+        ws.resetBuffers(lightSecCount);
+        return result;
+    }
+
+    private static void drainBlockQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
+        final boolean[] needsLightSec = ws.needsLightSec;
+        final byte[] secFill = ws.secFill;
+        final byte[][] secBufs = ws.secBufs;
+        final LevelChunkSection[] sections = ws.sections;
+        final byte[] secKind = ws.secKind;
+        final BlockState[] secSingle = ws.secSingle;
+        final short[][] secFlatIds = ws.secFlatIds;
+        final byte[] dampTable = FlatBlockStateIndex.lightDampTable();
+        final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
+        final BlockState[] byIdTable = FlatBlockStateIndex.byIdTable();
+
+        while (ws.qHead < ws.qTail) {
+            final int entry = ws.queue[ws.qHead++];
+            final int gx = entry & 63;
+            final int gz = (entry >>> 6) & 63;
+            final int gy = (entry >>> 12) & 511;
+            final int fromLevel = (entry >>> 21) & 15;
+            final int dirMask = (entry >>> 25) & 63;
+            boolean fromEmptyShape = entry < 0;
+
+            final int fromCidx = (gz >> 4) * 3 + (gx >> 4);
+            final int fromLsy = gy >> 4;
+            final int fromSlot = fromCidx * lightSecCount + fromLsy;
+            final int curFromLevel = getLight(secFill, secBufs, fromSlot, gx & 15, gy & 15, gz & 15);
+            if (curFromLevel != fromLevel) {
+                continue;
+            }
+
+            final int maxNewLevel = fromLevel - 1;
+            BlockState fromState = fromEmptyShape ? AIR_STATE : null;
+            boolean fromEmptyResolved = fromEmptyShape;
+
+            for (int d = 0; d < 6; ++d) {
+                if ((dirMask & (1 << d)) == 0) continue;
+
+                final int nx = gx + DIR_DX[d];
+                final int ny = gy + DIR_DY[d];
+                final int nz = gz + DIR_DZ[d];
+                if (nx < 0 || nx >= 48 || nz < 0 || nz >= 48 || ny < 0 || ny >= maxLightHeight) {
+                    continue;
+                }
+
+                final int dx = nx < 16 ? 16 - nx : (nx > 31 ? nx - 31 : 0);
+                final int dz = nz < 16 ? 16 - nz : (nz > 31 ? nz - 31 : 0);
+                final int dist = dx + dz;
+                if (maxNewLevel <= dist) {
+                    continue;
+                }
+
+                final int toCidx = (nz >> 4) * 3 + (nx >> 4);
+                final int toLsy = ny >> 4;
+                final int toSlot = toCidx * lightSecCount + toLsy;
+                if (!needsLightSec[toSlot]) {
+                    continue;
+                }
+
+                final int nlx = nx & 15;
+                final int nly = ny & 15;
+                final int nlz = nz & 15;
+                final int curLevel = getLight(secFill, secBufs, toSlot, nlx, nly, nlz);
+                if (maxNewLevel <= curLevel) {
+                    continue;
+                }
+
+                final int newLevel;
+                final boolean toEmpty;
+                final int toWorldSec = toLsy - 1;
+                if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                    newLevel = maxNewLevel;
+                    toEmpty = true;
+                } else {
+                    final int wIdx = toCidx * worldSecCount + toWorldSec;
+                    final byte kind = secKind[wIdx];
+                    if (kind == SEC_EMPTY) {
+                        newLevel = maxNewLevel;
+                        toEmpty = true;
+                    } else if (kind == SEC_SINGLE_OPAQUE) {
+                        continue;
+                    } else {
+                        final short[] toFlat = secFlatIds[wIdx];
+                        final BlockState toState;
+                        final int toSid;
+                        if (toFlat != null) {
+                            toSid = toFlat[(nly << 8) | (nlz << 4) | nlx] & 0xFFFF;
+                            newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+                            if (newLevel <= curLevel) {
+                                continue;
+                            }
+                            toEmpty = emptyShapeTable[toSid];
+                            toState = null;
+                        } else {
+                            toState = (kind == SEC_SINGLE_OTHER)
+                                    ? secSingle[wIdx]
+                                    : sections[wIdx].getBlockState(nlx, nly, nlz);
+                            final int damp = toState.getLightDampening();
+                            newLevel = fromLevel - (damp > 1 ? damp : 1);
+                            if (newLevel <= curLevel) {
+                                continue;
+                            }
+                            toEmpty = LightEngine.isEmptyShape(toState);
+                            toSid = -1;
+                        }
+                        if (!fromEmptyShape || !toEmpty) {
+                            if (!fromEmptyResolved) {
+                                fromEmptyResolved = true;
+                                fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromLsy - 1, worldSecCount, gx & 15, gy & 15, gz & 15);
+                                fromEmptyShape = LightEngine.isEmptyShape(fromState);
+                            }
+                            if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                ws.getWritableBuf(toSlot)[(nly << 8) | (nlz << 4) | nlx] = (byte) newLevel;
+                if (newLevel > 1 && newLevel > dist) {
+                    ws.enqueue(packEntry(nx, nz, ny, newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
+                }
+            }
+        }
+    }
+
+    private static DataLayer[] extractCenterLayers(WorkState ws, int lightSecCount, boolean includeUniformZero) {
+        final int centerBase = 4 * lightSecCount;
+        final boolean[] needsLightSec = ws.needsLightSec;
+        final byte[] secFill = ws.secFill;
+        final byte[][] secBufs = ws.secBufs;
+        DataLayer[] layers = new DataLayer[lightSecCount];
+
+        for (int lsy = 0; lsy < lightSecCount; ++lsy) {
+            int slot = centerBase + lsy;
+            if (!needsLightSec[slot]) continue;
+
+            byte fill = secFill[slot];
+            if (fill == FILL_ZERO) {
+                if (includeUniformZero) {
+                    layers[lsy] = new DataLayer(0);
+                }
+            } else if (fill == FILL_FIFTEEN) {
+                layers[lsy] = new DataLayer(15);
+            } else {
+                byte[] src = secBufs[slot];
+                // Check uniformity while packing nibbles (exact DataLayer format: low nibble = even index, high nibble = odd index)
+                int first = src[0] & 15;
+                boolean uniform = true;
+                for (int i = 1; i < 4096; ++i) {
+                    if ((src[i] & 15) != first) {
+                        uniform = false;
+                        break;
+                    }
+                }
+                if (uniform) {
+                    if (first != 0 || includeUniformZero) {
+                        layers[lsy] = new DataLayer(first);
+                    }
+                } else {
+                    byte[] packed = new byte[2048];
+                    for (int i = 0; i < 2048; ++i) {
+                        int j = i << 1;
+                        packed[i] = (byte) ((src[j] & 15) | ((src[j + 1] & 15) << 4));
+                    }
+                    layers[lsy] = new DataLayer(packed);
+                }
+            }
+        }
+        return layers;
+    }
+
+    private static BlockState getBlockStateFast(LevelChunkSection[] sections, byte[] secKind, BlockState[] secSingle, short[][] secFlatIds, BlockState[] byIdTable, int cidx, int worldSec, int worldSecCount, int lx, int ly, int lz) {
+        if (worldSec < 0 || worldSec >= worldSecCount) {
+            return AIR_STATE;
+        }
+        int wIdx = cidx * worldSecCount + worldSec;
+        short[] flat = secFlatIds[wIdx];
+        if (flat != null) {
+            return byIdTable[flat[(ly << 8) | (lz << 4) | lx] & 0xFFFF];
+        }
+        byte kind = secKind[wIdx];
+        if (kind == SEC_EMPTY) {
+            return AIR_STATE;
+        }
+        if (kind != SEC_MIXED) {
+            return secSingle[wIdx];
+        }
+        return sections[wIdx].getBlockState(lx, ly, lz);
+    }
+
+    private static boolean isEdgeOccludedFast(boolean fromEmpty, BlockState fromState, boolean toEmpty, BlockState toState, int toSid, BlockState[] byIdTable, int d) {
+        final short[] faceMaskTable = FlatBlockStateIndex.faceOcclusionMaskTable();
+        final int fromMask;
+        if (fromEmpty) {
+            fromMask = 0;
+        } else {
+            int fSid = FlatBlockStateIndex.idOf(fromState);
+            fromMask = fSid >= 0 ? (faceMaskTable[fSid] & 0xFFFF) : -1;
+        }
+        final int toMask;
+        if (toEmpty) {
+            toMask = 0;
+        } else if (toSid >= 0) {
+            toMask = faceMaskTable[toSid] & 0xFFFF;
+        } else {
+            int tSid = FlatBlockStateIndex.idOf(toState);
+            toMask = tSid >= 0 ? (faceMaskTable[tSid] & 0xFFFF) : -1;
+        }
+        if (fromMask >= 0 && toMask >= 0) {
+            final int dBit = 1 << d;
+            final int oBit = 1 << (d ^ 1);
+            if (((fromMask & (dBit << 6)) != 0) || ((toMask & (oBit << 6)) != 0)) {
+                return true;
+            }
+            if (((fromMask & dBit) == 0) || ((toMask & oBit) == 0)) {
+                return false;
+            }
+        }
+        final BlockState ts = toState != null ? toState : byIdTable[toSid];
+        return shapeOccludes(fromState, ts, DIRECTIONS[d]);
+    }
+
+    private static boolean shapeOccludes(BlockState fromState, BlockState toState, Direction direction) {
+        return Shapes.faceShapeOccludes(
+                LightEngine.getOcclusionShape(fromState, direction),
+                LightEngine.getOcclusionShape(toState, direction.getOpposite()));
+    }
+
+    private static int getLight(byte[] secFill, byte[][] secBufs, int slot, int lx, int ly, int lz) {
+        byte fill = secFill[slot];
+        if (fill == FILL_ARRAY) {
+            return secBufs[slot][(ly << 8) | (lz << 4) | lx] & 0xFF;
+        }
+        return fill == FILL_FIFTEEN ? 15 : 0;
+    }
+
+    private static int packEntry(int gx, int gz, int gy, int level, int dirMask, boolean fromEmptyShape) {
+        int v = (gx & 63) | ((gz & 63) << 6) | ((gy & 511) << 12) | ((level & 15) << 21) | ((dirMask & 63) << 25);
+        return fromEmptyShape ? (v | Integer.MIN_VALUE) : v;
+    }
+
+    private static final class WorkState {
+        final ChunkAccess[] chunks = new ChunkAccess[9];
+        final int[] colTopSec = new int[9];
+        final int[] colBottomSec = new int[9];
+        final int[] skyH = new int[48 * 48];
+
+        int allocWorldSecs;
+        int allocLightSecs;
+        LevelChunkSection[] sections;
+        byte[] secKind;
+        BlockState[] secSingle;
+        short[][] secFlatIds;
+        boolean[] secNonEmpty;
+        boolean[] needsLightSec;
+        byte[] secFill;
+        byte[][] secBufs;
+
+        // Track dirty slots with allocated byte[4096] buffers for O(dirty) cleanup
+        int[] dirtySlots = new int[64];
+        int dirtyCount = 0;
+
+        // Reusable pool of zeroed byte[4096] buffers
+        byte[][] freeBufs = new byte[64][];
+        int freeCount = 0;
+
+        // Flat dynamic int queue
+        int[] queue = new int[65536];
+        int qHead;
+        int qTail;
+
+        void prepare(int worldSecCount, int lightSecCount) {
+            if (worldSecCount > this.allocWorldSecs || lightSecCount > this.allocLightSecs) {
+                this.allocWorldSecs = Math.max(worldSecCount, 24);
+                this.allocLightSecs = Math.max(lightSecCount, 26);
+                int wTotal = 9 * this.allocWorldSecs;
+                int lTotal = 9 * this.allocLightSecs;
+                this.sections = new LevelChunkSection[wTotal];
+                this.secKind = new byte[wTotal];
+                this.secSingle = new BlockState[wTotal];
+                this.secFlatIds = new short[wTotal][];
+                this.secNonEmpty = new boolean[lTotal];
+                this.needsLightSec = new boolean[lTotal];
+                this.secFill = new byte[lTotal];
+                this.secBufs = new byte[lTotal][];
+            } else {
+                Arrays.fill(this.secFill, 0, 9 * lightSecCount, FILL_ZERO);
+            }
+            this.dirtyCount = 0;
+        }
+
+        byte[] getWritableBuf(int slot) {
+            byte fill = this.secFill[slot];
+            if (fill == FILL_ARRAY) {
+                return this.secBufs[slot];
+            }
+            byte[] buf;
+            if (this.freeCount > 0) {
+                buf = this.freeBufs[--this.freeCount];
+                this.freeBufs[this.freeCount] = null;
+            } else {
+                buf = new byte[4096];
+            }
+            if (fill == FILL_FIFTEEN) {
+                Arrays.fill(buf, (byte) 15);
+            }
+            this.secFill[slot] = FILL_ARRAY;
+            this.secBufs[slot] = buf;
+            if (this.dirtyCount == this.dirtySlots.length) {
+                this.dirtySlots = Arrays.copyOf(this.dirtySlots, this.dirtySlots.length * 2);
+            }
+            this.dirtySlots[this.dirtyCount++] = slot;
+            return buf;
+        }
+
+        void resetBuffers(int lightSecCount) {
+            for (int i = 0; i < this.dirtyCount; ++i) {
+                int slot = this.dirtySlots[i];
+                byte[] buf = this.secBufs[slot];
+                this.secBufs[slot] = null;
+                if (buf != null) {
+                    Arrays.fill(buf, (byte) 0);
+                    if (this.freeCount == this.freeBufs.length) {
+                        this.freeBufs = Arrays.copyOf(this.freeBufs, this.freeBufs.length * 2);
+                    }
+                    this.freeBufs[this.freeCount++] = buf;
+                }
+            }
+            this.dirtyCount = 0;
+            Arrays.fill(this.secFill, 0, 9 * lightSecCount, FILL_ZERO);
+        }
+
+        void enqueue(int packed) {
+            int t = this.qTail;
+            if (t == this.queue.length) {
+                this.queue = Arrays.copyOf(this.queue, this.queue.length * 2);
+            }
+            this.queue[t] = packed;
+            this.qTail = t + 1;
+        }
+    }
+}

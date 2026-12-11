@@ -19,8 +19,8 @@ New-Item -ItemType Directory -Force -Path $spigotPatchDir, $vanillaPatchDir | Ou
 Get-ChildItem $spigotPatchDir -Filter "*.patch" | Remove-Item -Force
 Get-ChildItem $vanillaPatchDir -Filter "*.patch" | Remove-Item -Force
 
-# 1. Export Spigot-tracked modified files (diff vs stock-base)
-$modifiedSpigot = @(git -C $spigotSrv diff --name-only stock-base | Where-Object { $_ -like "src/main/java/*" } | Sort-Object)
+# 1. Export Spigot-tracked modified files (diff vs stock-base, including pom.xml)
+$modifiedSpigot = @(git -C $spigotSrv diff --name-only stock-base | Where-Object { $_ -like "src/main/java/*" -or $_ -eq "pom.xml" } | Sort-Object)
 $idx = 1
 foreach ($rel in $modifiedSpigot) {
     $cls = [IO.Path]::GetFileNameWithoutExtension($rel)

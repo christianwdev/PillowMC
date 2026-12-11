@@ -1,0 +1,171 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java b/src/main/java/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+index ecd0cca..3c358e6 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/XoroshiroRandomSource.java
+@@ -12,46 +12,67 @@ public class XoroshiroRandomSource implements RandomSource {
+     public static final Codec<XoroshiroRandomSource> CODEC = Xoroshiro128PlusPlus.CODEC.xmap((xoroshiro128plusplus) -> {
+         return new XoroshiroRandomSource(xoroshiro128plusplus);
+     }, (xoroshirorandomsource) -> {
+-        return xoroshirorandomsource.randomNumberGenerator;
++        return new Xoroshiro128PlusPlus(xoroshirorandomsource.seedLo, xoroshirorandomsource.seedHi);
+     });
+-    private Xoroshiro128PlusPlus randomNumberGenerator;
+-    private final MarsagliaPolarGaussian gaussianSource = new MarsagliaPolarGaussian(this);
++    // PillowMC: inline Xoroshiro128PlusPlus state & lazy MarsagliaPolarGaussian (3 objects -> 1 object on every construction!)
++    private long seedLo;
++    private long seedHi;
++    private MarsagliaPolarGaussian gaussianSource;
+ 
+     public XoroshiroRandomSource(long seed) {
+-        this.randomNumberGenerator = new Xoroshiro128PlusPlus(RandomSupport.upgradeSeedTo128bit(seed));
++        RandomSupport.Seed128bit s = RandomSupport.upgradeSeedTo128bit(seed);
++        this.initSeed128(s.seedLo(), s.seedHi());
+     }
+ 
+     public XoroshiroRandomSource(RandomSupport.Seed128bit seed) {
+-        this.randomNumberGenerator = new Xoroshiro128PlusPlus(seed);
++        this.initSeed128(seed.seedLo(), seed.seedHi());
+     }
+ 
+     public XoroshiroRandomSource(long seedLo, long seedHi) {
+-        this.randomNumberGenerator = new Xoroshiro128PlusPlus(seedLo, seedHi);
++        this.initSeed128(seedLo, seedHi);
+     }
+ 
+     private XoroshiroRandomSource(Xoroshiro128PlusPlus randomNumberGenerator) {
+-        this.randomNumberGenerator = randomNumberGenerator;
++        this.seedLo = randomNumberGenerator.seedLo();
++        this.seedHi = randomNumberGenerator.seedHi();
++    }
++
++    private void initSeed128(long lo, long hi) {
++        if ((lo | hi) == 0L) {
++            this.seedLo = -7046029254386353131L;
++            this.seedHi = 7640891576956012809L;
++        } else {
++            this.seedLo = lo;
++            this.seedHi = hi;
++        }
++    }
++
++    public final void setSeed128(long lo, long hi) {
++        this.initSeed128(lo, hi);
++        if (this.gaussianSource != null) {
++            this.gaussianSource.reset();
++        }
+     }
+ 
+     @Override
+     public RandomSource fork() {
+-        return new XoroshiroRandomSource(this.randomNumberGenerator.nextLong(), this.randomNumberGenerator.nextLong());
++        return new XoroshiroRandomSource(this.nextLong(), this.nextLong());
+     }
+ 
+     @Override
+     public PositionalRandomFactory forkPositional() {
+-        return new XoroshiroRandomSource.XoroshiroPositionalRandomFactory(this.randomNumberGenerator.nextLong(), this.randomNumberGenerator.nextLong());
++        return new XoroshiroRandomSource.XoroshiroPositionalRandomFactory(this.nextLong(), this.nextLong());
+     }
+ 
+     @Override
+     public void setSeed(long seed) {
+-        this.randomNumberGenerator = new Xoroshiro128PlusPlus(RandomSupport.upgradeSeedTo128bit(seed));
+-        this.gaussianSource.reset();
++        RandomSupport.Seed128bit s = RandomSupport.upgradeSeedTo128bit(seed);
++        this.setSeed128(s.seedLo(), s.seedHi());
+     }
+ 
+     @Override
+     public int nextInt() {
+-        return (int) this.randomNumberGenerator.nextLong();
++        return (int) this.nextLong();
+     }
+ 
+     @Override
+@@ -78,12 +99,19 @@ public class XoroshiroRandomSource implements RandomSource {
+ 
+     @Override
+     public long nextLong() {
+-        return this.randomNumberGenerator.nextLong();
++        long i = this.seedLo;
++        long j = this.seedHi;
++        long k = Long.rotateLeft(i + j, 17) + i;
++
++        j ^= i;
++        this.seedLo = Long.rotateLeft(i, 49) ^ j ^ j << 21;
++        this.seedHi = Long.rotateLeft(j, 28);
++        return k;
+     }
+ 
+     @Override
+     public boolean nextBoolean() {
+-        return (this.randomNumberGenerator.nextLong() & 1L) != 0L;
++        return (this.nextLong() & 1L) != 0L;
+     }
+ 
+     @Override
+@@ -98,19 +126,24 @@ public class XoroshiroRandomSource implements RandomSource {
+ 
+     @Override
+     public double nextGaussian() {
+-        return this.gaussianSource.nextGaussian();
++        MarsagliaPolarGaussian g = this.gaussianSource;
++        if (g == null) {
++            g = new MarsagliaPolarGaussian(this);
++            this.gaussianSource = g;
++        }
++        return g.nextGaussian();
+     }
+ 
+     @Override
+     public void consumeCount(int rounds) {
+         for (int j = 0; j < rounds; ++j) {
+-            this.randomNumberGenerator.nextLong();
++            this.nextLong();
+         }
+ 
+     }
+ 
+     private long nextBits(int bits) {
+-        return this.randomNumberGenerator.nextLong() >>> 64 - bits;
++        return this.nextLong() >>> 64 - bits;
+     }
+ 
+     public static class XoroshiroPositionalRandomFactory implements PositionalRandomFactory {
+@@ -131,6 +164,36 @@ public class XoroshiroRandomSource implements RandomSource {
+             return new XoroshiroRandomSource(i1, this.seedHi);
+         }
+ 
++        // PillowMC: zero-allocation positional seed reset into reusable XoroshiroRandomSource
++        public final XoroshiroRandomSource atInto(int x, int y, int z, XoroshiroRandomSource target) {
++            target.setSeed128(Mth.getSeed(x, y, z) ^ this.seedLo, this.seedHi);
++            return target;
++        }
++
++        @Override
++        public float nextFloatAt(int x, int y, int z) {
++            long lo = Mth.getSeed(x, y, z) ^ this.seedLo;
++            long hi = this.seedHi;
++            if ((lo | hi) == 0L) {
++                lo = -7046029254386353131L;
++                hi = 7640891576956012809L;
++            }
++            long first = Long.rotateLeft(lo + hi, 17) + lo;
++            return (float) (first >>> 40) * 5.9604645E-8F;
++        }
++
++        @Override
++        public double nextDoubleAt(int x, int y, int z) {
++            long lo = Mth.getSeed(x, y, z) ^ this.seedLo;
++            long hi = this.seedHi;
++            if ((lo | hi) == 0L) {
++                lo = -7046029254386353131L;
++                hi = 7640891576956012809L;
++            }
++            long first = Long.rotateLeft(lo + hi, 17) + lo;
++            return (double) (first >>> 11) * (double) 1.110223E-16F;
++        }
++
+         @Override
+         public RandomSource fromHashOf(String name) {
+             RandomSupport.Seed128bit randomsupport_seed128bit = RandomSupport.seedFromHashOf(name);

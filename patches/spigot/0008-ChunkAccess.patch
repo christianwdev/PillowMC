@@ -1,0 +1,55 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
+index 8ce68741b..250333799 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -73,6 +73,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     protected final @Nullable BlendingData blendingData;
+     public final Map<Heightmap.Types, Heightmap> heightmaps = Maps.newEnumMap(Heightmap.Types.class);
+     protected ChunkSkyLightSources skyLightSources;
++    private boolean precomputedSkyLightSources;
+     private final Map<Structure, StructureStart> structureStarts = Maps.newHashMap();
+     private final Map<Structure, LongSet> structureReferences = Maps.newHashMap();
+     protected final Map<BlockPos, CompoundTag> pendingBlockEntities = Maps.newHashMap();
+@@ -103,6 +104,18 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         }
+ 
+         replaceMissingSections(containerFactory, this.sections);
++        // PillowMC: enable unpacked flat BlockState[4096] staging on fresh ProtoChunks (packed once into PalettedContainer in SPAWN/FULL)
++        if (sections == null && this instanceof ProtoChunk && !(this instanceof ImposterProtoChunk)) {
++            for (int i = 0; i < this.sections.length; ++i) {
++                this.sections[i].enableFlatStaging();
++            }
++        }
++    }
++
++    public void packFlatSections(boolean recycleToPool) {
++        for (int i = 0; i < this.sections.length; ++i) {
++            this.sections[i].packFlatStates(recycleToPool);
++        }
+     }
+ 
+     private static void replaceMissingSections(PalettedContainerFactory containerFactory, LevelChunkSection[] sections) {
+@@ -506,8 +519,23 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return this;
+     }
+ 
++    public void setPrecomputedSkyLightSources(ChunkSkyLightSources sources) {
++        this.skyLightSources = sources;
++        this.precomputedSkyLightSources = true;
++    }
++
+     public void initializeLightSources() {
++        if (this.precomputedSkyLightSources) {
++            this.precomputedSkyLightSources = false;
++            return;
++        }
+         this.skyLightSources.fillFrom(this);
++        for (int i = 0; i < this.sections.length; ++i) {
++            LevelChunkSection sec = this.sections[i];
++            if (sec != null && !sec.hasOnlyAir() && sec.maybeHasEmissive()) {
++                sec.getOrBuildEmissiveOffsets();
++            }
++        }
+     }
+ 
+     @Override

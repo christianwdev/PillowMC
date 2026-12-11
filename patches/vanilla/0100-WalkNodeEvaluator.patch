@@ -1,0 +1,176 @@
+diff --git a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+index dff5816..f937ecb 100644
+--- a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
++++ b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+@@ -31,9 +31,12 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+     public static final double SPACE_BETWEEN_WALL_POSTS = 0.5D;
+     private static final double DEFAULT_MOB_JUMP_HEIGHT = 1.125D;
++    private static final Direction[] HORIZONTAL_DIRS = new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
++    private static final PathType[] ALL_PATH_TYPES = PathType.values();
+     private final Long2ObjectMap<PathType> pathTypesByPosCacheByMob = new Long2ObjectOpenHashMap();
+     private final Object2BooleanMap<AABB> collisionCache = new Object2BooleanOpenHashMap();
+     private final Node[] reusableNeighbors;
++    private final BlockPos.MutableBlockPos floorPos = new BlockPos.MutableBlockPos();
+ 
+     public WalkNodeEvaluator() {
+         this.reusableNeighbors = new Node[Direction.Plane.HORIZONTAL.length()];
+@@ -134,9 +137,9 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+             j = Mth.floor(Math.max(1.0F, this.mob.maxUpStep()));
+         }
+ 
+-        double d0 = this.getFloorLevel(new BlockPos(pos.x, pos.y, pos.z));
++        double d0 = this.getFloorLevel(this.floorPos.set(pos.x, pos.y, pos.z));
+ 
+-        for (Direction direction : Direction.Plane.HORIZONTAL) {
++        for (Direction direction : HORIZONTAL_DIRS) {
+             Node node1 = this.findAcceptedNode(pos.x + direction.getStepX(), pos.y, pos.z + direction.getStepZ(), j, d0, direction, pathtype1);
+ 
+             this.reusableNeighbors[direction.get2DDataValue()] = node1;
+@@ -145,7 +148,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+             }
+         }
+ 
+-        for (Direction direction1 : Direction.Plane.HORIZONTAL) {
++        for (Direction direction1 : HORIZONTAL_DIRS) {
+             Direction direction2 = direction1.getClockWise();
+ 
+             if (this.isDiagonalValid(pos, this.reusableNeighbors[direction1.get2DDataValue()], this.reusableNeighbors[direction2.get2DDataValue()])) {
+@@ -348,32 +351,73 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     private boolean hasCollisions(AABB aabb) {
+-        return this.collisionCache.computeIfAbsent(aabb, (object) -> {
+-            return !this.currentContext.level().noCollision(this.mob, aabb);
+-        });
++        if (this.collisionCache.containsKey(aabb)) {
++            return this.collisionCache.getBoolean(aabb);
++        }
++        boolean collided = !this.currentContext.level().noCollision(this.mob, aabb);
++        this.collisionCache.put(aabb, collided);
++        return collided;
+     }
+ 
+     protected PathType getCachedPathType(int x, int y, int z) {
+-        return (PathType) this.pathTypesByPosCacheByMob.computeIfAbsent(BlockPos.asLong(x, y, z), (l) -> {
+-            return this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob);
+-        });
++        long key = BlockPos.asLong(x, y, z);
++        PathType cached = this.pathTypesByPosCacheByMob.get(key);
++        if (cached != null) {
++            return cached;
++        }
++        PathType computed = this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob);
++        this.pathTypesByPosCacheByMob.put(key, computed);
++        return computed;
+     }
+ 
+     @Override
+     public PathType getPathTypeOfMob(PathfindingContext context, int x, int y, int z, Mob mob) {
+-        Set<PathType> set = this.getPathTypeWithinMobBB(context, x, y, z);
++        // PillowMC: 64-bit primitive PathType bitmask eliminates EnumSet + Iterator allocation on every A* node!
++        long mask = 0L;
++        final BlockPos mobPos = this.mob.blockPosition();
++        final boolean canPass = this.canPassDoors();
++        final boolean canOpen = canPass && this.canOpenDoors();
++        final int ew = this.entityWidth;
++        final int eh = this.entityHeight;
++        final int ed = this.entityDepth;
++        PathType firstType = null;
++
++        for (int l = 0; l < ew; ++l) {
++            for (int i1 = 0; i1 < eh; ++i1) {
++                for (int j1 = 0; j1 < ed; ++j1) {
++                    PathType pathtype = this.getPathType(context, l + x, i1 + y, j1 + z);
++
++                    if (pathtype == PathType.DOOR_WOOD_CLOSED && canOpen) {
++                        pathtype = PathType.WALKABLE_DOOR;
++                    }
++                    if (pathtype == PathType.DOOR_OPEN && !canPass) {
++                        pathtype = PathType.BLOCKED;
++                    }
++                    if (pathtype == PathType.RAIL && this.getPathType(context, mobPos.getX(), mobPos.getY(), mobPos.getZ()) != PathType.RAIL && this.getPathType(context, mobPos.getX(), mobPos.getY() - 1, mobPos.getZ()) != PathType.RAIL) {
++                        pathtype = PathType.UNPASSABLE_RAIL;
++                    }
+ 
+-        if (set.size() == 1) {
+-            return (PathType) set.iterator().next();
+-        } else if (set.contains(PathType.FENCE)) {
++                    firstType = pathtype;
++                    mask |= (1L << pathtype.ordinal());
++                }
++            }
++        }
++
++        if (Long.bitCount(mask) == 1) {
++            return firstType;
++        } else if ((mask & (1L << PathType.FENCE.ordinal())) != 0L) {
+             return PathType.FENCE;
+-        } else if (set.contains(PathType.UNPASSABLE_RAIL)) {
++        } else if ((mask & (1L << PathType.UNPASSABLE_RAIL.ordinal())) != 0L) {
+             return PathType.UNPASSABLE_RAIL;
+         } else {
+             PathType pathtype = PathType.BLOCKED;
+             float f = mob.getPathfindingMalus(pathtype);
+ 
+-            for (PathType pathtype1 : set) {
++            long rem = mask;
++            while (rem != 0L) {
++                int ord = Long.numberOfTrailingZeros(rem);
++                rem &= rem - 1L;
++                PathType pathtype1 = ALL_PATH_TYPES[ord];
+                 float f1 = mob.getPathfindingMalus(pathtype1);
+ 
+                 if (f1 < 0.0F) {
+@@ -387,7 +431,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+             }
+ 
+             PathType pathtype2 = this.getPathType(context, x, y, z);
+-            boolean flag = this.entityWidth > 1;
++            boolean flag = ew > 1;
+ 
+             if (flag) {
+                 boolean flag1 = mob.getPathfindingMalus(pathtype2) < f;
+@@ -435,17 +479,19 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+     @Override
+     public PathType getPathType(PathfindingContext context, int x, int y, int z) {
+-        return getPathTypeStatic(context, new BlockPos.MutableBlockPos(x, y, z));
++        return getPathTypeStatic(context, x, y, z);
+     }
+ 
+     public static PathType getPathTypeStatic(Mob mob, BlockPos pos) {
+-        return getPathTypeStatic(new PathfindingContext(mob.level(), mob), pos.mutable());
++        return getPathTypeStatic(new PathfindingContext(mob.level(), mob), pos.getX(), pos.getY(), pos.getZ());
+     }
+ 
+     public static PathType getPathTypeStatic(PathfindingContext context, BlockPos.MutableBlockPos pos) {
+-        int i = pos.getX();
+-        int j = pos.getY();
+-        int k = pos.getZ();
++        return getPathTypeStatic(context, pos.getX(), pos.getY(), pos.getZ());
++    }
++
++    // PillowMC: zero-allocation primitive coordinate overload
++    public static PathType getPathTypeStatic(PathfindingContext context, int i, int j, int k) {
+         PathType pathtype = context.getPathTypeFromState(i, j, k);
+ 
+         if (pathtype == PathType.OPEN && j >= context.level().getMinY() + 1) {
+@@ -533,7 +579,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+                 } else if (!blockstate.is(Blocks.WITHER_ROSE) && !blockstate.is(BlockTags.SPELEOTHEMS)) {
+                     FluidState fluidstate = blockstate.getFluidState();
+ 
+-                    if (fluidstate.is(FluidTags.LAVA)) {
++                    if (!fluidstate.isEmpty() && fluidstate.is(FluidTags.LAVA)) {
+                         return PathType.LAVA;
+                     } else if (isBurningBlock(blockstate)) {
+                         return PathType.FIRE;
+@@ -542,7 +588,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+                         return (Boolean) blockstate.getValue(DoorBlock.OPEN) ? PathType.DOOR_OPEN : (doorblock.type().canOpenByHand() ? PathType.DOOR_WOOD_CLOSED : PathType.DOOR_IRON_CLOSED);
+                     } else {
+-                        return block instanceof BaseRailBlock ? PathType.RAIL : (block instanceof LeavesBlock ? PathType.LEAVES : (!blockstate.is(BlockTags.FENCES) && !blockstate.is(BlockTags.WALLS) && (!(block instanceof FenceGateBlock) || (Boolean) blockstate.getValue(FenceGateBlock.OPEN)) ? (!blockstate.isPathfindable(PathComputationType.LAND) ? PathType.BLOCKED : (fluidstate.is(FluidTags.WATER) ? PathType.WATER : PathType.OPEN)) : PathType.FENCE));
++                        return block instanceof BaseRailBlock ? PathType.RAIL : (block instanceof LeavesBlock ? PathType.LEAVES : (!blockstate.is(BlockTags.FENCES) && !blockstate.is(BlockTags.WALLS) && (!(block instanceof FenceGateBlock) || (Boolean) blockstate.getValue(FenceGateBlock.OPEN)) ? (!blockstate.isPathfindable(PathComputationType.LAND) ? PathType.BLOCKED : (!fluidstate.isEmpty() && fluidstate.is(FluidTags.WATER) ? PathType.WATER : PathType.OPEN)) : PathType.FENCE));
+                     }
+                 } else {
+                     return PathType.DAMAGE_CAUTIOUS;

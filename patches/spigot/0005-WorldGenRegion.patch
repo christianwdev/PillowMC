@@ -1,0 +1,176 @@
+diff --git a/src/main/java/net/minecraft/server/level/WorldGenRegion.java b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
+index 94545deaa..c71646449 100644
+--- a/src/main/java/net/minecraft/server/level/WorldGenRegion.java
++++ b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
+@@ -92,6 +92,11 @@ public class WorldGenRegion implements WorldGenLevel {
+     private final int centerChunkX;
+     private final int centerChunkZ;
+     private final int writeRadius;
++    private final int depSize;
++    private final ChunkStatus[] depStatuses;
++    private final @Nullable ChunkStatus centerMaxStatus;
++    private final @Nullable ChunkStatus radius1MaxStatus;
++    private final @Nullable ChunkAccess @Nullable [] writeZone3x3;
+ 
+     public WorldGenRegion(ServerLevel level, StaticCache2D<GenerationChunkHolder> cache, ChunkStep generatingStep, ChunkAccess center) {
+         this.generatingStep = generatingStep;
+@@ -116,6 +121,25 @@ public class WorldGenRegion implements WorldGenLevel {
+         this.centerChunkX = chunkpos.x();
+         this.centerChunkZ = chunkpos.z();
+         this.writeRadius = generatingStep.blockStateWriteRadius();
++        ChunkDependencies deps = generatingStep.directDependencies();
++        this.depSize = deps.size();
++        this.depStatuses = new ChunkStatus[this.depSize];
++        for (int di = 0; di < this.depSize; ++di) {
++            this.depStatuses[di] = deps.get(di);
++        }
++        this.centerMaxStatus = this.depSize > 0 ? this.depStatuses[0] : null;
++        this.radius1MaxStatus = this.depSize > 1 ? this.depStatuses[1] : null;
++        if (this.depSize >= 2) {
++            ChunkAccess[] grid = new ChunkAccess[9];
++            for (int dz = -1; dz <= 1; ++dz) {
++                for (int dx = -1; dx <= 1; ++dx) {
++                    grid[(dx + 1) * 3 + (dz + 1)] = this.cache.get(this.centerChunkX + dx, this.centerChunkZ + dz);
++                }
++            }
++            this.writeZone3x3 = grid;
++        } else {
++            this.writeZone3x3 = null;
++        }
+         this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
+     }
+ 
+@@ -134,13 +158,42 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public ChunkAccess getChunk(int chunkX, int chunkZ) {
++        int dx = chunkX - this.centerChunkX;
++        int dz = chunkZ - this.centerChunkZ;
++        if ((dx | dz) == 0) {
++            return this.center;
++        }
++        ChunkAccess[] grid = this.writeZone3x3;
++        if (grid != null && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess c = grid[(dx + 1) * 3 + (dz + 1)];
++            if (c != null) {
++                return c;
++            }
++        }
+         return this.getChunk(chunkX, chunkZ, ChunkStatus.EMPTY);
+     }
+ 
+     @Override
+     public @Nullable ChunkAccess getChunk(int chunkX, int chunkZ, ChunkStatus targetStatus, boolean loadOrGenerate) {
+-        int k = this.center.getPos().getChessboardDistance(chunkX, chunkZ);
+-        ChunkStatus chunkstatus1 = k >= this.generatingStep.directDependencies().size() ? null : this.generatingStep.directDependencies().get(k);
++        int dx = chunkX - this.centerChunkX;
++        int dz = chunkZ - this.centerChunkZ;
++        if ((dx | dz) == 0) {
++            if (this.centerMaxStatus != null && targetStatus.isOrBefore(this.centerMaxStatus)) {
++                return this.center;
++            }
++        } else if (dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess[] grid = this.writeZone3x3;
++            if (grid != null && this.radius1MaxStatus != null && targetStatus.isOrBefore(this.radius1MaxStatus)) {
++                ChunkAccess c = grid[(dx + 1) * 3 + (dz + 1)];
++                if (c != null) {
++                    return c;
++                }
++            }
++        }
++        int adx = dx < 0 ? -dx : dx;
++        int adz = dz < 0 ? -dz : dz;
++        int k = adx > adz ? adx : adz;
++        ChunkStatus chunkstatus1 = k >= this.depSize ? null : this.depStatuses[k];
+         ChunkAccess chunkaccess;
+ 
+         if (chunkstatus1 != null) {
+@@ -188,8 +241,20 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public BlockState getBlockState(BlockPos pos) {
+-        int i = SectionPos.blockToSectionCoord(pos.getX());
+-        int j = SectionPos.blockToSectionCoord(pos.getZ());
++        int i = pos.getX() >> 4;
++        int j = pos.getZ() >> 4;
++        int dx = i - this.centerChunkX;
++        int dz = j - this.centerChunkZ;
++        if ((dx | dz) == 0) {
++            return this.center.getBlockState(pos);
++        }
++        ChunkAccess[] grid = this.writeZone3x3;
++        if (grid != null && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess c = grid[(dx + 1) * 3 + (dz + 1)];
++            if (c != null) {
++                return c.getBlockState(pos);
++            }
++        }
+ 
+         this.warnIfReadOutsideWriteZone(i, j);
+         return this.getChunk(i, j).getBlockState(pos);
+@@ -197,8 +262,20 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public FluidState getFluidState(BlockPos pos) {
+-        int i = SectionPos.blockToSectionCoord(pos.getX());
+-        int j = SectionPos.blockToSectionCoord(pos.getZ());
++        int i = pos.getX() >> 4;
++        int j = pos.getZ() >> 4;
++        int dx = i - this.centerChunkX;
++        int dz = j - this.centerChunkZ;
++        if ((dx | dz) == 0) {
++            return this.center.getFluidState(pos);
++        }
++        ChunkAccess[] grid = this.writeZone3x3;
++        if (grid != null && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess c = grid[(dx + 1) * 3 + (dz + 1)];
++            if (c != null) {
++                return c.getFluidState(pos);
++            }
++        }
+ 
+         this.warnIfReadOutsideWriteZone(i, j);
+         return this.getChunk(i, j).getFluidState(pos);
+@@ -224,6 +301,19 @@ public class WorldGenRegion implements WorldGenLevel {
+         return this.uncachedBiomeResolver.getNoiseBiome(quartX, quartY, quartZ);
+     }
+ 
++    @Override
++    public @Nullable Holder<Biome> getUniformSectionBiome(int quartX, int quartY, int quartZ) {
++        ChunkAccess chunk = this.getChunk(quartX >> 2, quartZ >> 2, ChunkStatus.BIOMES, false);
++        if (chunk != null) {
++            int secIdx = (quartY >> 2) - chunk.getMinSectionY();
++            net.minecraft.world.level.chunk.LevelChunkSection[] secs = chunk.getSections();
++            if (secIdx >= 0 && secIdx < secs.length) {
++                return secs[secIdx].getSingleBiome();
++            }
++        }
++        return null;
++    }
++
+     @Override
+     public LevelLightEngine getLightEngine() {
+         return this.level.getLightEngine();
+@@ -477,8 +567,20 @@ public class WorldGenRegion implements WorldGenLevel {
+ 
+     @Override
+     public int getHeight(Heightmap.Types type, int x, int z) {
+-        int k = SectionPos.blockToSectionCoord(x);
+-        int l = SectionPos.blockToSectionCoord(z);
++        int k = x >> 4;
++        int l = z >> 4;
++        int dx = k - this.centerChunkX;
++        int dz = l - this.centerChunkZ;
++        if ((dx | dz) == 0) {
++            return this.center.getHeight(type, x & 15, z & 15) + 1;
++        }
++        ChunkAccess[] grid = this.writeZone3x3;
++        if (grid != null && dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++            ChunkAccess c = grid[(dx + 1) * 3 + (dz + 1)];
++            if (c != null) {
++                return c.getHeight(type, x & 15, z & 15) + 1;
++            }
++        }
+ 
+         this.warnIfReadOutsideWriteZone(k, l);
+         return this.getChunk(k, l).getHeight(type, x & 15, z & 15) + 1;

@@ -206,6 +206,7 @@ public final class ChunkWorldgenLock {
                 try {
                     inner = task.asyncWork.get();
                 } catch (Throwable t) {
+                    com.mojang.logging.LogUtils.getLogger().error("[PillowMC] ChunkWorldgenLock async task failed at ({},{})", task.cx, task.cz, t);
                     this.releaseAndWake(task);
                     task.future.completeExceptionally(t);
                     return;

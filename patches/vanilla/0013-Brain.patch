@@ -1,0 +1,197 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/Brain.java b/src/main/java/net/minecraft/world/entity/ai/Brain.java
+index 4729d49..9117436 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/Brain.java
++++ b/src/main/java/net/minecraft/world/entity/ai/Brain.java
+@@ -48,6 +48,11 @@ public class Brain<E extends LivingEntity> {
+     private final Set<Activity> activeActivities = Sets.newHashSet();
+     private Activity defaultActivity;
+     private long lastScheduleUpdate;
++    // PillowMC: flat lazy caches eliminate 3-level TreeMap/HashMap/LinkedHashSet & ObjectArrayList churn on every Brain.tick()
++    private MemorySlot<?> @Nullable [] memorySlotsCache;
++    private Sensor<? super E> @Nullable [] sensorsCache;
++    private BehaviorControl<? super E> @Nullable [] allBehaviorsCache;
++    private BehaviorControl<? super E> @Nullable [] activeBehaviorsCache;
+ 
+     public static <E extends LivingEntity> Brain.Provider<E> provider(Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
+         return new Brain.Provider<E>(ImmutableList.of(), sensorTypes, (livingentity) -> {
+@@ -98,7 +103,9 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     private void registerMemory(MemoryModuleType<?> memoryType) {
+-        this.memories.putIfAbsent(memoryType, MemorySlot.create());
++        if (this.memories.putIfAbsent(memoryType, MemorySlot.create()) == null) {
++            this.memorySlotsCache = null;
++        }
+     }
+ 
+     public Brain() {
+@@ -178,7 +185,7 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     public <U> void setMemory(MemoryModuleType<U> type, Optional<? extends U> optionalValue) {
+-        this.setMemoryInternal(type, optionalValue.orElse((Object) null));
++        this.setMemoryInternal(type, optionalValue.orElse(null));
+     }
+ 
+     private <U> void setMemoryInternal(MemoryMap.Value<U> value) {
+@@ -247,7 +254,7 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     private static <U> void callVisitor(Brain.Visitor visitor, MemoryModuleType<U> memoryModuleType, MemorySlot<?> slot) {
+-        slot.visit(memoryModuleType, visitor);
++        ((MemorySlot<U>) slot).visit(memoryModuleType, visitor);
+     }
+ 
+     public <U> boolean isMemoryValue(MemoryModuleType<U> memoryType, U value) {
+@@ -325,6 +332,7 @@ public class Brain<E extends LivingEntity> {
+             this.activeActivities.clear();
+             this.activeActivities.addAll(this.coreActivities);
+             this.activeActivities.add(activity);
++            this.activeBehaviorsCache = null;
+         }
+     }
+ 
+@@ -391,12 +399,16 @@ public class Brain<E extends LivingEntity> {
+                 return Sets.newLinkedHashSet();
+             })).add(behaviorcontrol);
+         }
++        this.allBehaviorsCache = null;
++        this.activeBehaviorsCache = null;
+ 
+     }
+ 
+     @VisibleForTesting
+     public void removeAllBehaviors() {
+         this.availableBehaviorsByPriority.clear();
++        this.allBehaviorsCache = null;
++        this.activeBehaviorsCache = null;
+     }
+ 
+     public boolean isActive(Activity activity) {
+@@ -410,59 +422,103 @@ public class Brain<E extends LivingEntity> {
+         this.tickEachRunningBehavior(level, body);
+     }
+ 
++    @SuppressWarnings("unchecked")
+     private void tickSensors(ServerLevel level, E body) {
+-        for (Sensor<? super E> sensor : this.sensors.values()) {
+-            sensor.tick(level, body);
++        Sensor<? super E>[] arr = this.sensorsCache;
++        if (arr == null) {
++            arr = this.sensors.values().toArray(new Sensor[0]);
++            this.sensorsCache = arr;
++        }
++        for (int i = 0, n = arr.length; i < n; ++i) {
++            arr[i].tick(level, body);
+         }
+-
+     }
+ 
+     private void forgetOutdatedMemories() {
+-        this.memories.values().forEach(MemorySlot::tick);
++        MemorySlot<?>[] arr = this.memorySlotsCache;
++        if (arr == null) {
++            arr = this.memories.values().toArray(new MemorySlot[0]);
++            this.memorySlotsCache = arr;
++        }
++        for (int i = 0, n = arr.length; i < n; ++i) {
++            arr[i].tick();
++        }
+     }
+ 
+     public void stopAll(ServerLevel level, E body) {
+         long i = body.level().getGameTime();
+ 
+-        for (BehaviorControl<? super E> behaviorcontrol : this.getRunningBehaviors()) {
+-            behaviorcontrol.doStop(level, body, i);
++        BehaviorControl<? super E>[] all = this.getAllBehaviorsArray();
++        for (int idx = 0, n = all.length; idx < n; ++idx) {
++            BehaviorControl<? super E> behaviorcontrol = all[idx];
++            if (behaviorcontrol.getStatus() == Behavior.Status.RUNNING) {
++                behaviorcontrol.doStop(level, body, i);
++            }
+         }
+ 
+     }
+ 
+-    private void startEachNonRunningBehavior(ServerLevel level, E body) {
+-        long i = level.getGameTime();
+-
+-        for (Map<Activity, Set<BehaviorControl<? super E>>> map : this.availableBehaviorsByPriority.values()) {
+-            for (Map.Entry<Activity, Set<BehaviorControl<? super E>>> map_entry : map.entrySet()) {
+-                Activity activity = (Activity) map_entry.getKey();
+-
+-                if (this.activeActivities.contains(activity)) {
+-                    for (BehaviorControl<? super E> behaviorcontrol : (Set) map_entry.getValue()) {
+-                        if (behaviorcontrol.getStatus() == Behavior.Status.STOPPED) {
+-                            behaviorcontrol.tryStart(level, body, i);
+-                        }
++    @SuppressWarnings("unchecked")
++    private BehaviorControl<? super E>[] getAllBehaviorsArray() {
++        BehaviorControl<? super E>[] arr = this.allBehaviorsCache;
++        if (arr == null) {
++            ObjectArrayList<BehaviorControl<? super E>> tmp = new ObjectArrayList<>();
++            for (Map<Activity, Set<BehaviorControl<? super E>>> map : this.availableBehaviorsByPriority.values()) {
++                for (Set<BehaviorControl<? super E>> set : map.values()) {
++                    tmp.addAll(set);
++                }
++            }
++            arr = tmp.toArray(new BehaviorControl[0]);
++            this.allBehaviorsCache = arr;
++        }
++        return arr;
++    }
++
++    @SuppressWarnings("unchecked")
++    private BehaviorControl<? super E>[] getActiveBehaviorsArray() {
++        BehaviorControl<? super E>[] arr = this.activeBehaviorsCache;
++        if (arr == null) {
++            ObjectArrayList<BehaviorControl<? super E>> tmp = new ObjectArrayList<>();
++            for (Map<Activity, Set<BehaviorControl<? super E>>> map : this.availableBehaviorsByPriority.values()) {
++                for (Map.Entry<Activity, Set<BehaviorControl<? super E>>> map_entry : map.entrySet()) {
++                    if (this.activeActivities.contains(map_entry.getKey())) {
++                        tmp.addAll(map_entry.getValue());
+                     }
+                 }
+             }
++            arr = tmp.toArray(new BehaviorControl[0]);
++            this.activeBehaviorsCache = arr;
+         }
++        return arr;
++    }
+ 
++    private void startEachNonRunningBehavior(ServerLevel level, E body) {
++        long i = level.getGameTime();
++        BehaviorControl<? super E>[] active = this.getActiveBehaviorsArray();
++        for (int idx = 0, n = active.length; idx < n; ++idx) {
++            BehaviorControl<? super E> behaviorcontrol = active[idx];
++            if (behaviorcontrol.getStatus() == Behavior.Status.STOPPED) {
++                behaviorcontrol.tryStart(level, body, i);
++            }
++        }
+     }
+ 
+     private void tickEachRunningBehavior(ServerLevel level, E body) {
+         long i = level.getGameTime();
+-
+-        for (BehaviorControl<? super E> behaviorcontrol : this.getRunningBehaviors()) {
+-            behaviorcontrol.tickOrStop(level, body, i);
++        BehaviorControl<? super E>[] all = this.getAllBehaviorsArray();
++        for (int idx = 0, n = all.length; idx < n; ++idx) {
++            BehaviorControl<? super E> behaviorcontrol = all[idx];
++            if (behaviorcontrol.getStatus() == Behavior.Status.RUNNING) {
++                behaviorcontrol.tickOrStop(level, body, i);
++            }
+         }
+-
+     }
+ 
+     private boolean activityRequirementsAreMet(Activity activity) {
+         if (!this.activityRequirements.containsKey(activity)) {
+             return false;
+         } else {
+-            for (Pair<MemoryModuleType<?>, MemoryStatus> pair : (Set) this.activityRequirements.get(activity)) {
++            for (Pair<MemoryModuleType<?>, MemoryStatus> pair : this.activityRequirements.get(activity)) {
+                 MemoryModuleType<?> memorymoduletype = (MemoryModuleType) pair.getFirst();
+                 MemoryStatus memorystatus = (MemoryStatus) pair.getSecond();
+ 

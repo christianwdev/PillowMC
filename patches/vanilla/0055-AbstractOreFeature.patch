@@ -1,0 +1,75 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
+index 0096019..8fe7337 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
+@@ -12,9 +12,11 @@ import net.minecraft.core.Direction;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.block.state.BlockBehaviour;
+ import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.BulkSectionAccess;
+ 
+ public abstract class AbstractOreFeature implements Feature {
+ 
++    private static final Direction[] DIRECTIONS = Direction.values();
+     protected final List<BlockReplacement> targetStates;
+     protected final int size;
+     protected final float discardChanceOnAirExposure;
+@@ -50,6 +52,49 @@ public abstract class AbstractOreFeature implements Feature {
+         return !targetState.target().test(state, orePos, random) ? false : (shouldSkipAirCheck(random, this.discardChanceOnAirExposure) ? true : !isAdjacentToAir(blockGetter, orePos));
+     }
+ 
++    // PillowMC: allocation-free fast overload with direct interior-section & isAllNonAir check
++    protected boolean canPlaceOreFast(BlockState state, BulkSectionAccess sectionAccess, net.minecraft.world.level.chunk.LevelChunkSection section, int lx, int ly, int lz, RandomSource random, BlockReplacement targetState, BlockPos.MutableBlockPos orePos, BlockPos.MutableBlockPos neighborScratch) {
++        if (!targetState.target().test(state, orePos, random)) {
++            return false;
++        }
++        return this.checkAirExposureFast(sectionAccess, section, lx, ly, lz, random, orePos, neighborScratch);
++    }
++
++    protected boolean checkAirExposureFast(BulkSectionAccess sectionAccess, net.minecraft.world.level.chunk.LevelChunkSection section, int lx, int ly, int lz, RandomSource random, BlockPos.MutableBlockPos orePos, BlockPos.MutableBlockPos neighborScratch) {
++        if (shouldSkipAirCheck(random, this.discardChanceOnAirExposure)) {
++            return true;
++        }
++        if (lx > 0 && lx < 15 && ly > 0 && ly < 15 && lz > 0 && lz < 15) {
++            if (section.isAllNonAir()) {
++                return true;
++            }
++            short[] flat = section.getFlatIdsOrNull();
++            if (flat != null) {
++                boolean[] air = net.minecraft.world.level.chunk.FlatBlockStateIndex.airTable();
++                int idx = (ly << 8) | (lz << 4) | lx;
++                return !air[flat[idx - 256] & 0xFFFF]
++                        && !air[flat[idx + 256] & 0xFFFF]
++                        && !air[flat[idx - 16] & 0xFFFF]
++                        && !air[flat[idx + 16] & 0xFFFF]
++                        && !air[flat[idx - 1] & 0xFFFF]
++                        && !air[flat[idx + 1] & 0xFFFF];
++            }
++            return !section.getBlockState(lx, ly - 1, lz).isAir()
++                    && !section.getBlockState(lx, ly + 1, lz).isAir()
++                    && !section.getBlockState(lx, ly, lz - 1).isAir()
++                    && !section.getBlockState(lx, ly, lz + 1).isAir()
++                    && !section.getBlockState(lx - 1, ly, lz).isAir()
++                    && !section.getBlockState(lx + 1, ly, lz).isAir();
++        }
++        for (Direction direction : DIRECTIONS) {
++            neighborScratch.setWithOffset(orePos, direction);
++            if (sectionAccess.getBlockState(neighborScratch).isAir()) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     public static boolean isAdjacentToAir(Function<BlockPos, BlockState> blockGetter, BlockPos pos) {
+         return checkNeighbors(blockGetter, pos, BlockBehaviour.BlockStateBase::isAir);
+     }
+@@ -57,7 +102,7 @@ public abstract class AbstractOreFeature implements Feature {
+     public static boolean checkNeighbors(Function<BlockPos, BlockState> blockGetter, BlockPos pos, Predicate<BlockState> predicate) {
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+ 
+-        for (Direction direction : Direction.values()) {
++        for (Direction direction : DIRECTIONS) {
+             blockpos_mutableblockpos.setWithOffset(pos, direction);
+             if (predicate.test((BlockState) blockGetter.apply(blockpos_mutableblockpos))) {
+                 return true;

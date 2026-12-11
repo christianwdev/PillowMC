@@ -1,0 +1,232 @@
+diff --git a/src/main/java/net/minecraft/world/level/pathfinder/PathFinder.java b/src/main/java/net/minecraft/world/level/pathfinder/PathFinder.java
+index 225c7fb..f89839f 100644
+--- a/src/main/java/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/src/main/java/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -48,36 +48,124 @@ public class PathFinder {
+         this.nodeEvaluator.prepare(level, entity);
+         Node node = this.nodeEvaluator.getStart();
+ 
+-        if (node == null) {
++        if (node == null || targets.isEmpty()) {
++            this.nodeEvaluator.done();
+             return null;
++        }
++        // PillowMC: zero-Stream / zero-HashMap / zero-Iterator flat Target[] pathfinder (with dedicated 1-target fast path!)
++        int n = targets.size();
++        Path path;
++        if (n == 1) {
++            BlockPos bp = targets.iterator().next();
++            Target t = this.nodeEvaluator.getTarget((double) bp.getX(), (double) bp.getY(), (double) bp.getZ());
++            path = this.findPathSingle(node, t, bp, maxPathLength, reachRange, maxVisitedNodesMultiplier);
+         } else {
+-            Map<Target, BlockPos> map = (Map) targets.stream().collect(Collectors.toMap((blockpos) -> {
+-                return this.nodeEvaluator.getTarget((double) blockpos.getX(), (double) blockpos.getY(), (double) blockpos.getZ());
+-            }, Function.identity()));
+-            Path path = this.findPath(node, map, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++            Target[] tArr = new Target[n];
++            BlockPos[] pArr = new BlockPos[n];
++            int idx = 0;
++            for (BlockPos bp : targets) {
++                tArr[idx] = this.nodeEvaluator.getTarget((double) bp.getX(), (double) bp.getY(), (double) bp.getZ());
++                pArr[idx] = bp;
++                ++idx;
++            }
++            path = this.findPathMulti(node, tArr, pArr, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++        }
++        this.nodeEvaluator.done();
++        return path;
++    }
+ 
+-            this.nodeEvaluator.done();
+-            return path;
++    private @Nullable Path findPathSingle(Node from, Target target, BlockPos targetPos, float maxPathLength, int reachRange, float maxVisitedNodesMultiplier) {
++        ProfilerFiller profilerfiller = Profiler.get();
++        profilerfiller.push("find_path");
++        profilerfiller.markForCharting(MetricCategory.PATH_FINDING);
++
++        float d0 = from.distanceTo((Node) target);
++        target.updateBest(d0, from);
++        from.g = 0.0F;
++        from.h = d0;
++        from.f = d0;
++        this.openSet.clear();
++        this.openSet.insert(from);
++        boolean flag = this.captureDebug.getAsBoolean();
++        Set<Node> set1 = flag ? new HashSet<>() : Set.of();
++        int j = 0;
++        boolean reached = false;
++        int k = (int) ((float) this.maxVisitedNodes * maxVisitedNodesMultiplier);
++        float reachF = (float) reachRange;
++
++        while (!this.openSet.isEmpty()) {
++            ++j;
++            if (j >= k) {
++                break;
++            }
++
++            Node node1 = this.openSet.pop();
++            node1.closed = true;
++
++            if (node1.distanceManhattan((Node) target) <= reachF) {
++                target.setReached();
++                reached = true;
++                break;
++            }
++
++            if (flag) {
++                set1.add(node1);
++            }
++
++            if (node1.distanceTo(from) < maxPathLength) {
++                int l = this.nodeEvaluator.getNeighbors(this.neighbors, node1);
++
++                for (int i1 = 0; i1 < l; ++i1) {
++                    Node node2 = this.neighbors[i1];
++                    float f2 = this.distance(node1, node2);
++
++                    node2.walkedDistance = node1.walkedDistance + f2;
++                    float f3 = node1.g + f2 + node2.costMalus;
++
++                    if (node2.walkedDistance < maxPathLength && (!node2.inOpenSet() || f3 < node2.g)) {
++                        node2.cameFrom = node1;
++                        node2.g = f3;
++                        float h = node2.distanceTo((Node) target);
++                        target.updateBest(h, node2);
++                        node2.h = h * 1.5F;
++                        if (node2.inOpenSet()) {
++                            this.openSet.changeCost(node2, node2.g + node2.h);
++                        } else {
++                            node2.f = node2.g + node2.h;
++                            this.openSet.insert(node2);
++                        }
++                    }
++                }
++            }
+         }
++
++        Path path = this.reconstructPath(target.getBestNode(), targetPos, reached);
++        profilerfiller.pop();
++        if (flag) {
++            path.setDebug(List.of(this.openSet.getHeap()), List.copyOf(set1), Set.of(target));
++        }
++        return path;
+     }
+ 
+-    private @Nullable Path findPath(Node from, Map<Target, BlockPos> targetMap, float maxPathLength, int reachRange, float maxVisitedNodesMultiplier) {
++    private @Nullable Path findPathMulti(Node from, Target[] targets, BlockPos[] targetPositions, float maxPathLength, int reachRange, float maxVisitedNodesMultiplier) {
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("find_path");
+         profilerfiller.markForCharting(MetricCategory.PATH_FINDING);
+-        Set<Target> set = targetMap.keySet();
++        final int tCount = targets.length;
+ 
+         from.g = 0.0F;
+-        from.h = this.getBestH(from, set);
++        from.h = this.getBestHArray(from, targets, tCount);
+         from.f = from.h;
+         this.openSet.clear();
+         this.openSet.insert(from);
+         boolean flag = this.captureDebug.getAsBoolean();
+-        Set<Node> set1 = (Set<Node>) (flag ? new HashSet() : Set.of());
++        Set<Node> set1 = flag ? new HashSet<>() : Set.of();
+         int j = 0;
+-        Set<Target> set2 = Sets.newHashSetWithExpectedSize(set.size());
++        boolean[] reached = new boolean[tCount];
++        boolean anyReached = false;
+         int k = (int) ((float) this.maxVisitedNodes * maxVisitedNodesMultiplier);
++        float reachF = (float) reachRange;
+ 
+         while (!this.openSet.isEmpty()) {
+             ++j;
+@@ -86,17 +174,18 @@ public class PathFinder {
+             }
+ 
+             Node node1 = this.openSet.pop();
+-
+             node1.closed = true;
+ 
+-            for (Target target : set) {
+-                if (node1.distanceManhattan((Node) target) <= (float) reachRange) {
++            for (int ti = 0; ti < tCount; ++ti) {
++                Target target = targets[ti];
++                if (node1.distanceManhattan((Node) target) <= reachF) {
+                     target.setReached();
+-                    set2.add(target);
++                    reached[ti] = true;
++                    anyReached = true;
+                 }
+             }
+ 
+-            if (!set2.isEmpty()) {
++            if (anyReached) {
+                 break;
+             }
+ 
+@@ -117,7 +206,7 @@ public class PathFinder {
+                     if (node2.walkedDistance < maxPathLength && (!node2.inOpenSet() || f3 < node2.g)) {
+                         node2.cameFrom = node1;
+                         node2.g = f3;
+-                        node2.h = this.getBestH(node2, set) * 1.5F;
++                        node2.h = this.getBestHArray(node2, targets, tCount) * 1.5F;
+                         if (node2.inOpenSet()) {
+                             this.openSet.changeCost(node2, node2.g + node2.h);
+                         } else {
+@@ -129,24 +218,47 @@ public class PathFinder {
+             }
+         }
+ 
+-        Optional<Path> optional = !set2.isEmpty() ? set2.stream().map((target1) -> {
+-            return this.reconstructPath(target1.getBestNode(), (BlockPos) targetMap.get(target1), true);
+-        }).min(Comparator.comparingInt(Path::getNodeCount)) : set.stream().map((target1) -> {
+-            return this.reconstructPath(target1.getBestNode(), (BlockPos) targetMap.get(target1), false);
+-        }).min(Comparator.comparingDouble(Path::getDistToTarget).thenComparingInt(Path::getNodeCount));
++        Path bestPath = null;
++        if (anyReached) {
++            for (int ti = 0; ti < tCount; ++ti) {
++                if (reached[ti]) {
++                    Path p = this.reconstructPath(targets[ti].getBestNode(), targetPositions[ti], true);
++                    if (bestPath == null || p.getNodeCount() < bestPath.getNodeCount()) {
++                        bestPath = p;
++                    }
++                }
++            }
++        } else {
++            for (int ti = 0; ti < tCount; ++ti) {
++                Path p = this.reconstructPath(targets[ti].getBestNode(), targetPositions[ti], false);
++                if (bestPath == null
++                        || p.getDistToTarget() < bestPath.getDistToTarget()
++                        || (p.getDistToTarget() == bestPath.getDistToTarget() && p.getNodeCount() < bestPath.getNodeCount())) {
++                    bestPath = p;
++                }
++            }
++        }
+ 
+         profilerfiller.pop();
+-        if (optional.isEmpty()) {
++        if (bestPath == null) {
+             return null;
+         } else {
+-            Path path = (Path) optional.get();
+-
+             if (flag) {
+-                path.setDebug(List.of(this.openSet.getHeap()), List.copyOf(set1), set);
++                bestPath.setDebug(List.of(this.openSet.getHeap()), List.copyOf(set1), Set.of(targets));
+             }
++            return bestPath;
++        }
++    }
+ 
+-            return path;
++    private float getBestHArray(Node from, Target[] targets, int tCount) {
++        float f = Float.MAX_VALUE;
++        for (int i = 0; i < tCount; ++i) {
++            Target target = targets[i];
++            float f1 = from.distanceTo((Node) target);
++            target.updateBest(f1, from);
++            f = Math.min(f1, f);
+         }
++        return f;
+     }
+ 
+     protected float distance(Node from, Node to) {

@@ -112,6 +112,9 @@ public class ChunkBenchPlugin extends JavaPlugin {
             case "wg-parity-exact" -> runWorldgenParityExact(level, chunkSource);
             case "terrain-parity" -> runTerrainParity(level, chunkSource);
             case "plugin-compat" -> runPluginCompat();
+            case "light-parity" -> runLightParity();
+            case "runtime-bench" -> RuntimeBenchSuite.runBench(this);
+            case "runtime-parity" -> RuntimeBenchSuite.runParity(this);
             default -> {
                 getLogger().severe("[ChunkBench] Unknown mode: " + mode);
                 Bukkit.shutdown();
@@ -1109,6 +1112,220 @@ public class ChunkBenchPlugin extends JavaPlugin {
         @Override
         public List<org.bukkit.block.Biome> getBiomes(WorldInfo worldInfo) {
             return BIOMES;
+        }
+    }
+
+    private void runLightParity() {
+        String outFile = System.getProperty("bench.parityOut", "light_parity.txt");
+        long seed = Long.getLong("bench.seed", 114862964781274189L);
+        int radius = Integer.getInteger("bench.wgRadius", 4); // 9x9 = 81 chunks per test world
+        try {
+            // World 1: Complex synthetic world with caves, overhangs, floating y=250 platform, slabs, stairs, leaves, water, lava, torches, glow lichen, void holes
+            World complexWorld = new WorldCreator("light_complex")
+                    .seed(seed)
+                    .generator(new LightStressGenerator())
+                    .biomeProvider(new TestBiomeProvider())
+                    .createWorld();
+            // World 2: Real vanilla NOISE+SURFACE+CARVERS terrain (100% deterministic) + deterministic seeded lights/slabs/overhangs (no order-dependent vanilla features)
+            World vanillaLightWorld = new WorldCreator("light_vanilla")
+                    .seed(seed)
+                    .generator(new VanillaTerrainLightGenerator())
+                    .createWorld();
+
+            if (complexWorld == null || vanillaLightWorld == null) {
+                throw new IllegalStateException("Failed creating light-parity worlds");
+            }
+
+            ServerLevel cLevel = ((CraftWorld) complexWorld).getHandle();
+            ServerLevel vLevel = ((CraftWorld) vanillaLightWorld).getHandle();
+            cLevel.getServer().tickRateManager().setFrozen(true);
+
+            int cx0 = 20, cz0 = 20;
+            // Load with radius + 1 so all 8 neighbors of [cx0-radius..cx0+radius] also reach FULL/LIGHT (matching normal gameplay)
+            CompletableFuture<?> fc = cLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(cx0, cz0), radius + 1);
+            while (!fc.isDone()) { if (!cLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+            fc.join();
+            while (cLevel.getChunkSource().pollTask()) {}
+            CompletableFuture<?> wc = cLevel.getChunkSource().getLightEngine().waitForPendingTasks(cx0, cz0);
+            cLevel.getChunkSource().getLightEngine().tryScheduleUpdate();
+            while (!wc.isDone()) { if (!cLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+            wc.join();
+
+            CompletableFuture<?> fv = vLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(cx0, cz0), radius + 1);
+            while (!fv.isDone()) { if (!vLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+            fv.join();
+            while (vLevel.getChunkSource().pollTask()) {}
+            CompletableFuture<?> wv = vLevel.getChunkSource().getLightEngine().waitForPendingTasks(cx0, cz0);
+            vLevel.getChunkSource().getLightEngine().tryScheduleUpdate();
+            while (!wv.isDone()) { if (!vLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+            wv.join();
+
+            Path baseOut = Path.of(outFile);
+            ParityResult cRes = verifyRegionParity(cLevel, cLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling("light_complex_detail.txt"));
+            ParityResult vRes = verifyRegionParity(vLevel, vLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling("light_vanilla_detail.txt"));
+
+            // Scenario 3: Dynamic checkBlock updates on vanillaLightWorld (place/break torches, roofs, slabs, water, lava, high-Y blocks)
+            Random rng = new Random(seed ^ 0x51A7F00DL);
+            int minX = (cx0 - radius + 1) << 4;
+            int span = (2 * radius - 1) << 4;
+            for (int i = 0; i < 120; i++) {
+                int bx = minX + rng.nextInt(span);
+                int bz = minX + rng.nextInt(span);
+                int topY = vanillaLightWorld.getHighestBlockYAt(bx, bz);
+                int mode = i % 6;
+                if (mode == 0) {
+                    vanillaLightWorld.getBlockAt(bx, topY + 1, bz).setType(Material.TORCH, false);
+                } else if (mode == 1) {
+                    vanillaLightWorld.getBlockAt(bx, Math.max(0, topY - 12), bz).setType(Material.GLOWSTONE, false);
+                } else if (mode == 2) {
+                    // Build a 3x3 stone roof 4 blocks above surface
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            vanillaLightWorld.getBlockAt(bx + dx, topY + 4, bz + dz).setType(Material.STONE, false);
+                        }
+                    }
+                } else if (mode == 3) {
+                    // Punch a 1x1 vertical shaft 10 blocks deep
+                    for (int dy = 0; dy < 10; dy++) {
+                        vanillaLightWorld.getBlockAt(bx, Math.max(-60, topY - dy), bz).setType(Material.AIR, false);
+                    }
+                } else if (mode == 4) {
+                    vanillaLightWorld.getBlockAt(bx, topY + 1, bz).setType(Material.OAK_SLAB, false);
+                } else {
+                    // Place block in empty high-Y section above terrain
+                    vanillaLightWorld.getBlockAt(bx, 240, bz).setType(Material.OBSIDIAN, false);
+                }
+            }
+            // Wait for all dynamic light updates to drain completely
+            for (int flush = 0; flush < 3; flush++) {
+                CompletableFuture<?> wf = vLevel.getChunkSource().getLightEngine().waitForPendingTasks(cx0, cz0);
+                vLevel.getChunkSource().getLightEngine().tryScheduleUpdate();
+                while (!wf.isDone()) { if (!vLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
+                wf.join();
+            }
+            while (vLevel.getChunkSource().pollTask()) {}
+
+            ParityResult dynRes = verifyRegionParity(vLevel, vLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling("light_dynamic_detail.txt"));
+
+            String summary = "COMPLEX_BLOCKS=" + cRes.blocksSha + "\n"
+                    + "COMPLEX_LIGHT=" + cRes.lightSha + "\n"
+                    + "COMPLEX_PACKETS=" + cRes.pktSha + "\n"
+                    + "VANILLA_BLOCKS=" + vRes.blocksSha + "\n"
+                    + "VANILLA_LIGHT=" + vRes.lightSha + "\n"
+                    + "VANILLA_PACKETS=" + vRes.pktSha + "\n"
+                    + "DYNAMIC_BLOCKS=" + dynRes.blocksSha + "\n"
+                    + "DYNAMIC_LIGHT=" + dynRes.lightSha + "\n"
+                    + "DYNAMIC_PACKETS=" + dynRes.pktSha + "\n";
+
+            if (baseOut.getParent() != null) Files.createDirectories(baseOut.getParent());
+            Files.writeString(baseOut, summary, StandardCharsets.UTF_8);
+            getLogger().info("[ChunkBench] LIGHT-PARITY:\n" + summary);
+        } catch (Exception e) {
+            getLogger().severe("[ChunkBench] LIGHT-PARITY FAILED: " + e);
+            e.printStackTrace();
+            throw new RuntimeException(e);
+        } finally {
+            Bukkit.shutdown();
+        }
+    }
+
+    private static final class LightStressGenerator extends ChunkGenerator {
+        @Override
+        public void generateNoise(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, ChunkData chunkData) {
+            int minY = worldInfo.getMinHeight();
+            org.bukkit.block.data.type.Slab topSlab = (org.bukkit.block.data.type.Slab) Material.STONE_SLAB.createBlockData();
+            topSlab.setType(org.bukkit.block.data.type.Slab.Type.TOP);
+            org.bukkit.block.data.type.Slab botSlab = (org.bukkit.block.data.type.Slab) Material.STONE_SLAB.createBlockData();
+            botSlab.setType(org.bukkit.block.data.type.Slab.Type.BOTTOM);
+            org.bukkit.block.data.type.Stairs stairs = (org.bukkit.block.data.type.Stairs) Material.OAK_STAIRS.createBlockData();
+            stairs.setFacing(org.bukkit.block.BlockFace.NORTH);
+
+            for (int x = 0; x < 16; x++) {
+                int wx = (chunkX << 4) + x;
+                for (int z = 0; z < 16; z++) {
+                    int wz = (chunkZ << 4) + z;
+                    int h = 64 + Math.floorMod((wx * 31) ^ (wz * 17), 20);
+                    // Void hole in 1 column per chunk (tests lowestSourceY == MIN_VALUE & minLightSec=-5!)
+                    boolean voidHole = (x == 3 && z == 11 && ((chunkX + chunkZ) & 1) == 0);
+                    if (voidHole) continue;
+
+                    for (int y = minY; y < h; y++) {
+                        // Carve underground caves & horizontal tunnels across chunk borders
+                        boolean cave = (y >= 20 && y <= 38 && Math.floorMod(wx + wz, 9) < 4 && Math.floorMod(wx - wz + y, 7) < 4);
+                        if (cave) {
+                            if (y == 20 && Math.floorMod(wx * 7 + wz * 13, 19) == 0) {
+                                chunkData.setBlock(x, y, z, Material.LAVA);
+                            } else if (y == 25 && Math.floorMod(wx * 5 + wz * 11, 23) == 0) {
+                                chunkData.setBlock(x, y, z, Material.GLOWSTONE);
+                            } else if (y == 30 && Math.floorMod(wx * 3 + wz * 19, 17) == 0) {
+                                chunkData.setBlock(x, y, z, Material.TORCH);
+                            }
+                            continue;
+                        }
+                        chunkData.setBlock(x, y, z, y == minY ? Material.BEDROCK : Material.STONE);
+                    }
+                    // Water pool on some chunks
+                    if (h < 70) {
+                        for (int y = h; y < 70; y++) chunkData.setBlock(x, y, z, Material.WATER);
+                    } else {
+                        chunkData.setBlock(x, h, z, Material.GRASS_BLOCK);
+                        // Partial-occlusion blocks (slabs, stairs, leaves, glass, tinted glass) + chunk-edge light sources
+                        int sel = Math.floorMod(wx * 13 + wz * 29, 31);
+                        if (sel == 0) chunkData.setBlock(x, h + 1, z, topSlab);
+                        else if (sel == 1) chunkData.setBlock(x, h + 1, z, botSlab);
+                        else if (sel == 2) chunkData.setBlock(x, h + 1, z, stairs);
+                        else if (sel == 3) chunkData.setBlock(x, h + 1, z, Material.OAK_LEAVES);
+                        else if (sel == 4) chunkData.setBlock(x, h + 1, z, Material.TINTED_GLASS);
+                        else if (sel == 5) chunkData.setBlock(x, h + 1, z, Material.GLASS);
+                        else if (sel == 6) chunkData.setBlock(x, h + 1, z, Material.SEA_LANTERN);
+                        else if (sel == 7) chunkData.setBlock(x, h + 1, z, Material.REDSTONE_TORCH); // emission=7
+                    }
+                    // Overhang canopy at y=95 spanning chunk borders
+                    if ((wx & 15) < 6 && (wz & 15) < 6) {
+                        chunkData.setBlock(x, 95, z, Material.STONE);
+                        if (x == 2 && z == 2) chunkData.setBlock(x, 94, z, Material.LANTERN);
+                    }
+                    // Floating platform at y=250 with empty gap sections below (tests emptySectionsBelow!)
+                    if (((chunkX + chunkZ) & 1) == 0 && x >= 4 && x <= 11 && z >= 4 && z <= 11) {
+                        chunkData.setBlock(x, 250, z, Material.STONE);
+                    }
+                }
+            }
+        }
+    }
+
+    private static final class VanillaTerrainLightGenerator extends ChunkGenerator {
+        @Override public boolean shouldGenerateNoise() { return true; }
+        @Override public boolean shouldGenerateSurface() { return true; }
+        @Override public boolean shouldGenerateCaves() { return true; }
+        @Override public boolean shouldGenerateDecorations() { return false; }
+        @Override public boolean shouldGenerateMobs() { return false; }
+        @Override public boolean shouldGenerateStructures() { return false; }
+        @Override public List<BlockPopulator> getDefaultPopulators(World world) {
+            return List.of(new BlockPopulator() {
+                @Override
+                public void populate(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, LimitedRegion region) {
+                    int bx = (chunkX << 4);
+                    int bz = (chunkZ << 4);
+                    // Deterministic lights/leaves/slabs placed purely from chunk coords (zero cross-chunk race!)
+                    long h = chunkX * 341873128712L + chunkZ * 132897987541L;
+                    int lx = (int) Math.floorMod(h, 16);
+                    int lz = (int) Math.floorMod(h >>> 8, 16);
+                    int surfY = region.getHighestBlockYAt(bx + lx, bz + lz);
+                    if (surfY > worldInfo.getMinHeight() + 2 && surfY < worldInfo.getMaxHeight() - 10) {
+                        region.setType(bx + lx, surfY + 1, bz + lz, Material.TORCH);
+                        region.setType(bx + lx, surfY + 4, bz + lz, Material.OAK_LEAVES);
+                    }
+                    // Underground lava/glowstone on chunk edges to test cross-chunk block light!
+                    int caveY = -20 + (int) Math.floorMod(h >>> 16, 60);
+                    if (region.getType(bx, caveY, bz) == Material.AIR || region.getType(bx, caveY, bz) == Material.CAVE_AIR) {
+                        region.setType(bx, caveY, bz, Material.GLOWSTONE);
+                    }
+                    if (((chunkX + chunkZ) & 3) == 0) {
+                        region.setType(bx + 7, 250, bz + 7, Material.DIAMOND_BLOCK);
+                    }
+                }
+            });
         }
     }
 

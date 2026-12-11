@@ -1,0 +1,61 @@
+diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+index 502d4bd..91efe81 100644
+--- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
++++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+@@ -19,31 +19,44 @@ public record ClientboundLightUpdatePacketData(BitSet skyYMask, BitSet blockYMas
+     public static final StreamCodec<ByteBuf, ClientboundLightUpdatePacketData> STREAM_CODEC = StreamCodec.composite(ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::skyYMask, ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::blockYMask, ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::emptySkyYMask, ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::emptyBlockYMask, ClientboundLightUpdatePacketData.DATA_LAYER_STREAM_CODEC.apply(ByteBufCodecs.list()), ClientboundLightUpdatePacketData::skyUpdates, ClientboundLightUpdatePacketData.DATA_LAYER_STREAM_CODEC.apply(ByteBufCodecs.list()), ClientboundLightUpdatePacketData::blockUpdates, ClientboundLightUpdatePacketData::new);
+ 
+     public ClientboundLightUpdatePacketData(ChunkPos chunkPos, LevelLightEngine lightEngine, @Nullable BitSet skyChangedLightSectionFilter, @Nullable BitSet blockChangedLightSectionFilter) {
+-        this(new BitSet(), new BitSet(), new BitSet(), new BitSet(), new ArrayList(), new ArrayList());
+-
+-        for (int i = 0; i < lightEngine.getLightSectionCount(); ++i) {
+-            if (skyChangedLightSectionFilter == null || skyChangedLightSectionFilter.get(i)) {
+-                this.prepareSectionData(chunkPos, lightEngine, LightLayer.SKY, i, this.skyYMask, this.emptySkyYMask, this.skyUpdates);
++        this(new BitSet(lightEngine.getLightSectionCount()), new BitSet(lightEngine.getLightSectionCount()), new BitSet(lightEngine.getLightSectionCount()), new BitSet(lightEngine.getLightSectionCount()), new ArrayList<>(lightEngine.getLightSectionCount()), new ArrayList<>(lightEngine.getLightSectionCount()));
++
++        // PillowMC: hoist listeners & minLightSection outside loop and clone byte[] directly (avoids 26 DataLayer wrapper allocs per chunk!)
++        final int secCount = lightEngine.getLightSectionCount();
++        final int minLightSec = lightEngine.getMinLightSection();
++        final net.minecraft.world.level.lighting.LayerLightEventListener skyListener = lightEngine.getLayerListener(LightLayer.SKY);
++        final net.minecraft.world.level.lighting.LayerLightEventListener blockListener = lightEngine.getLayerListener(LightLayer.BLOCK);
++
++        for (int i = 0; i < secCount; ++i) {
++            boolean doSky = skyChangedLightSectionFilter == null || skyChangedLightSectionFilter.get(i);
++            boolean doBlock = blockChangedLightSectionFilter == null || blockChangedLightSectionFilter.get(i);
++            if (!doSky && !doBlock) {
++                continue;
+             }
+-
+-            if (blockChangedLightSectionFilter == null || blockChangedLightSectionFilter.get(i)) {
+-                this.prepareSectionData(chunkPos, lightEngine, LightLayer.BLOCK, i, this.blockYMask, this.emptyBlockYMask, this.blockUpdates);
++            SectionPos sp = SectionPos.of(chunkPos, minLightSec + i);
++            if (doSky) {
++                prepareSectionDataFast(skyListener, sp, i, this.skyYMask, this.emptySkyYMask, this.skyUpdates);
++            }
++            if (doBlock) {
++                prepareSectionDataFast(blockListener, sp, i, this.blockYMask, this.emptyBlockYMask, this.blockUpdates);
+             }
+         }
+ 
+     }
+ 
+-    private void prepareSectionData(ChunkPos pos, LevelLightEngine lightEngine, LightLayer layer, int sectionIndex, BitSet mask, BitSet emptyMask, List<byte[]> updates) {
+-        DataLayer datalayer = lightEngine.getLayerListener(layer).getDataLayerData(SectionPos.of(pos, lightEngine.getMinLightSection() + sectionIndex));
+-
++    private static void prepareSectionDataFast(net.minecraft.world.level.lighting.LayerLightEventListener listener, SectionPos sp, int sectionIndex, BitSet mask, BitSet emptyMask, List<byte[]> updates) {
++        DataLayer datalayer = listener.getDataLayerData(sp);
+         if (datalayer != null) {
+             if (datalayer.isEmpty()) {
+                 emptyMask.set(sectionIndex);
+             } else {
+                 mask.set(sectionIndex);
+-                updates.add(datalayer.copy().getData());
++                updates.add(datalayer.getData().clone());
+             }
+         }
++    }
+ 
++    private void prepareSectionData(ChunkPos pos, LevelLightEngine lightEngine, LightLayer layer, int sectionIndex, BitSet mask, BitSet emptyMask, List<byte[]> updates) {
++        prepareSectionDataFast(lightEngine.getLayerListener(layer), SectionPos.of(pos, lightEngine.getMinLightSection() + sectionIndex), sectionIndex, mask, emptyMask, updates);
+     }
+ }

@@ -1,0 +1,30 @@
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+index 4545f039c..08bcfa96e 100644
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -285,6 +285,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private @Nullable GameProfile singleplayerProfile;
+     private boolean isDemo;
+     private volatile boolean isReady;
++    // PillowMC: keep scheduling off-thread tasks to Server thread until stopServer() finishes draining chunks & levels (prevents off-thread doRunTask reentrantCount race)
++    private volatile boolean stoppingTasksDrained;
+     private long lastOverloadWarningNanos;
+     protected final Services services;
+     private final NotificationManager notificationManager;
+@@ -1017,6 +1019,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 }
+             }
+         }
++        this.stoppingTasksDrained = true;
+ 
+         this.isSaving = false;
+         // this.savedDataStorage.close(); // CraftBukkit - handled in ServerLevel#close
+@@ -1987,7 +1990,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public boolean scheduleExecutables() {
+-        return super.scheduleExecutables() && !this.isStopped();
++        return super.scheduleExecutables() && !this.stoppingTasksDrained;
+     }
+ 
+     @Override
