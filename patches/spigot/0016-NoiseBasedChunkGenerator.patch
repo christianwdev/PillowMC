@@ -1,8 +1,47 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..11eccb2d1 100644
+index 29f5faf05..c8950a885 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-@@ -404,23 +404,196 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -225,8 +225,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+     private void generateCarvers(ChunkAccess chunk, Blender blender, NoiseChunk noiseChunk, RandomState randomState, BiomeManager biomeManager, @Nullable WorldGenRegion carverBiomeRegion, MaterialRule materialRule) {
+         if (!SharedConstants.DEBUG_DISABLE_CARVERS && !SharedConstants.debugVoidTerrain(chunk.getPos())) {
+             BiomeResolver biomeresolver = this.biomeSource.createUncachedResolver(randomState);
+-            WorldgenRandom worldgenrandom = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
+-            int i = 8;
++            // Carvers use the legacy 48-bit sequence and never share this generator.
++            SingleThreadedRandomSource carverRandom = new SingleThreadedRandomSource(0L);
++            long[] multipliers = new long[8];
++            int prepared = 0;
+             ChunkPos chunkpos = chunk.getPos();
+             WorldGenerationContext worldgenerationcontext = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration());
+             int j = chunk.isUpgrading() ? 0 : 7;
+@@ -254,9 +256,22 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                     for (Holder<WorldCarver> holder : iterable) {
+                         WorldCarver worldcarver = holder.value();
+
+-                        worldgenrandom.setLargeFeatureSeed(randomState.seed() + (long) j1, chunkpos1.x(), chunkpos1.z());
+-                        if (worldcarver.isStartChunk(worldgenrandom)) {
+-                            worldcarver.carve(worldgenerationcontext, worldgenrandom, chunk.getPos(), chunkpos1, carvingmask);
++                        // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
++                        // for this carver index in all 17 x 17 source chunks.
++                        long seed = randomState.seed() + j1;
++                        int index = j1 * 2;
++                        if (j1 == prepared) {
++                            if (index == multipliers.length) {
++                                multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
++                            }
++                            carverRandom.setSeed(seed);
++                            multipliers[index] = carverRandom.nextLong();
++                            multipliers[index + 1] = carverRandom.nextLong();
++                            ++prepared;
++                        }
++                        carverRandom.setSeed(chunkpos1.x() * multipliers[index] ^ chunkpos1.z() * multipliers[index + 1] ^ seed);
++                        if (worldcarver.isStartChunk(carverRandom)) {
++                            worldcarver.carve(worldgenerationcontext, carverRandom, chunk.getPos(), chunkpos1, carvingmask);
+                         }
+
+                         ++j1;
+@@ -404,23 +419,196 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer aquifer = noiseChunk.aquifer();
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          DensityVolume densityvolume = noiseChunk.volume();
@@ -80,10 +119,8 @@ index 29f5faf05..11eccb2d1 100644
 +                    if (!anyPos && yStart > airAboveY) {
 +                        continue;
 +                    }
- 
--        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
-+                    // Case 2: entire 16x16x16 section is > 0.0F -> O(1) SingleValuePalette fill!
++
++                    // Case 2: entire 16x16x16 section is > 0.0F -> bulk fill
 +                    if (!anyNonPos && sliceH == 16 && sectionWasEmpty) {
 +                        section.fillAll(defaultBlock);
 +                        if (hmRemaining > 0) {
@@ -116,7 +153,9 @@ index 29f5faf05..11eccb2d1 100644
 +                            continue;
 +                        }
 +                    }
-+
+
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
 +                    for (int i = 0; i < 16; ++i) {
 +                        int j = minBlockZ + i;
 +                        int rowBase = i << 4;
@@ -206,12 +245,12 @@ index 29f5faf05..11eccb2d1 100644
                          }
  
                          blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
-@@ -437,7 +610,293 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -437,7 +625,295 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                  }
              }
          }
 +    }
- 
++
 +    // PillowMC: dedicated small JIT-friendly method for direct 4-bit raw section fill (avoids C2 huge-method deopt in doFill)
 +    private static boolean doFillMixedSectionFast(
 +            ChunkAccess chunk,
@@ -240,6 +279,8 @@ index 29f5faf05..11eccb2d1 100644
 +            }
 +            section.packFlatStates(false);
 +        }
++        // Only reserve palette slot 1 for stone if it really is the first write.
++        if (!(raw[relYEnd] > 0.0F) || section.getSingleBlockState() != NoiseBasedChunkGenerator.AIR) return false;
 +        final long[] fastRaw4 = section.beginFastAirFill(NoiseBasedChunkGenerator.AIR, defaultBlock);
 +        if (fastRaw4 == null) {
 +            return false;
@@ -385,7 +426,7 @@ index 29f5faf05..11eccb2d1 100644
 +                    final int wy = minBlockY + ry;
 +                    final float f = raw[colBase + ry];
 +                    if (f > 0.0F) {
-+                        flatIds[((wy & 15) << 8) | col] = defaultId;
++                        section.setFlatId(flatIds, ((wy & 15) << 8) | col, defaultId);
 +                        ++nonEmpty;
 +                        if (mask != 3) {
 +                            mask = updateHeightmapsFast(oceanFloor, worldSurface, x, wy, z, defaultBlock, mask);
@@ -393,14 +434,14 @@ index 29f5faf05..11eccb2d1 100644
 +                    } else if (wy <= airAboveY) {
 +                        BlockState bs = aquifer.computeSubstance(wx, wy, wz, (double) f);
 +                        if (bs == null || bs == defaultBlock) {
-+                            flatIds[((wy & 15) << 8) | col] = defaultId;
++                            section.setFlatId(flatIds, ((wy & 15) << 8) | col, defaultId);
 +                            ++nonEmpty;
 +                            if (mask != 3) {
 +                                mask = updateHeightmapsFast(oceanFloor, worldSurface, x, wy, z, defaultBlock, mask);
 +                            }
 +                        } else if (bs != NoiseBasedChunkGenerator.AIR) {
 +                            if (bs == extraState) {
-+                                flatIds[((wy & 15) << 8) | col] = extraId;
++                                section.setFlatId(flatIds, ((wy & 15) << 8) | col, extraId);
 +                                if (extraNonAir) {
 +                                    ++nonEmpty;
 +                                    if (extraFluid) ++fluid;
@@ -417,7 +458,7 @@ index 29f5faf05..11eccb2d1 100644
 +                                    return finishMixedSectionFallback(chunk, section, aquifer, defaultBlock, oceanFloor, worldSurface, raw, sizeY,
 +                                            minBlockX, minBlockY, minBlockZ, relYStart, relYEnd, airAboveY, hmDone, mpos, z, x, ry - 1, mask);
 +                                }
-+                                flatIds[((wy & 15) << 8) | col] = (short) sid;
++                                section.setFlatId(flatIds, ((wy & 15) << 8) | col, (short) sid);
 +                                boolean isNonAir = !bs.isAir();
 +                                boolean isTB = isNonAir && bs.isRandomlyTicking();
 +                                net.minecraft.world.level.material.FluidState fs = isNonAir ? bs.getFluidState() : null;
@@ -456,7 +497,7 @@ index 29f5faf05..11eccb2d1 100644
 +        section.finishFastFlatFill(nonEmpty, fluid, tickBlock, tickFluid, hasEmissive);
 +        return true;
 +    }
-+
+
 +    private static byte updateHeightmapsFast(Heightmap oceanFloor, Heightmap worldSurface, int x, int wy, int z, BlockState state, byte mask) {
 +        if ((mask & 1) == 0 && oceanFloor.update(x, wy, z, state)) {
 +            mask |= 1;

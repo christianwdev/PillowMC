@@ -1,18 +1,19 @@
 package org.spigotmc;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.World;
@@ -23,10 +24,10 @@ import org.bukkit.craftbukkit.CraftWorld;
 /**
  * PillowMC built-in server command (/pillow, alias /pillowmc).
  *
- * Provides a bounded-memory, region-clustered async disk-saving chunk pregenerator
+ * Provides a bounded-memory, tiled async disk-saving chunk pregenerator
  * (/pillow pregen <centerX> <centerZ> <radiusBlocks> [world]) that runs on PillowMC's
  * parallel worldgen & parallel-compression RegionFile save pipeline while keeping
- * live server ticking active and 100% vanilla parity.
+ * the server tick loop active.
  */
 public class PillowCommand extends Command {
 
@@ -106,9 +107,12 @@ public class PillowCommand extends Command {
         }
 
         ServerLevel level = ((CraftWorld) bukkitWorld).getHandle();
-        PregenJob started = startPregen(level, bukkitWorld.getName(), centerBlockX, centerBlockZ, radiusBlocks, sender, null);
-        if (started == null) {
-            sender.sendMessage(ChatColor.RED + "[PillowMC] A pregen job is already running. Use '/pillow pregen cancel' first.");
+        try {
+            if (startPregen(level, bukkitWorld.getName(), centerBlockX, centerBlockZ, radiusBlocks, sender, null) == null) {
+                sender.sendMessage(ChatColor.RED + "[PillowMC] A pregen job is already running. Use '/pillow pregen cancel' first.");
+            }
+        } catch (IllegalArgumentException e) {
+            sender.sendMessage(ChatColor.RED + "[PillowMC] " + e.getMessage());
         }
         return true;
     }
@@ -125,6 +129,9 @@ public class PillowCommand extends Command {
             CommandSender sender,
             Runnable onComplete
     ) {
+        if (radiusBlocks < 0 || Math.max(Math.abs((long) centerBlockX), Math.abs((long) centerBlockZ)) + radiusBlocks >= 30_000_000L) {
+            throw new IllegalArgumentException("Invalid radius or area outside Minecraft world bounds.");
+        }
         int minCx = Math.floorDiv(centerBlockX - radiusBlocks, 16);
         int maxCx = Math.floorDiv(centerBlockX + radiusBlocks, 16);
         int minCz = Math.floorDiv(centerBlockZ - radiusBlocks, 16);
@@ -146,13 +153,20 @@ public class PillowCommand extends Command {
         if (!ACTIVE_JOB.compareAndSet(null, job)) {
             return null;
         }
-        job.start();
-        return job;
+        try {
+            job.start();
+            return job;
+        } catch (RuntimeException e) {
+            ACTIVE_JOB.compareAndSet(job, null);
+            throw e;
+        }
     }
 
     public static final class PregenJob {
-        private static final int TILE_RADIUS = 6; // 13x13 = 169 chunks per tile (lower halo overlap)
-        private static final int TILE_STRIDE = TILE_RADIUS * 2 + 1;
+        private static final int TILE_SIZE = 13;
+        // Private, non-persistent FULL tickets. Do not simulate remote chunks or touch /forceload tickets.
+        private static final TicketType PREGEN = new TicketType(TicketType.NO_TIMEOUT,
+                TicketType.FLAG_LOADING | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
 
         private final ServerLevel level;
         private final String worldName;
@@ -160,7 +174,8 @@ public class PillowCommand extends Command {
         private final int totalTargetChunks;
         private final CommandSender sender;
         private final Runnable onComplete;
-        private final Queue<Tile> pendingTiles = new ArrayDeque<>();
+        private final int columns, rows, totalTiles;
+        private int nextTile;
         private final List<Tile> inFlightTiles = new ArrayList<>();
         private final int maxInFlight;
 
@@ -169,7 +184,6 @@ public class PillowCommand extends Command {
         private long startNs;
         private long lastLogNs;
         private int completedTiles;
-        private int totalTiles;
         private int completedChunks;
         private double finalWallSec;
 
@@ -181,60 +195,40 @@ public class PillowCommand extends Command {
             this.minCz = minCz;
             this.maxCx = maxCx;
             this.maxCz = maxCz;
-            this.totalTargetChunks = (maxCx - minCx + 1) * (maxCz - minCz + 1);
+            if (minCx > maxCx || minCz > maxCz || minCx < -1_875_000 || minCz < -1_875_000
+                    || maxCx >= 1_875_000 || maxCz >= 1_875_000) {
+                throw new IllegalArgumentException("Invalid chunk box or area outside Minecraft world bounds.");
+            }
+            int width = maxCx - minCx + 1;
+            int depth = maxCz - minCz + 1;
+            if ((long) width * depth > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Area too large. Split it into smaller pregen jobs.");
+            }
+            this.totalTargetChunks = width * depth;
+            this.columns = Math.ceilDiv(width, TILE_SIZE);
+            this.rows = Math.ceilDiv(depth, TILE_SIZE);
+            this.totalTiles = columns * rows;
             this.sender = sender;
             this.onComplete = onComplete;
             int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
-            // Keep ~350-1,350 chunks in flight so workers stay saturated while peak RSS stays bounded
-            this.maxInFlight = Math.max(2, Math.min(8, (cpus + 1) / 2));
-            buildTiles();
+            this.maxInFlight = Math.clamp((cpus + 1) / 2, 2, 8);
         }
 
-        private void buildTiles() {
-            int spanX = maxCx - minCx + 1;
-            int spanZ = maxCz - minCz + 1;
-            if (spanX <= TILE_STRIDE && spanZ <= TILE_STRIDE) {
-                int r = Math.max((spanX - 1) / 2, (spanZ - 1) / 2);
-                int cx = (minCx + maxCx) / 2;
-                int cz = (minCz + maxCz) / 2;
-                int count = countTargetChunksInTile(cx, cz, r);
-                pendingTiles.add(new Tile(cx, cz, r, count));
-                this.totalTiles = 1;
-                return;
-            }
-            // Region-clustered serpentine ordering so chunks targeting the same .mca region complete together
-            List<Tile> tiles = new ArrayList<>();
-            for (int x0 = minCx; x0 <= maxCx; x0 += TILE_STRIDE) {
-                int x1 = Math.min(x0 + TILE_STRIDE - 1, maxCx);
-                int cx = (x0 + x1) / 2;
-                int rx = Math.max(cx - x0, x1 - cx);
-                for (int z0 = minCz; z0 <= maxCz; z0 += TILE_STRIDE) {
-                    int z1 = Math.min(z0 + TILE_STRIDE - 1, maxCz);
-                    int cz = (z0 + z1) / 2;
-                    int rz = Math.max(cz - z0, z1 - cz);
-                    int r = Math.max(rx, rz);
-                    int count = (x1 - x0 + 1) * (z1 - z0 + 1);
-                    tiles.add(new Tile(cx, cz, r, count));
-                }
-            }
-            tiles.sort((a, b) -> {
-                int arx = a.cx >> 5, brx = b.cx >> 5;
-                if (arx != brx) return Integer.compare(arx, brx);
-                int arz = a.cz >> 5, brz = b.cz >> 5;
-                if (arz != brz) return Integer.compare(arz, brz);
-                if (a.cx != b.cx) return Integer.compare(a.cx, b.cx);
-                return Integer.compare(a.cz, b.cz);
-            });
-            this.pendingTiles.addAll(tiles);
-            this.totalTiles = tiles.size();
-        }
-
-        private int countTargetChunksInTile(int cx, int cz, int r) {
-            int x0 = Math.max(minCx, cx - r);
-            int x1 = Math.min(maxCx, cx + r);
-            int z0 = Math.max(minCz, cz - r);
-            int z1 = Math.min(maxCz, cz + r);
-            return Math.max(0, x1 - x0 + 1) * Math.max(0, z1 - z0 + 1);
+        // Keep the active window compact even for very wide worlds. Traverse narrow strips
+        // in alternating directions so each new tile can reuse its neighbors' dependencies.
+        private Tile tileAt(int index) {
+            int stripWidth = Math.min(columns, 4);
+            int strip = index / (rows * stripWidth);
+            int firstCol = strip * stripWidth;
+            int width = Math.min(columns - firstCol, stripWidth);
+            int local = index - firstCol * rows;
+            int row = local / width;
+            int col = local % width;
+            if ((row & 1) != 0) col = width - 1 - col;
+            if ((strip & 1) != 0) row = rows - 1 - row;
+            int x = minCx + (firstCol + col) * TILE_SIZE;
+            int z = minCz + row * TILE_SIZE;
+            return new Tile(x, z, Math.min(maxCx, x + TILE_SIZE - 1), Math.min(maxCz, z + TILE_SIZE - 1));
         }
 
         private static void runOnMainNext(Runnable r) {
@@ -253,72 +247,82 @@ public class PillowCommand extends Command {
         }
 
         public void cancel() {
-            this.cancelled = true;
-            runOnMainNext(this::cleanupCancelled);
+            if (!finished && !cancelled) {
+                cancelled = true;
+                runOnMainNext(this::releaseTickets);
+            }
         }
 
-        private void cleanupCancelled() {
-            ServerChunkCache cache = this.level.getChunkSource();
-            for (Tile t : this.inFlightTiles) {
-                cache.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(t.cx, t.cz), t.radius);
+        private void releaseTickets() {
+            if (finished) return;
+            ServerChunkCache cache = level.getChunkSource();
+            for (Tile tile : inFlightTiles) {
+                tile.setTickets(cache, false);
             }
-            this.inFlightTiles.clear();
-            this.pendingTiles.clear();
-            this.finished = true;
+            inFlightTiles.clear();
+            finished = true;
             ACTIVE_JOB.compareAndSet(this, null);
         }
 
-        private void pump() {
-            if (this.cancelled || this.finished) {
-                return;
-            }
-            ServerChunkCache cache = this.level.getChunkSource();
-            while (this.inFlightTiles.size() < this.maxInFlight && !this.pendingTiles.isEmpty()) {
-                Tile tile = this.pendingTiles.poll();
-                this.inFlightTiles.add(tile);
-                CompletableFuture<?> future = cache.addTicketAndLoadWithRadius(
-                        TicketType.FORCED, new ChunkPos(tile.cx, tile.cz), tile.radius);
-                future.whenComplete((res, ex) -> runOnMainNext(() -> onTileComplete(tile, ex)));
-            }
-            if (this.inFlightTiles.isEmpty() && this.pendingTiles.isEmpty()) {
-                finishAndFlush();
+        private void fail(Throwable error) {
+            releaseTickets();
+            Bukkit.getLogger().log(java.util.logging.Level.SEVERE,
+                    "[PillowMC] Pregen " + worldName + " failed after " + completedChunks + " chunks", error);
+            if (sender != null && !(sender instanceof org.bukkit.command.ConsoleCommandSender)) {
+                sender.sendMessage(ChatColor.RED + "[PillowMC] Pregen failed. Check the server log.");
             }
         }
 
-        private void onTileComplete(Tile tile, Throwable ex) {
-            if (this.cancelled || this.finished) {
+        private void pump() {
+            if (cancelled || finished) return;
+            ServerChunkCache cache = level.getChunkSource();
+            try {
+                int firstNew = inFlightTiles.size();
+                while (inFlightTiles.size() < maxInFlight && nextTile < totalTiles) {
+                    Tile tile = tileAt(nextTile++);
+                    inFlightTiles.add(tile);
+                    tile.setTickets(cache, true);
+                }
+
+                // Propagate arrivals and departures together, retaining shared generation dependencies.
+                cache.pollTask();
+                cache.chunkMap.drainUnloads(() -> false);
+                for (int i = firstNew; i < inFlightTiles.size(); ++i) {
+                    Tile tile = inFlightTiles.get(i);
+                    tile.awaitFull(cache).whenComplete((result, error) ->
+                            runOnMainNext(() -> onTileComplete(tile, error)));
+                }
+                if (inFlightTiles.isEmpty()) {
+                    finishAndFlush();
+                }
+            } catch (RuntimeException e) {
+                if (finished) throw e;
+                fail(e);
+            }
+        }
+
+        private void onTileComplete(Tile tile, Throwable error) {
+            if (cancelled || finished) return;
+            if (error != null) {
+                fail(error);
                 return;
             }
-            ServerChunkCache cache = this.level.getChunkSource();
-            this.inFlightTiles.remove(tile);
-            // Immediately release temporary ticket and propagate ticket removal so finished chunks stream out to .mca disk
-            cache.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(tile.cx, tile.cz), tile.radius);
-            cache.pollTask();
-            cache.chunkMap.drainUnloads(() -> false);
-
-            if (ex != null) {
-                Bukkit.getLogger().warning("[PillowMC] Pregen tile (" + tile.cx + "," + tile.cz + ") error: " + ex);
-            }
-            this.completedTiles++;
-            this.completedChunks = Math.min(this.totalTargetChunks, this.completedChunks + tile.targetChunks);
+            tile.setTickets(level.getChunkSource(), false);
+            inFlightTiles.remove(tile);
+            completedTiles++;
+            completedChunks += tile.size();
 
             long now = System.nanoTime();
-            if (now - this.lastLogNs >= 2_000_000_000L && !this.pendingTiles.isEmpty()) {
-                this.lastLogNs = now;
+            if (now - lastLogNs >= 2_000_000_000L && completedTiles < totalTiles) {
+                lastLogNs = now;
                 notifySender(formatStatus());
             }
             pump();
         }
 
         private void finishAndFlush() {
-            if (this.finished) {
-                return;
-            }
-            ServerChunkCache cache = this.level.getChunkSource();
-            // Propagate final ticket removals, save all chunks, drain unloads, and flush RegionFile IOWorker to disk
-            cache.pollTask();
-            cache.save(true);
-
+            level.getChunkSource().save(true);
+            if (cancelled) return;
             this.finalWallSec = (System.nanoTime() - this.startNs) / 1e9;
             this.finished = true;
             ACTIVE_JOB.compareAndSet(this, null);
@@ -361,6 +365,39 @@ public class PillowCommand extends Command {
             return this.finalWallSec;
         }
 
-        private record Tile(int cx, int cz, int radius, int targetChunks) {}
+        private record Tile(int minX, int minZ, int maxX, int maxZ) {
+            int size() {
+                return (maxX - minX + 1) * (maxZ - minZ + 1);
+            }
+
+            void setTickets(ServerChunkCache cache, boolean add) {
+                for (int z = minZ; z <= maxZ; ++z) {
+                    for (int x = minX; x <= maxX; ++x) {
+                        ChunkPos pos = new ChunkPos(x, z);
+                        if (add) cache.addTicketWithRadius(PREGEN, pos, 0);
+                        else cache.removeTicketWithRadius(PREGEN, pos, 0);
+                    }
+                }
+            }
+
+            CompletableFuture<Void> awaitFull(ServerChunkCache cache) {
+                // DistanceManager already requested FULL for each ticket. Reuse those futures,
+                // including the normal CraftBukkit load callbacks and neighbor dependencies.
+                List<CompletableFuture<ChunkResult<LevelChunk>>> futures = new ArrayList<>(size());
+                for (int z = minZ; z <= maxZ; ++z) {
+                    for (int x = minX; x <= maxX; ++x) {
+                        ChunkHolder holder = cache.chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(x, z));
+                        if (holder == null) throw new IllegalStateException("Missing pregen holder at " + x + ", " + z);
+                        futures.add(holder.getFullChunkFuture());
+                    }
+                }
+                return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).thenRun(() -> {
+                    for (var future : futures) {
+                        ChunkResult<LevelChunk> result = future.join();
+                        if (!result.isSuccess()) throw new IllegalStateException(this + ": " + result.getError());
+                    }
+                });
+            }
+        }
     }
 }

@@ -55,6 +55,22 @@ def read_proc_cpu_sec(root_pid: int) -> float:
         return 0.0
 
 
+def compiler_ticks(pid: int) -> dict[int, int]:
+    """Best-effort HotSpot compiler thread snapshots. Linux truncates comm to 15 bytes."""
+    ticks = {}
+    for path in glob.glob(f"/proc/{pid}/task/*/stat"):
+        try:
+            with open(path) as f:
+                stat = f.read()
+            name = stat[stat.index("(") + 1:stat.rindex(")")]
+            if name.startswith(("C1 Compiler", "C2 Compiler")):
+                fields = stat[stat.rindex(")") + 2:].split()
+                ticks[int(stat.split(" ", 1)[0])] = int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            continue  # Threads can exit during enumeration.
+    return ticks
+
+
 def wait_child_rusage(proc: subprocess.Popen):
     _, status, rusage = os.wait4(proc.pid, 0)
     exit_code = os.waitstatus_to_exitcode(status)
@@ -210,7 +226,7 @@ chunk-workers={threads}
                 proc.stdin.flush()
 
     exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
-    if state != "stopping" or measured_chunks == 0:
+    if exit_code != 0 or state != "stopping" or measured_chunks == 0:
         raise RuntimeError(f"Calcite failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
 
     stage_times = ""
@@ -295,6 +311,8 @@ def run_chunkbench(
         data = json.load(f)
 
     chunks = int(data["chunks"])
+    if chunks != (2 * radius_chunks + 1) ** 2 or data["preloaded"] != 0:
+        raise RuntimeError(f"Invalid fresh generation result: {data}")
     wall_s = float(data["wall_sec"])
     cps = float(data["chunks_per_sec"])
     bench_cpu_s = float(data["cpu_sec"])
@@ -474,6 +492,9 @@ def run_pillow_pregen(
     cpu_before = 0.0
     cpu_after = 0.0
     tail = []
+    failed = False
+    jit_before = {}
+    jit_after = {}
 
     assert proc.stdout is not None and proc.stdin is not None
     for line in proc.stdout:
@@ -482,6 +503,17 @@ def run_pillow_pregen(
         if len(tail) > 40:
             tail.pop(0)
 
+        if not failed and ("/ERROR]" in line_s or "/SEVERE]" in line_s or
+                           re.search(r"\[PillowMC\] Pregen .* (failed|error:)", line_s)):
+            failed = True
+            if state != "stopping":
+                try:
+                    proc.stdin.write("stop\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass  # wait_child_rusage still needs to reap the process.
+        if failed:
+            continue
         if state == "boot" and ready_re.search(line_s):
             if warmup_blk > 0:
                 state = "warmup"
@@ -489,12 +521,14 @@ def run_pillow_pregen(
                 proc.stdin.flush()
             else:
                 state = "measured"
+                jit_before = compiler_ticks(proc.pid)
                 cpu_before = read_proc_cpu_sec(proc.pid)
                 measured_start = time.monotonic()
                 proc.stdin.write(f"pillow pregen 1000000 1000000 {measured_blk}\n")
                 proc.stdin.flush()
         elif state == "warmup" and done_re.search(line_s):
             state = "measured"
+            jit_before = compiler_ticks(proc.pid)
             cpu_before = read_proc_cpu_sec(proc.pid)
             measured_start = time.monotonic()
             proc.stdin.write(f"pillow pregen 1000000 1000000 {measured_blk}\n")
@@ -504,20 +538,27 @@ def run_pillow_pregen(
             if m:
                 measured_wall = time.monotonic() - measured_start
                 cpu_after = read_proc_cpu_sec(proc.pid)
+                jit_after = compiler_ticks(proc.pid)
                 measured_chunks = int(m.group(1))
                 state = "stopping"
                 proc.stdin.write("stop\n")
                 proc.stdin.flush()
 
     exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
-    if state != "stopping" or measured_chunks == 0:
+    expected = (2 * (measured_blk // 16) + 1) ** 2
+    if failed or exit_code != 0 or state != "stopping" or measured_chunks != expected:
         raise RuntimeError(f"PillowMC pregen failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
 
     bench_cpu_s = max(0.0, cpu_after - cpu_before)
     cps = measured_chunks / measured_wall
+    # Only count compiler threads visible in both snapshots. This is part of
+    # bench_cpu_s, and can undercount if a compiler thread starts or exits.
+    common = jit_before.keys() & jit_after.keys()
+    jit_ticks = sum(max(0, jit_after[tid] - jit_before[tid]) for tid in common)
     return {
         "engine": engine_name,
         "mode": "pillow-pregen-disk",
+        "compiler_cpu_s": round(jit_ticks / CLK_TCK, 2) if common else None,
         "threads": threads,
         "chunks": measured_chunks,
         "wall_s": round(measured_wall, 3),

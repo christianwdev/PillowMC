@@ -41,6 +41,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -489,6 +490,11 @@ public class ChunkBenchPlugin extends JavaPlugin {
             }
         }
 
+        if (verified != totalChunks || preloaded != 0) {
+            getLogger().severe("Invalid worldgen run: " + verified + "/" + totalChunks + " FULL, " + preloaded + " preloaded");
+            Bukkit.shutdown();
+            return;
+        }
         double sec = (t1 - t0) / 1e9;
         double cpuSec = Math.max(0L, cpu1 - cpu0) / 1e9;
         double procCpuSec = Math.max(0L, procCpu1 - procCpu0) / 1e9;
@@ -543,40 +549,33 @@ public class ChunkBenchPlugin extends JavaPlugin {
         Bukkit.shutdown();
     }
 
-    private static CompletableFuture<?> loadSquare(ServerChunkCache chunkSource, int centerX, int centerZ, int radius) {
-        if (radius <= 32) {
-            return chunkSource.addTicketAndLoadWithRadius(
-                    TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
+    private static CompletableFuture<?> loadSquare(ServerChunkCache cache, int centerX, int centerZ, int radius) {
+        List<CompletableFuture<?>> futures = new ArrayList<>();
+        int tileRadius = Math.min(32, radius);
+        for (ChunkPos center : tileCenters(centerX, centerZ, radius)) {
+            futures.add(cache.addTicketAndLoadWithRadius(TicketType.FORCED, center, tileRadius));
         }
-        // Tile into sub-squares with r <= 32 (vanilla TicketType max single-ticket radius is 33)
-        int tileR = 32;
-        int step = tileR * 2;
-        List<CompletableFuture<?>> tileFutures = new ArrayList<>();
-        for (int tx = centerX - radius + tileR; tx <= centerX + radius; tx += step) {
-            int cxTile = Math.min(tx, centerX + radius - tileR);
-            for (int tz = centerZ - radius + tileR; tz <= centerZ + radius; tz += step) {
-                int czTile = Math.min(tz, centerZ + radius - tileR);
-                tileFutures.add(chunkSource.addTicketAndLoadWithRadius(
-                        TicketType.FORCED, new ChunkPos(cxTile, czTile), tileR));
-            }
-        }
-        return CompletableFuture.allOf(tileFutures.toArray(new CompletableFuture[0]));
+        return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
     }
 
-    private static void removeSquareTickets(ServerChunkCache chunkSource, int centerX, int centerZ, int radius) {
-        if (radius <= 32) {
-            chunkSource.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
-            return;
+    private static void removeSquareTickets(ServerChunkCache cache, int centerX, int centerZ, int radius) {
+        for (ChunkPos center : tileCenters(centerX, centerZ, radius)) {
+            cache.removeTicketWithRadius(TicketType.FORCED, center, Math.min(32, radius));
         }
-        int tileR = 32;
-        int step = tileR * 2;
-        for (int tx = centerX - radius + tileR; tx <= centerX + radius; tx += step) {
-            int cxTile = Math.min(tx, centerX + radius - tileR);
-            for (int tz = centerZ - radius + tileR; tz <= centerZ + radius; tz += step) {
-                int czTile = Math.min(tz, centerZ + radius - tileR);
-                chunkSource.removeTicketWithRadius(TicketType.FORCED, new ChunkPos(cxTile, czTile), tileR);
+    }
+
+    // Use the same clipped last row/column for acquisition and release, including radii 33..47.
+    private static List<ChunkPos> tileCenters(int centerX, int centerZ, int radius) {
+        int offset = Math.max(0, radius - 32);
+        List<ChunkPos> centers = new ArrayList<>();
+        for (int x = -offset; ; x = Math.min(x + 65, offset)) {
+            for (int z = -offset; ; z = Math.min(z + 65, offset)) {
+                centers.add(new ChunkPos(centerX + x, centerZ + z));
+                if (z == offset) break;
             }
+            if (x == offset) break;
         }
+        return centers;
     }
 
     private static void drainFuture(ServerChunkCache chunkSource, CompletableFuture<?> f) {
@@ -610,13 +609,8 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 + ", center=(" + centerX + "," + centerZ + "), radius=" + radius + ")...");
         level.getServer().tickRateManager().setFrozen(true);
 
-        CompletableFuture<?> future = chunkSource.addTicketAndLoadWithRadius(
-                TicketType.FORCED, new ChunkPos(centerX, centerZ), radius);
-        while (!future.isDone()) {
-            if (!chunkSource.pollTask()) {
-                Thread.onSpinWait();
-            }
-        }
+        CompletableFuture<?> future = loadSquare(chunkSource, centerX, centerZ, radius);
+        drainFuture(chunkSource, future);
         future.join();
         // Drain any remaining main thread tasks after all chunks reach FULL
         while (chunkSource.pollTask()) {}
@@ -638,6 +632,27 @@ public class ChunkBenchPlugin extends JavaPlugin {
         }
     }
 
+    private static void generateSequentially(ServerChunkCache cache, int centerX, int centerZ, int radius) {
+        boolean orderFeatures = Boolean.getBoolean("bench.orderedFeatures") || Boolean.getBoolean("bench.sequentialCompat");
+        for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
+            for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
+                if (orderFeatures) {
+                    // Each FULL request races up to nine decorators. Request only the newly
+                    // exposed part of its 3x3 neighborhood, in Spigot's X-then-Z order.
+                    int fromX = cx == centerX - radius ? cx - 1 : cx + 1;
+                    int fromZ = cz == centerZ - radius ? cz - 1 : cz + 1;
+                    for (int x = fromX; x <= cx + 1; x++) {
+                        for (int z = fromZ; z <= cz + 1; z++) {
+                            cache.getChunk(x, z, ChunkStatus.FEATURES, true);
+                        }
+                    }
+                }
+                cache.getChunk(cx, cz, ChunkStatus.FULL, true);
+            }
+        }
+        while (cache.pollTask()) {}
+    }
+
     private void runWorldgenParityExact(ServerLevel level, ServerChunkCache chunkSource) {
         String outFile = System.getProperty("bench.parityOut", "wg_parity_exact.txt");
         int centerX = Integer.getInteger("bench.wgCenterX", 120);
@@ -647,13 +662,10 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 + ", center=(" + centerX + "," + centerZ + "), radius=" + radius + ")...");
         level.getServer().tickRateManager().setFrozen(true);
 
-        // Strictly deterministic chunk-by-chunk generation order so even order-dependent FEATURES are 100% deterministic
-        for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
-            for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
-                chunkSource.getChunk(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
-            }
-        }
-        while (chunkSource.pollTask()) {}
+        // An optional outer ring gives every measured chunk fully generated light neighbors.
+        int halo = Integer.getInteger("bench.parityHalo", 0);
+        if (halo < 0 || halo > 32) throw new IllegalArgumentException("Invalid parity halo: " + halo);
+        generateSequentially(chunkSource, centerX, centerZ, radius + halo);
 
         try {
             ParityResult result = verifyRegionParity(level, chunkSource, centerX, centerZ, radius, Path.of(outFile));
@@ -700,7 +712,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
             BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
             ByteBuffer intBuf = ByteBuffer.allocate(8);
             int minY = level.getMinY();
-            int maxY = level.getMaxY();
+            int maxY = level.getMaxY() + 1;
             int minQy = minY >> 2;
             int maxQy = maxY >> 2;
             long totalBlocks = 0;
@@ -780,7 +792,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
         BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
         ByteBuffer intBuf = ByteBuffer.allocate(8);
         int minY = level.getMinY();
-        int maxY = level.getMaxY();
+        int maxY = level.getMaxY() + 1;
         int minLightSec = lightEngine.getMinLightSection();
         int maxLightSec = lightEngine.getMaxLightSection();
         var structReg = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.STRUCTURE);
@@ -857,7 +869,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                         }
                     }
 
-                    // 4. All SkyLight & BlockLight DataLayers
+                    // 4. Read copies. getData() on a uniform layer changes its empty packet mask.
                     ChunkPos cp = chunk.getPos();
                     for (int sy = minLightSec; sy < maxLightSec; sy++) {
                         SectionPos sp = SectionPos.of(cp, sy);
@@ -866,13 +878,13 @@ public class ChunkBenchPlugin extends JavaPlugin {
                         byte hb = (byte) (blockLight != null ? 1 : 0);
                         md.update(hb); cLight.update(hb); lightDigest.update(hb);
                         if (blockLight != null) {
-                            byte[] d = blockLight.getData();
+                            byte[] d = blockLight.copy().getData();
                             md.update(d); cLight.update(d); lightDigest.update(d);
                         }
                         byte hs = (byte) (skyLight != null ? 1 : 0);
                         md.update(hs); cLight.update(hs); lightDigest.update(hs);
                         if (skyLight != null) {
-                            byte[] d = skyLight.getData();
+                            byte[] d = skyLight.copy().getData();
                             md.update(d); cLight.update(d); lightDigest.update(d);
                         }
                     }
@@ -994,6 +1006,29 @@ public class ChunkBenchPlugin extends JavaPlugin {
         }
     }
 
+    // Vanilla decorators can write into the next chunk. Even with one worker, the order
+    // depends on which terrain futures finish first. Replay only coordinates, never blocks.
+    private static void replayDecorations(ServerChunkCache cache, Path trace, int cx, int cz, int radius,
+                                          List<ChunkPos> actual) throws IOException {
+        int reach = radius + 1;
+        java.util.Set<ChunkPos> seen = new java.util.HashSet<>();
+        List<ChunkPos> order = new ArrayList<>();
+        for (String line : Files.readAllLines(trace, StandardCharsets.UTF_8)) {
+            String[] fields = line.split(",", -1);
+            if (fields.length != 2) throw new IOException("Invalid decoration coordinate: " + line);
+            ChunkPos pos = new ChunkPos(Integer.parseInt(fields[0]), Integer.parseInt(fields[1]));
+            if (Math.abs((long) pos.x() - cx) > reach || Math.abs((long) pos.z() - cz) > reach || !seen.add(pos)) {
+                throw new IOException("Unexpected or repeated decoration coordinate: " + line);
+            }
+            order.add(pos);
+        }
+        if (order.size() != (2 * reach + 1) * (2 * reach + 1)) throw new IOException("Incomplete decoration order");
+        for (ChunkPos pos : order) {
+            cache.getChunk(pos.x(), pos.z(), ChunkStatus.FEATURES, true);
+        }
+        if (!actual.equals(order)) throw new IOException("Server did not follow the recorded decoration order");
+    }
+
     private void runPluginCompat() {
         String outFile = System.getProperty("bench.parityOut", "plugin_compat.txt");
         long seed = Long.getLong("bench.seed", 114862964781274189L);
@@ -1004,6 +1039,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
         AtomicInteger populateEvents = new AtomicInteger();
         AtomicInteger hybridPopulatorCalls = new AtomicInteger();
         AtomicInteger customPopulatorCalls = new AtomicInteger();
+        List<ChunkPos> decorationOrder = java.util.Collections.synchronizedList(new ArrayList<>());
 
         Bukkit.getPluginManager().registerEvents(new Listener() {
             @EventHandler
@@ -1028,7 +1064,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
             // World 1: Hybrid vanilla worldgen + custom Bukkit BlockPopulator
             World hybridWorld = new WorldCreator("compat_hybrid")
                     .seed(seed)
-                    .generator(new HybridTestGenerator(hybridPopulatorCalls))
+                    .generator(new HybridTestGenerator(hybridPopulatorCalls, decorationOrder))
                     .createWorld();
             // World 2: Full custom Bukkit ChunkGenerator + BiomeProvider + BlockPopulator
             World customWorld = new WorldCreator("compat_custom")
@@ -1046,24 +1082,38 @@ public class ChunkBenchPlugin extends JavaPlugin {
             hLevel.getServer().tickRateManager().setFrozen(true);
 
             int cx0 = 20, cz0 = 20;
-            CompletableFuture<?> fh = hLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(cx0, cz0), radius);
-            while (!fh.isDone()) { if (!hLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
-            fh.join();
-            while (hLevel.getChunkSource().pollTask()) {}
-
-            CompletableFuture<?> fc = cLevel.getChunkSource().addTicketAndLoadWithRadius(TicketType.FORCED, new ChunkPos(cx0, cz0), radius);
-            while (!fc.isDone()) { if (!cLevel.getChunkSource().pollTask()) Thread.onSpinWait(); }
-            fc.join();
-            while (cLevel.getChunkSource().pollTask()) {}
+            decorationOrder.clear(); // Exclude world creation and spawn.
+            String replay = System.getProperty("bench.decorationOrder");
+            if (replay != null) {
+                if (Boolean.getBoolean("bench.sequentialCompat")) {
+                    throw new IllegalArgumentException("Cannot combine sequential compatibility and order replay");
+                }
+                replayDecorations(hLevel.getChunkSource(), Path.of(replay), cx0, cz0, radius, decorationOrder);
+            }
+            for (ServerLevel world : List.of(hLevel, cLevel)) {
+                ServerChunkCache cache = world.getChunkSource();
+                if (Boolean.getBoolean("bench.sequentialCompat")) {
+                    generateSequentially(cache, cx0, cz0, radius);
+                } else {
+                    CompletableFuture<?> loaded = loadSquare(cache, cx0, cz0, radius);
+                    drainFuture(cache, loaded);
+                    loaded.join();
+                    while (cache.pollTask()) {}
+                }
+            }
 
             // Verify populator marker blocks actually placed in both worlds
             int hybridMarkers = 0, customMarkers = 0;
+            MessageDigest pluginBlocks = MessageDigest.getInstance("SHA-256");
             int expected = (2 * radius + 1) * (2 * radius + 1);
             for (int cx = cx0 - radius; cx <= cx0 + radius; cx++) {
                 for (int cz = cz0 - radius; cz <= cz0 + radius; cz++) {
                     if (hybridWorld.getBlockAt((cx << 4) + 7, 250, (cz << 4) + 7).getType() == Material.DIAMOND_BLOCK) {
                         hybridMarkers++;
                     }
+                    // Include the randomized second marker, independently of neighboring vanilla writes.
+                    Material extra = hybridWorld.getBlockAt((cx << 4) + 8, 250, (cz << 4) + 7).getType();
+                    pluginBlocks.update((byte) (extra == Material.GOLD_BLOCK ? 1 : 0));
                     if (customWorld.getBlockAt((cx << 4) + 8, 80, (cz << 4) + 8).getType() == Material.EMERALD_BLOCK) {
                         customMarkers++;
                     }
@@ -1071,8 +1121,8 @@ public class ChunkBenchPlugin extends JavaPlugin {
             }
 
             Path baseOut = Path.of(outFile);
-            Path hybridHashPath = baseOut.resolveSibling("compat_hybrid_parity.txt");
-            Path customHashPath = baseOut.resolveSibling("compat_custom_parity.txt");
+            Path hybridHashPath = baseOut.resolveSibling(baseOut.getFileName() + ".compat_hybrid_parity.txt");
+            Path customHashPath = baseOut.resolveSibling(baseOut.getFileName() + ".compat_custom_parity.txt");
             ParityResult hRes = verifyRegionParity(hLevel, hLevel.getChunkSource(), cx0, cz0, radius, hybridHashPath);
             ParityResult cRes = verifyRegionParity(cLevel, cLevel.getChunkSource(), cx0, cz0, radius, customHashPath);
 
@@ -1083,14 +1133,11 @@ public class ChunkBenchPlugin extends JavaPlugin {
                     + "CUSTOM_BLOCKS=" + cRes.blocksSha + "\n"
                     + "CUSTOM_BIOMES=" + cRes.biomesSha + "\n"
                     + "CUSTOM_LIGHT=" + cRes.lightSha + "\n"
+                    + "HYBRID_GOLD=" + HexFormat.of().formatHex(pluginBlocks.digest()) + "\n"
                     + "HYBRID_MARKERS=" + hybridMarkers + "/" + expected + "\n"
                     + "CUSTOM_MARKERS=" + customMarkers + "/" + expected + "\n"
                     + "EVENTS_LOAD=" + loadEvents.get() + " NEW=" + newChunkEvents.get() + " POPULATE=" + populateEvents.get() + "\n"
                     + "POPULATOR_CALLS_HYBRID=" + hybridPopulatorCalls.get() + " CUSTOM=" + customPopulatorCalls.get() + "\n";
-
-            if (baseOut.getParent() != null) Files.createDirectories(baseOut.getParent());
-            Files.writeString(baseOut, summary, StandardCharsets.UTF_8);
-            getLogger().info("[ChunkBench] PLUGIN-COMPAT:\n" + summary);
 
             if (hybridMarkers != expected || customMarkers != expected) {
                 throw new AssertionError("Marker mismatch: hybrid=" + hybridMarkers + " custom=" + customMarkers + " expected=" + expected);
@@ -1098,6 +1145,12 @@ public class ChunkBenchPlugin extends JavaPlugin {
             if (populateEvents.get() < expected * 2 || newChunkEvents.get() < expected * 2) {
                 throw new AssertionError("Missing Bukkit chunk events: populate=" + populateEvents.get() + " new=" + newChunkEvents.get());
             }
+
+            if (baseOut.getParent() != null) Files.createDirectories(baseOut.getParent());
+            Files.write(baseOut.resolveSibling(baseOut.getFileName() + ".decoration_order.txt"),
+                    List.copyOf(decorationOrder).stream().map(p -> p.x() + "," + p.z()).toList(), StandardCharsets.UTF_8);
+            Files.writeString(baseOut, summary, StandardCharsets.UTF_8);
+            getLogger().info("[ChunkBench] PLUGIN-COMPAT:\n" + summary);
         } catch (Exception e) {
             getLogger().severe("[ChunkBench] PLUGIN-COMPAT FAILED: " + e);
             e.printStackTrace();
@@ -1109,7 +1162,11 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
     private static final class HybridTestGenerator extends ChunkGenerator {
         private final AtomicInteger calls;
-        HybridTestGenerator(AtomicInteger calls) { this.calls = calls; }
+        private final List<ChunkPos> order;
+        HybridTestGenerator(AtomicInteger calls, List<ChunkPos> order) {
+            this.calls = calls;
+            this.order = order;
+        }
         @Override public boolean shouldGenerateNoise() { return true; }
         @Override public boolean shouldGenerateSurface() { return true; }
         @Override public boolean shouldGenerateCaves() { return true; }
@@ -1121,6 +1178,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 @Override
                 public void populate(WorldInfo worldInfo, Random random, int chunkX, int chunkZ, LimitedRegion limitedRegion) {
                     calls.incrementAndGet();
+                    order.add(new ChunkPos(chunkX, chunkZ));
                     int bx = (chunkX << 4) + 7;
                     int bz = (chunkZ << 4) + 7;
                     limitedRegion.setType(bx, 250, bz, Material.DIAMOND_BLOCK);
@@ -1226,8 +1284,8 @@ public class ChunkBenchPlugin extends JavaPlugin {
             wv.join();
 
             Path baseOut = Path.of(outFile);
-            ParityResult cRes = verifyRegionParity(cLevel, cLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling("light_complex_detail.txt"));
-            ParityResult vRes = verifyRegionParity(vLevel, vLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling("light_vanilla_detail.txt"));
+            ParityResult cRes = verifyRegionParity(cLevel, cLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling(baseOut.getFileName() + ".light_complex_detail.txt"));
+            ParityResult vRes = verifyRegionParity(vLevel, vLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling(baseOut.getFileName() + ".light_vanilla_detail.txt"));
 
             // Scenario 3: Dynamic checkBlock updates on vanillaLightWorld (place/break torches, roofs, slabs, water, lava, high-Y blocks)
             Random rng = new Random(seed ^ 0x51A7F00DL);
@@ -1270,7 +1328,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
             }
             while (vLevel.getChunkSource().pollTask()) {}
 
-            ParityResult dynRes = verifyRegionParity(vLevel, vLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling("light_dynamic_detail.txt"));
+            ParityResult dynRes = verifyRegionParity(vLevel, vLevel.getChunkSource(), cx0, cz0, radius, baseOut.resolveSibling(baseOut.getFileName() + ".light_dynamic_detail.txt"));
 
             String summary = "COMPLEX_BLOCKS=" + cRes.blocksSha + "\n"
                     + "COMPLEX_LIGHT=" + cRes.lightSha + "\n"
@@ -1418,7 +1476,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
                 ByteBuffer intBuf = ByteBuffer.allocate(8);
                 int minY = level.getMinY();
-                int maxY = level.getMaxY(); // exclusive
+                int maxY = level.getMaxY() + 1; // exclusive
                 int minLightSec = lightEngine.getMinLightSection();
                 int maxLightSec = lightEngine.getMaxLightSection();
 
@@ -1490,11 +1548,11 @@ public class ChunkBenchPlugin extends JavaPlugin {
                                 DataLayer skyLight = lightEngine.getLayerListener(LightLayer.SKY).getDataLayerData(sp);
                                 md.update((byte) (blockLight != null ? 1 : 0));
                                 if (blockLight != null) {
-                                    md.update(blockLight.getData());
+                                    md.update(blockLight.copy().getData());
                                 }
                                 md.update((byte) (skyLight != null ? 1 : 0));
                                 if (skyLight != null) {
-                                    md.update(skyLight.getData());
+                                    md.update(skyLight.copy().getData());
                                 }
                             }
 

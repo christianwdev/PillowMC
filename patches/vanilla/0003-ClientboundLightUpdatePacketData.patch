@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
-index 502d4bd..91efe81 100644
+index 502d4bd..3eddbc1 100644
 --- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
 +++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
-@@ -19,31 +19,44 @@ public record ClientboundLightUpdatePacketData(BitSet skyYMask, BitSet blockYMas
+@@ -19,31 +19,45 @@ public record ClientboundLightUpdatePacketData(BitSet skyYMask, BitSet blockYMas
      public static final StreamCodec<ByteBuf, ClientboundLightUpdatePacketData> STREAM_CODEC = StreamCodec.composite(ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::skyYMask, ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::blockYMask, ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::emptySkyYMask, ByteBufCodecs.BIT_SET, ClientboundLightUpdatePacketData::emptyBlockYMask, ClientboundLightUpdatePacketData.DATA_LAYER_STREAM_CODEC.apply(ByteBufCodecs.list()), ClientboundLightUpdatePacketData::skyUpdates, ClientboundLightUpdatePacketData.DATA_LAYER_STREAM_CODEC.apply(ByteBufCodecs.list()), ClientboundLightUpdatePacketData::blockUpdates, ClientboundLightUpdatePacketData::new);
  
      public ClientboundLightUpdatePacketData(ChunkPos chunkPos, LevelLightEngine lightEngine, @Nullable BitSet skyChangedLightSectionFilter, @Nullable BitSet blockChangedLightSectionFilter) {
@@ -13,7 +13,7 @@ index 502d4bd..91efe81 100644
 -                this.prepareSectionData(chunkPos, lightEngine, LightLayer.SKY, i, this.skyYMask, this.emptySkyYMask, this.skyUpdates);
 +        this(new BitSet(lightEngine.getLightSectionCount()), new BitSet(lightEngine.getLightSectionCount()), new BitSet(lightEngine.getLightSectionCount()), new BitSet(lightEngine.getLightSectionCount()), new ArrayList<>(lightEngine.getLightSectionCount()), new ArrayList<>(lightEngine.getLightSectionCount()));
 +
-+        // PillowMC: hoist listeners & minLightSection outside loop and clone byte[] directly (avoids 26 DataLayer wrapper allocs per chunk!)
++        // Reuse listeners and section positions across both layers.
 +        final int secCount = lightEngine.getLightSectionCount();
 +        final int minLightSec = lightEngine.getMinLightSection();
 +        final net.minecraft.world.level.lighting.LayerLightEventListener skyListener = lightEngine.getLayerListener(LightLayer.SKY);
@@ -50,7 +50,8 @@ index 502d4bd..91efe81 100644
              } else {
                  mask.set(sectionIndex);
 -                updates.add(datalayer.copy().getData());
-+                updates.add(datalayer.getData().clone());
++                // getData() materializes uniform sections. Never mutate shared lighting while encoding.
++                updates.add(datalayer.isDefinitelyHomogenous() ? datalayer.copy().getData() : datalayer.getData().clone());
              }
          }
 +    }

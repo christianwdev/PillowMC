@@ -1,8 +1,15 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
-index f57d3e9..01d6599 100644
+index f57d3e9..a9b1088 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
-@@ -11,6 +11,7 @@ import net.minecraft.world.level.ChunkPos;
+@@ -1,6 +1,5 @@
+ package net.minecraft.world.level.lighting;
+
+-import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
+ import it.unimi.dsi.fastutil.longs.LongIterator;
+ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+ import java.util.Arrays;
+@@ -11,6 +10,7 @@ import net.minecraft.world.level.ChunkPos;
  import net.minecraft.world.level.block.Blocks;
  import net.minecraft.world.level.block.state.BlockState;
  import net.minecraft.world.level.chunk.DataLayer;
@@ -10,13 +17,17 @@ index f57d3e9..01d6599 100644
  import net.minecraft.world.level.chunk.LightChunk;
  import net.minecraft.world.level.chunk.LightChunkGetter;
  import net.minecraft.world.phys.shapes.Shapes;
-@@ -29,9 +30,26 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -27,11 +27,28 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+     protected final LightChunkGetter chunkSource;
+     protected final S storage;
      private final LongOpenHashSet blockNodesToCheck = new LongOpenHashSet(512, 0.5F);
-     private final LongArrayFIFOQueue decreaseQueue = new LongArrayFIFOQueue();
-     private final LongArrayFIFOQueue increaseQueue = new LongArrayFIFOQueue();
+-    private final LongArrayFIFOQueue decreaseQueue = new LongArrayFIFOQueue();
+-    private final LongArrayFIFOQueue increaseQueue = new LongArrayFIFOQueue();
 -    private static final int CACHE_SIZE = 2;
 -    private final long[] lastChunkPos = new long[2];
 -    private final LightChunk[] lastChunk = new LightChunk[2];
++    private final LightQueue decreaseQueue = new LightQueue();
++    private final LightQueue increaseQueue = new LightQueue();
 +    private static final int CACHE_SIZE = 4;
 +    private final long[] lastChunkPos = new long[CACHE_SIZE];
 +    private final LightChunk[] lastChunk = new LightChunk[CACHE_SIZE];
@@ -40,7 +51,7 @@ index f57d3e9..01d6599 100644
  
      protected LightEngine(LightChunkGetter chunkSource, S storage) {
          this.chunkSource = chunkSource;
-@@ -87,27 +105,68 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -87,27 +104,68 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      protected @Nullable LightChunk getChunk(int chunkX, int chunkZ) {
          long k = ChunkPos.pack(chunkX, chunkZ);
  
@@ -119,7 +130,7 @@ index f57d3e9..01d6599 100644
      }
  
      @Override
-@@ -135,42 +194,93 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -135,42 +193,95 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
  
      @Override
      public int runLightUpdates() {
@@ -151,9 +162,11 @@ index f57d3e9..01d6599 100644
 -        i += this.propagateIncreases();
 +        if (!this.decreaseQueue.isEmpty()) {
 +            i += this.propagateDecreases();
++            this.decreaseQueue.clear();
 +        }
 +        if (!this.increaseQueue.isEmpty()) {
 +            i += this.propagateIncreases();
++            this.increaseQueue.clear();
 +        }
          this.clearChunkCache();
          this.storage.markNewInconsistencies(this);
@@ -172,9 +185,11 @@ index f57d3e9..01d6599 100644
 +        boolean prevWritable = false;
  
          for (i = 0; !this.increaseQueue.isEmpty(); ++i) {
-             long j = this.increaseQueue.dequeueLong();
-             long k = this.increaseQueue.dequeueLong();
+-            long j = this.increaseQueue.dequeueLong();
+-            long k = this.increaseQueue.dequeueLong();
 -            int l = this.storage.getStoredLevel(j);
++            long j = this.increaseQueue.firstNode();
++            long k = this.increaseQueue.removeEntry();
 +            long secKey = SectionPos.blockToSection(j);
 +            DataLayer fromLayer;
 +            boolean writable;
@@ -224,7 +239,31 @@ index f57d3e9..01d6599 100644
  
          return i;
      }
-@@ -200,7 +310,11 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -179,8 +290,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+         int i;
+
+         for (i = 0; !this.decreaseQueue.isEmpty(); ++i) {
+-            long j = this.decreaseQueue.dequeueLong();
+-            long k = this.decreaseQueue.dequeueLong();
++            long j = this.decreaseQueue.firstNode();
++            long k = this.decreaseQueue.removeEntry();
+
+             this.propagateDecrease(j, k);
+         }
+@@ -189,18 +300,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+     }
+
+     protected void enqueueDecrease(long fromNode, long decreaseData) {
+-        this.decreaseQueue.enqueue(fromNode);
+-        this.decreaseQueue.enqueue(decreaseData);
++        this.decreaseQueue.add(fromNode, decreaseData);
+     }
+
+     protected void enqueueIncrease(long fromNode, long increaseData) {
+-        this.increaseQueue.enqueue(fromNode);
+-        this.increaseQueue.enqueue(increaseData);
++        this.increaseQueue.add(fromNode, increaseData);
+     }
  
      @Override
      public boolean hasLightWork() {
@@ -237,3 +276,55 @@ index f57d3e9..01d6599 100644
      }
  
      @Override
+@@ -227,6 +340,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+
+     protected abstract void propagateDecrease(long fromNode, long decreaseData);
+
++    // Each node and its propagation data travel together. Keep the backing array
++    // across normal drain/refill cycles instead of shrinking on each dequeue.
++    private static final class LightQueue {
++        private long[] entries = new long[256];
++        private int head;
++        private int size;
++
++        boolean isEmpty() {
++            return this.size == 0;
++        }
++
++        void add(long node, long data) {
++            if (this.size == this.entries.length) {
++                long[] expanded = new long[this.size * 2];
++                int tail = this.size - this.head;
++                System.arraycopy(this.entries, this.head, expanded, 0, tail);
++                System.arraycopy(this.entries, 0, expanded, tail, this.head);
++                this.entries = expanded;
++                this.head = 0;
++            }
++            int index = (this.head + this.size) & (this.entries.length - 1);
++            this.entries[index] = node;
++            this.entries[index + 1] = data;
++            this.size += 2;
++        }
++
++        long firstNode() {
++            return this.entries[this.head];
++        }
++
++        long removeEntry() {
++            long data = this.entries[this.head + 1];
++            this.head = (this.head + 2) & (this.entries.length - 1);
++            this.size -= 2;
++            return data;
++        }
++
++        void clear() {
++            this.head = this.size = 0;
++            if (this.entries.length > 65536) {
++                this.entries = new long[65536];
++            }
++        }
++    }
++
+     public static class QueueEntry {
+
+         private static final int FROM_LEVEL_BITS = 4;

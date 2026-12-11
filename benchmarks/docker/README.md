@@ -2,7 +2,7 @@
 
 Reproducible Ubuntu 24.04 + Temurin JDK 25 LTS container harness for head-to-head worldgen benchmarking across:
 - **Calcite 26.3** (`nightly-26.3` Linux x64 binary, built-in `pregen` with `--stage-times`)
-- **PillowMC** (`ChunkBenchPlugin` in-memory worldgen + optional `Chunky-Bukkit 1.5.3` disk-save pregen)
+- **PillowMC** (built-in `/pillow pregen` with saves, `ChunkBenchPlugin` in-memory worldgen and optional `Chunky-Bukkit 1.5.3`)
 - **Stock Spigot 26.3** (`ChunkBenchPlugin` baseline)
 
 ## Quick Start (Windows + Docker Desktop / Linux)
@@ -14,6 +14,34 @@ Reproducible Ubuntu 24.04 + Temurin JDK 25 LTS container harness for head-to-hea
      -PillowJar "path\to\spigot-pillow.jar" `
      -StockJar "path\to\spigot-26.3.jar"
    ```
+
+## Disk-saving comparison on a 6 GiB WSL2 VM
+
+After staging the jars and building the image, run these commands separately. Use a fresh container per pass and alternate the order. To compare two PillowMC builds with the same image, add `--mount "type=bind,source=$jar,target=/opt/servers/spigot-pillow.jar,readonly"` before the image name, where `$jar` is an absolute path.
+
+```powershell
+$limits = @('run', '--rm', '--cpuset-cpus=0-15', '--memory=5g', '--memory-swap=5g', '--tmpfs', '/work:rw,size=1g')
+docker @limits pillowmc-bench:26.3 --target calcite --threads 16 --radius-chunks 64 --warmup-chunks 32
+docker @limits pillowmc-bench:26.3 --target pillow-pregen --threads 0 --radius-chunks 64 --warmup-chunks 32 --heap-gb 3
+```
+
+These settings use 16 logical CPUs. The harness times each command through the engine's completion message. At radius 64, Calcite reports 16,384 chunks and PillowMC reports 16,641 because their edge conventions differ. Compare chunks per second and process CPU per chunk. A tmpfs run includes serialization and filesystem writes in memory. It does not measure persistent storage latency.
+
+### Pin the entire server to one logical CPU
+
+Setting `--threads 1` alone still allows compiler, GC and I/O threads to use other cores. For a shared one-CPU budget, run these commands from the repository root with the image above. The mounts select the local runner and server build.
+
+```powershell
+$runner = (Resolve-Path benchmarks/docker/run.py).Path
+$jar = (Resolve-Path benchmarks/pillow-core.jar).Path
+$limits = @('run', '--rm', '--cpuset-cpus=0', '--memory=5g', '--memory-swap=5g', '--tmpfs', '/work:rw,size=1g',
+            '--mount', "type=bind,source=$runner,target=/opt/bench/run.py,readonly")
+$workload = @('--threads', '1', '--radius-chunks', '32', '--warmup-chunks', '16')
+docker @limits pillowmc-bench:26.3 --target calcite @workload
+docker @limits --mount "type=bind,source=$jar,target=/opt/servers/spigot-pillow.jar,readonly" pillowmc-bench:26.3 --target pillow-pregen @workload --heap-gb 3
+```
+
+At radius 32, the expected counts are 4,096 chunks for Calcite and 4,225 for PillowMC. Check that `parallelism` is close to 1.0. For PillowMC pregen, `compiler_cpu_s` estimates the share of `bench_cpu_s` spent on HotSpot C1 and C2 compilation. It counts only compiler threads present at both boundaries and returns `null` if none can be matched. Keep compilation in the total when comparing engines.
 
 ## Benchmarking Notes & Accuracy Best Practices
 

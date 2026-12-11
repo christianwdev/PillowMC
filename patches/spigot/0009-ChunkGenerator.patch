@@ -1,18 +1,28 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-index e37904285..4837ef46b 100644
+index e37904285..84b9393a4 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-@@ -93,6 +93,9 @@ public abstract class ChunkGenerator {
+@@ -93,6 +93,19 @@ public abstract class ChunkGenerator {
      protected final BiomeSource biomeSource;
      private final Supplier<List<FeatureSorter.StepFeatureData>> featuresPerStep;
      public final Function<Holder<Biome>, BiomeGenerationSettings> generationSettingsGetter;
-+    // PillowMC: cache structures grouped by GenerationStep.Decoration ordinal per Registry<Structure>
-+    private volatile @Nullable Registry<Structure> cachedStructureRegistry;
-+    private volatile Map<Integer, List<Structure>> cachedStructuresByStep;
++    private volatile @Nullable StructureSteps cachedStructureSteps;
++
++    // Publish the registry and its grouped structures together for concurrent generation.
++    private record StructureSteps(Registry<Structure> registry, Map<Integer, List<Structure>> steps) {}
++
++    private Map<Integer, List<Structure>> structuresByStep(Registry<Structure> registry) {
++        StructureSteps cached = this.cachedStructureSteps;
++        if (cached == null || cached.registry() != registry) {
++            cached = new StructureSteps(registry, registry.stream().collect(Collectors.groupingBy(s -> s.step().ordinal())));
++            this.cachedStructureSteps = cached;
++        }
++        return cached.steps();
++    }
  
      public ChunkGenerator(BiomeSource biomeSource) {
          this(biomeSource, (holder) -> {
-@@ -141,9 +144,9 @@ public abstract class ChunkGenerator {
+@@ -141,9 +154,9 @@ public abstract class ChunkGenerator {
          try {
              Climate.Sampler climate_sampler = randomState.createClimateSampler(SamplerContext.builder().enableCaches().useBufferArena(densitybufferpool).build());
              ChunkPos chunkpos = protoChunk.getPos();
@@ -25,23 +35,14 @@ index e37904285..4837ef46b 100644
          } finally {
              randomState.releaseDensityBufferPool(densitybufferpool);
          }
-@@ -324,26 +327,40 @@ public abstract class ChunkGenerator {
+@@ -324,26 +337,31 @@ public abstract class ChunkGenerator {
              SectionPos sectionpos = SectionPos.of(chunkpos, level.getMinSectionY());
              BlockPos blockpos = sectionpos.origin();
              Registry<Structure> registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
 -            Map<Integer, List<Structure>> map = (Map) registry.stream().collect(Collectors.groupingBy((structure) -> {
 -                return structure.step().ordinal();
 -            }));
-+            Map<Integer, List<Structure>> map;
-+            if (this.cachedStructureRegistry == registry) {
-+                map = this.cachedStructuresByStep;
-+            } else {
-+                map = registry.stream().collect(Collectors.groupingBy((structure) -> {
-+                    return structure.step().ordinal();
-+                }));
-+                this.cachedStructuresByStep = map;
-+                this.cachedStructureRegistry = registry;
-+            }
++            Map<Integer, List<Structure>> map = this.structuresByStep(registry);
              List<FeatureSorter.StepFeatureData> list = (List) this.featuresPerStep.get();
              WorldgenRandom worldgenrandom = new WorldgenRandom(new XoroshiroRandomSource(RandomSupport.generateUniqueSeed()));
              long i = worldgenrandom.setDecorationSeed(level.getSeed(), blockpos.getX(), blockpos.getZ());
@@ -77,7 +78,7 @@ index e37904285..4837ef46b 100644
              int j = list.size();
              FeaturePlacer featureplacer = new FeaturePlacer(level, this);
  
-@@ -392,9 +409,9 @@ public abstract class ChunkGenerator {
+@@ -392,9 +410,9 @@ public abstract class ChunkGenerator {
                                  HolderSet<PlacedFeature> holderset = (HolderSet) list1.get(l);
                                  FeatureSorter.StepFeatureData featuresorter_stepfeaturedata = (FeatureSorter.StepFeatureData) list.get(l);
  
@@ -90,7 +91,7 @@ index e37904285..4837ef46b 100644
                              }
                          }
  
-@@ -418,7 +435,16 @@ public abstract class ChunkGenerator {
+@@ -418,7 +436,16 @@ public abstract class ChunkGenerator {
  
                              try {
                                  level.setCurrentlyGenerating(supplier1);
@@ -108,7 +109,7 @@ index e37904285..4837ef46b 100644
                              } catch (Exception exception1) {
                                  CrashReport crashreport1 = CrashReport.forThrowable(exception1, "Feature placement");
                                  CrashReportCategory crashreportcategory1 = crashreport1.addCategory("Feature");
-@@ -457,17 +483,21 @@ public abstract class ChunkGenerator {
+@@ -457,17 +484,21 @@ public abstract class ChunkGenerator {
  
          org.bukkit.World world = worldgenlevel.getMinecraftWorld().getWorld();
          // only call when a populator is present (prevents unnecessary entity conversion)
@@ -140,7 +141,7 @@ index e37904285..4837ef46b 100644
          }
      }
      // CraftBukkit end
-@@ -599,11 +629,14 @@ public abstract class ChunkGenerator {
+@@ -599,11 +630,14 @@ public abstract class ChunkGenerator {
  
          if (structurestart.isValid()) {
              // CraftBukkit start

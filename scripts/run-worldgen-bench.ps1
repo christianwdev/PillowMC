@@ -1,10 +1,10 @@
 param(
-    [Parameter(Mandatory=$true)][string]$Label,
+    [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Label,
     [Parameter(Mandatory=$true)][string]$ServerJar,
     [ValidateSet("worldgen", "wg-parity", "wg-parity-exact", "terrain-parity", "plugin-compat", "light-parity")][string]$Mode = "worldgen",
-    [int]$Runs = 3,
-    [int]$Radius = 16,
-    [int]$WarmupRadius = 0,
+    [ValidateRange(1, 2147483647)][int]$Runs = 3,
+    [ValidateRange(0, 23169)][int]$Radius = 16,
+    [ValidateRange(0, 23169)][int]$WarmupRadius = 0,
     [int]$Threads = 0,
     [string]$Seed = "114862964781274189",
     [switch]$Jfr,
@@ -113,9 +113,18 @@ Set-Content -Path "$runDir\spigot.yml" -Value $spigotYml -Encoding ASCII
 Copy-Item $pluginJar "$runDir\plugins\ChunkBench.jar" -Force
 
 function Clean-RunWorlds($dir) {
+    if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to clean a redirected benchmark directory: $dir"
+    }
     foreach ($w in @("world", "world_nether", "world_the_end", "compat_hybrid", "compat_custom", "light_complex", "light_vanilla")) {
         $p = Join-Path $dir $w
-        if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+        if (Test-Path -LiteralPath $p) {
+            $target = (Resolve-Path -LiteralPath $p).Path
+            if ($target -ne "$dir\$w" -or ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Unexpected benchmark world path: $target"
+            }
+            Remove-Item -Recurse -Force -LiteralPath $target
+        }
     }
 }
 
@@ -136,6 +145,7 @@ if ($Mode -eq "worldgen") {
         Write-Host "=== [$Label] Worldgen Run $i/$Runs (radius=$Radius, threads=$Threads, seed=$Seed) ==="
         Clean-RunWorlds $runDir
         $outJson = "$resultsDir\wg_${Label}_run${i}.json"
+        if (Test-Path -LiteralPath $outJson) { Remove-Item -LiteralPath $outJson }
         $argsList = @() + $baseJvm
         if ($Jfr -and $i -eq 1) {
             $jfrFile = "$resultsDir\wg_${Label}.jfr"
@@ -162,15 +172,21 @@ if ($Mode -eq "worldgen") {
         }
         if (-not (Test-Path $outJson)) { throw "Benchmark output missing: $outJson" }
         $data = Get-Content $outJson -Raw | ConvertFrom-Json
+        $expectedChunks = (2 * $Radius + 1) * (2 * $Radius + 1)
+        if ($data.chunks -ne $expectedChunks -or $data.preloaded -ne 0) {
+            throw "Incomplete or preloaded worldgen run: $outJson"
+        }
         $cpsList += [double]$data.chunks_per_sec
     }
-    $sorted = $cpsList | Sort-Object
-    $median = $sorted[[math]::Floor($sorted.Count / 2)]
+    $sorted = @($cpsList | Sort-Object)
+    $median = ($sorted[[math]::Floor(($Runs - 1) / 2)] + $sorted[[math]::Floor($Runs / 2)]) / 2
     Write-Host ("=== [{0}] MEDIAN: {1:N2} chunks/s (runs: {2}) ===" -f $Label, $median, (($cpsList | ForEach-Object { "{0:N1}" -f $_ }) -join ", "))
-} elseif ($Mode -eq "wg-parity" -or $Mode -eq "wg-parity-exact" -or $Mode -eq "terrain-parity" -or $Mode -eq "light-parity") {
+} else {
     Write-Host "=== [$Label] $Mode (radius=$Radius, threads=$Threads, seed=$Seed) ==="
     Clean-RunWorlds $runDir
-    $parityOut = "$resultsDir\${Mode}_${Label}.txt"
+    $prefix = if ($Mode -eq "plugin-compat") { "plugin_compat" } else { $Mode }
+    $parityOut = "$resultsDir\${prefix}_${Label}.txt"
+    if (Test-Path -LiteralPath $parityOut) { Remove-Item -LiteralPath $parityOut }
     $argsList = @() + $baseJvm + @(
         "-Dbench.mode=$Mode",
         "-Dbench.wgRadius=$Radius",
@@ -190,27 +206,4 @@ if ($Mode -eq "worldgen") {
         Pop-Location
     }
     if (-not (Test-Path $parityOut)) { throw "Parity output missing: $parityOut" }
-} elseif ($Mode -eq "plugin-compat") {
-    Write-Host "=== [$Label] Plugin Compatibility Suite (radius=$Radius, threads=$Threads, seed=$Seed) ==="
-    Clean-RunWorlds $runDir
-    $compatOut = "$resultsDir\plugin_compat_${Label}.txt"
-    $argsList = @() + $baseJvm + @(
-        "-Dbench.mode=plugin-compat",
-        "-Dbench.wgRadius=$Radius",
-        "-Dbench.seed=$Seed",
-        "-Dbench.parityOut=$compatOut",
-        "-jar", $jarPath, "--nogui"
-    )
-    Push-Location $runDir
-    try {
-        $prevErr = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        & $javaExe @argsList 2>&1 | ForEach-Object { $_.ToString() } | Select-String -Pattern "\[ChunkBench\]|Done \(|ERROR|Exception|Caused by"
-        $exitCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevErr
-        if ($exitCode -ne 0) { throw "Java exited with code $exitCode" }
-    } finally {
-        Pop-Location
-    }
-    if (-not (Test-Path $compatOut)) { throw "Plugin compat output missing: $compatOut" }
 }

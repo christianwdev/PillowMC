@@ -9,17 +9,23 @@ public class JfrAnalyze {
         Map<String, Long> inclCpu = new HashMap<>();
         Map<String, Long> allocBytes = new HashMap<>();
         Map<String, Long> threadSamples = new HashMap<>();
+        Map<String, Long> compileNanos = new HashMap<>();
+        Map<String, Integer> compileCounts = new HashMap<>();
         long totalSamples = 0, totalAlloc = 0;
+        boolean weightedAllocations = false;
         try (RecordingFile rf = new RecordingFile(p)) {
             while (rf.hasMoreEvents()) {
                 RecordedEvent e = rf.readEvent();
                 String name = e.getEventType().getName();
-                if (name.equals("jdk.ExecutionSample")) {
+                if (name.equals("jdk.Compilation")) {
+                    RecordedMethod method = e.getValue("method");
+                    if (method == null) continue;
+                    String key = method.getType().getName() + "." + method.getName() + method.getDescriptor();
+                    compileNanos.merge(key, e.getDuration().toNanos(), Long::sum);
+                    compileCounts.merge(key, 1, Integer::sum);
+                } else if (name.equals("jdk.ExecutionSample")) {
                     RecordedThread t = e.getThread("sampledThread");
                     String tname = t != null ? t.getJavaName() : "?";
-                    if (tname.equals("Server thread")) {
-                        // check if spinning in pollTask/onSpinWait
-                    }
                     RecordedStackTrace st = e.getStackTrace();
                     if (st == null || st.getFrames().isEmpty()) continue;
                     String top = fmt(st.getFrames().get(0));
@@ -32,9 +38,18 @@ public class JfrAnalyze {
                         String fn = fmt(f);
                         if (seen.add(fn)) inclCpu.merge(fn, 1L, Long::sum);
                     }
-                } else if (name.equals("jdk.ObjectAllocationInNewTLAB") || name.equals("jdk.ObjectAllocationOutsideTLAB")) {
-                    long sz = e.hasField("allocationSize") ? e.getLong("allocationSize") : 0L;
-                    if (e.hasField("tlabSize") && sz == 0) sz = e.getLong("tlabSize");
+                } else if (name.equals("jdk.ObjectAllocationSample") || name.equals("jdk.ObjectAllocationInNewTLAB")
+                        || name.equals("jdk.ObjectAllocationOutsideTLAB")) {
+                    // JDK 25's profile settings use weighted samples. Never count the same
+                    // allocation twice when a custom recording also has TLAB events enabled.
+                    boolean sample = name.equals("jdk.ObjectAllocationSample");
+                    if (sample && !weightedAllocations) {
+                        weightedAllocations = true;
+                        allocBytes.clear();
+                        totalAlloc = 0;
+                    }
+                    if (weightedAllocations && !sample) continue;
+                    long sz = e.getLong(sample ? "weight" : "allocationSize");
                     RecordedClass rc = e.getClass("objectClass");
                     String cls = rc != null ? rc.getName() : "?";
                     RecordedStackTrace st = e.getStackTrace();
@@ -53,8 +68,18 @@ public class JfrAnalyze {
         Map<String, Long> mcIncl = new HashMap<>();
         inclCpu.forEach((k, v) -> { if (k.startsWith("net.minecraft.")) mcIncl.put(k, v); });
         printTop(mcIncl, totalSamples, 35, false);
-        System.out.println("\n--- TOP 25 ALLOCATIONS (total sampled=" + (totalAlloc / (1024*1024)) + " MB) ---");
+        System.out.println("\n--- TOP 25 ALLOCATIONS (" + (weightedAllocations ? "estimated" : "sampled")
+                + "=" + (totalAlloc / (1024*1024)) + " MB) ---");
         printTop(allocBytes, Math.max(1, totalAlloc), 25, true);
+        if (!compileNanos.isEmpty()) {
+            // Compilation events may overlap and JFR can filter out short events.
+            System.out.println("\n--- RECORDED COMPILATIONS (summed elapsed time, top 15) ---");
+            compileNanos.entrySet().stream()
+                    .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
+                    .limit(15)
+                    .forEach(entry -> System.out.printf(Locale.ROOT, "%8.1f ms  %3d events  %s%n",
+                            entry.getValue() / 1_000_000.0, compileCounts.get(entry.getKey()), entry.getKey()));
+        }
     }
     static String fmt(RecordedFrame f) {
         RecordedMethod m = f.getMethod();

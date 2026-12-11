@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..f738f7316 100644
+index 8ea795818..502e9c58e 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -520,7 +520,7 @@ index 8ea795818..f738f7316 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +607,481 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +607,483 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -548,7 +548,9 @@ index 8ea795818..f738f7316 100644
 +
 +    private static final class WriteScratch {
 +        private final FastByteArrayDataOutput nbtOut = new FastByteArrayDataOutput(32768);
-+        private final Deflater deflater = new Deflater();
++        private static final int DEFLATE_LEVEL = Integer.getInteger("pillowmc.deflateLevel", Deflater.DEFAULT_COMPRESSION);
++        private final Deflater deflater = new Deflater(DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
++                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION);
 +        private byte[] outBuf = new byte[16384];
 +
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
@@ -568,8 +570,8 @@ index 8ea795818..f738f7316 100644
 +                    this.outBuf = Arrays.copyOf(this.outBuf, this.outBuf.length << 1);
 +                }
 +                int n = def.deflate(this.outBuf, total, this.outBuf.length - total);
-+                if (n == 0 && def.needsInput()) {
-+                    break;
++                if (n == 0 && !def.finished()) {
++                    throw new IOException("Incomplete chunk compression");
 +                }
 +                total += n;
 +            }

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
-index a473014de..77f6c3faa 100644
+index a473014de..1d212996a 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
 @@ -14,6 +14,7 @@ import net.minecraft.server.level.ThreadedLevelLightEngine;
@@ -10,16 +10,20 @@ index a473014de..77f6c3faa 100644
  import net.minecraft.world.entity.EntitySpawnReason;
  import net.minecraft.world.entity.EntityType;
  import net.minecraft.world.level.ChunkPos;
-@@ -32,6 +33,8 @@ import org.slf4j.Logger;
+@@ -32,6 +33,12 @@ import org.slf4j.Logger;
  public class ChunkStatusTasks {
  
      private static final Logger LOGGER = LogUtils.getLogger();
-+    // PillowMC: optional strict-FIFO feature execution flag for deterministic 1:1 wg-parity-exact verification against Stock
++    // Match Spigot's worldgen dispatcher for plugin generators, including shouldGenerateDecorations.
 +    public static final boolean SERIAL_FEATURES = Boolean.getBoolean("pillowmc.serialFeatures");
++
++    public static boolean useSerialFeatures(WorldGenContext context) {
++        return SERIAL_FEATURES || context.generator() instanceof org.bukkit.craftbukkit.generator.CustomChunkGenerator;
++    }
  
      public ChunkStatusTasks() {}
  
-@@ -45,13 +48,35 @@ public class ChunkStatusTasks {
+@@ -45,13 +52,35 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateStructureStarts(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
@@ -60,7 +64,7 @@ index a473014de..77f6c3faa 100644
      }
  
      public static CompletableFuture<ChunkAccess> loadStructureStarts(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache, ChunkAccess chunk) {
-@@ -61,10 +86,17 @@ public class ChunkStatusTasks {
+@@ -61,10 +90,17 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateStructureReferences(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
@@ -82,7 +86,7 @@ index a473014de..77f6c3faa 100644
      }
  
      public static CompletableFuture<ChunkAccess> generateBiomes(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
-@@ -111,35 +143,72 @@ public class ChunkStatusTasks {
+@@ -111,35 +147,66 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateFeatures(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
@@ -90,7 +94,7 @@ index a473014de..77f6c3faa 100644
 -
 -        if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
 -            context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
-+        if (SERIAL_FEATURES) {
++        if (useSerialFeatures(context)) {
 +            WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
 +            if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
 +                context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
@@ -144,16 +148,10 @@ index a473014de..77f6c3faa 100644
 +            return context.lightEngine().lightChunk(chunk, true);
 +        }
 +        ChunkPos pos = chunk.getPos();
-+        // PillowMC: compute exact initial sky + block light in parallel on Worker-Main threads under 3x3 read lock,
-+        // then install finished DataLayers into ThreadedLevelLightEngine in O(1) without serial BFS propagation!
-+        return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(pos.x(), pos.z(), 1, Util.backgroundExecutor().forName("light"), () -> {
-+            net.minecraft.world.level.lighting.ParallelChunkLighter.Result precomputed =
-+                    net.minecraft.world.level.lighting.ParallelChunkLighter.lightChunk(context.lightEngine(), chunks, chunk);
-+            if (precomputed != null) {
-+                return context.lightEngine().installPrecomputedLight(chunk, precomputed.skyLayers, precomputed.blockLayers, precomputed.minLightSec);
-+            }
-+            return context.lightEngine().lightChunk(chunk, false);
-+        });
++        // INITIALIZE_LIGHT neighbors have sections but their light sources are not enabled
++        // until LIGHT. Propagate into the shared storage so later neighbors update both sides.
++        return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(
++                pos.x(), pos.z(), 1, Runnable::run, () -> context.lightEngine().lightChunk(chunk, false));
      }
  
      public static CompletableFuture<ChunkAccess> generateSpawn(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
@@ -169,7 +167,7 @@ index a473014de..77f6c3faa 100644
          }
  
          return CompletableFuture.completedFuture(chunk);
-@@ -157,6 +226,8 @@ public class ChunkStatusTasks {
+@@ -157,6 +224,8 @@ public class ChunkStatusTasks {
              if (protochunk instanceof ImposterProtoChunk imposterprotochunk) {
                  levelchunk = imposterprotochunk.getWrapped();
              } else {
