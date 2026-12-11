@@ -117,6 +117,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
             case "runtime-parity" -> RuntimeBenchSuite.runParity(this);
             case "third-party-gen" -> runThirdPartyGen();
             case "chunky-bench" -> runChunkyBench(bukkitWorld, level, chunkSource);
+            case "gametest" -> runGameTest(level);
             default -> {
                 getLogger().severe("[ChunkBench] Unknown mode: " + mode);
                 Bukkit.shutdown();
@@ -1664,6 +1665,113 @@ public class ChunkBenchPlugin extends JavaPlugin {
             }, 5L, 5L);
         } catch (Exception e) {
             getLogger().severe("[ChunkBench] [Chunky] Fatal error: " + e);
+            e.printStackTrace();
+            Bukkit.shutdown();
+        }
+    }
+
+    private void runGameTest(ServerLevel level) {
+        String selection = System.getProperty("bench.testSelection", "lithium-gametest:*");
+        int repeatCount = Integer.getInteger("bench.repeatCount", 1);
+        String reportOut = System.getProperty("bench.reportOut", "gametest_report.xml");
+        boolean sprint = Boolean.parseBoolean(System.getProperty("bench.sprint", "true"));
+
+        try {
+            var server = level.getServer();
+            Path reportPath = Path.of(reportOut);
+            if (reportPath.getParent() != null) {
+                Files.createDirectories(reportPath.getParent());
+            }
+            net.minecraft.gametest.framework.GlobalTestReporter.replaceWith(
+                    new net.minecraft.gametest.framework.JUnitLikeTestReporter(reportPath.toFile()));
+
+            // Convert any .snbt test structures into binary .nbt under world/generated/<ns>/structure/*.nbt so StructureTemplateManager loads them natively
+            Path snbtDir = level.getWorld().getWorldFolder().toPath()
+                    .resolve("datapacks/lithium-gametest/data/lithium-gametest/structure");
+            if (Files.isDirectory(snbtDir)) {
+                Path outNbtDir = level.getWorld().getWorldFolder().toPath()
+                        .resolve("generated/lithium-gametest/structure");
+                Files.createDirectories(outNbtDir);
+                int converted = 0;
+                try (var stream = Files.list(snbtDir)) {
+                    for (Path p : stream.toList()) {
+                        String fn = p.getFileName().toString();
+                        if (fn.endsWith(".snbt")) {
+                            String base = fn.substring(0, fn.length() - 5);
+                            var tag = net.minecraft.nbt.NbtUtils.snbtToStructure(Files.readString(p, StandardCharsets.UTF_8));
+                            net.minecraft.nbt.NbtIo.writeCompressed(tag, outNbtDir.resolve(base + ".nbt"));
+                            converted++;
+                        }
+                    }
+                }
+                getLogger().info("[ChunkBench] [GameTest] Converted " + converted + " .snbt structures to .nbt");
+            }
+
+            List<Holder.Reference<net.minecraft.gametest.framework.GameTestInstance>> tests =
+                    net.minecraft.gametest.framework.GameTestServer.getTestsForSelection(server.registryAccess(), selection)
+                            .filter(ref -> !ref.value().manualOnly())
+                            .toList();
+            if (tests.isEmpty()) {
+                throw new IllegalStateException("No GameTests found matching selector: " + selection);
+            }
+
+            net.minecraft.gametest.framework.GameTestBatchFactory.TestDecorator decorator = (testRef, lvl) -> {
+                java.util.stream.Stream.Builder<net.minecraft.gametest.framework.GameTestInfo> sb = java.util.stream.Stream.builder();
+                for (int i = 0; i < repeatCount; i++) {
+                    sb.add(new net.minecraft.gametest.framework.GameTestInfo(
+                            testRef, net.minecraft.world.level.block.Rotation.NONE, lvl,
+                            net.minecraft.gametest.framework.RetryOptions.noRetries()));
+                }
+                return sb.build();
+            };
+
+            var batches = net.minecraft.gametest.framework.GameTestBatchFactory.divideIntoBatches(tests, decorator, server);
+            BlockPos origin = new BlockPos(0, 64, 0);
+            var runner = net.minecraft.gametest.framework.GameTestRunner.Builder.fromBatches(batches, server)
+                    .newStructureSpawner(new net.minecraft.gametest.framework.StructureGridSpawner(rk -> origin, 8, false))
+                    .build();
+            var tracker = new net.minecraft.gametest.framework.MultipleTestTracker(runner.getTestInfos());
+
+            getLogger().info("[ChunkBench] [GameTest] Starting " + tracker.getTotalCount()
+                    + " tests (" + tests.size() + " unique x " + repeatCount + ") matching '" + selection + "' (sprint=" + sprint + ")...");
+            // Apply Lithium default environment gamerules via Bukkit API (works around upstream Spigot GameRules.setAll signature change)
+            World bw = level.getWorld();
+            bw.setGameRule(org.bukkit.GameRule.SPAWN_MOBS, false);
+            bw.setGameRule(org.bukkit.GameRule.RANDOM_TICK_SPEED, 3);
+            if (sprint) {
+                server.tickRateManager().requestGameToSprint(200000);
+            }
+            long t0 = System.nanoTime();
+            long cpu0 = totalCpuNanos();
+            runner.start();
+
+            Bukkit.getScheduler().runTaskTimer(this, task -> {
+                if (tracker.isDone()) {
+                    task.cancel();
+                    if (sprint) {
+                        server.tickRateManager().stopSprinting();
+                    }
+                    double wallSec = (System.nanoTime() - t0) / 1e9;
+                    double cpuSec = (totalCpuNanos() - cpu0) / 1e9;
+                    net.minecraft.gametest.framework.GlobalTestReporter.finish();
+                    int total = tracker.getTotalCount();
+                    int failedReq = tracker.getFailedRequiredCount();
+                    int failedOpt = tracker.getFailedOptionalCount();
+                    int passed = total - failedReq - failedOpt;
+                    getLogger().info(String.format(Locale.ROOT,
+                            "[ChunkBench] [GameTest] DONE: %d/%d passed (failedReq=%d, failedOpt=%d) in %.2fs (CPU %.2fs)",
+                            passed, total, failedReq, failedOpt, wallSec, cpuSec));
+                    for (var info : tracker.getFailedRequired()) {
+                        getLogger().warning("[ChunkBench] [GameTest] FAIL(req) " + info.id() + ": " + info.getError());
+                    }
+                    for (var info : tracker.getFailedOptional()) {
+                        getLogger().warning("[ChunkBench] [GameTest] FAIL(opt) " + info.id() + ": " + info.getError());
+                    }
+                    Bukkit.shutdown();
+                }
+            }, 1L, 1L);
+        } catch (Throwable e) {
+            getLogger().severe("[ChunkBench] [GameTest] Fatal error: " + e);
             e.printStackTrace();
             Bukkit.shutdown();
         }

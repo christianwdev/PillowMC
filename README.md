@@ -69,6 +69,7 @@ Every optimization across worldgen, lighting, disk I/O, and server runtime is ga
 | **Plugin & API Compatibility (`plugin-compat`)** | 2 custom worlds (`compat_hybrid` + `compat_custom`): custom `ChunkGenerator`, custom `BiomeProvider`, custom `BlockPopulator`, `ChunkLoadEvent` + `ChunkPopulateEvent` | **0 diffs (100% SHA-256 match)** across custom blocks, biomes, sky & block light, markers, and Bukkit events |
 | **Real Third-Party MC 26.3 Plugins (`run-plugin-tests.ps1`)** | **VoidGen 2.4.0** (81 chunks), **TerraformGenerator 28.1.2** (full NMS `v26_3` injection, 81 chunks), **Chunky 1.5.66** (real `ChunkyAPI` pregen, `1,089` chunks) | **0 crashes / 0 errors across all 3 plugins** · **VoidGen: 0 diffs** (`232.4 → 303.8 c/s`) · **TerraformGenerator: full NMS `v26_3` injection OK** · **Chunky: 2.18× faster** (`52.5 → 114.6 c/s`, `20.75s → 9.50s`) |
 | **Runtime Parity (`runtime-parity`)** | 80 A* maze `PathFinder` queries + 600 `BlockCollisions` AABB tests + 400 `EntitySectionStorage` spatial queries + 80 ticks of 8 redstone clocks & 6 water cascades | **0 diffs (100% SHA-256 match)** across PathFinder, BlockCollisions, EntityQueries, and Redstone/Fluid |
+| **CaffeineMC Lithium GameTest Suite (`run-lithium-gametest.ps1`)** | All **41 official Lithium vanilla behavior GameTests** × 3 repeats (**123 tests**, collisions, pistons, redstone, TNT, hoppers, portals, fluids, mob AI, pathfinding) head-to-head vs. Stock Spigot 26.3 | **0 regressions** · **38/38 (`114/114`) deterministic Stock-passing tests 100% PASS** · Stock-flaky/upstream tests match Stock (`lava_push_speed` identical tick `56`, `ai_villager_hide_in_home` `2/3` vs `2/3`, `llama_pathfinding` 20× `3/20` vs `2/20`) · **10.3% faster CPU** (`8.19s` vs `9.13s`) |
 | **Disk-Load Parity (v0.1)** | **625 chunks / 61,280,000 blocks** (blocks, biomes, heightmaps, sky & block light, block entities, structures, packets) | **0 diffs (100% SHA-256 match)** |
 
 ---
@@ -150,6 +151,9 @@ PillowMC distributes **only unified `.patch` files** (`16` Spigot + `113` Vanill
 
 # 4) Runtime parity (PathFinder, BlockCollisions, EntityQueries, Redstone/Fluid, Chunk+Light packets)
 .\scripts\run-runtime-bench.ps1 -ServerJar benchmarks\spigot-pillow-26.3.jar -Label verify_rt -Mode runtime-parity
+
+# 5) Official CaffeineMC Lithium 41-test GameTest suite head-to-head vs. Stock Spigot 26.3
+.\scripts\run-lithium-gametest.ps1 -RepeatCount 3
 ```
 
 ---
