@@ -1,0 +1,46 @@
+# Memory use on Minecraft 26.3
+
+[Measurements, binary hashes and environment](../results/memory_ryzen_9900x.json) · [Benchmark index](../README.md)
+
+Three fresh starts per server on an AMD Ryzen 9 9900X, Ubuntu 24.04.2, all 24 logical CPUs. Each process opened a fresh copy of the same saved Vanilla Overworld. No players, plugins, forced garbage collection or heap pretouch. The servers ran one at a time.
+
+### Results in MiB
+
+The first four columns show median **proportional set size** (PSS). Linux charges private pages in full and divides shared pages among processes that map them. The last column is the median **sampled peak resident set size** (RSS), which counts shared mappings in full. Both metrics include the whole server session, including Calcite's launcher and worker.
+
+| Server | Idle | 256 targets | 1,024 targets | After release | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Calcite | 322.73 | 419.94 | 577.64 | 316.60 | 622.93 |
+| PillowMC | 837.21 | 960.64 | 1,042.39 | 1,060.19 | 1,098.79 |
+| Vanilla | 918.06 | 1,037.45 | 1,052.28 | 1,058.73 | 1,061.83 |
+| Spigot | 909.41 | 1,070.94 | 1,115.11 | 1,368.49 | 1,405.86 |
+| Paper | 1,322.72 | 1,356.63 | 1,385.90 | 1,404.03 | 1,411.26 |
+
+At 1,024 targets, PillowMC used 72.72 MiB less than Spigot, 343.51 MiB less than Paper and 464.75 MiB more than Calcite. The 9.89 MiB difference from Vanilla is smaller than the spread across runs. PillowMC ranged from 1,021 to 1,062 MiB and Vanilla from 996 to 1,084 MiB.
+
+Calcite returned close to its idle footprint within the observation window. All 15 runs released every target. JVMs can retain committed pages after objects become unreachable. These short measurements cannot establish a leak or predict steady-state usage with players. Loading neighbors, startup compilation, Paper's initial world migration, caches and server-specific defaults all contribute to the totals. Dividing the difference by 1,024 would give a misleading estimate of chunk size.
+
+### Method
+
+- PillowMC `29c7704` (before the subsequent player delivery fix), Spigot `4666-Spigot-bed90fc-ffc5805`, Vanilla 26.3, Paper build 273 and Calcite nightly `65da8b78` from December 9, 2026. All four JVMs used Temurin 25.0.5.1+2 with `-Xms512M -Xmx4G`. The native server used its defaults.
+- Seed `114862964781274189`, peaceful, view and simulation distances 10. The fixture has 4,096 verified FULL chunks with a 16-chunk border around the 32 × 32 target area. Targets are away from spawn. Each server manages its own additional chunks.
+- Start at the server's ready message. Sample idle, force-load a 16 × 16 square, then expand to 32 × 32. Check every target with `execute if loaded` before and after each loaded phase. Remove all force-loads, wait ten seconds, sample the released state and check all 1,024 targets again.
+- Each phase includes three seconds to settle followed by nine readings of `/proc/<pid>/smaps_rollup` at roughly 250 ms intervals. Take the median within each run and then across runs. The peak includes startup through the end of the workload, excluding shutdown. It uses simultaneous RSS samples from `statm` roughly every 100 ms plus the rollup readings. Brief spikes can be missed.
+- The first round ran Calcite, PillowMC, Spigot, Vanilla and Paper in that order. Each subsequent round rotated by two positions. The JSON includes per-run phase medians, individual PSS readings in KiB and each run's sampled peak. The loaded-minus-idle value is the median of paired differences.
+
+### Reproduce on Linux
+
+Use a fresh working directory with Python 3, JDK 25 and an `assets/` directory containing `pillow.jar`, `spigot.jar`, `paper.jar`, `vanilla.jar`, the executable `calcite` and its `vanilla-26.3.data` cache. Supply `assets/eula.txt` only if you accept the [Minecraft EULA](https://www.minecraft.net/eula). Set `repo` to this checkout and `bundle` to a previously started Spigot 26.3 server's extracted `bundler` directory. Keep the fixture and run directories on local storage.
+
+```bash
+set -eu
+python3 "$repo/benchmarks/memory/measure.py" prepare
+java -Xmx512M -cp "$bundle/versions/*:$bundle/libraries/*" \
+  "$repo/scripts/tools/VerifyPregen.java" \
+  fixture/world/dimensions/minecraft/overworld/region 1008 1008 1071 1071 --portable
+python3 "$repo/benchmarks/memory/measure.py" measure --prefix verified \
+  --engines calcite pillow spigot vanilla paper
+python3 "$repo/benchmarks/memory/summarize.py" --prefix verified
+```
+
+The harness keeps each server's console, timeline and results in a separate directory. Use a fresh prefix for another comparison. The summary rejects mismatched binaries, unexpected commands, swapped samples, missing workers, incomplete sample sets, differing CPU affinity and unreleased targets.
