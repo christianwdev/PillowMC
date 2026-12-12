@@ -6,7 +6,12 @@ PillowMC is a **Spigot 26.3** fork for **Java 25**. It optimizes terrain generat
 
 ## World generation benchmarks
 
+![PillowMC sustained 236.0 saved chunks per second on one logical CPU and 2,289.8 on 24, compared with Calcite, Paper and C2ME.](benchmarks/art/pillowmc-world-generation.png)
+
 We measured **saved chunks per second** on one dedicated AMD Ryzen 9 9900X server with 12 cores, 24 hardware threads, NVMe RAID 1 and Ubuntu 24.04. Each server ran Minecraft 26.3 with the same seed and no players.
+
+<details>
+<summary>First-run and sustained results, CPU settings and verification</summary>
 
 | Server | 1 CPU · first | 1 CPU · sustained | 24 CPUs · first | 24 CPUs · sustained |
 | :--- | ---: | ---: | ---: | ---: |
@@ -22,9 +27,13 @@ We measured **saved chunks per second** on one dedicated AMD Ryzen 9 9900X serve
 
 PillowMC uses optional native compression. Paper and C2ME run Chunky 1.5.66. Calcite excludes the upper edge of each square, so the exact chunk counts differ. This test measures pregeneration throughput. It cannot predict tick times with players online.
 
+</details>
+
 [Methodology and exact builds](benchmarks/README.md) · [Per-area timings and verification](benchmarks/results/comparison_ryzen_9900x.json)
 
 ## Hopper ticking
+
+![PillowMC measured 1.00, 1.16 and 1.47 ms per tick with 10,000, 50,000 and 100,000 active hoppers. Calcite measured 1.67, 1.66 and 1.68 ms per tick.](benchmarks/art/pillowmc-hoppers.png)
 
 With **100,000 synchronized hoppers** on the same Ryzen 9 9900X, PillowMC measured **1.47 ms/tick**, Calcite 26.4 measured **1.68 ms/tick** and stock Spigot 26.3 measured **71.16 ms/tick**. PillowMC and Calcite each ran five fresh worlds. Stock Spigot ran once.
 
