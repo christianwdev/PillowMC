@@ -24,6 +24,7 @@ public final class VerifyFlatPalette {
         verifyUniform(registry, Strategy.createForBiomes(ids), 3);
         verifyConcurrent(registry, strategy);
         verifyConflict(registry, strategy);
+        verifySnapshot(registry, strategy);
         Random rng = new Random(54321);
         for (int count : new int[] {1, 2, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 1024}) {
             for (int span : new int[] {1, 13, 4096}) {
@@ -63,8 +64,37 @@ public final class VerifyFlatPalette {
                 verifyStorage(section, strategy);
             }
         }
-        System.out.println("39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts");
+        System.out.println("39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots");
         if (Arrays.asList(args).contains("--bench")) benchmarkPacking(registry, strategy);
+    }
+
+    private static void verifySnapshot(Object[] entries, Strategy<Object> strategy) throws Exception {
+        // Equal objects are distinct registry values. Duplicate IDs for the same
+        // object must collapse. The first two input words need the same remap.
+        Object a = new String("same"), b = new String("same");
+        long[] words = new long[256];
+        Arrays.fill(words, 0x3120312031203120L);
+        words[255] = 0x0000000000000002L;
+        var live = PalettedContainer.unpackDirect(strategy, List.of(a, b, a, entries[4]), words);
+        var snapshot = live.copy();
+        var field = PalettedContainer.class.getDeclaredField("data");
+        field.setAccessible(true);
+        long[] owned = ((PalettedContainer.Data<?>) field.get(snapshot)).storage().getRaw();
+        if (owned == words) throw new AssertionError("Save aliases live storage");
+        var expected = live.pack(strategy);
+        long[] reference = expected.storage().orElseThrow().toArray();
+        live.set(0, 0, 0, entries[99]);
+        var packed = CompletableFuture.supplyAsync(() -> snapshot.takePackedSnapshot(strategy)).join();
+        if (packed.rawStorage() != owned || packed.paletteEntries().size() != 3
+                || packed.paletteEntries().get(0) != a || packed.paletteEntries().get(1) != b
+                || !Arrays.equals(reference, packed.rawStorage())) throw new AssertionError("Snapshot reindexing");
+        snapshot.set(0, 0, 0, entries[7]);
+        if (live.get(0, 0, 0) != entries[99] || !Arrays.equals(reference, packed.rawStorage()))
+            throw new AssertionError("Snapshot leaked into live section or saved NBT");
+        var restored = PalettedContainer.unpackDirect(strategy, packed.paletteEntries(), packed.rawStorage());
+        verifyStorage(restored, strategy);
+        packed.rawStorage()[0] = 0;
+        if (live.get(0, 0, 0) != entries[99]) throw new AssertionError("NBT mutation reached live chunk");
     }
 
     private static void verifyUniform(Object[] entries, Strategy<Object> strategy, int max) throws ReflectiveOperationException {
@@ -190,8 +220,10 @@ public final class VerifyFlatPalette {
     private static void verifyStorage(PalettedContainer<Object> section, Strategy<Object> strategy) {
         var reference = section.pack(strategy);
         var fast = section.packFast(strategy);
+        var snapshot = section.copy().takePackedSnapshot(strategy);
         long[] words = reference.storage().map(stream -> stream.toArray()).orElse(null);
-        if (!reference.paletteEntries().equals(fast.paletteEntries()) || !Arrays.equals(words, fast.rawStorage())) {
+        if (!reference.paletteEntries().equals(fast.paletteEntries()) || !Arrays.equals(words, fast.rawStorage())
+                || !reference.paletteEntries().equals(snapshot.paletteEntries()) || !Arrays.equals(words, snapshot.rawStorage())) {
             throw new AssertionError("Anvil mismatch for " + reference.paletteEntries().size() + " live states");
         }
     }

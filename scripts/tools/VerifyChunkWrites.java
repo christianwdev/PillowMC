@@ -16,6 +16,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.ticks.SavedTick;
 import net.minecraft.world.ticks.TickPriority;
 
@@ -27,6 +28,7 @@ public final class VerifyChunkWrites {
         try {
             boolean expectNative = args.length == 1 && args[0].equals("native");
             if ((ChunkDeflater.create(6) != null) != expectNative) throw new AssertionError("Unexpected compressor");
+            checkSkyLight();
             int count = checkTicks(BuiltInRegistries.BLOCK) + checkTicks(BuiltInRegistries.FLUID);
             Random rng = new Random(183);
             for (int size : new int[]{0, 1, 16384, 65536, 131072, 262144}) {
@@ -42,6 +44,35 @@ public final class VerifyChunkWrites {
             System.out.println("Verified " + count + " scheduled ticks and 12 zlib records, native=" + expectNative);
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    private static void checkSkyLight() {
+        byte[] full = new byte[DataLayer.SIZE];
+        Arrays.fill(full, (byte) 0xff);
+        DataLayer layer = FastChunkDeserializer.readSkyLight(full);
+        if (!layer.isDefinitelyFilledWith(15) || layer.isEmpty()) throw new AssertionError("Full sky");
+        DataLayer copy = layer.copy();
+        layer.set(15, 15, 15, 3);
+        if (layer.get(15, 15, 15) != 3 || layer.get(14, 15, 15) != 15
+                || copy.get(15, 15, 15) != 15 || !Arrays.equals(copy.getData(), full))
+            throw new AssertionError("Skylight materialization corrupted the original");
+        if (FastChunkDeserializer.readSkyLight(new byte[DataLayer.SIZE]).isEmpty())
+            throw new AssertionError("Explicit zero array became an empty packet mask");
+        for (int i = 0; i < 4096; ++i) {
+            byte[] mixed = full.clone();
+            mixed[i >>> 1] ^= (byte) (1 << (4 * (i & 1)));
+            DataLayer decoded = FastChunkDeserializer.readSkyLight(mixed);
+            if (decoded.isDefinitelyHomogenous() || decoded.get(i & 15, i >>> 8, i >>> 4 & 15) != 14
+                    || !Arrays.equals(mixed, decoded.getData())) throw new AssertionError("Lost sky cell " + i);
+        }
+        for (int n : new int[]{0, 2047, 2049}) {
+            try {
+                FastChunkDeserializer.readSkyLight(Arrays.copyOf(full, n));
+                throw new AssertionError("Accepted malformed sky layer " + n);
+            } catch (IllegalArgumentException expected) {
+                // Same length validation as the regular DataLayer constructor.
+            }
         }
     }
 

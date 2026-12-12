@@ -45,7 +45,7 @@ The audit and runner tests work on a clean checkout. For a focused run, supply g
 | Group | Checks |
 | --- | --- |
 | `unit` | Delayed player tickets, concurrent generation, goal flags, attributes, memory expiry, density buffers, biome sampling, scalar and vector kernels, feature placement, sculk, light notifications, palettes, storage and I/O failures |
-| `server` | Sender ordering and quotas over 500 batches, direct light propagation across chunk borders, inventory events, hopper batching, region attributes, cancellation with work in flight, existing forced chunks and 49 saved chunks across four regions before and after shutdown |
+| `server` | 17 reverse-order chunk saves during Bukkit edits, sender ordering and quotas over 500 batches, light propagation across chunk borders, inventory events, hopper batching, region attributes, cancellation with work in flight, existing forced chunks and 49 saved chunks across four regions before and after shutdown |
 | `flight` | A protocol 777 client teleports, crosses negative coordinates, reverses and stops. It checks each chunk arrival, unload and batch, then requires three complete view samples. Each route also invokes a late readiness callback after delivery and rejects a requeued chunk. The normal route uses 1× speed at distance 10. At 20× the slow client requests two chunks per batch at distance 8 and the fast client requests 24 at distance 32. |
 | `parity` | Stock AI and hopper controls, 80 path queries, collisions, entity queries, redstone, fluids, packets, two copies of the same save reopened on different servers, and all three world-generation suites below |
 | `native` | Native zlib round trips and adaptive compression of actual saved chunks. Set `PILLOW_LIBDEFLATE` to a 64-bit library path. Without it the default run reports skips and an explicit native run fails. |
@@ -79,6 +79,8 @@ Use a new `-Label` for each run to keep reports separate. The [paired driver](..
 | `terrain` | Block, biome and heightmap hashes across two seeds, using vector and scalar noise |
 | `lighting` | Fresh chunks, packet bytes and dynamic sky and block light changes |
 | `plugins` | Custom generators, hybrid population, markers, event counts and controlled decoration replay |
+
+The fresh lighting comparison schedules each newly exposed neighbor through `FEATURES` in the same order on both servers before requesting `FULL`. A single generation worker alone can still process neighbors in different orders on stock Spigot. The test compares blocks, lighting and packet bytes in every target chunk.
 
 For hybrid generation, the driver repeats stock when the first hashes differ. It then replays the recorded decoration orders on both servers. Review uncontrolled differences separately from a failure to match a fixed order.
 

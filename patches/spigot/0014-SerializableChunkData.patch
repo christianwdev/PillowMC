@@ -1,8 +1,17 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
-index 1ec8e8d1f..b85d4d1a4 100644
+index 1ec8e8d1f..3ed2cc459 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
-@@ -77,7 +77,12 @@ import net.minecraft.nbt.Tag;
+@@ -16,6 +16,8 @@ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Optional;
+ import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.Executor;
+ import net.minecraft.Optionull;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Holder;
+@@ -77,7 +79,12 @@ import net.minecraft.nbt.Tag;
  // CraftBukkit end
  
  // CraftBukkit - persistentDataContainer
@@ -16,7 +25,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
  
      private static final Codec<List<SavedTick<Block>>> BLOCK_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.BLOCK.byNameCodec()).listOf();
      private static final Codec<List<SavedTick<Fluid>>> FLUID_TICKS_CODEC = SavedTick.codec(BuiltInRegistries.FLUID.byNameCodec()).listOf();
-@@ -94,19 +99,26 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -94,19 +101,26 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
      public static final String SKY_LIGHT_TAG = "SkyLight";
  
      public static SerializableChunkData parse(LevelHeightAccessor levelHeight, PalettedContainerFactory containerFactory, CompoundTag chunkData) {
@@ -50,7 +59,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
              Map<Heightmap.Types, long[]> map = new EnumMap(Heightmap.Types.class);
  
              chunkData.getCompound("Heightmaps").ifPresent((compoundtag1) -> {
-@@ -117,8 +129,15 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -117,8 +131,15 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
                  }
  
              });
@@ -68,7 +77,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
              ChunkAccess.PackedTicks chunkaccess_packedticks = new ChunkAccess.PackedTicks(list, list1);
              ListTag listtag = chunkData.getListOrEmpty("PostProcessing");
              ShortList[] ashortlist = new ShortList[listtag.size()];
-@@ -142,8 +161,8 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -142,8 +163,8 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              CompoundTag compoundtag1 = chunkData.getCompoundOrEmpty("structures");
              ListTag listtag2 = chunkData.getListOrEmpty("sections");
              List<SerializableChunkData.SectionData> list4 = new ArrayList(listtag2.size());
@@ -79,7 +88,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
  
              for (int i1 = 0; i1 < listtag2.size(); ++i1) {
                  Optional<CompoundTag> optional = listtag2.getCompound(i1);
-@@ -154,22 +173,38 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -154,22 +175,38 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
                      LevelChunkSection levelchunksection;
  
                      if (j1 >= levelHeight.getMinSectionY() && j1 <= levelHeight.getMaxSectionY()) {
@@ -134,7 +143,14 @@ index 1ec8e8d1f..b85d4d1a4 100644
  
                          levelchunksection = new LevelChunkSection(palettedcontainer, palettedcontainerro);
                      } else {
-@@ -183,8 +218,34 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -177,14 +214,40 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+                     }
+
+                     DataLayer datalayer = (DataLayer) compoundtag2.getByteArray("BlockLight").map(DataLayer::new).orElse(null); // CraftBukkit - decompile error
+-                    DataLayer datalayer1 = (DataLayer) compoundtag2.getByteArray("SkyLight").map(DataLayer::new).orElse(null); // CraftBukkit - decompile error
++                    DataLayer datalayer1 = compoundtag2.getByteArray("SkyLight").map(FastChunkDeserializer::readSkyLight).orElse(null);
+
+                     list4.add(new SerializableChunkData.SectionData(j1, levelchunksection, datalayer, datalayer1));
                  }
              }
  
@@ -170,7 +186,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
          }
      }
  
-@@ -201,30 +262,41 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -201,30 +264,41 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
          LevelLightEngine levellightengine = chunksource.getLightEngine();
          PalettedContainerFactory palettedcontainerfactory = level.palettedContainerFactory();
          boolean flag1 = false;
@@ -228,7 +244,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
                  }
              }
          }
-@@ -237,6 +309,9 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -237,6 +311,9 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              LevelChunkTicks<Fluid> levelchunkticks1 = new LevelChunkTicks<Fluid>(this.packedTicks.fluids());
  
              chunkaccess = new LevelChunk(level.getLevel(), pos, this.upgradeData, levelchunkticks, levelchunkticks1, this.inhabitedTime, alevelchunksection, postLoadChunk(level, this.entities, this.blockEntities), BlendingData.unpack(this.blendingData));
@@ -238,7 +254,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
          } else {
              ProtoChunkTicks<Block> protochunkticks = ProtoChunkTicks.<Block>load(this.packedTicks.blocks());
              ProtoChunkTicks<Fluid> protochunkticks1 = ProtoChunkTicks.<Fluid>load(this.packedTicks.fluids());
-@@ -268,9 +343,19 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -268,9 +345,19 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              set.remove(map_entry.getKey());
          }
  
@@ -261,7 +277,29 @@ index 1ec8e8d1f..b85d4d1a4 100644
  
          for (int j = 0; j < this.postProcessingSections.length; ++j) {
              ShortList shortlist = this.postProcessingSections[j];
-@@ -352,11 +437,14 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -306,7 +393,7 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+             throw new IllegalArgumentException("Chunk can't be serialized: " + String.valueOf(chunk));
+         } else {
+             ChunkPos chunkpos = chunk.getPos();
+-            List<SerializableChunkData.SectionData> list = new ArrayList();
++            List<SerializableChunkData.SectionData> list = new ArrayList<>(chunk.getSections().length + 2);
+             LevelChunkSection[] alevelchunksection = chunk.getSections();
+             LevelLightEngine levellightengine = level.getChunkSource().getLightEngine();
+
+@@ -325,9 +412,10 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+                 }
+             }
+
+-            List<CompoundTag> list1 = new ArrayList(chunk.getBlockEntitiesPos().size());
++            Set<BlockPos> positions = chunk.getBlockEntitiesPos();
++            List<CompoundTag> list1 = new ArrayList<>(positions.size());
+
+-            for (BlockPos blockpos : chunk.getBlockEntitiesPos()) {
++            for (BlockPos blockpos : positions) {
+                 CompoundTag compoundtag = chunk.getBlockEntityNbtForSaving(blockpos, level.registryAccess());
+
+                 if (compoundtag != null) {
+@@ -352,11 +440,14 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              }
  
              ChunkAccess.PackedTicks chunkaccess_packedticks = chunk.getTicksForSerialization(level.getGameTime());
@@ -281,12 +319,35 @@ index 1ec8e8d1f..b85d4d1a4 100644
              CompoundTag compoundtag1 = packStructureData(StructurePieceSerializationContext.fromLevel(level), chunkpos, chunk.getAllStarts(), chunk.getAllReferences());
  
              // CraftBukkit start - store chunk persistent data in nbt
-@@ -386,16 +474,32 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -370,7 +461,20 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
          }
+     }
  
-         ListTag listtag = new ListTag();
++    // Keep the snapshot private to this one worker. Public write() stays repeatable.
++    public static CompletableFuture<IOWorker.PrecompressedChunk> saveAsync(ServerLevel level, ChunkAccess chunk, Executor executor) {
++        SerializableChunkData snapshot = copyOf(level, chunk);
++        return CompletableFuture.supplyAsync(() -> {
++            CompoundTag tag = snapshot.write(true);
++            return new IOWorker.PrecompressedChunk(tag, RegionFile.tryCompressChunk(tag));
++        }, executor);
++    }
++
+     public CompoundTag write() {
++        return this.write(false);
++    }
++
++    private CompoundTag write(boolean disposable) {
+         CompoundTag compoundtag = NbtUtils.addCurrentDataVersion(new CompoundTag());
+
+         compoundtag.putInt("xPos", this.chunkPos.x());
+@@ -385,17 +489,41 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+             compoundtag.put("UpgradeData", this.upgradeData.write());
+         }
+
+-        ListTag listtag = new ListTag();
 -        Codec<PalettedContainer<BlockState>> codec = this.containerFactory.blockStatesContainerCodec();
 -        Codec<PalettedContainerRO<Holder<Biome>>> codec1 = this.containerFactory.biomeContainerCodec();
++        ListTag listtag = new ListTag(new ArrayList<>(this.sectionData.size()));
 +        Codec<PalettedContainer<BlockState>> codec = null;
 +        Codec<PalettedContainerRO<Holder<Biome>>> codec1 = null;
  
@@ -297,14 +358,22 @@ index 1ec8e8d1f..b85d4d1a4 100644
              if (levelchunksection != null) {
 -                compoundtag1.store("block_states", codec, levelchunksection.getStates());
 -                compoundtag1.store("biomes", codec1, levelchunksection.getBiomes());
-+                CompoundTag fastBs = FastChunkDeserializer.writeBlockStates(this.containerFactory, levelchunksection.getStates());
++                var strategy = this.containerFactory.blockStatesStrategy();
++                var states = levelchunksection.getStates();
++                var packed = disposable ? states.takePackedSnapshot(strategy) : states.packFast(strategy);
++                CompoundTag fastBs = FastChunkDeserializer.writeBlockStates(packed);
 +                if (fastBs != null) {
 +                    compoundtag1.put("block_states", fastBs);
 +                } else {
 +                    if (codec == null) {
 +                        codec = this.containerFactory.blockStatesContainerCodec();
 +                    }
-+                    compoundtag1.store("block_states", codec, levelchunksection.getStates());
++                    // A consumed snapshot may no longer own its words. Restore the
++                    // ordered palette for the stock codec if a state lacks a tag.
++                    if (disposable) {
++                        states = Objects.requireNonNull(PalettedContainer.unpackDirect(strategy, packed.paletteEntries(), packed.rawStorage()));
++                    }
++                    compoundtag1.store("block_states", codec, states);
 +                }
 +                CompoundTag fastBiomes = FastChunkDeserializer.writeBiomes(this.containerFactory, levelchunksection.getBiomes());
 +                if (fastBiomes != null) {
@@ -318,7 +387,7 @@ index 1ec8e8d1f..b85d4d1a4 100644
              }
  
              if (serializablechunkdata_sectiondata.blockLight != null) {
-@@ -446,8 +550,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -446,8 +574,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
      }
  
      private static void saveTicks(CompoundTag levelData, ChunkAccess.PackedTicks ticksForSerialization) {

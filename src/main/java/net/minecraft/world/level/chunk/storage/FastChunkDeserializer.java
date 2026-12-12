@@ -1,6 +1,7 @@
 package net.minecraft.world.level.chunk.storage;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +22,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.level.block.state.StateHolder;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
@@ -44,6 +46,16 @@ final class FastChunkDeserializer {
     private static final ConcurrentHashMap<Holder<Biome>, StringTag> BIOME_TAG_CACHE = new ConcurrentHashMap<>();
 
     private FastChunkDeserializer() {}
+
+    private static final byte[] FULL_SKY = new byte[DataLayer.SIZE];
+    static {
+        Arrays.fill(FULL_SKY, (byte) 0xff);
+    }
+
+    static DataLayer readSkyLight(byte[] bytes) {
+        // Never collapse an explicit all-zero array. Empty layers have a different packet mask.
+        return Arrays.equals(bytes, FULL_SKY) ? new DataLayer(15) : new DataLayer(bytes);
+    }
 
     private static Map<String, Block> getBlockLookup() {
         Map<String, Block> map = BLOCK_BY_NAME;
@@ -109,6 +121,10 @@ final class FastChunkDeserializer {
         }
         int paletteSize = paletteList.size();
         Map<String, Block> blockLookup = getBlockLookup();
+        if (paletteSize == 1 && paletteList.getFirst() instanceof StringTag name) {
+            Block block = blockLookup.get(name.value());
+            return block == null ? null : new PalettedContainer<>(block.defaultBlockState(), factory.blockStatesStrategy());
+        }
         List<BlockState> entries = new ArrayList<>(paletteSize);
 
         for (int i = 0; i < paletteSize; ++i) {
@@ -179,6 +195,10 @@ final class FastChunkDeserializer {
         int paletteSize = paletteList.size();
         Strategy<Holder<Biome>> strategy = factory.biomeStrategy();
         Map<String, Holder<Biome>> biomeLookup = getBiomeLookup(strategy);
+        if (paletteSize == 1 && paletteList.getFirst() instanceof StringTag name) {
+            Holder<Biome> biome = biomeLookup.get(name.value());
+            return biome == null ? null : new PalettedContainer<>(biome, strategy);
+        }
         List<Holder<Biome>> entries = new ArrayList<>(paletteSize);
 
         for (int i = 0; i < paletteSize; ++i) {
@@ -244,11 +264,10 @@ final class FastChunkDeserializer {
         return built instanceof CompoundTag ct ? ct.copy() : built;
     }
 
-    static @Nullable CompoundTag writeBlockStates(PalettedContainerFactory factory, PalettedContainer<BlockState> container) {
-        PalettedContainer.FastPacked<BlockState> packed = container.packFast(factory.blockStatesStrategy());
+    static @Nullable CompoundTag writeBlockStates(PalettedContainer.FastPacked<BlockState> packed) {
         List<BlockState> entries = packed.paletteEntries();
         int size = entries.size();
-        ListTag paletteTag = new ListTag();
+        ListTag paletteTag = new ListTag(new ArrayList<>(size));
         for (int i = 0; i < size; ++i) {
             Tag encoded = getOrCreateBlockStateTag(entries.get(i));
             if (encoded == null) {
@@ -272,7 +291,7 @@ final class FastChunkDeserializer {
         PalettedContainer.FastPacked<Holder<Biome>> packed = pc.packFast(factory.biomeStrategy());
         List<Holder<Biome>> entries = packed.paletteEntries();
         int size = entries.size();
-        ListTag paletteTag = new ListTag();
+        ListTag paletteTag = new ListTag(new ArrayList<>(size));
         for (int i = 0; i < size; ++i) {
             Holder<Biome> holder = entries.get(i);
             StringTag tag = BIOME_TAG_CACHE.get(holder);

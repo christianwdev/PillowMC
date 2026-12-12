@@ -11,7 +11,7 @@ const tests = {
   FeaturePlacement: /10000 modifier chains passed/,
   SculkSpread: /10000 sculk cases passed/,
   LightNotifications: /Verified 4096 local positions/,
-  FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts/,
+  FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
   ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
   RegionFlush: /Verified 19 region flushes/

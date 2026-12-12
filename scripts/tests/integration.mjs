@@ -134,6 +134,7 @@ async function reload(cwd) {
 }
 
 export function integration(add) {
+  add('server', 'SaveSnapshots', cwd => plugin(cwd, 'SaveSnapshots', /SAVE_SNAPSHOTS_OK 17 reverse-order saves/));
   add('server', 'ParallelLight', cwd => plugin(cwd, 'ParallelLight', /PARALLEL_LIGHT_OK 24576 cells/));
   add('server', 'ChunkSender', cwd => plugin(cwd, 'ChunkSender', /SENDER_OK 500 batches/));
   add('server', 'HopperEvents', cwd => plugin(cwd, 'HopperEvents', /HOPPER_CHECK_OK/));

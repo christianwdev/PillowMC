@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 1ddf32a20..5bce10dfb 100644
+index 1ddf32a20..717b4f76b 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -133,6 +133,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
@@ -186,26 +186,24 @@ index 1ddf32a20..5bce10dfb 100644
          this.level.getChunkSource().onChunkReadyToSend(chunkHolder);
          this.level.debugSynchronizers().registerChunk(chunk);
      }
-@@ -873,11 +924,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
-                 this.activeChunkWrites.incrementAndGet();
-                 SerializableChunkData serializablechunkdata = SerializableChunkData.copyOf(this.level, chunk);
+@@ -870,14 +921,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 }
  
+                 Profiler.get().incrementCounter("chunkSave");
++                var completablefuture = SerializableChunkData.saveAsync(this.level, chunk, Util.backgroundExecutor());
+                 this.activeChunkWrites.incrementAndGet();
+-                SerializableChunkData serializablechunkdata = SerializableChunkData.copyOf(this.level, chunk);
+-
 -                Objects.requireNonNull(serializablechunkdata);
 -                CompletableFuture<CompoundTag> completablefuture = CompletableFuture.supplyAsync(serializablechunkdata::write, Util.backgroundExecutor());
-+                // PillowMC: serialize NBT + zlib-deflate in parallel on worker pool before IOWorker writes to RegionFile
-+                CompletableFuture<net.minecraft.world.level.chunk.storage.IOWorker.PrecompressedChunk> completablefuture = CompletableFuture.supplyAsync(() -> {
-+                    CompoundTag tag = serializablechunkdata.write();
-+                    byte[] compressed = net.minecraft.world.level.chunk.storage.RegionFile.tryCompressChunk(tag);
-+                    return new net.minecraft.world.level.chunk.storage.IOWorker.PrecompressedChunk(tag, compressed);
-+                }, Util.backgroundExecutor());
- 
+-
 -                Objects.requireNonNull(completablefuture);
 -                this.write(chunkpos, completablefuture::join).handle((ovoid, throwable) -> {
 +                this.writePrecompressed(chunkpos, completablefuture::join).handle((ovoid, throwable) -> {
                      if (throwable != null) {
                          this.level.getServer().reportChunkSaveFailure(throwable, this.storageInfo(), chunkpos);
                      }
-@@ -939,16 +993,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -939,16 +985,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
 
      private void markChunkPendingToSend(ServerPlayer player, ChunkPos pos) {
@@ -225,7 +223,7 @@ index 1ddf32a20..5bce10dfb 100644
      }
 
      private static void dropChunk(ServerPlayer player, ChunkPos pos) {
-@@ -1675,4 +1722,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1675,4 +1714,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          }
      }

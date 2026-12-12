@@ -94,7 +94,9 @@ if ($Suite -in 'all','terrain') {
     $null = Invoke-ParityPair 'terrain-parity' 'scalar' @() 10 '-4242424242424242'
 }
 if ($Suite -in 'all','lighting') {
-    $null = Invoke-ParityPair 'wg-parity-exact' 'fresh' @('-Dpillowmc.serialFeatures=true')
+    # A single worker can still decorate the nine neighbors of a FULL request in
+    # different orders. Request FEATURES explicitly on both servers before FULL.
+    $null = Invoke-ParityPair 'wg-parity-exact' 'fresh' @('-Dbench.orderedFeatures=true', '-Dpillowmc.serialFeatures=true')
     $null = Invoke-ParityPair 'light-parity' 'lighting' @()
 }
 if ($Suite -notin 'all','plugins') { return }
