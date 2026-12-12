@@ -3,17 +3,27 @@ package net.minecraft.world.level.chunk;
 import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+import net.minecraft.ReportedException;
 import net.minecraft.core.IdMapper;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.util.ThreadingDetector;
 
 /** Check both wire and Anvil encoding, including overwritten and unused entries. */
 public final class VerifyFlatPalette {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        net.minecraft.SharedConstants.tryDetectVersion();
         Object[] registry = new Object[65536];
         IdMapper<Object> ids = new IdMapper<>();
         for (int i = 0; i < registry.length; i++) ids.add(registry[i] = new Object());
         Strategy<Object> strategy = Strategy.createForBlockStates(ids);
+        verifyUniform(registry, strategy, 15);
+        verifyUniform(registry, Strategy.createForBiomes(ids), 3);
+        verifyConcurrent(registry, strategy);
+        verifyConflict(registry, strategy);
         Random rng = new Random(54321);
         for (int count : new int[] {1, 2, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 1024}) {
             for (int span : new int[] {1, 13, 4096}) {
@@ -53,8 +63,88 @@ public final class VerifyFlatPalette {
                 verifyStorage(section, strategy);
             }
         }
-        System.out.println("39 wire and 103 Anvil palette comparisons passed");
+        System.out.println("39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts");
         if (Arrays.asList(args).contains("--bench")) benchmarkPacking(registry, strategy);
+    }
+
+    private static void verifyUniform(Object[] entries, Strategy<Object> strategy, int max) throws ReflectiveOperationException {
+        var original = new PalettedContainer<>(entries[0], strategy);
+        var twin = PalettedContainer.unpackDirect(strategy, List.of(entries[0]), null);
+        var copy = original.copy();
+        var data = PalettedContainer.class.getDeclaredField("data");
+        data.setAccessible(true);
+        Object shared = data.get(original);
+        if (shared != data.get(copy) || shared != data.get(twin))
+            throw new AssertionError("Uniform containers duplicated their backing storage");
+        byte[] expected = encode(original);
+        var input = new FriendlyByteBuf(Unpooled.wrappedBuffer(encode(new PalettedContainer<>(entries[7], strategy))));
+        try {
+            copy.read(input);
+            if (input.isReadable() || copy.get(max,max,max) != entries[7]) throw new AssertionError("Uniform read");
+        } finally {
+            input.release();
+        }
+        if (shared == data.get(copy) || original.get(0,0,0) != entries[0] || twin.get(max,max,max) != entries[0])
+            throw new AssertionError("Reading a copy changed another section");
+        if (twin.getAndSet(max,max,max,entries[2]) != entries[0] || twin.get(0,0,0) != entries[0])
+            throw new AssertionError("Resize lost a uniform cell");
+        twin.fillAll(entries[3]);
+        var recreated = twin.recreate();
+        twin.set(0,0,0,entries[4]);
+        if (recreated.get(0,0,0) != entries[3] || !Arrays.equals(expected, encode(original)))
+            throw new AssertionError("Mutation escaped into a different section");
+        verifyStorage(original, strategy);
+        verifyStorage(twin, strategy);
+    }
+
+    private static void verifyConcurrent(Object[] entries, Strategy<Object> strategy) {
+        var jobs = new CompletableFuture<?>[8];
+        for (int i = 0; i < jobs.length; i++) {
+            int worker = i;
+            jobs[i] = CompletableFuture.runAsync(() -> {
+                for (int j = 0; j < 4096; j++) {
+                    Object value = entries[(j * 31 + worker) & 4095];
+                    var a = new PalettedContainer<>(value, strategy);
+                    var b = a.copy();
+                    b.set(0,0,0,entries[4096]);
+                    if (a.get(0,0,0) != value || b.get(0,0,0) != entries[4096] || b.get(1,0,0) != value)
+                        throw new AssertionError("Cache collision changed a section");
+                }
+            });
+        }
+        CompletableFuture.allOf(jobs).join();
+    }
+
+    private static void verifyConflict(Object[] entries, Strategy<Object> strategy) throws Exception {
+        // Only the intentional crash report should be quiet. The harness rejects error logs.
+        var logger = org.apache.logging.log4j.LogManager.getLogger(ThreadingDetector.class);
+        var old = logger.getLevel();
+        org.apache.logging.log4j.core.config.Configurator.setLevel(logger.getName(), org.apache.logging.log4j.Level.OFF);
+        try {
+            var section = new PalettedContainer<>(entries[0], strategy);
+            var other = new AtomicReference<Throwable>();
+            section.acquire();
+            Thread contender = Thread.ofPlatform().daemon().start(() -> {
+                try {
+                    section.set(0,0,0,entries[1]);
+                } catch (Throwable error) {
+                    other.set(error);
+                }
+            });
+            long until = System.nanoTime() + 5_000_000_000L;
+            while (contender.isAlive() && contender.getState() != Thread.State.WAITING && System.nanoTime() < until)
+                Thread.sleep(1);
+            try {
+                section.release();
+                throw new AssertionError("Concurrent write went undetected");
+            } catch (ReportedException expected) {
+                contender.join(5000);
+                if (contender.isAlive() || other.get() != expected || section.get(0,0,0) != entries[0])
+                    throw new AssertionError("Lost crash report or concurrent write", other.get());
+            }
+        } finally {
+            org.apache.logging.log4j.core.config.Configurator.setLevel(logger.getName(), old);
+        }
     }
 
     // Let the output escape as it does when added to a real section's NBT.
