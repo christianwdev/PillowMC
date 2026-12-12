@@ -1,0 +1,66 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
+index aa42acc6e..6f9b4600b 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -42,6 +42,7 @@ import net.minecraft.world.level.block.LiquidBlock;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.BlockEntityTicker;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
++import net.minecraft.world.level.block.entity.HopperBlockEntity;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.status.ChunkStatus;
+ import net.minecraft.world.level.gameevent.EuclideanGameEventListenerRegistry;
+@@ -451,6 +452,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+         return this.loaded || this.level.isClientSide();
+     }
+ 
++    public static @Nullable HopperBlockEntity pillowHopper(TickingBlockEntity ticker) {
++        return ticker instanceof RebindableTickingBlockEntityWrapper wrapper
++                && wrapper.entity instanceof HopperBlockEntity hopper
++                && hopper.getClass() == HopperBlockEntity.class ? hopper : null;
++    }
++
++    public boolean pillowCanTickHoppers() {
++        long key = this.getPos().pack();
++        return this.level.shouldTickBlocksAt(key) && this.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)
++                && this.level.areEntitiesLoaded(key);
++    }
++
+     private boolean isTicking(BlockPos pos) {
+         if (!this.level.getWorldBorder().isWithinBounds(pos)) {
+             return false;
+@@ -964,13 +977,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+     private static class RebindableTickingBlockEntityWrapper implements TickingBlockEntity {
+ 
+         private TickingBlockEntity ticker;
++        // Keep the live entity one dereference away for every removal and range
++        // check. The bound ticker stays immutable during reentrant callbacks.
++        private @Nullable BlockEntity entity;
+ 
+         private RebindableTickingBlockEntityWrapper(TickingBlockEntity ticker) {
+-            this.ticker = ticker;
++            this.rebind(ticker);
+         }
+ 
+         private void rebind(TickingBlockEntity ticker) {
++            if (this.entity instanceof HopperBlockEntity hopper) hopper.releaseBatch();
+             this.ticker = ticker;
++            this.entity = ticker instanceof LevelChunk.BoundTickingBlockEntity<?> bound ? bound.blockEntity : null;
+         }
+ 
+         @Override
+@@ -980,12 +998,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+ 
+         @Override
+         public boolean isRemoved() {
+-            return this.ticker.isRemoved();
++            return this.entity != null ? this.entity.isRemoved() : this.ticker.isRemoved();
+         }
+ 
+         @Override
+         public BlockPos getPos() {
+-            return this.ticker.getPos();
++            return this.entity != null ? this.entity.getBlockPos() : this.ticker.getPos();
+         }
+ 
+         @Override

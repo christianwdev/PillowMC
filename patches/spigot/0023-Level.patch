@@ -1,0 +1,70 @@
+diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
+index 5ef5c8c98..1333720ab 100644
+--- a/src/main/java/net/minecraft/world/level/Level.java
++++ b/src/main/java/net/minecraft/world/level/Level.java
+@@ -64,6 +64,7 @@ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.LevelEvent;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
++import net.minecraft.world.level.block.entity.HopperBatch;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.border.WorldBorder;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+@@ -592,10 +593,22 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+         boolean flag = this.tickRateManager().runsNormally();
+ 
+         int tilesThisCycle = 0;
++        int nextBatchAttempt = 0;
+         for (tileLimiter.initTick();
+                 tilesThisCycle < blockEntityTickers.size() && (tilesThisCycle % 10 != 0 || tileLimiter.shouldContinue());
+                 tileTickPosition++, tilesThisCycle++) {
+             tileTickPosition = (tileTickPosition < blockEntityTickers.size()) ? tileTickPosition : 0;
++            if (flag && tilesThisCycle >= nextBatchAttempt && tilesThisCycle % 10 == 0) {
++                int advanced = HopperBatch.tick(this, blockEntityTickers, tileTickPosition, blockEntityTickers.size() - tilesThisCycle, tileLimiter);
++                if (advanced < 0) {
++                    // Do not repeatedly probe overlapping windows of incompatible inventories.
++                    nextBatchAttempt = tilesThisCycle - advanced;
++                } else if (advanced > 0) {
++                    tilesThisCycle += advanced - 1;
++                    tileTickPosition += advanced - 1;
++                    continue;
++                }
++            }
+             TickingBlockEntity tickingblockentity = (TickingBlockEntity) this.blockEntityTickers.get(tileTickPosition);
+             // Spigot end
+ 
+@@ -990,7 +1003,34 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+ 
+     public abstract Scoreboard getScoreboard();
+ 
++    // An output can reach a comparator one or two blocks away horizontally.
++    // Consult only small, already-loaded palettes. A possible match (including
++    // across a section boundary) takes the original ordered notification path.
++    private boolean excludesComparators(int x, int section, int z) {
++        LevelChunk chunk = this.getChunkSource().getChunkNow(x, z);
++        if (chunk == null) return false;
++        var blocks = chunk.getSection(section);
++        return blocks.getFlatIdsOrNull() == null && blocks.getStates().fastPaletteSize() <= 16
++                && !blocks.maybeHas(state -> state.is(Blocks.COMPARATOR));
++    }
++
++    private boolean excludesNearbyComparators(BlockPos pos) {
++        if (this.captureTreeGeneration || this.isDebug() || !this.isInValidBounds(pos)) return false;
++        int x = pos.getX() >> 4;
++        int z = pos.getZ() >> 4;
++        int y = this.getSectionIndex(pos.getY());
++        int dx = pos.getX() & 15;
++        int dz = pos.getZ() & 15;
++        return this.excludesComparators(x, y, z)
++                && (dx >= 2 || this.excludesComparators(x - 1, y, z))
++                && (dx <= 13 || this.excludesComparators(x + 1, y, z))
++                && (dz >= 2 || this.excludesComparators(x, y, z - 1))
++                && (dz <= 13 || this.excludesComparators(x, y, z + 1));
++    }
++
+     public void updateNeighbourForOutputSignal(BlockPos pos, Block changedBlock) {
++        if (this.excludesNearbyComparators(pos)) return;
++
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             BlockPos blockpos1 = pos.relative(direction);
+ 

@@ -1,6 +1,6 @@
 # PillowMC
 
-PillowMC is a **Spigot 26.3** fork for **Java 25**. It optimizes terrain generation, lighting and chunk saves while targeting compatibility with Spigot worlds and Bukkit plugins.
+PillowMC is a **Spigot 26.3** fork for **Java 25**. It optimizes terrain generation, lighting, chunk saves and hopper transfers while targeting compatibility with Spigot worlds and Bukkit plugins.
 
 [Build from source](#build-from-source) · [Pregenerate a world](#pregenerate-a-world) · [Compatibility](#compatibility) · [Benchmark guide](benchmarks/README.md)
 
@@ -23,6 +23,14 @@ We measured **saved chunks per second** on one dedicated AMD Ryzen 9 9900X serve
 PillowMC uses optional native compression. Paper and C2ME run Chunky 1.5.66. Calcite excludes the upper edge of each square, so the exact chunk counts differ. This test measures pregeneration throughput. It cannot predict tick times with players online.
 
 [Methodology and exact builds](benchmarks/README.md) · [Per-area timings and verification](benchmarks/results/comparison_ryzen_9900x.json)
+
+## Hopper ticking
+
+With **100,000 synchronized hoppers** on the same Ryzen 9 9900X, PillowMC measured **1.47 ms/tick**, Calcite 26.4 measured **1.68 ms/tick** and stock Spigot 26.3 measured **71.16 ms/tick**. PillowMC and Calcite each ran five fresh worlds. Stock Spigot ran once.
+
+All three moved 5.7 million items into barrels. The workload also includes 768 cooking blocks and 544 entities. Spigot and PillowMC completed 1,536 smelts, while Calcite completed 3,328. Calcite led in the hopper-only control and on the slowest ticks. These runs used no players or plugins.
+
+[Hopper results, tick percentiles and verification](benchmarks/hoppers/README.md) · [Raw samples](benchmarks/results/hoppers_ryzen_9900x.json)
 
 ## Build from source
 

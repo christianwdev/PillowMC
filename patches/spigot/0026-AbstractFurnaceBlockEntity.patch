@@ -1,0 +1,121 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+index e43bca66e..589a2489d 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+@@ -33,6 +33,9 @@ import net.minecraft.world.item.ItemStackTemplate;
+ import net.minecraft.world.item.Items;
+ import net.minecraft.world.item.component.CookingFuel;
+ import net.minecraft.world.item.crafting.AbstractCookingRecipe;
++import net.minecraft.world.item.crafting.BlastingRecipe;
++import net.minecraft.world.item.crafting.SmeltingRecipe;
++import net.minecraft.world.item.crafting.SmokingRecipe;
+ import net.minecraft.world.item.crafting.Recipe;
+ import net.minecraft.world.item.crafting.RecipeHolder;
+ import net.minecraft.world.item.crafting.RecipeManager;
+@@ -265,13 +268,20 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+                         if (flag1) {
+                             // CraftBukkit start
+                             if (recipeholder != null && entity.cookingTimer == 0) {
+-                                CraftItemStack source = CraftItemStack.asCraftMirror(entity.items.get(0));
+-                                CookingRecipe<?> recipe = (CookingRecipe<?>) recipeholder.toBukkitRecipe();
+-
+-                                FurnaceStartSmeltEvent event = new FurnaceStartSmeltEvent(CraftBlock.at(level, pos), source, recipe);
+-                                level.getCraftServer().getPluginManager().callEvent(event);
+-
+-                                entity.cookingTotalTime = event.getTotalCookTime();
++                                // Bukkit initializes the event from the raw recipe time, even
++                                // when this block or fuel normally changes the cooking speed.
++                                if (FurnaceStartSmeltEvent.getHandlerList().getRegisteredListeners().length == 0
++                                        && standardRecipe(recipeholder.value())) {
++                                    entity.cookingTotalTime = recipeholder.value().cookingTime();
++                                } else {
++                                    CraftItemStack source = CraftItemStack.asCraftMirror(entity.items.get(0));
++                                    CookingRecipe<?> recipe = (CookingRecipe<?>) recipeholder.toBukkitRecipe();
++
++                                    FurnaceStartSmeltEvent event = new FurnaceStartSmeltEvent(CraftBlock.at(level, pos), source, recipe);
++                                    level.getCraftServer().getPluginManager().callEvent(event);
++
++                                    entity.cookingTotalTime = event.getTotalCookTime();
++                                }
+                             }
+                             // CraftBukkit end
+ 
+@@ -329,6 +339,11 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+         items.set(1, itemstack1);
+     }
+ 
++    private static boolean standardRecipe(AbstractCookingRecipe recipe) {
++        Class<?> type = recipe.getClass();
++        return type == SmeltingRecipe.class || type == BlastingRecipe.class || type == SmokingRecipe.class;
++    }
++
+     private static boolean canBurn(NonNullList<ItemStack> items, int maxStackSize, ItemStack burnResult) {
+         ItemStack itemstack1 = items.get(2);
+ 
+@@ -347,38 +362,41 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+     private static boolean burn(NonNullList<ItemStack> items, ItemStack inputItemStack, ItemStack result, Level level, BlockPos blockpos) { // CraftBukkit
+         ItemStack itemstack2 = items.get(2);
+ 
+-        // CraftBukkit start - fire FurnaceSmeltEvent
+-        CraftItemStack source = CraftItemStack.asCraftMirror(inputItemStack);
+-        org.bukkit.inventory.ItemStack bukkitResult = CraftItemStack.asBukkitCopy(result);
+-
+-        FurnaceSmeltEvent furnaceSmeltEvent = new FurnaceSmeltEvent(CraftBlock.at(level, blockpos), source, bukkitResult);
+-        level.getCraftServer().getPluginManager().callEvent(furnaceSmeltEvent);
+-
+-        if (furnaceSmeltEvent.isCancelled()) {
+-            return false;
+-        }
+-
+-        bukkitResult = furnaceSmeltEvent.getResult();
+-        result = CraftItemStack.asNMSCopy(bukkitResult);
+-
+-        if (!result.isEmpty()) {
++        // A plain stack that round-trips through Material unchanged needs no
++        // Bukkit copies. Check the destination again after any earlier events.
++        if (FurnaceSmeltEvent.getHandlerList().getRegisteredListeners().length == 0
++                && result.getComponentsPatch().isEmpty()
++                && CraftItemType.bukkitToMinecraft(CraftItemType.minecraftToBukkit(result.getItem())) == result.getItem()
++                && (itemstack2.isEmpty() || ItemStack.isSameItemSameComponents(itemstack2, result))) {
+             if (itemstack2.isEmpty()) {
+                 items.set(2, result.copy());
+-            } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(bukkitResult)) {
+-                itemstack2.grow(result.getCount());
+             } else {
++                itemstack2.grow(result.getCount());
++            }
++        } else {
++            CraftItemStack source = CraftItemStack.asCraftMirror(inputItemStack);
++            org.bukkit.inventory.ItemStack bukkitResult = CraftItemStack.asBukkitCopy(result);
++
++            FurnaceSmeltEvent furnaceSmeltEvent = new FurnaceSmeltEvent(CraftBlock.at(level, blockpos), source, bukkitResult);
++            level.getCraftServer().getPluginManager().callEvent(furnaceSmeltEvent);
++
++            if (furnaceSmeltEvent.isCancelled()) {
+                 return false;
+             }
+-        }
+ 
+-        /*
+-        if (itemstack2.isEmpty()) {
+-            items.set(2, result.copy());
+-        } else {
+-            itemstack2.grow(result.getCount());
++            bukkitResult = furnaceSmeltEvent.getResult();
++            result = CraftItemStack.asNMSCopy(bukkitResult);
++
++            if (!result.isEmpty()) {
++                if (itemstack2.isEmpty()) {
++                    items.set(2, result.copy());
++                } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(bukkitResult)) {
++                    itemstack2.grow(result.getCount());
++                } else {
++                    return false;
++                }
++            }
+         }
+-        */
+-        // CraftBukkit end
+ 
+         if (inputItemStack.is(Items.WET_SPONGE) && !((ItemStack) items.get(1)).isEmpty() && ((ItemStack) items.get(1)).is(Items.BUCKET)) {
+             items.set(1, new ItemStack(Items.WATER_BUCKET));
