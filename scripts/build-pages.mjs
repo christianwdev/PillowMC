@@ -1,0 +1,46 @@
+// Run from the repository root with Node 22+. Open _site/index.html locally.
+import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+
+const read = file => readFileSync(file, 'utf8');
+const world = JSON.parse(read('benchmarks/results/comparison_ryzen_9900x.json'));
+const hopper = JSON.parse(read('benchmarks/results/hoppers_ryzen_9900x.json'));
+
+function positive(value) {
+  if (!(Number.isFinite(value) && value > 0)) throw new Error('Missing or invalid benchmark result');
+  return value;
+}
+
+// Export just the plotted values. The full per-run records are linked on GitHub.
+const data = { world: {}, hopper: {}, control: {}, spikes: {} };
+for (const cpu of ['one', 'many']) {
+  data.world[cpu] = {};
+  for (const phase of ['first', 'sustained', 'all']) {
+    const rates = data.world[cpu][phase] = {};
+    for (const engine of ['pillow', 'calcite', 'paper', 'c2me']) {
+      rates[engine] = positive(world[cpu][engine][phase].cps);
+    }
+  }
+}
+for (const count of [10000, 50000, 100000]) {
+  const rates = data.hopper[count] = {};
+  for (const engine of ['pillow', 'calcite', 'vanilla', 'stock']) {
+    rates[engine] = positive(hopper.mixed[engine][count].median_mspt);
+  }
+}
+for (const engine of ['pillow', 'calcite']) {
+  data.control[engine] = positive(hopper.control[engine].active.median_mspt);
+  const runs = hopper.mixed[engine][100000].runs;
+  if (runs.length !== 5) throw new Error('Expected five runs for tick percentiles');
+  data.spikes[engine] = ['p50', 'p95', 'p99'].map(key => {
+    const values = runs.map(run => positive(run.final_tick_query_100_ticks_ms[key]));
+    return values.sort((a, b) => a - b)[2];
+  });
+}
+
+cpSync('site', '_site', { recursive: true });
+for (const poster of ['world-generation', 'hoppers']) {
+  const file = 'pillowmc-' + poster + '.png';
+  cpSync('benchmarks/art/' + file, '_site/' + file);
+}
+const template = read('site/index.html');
+writeFileSync('_site/index.html', template.replace('BENCHMARK_DATA', JSON.stringify(data)));

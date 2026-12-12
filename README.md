@@ -2,7 +2,7 @@
 
 PillowMC is a **Spigot 26.3** fork for **Java 25**. It optimizes terrain generation, lighting, chunk saves and hopper transfers while targeting compatibility with Spigot worlds and Bukkit plugins.
 
-[Build from source](#build-from-source) · [Pregenerate a world](#pregenerate-a-world) · [Compatibility](#compatibility) · [Benchmark guide](benchmarks/README.md)
+[Live benchmarks](https://christianwdev.github.io/PillowMC/) · [Build from source](#build-from-source) · [Pregenerate a world](#pregenerate-a-world) · [Compatibility](#compatibility) · [Benchmark guide](benchmarks/README.md)
 
 ## World generation benchmarks
 
