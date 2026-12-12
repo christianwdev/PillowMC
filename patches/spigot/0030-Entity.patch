@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
-index d25ba80cc..08f81f0fe 100644
+index d25ba80cc..499f40a49 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
 +++ b/src/main/java/net/minecraft/world/entity/Entity.java
 @@ -415,7 +415,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
@@ -12,21 +12,42 @@ index d25ba80cc..08f81f0fe 100644
          this.insideEffectCollector = new InsideBlockEffectApplier.StepBasedCollector();
          this.customData = CustomData.EMPTY;
          this.type = type;
-@@ -1554,10 +1555,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1553,21 +1554,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         if (shapes.isEmpty()) {
              return movement;
          } else {
-             Vec3 vec31 = Vec3.ZERO;
+-            Vec3 vec31 = Vec3.ZERO;
 -            UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder(movement).iterator();
 -
 -            while (unmodifiableiterator.hasNext()) {
 -                Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
++            // Apply each axis to the original box plus the previously resolved components.
++            double x = 0.0D, y = 0.0D, z = 0.0D;
 +            List<Direction.Axis> axes = Direction.axisStepOrder(movement);
 +            for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
 +                Direction.Axis direction_axis = axes.get(axisIndex);
                  double d0 = movement.get(direction_axis);
 
                  if (d0 != 0.0D) {
-@@ -1611,10 +1611,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+-                    double d1 = Shapes.collide(direction_axis, boundingBox.move(vec31), shapes, d0);
+-
+-                    vec31 = vec31.with(direction_axis, d1);
++                    AABB box = x == 0.0D && y == 0.0D && z == 0.0D ? boundingBox : boundingBox.move(x, y, z);
++                    double resolved = Shapes.collide(direction_axis, box, shapes, d0);
++                    switch (direction_axis) {
++                        case X -> x = resolved;
++                        case Y -> y = resolved;
++                        case Z -> z = resolved;
++                    }
+                 }
+             }
+
+-            return vec31;
++            return new Vec3(x, y, z);
+         }
+     }
+
+@@ -1611,10 +1616,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  int i = 16;
 
                  if (entity_movement.axisDependentOriginalMovement().isPresent() && vec31.lengthSqr() > 0.0D) {
@@ -40,7 +61,38 @@ index d25ba80cc..08f81f0fe 100644
                          double d0 = vec31.get(direction_axis);
 
                          if (d0 != 0.0D) {
-@@ -3513,7 +3512,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2798,11 +2802,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             float f = this.dimensions.width() * 0.8F;
+             AABB aabb = AABB.ofSize(this.getEyePosition(), (double) f, 1.0E-6D, (double) f);
+
+-            return BlockPos.betweenClosedStream(aabb).anyMatch((blockpos) -> {
+-                BlockState blockstate = this.level().getBlockState(blockpos);
+-
+-                return !blockstate.isAir() && blockstate.isSuffocating(this.level(), blockpos) && Shapes.joinIsNotEmpty(blockstate.getCollisionShape(this.level(), blockpos).move((Vec3i) blockpos), Shapes.create(aabb), BooleanOp.AND);
+-            });
++            // Same inclusive, X-first scan as betweenClosedStream without a stream per living entity.
++            int minX = Mth.floor(aabb.minX), minY = Mth.floor(aabb.minY), minZ = Mth.floor(aabb.minZ);
++            int width = Mth.floor(aabb.maxX) - minX + 1;
++            int height = Mth.floor(aabb.maxY) - minY + 1;
++            int depth = Mth.floor(aabb.maxZ) - minZ + 1;
++            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++            for (int z = 0; z < depth; ++z) {
++                for (int y = 0; y < height; ++y) {
++                    for (int x = 0; x < width; ++x) {
++                        pos.set(minX + x, minY + y, minZ + z);
++                        BlockState state = this.level().getBlockState(pos);
++                        if (!state.isAir() && state.isSuffocating(this.level(), pos)
++                                && Shapes.joinIsNotEmpty(state.getCollisionShape(this.level(), pos).move(pos), Shapes.create(aabb), BooleanOp.AND)) {
++                            return true;
++                        }
++                    }
++                }
++            }
++            return false;
+         }
+     }
+
+@@ -3513,7 +3531,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
 
      public void setAirSupply(int supply) {
          // CraftBukkit start

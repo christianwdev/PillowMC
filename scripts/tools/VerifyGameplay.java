@@ -3,8 +3,15 @@ package dev.pillowmc.test;
 import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.List;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySelector;
+import net.minecraft.world.entity.InsideBlockEffectApplier.StepBasedCollector;
+import net.minecraft.world.entity.InsideBlockEffectType;
+import net.minecraft.world.level.BlockCollisions;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -176,8 +183,107 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         }
     }
 
+    private void recordDouble(double value) {
+        long bits = Double.doubleToRawLongBits(value);
+        record((int) (bits >>> 32));
+        record((int) bits);
+    }
+
+    private void blockContacts() {
+        var level = ((CraftWorld) world).getHandle();
+        Pig pig = world.spawn(new Location(world, -16, 80, 0), Pig.class);
+        var mob = ((CraftPig) pig).getHandle();
+        AABB feet = new AABB(-16.4, 79.999999, -0.4, -15.6, 80, 0.4);
+        check(level.findSupportingBlock(mob, feet).isEmpty(), "unsupported");
+        for (int x = -17; x <= -16; x++) for (int z = -1; z <= 0; z++)
+            world.getBlockAt(x, 79, z).setType(Material.STONE, false);
+        var tied = level.findSupportingBlock(mob, feet).orElseThrow();
+        check(tied.equals(new BlockPos(-16, 79, 0)), "support tie " + tied);
+        check(!mob.isInWall(), "clear eye");
+        Block eye = world.getBlockAt(-17, 80, -1);
+        eye.setType(Material.STONE, false);
+        check(mob.isInWall(), "eye across chunk corner");
+        mob.noPhysics = true;
+        check(!mob.isInWall(), "no physics");
+        mob.noPhysics = false;
+        eye.setType(Material.AIR, false);
+        check(!mob.isInWall(), "removed suffocating block");
+
+        // Exercise both horizontal orders, Y-first sliding, near-touching faces and multi-box shapes.
+        var random = new java.util.Random(0xC0111DE);
+        Material[] materials = {Material.AIR, Material.STONE, Material.OAK_SLAB, Material.OAK_STAIRS,
+                Material.OAK_FENCE, Material.COBBLESTONE_WALL, Material.WHITE_CARPET, Material.GLASS};
+        double[] offsets = {-0.5, -1e-6, -1e-8, 0, 1e-8, 1e-6, 0.5};
+        for (int i = 0; i < 512; i++) {
+            world.getBlockAt(-17 + i % 2, 80 + i % 3, -1 + i / 2 % 2)
+                    .setType(materials[random.nextInt(materials.length)], false);
+            double x = -16 + offsets[i % 7], z = offsets[i / 7 % 7], y = 80 + offsets[i / 49 % 7];
+            mob.setPos(x, y, z);
+            record(mob.isInWall() ? 1 : 0);
+            AABB box = mob.getBoundingBox();
+            var pos = level.findSupportingBlock(mob, box).orElse(null);
+            record(pos == null ? 0 : pos.hashCode());
+            var hits = new BlockCollisions<BlockPos>(level, mob, box, false, (p, shape) -> {
+                check(!shape.isEmpty(), "empty contact");
+                recordDouble(shape.bounds().minX);
+                return p.immutable();
+            });
+            while (hits.hasNext()) record(hits.next().hashCode());
+            record(level.collidesWithSuffocatingBlock(mob, box) ? 1 : 0);
+            Vec3 step = new Vec3(offsets[random.nextInt(7)], offsets[random.nextInt(7)], offsets[random.nextInt(7)]);
+            Vec3 result = Entity.collideBoundingBox(mob, step, box, level, List.of());
+            recordDouble(result.x); recordDouble(result.y); recordDouble(result.z);
+        }
+        check(tied.equals(new BlockPos(-16, 79, 0)), "retained mutable support position");
+        pig.remove();
+    }
+
+    private void blockEffects() {
+        Pig pig = world.spawn(new Location(world, 4, -60, 4), Pig.class);
+        var mob = ((CraftPig) pig).getHandle();
+        var effects = new StepBasedCollector();
+        var freeze = InsideBlockEffectType.FREEZE;
+        var clear = InsideBlockEffectType.CLEAR_FREEZE;
+        var calls = new StringBuilder();
+        effects.advanceStep(0);
+        effects.advanceStep(1);
+        effects.applyAndClear(mob);
+        effects.advanceStep(0);
+        effects.runAfter(clear, e -> calls.append('C').append(e.getTicksFrozen()));
+        effects.apply(clear);
+        effects.runBefore(freeze, e -> calls.append('A').append(e.getTicksFrozen()));
+        effects.runBefore(freeze, e -> calls.append('B'));
+        effects.apply(freeze);
+        effects.advanceStep(0);
+        effects.apply(freeze);
+        effects.runAfter(freeze, e -> calls.append('F').append(e.getTicksFrozen()));
+        effects.advanceStep(1);
+        effects.apply(freeze);
+        effects.advanceStep(2);
+        effects.apply(freeze);
+        effects.runAfter(clear, e -> calls.append('D').append(e.getTicksFrozen()));
+        check(calls.isEmpty(), "premature effect");
+        effects.applyAndClear(mob);
+        check(calls.toString().equals("A0BF1C0D2"), "effect order or duplicate " + calls);
+        effects.applyAndClear(mob);
+        effects.runBefore(clear, e -> {
+            calls.append('E');
+            effects.runAfter(freeze, next -> calls.append('N'));
+        });
+        effects.applyAndClear(mob);
+        check(calls.toString().endsWith("D2E"), "reentrant effect timing");
+        effects.applyAndClear(mob);
+        effects.runAfter(freeze, e -> pig.remove());
+        effects.runAfter(freeze, e -> calls.append('X'));
+        effects.applyAndClear(mob);
+        check(!mob.isAlive() && calls.toString().equals("A0BF1C0D2EN"), "reuse or removal " + calls);
+        record(calls.toString().hashCode());
+    }
+
     private void runChecks() {
         heightmaps();
+        blockContacts();
+        blockEffects();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
