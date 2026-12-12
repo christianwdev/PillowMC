@@ -31,6 +31,8 @@ PillowMC uses optional native compression. Paper and C2ME run Chunky 1.5.66. Cal
 
 [Methodology and exact builds](benchmarks/README.md) · [Per-area timings and verification](benchmarks/results/comparison_ryzen_9900x.json)
 
+In a [separate follow-up with Calcite](benchmarks/README.md#two-server-follow-up), the newer PillowMC build sustained **245.53 vs 226.63 chunks/s** on one CPU and **2,343.03 vs 2,355.09** on 24. Calcite led in the first area at both CPU settings. The follow-up ran one server at a time.
+
 ## Hopper ticking
 
 ![PillowMC measured 1.00, 1.16 and 1.47 ms per tick with 10,000, 50,000 and 100,000 active hoppers. Calcite measured 1.67, 1.66 and 1.68 ms per tick.](benchmarks/art/pillowmc-hoppers.png)

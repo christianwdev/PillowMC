@@ -6,6 +6,46 @@ function median(values) {
   return values.sort((a, b) => a - b)[1];
 }
 
+// This later two-engine trial has its own affinity and order. Keep its samples
+// separate from the four-engine chart and the pregeneration calculator.
+export function generationPair(results, original, compression) {
+  assert.equal(results.builds.pillow, compression.hashes.candidate);
+  assert.equal(results.builds.calcite, original.assets.calcite.sha256);
+  assert.equal(results.seed, original.seed);
+  const series = {one:{}, many:{}};
+  for (const cpu of ['one','many']) {
+    const radius = cpu === 'one' ? 32 : 64;
+    for (const engine of ['pillow','calcite']) {
+      const run = results[cpu][engine];
+      const workers = cpu === 'one' ? 1 : engine === 'pillow' ? 16 : 24;
+      const expected = (radius * 2 + Number(engine === 'pillow')) ** 2;
+      const centers = [1000000,1004096,1008192,1012288];
+      for (const pass of [run.forward, run.reverse]) {
+        assert.equal(pass.seed, original.seed);
+        assert.equal(pass.threads, workers);
+        assert.deepEqual(pass.windows.map(w => w.center), centers.map(c => [c,c]));
+        for (const w of pass.windows) {
+          assert.equal(w.chunks, expected);
+          assert.ok(w.target_sectors >= expected && w.wall_s > 0 && w.bench_cpu_s > 0);
+        }
+        centers.reverse();
+      }
+      const all = [...run.forward.windows, ...run.reverse.windows];
+      const groups = {first:[all[0],all[4]], sustained:all.filter((_,i) => i % 4), all};
+      const row = series[cpu][engine] = {};
+      for (const [phase, samples] of Object.entries(groups)) {
+        const sum = key => samples.reduce((n, w) => n + w[key], 0);
+        const reported = run[phase];
+        assert.equal(reported.chunks, sum('chunks'));
+        assert.ok(Math.abs(reported.cps - sum('chunks') / sum('wall_s')) <= 0.00501);
+        assert.ok(Math.abs(reported.cpu_ms_per_chunk - sum('bench_cpu_s') * 1000 / sum('chunks')) <= 0.00501);
+        row[phase] = reported.cps;
+      }
+    }
+  }
+  return series;
+}
+
 export function memorySeries(results) {
   const series = {};
   for (const phase of ['idle', '256', '1024', 'released']) {

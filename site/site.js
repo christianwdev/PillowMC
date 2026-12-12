@@ -83,6 +83,20 @@ function updateHoppers() {
     ' worlds each for PillowMC and Calcite' + (labels.stock ? ' · One each for Vanilla and Spigot' : '');
 }
 
+for (const [cpu, label] of [['one', '1 CPU'], ['many', '24 CPUs']]) {
+  for (const [engine, name] of [['pillow', 'PillowMC'], ['calcite', 'Calcite']]) {
+    const row = byId('pair-rows').insertRow();
+    const title = document.createElement('th');
+    title.scope = 'row';
+    const cpuLabel = document.createElement('span');
+    cpuLabel.textContent = label;
+    title.append(name, cpuLabel);
+    row.append(title);
+    for (const phase of ['first','sustained','all'])
+      row.insertCell().textContent = number(results.pair[cpu][engine][phase], 2);
+  }
+}
+
 for (const [key, name] of [['pillow', 'PillowMC'], ['calcite', 'Calcite']]) {
   const row = byId('tails').insertRow();
   const title = document.createElement('th');

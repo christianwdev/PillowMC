@@ -21,6 +21,21 @@ Worker counts configure different pools. The **CPU allowance** is the same withi
 
 PillowMC uses JDK compression by default. This test explicitly enables [native compression](docker/README.md#optional-libdeflate-chunk-saves). Its 16-worker setting was selected during earlier tuning on this machine and seed. Paper and C2ME use the same numeric worker setting without a separate tuning sweep. The servers use different schedulers, generators and save implementations. The figures apply to these configurations. They cannot isolate the effect of the implementation language.
 
+### Two-server follow-up
+
+We reran [PillowMC 24366da](https://github.com/christianwdev/PillowMC/commit/24366da245987e7e6c8252563c15dd66fa2ed699) with native Anvil compression and the same Calcite binary. The [32 verified areas](results/generation_pair_ryzen_9900x.json) form a separate comparison. Each server had the machine to itself. The single-CPU scheduling differs from the four-server test. Changes between the two experiments cannot be attributed to a specific patch.
+
+| Logical CPUs | Server | First chunks/s | Sustained chunks/s | All chunks/s | Sustained CPU ms/chunk |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | PillowMC | 206.89 | 245.53 | 234.58 | 4.01 |
+| 1 | Calcite | 226.12 | 226.63 | 226.50 | 4.37 |
+| 24 | PillowMC | 2,071.32 | 2,343.03 | 2,268.63 | 6.41 |
+| 24 | Calcite | 2,338.73 | 2,355.09 | 2,350.98 | 7.36 |
+
+On one CPU, PillowMC led by 8.3% in sustained throughput and 3.6% across all areas. On 24 CPUs, Calcite led by 0.5% sustained and 3.6% across all areas. The 24-CPU sustained gap is small relative to variation across windows. The Java compiler accounted for 6.16% of PillowMC's sustained CPU time on one CPU and 1.81% on 24. All reported rates include compilation during the measured interval.
+
+To reproduce, use the procedure below with only PillowMC and Calcite. Run 24 CPUs first, then one. For each allowance, run PillowMC then Calcite forward, followed by Calcite then PillowMC in reverse. Use CPU 3 for both forward single-CPU runs and CPU 9 for both reverse runs. Keep the same seed, warmup, heaps, radii, worker counts and pre-shutdown verification. Both servers generated eight measured areas per CPU setting.
+
 ## Measurement
 
 1. Generate a radius-32 warmup at spawn and flush it. Exclude startup and warmup.

@@ -1,9 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compressionSeries, memorySeries, packetSeries } from '../site-results.mjs';
+import { compressionSeries, generationPair, memorySeries, packetSeries } from '../site-results.mjs';
 
 const read = name => JSON.parse(readFileSync('benchmarks/results/' + name + '_ryzen_9900x.json', 'utf8'));
+
+test('Generation confirmation checks every window, area order, build and weighted rate', () => {
+  const data = read('generation_pair'), original = read('comparison'), compression = read('compression');
+  const check = pair => generationPair(pair, original, compression);
+  assert.equal(check(data).many.pillow.sustained, 2343.03);
+  for (const change of [
+    d => d.builds.pillow = d.builds.calcite,
+    d => d.seed = '0',
+    d => d.many.calcite.forward.windows[2].chunks++,
+    d => d.many.pillow.reverse.windows.reverse(),
+    d => d.one.calcite.forward.windows[0].target_sectors = 0,
+    d => d.one.pillow.forward.windows[3].wall_s++,
+    d => d.one.calcite.sustained.cps++,
+    d => d.many.pillow.all.cpu_ms_per_chunk++
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    assert.throws(() => check(copy));
+  }
+});
 
 test('Compression chart checks inputs, rotations, byte counts and excludes warmup', () => {
   const data = read('compression'), packets = read('packets');
