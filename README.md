@@ -59,7 +59,7 @@ The build leaves the stock JAR in `buildtools` and writes the patched server to 
 java -Xms2G -Xmx6G -jar pillow.jar --nogui
 ```
 
-Adjust the heap to fit your host. See [server settings](benchmarks/README.md#server-settings) to enable the Vector API or native compression. Back up existing worlds before trying a development build.
+Adjust the heap to fit your host. See [server settings](benchmarks/README.md#server-settings) to enable the Vector API or native compression. The [optional low-memory profile](benchmarks/memory/experiments.md) trades more frequent garbage collection for a smaller resident footprint. Back up existing worlds before trying a development build.
 
 ## Pregenerate a world
 

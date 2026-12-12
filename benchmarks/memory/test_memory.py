@@ -3,13 +3,33 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from statistics import median
 from unittest.mock import Mock, patch
 
 import measure
+import cycles
+import generation
+import live_heap
 from summarize import PHASES, read_run
 
 
 class CensusTests(unittest.TestCase):
+    def test_cycle_census_guards_both_edges(self):
+        for expected, readings in [(1024, [1023]), (1024, [1024, 1023]), (0, [0, 1])]:
+            server = Mock()
+            server.census.side_effect = readings
+            with self.subTest(expected=expected, readings=readings), self.assertRaises(RuntimeError):
+                cycles.check_phase(server, "trial", expected)
+
+    def test_live_heap_requires_complete_histogram(self):
+        rows = " 1:   54  1296  net.minecraft.world.level.chunk.PalettedContainer\n 2: 2 96 [B (java.base)\n"
+        result = live_heap.histogram(rows + "Total 56 1392\n")
+        self.assertEqual(result["containers"], 54)
+        self.assertEqual(result["live_bytes"], 1392)
+        for total in ("", "Total 57 1392", "Total 56 1500"):
+            with self.subTest(total=total), self.assertRaises(ValueError):
+                live_heap.histogram(rows + total)
+
     def test_target_tiles(self):
         coords = measure.positions(measure.TILES)
         self.assertEqual(len(coords), 1024)
@@ -72,3 +92,107 @@ class MeasurementTests(unittest.TestCase):
         (self.folder / "rss.csv").write_text("monotonic_s,processes,rss_kib\n")
         with self.assertRaises(ValueError):
             self.read()
+
+
+class CycleTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.prefix = str(Path(directory.name) / "run")
+        self.files = {}
+        for profile, (name, java) in cycles.PROFILES.items():
+            path = Path(f"{self.prefix}-1-{profile}")
+            path.mkdir()
+            self.files[profile] = path / "result.json"
+            phases = {}
+            for label, value in zip(("idle", "loaded1", "released1", "settled"), (200, 500, 400, 300)):
+                phases[label] = dict(samples_kib=[dict(uss=100, pss=value+i, rss=800, processes=1, swap=0)
+                                                  for i in range(9)])
+            data = dict(profile=profile, engine=name, seed=measure.SEED, sha256=name, cpus=[0, 1], cycles=1,
+                        command=java + ["-Xlog:gc:file=gc.log", "-jar", name+".jar", "--nogui"],
+                        phases=phases, gc_pauses_ms=[2, 8, 3])
+            self.files[profile].write_text(json.dumps(data))
+
+    def test_uses_phase_medians_and_all_gc_pauses(self):
+        result = cycles.aggregate(self.prefix, 1, 1)
+        self.assertEqual(len(result["runs"]), 3)
+        for run in result["runs"]:
+            self.assertEqual(run["loaded_kib"], 504)
+            self.assertEqual(run["pss_kib"]["settled"], 304)
+            self.assertEqual((run["gc_total_ms"], run["gc_max_ms"]), (13, 8))
+
+    def test_mixed_artifacts_cannot_be_compared(self):
+        path = self.files["lean"]
+        original = json.loads(path.read_text())
+        for key, value in dict(cpus=[0], sha256="wrong", command=["java","-version"], seed=1,
+                               phases={}, gc_pauses_ms=[], cycles=2).items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                path.write_text(json.dumps(original | {key: value}))
+                cycles.aggregate(self.prefix, 1, 1)
+
+    def test_missing_swapped_or_impossible_readings(self):
+        samples = json.loads(self.files["before"].read_text())["phases"]["loaded1"]["samples_kib"]
+        for change in (dict(processes=2), dict(swap=1), dict(uss=700), dict(rss=100)):
+            with patch.dict(samples[0], change), self.assertRaises(ValueError):
+                cycles.median_pss(samples, "loaded1")
+        with self.assertRaises(ValueError):
+            cycles.median_pss(samples[:-1], "loaded1")
+
+
+class GenerationTests(unittest.TestCase):
+    def test_verifier_requires_the_right_profile_and_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "speed-lean-forward"
+            log = Path(str(folder) + ".log")
+            trial = dict(sha256="abc", java=cycles.LEAN, threads=16, mode="pillow-pregen-disk", engine="lean")
+
+            def read(**changes):
+                log.write_text("BENCH_JSON:" + json.dumps(trial | changes))
+                return generation.read_trial(folder, "lean", False, 24, "stock")
+
+            with (patch.object(generation, "digest", return_value="abc"),
+                  patch.object(generation.verify_pair, "read_pass", return_value=dict(seed=str(measure.SEED))) as check):
+                for changes in (dict(engine="before"), dict(threads=1), dict(sha256="old"),
+                                dict(java=measure.JAVA), dict(mode="other")):
+                    with self.subTest(changes=changes), self.assertRaises(ValueError):
+                        read(**changes)
+                check.assert_not_called()
+                read()
+                check.assert_called_once_with(folder, 24, False, "stock")
+                check.return_value = dict(seed="0")
+                with self.assertRaises(ValueError):
+                    read()
+
+
+class PublishedResultsTests(unittest.TestCase):
+    def test_comparable_builds_workloads_and_flags(self):
+        results = Path(__file__).resolve().parents[1] / "results"
+        churn, heap, speed = [json.loads((results / f"memory_{name}_ryzen_9900x.json").read_text())
+                              for name in ("cycles", "heap", "generation")]
+        self.assertNotEqual(churn["builds"]["before"], churn["builds"]["after"])
+        for name in ("before", "after"):
+            self.assertEqual(heap[name]["sha256"], churn["builds"][name])
+            self.assertEqual(heap[name]["seed"], measure.SEED)
+            self.assertEqual(heap[name]["phases"]["released"]["sections"], 0)
+        for key in ("sections", "containers"):
+            self.assertGreater(heap["before"]["phases"]["loaded"][key], 0)
+            self.assertEqual(heap["before"]["phases"]["loaded"][key], heap["after"]["phases"]["loaded"][key])
+        for profile, (name, java) in cycles.PROFILES.items():
+            self.assertEqual(churn["profiles"][profile], [name, java])
+            self.assertEqual(speed[profile]["sha256"], churn["builds"][name])
+            self.assertEqual(speed[profile]["java"], java)
+            rows = [row for row in churn["runs"] if row["profile"] == profile]
+            self.assertEqual([row["round"] for row in rows], list(range(1, 1 + churn["rounds"])))
+            for row in rows:
+                samples = row["pss_kib"]
+                self.assertEqual(len(samples), 2 + 2 * churn["cycles"])
+                self.assertEqual(row["loaded_kib"], median(samples[f"loaded{i+1}"] for i in range(churn["cycles"])))
+            for direction in ("forward", "reverse"):
+                trial = speed[profile][direction]
+                self.assertEqual(trial["seed"], str(measure.SEED))
+                self.assertEqual([w["center"] for w in trial["windows"]],
+                                 [w["center"] for w in speed["before"][direction]["windows"]])
+                for window in trial["windows"]:
+                    self.assertEqual(window["chunks"], 49**2)
+                    self.assertGreaterEqual(window["target_sectors"], window["chunks"])
+            self.assertEqual(speed[profile]["all"]["chunks"], 8 * 49**2)

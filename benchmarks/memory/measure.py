@@ -70,7 +70,7 @@ def sample(leader):
 
 
 class Session:
-    def __init__(self, folder, name, prepare):
+    def __init__(self, folder, name, prepare, *, java=JAVA):
         self.folder = folder
         folder.mkdir()
         binary = ASSETS / ("calcite" if name == "calcite" else name + ".jar")
@@ -86,7 +86,7 @@ class Session:
                 shutil.copy(ASSETS / "vanilla-26.3.data", folder / "cache")
             else:
                 shutil.copy(ASSETS / "vanilla.jar", folder / "cache/mojang_26.3.jar")
-        args = [str(binary)] if name == "calcite" else JAVA + ["-jar", str(binary), "--nogui"]
+        args = [str(binary)] if name == "calcite" else java + ["-jar", str(binary), "--nogui"]
         self.result["command"] = args
         self.lines = queue.Queue()
         self.errors = []

@@ -1,0 +1,64 @@
+"""Check the throughput cost of each memory profile on fresh worlds."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from cycles import PROFILES
+from measure import ASSETS, SEED, digest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker"))
+import run
+import verify_pair
+
+
+def trial(path, profile, reverse, radius):
+    name, java = PROFILES[profile]
+    binary = ASSETS / (name + ".jar")
+    folder = run.new_pregen_dir(str(path), "")
+    run.write_spigot_configs(folder, str(SEED))
+    command = java + ["--add-modules=jdk.incubator.vector", "-Dmax.bg.threads=16",
+                      "-jar", str(binary), "--nogui"]
+    centers = run.pregen_centers(radius * 16, 4, reverse)
+    result = run.run_pregen_process(command, folder, pillow=True, warmup=16 * 16,
+                                    radius=radius * 16, centers=centers, snapshot=True)
+    result.update(mode="pillow-pregen-disk", engine=profile, threads=16, sha256=digest(binary), java=java)
+    Path(str(path) + ".log").write_text("BENCH_JSON:" + json.dumps(result) + "\n")
+
+
+def read_trial(folder, profile, reverse, radius, classpath):
+    name, java = PROFILES[profile]
+    raw = json.loads(Path(str(folder) + ".log").read_text().removeprefix("BENCH_JSON:"))
+    if raw["engine"] != profile or raw["threads"] != 16 or raw["mode"] != "pillow-pregen-disk":
+        raise ValueError(f"Unexpected engine or worker count in {folder}")
+    if raw["sha256"] != digest(ASSETS / (name + ".jar")) or raw["java"] != java:
+        raise ValueError(f"Build or JVM settings changed in {folder}")
+    result = verify_pair.read_pass(folder, radius, reverse, classpath)
+    if result["seed"] != str(SEED):
+        raise ValueError(f"Unexpected seed in {folder}")
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prefix", default="speed")
+    parser.add_argument("--radius", type=int, default=24)
+    parser.add_argument("--classpath", required=True, help="VerifyPregen classes and Spigot classpath")
+    parser.add_argument("--verify-only", action="store_true")
+    args = parser.parse_args()
+    if args.radius < 1:
+        parser.error("Radius must be positive")
+    passes = {profile: [] for profile in PROFILES}
+    for reverse in [False, True]:
+        for profile in (reversed(PROFILES) if reverse else PROFILES):
+            folder = Path(f"{args.prefix}-{profile}-" + ("reverse" if reverse else "forward"))
+            print(folder, flush=True)
+            if not args.verify_only:
+                trial(folder, profile, reverse, args.radius)
+            passes[profile].append(read_trial(folder, profile, reverse, args.radius, args.classpath))
+    summary = {name: verify_pair.combine(*pair) for name, pair in passes.items()}
+    for profile, (name, java) in PROFILES.items():
+        summary[profile].update(java=java, sha256=digest(ASSETS / (name + ".jar")))
+    Path(args.prefix + ".json").write_text(json.dumps(summary, indent=2) + "\n")
+    for name, result in summary.items():
+        print(name, result["all"])
