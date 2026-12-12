@@ -6,6 +6,7 @@ import { audit } from './tests/coverage.mjs';
 import { units } from './tests/unit.mjs';
 import { integration } from './tests/integration.mjs';
 import { flight } from './tests/flight.mjs';
+import { tracking } from './tests/tracking.mjs';
 
 const cases = new Map();
 function add(group, name, action) {
@@ -14,6 +15,8 @@ function add(group, name, action) {
 }
 units(add);
 integration(add);
+add('flight', 'Tracking', cwd => tracking(cwd, candidate));
+add('parity', 'StockTracking', cwd => tracking(cwd, stock));
 add('flight', 'NormalFlight', cwd => flight(cwd, 10, 0.75, 8, 1));
 add('flight', 'SlowClient', cwd => flight(cwd, 8, 4, 2));
 add('flight', 'FastFlight', cwd => flight(cwd, 32, 14, 24));

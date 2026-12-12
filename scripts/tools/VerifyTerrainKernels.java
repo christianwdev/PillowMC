@@ -23,6 +23,40 @@ public final class VerifyTerrainKernels {
         }
     }
 
+    private static void verifySlices() {
+        var noise = new PerlinNoise(RandomSource.create(613));
+        double[] xs = new double[4096], zs = new double[xs.length];
+        float[] expected = new float[xs.length];
+        var random = new Random(882);
+        for (int i = 0; i < xs.length; i++) {
+            xs[i] = random.nextDouble(-3.0E7, 3.0E7);
+            zs[i] = random.nextDouble(-3.0E7, 3.0E7);
+            // Bypass the zero fast path. This delta rounds away at the nonzero noise offset.
+            expected[i] = noise.get(xs[i], Double.MIN_VALUE, zs[i]);
+        }
+        var gate = new java.util.concurrent.CyclicBarrier(8);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int t = 0; t < 8; t++) {
+                boolean batch = t % 2 == 0;
+                tasks.add(pool.submit(() -> {
+                    float[] output = new float[xs.length];
+                    gate.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    if (batch) noise.addShiftedAtY0(xs, zs, output, xs.length, 1.0, 1.0F);
+                    for (int i = 0; i < xs.length; i++) {
+                        float value = batch ? output[i] : noise.getAtY0(xs[i], zs[i]);
+                        if (Float.floatToRawIntBits(value) != Float.floatToRawIntBits(expected[i]))
+                            throw new AssertionError("Y=0 mismatch at " + i);
+                    }
+                    return null;
+                }));
+            }
+            for (var task : tasks) task.get();
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private static void verify() {
         Random rng = new Random(53);
         int[] ranks = new int[12];
@@ -38,6 +72,7 @@ public final class VerifyTerrainKernels {
                 for (int j = start; j < start + 2; ++j) ranks[15 - (sorted[j] & 15)] = Integer.MAX_VALUE;
             }
         }
+        verifySlices();
         int samples = 0;
         var noise = new PerlinNoise(RandomSource.create(1923));
         for (double scale : new double[]{0.001, 0.03125, 0.07, 0.125, 0.25, 0.7}) {

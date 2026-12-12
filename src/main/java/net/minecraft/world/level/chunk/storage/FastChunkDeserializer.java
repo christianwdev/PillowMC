@@ -54,7 +54,7 @@ final class FastChunkDeserializer {
 
     static DataLayer readSkyLight(byte[] bytes) {
         // Never collapse an explicit all-zero array. Empty layers have a different packet mask.
-        return Arrays.equals(bytes, FULL_SKY) ? new DataLayer(15) : new DataLayer(bytes);
+        return Arrays.equals(bytes, FULL_SKY) ? new DataLayer(15) : DataLayer.fromStorage(bytes);
     }
 
     private static Map<String, Block> getBlockLookup() {

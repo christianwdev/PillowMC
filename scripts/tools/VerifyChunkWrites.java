@@ -33,6 +33,7 @@ public final class VerifyChunkWrites {
             if ((ChunkDeflater.create(6) != null) != expectNative) throw new AssertionError("Unexpected compressor");
             if (expectNative) checkNativeBounds();
             checkSkyLight();
+            checkStoredLight();
             int count = checkTicks(BuiltInRegistries.BLOCK) + checkTicks(BuiltInRegistries.FLUID);
             Random rng = new Random(183);
             for (int size : new int[]{0, 1, 16384, 65536, 131072, 262144}) {
@@ -78,6 +79,47 @@ public final class VerifyChunkWrites {
                 compressor.compress(arena.allocate(128), 128, arena.allocate(128));
                 throw new AssertionError("Accepted released compressor");
             } catch (IllegalStateException expected) {}
+        }
+    }
+
+    private static void checkStoredLight() throws Exception {
+        var field = DataLayer.class.getDeclaredField("data");
+        field.setAccessible(true);
+        var random = new java.util.Random(81389);
+        for (int trial = 0; trial < 512; trial++) {
+            byte[] raw = new byte[DataLayer.SIZE];
+            random.nextBytes(raw);
+            int start = random.nextInt(raw.length), end = random.nextInt(start, raw.length + 1);
+            if (trial == 0) start = end = 0;
+            if (trial == 1) { start = 0; end = raw.length; }
+            Arrays.fill(raw, 0, start, (byte) random.nextInt());
+            Arrays.fill(raw, end, raw.length, trial == 0 ? 0 : (byte) random.nextInt());
+            DataLayer layer = DataLayer.fromStorage(raw.clone());
+            if (layer.isEmpty() || layer.isDefinitelyHomogenous() || layer.isDefinitelyFilledWith(0))
+                throw new AssertionError("explicit layer must use data mask");
+            int stored = ((byte[]) field.get(layer)).length;
+            if (end - start <= 1024 && stored > 1024) throw new AssertionError("untrimmed light");
+            for (int i = 0; i < 4096; i++) {
+                int expected = raw[i >> 1] >> (4 * (i & 1)) & 15;
+                if (layer.get(i & 15, i >>> 8, i >>> 4 & 15) != expected) throw new AssertionError("light " + i);
+            }
+            byte[] packet = layer.copyData();
+            var snapshot = layer.copy();
+            if (!Arrays.equals(raw, packet) || !Arrays.equals(raw, snapshot.getData())
+                    || ((byte[]) field.get(layer)).length != stored) throw new AssertionError("destructive snapshot");
+            packet[0]++;
+            snapshot.getData()[1]++;
+            if (!Arrays.equals(raw, layer.copyData())) throw new AssertionError("aliased light");
+            if (trial % 3 == 0) {
+                layer.fill(7);
+                if (!layer.isDefinitelyFilledWith(7) || layer.get(0, 1, 2) != 7) throw new AssertionError("fill");
+            } else {
+                layer.set(1, 0, 0, 5);
+                raw[0] = (byte) ((raw[0] & 15) | 80);
+                if (!Arrays.equals(raw, layer.getData())) throw new AssertionError("edit after load");
+                layer.getData()[0] = 9;
+                if (layer.get(0, 0, 0) != 9) throw new AssertionError("writable array");
+            }
         }
     }
 

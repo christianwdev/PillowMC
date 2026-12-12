@@ -66,7 +66,7 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
   appendFileSync(path, JSON.stringify([cmd, ...args]) + '\n');
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, ...env } });
-    let failure, output = '';
+    let failure, killTimer, output = '';
     function fail(error) {
       if (failure) return;
       failure = error;
@@ -75,7 +75,12 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
         const stop = spawn('taskkill.exe', ['/T','/F','/PID',String(child.pid)], {windowsHide:true,stdio:'ignore'});
         stop.on('error', () => child.kill());
         stop.on('exit', code => { if (code) child.kill(); });
-      } else child.kill();
+      } else {
+        child.kill();
+        // Plugin shutdown hooks can stall once a client fails. Do not leave an
+        // isolated test server running forever after the first error.
+        if (!windows && child.pid) killTimer = setTimeout(() => child.kill('SIGKILL'), 5000);
+      }
     }
     const timer = setTimeout(() => fail(new Error('Timed out after ' + seconds + 's')), seconds * 1000);
     child.on('error', fail);
@@ -99,6 +104,7 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
     }
     child.on('close', code => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       close?.();
       if (failure || code !== 0) {
         reject(new Error((failure?.stack || 'Exit ' + code) + '\n' + path + '\n' + output.slice(-1200)));

@@ -44,6 +44,13 @@ test('a Bukkit task exception cannot disappear behind a normal shutdown', async 
   await assert.rejects(child("console.log('Task #43 generated an exception')"), /generated an exception/);
 });
 
+test('failed server cannot hang the runner by ignoring termination', {timeout:15000}, async () => {
+  const source = "process.on('SIGTERM',()=>{});setTimeout(()=>process.exit(1),10000);console.log('AssertionError: stuck')";
+  const started = Date.now();
+  await assert.rejects(child(source), /AssertionError: stuck/);
+  assert.ok(Date.now() - started < 9000);
+});
+
 test('a timeout and a nonzero process exit both fail', async () => {
   await assert.rejects(child('setInterval(() => {}, 500)', {seconds:0.25}), /Timed out/);
   await assert.rejects(child('process.exit(4)'), /Exit 4/);

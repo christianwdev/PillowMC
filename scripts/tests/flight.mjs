@@ -1,36 +1,10 @@
 import assert from 'node:assert/strict';
-import net from 'node:net';
-import { deflateSync, inflateSync } from 'node:zlib';
-import { once } from 'node:events';
+import { connectClient, loopbackPort, decode, varint } from './client.mjs';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { requireLine, server } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
 
-// Minecraft Java 26.3, protocol 777. Packet IDs come from GameProtocols and
-// ConfigurationProtocols. The loopback fixture supports negotiated zlib compression.
-function varint(n) {
-  const bytes = [];
-  do {
-    const value = n & 127;
-    n >>>= 7;
-    bytes.push(value | (n ? 128 : 0));
-  } while (n);
-  return Buffer.from(bytes);
-}
-
-function decode(bytes, offset = 0) {
-  let number = 0;
-  for (let shift = 0; shift < 35; shift += 7) {
-    if (offset === bytes.length) return []; // incomplete TCP frame
-    const b = bytes[offset++];
-    number |= (b & 127) << shift;
-    if (b < 128) return [number, offset];
-  }
-  throw new Error('Malformed VarInt');
-}
-
-const utf = value => Buffer.concat([varint(Buffer.byteLength(value)), Buffer.from(value)]);
 const key = (x, z) => x + ',' + z;
 
 export function inView(dx, dz, radius) {
@@ -52,25 +26,13 @@ export function view(x, z, radius) {
 
 export async function flight(cwd, radius, speed, quota, multiplier = 20, threshold = -1, flags = []) {
   await installPlugin(cwd, 'ChunkSender');
-  const portProbe = net.createServer().listen(0, '127.0.0.1');
-  await once(portProbe, 'listening');
-  const { port } = portProbe.address();
-  await new Promise(resolve => portProbe.close(resolve));
+  const port = await loopbackPort();
   const seen = new Set();
-  let socket, timer, fail, command, state = 'login', batch = null, batches = 0;
+  let socket, timer, fail, command, send, batch = null, batches = 0;
   let received = 0, forgotten = 0, tick = 0, stable = 0, moved = 0;
   let cx, cz, x, y, z, home, phase = 'spawn', turn = false, returned = false;
-  let buffer = Buffer.alloc(0);
   let canMove = false;
-  let compression = -1, compressedChunks = 0;
-
-  function send(id, ...payload) {
-    let body = Buffer.concat([varint(id), ...payload]);
-    if (compression >= 0) body = body.length < compression
-      ? Buffer.concat([varint(0), body])
-      : Buffer.concat([varint(body.length), deflateSync(body)]);
-    socket.write(Buffer.concat([varint(body.length), body]));
-  }
+  let compressedChunks = 0;
 
   function move() {
     // Collapse catch-up ticks. Never queue seconds of movement in a stalled server tick.
@@ -119,28 +81,9 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
     command('stop');
   }
 
-  function packet(id, p) {
-    if (state === 'login') {
-      if (id === 3) {
-        assert.equal(compression, -1, 'Repeated Set Compression');
-        const [value, end] = decode(p);
-        assert.equal(end, p.length);
-        assert.ok(value >= 0);
-        assert.equal(value, threshold);
-        compression = value;
-        return;
-      }
-      assert.equal(compression, threshold, 'Missing compression negotiation');
-      assert.equal(id, 2, 'Login failed ' + p.toString().slice(0,100));
-      send(3);
-      state = 'config';
-      send(0, utf('en_us'), Buffer.from([radius,0,1,127,1,0,1,0]));
-    } else if (state === 'config') {
-      if (id === 15) send(7, varint(0)); // request full registry data
-      if (id === 4) send(4,p);
-      if (id === 3) { send(3); state = 'play'; }
-      if (id === 2) throw new Error('Configuration disconnected');
-    } else if (id === 73) {
+  function packet(id, p, compressed) {
+    if (compressed && id === 46) compressedChunks++;
+    if (id === 73) {
       const [tp, i] = decode(p);
       x = p.readDoubleBE(i);
       y = p.readDoubleBE(i + 8);
@@ -194,50 +137,6 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
     else if (id === 32) throw new Error('Disconnected ' + p.toString().slice(0,150));
   }
 
-  function connect() {
-    socket = net.connect(port, '127.0.0.1', () => {
-      send(0, varint(777), utf('localhost'), Buffer.from([port >> 8,port & 255,2]));
-      send(0, utf('FlyProbe'), Buffer.alloc(16,1));
-    });
-    socket.on('error', fail);
-    socket.on('close', () => {
-      if (phase !== 'done') fail(new Error('Connection closed during ' + phase));
-    });
-    socket.on('data', data => {
-      try {
-        buffer = Buffer.concat([buffer, data]);
-        while (phase !== 'done') {
-          const [length, i] = decode(buffer);
-          if (!i) return;
-          assert.ok(length > 0 && length <= 2097151, 'Invalid packet length');
-          if (buffer.length < i + length) return;
-          let body = buffer.subarray(i, i + length);
-          buffer = buffer.subarray(i + length);
-          let compressed = false;
-          if (compression >= 0) {
-            const [size, offset] = decode(body);
-            assert.ok(offset && size >= 0 && size <= 8388608);
-            body = body.subarray(offset);
-            if (size === 0) {
-              assert.ok(body.length < compression, 'Missing packet compression');
-            } else {
-              assert.ok(size >= compression, 'Compressed below threshold');
-              const {buffer: inflated, engine} = inflateSync(body, {info:true, maxOutputLength:size});
-              assert.equal(engine.bytesWritten, body.length, 'Trailing zlib bytes');
-              assert.equal(inflated.length, size);
-              body = inflated;
-              compressed = true;
-            }
-          }
-          const [id, start] = decode(body);
-          assert.ok(start, 'Missing packet ID');
-          if (compressed && state === 'play' && id === 46) compressedChunks++;
-          packet(id,body.subarray(start));
-        }
-      } catch (e) { fail(e); }
-    });
-  }
-
   const output = await server(cwd, {
     flags:['-Dprobe.flight=true', '-Dprobe.multiplier=' + multiplier, ...flags], properties:{'server-port':port, 'gamemode':'spectator',
       'network-compression-threshold':threshold,
@@ -246,7 +145,8 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
       if (text.includes('Done (') && !socket) {
         fail = reject;
         command = sendCommand;
-        connect();
+        ({socket, send} = connectClient({port, name:'FlyProbe', index:0, radius, threshold, fail,
+          done:() => phase === 'done', play:packet}));
       }
     },
     close() { clearInterval(timer); socket?.destroy(); }

@@ -1,0 +1,49 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 24b42220e..f10d0652a 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -156,6 +156,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     private static final CraftPersistentDataTypeRegistry DATA_TYPE_REGISTRY = new CraftPersistentDataTypeRegistry();
+
+     private final ServerLevel world;
++    private ArrayList<net.minecraft.world.entity.Entity> nearbyScratch;
+     private WorldBorder worldBorder;
+     private Environment environment;
+     private final CraftServer server = (CraftServer) Bukkit.getServer();
+@@ -911,17 +912,27 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         Preconditions.checkArgument(boundingBox != null, "BoundingBox cannot be null");
+
+         AABB bb = new AABB(boundingBox.getMinX(), boundingBox.getMinY(), boundingBox.getMinZ(), boundingBox.getMaxX(), boundingBox.getMaxY(), boundingBox.getMaxZ());
+-        List<net.minecraft.world.entity.Entity> entityList = getHandle().getEntities((net.minecraft.world.entity.Entity) null, bb, Predicates.alwaysTrue());
+-        List<Entity> bukkitEntityList = new ArrayList<org.bukkit.entity.Entity>(entityList.size());
+-
+-        for (net.minecraft.world.entity.Entity entity : entityList) {
+-            Entity bukkitEntity = entity.getBukkitEntity();
+-            if (filter == null || filter.test(bukkitEntity)) {
+-                bukkitEntityList.add(bukkitEntity);
++        // Only the server thread uses this scratch list. Hand it out exclusively
++        // so a nested query in a plugin predicate cannot overwrite the snapshot.
++        boolean primary = Bukkit.isPrimaryThread();
++        ArrayList<net.minecraft.world.entity.Entity> entities = primary ? nearbyScratch : null;
++        if (primary) nearbyScratch = null;
++        if (entities == null) entities = new ArrayList<>();
++        try {
++            getHandle().collectEntities(null, bb, Predicates.alwaysTrue(), entities);
++            List<Entity> result = new ArrayList<>(entities.size());
++            for (int i = 0; i < entities.size(); i++) {
++                Entity entity = entities.get(i).getBukkitEntity();
++                if (filter == null || filter.test(entity)) result.add(entity);
++            }
++            return result;
++        } finally {
++            // Do not retain entities or keep oversized buffers after a broad scan.
++            if (primary && entities.size() <= 2048) {
++                entities.clear();
++                nearbyScratch = entities;
+             }
+         }
+-
+-        return bukkitEntityList;
+     }
+
+     @Override

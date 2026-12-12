@@ -1,0 +1,90 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
+index 2d6cda8..f25e184 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
++++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
+@@ -13,6 +13,25 @@ public class DataLayer {
+     private static final int NIBBLE_SIZE = 4;
+     protected byte @Nullable [] data;
+     private int defaultValue;
++    // Only used for short arrays decoded from disk. Explicit layers stay explicit
++    // even if every byte is zero (the packet mask distinguishes them).
++    private short start;
++    private byte prefix;
++    private byte suffix;
++
++    public static DataLayer fromStorage(byte[] bytes) {
++        DataLayer layer = new DataLayer(bytes); // also validates the input length
++        int lo = 1, hi = SIZE;
++        while (lo < SIZE && bytes[lo] == bytes[0]) ++lo;
++        while (hi > lo && bytes[hi - 1] == bytes[SIZE - 1]) --hi;
++        if (hi - lo <= SIZE - 256) {
++            layer.start = (short) lo;
++            layer.prefix = bytes[0];
++            layer.suffix = bytes[SIZE - 1];
++            layer.data = Arrays.copyOfRange(bytes, lo, hi);
++        }
++        return layer;
++    }
+
+     public DataLayer() {
+         this(0);
+@@ -43,14 +62,17 @@ public class DataLayer {
+     }
+
+     private int get(int index) {
+-        if (this.data == null) {
+-            return this.defaultValue;
++        byte[] bytes = this.data;
++        if (bytes == null) return this.defaultValue;
++        int offset = getByteIndex(index);
++        int value;
++        if (bytes.length == SIZE) {
++            value = bytes[offset];
+         } else {
+-            int j = getByteIndex(index);
+-            int k = getNibbleIndex(index);
+-
+-            return this.data[j] >> 4 * k & 15;
++            offset -= this.start;
++            value = offset < 0 ? this.prefix : offset >= bytes.length ? this.suffix : bytes[offset];
+         }
++        return value >> (4 * getNibbleIndex(index)) & 15;
+     }
+
+     private void set(int index, int val) {
+@@ -86,19 +108,28 @@ public class DataLayer {
+         return b0;
+     }
+
+-    public byte[] getData() {
+-        if (this.data == null) {
+-            this.data = new byte[2048];
+-            if (this.defaultValue != 0) {
+-                Arrays.fill(this.data, packFilled(this.defaultValue));
+-            }
++    // Packet encoding and save snapshots must never expand shared lighting.
++    public byte[] copyData() {
++        byte[] bytes = this.data;
++        if (bytes != null && bytes.length == SIZE) return bytes.clone();
++        byte[] result = new byte[SIZE];
++        if (bytes == null) {
++            if (this.defaultValue != 0) Arrays.fill(result, packFilled(this.defaultValue));
++        } else {
++            if (this.prefix != 0) Arrays.fill(result, 0, this.start, this.prefix);
++            System.arraycopy(bytes, 0, result, this.start, bytes.length);
++            if (this.suffix != 0) Arrays.fill(result, this.start + bytes.length, SIZE, this.suffix);
+         }
++        return result;
++    }
+
++    public byte[] getData() {
++        if (this.data == null || this.data.length != SIZE) this.data = this.copyData();
+         return this.data;
+     }
+
+     public DataLayer copy() {
+-        return this.data == null ? new DataLayer(this.defaultValue) : new DataLayer((byte[]) this.data.clone());
++        return this.data == null ? new DataLayer(this.defaultValue) : new DataLayer(this.copyData());
+     }
+
+     public String toString() {
