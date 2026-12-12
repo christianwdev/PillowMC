@@ -92,7 +92,9 @@ def verify(log, phase):
                 warnings=[s.split("WARN]: ", 1)[-1] for s in log.splitlines() if "/WARN]:" in s])
 
 
-def run(folder, binary, probe, plugins, eula, profile):
+def run(folder, binary, probe, plugins, eula, profile, *, launch=None):
+    if launch is None:
+        launch = ["-jar", binary, "--nogui"]
     dest = folder / "plugins"
     dest.mkdir(parents=True)
     for plugin in [probe, *plugins]:
@@ -108,8 +110,8 @@ def run(folder, binary, probe, plugins, eula, profile):
         env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "TEMP", "TMP", "LANG") if k in os.environ}
         env["HOME"] = str(folder)
         with report.open("x") as stream:
-            subprocess.run(["java", *FLAGS, *record, f"-Duser.home={folder}", f"-Dprobe.phase={phase}",
-                            "-jar", binary, "--nogui"], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+            subprocess.run(["java", *FLAGS, *record, f"-Duser.home={folder}", f"-Dprobe.phase={phase}", *launch],
+                           cwd=folder, env=env, stdin=subprocess.DEVNULL,
                            stdout=stream, stderr=subprocess.STDOUT, timeout=180, check=True)
         results[phase] = verify(report.read_text(errors="replace"), phase)
         if profile and not (folder / (phase + ".jfr")).stat().st_size:

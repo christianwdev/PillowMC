@@ -105,7 +105,7 @@ class PregenTests(unittest.TestCase):
         self.assertIsNone(result["compiler_cpu_s"])
         self.assertIsNone(result["compiler_cpu_pct"])
 
-    def simulate(self, pillow, centers, output, warmup=0, *, chunky=False, checks=None):
+    def simulate(self, pillow, centers, output, warmup=0, *, chunky=False, checks=None, observe=None):
         proc = Mock(pid=100)
         proc.stdout = io.StringIO("Done (1s)\n" + output)
         proc.stdin = io.StringIO()
@@ -120,7 +120,16 @@ class PregenTests(unittest.TestCase):
             self.verify = verify
             verify.side_effect = checks
             return run.run_pregen_process([], "test", pillow=pillow, warmup=warmup,
-                                          radius=16, centers=centers, snapshot=False, chunky=chunky)
+                                          radius=16, centers=centers, snapshot=False, chunky=chunky, observe=observe)
+
+    def test_phase_samples_exclude_startup_and_warmup_from_throughput(self):
+        samples = []
+        response = "[PillowMC] Pregen world done: 9 chunks\nSaved the game\n"
+        result = self.simulate(True, [1_000_000], response * 2, warmup=16,
+                               observe=lambda *args: samples.append(args))
+        self.assertEqual(samples, [("ready", 100, 2), ("warmup", 100, 3), ("area1", 100, 5)])
+        self.assertEqual(result["wall_s"], 5)
+        self.assertEqual(result["cps"], 1.8)
 
     def test_chunky_retries_stale_save_without_restarting_timer(self):
         done = "[Chunky] Task finished for minecraft:overworld. Processed: 4,225 chunks (100.00%)\n"

@@ -30,7 +30,7 @@ Copy `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap
 java -Xms2G -Xmx6G -jar pillow.jar --nogui
 ```
 
-Adjust the heap to fit your host. Leave room for the rest of the JVM and the operating system. See [server settings](benchmarks/README.md#server-settings) for the Vector API and native compression, or [Linux memory profiles](benchmarks/memory/README.md) for smaller hosts.
+Adjust the heap to fit your host. Leave room for the rest of the JVM and the operating system. See [server settings](benchmarks/README.md#server-settings) for the Vector API and native compression, [Linux memory profiles](benchmarks/memory/README.md) for smaller hosts, or [Java 25 AOT caching](benchmarks/memory/aot.md) for faster restarts.
 
 ## Pregenerate a world
 

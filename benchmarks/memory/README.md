@@ -1,5 +1,7 @@
 # Memory use on Minecraft 26.3
 
+For startup time, compiler CPU and the cost of keeping a Java 25 cache, see the [AOT experiment](aot.md).
+
 [Measurements, binary hashes and environment](../results/memory_ryzen_9900x.json) · [Repeated loading and JVM tuning](experiments.md) · [Benchmark index](../README.md)
 
 The standard experiment used three fresh starts per server on an AMD Ryzen 9 9900X, Ubuntu 24.04.2, with all 24 logical CPUs. Each process opened a fresh copy of the same saved Vanilla Overworld. No players, plugins, forced garbage collection or heap pretouch. The servers ran one at a time.

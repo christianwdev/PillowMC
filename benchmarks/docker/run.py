@@ -245,7 +245,8 @@ def summarize_windows(windows: list[dict]) -> dict:
 
 
 def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: int,
-                       radius: int, centers: list[int], snapshot: bool, chunky: bool = False) -> dict:
+                       radius: int, centers: list[int], snapshot: bool, chunky: bool = False,
+                       observe=None) -> dict:
     """Time the server command through save acknowledgement on every engine."""
     java = pillow or chunky
     ready = re.compile(r"Done \(" if java else r"Done \(|Listening on|Server ready|ready for")
@@ -258,6 +259,8 @@ def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: in
     tail = deque(maxlen=40)
     windows = []
 
+    if observe:
+        launch = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     assert proc.stdin is not None and proc.stdout is not None
@@ -288,8 +291,14 @@ def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: in
     shutdown_error = None
     try:
         expect(ready)
+        if observe:
+            observe("ready", proc.pid, time.monotonic() - launch)
         if warmup:
+            if observe:
+                warm_start = time.monotonic()
             generate(0, warmup)
+            if observe:
+                observe("warmup", proc.pid, time.monotonic() - warm_start)
         for center in centers:
             jit_before = compiler_ticks(proc.pid) if java else {}
             cpu_before = read_proc_cpu_sec(proc.pid)
@@ -319,6 +328,8 @@ def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: in
                 ticks = sum(max(0, jit_after[t] - jit_before[t]) for t in common)
                 window["compiler_cpu_s"] = ticks / CLK_TCK if common else None
             windows.append(window)
+            if observe:
+                observe(f"area{len(windows)}", proc.pid, wall)
             if len(centers) > 1:
                 print(f"Verified window {len(windows)}/{len(centers)} at {center},{center}: "
                       f"{chunks} FULL, {chunks / wall:.2f} chunks/s", flush=True)

@@ -117,6 +117,8 @@ The fresh lighting comparison schedules each newly exposed neighbor through `FEA
 
 For hybrid generation, the driver repeats stock when the first hashes differ. It then replays the recorded decoration orders on both servers. Review uncontrolled differences separately from a failure to match a fixed order.
 
+Add `-TestAot` to run the same suites against a trained [Java 25 cache](../benchmarks/memory/aot.md). The driver trains only the candidate on seed 42, checks both terrain seeds without the Vector API and requires HotSpot to confirm linked classes on each candidate start. Stock Spigot runs without the application cache. Use a new workspace to keep the archive and results separate.
+
 ## External compatibility checks
 
 The [pinned plugin suite](../benchmarks/plugins/README.md) downloads ten verified releases, exercises seven plugins across a restart and records paired generation tests. Use it when changing server lifecycle, registry, plugin, lighting or persistence code. Run the [packet benchmark](../benchmarks/packets/README.md) separately from profiling. The regression suite also checks light snapshots under concurrent publication, VarInt byte boundaries, section buffer ownership and vertical material thresholds.

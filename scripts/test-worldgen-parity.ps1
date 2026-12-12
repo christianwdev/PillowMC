@@ -6,7 +6,8 @@ param(
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Label = 'parity',
     [string]$Workspace = (Join-Path $PSScriptRoot '..\benchmarks'),
     [string]$PluginJar,
-    [int]$HeapGB = 4
+    [int]$HeapGB = 4,
+    [switch]$TestAot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,16 @@ $settings = @{ Workspace = $Workspace; PluginJar = $PluginJar; HeapGB = $HeapGB 
 $runner = Join-Path $PSScriptRoot 'run-worldgen-bench.ps1'
 
 . (Join-Path $PSScriptRoot 'tests/parity-report.ps1')
+
+if ($TestAot) {
+    # Use a fresh cache. HotSpot can exit successfully even when the assembly JVM fails.
+    $archive = Join-Path (Resolve-Path -LiteralPath $Workspace).Path "$Label-$(New-Guid).aot"
+    & $runner @settings -Label "${Label}_train" -ServerJar $ServerJar -Mode terrain-parity -Radius 2 `
+        -Seed 42 -Threads 1 -Runs 1 -ExtraJvmArgs @("-XX:AOTCacheOutput=$archive") | Out-Host
+    if (!(Test-Path -LiteralPath $archive -PathType Leaf) -or !(Get-Item -LiteralPath $archive).Length) {
+        throw "Training failed to produce an AOT cache in $Workspace"
+    }
+}
 
 function Get-BulkResult([string]$Path) {
     Assert-Report 'plugin-compat' $Path
@@ -52,8 +63,18 @@ function Invoke-ParityPair([string]$Mode, [string]$Case, [string[]]$Options, [in
     foreach ($side in 'stock','pillow') {
         $tag = "${Label}_${Case}_$side"
         $jar = if ($side -eq 'stock') { $StockJar } else { $ServerJar }
-        $workers = if ($side -eq 'stock' -or $Case -in 'fresh','sequential','scalar') { 1 } else { 0 }
-        & $runner @settings -Label $tag -ServerJar $jar -Mode $Mode -Radius $Radius -Seed $WorldSeed -Threads $workers -Runs 1 -ExtraJvmArgs $Options | Out-Host
+        $workers = if ($side -eq 'stock' -or $Case -in 'fresh','sequential','scalar','aot_alt') { 1 } else { 0 }
+        $flags = $Options
+        if ($TestAot -and $side -eq 'pillow') {
+            $flags = $Options + @('-XX:AOTMode=on', "-XX:AOTCache=$archive", '-Xlog:aot=info:file=aot.log')
+        }
+        & $runner @settings -Label $tag -ServerJar $jar -Mode $Mode -Radius $Radius -Seed $WorldSeed -Threads $workers -Runs 1 -ExtraJvmArgs $flags | Out-Host
+        if ($TestAot -and $side -eq 'pillow') {
+            $log = Join-Path $Workspace "run_wg_$tag/aot.log"
+            if (!(Select-String -LiteralPath $log -SimpleMatch 'Using AOT-linked classes: true' -Quiet)) {
+                throw "HotSpot did not use linked classes for $tag"
+            }
+        }
         $paths[$side] = Join-Path $results "${prefix}_$tag.txt"
         Assert-Report $Mode $paths[$side] $Radius
     }
@@ -90,8 +111,13 @@ function Invoke-ParityPair([string]$Mode, [string]$Case, [string[]]$Options, [in
 }
 
 if ($Suite -in 'all','terrain') {
-    $null = Invoke-ParityPair 'terrain-parity' 'vector' @('--add-modules=jdk.incubator.vector') 10
-    $null = Invoke-ParityPair 'terrain-parity' 'scalar' @() 10 '-4242424242424242'
+    if ($TestAot) {
+        $null = Invoke-ParityPair 'terrain-parity' 'aot' @() 10
+        $null = Invoke-ParityPair 'terrain-parity' 'aot_alt' @() 10 '-4242424242424242'
+    } else {
+        $null = Invoke-ParityPair 'terrain-parity' 'vector' @('--add-modules=jdk.incubator.vector') 10
+        $null = Invoke-ParityPair 'terrain-parity' 'scalar' @() 10 '-4242424242424242'
+    }
 }
 if ($Suite -in 'all','lighting') {
     # A single worker can still decorate the nine neighbors of a FULL request in
