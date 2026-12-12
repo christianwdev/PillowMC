@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-index 2d6cda8..f25e184 100644
+index 2d6cda8..49a264b 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-@@ -13,6 +13,25 @@ public class DataLayer {
+@@ -13,6 +13,69 @@ public class DataLayer {
      private static final int NIBBLE_SIZE = 4;
      protected byte @Nullable [] data;
      private int defaultValue;
@@ -12,12 +12,31 @@ index 2d6cda8..f25e184 100644
 +    private byte prefix;
 +    private byte suffix;
 +
++    // A negative start denotes a byte index per 16-nibble row followed by
++    // the distinct eight-byte rows. Only immutable, disk-loaded layers use it.
++    private static final short INDEXED = -1;
++    private static final int ROWS = SIZE / 8;
++    private static final java.lang.invoke.VarHandle WORD = java.lang.invoke.MethodHandles
++            .byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.nativeOrder());
++    private static final ThreadLocal<int[]> ROW_SCRATCH = ThreadLocal.withInitial(() -> new int[1024]);
++
 +    public static DataLayer fromStorage(byte[] bytes) {
 +        DataLayer layer = new DataLayer(bytes); // also validates the input length
 +        int lo = 1, hi = SIZE;
 +        while (lo < SIZE && bytes[lo] == bytes[0]) ++lo;
 +        while (hi > lo && bytes[hi - 1] == bytes[SIZE - 1]) --hi;
-+        if (hi - lo <= SIZE - 256) {
++        // Use a dictionary only if it saves at least 256 bytes over trimming.
++        int trimmedSize = hi - lo <= SIZE - 256 ? hi - lo : SIZE;
++        int limit = (trimmedSize - ROWS - 256) / 8;
++        if (limit > 0) {
++            byte[] indexed = indexRows(bytes, limit);
++            if (indexed != null) {
++                layer.start = INDEXED;
++                layer.data = indexed;
++                return layer;
++            }
++        }
++        if (trimmedSize < SIZE) {
 +            layer.start = (short) lo;
 +            layer.prefix = bytes[0];
 +            layer.suffix = bytes[SIZE - 1];
@@ -25,10 +44,35 @@ index 2d6cda8..f25e184 100644
 +        }
 +        return layer;
 +    }
++
++    private static byte @Nullable [] indexRows(byte[] bytes, int limit) {
++        // First half maps a hash slot to a source row. The rest records each
++        // row's ID and the first source row of each ID. No retained input arrays.
++        int[] table = ROW_SCRATCH.get();
++        Arrays.fill(table, 0, 512, -1);
++        int size = 0;
++        for (int row = 0; row < ROWS; row++) {
++            long value = (long) WORD.get(bytes, row * 8);
++            int slot = (int) (it.unimi.dsi.fastutil.HashCommon.mix(value) >>> 55);
++            while (table[slot] >= 0 && (long) WORD.get(bytes, table[slot] * 8) != value) slot = (slot + 1) & 511;
++            if (table[slot] < 0) {
++                if (size == limit) return null;
++                table[slot] = row;
++                table[768 + size] = row;
++                table[512 + row] = size++;
++            } else {
++                table[512 + row] = table[512 + table[slot]];
++            }
++        }
++        byte[] result = new byte[ROWS + size * 8];
++        for (int i = 0; i < ROWS; i++) result[i] = (byte) table[512 + i];
++        for (int i = 0; i < size; i++) WORD.set(result, ROWS + i * 8, (long) WORD.get(bytes, table[768 + i] * 8));
++        return result;
++    }
 
      public DataLayer() {
          this(0);
-@@ -43,14 +62,17 @@ public class DataLayer {
+@@ -43,14 +106,19 @@ public class DataLayer {
      }
 
      private int get(int index) {
@@ -40,6 +84,8 @@ index 2d6cda8..f25e184 100644
 +        int value;
 +        if (bytes.length == SIZE) {
 +            value = bytes[offset];
++        } else if (this.start == INDEXED) {
++            value = bytes[ROWS + (bytes[offset >>> 3] & 255) * 8 + (offset & 7)];
          } else {
 -            int j = getByteIndex(index);
 -            int k = getNibbleIndex(index);
@@ -52,7 +98,7 @@ index 2d6cda8..f25e184 100644
      }
 
      private void set(int index, int val) {
-@@ -86,19 +108,28 @@ public class DataLayer {
+@@ -86,19 +154,42 @@ public class DataLayer {
          return b0;
      }
 
@@ -61,7 +107,6 @@ index 2d6cda8..f25e184 100644
 -            this.data = new byte[2048];
 -            if (this.defaultValue != 0) {
 -                Arrays.fill(this.data, packFilled(this.defaultValue));
--            }
 +    // Packet encoding and save snapshots must never expand shared lighting.
 +    public byte[] copyData() {
 +        byte[] bytes = this.data;
@@ -69,6 +114,10 @@ index 2d6cda8..f25e184 100644
 +        byte[] result = new byte[SIZE];
 +        if (bytes == null) {
 +            if (this.defaultValue != 0) Arrays.fill(result, packFilled(this.defaultValue));
++        } else if (this.start == INDEXED) {
++            for (int i = 0; i < ROWS; i++) {
++                WORD.set(result, i * 8, (long) WORD.get(bytes, ROWS + (bytes[i] & 255) * 8));
+             }
 +        } else {
 +            if (this.prefix != 0) Arrays.fill(result, 0, this.start, this.prefix);
 +            System.arraycopy(bytes, 0, result, this.start, bytes.length);
@@ -84,7 +133,17 @@ index 2d6cda8..f25e184 100644
 
      public DataLayer copy() {
 -        return this.data == null ? new DataLayer(this.defaultValue) : new DataLayer((byte[]) this.data.clone());
-+        return this.data == null ? new DataLayer(this.defaultValue) : new DataLayer(this.copyData());
++        byte[] bytes = this.data;
++        if (bytes == null) return new DataLayer(this.defaultValue);
++        if (bytes.length == SIZE) return new DataLayer(bytes.clone());
++        // Compact byte arrays never escape. Each copy expands independently
++        // before the first write or request for the public mutable array.
++        DataLayer copy = new DataLayer();
++        copy.start = this.start;
++        copy.prefix = this.prefix;
++        copy.suffix = this.suffix;
++        copy.data = bytes;
++        return copy;
      }
 
      public String toString() {

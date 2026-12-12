@@ -85,6 +85,31 @@ public final class VerifyChunkWrites {
     private static void checkStoredLight() throws Exception {
         var field = DataLayer.class.getDeclaredField("data");
         field.setAccessible(true);
+        // Nonuniform first and last rows defeat the simple prefix/suffix trim.
+        // Exercise negative bytes, unsigned row indices and the dense fallback.
+        for (int count : new int[]{1, 3, 127, 128, 129, 191, 192, 193, 255, 256}) {
+            byte[] raw = new byte[DataLayer.SIZE];
+            for (int row = 0; row < 256; row++) {
+                for (int j = 0; j < 8; j++) raw[row * 8 + j] = (byte) ((row % count) * 137 + j * 17);
+            }
+            DataLayer layer = DataLayer.fromStorage(raw.clone());
+            int stored = ((byte[]) field.get(layer)).length;
+            if (stored != (count <= 192 ? 256 + count * 8 : 2048)) throw new AssertionError("Light rows " + count);
+            var snapshot = layer.copy();
+            if (((byte[]) field.get(snapshot)).length != stored) throw new AssertionError("Expanded copy");
+            for (int i = 0; i < 4096; ++i) {
+                int expected = raw[i >>> 1] >>> ((i & 1) * 4) & 15;
+                if (snapshot.get(i & 15, i >>> 8, i >>> 4 & 15) != expected)
+                    throw new AssertionError("Light row " + count + "/" + i);
+            }
+            if (!Arrays.equals(raw, layer.copyData())) throw new AssertionError("Packet expansion");
+            layer.set(15, 15, 15, layer.get(15, 15, 15) ^ 15);
+            if (!Arrays.equals(raw, snapshot.getData())) throw new AssertionError("Snapshot alias");
+            snapshot.getData()[0]++;
+            if (layer.getData()[0] != raw[0]) throw new AssertionError("Reverse alias");
+            layer.fill(7);
+            if (!layer.isDefinitelyFilledWith(7)) throw new AssertionError("Dictionary survived fill");
+        }
         var random = new java.util.Random(81389);
         for (int trial = 0; trial < 512; trial++) {
             byte[] raw = new byte[DataLayer.SIZE];
