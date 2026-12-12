@@ -29,7 +29,24 @@ class RegressionEvidenceTests(unittest.TestCase):
                           results=[dict(name=name, status="passed") for name in ("Compile", "NormalFlight")])
             path = root / "report.json"
             path.write_text(json.dumps(report))
-            self.assertEqual(regressions.batch(root, None)["flight"]["NormalFlight"], state)
+            output = trace.with_name("output.log")
+            output.write_text("Saving worlds\n")
+            proof = trace.with_name("Pregen.log")
+            marker = "Verified 42 FULL chunks after flight\n"
+            for bad in ("", marker * 2, marker.replace("42", "41")):
+                proof.write_text(bad)
+                with self.assertRaisesRegex(ValueError, "saved view"):
+                    regressions.batch(root, None)
+            proof.write_text(marker)
+            output.write_text("Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler")
+            with self.assertRaisesRegex(ValueError, "Heap exhausted"):
+                regressions.batch(root, None)
+            output.write_text("Saving worlds\n")
+            self.assertEqual(regressions.batch(root, None)["flight"]["NormalFlight"], state | dict(saved=42))
+            trace.unlink()
+            with self.assertRaisesRegex(ValueError, "traces"):
+                regressions.batch(root, None)
+            trace.write_text(json.dumps(state))
             with self.assertRaisesRegex(ValueError, "profile"):
                 regressions.batch(root, {"name": "small-linux"})
             for changes in (dict(phase="back"), dict(missing=1), dict(extra=1), dict(loaded=41)):

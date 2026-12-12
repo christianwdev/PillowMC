@@ -85,6 +85,12 @@ test('a Bukkit task exception cannot disappear behind a normal shutdown', async 
   await assert.rejects(child("console.log('Task #43 generated an exception')"), /generated an exception/);
 });
 
+test('an exhausted heap during shutdown invalidates an otherwise successful flight', async () => {
+  const message = 'Exception: java.lang.OutOfMemoryError thrown from the UncaughtExceptionHandler in thread "IO-Worker-6"';
+  await assert.rejects(child(`console.log('Saving worlds');console.error(${JSON.stringify(message)})`), /OutOfMemoryError/);
+  await assert.rejects(child("console.log('java.lang.OutOfMemoryError: Java heap space')"), /Java heap space/);
+});
+
 test('failed server cannot hang the runner by ignoring termination', {timeout:15000}, async () => {
   const source = "process.on('SIGTERM',()=>{});setTimeout(()=>process.exit(1),10000);console.log('AssertionError: stuck')";
   const started = Date.now();

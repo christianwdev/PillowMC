@@ -94,7 +94,7 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
         const text = value.replace(/\x1b\[[0-9;]*m/g, '');
         appendFileSync(path, text + '\n');
         output += text + '\n';
-        if (/\/(ERROR|SEVERE|FATAL)\]|Exception in thread |AssertionError:|generated an exception|\[PillowMC\].* failed/i.test(text)) {
+        if (/\/(ERROR|SEVERE|FATAL)\]|Exception in thread |\bOutOfMemoryError\b|AssertionError:|generated an exception|\[PillowMC\].* failed/i.test(text)) {
           fail(new Error(text));
         }
         if (!failure && line) {

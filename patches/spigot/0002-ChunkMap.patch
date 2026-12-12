@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 1ddf32a20..ca09a3ea2 100644
+index 1ddf32a20..1bd95f238 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -3,7 +3,6 @@ package net.minecraft.server.level;
@@ -89,6 +89,15 @@ index 1ddf32a20..ca09a3ea2 100644
                  this.pendingUnloads.put(i, chunkholder);
                  this.modified = true;
                  this.scheduleUnload(i, chunkholder);
+@@ -536,7 +559,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         int j = 0;
+         LongIterator longiterator = this.chunksToEagerlySave.iterator();
+
+-        while (j < 20 && this.activeChunkWrites.get() < 128 && haveTime.getAsBoolean() && longiterator.hasNext()) {
++        while (j < 20 && this.activeChunkWrites.get() < MAX_ACTIVE_CHUNK_WRITES && haveTime.getAsBoolean() && longiterator.hasNext()) {
+             long k = longiterator.nextLong();
+             ChunkHolder chunkholder = (ChunkHolder) this.visibleChunkMap.get(k);
+             ChunkAccess chunkaccess = chunkholder != null ? chunkholder.getLatestChunk() : null;
 @@ -599,16 +622,19 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          if (!this.modified) {
              return false;
@@ -194,9 +203,16 @@ index 1ddf32a20..ca09a3ea2 100644
          this.level.getChunkSource().onChunkReadyToSend(chunkHolder);
          this.level.debugSynchronizers().registerChunk(chunk);
      }
-@@ -870,14 +920,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -869,15 +919,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     }
                  }
 
++                // Shutdown drains the entire unload queue without the usual per-tick write budget.
++                // Bound outstanding snapshots before copying another chunk. Individual write failures
++                // are reported below and must not prevent the next chunk from being saved.
++                if (this.activeChunkWrites.get() >= MAX_ACTIVE_CHUNK_WRITES && this.level.getServer().hasStopped()) {
++                    this.synchronize(false).handle((ignored, failure) -> null).join();
++                }
                  Profiler.get().incrementCounter("chunkSave");
 +                var completablefuture = SerializableChunkData.saveAsync(this.level, chunk, Util.backgroundExecutor());
                  this.activeChunkWrites.incrementAndGet();
@@ -211,7 +227,7 @@ index 1ddf32a20..ca09a3ea2 100644
                      if (throwable != null) {
                          this.level.getServer().reportChunkSaveFailure(throwable, this.storageInfo(), chunkpos);
                      }
-@@ -939,16 +984,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -939,16 +990,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
 
      private void markChunkPendingToSend(ServerPlayer player, ChunkPos pos) {
@@ -231,7 +247,7 @@ index 1ddf32a20..ca09a3ea2 100644
      }
 
      private static void dropChunk(ServerPlayer player, ChunkPos pos) {
-@@ -1369,10 +1407,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1369,10 +1413,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          while (objectiterator.hasNext()) {
              ChunkMap.TrackedEntity chunkmap_trackedentity = (ChunkMap.TrackedEntity) objectiterator.next();
              SectionPos sectionpos = chunkmap_trackedentity.lastSectionPos;
@@ -247,7 +263,7 @@ index 1ddf32a20..ca09a3ea2 100644
                  chunkmap_trackedentity.updatePlayers(list1);
                  Entity entity = chunkmap_trackedentity.entity;
 
-@@ -1385,7 +1426,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1385,7 +1432,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  chunkmap_trackedentity.lastSectionPos = sectionpos1;
              }
 
@@ -256,7 +272,7 @@ index 1ddf32a20..ca09a3ea2 100644
                  chunkmap_trackedentity.serverEntity.sendChanges();
              }
          }
-@@ -1542,7 +1583,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1542,7 +1589,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          public TrackedEntity(Entity entity, int range, UpdateInterval updateInterval, boolean trackDelta) {
              Objects.requireNonNull(ChunkMap.this);
              super();
@@ -266,7 +282,7 @@ index 1ddf32a20..ca09a3ea2 100644
              this.serverEntity = new ServerEntity(ChunkMap.this.level, entity, updateInterval, trackDelta, this, seenBy); // CraftBukkit
              this.entity = entity;
              this.range = range;
-@@ -1622,15 +1664,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1622,15 +1670,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          public void updatePlayer(ServerPlayer player) {
              org.spigotmc.AsyncCatcher.catchOp("player tracker update"); // Spigot
              if (player != this.entity) {
@@ -288,7 +304,7 @@ index 1ddf32a20..ca09a3ea2 100644
                      flag = false;
                  }
                  // CraftBukkit end
-@@ -1655,6 +1700,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1655,6 +1706,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          }
 
          private int getEffectiveRange() {
@@ -296,7 +312,7 @@ index 1ddf32a20..ca09a3ea2 100644
              int i = this.range;
 
              for (Entity entity : this.entity.getIndirectPassengers()) {
-@@ -1675,4 +1721,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1675,4 +1727,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
 
          }
      }

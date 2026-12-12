@@ -21,6 +21,10 @@ import net.minecraft.world.level.levelgen.Heightmap;
 /** Validate the benchmark's default zlib Anvil files independently of the running chunk cache. */
 public class VerifyPregen {
     public static void main(String[] args) throws IOException {
+        if (args.length == 3 && args[1].equals("--view")) {
+            verifyView(Path.of(args[0]), Path.of(args[2]));
+            return;
+        }
         boolean heights = args.length == 6 && args[5].equals("--heights");
         boolean portable = args.length == 6 && args[5].equals("--portable");
         if (args.length != 5 && !portable && !heights) {
@@ -41,6 +45,23 @@ public class VerifyPregen {
         } finally {
             if (heights) net.minecraft.util.Util.shutdownExecutors();
         }
+    }
+
+    // A stable client view can still be followed by a failed final save. Read the actual
+    // records after shutdown, before any server can regenerate a missing chunk.
+    private static void verifyView(Path region, Path positions) throws IOException {
+        var seen = new java.util.HashSet<String>();
+        for (String line : java.nio.file.Files.readAllLines(positions)) {
+            String[] pair = line.split(",", -1);
+            if (pair.length != 2 || !seen.add(line)) throw new IOException("Invalid view position " + line);
+            int x = Integer.parseInt(pair[0]), z = Integer.parseInt(pair[1]);
+            Path path = region.resolve("r." + (x >> 5) + "." + (z >> 5) + ".mca");
+            try (var file = new RandomAccessFile(path.toFile(), "r")) {
+                verify(file, x, z, true, false);
+            }
+        }
+        if (seen.isEmpty()) throw new IOException("Empty client view");
+        System.out.println("Verified " + seen.size() + " FULL chunks after flight");
     }
 
     private static void verifyRegion(String[] args, boolean portable, boolean heights) throws IOException {

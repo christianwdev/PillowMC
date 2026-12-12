@@ -1,6 +1,7 @@
 """Export the matching full suite and small-profile server recheck without local paths."""
 import argparse
 import json
+import re
 from pathlib import Path
 
 from budget import ARGS
@@ -22,7 +23,18 @@ def batch(folder, profile):
         if (name not in report["plan"] or final["phase"] != "settle" or final["missing"] or final["extra"]
                 or not 0 < final["loaded"] == final["received"] - final["forgotten"]):
             raise ValueError("Unsettled flight")
-        flights[name] = final
+        # Earlier runners could accept a zero exit code after a failed shutdown.
+        log = path.with_name("output.log").read_text(errors="replace")
+        if re.search(r"\bOutOfMemoryError\b", log):
+            raise ValueError(f"Heap exhausted during {name}")
+        proof = path.with_name("Pregen.log")
+        saved = re.findall(r"Verified (\d+) FULL chunks after flight$", proof.read_text(), re.MULTILINE) if proof.exists() else []
+        if saved != [str(final["loaded"])]:
+            raise ValueError(f"Missing or inconsistent saved view for {name}")
+        flights[name] = dict(final, saved=int(saved[0]))
+    routes = {"NormalFlight", "SlowClient", "FastFlight", "CompressedFlight", "NativeFlight"}
+    if flights.keys() != routes.intersection(report["plan"]):
+        raise ValueError("Flight traces do not match the test plan")
     return dict(pillow=report["sha256"], spigot=report["stock"]["sha256"], results=results, flight=flights)
 
 

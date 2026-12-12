@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { connectClient, loopbackPort, decode, varint } from './client.mjs';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { requireLine, server } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
+import { verify } from './unit.mjs';
 
 const key = (x, z) => x + ',' + z;
 
@@ -186,4 +187,8 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
   if (threshold >= 0) assert.equal(compressedChunks, received, 'Expected all chunk packets to be compressed');
   requireLine(output, new RegExp('FLIGHT_SPEED_' + multiplier + 'X'));
   requireLine(output, /LATE_READY_OK /);
+  const positions = join(cwd, 'view.txt');
+  writeFileSync(positions, [...seen].join('\n') + '\n');
+  await verify(cwd, 'Pregen', new RegExp('Verified ' + seen.size + ' FULL chunks after flight'),
+    [join(cwd, 'world/dimensions/minecraft/overworld/region'), '--view', positions]);
 }
