@@ -395,7 +395,7 @@ def run_chunkbench(
     warmup_chunks: int,
     radius_chunks: int,
     heap_gb: int,
-    avx2: bool,
+    vector: bool,
     seed: str,
 ) -> dict:
     workdir = "/work/cb_run"
@@ -411,7 +411,7 @@ def run_chunkbench(
         f"-Xmx{heap_gb}G",
         "-XX:+UseCompactObjectHeaders",
     ]
-    if avx2:
+    if vector:
         cmd.append("--add-modules=jdk.incubator.vector")
     if threads > 0:
         cmd.append(f"-Dmax.bg.threads={threads}")
@@ -483,7 +483,7 @@ def run_chunky(
     warmup_blk: int,
     measured_blk: int,
     heap_gb: int,
-    avx2: bool,
+    vector: bool,
     seed: str,
 ) -> dict:
     workdir = "/work/chunky_run"
@@ -506,7 +506,7 @@ update-interval: 1
         f"-Xmx{heap_gb}G",
         "-XX:+UseCompactObjectHeaders",
     ]
-    if avx2:
+    if vector:
         cmd.append("--add-modules=jdk.incubator.vector")
     if threads > 0:
         cmd.append(f"-Dmax.bg.threads={threads}")
@@ -589,7 +589,7 @@ def run_pillow_pregen(
     warmup_blk: int,
     measured_blk: int,
     heap_gb: int,
-    avx2: bool,
+    vector: bool,
     seed: str,
     workdir: str | None = None,
     snapshot: bool = False,
@@ -607,7 +607,7 @@ def run_pillow_pregen(
         f"-Xmx{heap_gb}G",
         "-XX:+UseCompactObjectHeaders",
     ]
-    if avx2:
+    if vector:
         cmd.append("--add-modules=jdk.incubator.vector")
     if threads > 0:
         cmd.append(f"-Dmax.bg.threads={threads}")
@@ -619,7 +619,7 @@ def run_pillow_pregen(
 
 
 def run_chunky_pregen(engine: str, assets: str, workdir: str, seed: str, threads: int,
-                      heap_gb: int, avx2: bool, warmup: int, radius: int, centers: list[int]) -> dict:
+                      heap_gb: int, vector: bool, warmup: int, radius: int, centers: list[int]) -> dict:
     """Run Chunky on a clean Paper or Fabric server using local, version-pinned jars."""
     from pathlib import Path
 
@@ -647,7 +647,7 @@ def run_chunky_pregen(engine: str, assets: str, workdir: str, seed: str, threads
             (root / "config/c2me.toml").write_text(f"version = 3\nglobalExecutorParallelism = {threads}\n")
 
     cmd = ["java", f"-Xms{heap_gb}G", f"-Xmx{heap_gb}G", "-XX:+UseCompactObjectHeaders"]
-    if avx2:
+    if vector:
         cmd.append("--add-modules=jdk.incubator.vector")
     cmd.extend(["-jar", str(server), "--nogui"])
     result = run_pregen_process(cmd, str(root), pillow=False, chunky=True, warmup=warmup,
@@ -664,7 +664,8 @@ def main():
     ap.add_argument("--radius-chunks", type=int, default=64)
     ap.add_argument("--warmup-chunks", type=int, default=32)
     ap.add_argument("--heap-gb", type=int, default=8)
-    ap.add_argument("--no-avx2", action="store_true")
+    ap.add_argument("--no-vector", "--no-avx2", dest="vector", action="store_false",
+                    help="Omit the Java Vector API module (default: enable JVM-selected SIMD width)")
     ap.add_argument("--seed", default=SEED)
     ap.add_argument("--pregen-dir", help="Fresh directory to create and retain for this pregen run")
     ap.add_argument("--windows", type=int, default=1, help="Fresh pregen areas measured in one server process")
@@ -702,7 +703,7 @@ def main():
 
     if chunky:
         res = run_chunky_pregen(args.target.removesuffix("-pregen"), args.chunky_assets,
-                                args.pregen_dir, args.seed, args.threads, args.heap_gb, not args.no_avx2,
+                                args.pregen_dir, args.seed, args.threads, args.heap_gb, args.vector,
                                 args.warmup_chunks * 16, args.radius_chunks * 16, centers)
     elif args.target == "calcite":
         res = run_calcite(args.threads, args.warmup_chunks * 16, args.radius_chunks * 16, args.seed,
@@ -710,23 +711,23 @@ def main():
     elif args.target == "pillow-cb":
         res = run_chunkbench(
             "/opt/servers/spigot-pillow.jar",
-            "pillowmc-avx2" if not args.no_avx2 else "pillowmc-default",
+            "pillowmc-vector" if args.vector else "pillowmc-default",
             args.threads,
             args.warmup_chunks,
             args.radius_chunks,
             args.heap_gb,
-            not args.no_avx2,
+            args.vector,
             args.seed,
         )
     elif args.target == "pillow-pregen":
         res = run_pillow_pregen(
             args.pillow_jar or "/opt/servers/spigot-pillow.jar",
-            "pillowmc-pregen-avx2" if not args.no_avx2 else "pillowmc-pregen-default",
+            "pillowmc-pregen-vector" if args.vector else "pillowmc-pregen-default",
             args.threads,
             args.warmup_chunks * 16,
             args.radius_chunks * 16,
             args.heap_gb,
-            not args.no_avx2,
+            args.vector,
             args.seed,
             args.pregen_dir,
             args.snapshot,
@@ -740,7 +741,7 @@ def main():
             args.warmup_chunks * 16,
             args.radius_chunks * 16,
             args.heap_gb,
-            not args.no_avx2,
+            args.vector,
             args.seed,
         )
     elif args.target == "stock-cb":

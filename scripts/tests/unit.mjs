@@ -69,7 +69,19 @@ export function units(add) {
   add('parity', 'StockLightPackets', cwd => verify(cwd, 'LightPackets', tests.LightPackets, [], [], [classes, classpath('stock')].join(delimiter)));
   add('parity', 'StockVarInts', cwd => verify(cwd, 'VarInts', tests.VarInts, [], [], [classes, classpath('stock')].join(delimiter)));
   add('parity', 'StockPacketCompression', cwd => verify(cwd, 'PacketCompression', tests.PacketCompression, [], ['-Dpillow.test.stock=true'], [classes, classpath('stock')].join(delimiter)));
-  add('unit', 'VectorKernels', cwd => verify(cwd, 'TerrainKernels', tests.TerrainKernels, [], [vector, '-Dpillow.test.expectVector=true']));
+  add('unit', 'VectorKernels', async cwd => {
+    const flags = [vector, '-Dpillow.test.expectVector=true'];
+    const output = await verify(cwd, 'TerrainKernels', tests.TerrainKernels, [], flags);
+    const lanes = Number(output.match(/Noise vector lanes: (\d+)/)?.[1]);
+    assert.ok(lanes > 0, 'Missing preferred vector width');
+    // Also exercise narrower loops on wide hosts without changing the other server tests.
+    for (const bytes of [32, 16]) {
+      if (lanes * 4 <= bytes) continue;
+      const run = await verify(join(cwd, 'max-' + bytes), 'TerrainKernels', tests.TerrainKernels, [],
+        [...flags, '-XX:MaxVectorSize=' + bytes]);
+      assert.ok(Number(run.match(/Noise vector lanes: (\d+)/)?.[1]) * 4 <= bytes);
+    }
+  });
   add('native', 'NativeWrites', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=true/, ['native'], nativeArgs));
   add('unit', 'PacketFallback', cwd => verify(cwd, 'PacketCompression', tests.PacketCompression,
     [], ['-Dpillowmc.nativePackets=true']));

@@ -4,28 +4,29 @@ import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorSpecies;
 
 /**
- * PillowMC: Bit-exact IEEE-754 256-bit (8-wide AVX2) FloatVector kernel for PerlinNoise / SmearedPerlinNoise
- * and InterpolatedFunction (uses sub/mul/add rather than FMA to preserve 100% bit-for-bit vanilla float parity).
+ * Vector API noise kernels. Keep each subtraction, multiplication and addition
+ * separate to preserve the scalar rounding order. The class name predates width selection.
  */
 public final class Avx2NoiseVectorKernel implements NoiseVectorOps.Kernel {
 
-    private static final VectorSpecies<Float> SPECIES = FloatVector.SPECIES_256;
-    private static final FloatVector Y_STEPS_8 = FloatVector.fromArray(SPECIES, new float[] {
+    private static final VectorSpecies<Float> SPECIES = FloatVector.SPECIES_PREFERRED;
+    private static final VectorSpecies<Float> CELL = FloatVector.SPECIES_256;
+    private static final FloatVector Y_STEPS_8 = FloatVector.fromArray(CELL, new float[] {
         0.0F, 0.125F, 0.25F, 0.375F, 0.5F, 0.625F, 0.75F, 0.875F
     }, 0);
 
     public Avx2NoiseVectorKernel() {}
 
-    // All eight Y coordinates share the same lattice corners. Preserve each
-    // multiplication and addition in the scalar noise evaluation, including -1.
+    // PerlinNoise rounds each run down to complete vectors. A vector may
+    // never straddle the next run, which has different lattice corners.
     static void addRun(float[] raw, int base, int start, int end, float[] frac, float[] smooth,
             float fx, float fz, float amplitude, float f1, float f2, float f3, float f4,
             float f5, float f6, float f7, float f8, float f9, float f10, float f11, float f12,
             float f13, float f14, float f15, float f16) {
-        for (int i = start; i < end; i += 8) {
+        for (int i = start; i < end; i += SPECIES.length()) {
             FloatVector y = FloatVector.fromArray(SPECIES, frac, i);
-            FloatVector ym1 = y.sub(1.0F);
             FloatVector ys = FloatVector.fromArray(SPECIES, smooth, i);
+            FloatVector ym1 = y.sub(1.0F);
             FloatVector a0 = y.mul(f9).add(f1);
             FloatVector a1 = y.mul(f10).add(f2);
             FloatVector a2 = ym1.mul(f11).add(f3);
@@ -45,6 +46,41 @@ public final class Avx2NoiseVectorKernel implements NoiseVectorOps.Kernel {
         }
     }
 
+    // An eight-lane JVM uses addRun8 for the entire run. Keeping its fixed
+    // stride lets HotSpot inline the loop on JDK 25. Wider JVMs use it for tails.
+    static int preferredPrefix(int count) {
+        return SPECIES.length() == 8 ? 0 : SPECIES.loopBound(count);
+    }
+
+    // Keep this specialization separate. A shared helper taking a variable
+    // species boxes vectors when HotSpot declines to inline it.
+    static void addRun8(float[] raw, int base, int start, int end, float[] frac, float[] smooth,
+            float fx, float fz, float amplitude, float f1, float f2, float f3, float f4,
+            float f5, float f6, float f7, float f8, float f9, float f10, float f11, float f12,
+            float f13, float f14, float f15, float f16) {
+        for (int i = start; i < end; i += 8) {
+            FloatVector y = FloatVector.fromArray(CELL, frac, i);
+            FloatVector ys = FloatVector.fromArray(CELL, smooth, i);
+            FloatVector ym1 = y.sub(1.0F);
+            FloatVector a0 = y.mul(f9).add(f1);
+            FloatVector a1 = y.mul(f10).add(f2);
+            FloatVector a2 = ym1.mul(f11).add(f3);
+            FloatVector a3 = ym1.mul(f12).add(f4);
+            FloatVector a4 = y.mul(f13).add(f5);
+            FloatVector a5 = y.mul(f14).add(f6);
+            FloatVector a6 = ym1.mul(f15).add(f7);
+            FloatVector a7 = ym1.mul(f16).add(f8);
+            FloatVector x0 = a0.add(a1.sub(a0).mul(fx));
+            FloatVector x1 = a2.add(a3.sub(a2).mul(fx));
+            FloatVector x2 = a4.add(a5.sub(a4).mul(fx));
+            FloatVector x3 = a6.add(a7.sub(a6).mul(fx));
+            FloatVector y0 = x0.add(ys.mul(x1.sub(x0)));
+            FloatVector y1 = x2.add(ys.mul(x3.sub(x2)));
+            FloatVector value = y0.add(y1.sub(y0).mul(fz)).mul(amplitude);
+            FloatVector.fromArray(CELL, raw, base + i).add(value).intoArray(raw, base + i);
+        }
+    }
+
     @Override
     public void trilinearLerpAdd(
             float[] raw, int colBase, int sizeY,
@@ -57,7 +93,7 @@ public final class Avx2NoiseVectorKernel implements NoiseVectorOps.Kernel {
         final int upper = SPECIES.loopBound(sizeY);
 
         int i = 0;
-        for (; i < upper; i += 8) {
+        for (; i < upper; i += SPECIES.length()) {
             FloatVector ys = FloatVector.fromArray(SPECIES, ySmooth, i);
             FloatVector a0 = FloatVector.fromArray(SPECIES, av0, i);
             FloatVector a1 = FloatVector.fromArray(SPECIES, av1, i);
@@ -98,8 +134,10 @@ public final class Avx2NoiseVectorKernel implements NoiseVectorOps.Kernel {
 
     @Override
     public void fillCell8(float[] out, int outBase, float v0, float v1) {
-        FloatVector vv0 = FloatVector.broadcast(SPECIES, v0);
-        FloatVector vd = FloatVector.broadcast(SPECIES, v1 - v0);
+        // A cell is always eight floats, independent of the preferred CPU width.
+        FloatVector vv0 = FloatVector.broadcast(CELL, v0);
+        FloatVector vd = FloatVector.broadcast(CELL, v1 - v0);
         vv0.add(Y_STEPS_8.mul(vd)).intoArray(out, outBase);
+        out[outBase] = v0; // Match the scalar endpoint, including negative zero.
     }
 }

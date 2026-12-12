@@ -1,5 +1,6 @@
 """Run with python3 -m unittest discover -s benchmarks/docker on Linux."""
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -12,6 +13,21 @@ import verify_pair
 
 
 class PregenTests(unittest.TestCase):
+    def test_vector_label_matches_the_java_command(self):
+        for flags in ([], ["--no-vector"], ["--no-avx2"]):
+            with (self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(run, "run_pregen_process", return_value={}) as process,
+                  redirect_stdout(io.StringIO()) as output):
+                jar = Path(tmp) / "pillow.jar"
+                jar.touch()
+                argv = ["run.py", "--target", "pillow-pregen", "--pillow-jar", str(jar),
+                        "--pregen-dir", str(Path(tmp) / "world"), *flags]
+                with patch("sys.argv", argv):
+                    run.main()
+                report = json.loads(output.getvalue().removeprefix("BENCH_JSON:"))
+                self.assertEqual(report["engine"], "pillowmc-pregen-default" if flags else "pillowmc-pregen-vector")
+                self.assertEqual("--add-modules=jdk.incubator.vector" in process.call_args.args[0], not flags)
+
     def test_chunky_uses_requested_workers_and_fresh_world(self):
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(run, "run_pregen_process", return_value={}) as process):

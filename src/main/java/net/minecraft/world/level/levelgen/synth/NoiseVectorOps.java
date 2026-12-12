@@ -1,9 +1,8 @@
 package net.minecraft.world.level.levelgen.synth;
 
 /**
- * PillowMC: Optional JDK 25 Vector API (256-bit AVX2 FloatVector) dispatch for noise & density kernels.
- * Loads Avx2NoiseVectorKernel reflectively so plain `java -jar spigot.jar` works with zero extra JVM flags,
- * while `--add-modules jdk.incubator.vector` automatically activates 8-wide SIMD acceleration.
+ * Optional JDK 25 Vector API dispatch. Reflective loading keeps the scalar path
+ * available without --add-modules=jdk.incubator.vector.
  */
 public final class NoiseVectorOps {
 
@@ -20,6 +19,7 @@ public final class NoiseVectorOps {
     }
 
     private static final Kernel KERNEL = initKernel();
+    // Historical name retained for callers. The JVM selects the actual SIMD width.
     public static final boolean AVX2_ACTIVE = !(KERNEL instanceof ScalarKernel);
 
     private static Kernel initKernel() {

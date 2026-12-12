@@ -17,6 +17,8 @@ All measurements used one dedicated AMD Ryzen 9 9900X machine with 12 cores, 24 
 
 ### Server settings
 
+For current PillowMC builds, add `--add-modules=jdk.incubator.vector` before `-jar` to enable vectorized terrain noise. The JVM chooses the width. Without the module, PillowMC uses scalar noise. The benchmark runner enables the module by default. Use `--no-vector` (formerly `--no-avx2`, still accepted) for a scalar run. The `avx2` suffix in archived reports identifies the launch option and does not verify the CPU instructions used.
+
 Worker counts configure different pools. The **CPU allowance** is the same within each column. On one CPU the runner requests one worker and pins the entire process tree, including compilation, lighting and I/O. On all CPUs it lets each server use CPUs 0–23. The three Java servers use compact object headers and `--add-modules=jdk.incubator.vector`. View and simulation distances are 6 on Java and 10 on Calcite.
 
 PillowMC uses JDK compression by default. This test explicitly enables [native compression](docker/README.md#optional-libdeflate-chunk-saves). Its 16-worker setting was selected during earlier tuning on this machine and seed. Paper and C2ME use the same numeric worker setting without a separate tuning sweep. The servers use different schedulers, generators and save implementations. The figures apply to these configurations. They cannot isolate the effect of the implementation language.

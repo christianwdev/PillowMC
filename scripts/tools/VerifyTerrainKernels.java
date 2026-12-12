@@ -9,21 +9,68 @@ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.generator.NoiseFunction;
 import net.minecraft.world.level.levelgen.synth.NoiseStack;
+import net.minecraft.world.level.levelgen.synth.NoiseVectorOps;
 import net.minecraft.world.level.levelgen.synth.PerlinNoise;
+import net.minecraft.world.level.levelgen.synth.SmearedPerlinNoise;
 
 /** Check ties, the second aquifer search, partial vectors and non-unit volume strides. */
 public final class VerifyTerrainKernels {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws ReflectiveOperationException {
         if (System.getProperty("pillow.test.expectVector") != null &&
-                net.minecraft.world.level.levelgen.synth.NoiseVectorOps.AVX2_ACTIVE != Boolean.getBoolean("pillow.test.expectVector")) {
+                NoiseVectorOps.AVX2_ACTIVE != Boolean.getBoolean("pillow.test.expectVector")) {
             throw new AssertionError("Wrong noise kernel, expected vector=" + Boolean.getBoolean("pillow.test.expectVector"));
         }
+        if (NoiseVectorOps.AVX2_ACTIVE) verifySpecies();
+        verifyInterpolation();
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
         try {
             verify();
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    // Keep Vector API references out of the scalar launch.
+    private static void verifySpecies() throws ReflectiveOperationException {
+        var field = Class.forName(NoiseVectorOps.class.getPackageName() + ".Avx2NoiseVectorKernel")
+                .getDeclaredField("SPECIES");
+        field.setAccessible(true);
+        var expected = jdk.incubator.vector.FloatVector.SPECIES_PREFERRED;
+        if (!expected.equals(field.get(null))) throw new AssertionError("Expected " + expected + ", got " + field.get(null));
+        System.out.println("Noise vector lanes: " + expected.length());
+    }
+
+    private static void verifyInterpolation() {
+        var random = new Random(49);
+        for (int length = 0; length <= 65; ++length) {
+            float[][] a = new float[9][length];
+            for (float[] row : a) for (int i = 0; i < length; ++i) row[i] = random.nextFloat(-1, 1);
+            float[] out = new float[length + 6];
+            Arrays.fill(out, 0.375F);
+            float[] expected = out.clone();
+            float fx = random.nextFloat(), fz = random.nextFloat(), amp = -0.37F;
+            for (int i = 0; i < length; ++i) {
+                float x0 = a[0][i] + fx * (a[1][i] - a[0][i]);
+                float x1 = a[2][i] + fx * (a[3][i] - a[2][i]);
+                float x2 = a[4][i] + fx * (a[5][i] - a[4][i]);
+                float x3 = a[6][i] + fx * (a[7][i] - a[6][i]);
+                float y0 = x0 + a[8][i] * (x1 - x0);
+                float y1 = x2 + a[8][i] * (x3 - x2);
+                expected[3 + i] += amp * (y0 + fz * (y1 - y0));
+            }
+            NoiseVectorOps.trilinearLerpAdd(out, 3, length, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                    a[8], fx, fz, amp);
+            if (!Arrays.equals(expected, out)) throw new AssertionError("Interpolation length " + length);
+        }
+        for (float start : new float[]{-0.0F, 0.1F, -8.25F}) {
+            float[] cell = new float[14];
+            Arrays.fill(cell, 42F);
+            float[] expected = cell.clone();
+            expected[3] = start;
+            for (int i = 1; i < 8; ++i) expected[3 + i] = start + i * 0.125F * (1.5F - start);
+            NoiseVectorOps.fillCell8(cell, 3, start, 1.5F);
+            if (!Arrays.equals(expected, cell)) throw new AssertionError("Cell width or first value " + start);
         }
     }
 
@@ -110,9 +157,17 @@ public final class VerifyTerrainKernels {
         }
         verifySlices();
         int samples = 0;
-        var noise = new PerlinNoise(RandomSource.create(1923));
-        for (double scale : new double[]{0.001, 0.03125, 0.07, 0.125, 0.25, 0.7}) {
-            for (int height : new int[]{1, 7, 8, 9, 15, 16, 17, 65, 160, 383}) {
+        for (var noise : new PerlinNoise[]{new PerlinNoise(RandomSource.create(1923)),
+                new SmearedPerlinNoise(RandomSource.create(1923), 0.125)}) {
+            samples += verifyVolumes(noise);
+        }
+        System.out.println("Verified 100000 aquifer rankings and " + samples + " exact noise samples");
+    }
+
+    private static int verifyVolumes(PerlinNoise noise) {
+        int samples = 0;
+        for (double scale : new double[]{0.001, 0.03125, 0.07, 0.125, 0.25, 0.7, 1.25}) {
+            for (int height : new int[]{1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49, 65, 160, 383}) {
                 for (int step = 1; step <= 3; ++step) {
                     var volume = new DensityVolume(5, height, 7, -9745, -65, 12435, 2, step, 3);
                     DensityBuffer output = DensityBuffer.createUnpooled(volume.size());
@@ -130,6 +185,6 @@ public final class VerifyTerrainKernels {
                 }
             }
         }
-        System.out.println("Verified 100000 aquifer rankings and " + samples + " exact noise samples");
+        return samples;
     }
 }

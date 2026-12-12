@@ -14,6 +14,12 @@ Start with the [source build](../README.md#build-from-source). Keep an unmodifie
 
 The [pregenerator](../src/main/java/org/spigotmc/PillowCommand.java) processes a bounded set of tiles. Generation uses [spatial locks](../src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) to coordinate neighboring work. The [block state index](../src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) stores frequently used properties by state ID. The [noise kernel](../src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) is optional.
 
+### Terrain noise
+
+With `--add-modules=jdk.incubator.vector`, the Perlin loop uses `FloatVector.SPECIES_PREFERRED`. The JVM selected 16 floats on our Ryzen 9 9900X with JDK 25. A continuous run of 49 samples takes three 16-lane vectors and one scalar sample. A column can span several lattice cells with different gradients, so the loop calculates the vector limit separately for each run.
+
+Keep fixed eight-sample interpolation cells separate from variable-length runs. On a 16-lane JVM, an eight-lane operation handles remainders of 8–15 samples before the scalar tail. Preserve the order of floating-point operations and the exact first endpoint, including negative zero.
+
 ## Export patches
 
 The [export script](../scripts/export-patches.ps1) compares the generated `Spigot-Server` repository with a Git reference named `stock-base`. Record that reference on the clean BuildTools checkout **before applying any patches**. Check whether it already exists first.
@@ -71,7 +77,7 @@ The test follows Bukkit’s [listener priority and cancellation rules](https://h
 * The two live pigs exercise 128 combinations of collidability, reciprocal exemptions, team membership and collision rules. The visibility test performs 8,192 transitions with negative coordinates and overlapping cache slots. It uses a separate manager so it cannot disturb a running world.
 * The AI test grows an empty selector to 96 goals, checks insertion order and reduced-frequency ticks, then removes and re-adds goals. The existing tests cover flags changed inside callbacks and competing priorities.
 * The signal test retains every position passed to a probe, mutates the original input position and checks the retained values against stock. The server caches immutable coordinates only. Every request still reads current power and block state.
-* The terrain test compares shifted samples against individual lookups in scalar and vector modes, including 257 × 257 columns and one-layer input/output aliasing.
+* `TerrainKernels` and `VectorKernels` compare Perlin and smeared Perlin volumes with individual lookups bit for bit. They cover partial runs, interpolation bounds, 257 × 257 shifted columns and one-layer input/output aliasing. The vector test reports the preferred lane count and repeats with 32-byte and 16-byte caps when narrower than the host default.
 
 ### Recorded checks
 
