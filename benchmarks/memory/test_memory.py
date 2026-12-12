@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import measure
 import budget
+import c2
 import cycles
 import generation
 import elastic_generation
@@ -39,6 +40,51 @@ class RegressionEvidenceTests(unittest.TestCase):
                 path.write_text(json.dumps(report | dict(results=bad)))
                 with self.assertRaisesRegex(ValueError, "Incomplete"):
                     regressions.batch(root, None)
+
+
+class CompilerTests(unittest.TestCase):
+    def test_launch_pairs_keep_the_same_jar_and_heap_limits(self):
+        for mode, arenas, expected in (("small", "2", budget.flags()),
+                                       ("standard", "4", measure.JAVA + ["-Xlog:gc:file=gc.log"])):
+            profiles, env, path = c2.settings(mode)
+            self.assertEqual(profiles["control"], ("pillow", expected))
+            self.assertEqual(profiles["c2"], ("pillow", budget.flags(path)))
+            self.assertEqual(env, {"MALLOC_ARENA_MAX": arenas})
+            self.assertIn("-XX:-TieredCompilation", profiles["c2"][1])
+            self.assertNotIn("-XX:-TieredCompilation", expected)
+            self.assertEqual([x for x in expected if x.startswith("-Xm")],
+                             [x for x in profiles["c2"][1] if x.startswith("-Xm")])
+        self.assertEqual([k for _, k in c2.plan("small", "x")],
+                         ["pillow", "calcite", "calcite", "pillow", "pillow", "calcite"])
+        self.assertEqual([k for _, k in c2.plan("standard", "x")], ["pillow"] * 3)
+        profiles, env, _ = c2.settings("small", "tiered")
+        c2_profiles, c2_env, _ = c2.settings("small")
+        self.assertEqual(profiles["control"], c2_profiles["control"])
+        self.assertEqual(env, c2_env)
+        self.assertEqual(profiles["tiered"][1],
+                         [flag for flag in c2_profiles["c2"][1] if flag != "-XX:-TieredCompilation"])
+        self.assertEqual([k for _, k in c2.plan("small", "x", "tiered")], ["pillow"] * 3)
+
+    def test_generation_rejects_different_workload_or_environment(self):
+        profiles, _, _ = c2.settings("small")
+        raw = dict(sha256="test", java=profiles["c2"][1], threads=2, mode="pillow-pregen-disk",
+                   engine="c2", cpus=[2, 4], arenas="2", warmup_radius=6)
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(generation, "digest", return_value="test"),
+              patch.object(generation.verify_pair, "read_pass", return_value=dict(seed=str(measure.SEED))) as check):
+            folder = Path(tmp) / "trial"
+
+            def read(**overrides):
+                folder.with_suffix(".log").write_text("BENCH_JSON:" + json.dumps(raw | overrides))
+                return generation.read_trial(folder, "c2", False, 8, "stock", profiles, threads=2,
+                                             warmup=6, arenas="2", cpus=[2, 4])
+
+            for change in (dict(cpus=[2, 3]), dict(arenas=None), dict(threads=16), dict(warmup_radius=16),
+                           dict(java=profiles["control"][1])):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    read(**change)
+            check.assert_not_called()
+            read()
+            check.assert_called_once_with(folder, 8, False, "stock")
 
 
 class BudgetTests(unittest.TestCase):
@@ -230,7 +276,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(self.read()["peak_rss_kib"], 710)
 
     def test_mismatched_runs(self):
-        for key, value in dict(seed=0, sha256="wrong", command=["java"], still_loaded=1).items():
+        for key, value in dict(seed=0, sha256="wrong", command=["java"], still_loaded=1, startup_s=-1).items():
             with self.subTest(key=key), patch.dict(self.result, {key: value}), self.assertRaises(ValueError):
                 self.read()
 
@@ -336,21 +382,40 @@ class PublishedResultsTests(unittest.TestCase):
         self.assertEqual(data["cpus"], process["cpus"])
         self.assertEqual((data["radius_chunks"], data["warmup_radius_chunks"]), (24, 16))
         self.assertEqual(set(data["profiles"]), set(elastic_generation.PROFILES))
+        self.check_windows(data, elastic_generation.PROFILES, "elastic", budget.ARENAS, 24, 16)
+
+    def test_compiler_trials_use_the_same_workload_and_server(self):
+        root = Path(__file__).resolve().parents[1] / "results"
+        for mode, variant in (("standard", "c2"), ("small", "c2"), ("small", "tiered")):
+            threads, radius, warmup = (16, 24, 16) if mode == "standard" else (2, 8, 6)
+            profiles, env, profile = c2.settings(mode, variant)
+            data = json.loads((root / f"{variant}_{mode}_generation_ryzen_9900x.json").read_text())
+            process = json.loads((root / f"{variant}_{mode}_ryzen_9900x.json").read_text())
+            self.assertEqual(data["pillow_sha256"], process["builds"]["pillow"]["sha256"])
+            self.assertEqual(process["seed"], str(measure.SEED))
+            self.assertEqual(data["profile_sha256"], measure.digest(profile))
+            self.assertEqual(data["profile_sha256"], process["profile_sha256"])
+            self.assertEqual(data["cpus"], process["cpus"])
+            self.assertEqual((data["radius_chunks"], data["warmup_radius_chunks"]), (radius, warmup))
+            self.check_windows(data, profiles, variant, env, radius, threads)
+
+    def check_windows(self, data, profiles, candidate, env, radius, threads):
+        self.assertEqual(set(data["profiles"]), set(profiles))
         for key, run in data["profiles"].items():
-            self.assertEqual(run["java"], elastic_generation.PROFILES[key][1])
-            self.assertEqual(run["environment"], budget.ARENAS if key == "elastic" else {})
+            self.assertEqual(run["java"], profiles[key][1])
+            self.assertEqual(run["environment"], env if key == candidate else {})
             for direction in ("forward", "reverse"):
                 trial = run[direction]
                 self.assertEqual(trial["seed"], str(measure.SEED))
-                self.assertEqual(trial["threads"], 16)
+                self.assertEqual(trial["threads"], threads)
                 self.assertEqual(trial["engine"], key)
                 self.assertEqual(trial["mode"], "pillow-pregen-disk")
                 self.assertGreater(trial["peak_rss_mb"], 0)
                 self.assertGreaterEqual(trial["gc"]["total_ms"], trial["gc"]["longest_ms"])
-                centers = generation.run.pregen_centers(24 * 16, 4, direction == "reverse")
+                centers = generation.run.pregen_centers(radius * 16, 4, direction == "reverse")
                 self.assertEqual([w["center"] for w in trial["windows"]], [[c, c] for c in centers])
                 for window in trial["windows"]:
-                    self.assertEqual(window["chunks"], 49 ** 2)
+                    self.assertEqual(window["chunks"], (2 * radius + 1) ** 2)
                     self.assertGreaterEqual(window["target_sectors"], window["chunks"])
                     self.assertGreater(window["wall_s"], 0)
             recomputed = generation.verify_pair.combine(run["forward"], run["reverse"])

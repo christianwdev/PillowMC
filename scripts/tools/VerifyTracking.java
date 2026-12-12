@@ -40,6 +40,19 @@ public final class VerifyTracking extends JavaPlugin {
     private long nanos, bytes, queryNanos, queryBytes, hits;
 
     public void onEnable() {
+        String launch = System.getProperty("probe.launch");
+        if (launch != null) {
+            int cpus = Integer.getInteger("probe.cpus");
+            boolean c2 = launch.equals("c2");
+            var vm = ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+            long maxHeap = (cpus == 2 ? 512L : 4096L) << 20;
+            if (Runtime.getRuntime().availableProcessors() != cpus || Runtime.getRuntime().maxMemory() != maxHeap
+                    || Boolean.parseBoolean(vm.getVMOption("TieredCompilation").getValue()) == c2
+                    || Boolean.parseBoolean(vm.getVMOption("UseCompactObjectHeaders").getValue()) != (cpus == 2)
+                    || !java.util.Objects.equals(System.getenv("MALLOC_ARENA_MAX"),
+                            launch.equals("control") ? null : (cpus == 2 ? "2" : "4")))
+                throw new AssertionError("Wrong launch settings for " + launch);
+        }
         if (Boolean.getBoolean("probe.elastic")) {
             long max = Runtime.getRuntime().maxMemory();
             if (max != 4L * 1024 * 1024 * 1024 || !"4".equals(System.getenv("MALLOC_ARENA_MAX"))) {

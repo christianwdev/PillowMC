@@ -51,10 +51,10 @@ export function posters(data) {
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
     note:'24 logical CPUs. Same G1 and glibc settings for each JVM. No players, plugins or forced collections.',
     labels:jvms, values:data.budget.elastic['1024'], digits:2});
-  poster({id:'small', art:'memory', title:'512 MiB heap limit', metric:'Process tree PSS in MiB  ·  Lower is better',
+  poster({id:'small', art:'memory', title:'512 MiB Java heap limit', metric:'Process tree PSS in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
-    note:'Two logical CPUs. Same G1 settings for each server. No players or plugins. Process memory includes more than heap.',
-    labels:jvms, values:data.budget.small['1024'], digits:2});
+    note:'Two logical CPUs. Same G1 settings for each JVM. Calcite used native defaults. No players or plugins.',
+    labels:{calcite:'Calcite', ...jvms}, values:data.budget.small['1024'], digits:2});
   poster({id:'live', art:'memory', title:'Live Java heap', metric:'Reachable Java objects in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
     note:'24 logical CPUs. No players or plugins. Full GC before each reading. Excludes native allocations and unused heap.',

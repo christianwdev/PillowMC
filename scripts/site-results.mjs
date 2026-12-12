@@ -141,6 +141,44 @@ export function memorySeries(results) {
   return samplePss(results, engines);
 }
 
+// Only compare the native server with runs using the same CPU affinity.
+export function compilerSeries(study, reference, standard, args, variant = 'c2') {
+  const small = reference.cpus.length === 2;
+  assert.ok(variant === 'c2' || (small && variant === 'tiered'));
+  const hasNative = small && variant === 'c2';
+  assert.deepEqual(study.cpus, reference.cpus);
+  assert.equal(study.properties, reference.properties);
+  assert.equal(study.minecraft, standard.minecraft);
+  assert.equal(study.seed, standard.properties.match(/^level-seed=(\d+)$/m)[1]);
+  assert.equal(study.cpu, standard.cpu);
+  assert.equal(study.kernel, standard.kernel);
+  assert.deepEqual(study.java, standard.java);
+  assert.deepEqual(study.order, hasNative
+    ? ['pillow','calcite','calcite','pillow','pillow','calcite'] : ['pillow','pillow','pillow']);
+  assert.deepEqual(study.environment, {MALLOC_ARENA_MAX:small ? '2' : '4'});
+  assert.equal(study.profile_sha256, createHash('sha256').update(args).digest('hex'));
+  assert.deepEqual(study.flags, [...args.trim().split(/\r?\n/).filter(s => s.startsWith('-')), '-Xlog:gc:file=gc.log']);
+  assert.equal(study.flags.includes('-XX:-TieredCompilation'), variant === 'c2');
+  assert.deepEqual(study.flags.filter(s => s.startsWith('-Xm')), small ? ['-Xms96M','-Xmx512M'] : ['-Xms512M','-Xmx4G']);
+  const names = hasNative ? ['pillow','calcite'] : ['pillow'];
+  const samples = samplePss(study, names);
+  for (const name of names) {
+    const {runs, sha256, median_mib} = study.builds[name];
+    assert.equal(sha256, standard.builds[name].sha256);
+    assert.ok(Math.abs(median(runs.map(r => r.peak_rss_kib)) / 1024 - median_mib.peak_rss) <= 0.00501);
+    for (const r of runs) {
+      for (const p of Object.values(r.phases_kib)) assert.ok(r.peak_rss_kib >= p.rss && p.rss >= p.pss);
+      if (name === 'pillow') assert.ok(r.gc.count > 0 && r.gc.total_ms >= r.gc.longest_ms && r.gc.longest_ms > 0);
+    }
+  }
+  const builds = [reference.builds.pillow, study.builds.pillow];
+  if (variant === 'c2') builds.push(small ? study.builds.calcite : standard.builds.calcite);
+  const rows = builds.map(build => ({
+    ready:median(build.runs.map(r => r.startup_s)), loaded:build.median_mib[1024], released:build.median_mib.released
+  }));
+  return {rows, samples};
+}
+
 function samplePss(results, engines) {
   const series = {};
   for (const phase of ['idle', '256', '1024', 'released']) {

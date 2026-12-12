@@ -1,7 +1,7 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
-import { budgetSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
+import { budgetSeries, compilerSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
 import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
@@ -22,6 +22,24 @@ const live = JSON.parse(read('benchmarks/results/live_ryzen_9900x.json'));
 const elastic = JSON.parse(read('benchmarks/results/elastic_ryzen_9900x.json'));
 data.budget = budgetSeries(small, live, standard, read('benchmarks/memory/small-linux.args'),
   elastic, read('benchmarks/memory/elastic-linux.args'));
+const compilerTables = ['standard', 'small'].map(mode => {
+  const study = JSON.parse(read('benchmarks/results/c2_' + mode + '_ryzen_9900x.json'));
+  const {rows, samples} = compilerSeries(study, mode === 'small' ? small : standard, standard,
+    read('benchmarks/memory/' + mode + '-c2-linux.args'));
+  const labels = ['PillowMC', 'PillowMC · C2', 'Calcite'];
+  if (mode === 'small') {
+    for (const [phase, values] of Object.entries(samples)) data.budget.small[phase].calcite = values.calcite;
+    const tiered = compilerSeries(JSON.parse(read('benchmarks/results/tiered_small_ryzen_9900x.json')),
+      small, standard, read('benchmarks/memory/small-tiered-linux.args'), 'tiered');
+    rows.splice(2, 0, tiered.rows[1]);
+    labels.splice(2, 0, 'PillowMC · tuned');
+  }
+  const title = mode === 'small' ? '2 logical CPUs · 512 MiB Java heap limit' : '24 logical CPUs · 4 GiB Java heap limit';
+  return '<table><caption>' + title + '</caption><thead><tr><th>Server</th><th>Ready</th><th>Loaded</th>' +
+    '<th>Released</th></tr></thead><tbody>' + rows.map(({ready, loaded, released}, index) =>
+      '<tr><th scope="row">' + labels[index] + '</th><td>' + ready.toFixed(2) + ' s</td><td>' +
+      loaded.toFixed(2) + '</td><td>' + released.toFixed(2) + '</td></tr>').join('') + '</tbody></table>';
+});
 const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
 data.packets = packetSeries(packets);
 data.wires = wireSeries(JSON.parse(read('benchmarks/results/wires_ryzen_9900x.json')));
@@ -65,7 +83,7 @@ for (const poster of ['world-generation', 'hoppers']) {
   cpSync('benchmarks/art/' + file, '_site/' + file);
 }
 // Keep new markup from loading cached scripts or styles from an older deployment.
-let template = read('site/index.html');
+let template = read('site/index.html').replace('COMPILER_TABLES', compilerTables.join(''));
 const connected = connectedMemory(JSON.parse(read('benchmarks/results/elastic_connected_ryzen_9900x.json')),
   JSON.parse(read('benchmarks/results/elastic_plugins_48_ryzen_9900x.json')));
 template = template.replace('CONNECTED_MEASUREMENTS', Object.entries(connected).map(([key, result]) =>

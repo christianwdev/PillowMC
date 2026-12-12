@@ -37,7 +37,12 @@ def read_run(folder, engine, sha, *, java=JAVA):
         peak = max(peak, max(s["rss"] for s in series))
         phases[phase] = {key: statistics.median(s[key] for s in series) for key in ("rss", "pss", "uss")}
         phases[phase]["pss_samples"] = [s["pss"] for s in series]
-    return dict(phases_kib=phases, peak_rss_kib=peak, still_loaded=0, cpus=result["cpus"])
+    run = dict(phases_kib=phases, peak_rss_kib=peak, still_loaded=0, cpus=result["cpus"])
+    if "startup_s" in result:
+        if not 0 < result["startup_s"] < 180:
+            raise ValueError("Invalid startup time")
+        run["startup_s"] = result["startup_s"]
+    return run
 
 
 def summarize(prefix, rounds):

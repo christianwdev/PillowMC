@@ -92,6 +92,7 @@ class Session:
         self.errors = []
         if environment:
             self.result["environment"] = environment
+        self.started = time.monotonic()
         self.proc = subprocess.Popen(args, cwd=folder, env=(os.environ | environment) if environment else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -185,6 +186,7 @@ class Session:
 
     def run(self, prepare):
         self.until("Done (")
+        self.result["startup_s"] = round(time.monotonic() - self.started, 3)
         if prepare:
             # Include a border of FULL chunks so a reader can load neighbors from disk.
             border = [(BASE + x, BASE + z) for x in (-16, 0, 16, 32) for z in (-16, 0, 16, 32)]

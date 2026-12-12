@@ -54,7 +54,9 @@ function updateMemory() {
   }
   const phase = selected('memory');
   const jvms = {pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot'};
-  chart('memory-chart', phases[phase], standard ? {calcite:'Calcite', ...jvms, paper:'Paper'} : jvms, 2);
+  const labels = standard ? {calcite:'Calcite', ...jvms, paper:'Paper'}
+    : mode === 'small' ? {calcite:'Calcite', ...jvms} : jvms;
+  chart('memory-chart', phases[phase], labels, 2);
   const stage = {idle: 'Idle after startup', 256: '256 targets', 1024: '1,024 targets', released: 'After release'};
   const cpu = mode === 'small' ? '2 logical CPUs' : '24 logical CPUs';
   byId('memory-note').textContent = stage[phase] + ' · ' + cpu + ' · Median of three starts · No players or plugins';
@@ -63,10 +65,11 @@ function updateMemory() {
     ? 'Each reading follows a full garbage collection. These values count reachable Java objects. They exclude unused heap space and native memory. All three servers released every target chunk and retained zero chunk sections.'
     : (standard ? 'Each JVM used a 512 MiB initial heap and a 4 GiB limit. Calcite ran with its native defaults.'
       : mode === 'elastic' ? 'All three JVMs used the same 96 MiB initial heap, 4 GiB limit, periodic G1 collections and four glibc allocation arenas. These settings can increase collection frequency and slow heavy generation.'
-      : 'All three JVMs used the same Linux settings with a 96 MiB initial heap, a 512 MiB limit and periodic G1 collections.')
+      : 'All three JVMs used the same Linux settings with a 96 MiB initial heap, a 512 MiB limit and periodic G1 collections. Calcite ran separately with native defaults on the same two CPUs.')
       + ' Each server opened the same saved Vanilla world. Proportional set size (PSS) includes private memory and a share of common pages. The harness requested no garbage collections.';
   byId('memory-poster').href = 'pillowmc-' + mode + '.svg';
   byId('memory-data').href = 'https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/' + mode + '_ryzen_9900x.json';
+  byId('small-native-data').hidden = mode !== 'small';
 }
 
 function updatePackets() {

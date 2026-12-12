@@ -44,7 +44,7 @@ The audit and runner tests work on a clean checkout. For a focused run, supply g
 
 | Group | Checks |
 | --- | --- |
-| `unit` | Delayed player tickets, concurrent generation, goal flags, attributes, memory expiry, density buffers, biome sampling, scalar and vector kernels, feature placement, sculk, light notifications, palettes, storage and I/O failures |
+| `unit` | Delayed player tickets, concurrent generation, goal flags, attributes, memory expiry, density buffers, biome sampling, scalar and vector kernels, feature placement, sculk, wall geometry, support masks, structure round trips, light notifications, palettes, storage and I/O failures |
 | `server` | 17 reverse-order chunk saves during Bukkit edits, sender ordering and quotas over 500 batches, light propagation across chunk borders, inventory events, hopper batching, region attributes, cancellation with work in flight, existing forced chunks and 49 saved chunks across four regions before and after shutdown |
 | `flight` | A protocol 777 client teleports, crosses negative coordinates, reverses and stops. It checks each chunk arrival, unload and batch, then requires three complete view samples. Each route also invokes a late readiness callback after delivery and rejects a requeued chunk. The normal route uses 1× speed at distance 10. At 20× the slow client requests two chunks per batch at distance 8 and the fast client requests 24 at distance 32. |
 | `parity` | Stock AI and hopper controls, 80 path queries, collisions, entity queries, redstone, fluids, packets, two copies of the same save reopened on different servers, and all three world-generation suites below |
@@ -75,7 +75,7 @@ The test follows Bukkit’s [listener priority and cancellation rules](https://h
 
 ### Recorded checks
 
-The [memory build report](../benchmarks/results/memory_regressions_ryzen_9900x.json) covers compilation and all 55 regression cases with zero skips. All five flight routes ended with zero missing and zero extra chunks. Fast flight settled at 3,725 chunks, the slow client at 329 and each other route at 473. Both tracking tests verified visibility packets and plugin query order. The second run checked the same binaries with the small Linux launch profile for server processes. It passed compilation and all eight selected checks.
+The [memory build report](../benchmarks/results/memory_regressions_ryzen_9900x.json) covers compilation and all 56 regression cases with zero skips. All five flight routes ended with zero missing and zero extra chunks. Fast flight settled at 3,725 chunks, the slow client at 329 and each other route at 473. Both tracking tests verified visibility packets and plugin query order. The second run checked the same binaries with the small Linux launch profile for server processes. It passed compilation and all eight selected checks.
 
 The [gameplay report](../benchmarks/results/regressions_ryzen_9900x.json) includes additional follow-ups. We reran the gameplay test after adding mid-update registration and off-thread checks. We repeated the runtime test across five fresh pairs on two, 18 and 24 logical CPUs. The report includes the follow-up hashes. Source coverage is an inventory, without a guarantee that every execution path was exercised.
 

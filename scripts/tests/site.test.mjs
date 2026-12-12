@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { budgetSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
+import { budgetSeries, compilerSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
 
 test('Player load requires alternating pairs, complete ticks and all expected query hits', () => {
   const data = read('tracking');
@@ -379,6 +379,74 @@ test('Live heap and Linux process comparisons agree with their independent raw s
     assert.throws(() => budgetSeries(small,live,standard,profile,altered,elasticArgs));
   }
 });
+
+for (const [mode, variant] of [['standard','c2'], ['small','c2'], ['small','tiered']]) {
+  const key = variant + '_' + mode;
+  test(key + ' comparison checks native affinity, JVM settings, timings and equal builds', () => {
+    const study = read(key), standard = read('memory');
+    const small = mode === 'small';
+    const reference = small ? read('small') : standard;
+    const args = readFileSync('benchmarks/memory/' + mode + '-' + variant + '-linux.args', 'utf8');
+    const {rows, samples} = compilerSeries(study, reference, standard, args, variant);
+    assert.equal(rows[0].loaded, reference.builds.pillow.median_mib[1024]);
+    assert.equal(rows[1].loaded, samples[1024].pillow);
+    if (variant === 'c2') assert.equal(rows[2].loaded, (small ? study : standard).builds.calcite.median_mib[1024]);
+    else {
+      assert.equal(rows.length, 2);
+      assert.deepEqual(study.flags, read('c2_small').flags.filter(flag => flag !== '-XX:-TieredCompilation'));
+    }
+    const docs = readFileSync('benchmarks/memory/README.md', 'utf8');
+    for (const row of rows) {
+      assert.ok(docs.includes('| ' + row.ready.toFixed(2) + ' s | ' + row.loaded.toFixed(2) +
+        ' MiB | ' + row.released.toFixed(2) + ' MiB |'));
+    }
+    for (const change of [
+      d => d.flags.pop(), d => d.cpus.pop(), d => d.order.shift(),
+      d => d.environment.MALLOC_ARENA_MAX = '8',
+      d => d.builds.pillow.runs[0].startup_s = 0,
+      d => d.builds.pillow.runs[1].gc.longest_ms = 0,
+      d => d.builds.pillow.runs[0].peak_rss_kib = 1,
+      d => d.builds[small && variant === 'c2' ? 'calcite' : 'pillow'].sha256 = 'wrong',
+      d => d.builds[small && variant === 'c2' ? 'calcite' : 'pillow'].runs[1].still_loaded++,
+      d => d.builds[small && variant === 'c2' ? 'calcite' : 'pillow'].runs[0].phases_kib[1024].pss_samples.pop()
+    ]) {
+      const altered = structuredClone(study);
+      change(altered);
+      assert.throws(() => compilerSeries(altered, reference, standard, args, variant));
+    }
+  });
+
+  test(key + ' tracking samples cover the same plugin workload in both orders', () => {
+    const study = read(key), data = read(key + '_plugins');
+    const plugins = read('small_plugins_48');
+    assert.deepEqual(data.builds, {pillow:study.builds.pillow.sha256});
+    assert.equal(data.lock, plugins.lock);
+    assert.deepEqual(data.plugins, plugins.plugins);
+    assert.equal(data.joinIntervalMs, 200);
+    assert.equal(data.preventCramming, true);
+    assert.deepEqual(data[variant], {mode, sha256:study.profile_sha256, arenas:study.environment.MALLOC_ARENA_MAX});
+    if (mode === 'small') assert.deepEqual(data.profile, plugins.profile);
+    assert.deepEqual(data.passed.map(r => r.server), ['control',variant,variant,'control']);
+    for (const {server, memory, tickNanos, ...row} of data.passed) {
+      assert.deepEqual({server:'pillow', ...row}, plugins.passed.find(x => x.server === 'pillow'));
+      assert.ok(Number.isSafeInteger(tickNanos.p50) && Number.isSafeInteger(tickNanos.p95));
+      assert.ok(tickNanos.p50 > 0 && tickNanos.p95 >= tickNanos.p50);
+      assert.ok(memory.live_bytes > 0);
+      assert.equal(memory.samples_kib.length, 9);
+      assert.ok(memory.samples_kib.every(s => s.rss >= s.pss && s.pss > 0));
+    }
+    const docs = readFileSync('benchmarks/memory/README.md', 'utf8');
+    for (const server of ['control', variant]) {
+      const rows = data.passed.filter(r => r.server === server);
+      const mean = fn => ((fn(rows[0]) + fn(rows[1])) / 2).toFixed(2);
+      const pss = mean(r => r.memory.samples_kib.map(s => s.pss).sort((a,b) => a-b)[4] / 1024);
+      const live = mean(r => r.memory.live_bytes / 1048576);
+      const p50 = mean(r => r.tickNanos.p50 / 1e6);
+      const p95 = mean(r => r.tickNanos.p95 / 1e6);
+      assert.ok(docs.includes(`| ${pss} MiB | ${live} MiB | ${p50} ms | ${p95} ms |`), key + ' ' + server);
+    }
+  });
+}
 
 test('Memory chart checks the sample medians and unloading', () => {
   const data = read('memory');
