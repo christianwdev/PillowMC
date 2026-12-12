@@ -2,12 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { at, dir, requireLine, run } from './harness.mjs';
+import { execFileSync } from 'node:child_process';
+import { at, dir, files, requireLine, run } from './harness.mjs';
 import { validate } from './coverage.mjs';
 import { view, inView } from './flight.mjs';
 
 const work = mkdtempSync(join(dir(at('.tools/tests')), 'runner-'));
 const child = (source, options) => run(work, process.execPath, ['-e', source], options);
+
+test('Git parses every checked-out patch including empty context lines', () => {
+  for (const kind of ['spigot', 'vanilla']) {
+    const patches = files(at('patches', kind)).filter(f => f.endsWith('.patch'));
+    assert.ok(patches.length > 0);
+    const result = execFileSync('git', ['apply', '--numstat', '--', ...patches], {
+      cwd: at(), encoding: 'utf8', windowsHide: true
+    });
+    assert.equal(result.trim().split(/\r?\n/).length, patches.length);
+  }
+});
 
 test('parity reports require unique chunk coordinates and complete hashes', async () => {
   const windows = process.platform === 'win32';
