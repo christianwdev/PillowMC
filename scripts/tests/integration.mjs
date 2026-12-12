@@ -75,6 +75,13 @@ async function pregen(cwd, adaptive = false) {
         stage = 'cancel';
         send('pillow pregen cancel');
       } else if (stage === 'cancel' && text.includes('Cancelled pregen job')) {
+        // Cancellation acknowledges the request. The next server task releases
+        // the old tickets and clears ACTIVE_JOB before accepting a new job.
+        stage = 'draining';
+        poll = setInterval(() => send('pillow pregen status'), 250);
+        send('pillow pregen status');
+      } else if (stage === 'draining' && text.includes('[PillowMC] No active pregen job.')) {
+        clearInterval(poll);
         stage = 'generate';
         send('pillow pregen -999936 999936 48');
       } else if (stage === 'generate' && text.includes('Pregen world done:')) {
@@ -98,6 +105,7 @@ async function pregen(cwd, adaptive = false) {
   assert.equal(stage, 'stop');
   requireLine(output, /A pregen job is already running/);
   requireLine(output, /Cancelled pregen job/);
+  assert.match(output, /Cancelled pregen job\.[\s\S]*No active pregen job\.[\s\S]*Pregen world started: 49 chunks/);
   requireLine(output, /Pregen world done: 49 chunks/);
   if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk saves/);
   await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds);

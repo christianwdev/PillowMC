@@ -42,12 +42,30 @@ function updateWorld() {
 }
 
 function updateMemory() {
+  const mode = selected('study');
+  const live = mode === 'live';
+  const standard = mode === 'memory';
+  const phases = standard ? results.memory : results.budget[mode];
+  const partial = document.querySelector('[data-memory="256"]');
+  partial.hidden = live;
+  if (live && selected('memory') === '256') {
+    partial.setAttribute('aria-pressed', 'false');
+    document.querySelector('[data-memory="1024"]').setAttribute('aria-pressed', 'true');
+  }
   const phase = selected('memory');
-  chart('memory-chart', results.memory[phase], {
-    calcite: 'Calcite', pillow: 'PillowMC', vanilla: 'Vanilla', spigot: 'Stock Spigot', paper: 'Paper'
-  }, 2);
+  const jvms = {pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot'};
+  chart('memory-chart', phases[phase], standard ? {calcite:'Calcite', ...jvms, paper:'Paper'} : jvms, 2);
   const stage = {idle: 'Idle after startup', 256: '256 targets', 1024: '1,024 targets', released: 'After release'};
-  byId('memory-note').textContent = stage[phase] + ' · Median of three starts · Minecraft 26.3 · No forced GC';
+  const cpu = mode === 'small' ? '2 logical CPUs' : '24 logical CPUs';
+  byId('memory-note').textContent = stage[phase] + ' · ' + cpu + ' · Median of three starts · No players or plugins';
+  byId('memory-metric').textContent = live ? 'Live Java heap in MiB' : 'Process tree PSS in MiB';
+  byId('memory-method').textContent = live
+    ? 'Each reading follows a full garbage collection. These values count reachable Java objects. They exclude unused heap space and native memory. All three servers released every target chunk and retained zero chunk sections.'
+    : (standard ? 'Each JVM used a 512 MiB initial heap and a 4 GiB limit. Calcite ran with its native defaults.'
+      : 'All three JVMs used the same Linux settings with a 96 MiB initial heap, a 512 MiB limit and periodic G1 collections.')
+      + ' Each server opened the same saved Vanilla world. Proportional set size (PSS) includes private memory and a share of common pages. The harness requested no garbage collections.';
+  byId('memory-poster').href = 'pillowmc-' + mode + '.svg';
+  byId('memory-data').href = 'https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/' + mode + '_ryzen_9900x.json';
 }
 
 function updatePackets() {
@@ -139,7 +157,7 @@ for (const group of document.querySelectorAll('.segments')) {
     button.onclick = () => {
       for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
       if (button.dataset.count) updateHoppers();
-      else if (button.dataset.memory) updateMemory();
+      else if (button.dataset.memory || button.dataset.study) updateMemory();
       else if (button.dataset.packets) updatePackets();
       else if (button.dataset.compression) updateCompression();
       else if (button.dataset.load || button.dataset.viewers) updateLoad();

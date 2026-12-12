@@ -129,7 +129,13 @@ The reload and Chunky checks run `VerifyPregen --heights` against stock Spigot. 
 
 ## Benchmark harness tests
 
-Run these standard-library tests on Linux. They exercise workload and measurement validation without starting any servers. See the [memory protocol](../benchmarks/memory/README.md) for the live comparison.
+Memory changes should keep the following checks green.
+
+- `ParallelGeneration` checks cached support for every direction, support type and registered block state against direct evaluation. It also races the first lookup of shape faces.
+- `DensityBuffers` sweeps caches while eight threads borrow nested buffers. Expiry must drop the cache reference without mutating a checked-out buffer. `ChunkWrites`, `ParallelLight` and `Pregen` exercise the other worker caches.
+- `FlatPalette` checks the dictionary cutoff on both sides, signed row indices, duplicate registry entries, growth, fills, packet reads, direct and heap writes, snapshots and independent mutations. `Gameplay` checks all six heightmap types against packed storage through repeated reloads and edits. `Reload` compares disk and wire results with Spigot.
+
+Use [the small-host procedure](../benchmarks/memory/README.md#small-linux-servers) to measure process memory separately from live-heap diagnostics. Run the checks below on Linux. They exercise workload and measurement validation without starting any servers. See the [memory protocol](../benchmarks/memory/README.md) for the live comparison.
 
 ```bash
 python3 -m unittest discover -s benchmarks/docker -v

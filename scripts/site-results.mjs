@@ -46,16 +46,79 @@ export function generationPair(results, original, compression) {
   return series;
 }
 
+const jvms = ['pillow', 'vanilla', 'spigot'];
+
+export function budgetSeries(small, live, standard, args) {
+  for (const study of [small, live]) {
+    assert.deepEqual(study.order, [...jvms, 'vanilla', 'spigot', 'pillow', 'spigot', 'pillow', 'vanilla']);
+    assert.equal(study.java[0], standard.java[0]);
+    assert.equal(study.minecraft, standard.minecraft);
+    assert.equal(study.properties, standard.properties);
+    for (const name of jvms) {
+      assert.equal(study.builds[name].sha256, standard.builds[name].sha256, 'Unmatched JAR');
+    }
+  }
+  assert.equal(small.cpus.length, 2);
+  assert.equal(new Set(small.cpus).size, 2);
+  assert.ok(small.cpus.every(cpu => standard.cpus.includes(cpu)));
+  assert.deepEqual(live.cpus, standard.cpus);
+  assert.equal(small.seed, live.seed);
+  assert.match(small.profile_sha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(small.flags, [...args.trim().split(/\r?\n/).filter(line => line.startsWith('-')), '-Xlog:gc:file=gc.log']);
+  assert.ok(small.flags.includes('-Xmx512M'));
+  assert.deepEqual(live.flags, ['-Xms512M', '-Xmx4G', '-XX:NativeMemoryTracking=summary', '-Xlog:gc:file=gc.log']);
+  const heap = {idle:{}, 1024:{}, released:{}};
+  for (const name of jvms) {
+    const build = live.builds[name];
+    for (const trial of build.runs) {
+      assert.ok(trial.phases.loaded.sections >= 1024 * 24);
+      assert.equal(trial.phases.released.sections, 0);
+      for (const key of ['idle', 'loaded', 'released']) {
+        const phase = trial.phases[key];
+        assert.ok(Number.isSafeInteger(phase.live_bytes) && phase.live_bytes > 0);
+        if (name === 'pillow' && key === 'loaded') assert.ok(phase.row_dictionaries > 0);
+        else assert.equal(phase.row_dictionaries, 0);
+      }
+    }
+    for (const key of Object.keys(heap)) {
+      const phase = key === '1024' ? 'loaded' : key;
+      const value = median(build.runs.map(r => r.phases[phase].live_bytes)) / 1048576;
+      assert.ok(Math.abs(value - build.median_mib[phase]) <= 0.00501);
+      heap[key][name] = build.median_mib[phase];
+    }
+    const limited = small.builds[name];
+    for (const run of limited.runs) {
+      assert.ok(run.gc.count > 0 && run.gc.longest_ms > 0 && run.gc.total_ms >= run.gc.longest_ms);
+      for (const p of Object.values(run.phases_kib)) assert.ok(run.peak_rss_kib >= p.rss && p.rss >= p.pss);
+    }
+    assert.ok(Math.abs(median(limited.runs.map(r => r.peak_rss_kib)) / 1024 - limited.median_mib.peak_rss) <= 0.00501);
+  }
+  return {small: samplePss(small, jvms), live: heap};
+}
+
 export function memorySeries(results) {
+  assert.equal(results.rounds, 3);
+  assert.equal(results.cpus.length, 24);
+  assert.equal(results.java_heap, '-Xms512M -Xmx4G');
+  const engines = ['pillow', 'paper', 'vanilla', 'spigot', 'calcite'];
+  for (const name of engines) {
+    const {runs, median_mib} = results.builds[name];
+    assert.ok(Math.abs(median(runs.map(r => r.peak_rss_kib)) / 1024 - median_mib.peak_rss) <= 0.00501);
+  }
+  return samplePss(results, engines);
+}
+
+function samplePss(results, engines) {
   const series = {};
   for (const phase of ['idle', '256', '1024', 'released']) {
     series[phase] = {};
-    for (const name of ['pillow', 'paper', 'vanilla', 'spigot', 'calcite']) {
+    for (const name of engines) {
       const {runs, median_mib} = results.builds[name];
       const value = median(runs.map(run => {
         assert.equal(run.still_loaded, 0, 'Target chunks remained loaded');
         const {pss, pss_samples} = run.phases_kib[phase];
         assert.equal(pss_samples.length, 9);
+        assert.ok(pss_samples.every(n => Number.isSafeInteger(n) && n > 0));
         assert.equal([...pss_samples].sort((a,b) => a-b)[4], pss, 'PSS sample mismatch');
         return pss / 1024;
       }));

@@ -4,6 +4,8 @@ import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.List;
 import net.minecraft.world.entity.EntitySelector;
+import net.minecraft.world.level.levelgen.Heightmap;
+import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -147,7 +149,35 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
                 && pig.getRemainingAir() == 200, "async dispatch " + thrown);
     }
 
+    private void heightmaps() {
+        var chunk = ((CraftWorld) world).getHandle().getChunk(0, 0);
+        var random = new java.util.Random(391L);
+        for (var type : Heightmap.Types.values()) {
+            Heightmap map = new Heightmap(chunk, type);
+            var values = new net.minecraft.util.SimpleBitStorage(net.minecraft.util.Mth.ceillog2(chunk.getHeight()+1), 256);
+            for (int round = 0; round < 3; round++) {
+                for (int i = 0; i < 256; i++) values.set(i, random.nextInt(chunk.getHeight() / 2));
+                long[] input = values.getRaw().clone();
+                map.setRawData(chunk, type, input);
+                java.util.Arrays.fill(input, -1L);
+                for (int i = 0; i < 256; i++) {
+                    int x = i & 15, z = i >> 4;
+                    check(map.getFirstAvailable(x, z) == values.get(i) + chunk.getMinY(), "height load " + type);
+                    if ((i + round) % 3 == 0) {
+                        int y = chunk.getHeight() - 1 - i % 32;
+                        check(map.update(x, chunk.getMinY() + y, z, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState()),
+                                "height change " + type);
+                        values.set(i, y + 1);
+                    }
+                }
+                check(java.util.Arrays.equals(values.getRaw(), map.getRawData()), "height pack " + type);
+                record(java.util.Arrays.hashCode(map.getRawData()));
+            }
+        }
+    }
+
     private void runChecks() {
+        heightmaps();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);

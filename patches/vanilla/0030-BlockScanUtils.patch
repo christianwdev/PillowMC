@@ -1,10 +1,10 @@
 diff --git a/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java b/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java
-index 2021e1b..af62a94 100644
+index 2021e1b..ba94ba6 100644
 --- a/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java
 +++ b/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java
-@@ -84,7 +84,122 @@ public class BlockScanUtils {
+@@ -84,7 +84,123 @@ public class BlockScanUtils {
      }
- 
+
      public static boolean findBlocksInSection(LevelChunkSection section, BlockPos origin, int fromX, int fromY, int fromZ, int toX, int toY, int toZ, Predicate<BlockState> predicate, BlockStateConsumer consumer) {
 -        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
 +        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
@@ -69,7 +69,8 @@ index 2021e1b..af62a94 100644
 +        // PillowMC: 4-bit SWAR row scan (16 blocks per long, tests predicate at most 16 times per section instead of 4096!)
 +        net.minecraft.world.level.chunk.PalettedContainer<BlockState> states = section.getStates();
 +        long[] raw4 = states.fast4BitRawOrNull();
-+        if (raw4 != null) {
++        var rows = raw4 == null ? states.packedRows() : null;
++        if (raw4 != null || rows != null) {
 +            Object[] vals = states.fastLinearValuesOrNull();
 +            int palSize = states.fastPaletteSize();
 +            int matchMask = 0;
@@ -91,7 +92,7 @@ index 2021e1b..af62a94 100644
 +                for (int y = fromY; y <= toY; ++y) {
 +                    int yRow = y << 4;
 +                    for (int z = fromZ; z <= toZ; ++z) {
-+                        long word = raw4[yRow | z];
++                        long word = raw4 != null ? raw4[yRow | z] : rows.row(yRow | z);
 +                        long diff = word ^ targetWord;
 +                        if (((diff - 0x1111111111111111L) & ~diff & 0x8888888888888888L) == 0L) {
 +                            continue;
@@ -110,7 +111,7 @@ index 2021e1b..af62a94 100644
 +            for (int y = fromY; y <= toY; ++y) {
 +                int yRow = y << 4;
 +                for (int z = fromZ; z <= toZ; ++z) {
-+                    long word = raw4[yRow | z];
++                    long word = raw4 != null ? raw4[yRow | z] : rows.row(yRow | z);
 +                    for (int x = fromX; x <= toX; ++x) {
 +                        int id = (int) ((word >>> (x << 2)) & 15L);
 +                        if (((matchMask >>> id) & 1) != 0) {
@@ -123,12 +124,12 @@ index 2021e1b..af62a94 100644
 +            }
 +            return false;
 +        }
- 
+
          for (int k1 = fromY; k1 <= toY; ++k1) {
              for (int l1 = fromZ; l1 <= toZ; ++l1) {
-@@ -92,8 +207,8 @@ public class BlockScanUtils {
+@@ -92,8 +208,8 @@ public class BlockScanUtils {
                      BlockState blockstate = section.getBlockState(i2, k1, l1);
- 
+
                      if (predicate.test(blockstate)) {
 -                        blockpos_mutableblockpos.setWithOffset(origin, i2, k1, l1);
 -                        if (consumer.apply(blockpos_mutableblockpos, blockstate).shouldAbort()) {

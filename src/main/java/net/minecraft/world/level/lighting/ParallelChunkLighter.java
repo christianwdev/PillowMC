@@ -63,7 +63,7 @@ public final class ParallelChunkLighter {
         ALL_DIRS & ~DIR_WEST   // after EAST
     };
 
-    private static final ThreadLocal<WorkState> THREAD_WORK = ThreadLocal.withInitial(WorkState::new);
+    private static final net.minecraft.util.IdleScratch<WorkState> THREAD_WORK = new net.minecraft.util.IdleScratch<>(WorkState::new);
     // PillowMC: lock-free 4096-entry direct-mapped cache for partial-shape pair occlusion ((fSid<<20)|(tSid<<4)|d)+1 in bits 0..36, result in bit 62
     private static final long[] PAIR_OCCLUDE_CACHE = new long[4096];
 

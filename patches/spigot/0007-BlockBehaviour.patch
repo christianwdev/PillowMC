@@ -1,13 +1,95 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-index a538227a2..ecc4311ae 100644
+index a538227a2..68c81444e 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-@@ -811,6 +811,8 @@ public abstract class BlockBehaviour implements FeatureElement {
-             Arrays.fill(avoxelshape, Shapes.block());
-         });
+@@ -803,14 +803,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+
+     public abstract static class BlockStateBase extends StateHolder<Block, BlockState> implements TypedInstance<Block> {
+
+-        private static final Direction[] DIRECTIONS = Direction.values();
+-        private static final VoxelShape[] EMPTY_OCCLUSION_SHAPES = (VoxelShape[]) Util.make(new VoxelShape[BlockBehaviour.BlockStateBase.DIRECTIONS.length], (avoxelshape) -> {
+-            Arrays.fill(avoxelshape, Shapes.empty());
+-        });
+-        private static final VoxelShape[] FULL_BLOCK_OCCLUSION_SHAPES = (VoxelShape[]) Util.make(new VoxelShape[BlockBehaviour.BlockStateBase.DIRECTIONS.length], (avoxelshape) -> {
+-            Arrays.fill(avoxelshape, Shapes.block());
+-        });
          private final int lightEmission;
 +        // PillowMC: cached dense Block.BLOCK_STATE_REGISTRY ID for zero-GC-barrier short[4096] ProtoChunk staging
 +        public int pillowStateId = -1;
          private final boolean useShapeForLightOcclusion;
          private final boolean isAir;
          private final boolean ignitedByLava;
+@@ -839,7 +834,6 @@ public abstract class BlockBehaviour implements FeatureElement {
+         private boolean isRandomlyTicking;
+         private boolean solidRender;
+         private VoxelShape occlusionShape;
+-        private VoxelShape[] occlusionShapesByFace;
+         private boolean propagatesSkylightDown;
+         private int lightDampening;
+
+@@ -899,18 +893,6 @@ public abstract class BlockBehaviour implements FeatureElement {
+             this.legacySolid = this.calculateSolid();
+             this.occlusionShape = this.canOcclude ? ((Block) this.owner).getOcclusionShape(this.asState()) : Shapes.empty();
+             this.solidRender = Block.isShapeFullBlock(this.occlusionShape);
+-            if (this.occlusionShape.isEmpty()) {
+-                this.occlusionShapesByFace = BlockBehaviour.BlockStateBase.EMPTY_OCCLUSION_SHAPES;
+-            } else if (this.solidRender) {
+-                this.occlusionShapesByFace = BlockBehaviour.BlockStateBase.FULL_BLOCK_OCCLUSION_SHAPES;
+-            } else {
+-                this.occlusionShapesByFace = new VoxelShape[BlockBehaviour.BlockStateBase.DIRECTIONS.length];
+-
+-                for (Direction direction : BlockBehaviour.BlockStateBase.DIRECTIONS) {
+-                    this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction);
+-                }
+-            }
+-
+             this.propagatesSkylightDown = ((Block) this.owner).propagatesSkylightDown(this.asState());
+             this.lightDampening = ((Block) this.owner).getLightDampening(this.asState());
+         }
+@@ -943,7 +925,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+
+         public VoxelShape getFaceOcclusionShape(Direction direction) {
+-            return this.occlusionShapesByFace[direction.ordinal()];
++            // The voxel shape already caches each face. Keep canonical empty and full shapes.
++            if (this.solidRender) return Shapes.block();
++            return this.occlusionShape.isEmpty() ? Shapes.empty() : this.occlusionShape.getFaceShape(direction);
+         }
+
+         public VoxelShape getOcclusionShape() {
+@@ -1320,7 +1304,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+             private static final int SUPPORT_TYPE_COUNT = SupportType.values().length;
+             public final VoxelShape collisionShape;
+             public final boolean largeCollisionShape;
+-            private final boolean[] faceSturdy;
++            private final int faceSturdy;
+             public final boolean isCollisionShapeFullBlock;
+
+             private Cache(BlockState state) {
+@@ -1333,20 +1317,21 @@ public abstract class BlockBehaviour implements FeatureElement {
+                     this.largeCollisionShape = Arrays.stream(Direction.Axis.values()).anyMatch((direction_axis) -> {
+                         return this.collisionShape.min(direction_axis) < 0.0D || this.collisionShape.max(direction_axis) > 1.0D;
+                     });
+-                    this.faceSturdy = new boolean[BlockBehaviour.BlockStateBase.Cache.DIRECTIONS.length * BlockBehaviour.BlockStateBase.Cache.SUPPORT_TYPE_COUNT];
+-
++                    int supported = 0;
+                     for (Direction direction : BlockBehaviour.BlockStateBase.Cache.DIRECTIONS) {
+                         for (SupportType supporttype : SupportType.values()) {
+-                            this.faceSturdy[getFaceSupportIndex(direction, supporttype)] = supporttype.isSupporting(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO, direction);
++                            if (supporttype.isSupporting(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO, direction)) {
++                                supported |= 1 << getFaceSupportIndex(direction, supporttype);
++                            }
+                         }
+                     }
+-
++                    this.faceSturdy = supported;
+                     this.isCollisionShapeFullBlock = Block.isShapeFullBlock(state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+                 }
+             }
+
+             public boolean isFaceSturdy(Direction direction, SupportType supportType) {
+-                return this.faceSturdy[getFaceSupportIndex(direction, supportType)];
++                return (this.faceSturdy & (1 << getFaceSupportIndex(direction, supportType))) != 0;
+             }
+
+             private static int getFaceSupportIndex(Direction direction, SupportType supportType) {

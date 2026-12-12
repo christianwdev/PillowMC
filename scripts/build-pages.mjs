@@ -1,7 +1,7 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
-import { compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
+import { budgetSeries, compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
 import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
@@ -15,7 +15,11 @@ function positive(value) {
 
 // Export just the plotted values. The full per-run records are linked on GitHub.
 const data = { world: {}, hopper: {}, control: {}, spikes: {} };
-data.memory = memorySeries(JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json')));
+const standard = JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json'));
+data.memory = memorySeries(standard);
+const small = JSON.parse(read('benchmarks/results/small_ryzen_9900x.json'));
+const live = JSON.parse(read('benchmarks/results/live_ryzen_9900x.json'));
+data.budget = budgetSeries(small, live, standard, read('benchmarks/memory/small-linux.args'));
 const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
 data.packets = packetSeries(packets);
 data.wires = wireSeries(JSON.parse(read('benchmarks/results/wires_ryzen_9900x.json')));

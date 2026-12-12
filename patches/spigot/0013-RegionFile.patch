@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..a0f515848 100644
+index 8ea795818..c62ae8d6d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -39,8 +39,8 @@ index 8ea795818..a0f515848 100644
      private static final int CHUNK_NOT_PRESENT = 0;
 +
 +    // Fork optimization: thread-local reusable buffers + Inflater/Deflater for zero-allocation parallel compression/decompression
-+    private static final ThreadLocal<ReadScratch> READ_SCRATCH = ThreadLocal.withInitial(ReadScratch::new);
-+    private static final ThreadLocal<WriteScratch> WRITE_SCRATCH = ThreadLocal.withInitial(WriteScratch::new);
++    private static final net.minecraft.util.IdleScratch<ReadScratch> READ_SCRATCH = new net.minecraft.util.IdleScratch<>(ReadScratch::new);
++    private static final net.minecraft.util.IdleScratch<WriteScratch> WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(WriteScratch::new);
 +
 +    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
      private final RegionStorageInfo info;
@@ -53,11 +53,11 @@ index 8ea795818..a0f515848 100644
 -
          }
      }
- 
+
 @@ -130,57 +145,162 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
- 
+
 -    public synchronized @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
 -        int i = this.getOffset(pos);
 +    private static int readFully(FileChannel channel, ByteBuffer dst, long position) throws IOException {
@@ -71,7 +71,7 @@ index 8ea795818..a0f515848 100644
 +        }
 +        return total;
 +    }
- 
+
 -        if (i == 0) {
 -            return null;
 -        } else {
@@ -197,7 +197,7 @@ index 8ea795818..a0f515848 100644
 +                // Spigot end
 +                int l = k * 4096;
 +                ByteBuffer bytebuffer = ByteBuffer.allocate(l);
- 
+
 -                if (i1 == 0) {
 -                    RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
 +                readFully(this.file, bytebuffer, (long) j * 4096L);
@@ -214,7 +214,7 @@ index 8ea795818..a0f515848 100644
 -                        }
 +                    int i1 = bytebuffer.getInt();
 +                    byte b0 = bytebuffer.get();
- 
+
 -                        return this.createExternalChunkInputStream(pos, getExternalChunkVersion(b0));
 -                    } else if (j1 > bytebuffer.remaining()) {
 -                        RegionFile.LOGGER.error("Chunk {} stream is truncated: expected {} but read {}", new Object[]{pos, j1, bytebuffer.remaining()});
@@ -252,10 +252,10 @@ index 8ea795818..a0f515848 100644
 +            this.rwLock.readLock().unlock();
          }
      }
- 
+
 @@ -250,53 +370,58 @@ public class RegionFile implements AutoCloseable {
      }
- 
+
      public boolean doesChunkExist(ChunkPos pos) {
 -        int i = this.getOffset(pos);
 -
@@ -268,7 +268,7 @@ index 8ea795818..a0f515848 100644
 +        this.rwLock.readLock().lock();
 +        try {
 +            int i = this.getOffset(pos);
- 
+
 -            try {
 -                this.file.read(bytebuffer, (long) (j * 4096));
 -                ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
@@ -292,7 +292,7 @@ index 8ea795818..a0f515848 100644
 +                    } else {
 +                        int l = bytebuffer.getInt();
 +                        byte b0 = bytebuffer.get();
- 
+
 -                    if (isExternalStreamChunk(b0)) {
 -                        if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(b0))) {
 -                            return false;
@@ -301,7 +301,7 @@ index 8ea795818..a0f515848 100644
 +                            if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(b0))) {
 +                                return false;
 +                            }
- 
+
 -                        if (!Files.isRegularFile(this.getExternalChunkPath(pos), new LinkOption[0])) {
 -                            return false;
 -                        }
@@ -316,17 +316,17 @@ index 8ea795818..a0f515848 100644
 +                            if (!RegionFileVersion.isValidVersion(b0)) {
 +                                return false;
 +                            }
- 
+
 -                        if (l == 0) {
 -                            return false;
 -                        }
 +                            if (l == 0) {
 +                                return false;
 +                            }
- 
+
 -                        int i1 = l - 1;
 +                            int i1 = l - 1;
- 
+
 -                        if (i1 < 0 || i1 > 4096 * k) {
 -                            return false;
 +                            if (i1 < 0 || i1 > 4096 * k) {
@@ -334,7 +334,7 @@ index 8ea795818..a0f515848 100644
 +                            }
                          }
 -                    }
- 
+
 -                    return true;
 +                        return true;
 +                    }
@@ -348,10 +348,10 @@ index 8ea795818..a0f515848 100644
 +            this.rwLock.readLock().unlock();
          }
      }
- 
+
 @@ -305,58 +430,79 @@ public class RegionFile implements AutoCloseable {
      }
- 
+
      public void flush() throws IOException {
 -        this.file.force(true);
 +        this.rwLock.writeLock().lock();
@@ -361,7 +361,7 @@ index 8ea795818..a0f515848 100644
 +            this.rwLock.writeLock().unlock();
 +        }
      }
- 
+
      public void clear(ChunkPos pos) throws IOException {
 -        int i = getOffsetIndex(pos);
 -        int j = this.offsets.get(i);
@@ -369,7 +369,7 @@ index 8ea795818..a0f515848 100644
 +        try {
 +            int i = getOffsetIndex(pos);
 +            int j = this.offsets.get(i);
- 
+
 -        if (j != 0) {
 -            this.offsets.put(i, 0);
 -            this.timestamps.put(i, getTimestamp());
@@ -387,7 +387,7 @@ index 8ea795818..a0f515848 100644
 +            this.rwLock.writeLock().unlock();
          }
      }
- 
+
 -    protected synchronized void write(ChunkPos pos, ByteBuffer data) throws IOException {
 -        int i = getOffsetIndex(pos);
 -        int j = this.offsets.get(i);
@@ -449,7 +449,7 @@ index 8ea795818..a0f515848 100644
 +                }
 +                this.file.write(data, (long) (k1 * 4096));
 +            }
- 
+
 -        this.offsets.put(i, this.packSectorOffset(k1, j1));
 -        this.timestamps.put(i, getTimestamp());
 -        this.writeHeader();
@@ -470,11 +470,11 @@ index 8ea795818..a0f515848 100644
          }
 -
      }
- 
+
      private ByteBuffer createExternalStub() {
 @@ -391,7 +537,12 @@ public class RegionFile implements AutoCloseable {
      }
- 
+
      public boolean hasChunk(ChunkPos pos) {
 -        return this.getOffset(pos) != 0;
 +        this.rwLock.readLock().lock();
@@ -484,11 +484,11 @@ index 8ea795818..a0f515848 100644
 +            this.rwLock.readLock().unlock();
 +        }
      }
- 
+
      private static int getOffsetIndex(ChunkPos pos) {
 @@ -399,16 +550,20 @@ public class RegionFile implements AutoCloseable {
      }
- 
+
      public void close() throws IOException {
 +        this.rwLock.writeLock().lock();
          try {
@@ -510,7 +510,7 @@ index 8ea795818..a0f515848 100644
          }
 -
      }
- 
+
      private void padToFullSector() throws IOException {
 @@ -421,7 +576,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
@@ -518,10 +518,10 @@ index 8ea795818..a0f515848 100644
          }
 -
      }
- 
+
      private class ChunkBuffer extends ByteArrayOutputStream {
 @@ -453,4 +607,490 @@ public class RegionFile implements AutoCloseable {
- 
+
          void run() throws IOException;
      }
 +

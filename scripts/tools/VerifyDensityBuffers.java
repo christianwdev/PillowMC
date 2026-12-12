@@ -15,7 +15,60 @@ public final class VerifyDensityBuffers {
         }
     }
 
-    public static void main(String[] args) {
+    private static void idleWorkers() throws Exception {
+        var cache = new net.minecraft.util.IdleScratch<>(() -> new int[16]);
+        int[] first = cache.get();
+        first[0] = 13;
+        // The overflow is shared across threads. Expiring the slot must not
+        // clear a queue still held by an operation that started before the sweep.
+        var shared = net.minecraft.util.IdleScratch.shared(java.util.concurrent.ConcurrentLinkedQueue<Integer>::new);
+        var queue = shared.get();
+        java.util.stream.IntStream.range(0, 1024).parallel().forEach(i -> {
+            if (shared.get() != queue) throw new AssertionError("Split active overflow");
+            shared.get().offer(i);
+        });
+        var pool = DensityBufferArena.GLOBAL;
+        var held = pool.acquire(4096);
+        held.rawValues()[0] = 73;
+        var returned = pool.acquire(4096);
+        returned.close();
+        for (int i = 0; i < 4; i++) {
+            net.minecraft.util.IdleScratch.sweep();
+            if (cache.get() != first) throw new AssertionError("Active cache evicted");
+        }
+        if (shared.get() == queue || !shared.get().isEmpty() || queue.size() != 1024)
+            throw new AssertionError("Overflow expired unsafely");
+        if (held.rawValues()[0] != 73) throw new AssertionError("Active values modified");
+        var other = pool.acquire(4096);
+        if (other == held || other == returned) throw new AssertionError("Expired or checked out buffer reused");
+        other.close();
+        held.close();
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+            var all = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int t = 1; t <= 8; t++) {
+                int owner = t;
+                all.add(workers.submit(() -> {
+                    for (int i = 0; i < 10000; i++) {
+                        int[] a = cache.get();
+                        if (a[0] != 0 && a[0] != owner) throw new AssertionError("Worker alias");
+                        a[0] = owner;
+                        try (var outer = pool.acquire(96); var inner = pool.acquire(96)) {
+                            if (outer == inner) throw new AssertionError("Aliased scratch");
+                            outer.rawValues()[0] = i;
+                            inner.rawValues()[0] = -1;
+                            if (outer.rawValues()[0] != i) throw new AssertionError("Mutable alias");
+                        }
+                    }
+                }));
+            }
+            for (int i = 0; i < 500; i++) net.minecraft.util.IdleScratch.sweep();
+            for (var job : all) job.get();
+        }
+        if (cache.get() == first || first[0] != 13) throw new AssertionError("Idle detachment");
+    }
+
+    public static void main(String[] args) throws Exception {
+        idleWorkers();
         Set<ScopedDensityBuffer> live = Collections.newSetFromMap(new IdentityHashMap<>());
         var arena = new DensityBufferArena() {
             public ScopedDensityBuffer acquire(int size) {

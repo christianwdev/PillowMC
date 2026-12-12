@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
+import { createHash } from 'node:crypto';
+import { budgetSeries, compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
 
 test('Player load requires alternating pairs, complete ticks and all expected query hits', () => {
   const data = read('tracking');
@@ -214,10 +215,9 @@ test('Live heap diagnostics cover all phases and no retained sections', () => {
   }
 });
 
-test('Published gameplay and live heap tables agree with the raw runs', () => {
+test('Published gameplay tables agree with the raw runs', () => {
   const workload = readFileSync('benchmarks/tracking/README.md', 'utf8');
-  const memory = readFileSync('benchmarks/memory/README.md', 'utf8');
-  const mobs = mobSeries(read('mobs')), wires = wireSeries(read('wires')), heap = read('mobs_heap');
+  const mobs = mobSeries(read('mobs')), wires = wireSeries(read('wires'));
   for (const [key, label] of [['pillow','PillowMC'], ['stock','Stock Spigot']]) {
     const mobRow = [label, mobs.tick50[key].toFixed(2) + ' ms', mobs.tick95[key].toFixed(2) + ' ms',
       mobs.allocation[key].toFixed(2) + ' MiB'];
@@ -226,16 +226,92 @@ test('Published gameplay and live heap tables agree with the raw runs', () => {
       const row = [name, label, wires[mode].time[key].toFixed(2) + ' µs', wires[mode].allocation[key].toFixed(2) + ' KiB'];
       assert.ok(workload.includes('| ' + row.join(' | ') + ' |'), label + ' wire ' + mode);
     }
-    const middle = field => (heap[key].map(({phases: p}) => field(p)).sort((a,b) => a-b)[1] / 1048576).toFixed(2) + ' MiB';
-    const phases = [middle(p => p.idle.live_bytes), middle(p => p.loaded.live_bytes),
-      middle(p => p.loaded.live_bytes - p.idle.live_bytes), middle(p => p.released.live_bytes)];
-    assert.ok(memory.includes('| ' + [label,...phases].join(' | ') + ' |'), label + ' live heap');
+  }
+});
+
+const profile = readFileSync('benchmarks/memory/small-linux.args', 'utf8');
+const profileHash = createHash('sha256').update(profile).digest('hex');
+
+test('Memory build regression evidence covers every case, the failed assertion and its recheck', () => {
+  const {suite, recheck, profile_sha256} = read('memory_regressions');
+  assert.equal(profile_sha256, profileHash);
+  const {builds} = read('live');
+  for (const batch of [suite, recheck]) {
+    assert.equal(batch.pillow, builds.pillow.sha256);
+    assert.equal(batch.spigot, builds.spigot.sha256);
+    for (const state of Object.values(batch.flight)) {
+      assert.equal(state.phase, 'settle');
+      assert.equal(state.loaded, state.received - state.forgotten);
+      assert.ok(state.loaded > 0 && !state.missing && !state.extra);
+    }
+  }
+  assert.equal(Object.keys(suite.flight).length, 5);
+  assert.equal(Object.keys(recheck.flight).length, 1);
+  assert.equal(new Set(suite.results.map(x => x.name)).size, 52);
+  assert.deepEqual(suite.results.filter(x => x.status !== 'passed').map(x => x.name), ['FlatPalette']);
+  assert.match(suite.results.find(r => r.name === 'FlatPalette').error, /Snapshot reindexing/);
+  assert.deepEqual(recheck.results.map(r => r.name), ['Compile','FlatPalette','Reload','NormalFlight']);
+  assert.ok(recheck.results.every(x => x.status === 'passed'));
+});
+
+test('Two-CPU plugin probes used the published profile, seven pinned plugins and identical binaries', () => {
+  const small = read('small');
+  assert.equal(small.profile_sha256, profileHash);
+  for (const clients of [12,48]) {
+    const result = read(clients === 12 ? 'small_plugins' : 'small_plugins_48');
+    assert.equal(result.profile.sha256, profileHash);
+    assert.equal(result.lock, read('mobs_plugins').lock);
+    assert.deepEqual(result.plugins, read('mobs_plugins').plugins);
+    assert.equal(result.joinIntervalMs, clients === 48 ? 200 : 0);
+    assert.equal(result.preventCramming, clients === 48);
+    assert.deepEqual(result.passed.map(row => row.server), ['stock','pillow']);
+    for (const row of result.passed) {
+      assert.equal(result.builds[row.server], small.builds[row.server === 'stock' ? 'spigot' : 'pillow'].sha256);
+      assert.deepEqual(row, {server:row.server, clients, stands:1024, queryHits:clients * 512 * 100});
+    }
+  }
+});
+
+test('Live heap and Linux process comparisons agree with their independent raw samples and tables', () => {
+  const small = read('small'), live = read('live'), standard = read('memory');
+  const {small: pss, live: heap} = budgetSeries(small, live, standard, profile);
+  const docs = readFileSync('benchmarks/memory/README.md', 'utf8');
+  const mib = v => v.toFixed(2) + ' MiB';
+  for (const [k,name] of Object.entries({pillow:'PillowMC',spigot:'Spigot',vanilla:'Vanilla'})) {
+    assert.ok(docs.includes('| ' + [name,...[heap.idle[k],heap[1024][k],heap.released[k]].map(mib)].join(' | ') + ' |'));
+    const row = [pss.idle[k], pss[256][k], pss[1024][k], pss.released[k], small.builds[k].median_mib.peak_rss];
+    assert.ok(docs.includes('| ' + [name,...row.map(mib)].join(' | ') + ' |'));
+  }
+  for (const change of [
+    (s,l) => l.builds.vanilla.runs[1].phases.released.sections++,
+    (s,l) => l.builds.pillow.runs[0].phases.loaded.row_dictionaries = 0,
+    (s,l) => l.builds.spigot.median_mib.idle++,
+    (s,l) => l.cpus.pop(),
+    s => s.cpus.push(3),
+    s => s.flags.pop(),
+    s => s.order.reverse(),
+    s => s.builds.pillow.runs[1].gc.longest_ms = 0,
+    s => s.builds.pillow.runs[0].phases_kib.idle.pss_samples[0] = -1,
+    s => s.builds.vanilla.runs[1].peak_rss_kib = 1,
+    s => s.builds.spigot.sha256 = s.builds.pillow.sha256,
+    s => s.builds.pillow.runs[2].still_loaded++
+  ]) {
+    const a = structuredClone(small), b = structuredClone(live);
+    change(a,b);
+    assert.throws(() => budgetSeries(a,b,standard,profile));
   }
 });
 
 test('Memory chart checks the sample medians and unloading', () => {
   const data = read('memory');
   assert.equal(Object.keys(memorySeries(data)['1024']).length, 5);
+  const docs = readFileSync('benchmarks/memory/README.md', 'utf8');
+  for (const [key, name] of Object.entries({calcite:'Calcite', pillow:'PillowMC', spigot:'Spigot', vanilla:'Vanilla', paper:'Paper'})) {
+    const build = data.builds[key];
+    const values = ['idle','256','1024','released','peak_rss'].map(k =>
+      build.median_mib[k].toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}));
+    assert.ok(docs.includes('| ' + [name, ...values].join(' | ') + ' |'), name + ' standard memory');
+  }
   for (const change of [
     d => d.builds.pillow.runs.pop(),
     d => d.builds.calcite.runs[0].still_loaded++,

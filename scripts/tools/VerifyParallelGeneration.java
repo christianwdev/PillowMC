@@ -13,6 +13,11 @@ import net.minecraft.server.level.GenerationChunkHolder;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.blockscan.BlockScanUtils;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.shapes.BooleanOp;
@@ -31,13 +36,74 @@ public final class VerifyParallelGeneration {
             for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
                 checkShape(state.getBlockSupportShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
                 checkShape(state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+                VoxelShape shape = state.getOcclusionShape();
+                for (Direction face : Direction.values()) {
+                    VoxelShape expected = shape.isEmpty() ? Shapes.empty()
+                            : Block.isShapeFullBlock(shape) ? Shapes.block() : shape.getFaceShape(face);
+                    if (state.getFaceOcclusionShape(face) != expected) throw new AssertionError("Occlusion " + state + face);
+                    for (var type : net.minecraft.world.level.block.SupportType.values()) {
+                        boolean direct = type.isSupporting(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO, face);
+                        if (direct != state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, face, type))
+                            throw new AssertionError("Support " + state + face + type);
+                    }
+                }
                 states++;
             }
+            // Race the first population of each face on a nontrivial shape.
+            VoxelShape cold = Shapes.or(Shapes.box(0,0,0,0.5,1,0.25), Shapes.box(0,0,0,1,0.5,1));
+            var faces = new java.util.concurrent.atomic.AtomicReferenceArray<VoxelShape>(6);
+            java.util.stream.IntStream.range(0, 4096).parallel().forEach(i -> {
+                Direction face = Direction.values()[i % 6];
+                VoxelShape got = cold.getFaceShape(face);
+                faces.compareAndSet(face.ordinal(), null, got);
+                if (got != faces.get(face.ordinal())) throw new AssertionError("Racing face " + face);
+            });
+            checkRowScans();
             checkClaims();
             System.out.println("Verified support and collision shapes for " + states
                     + " states, 1000 claim cycles and all generation stages with " + WORKERS + " workers");
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    private static void checkRowScans() {
+        var palette = java.util.List.of(Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(),
+                Blocks.DIRT.defaultBlockState(), Blocks.WATER.defaultBlockState());
+        var strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+        var raw = new long[256];
+        for (int i = 0; i < 4096; i++) {
+            int id = (i ^ (i >> 4) ^ (i >> 8)) & 3;
+            raw[i >> 4] |= (long) id << ((i & 15) * 4);
+        }
+        var states = PalettedContainer.unpackDirect(strategy, palette, raw);
+        if (states.packedRows() == null) throw new AssertionError("Expected row dictionary");
+        var section = new LevelChunkSection(states, null);
+        BlockPos origin = new BlockPos(-48, -64, 160);
+        for (boolean changed : new boolean[]{false, true}) {
+            if (changed) {
+                section.setBlockState(3, 2, 1, Blocks.STONE.defaultBlockState());
+                if (states.packedRows() != null) throw new AssertionError("Row edit did not expand");
+            }
+            for (int mask = 0; mask < 16; mask++) {
+                int selected = mask;
+                java.util.function.Predicate<BlockState> match = state -> (selected & (1 << palette.indexOf(state))) != 0;
+                var expected = new ArrayList<BlockPos>();
+                for (int y = 2; y <= 14; y++) for (int z = 1; z <= 15; z++) for (int x = 3; x <= 13; x++) {
+                    if (match.test(section.getBlockState(x,y,z))) expected.add(origin.offset(x,y,z));
+                }
+                for (int limit : new int[]{7,4097}) {
+                    int[] seen = {0};
+                    boolean stopped = BlockScanUtils.findBlocksInSection(section, origin, 3,2,1,13,14,15,match,(pos,state) -> {
+                        if (!expected.get(seen[0]++).equals(pos) || state != section.getBlockState(
+                                pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15))
+                            throw new AssertionError("Incorrect row traversal");
+                        return net.minecraft.util.Continuation.abortIf(seen[0] == limit);
+                    });
+                    if (stopped != (expected.size() >= limit) || seen[0] != Math.min(limit, expected.size()))
+                        throw new AssertionError("Scan termination");
+                }
+            }
         }
     }
 

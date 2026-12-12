@@ -1,8 +1,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 
 // Inline the site's pixel icons. Standalone downloads need no external assets or scripts.
-function poster({id, title, metric, caption, labels, values, digits, note}) {
-  const icon = readFileSync('site/' + (id === 'packets' ? 'packet' : id) + '.svg', 'utf8')
+function poster({id, title, metric, caption, labels, values, digits, note, art = id}) {
+  const icon = readFileSync('site/' + (art === 'packets' ? 'packet' : art) + '.svg', 'utf8')
     .replace('<svg ', '<svg x="1090" y="40" width="94" height="94" ');
   const keys = Object.keys(labels);
   const max = Math.max(...keys.map(key => values[key]));
@@ -46,6 +46,15 @@ export function posters(data) {
     note:'24 logical CPUs. No players or plugins. Java heap from 512 MiB to 4 GiB. No forced garbage collection.',
     labels:{calcite:'Calcite', pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot', paper:'Paper'},
     values:data.memory['1024'], digits:2});
+  const jvms = {pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot'};
+  poster({id:'small', art:'memory', title:'512 MiB heap limit', metric:'Process tree PSS in MiB  ·  Lower is better',
+    caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
+    note:'Two logical CPUs. Same G1 settings for each server. No players or plugins. Process memory includes more than heap.',
+    labels:jvms, values:data.budget.small['1024'], digits:2});
+  poster({id:'live', art:'memory', title:'Live Java heap', metric:'Reachable Java objects in MiB  ·  Lower is better',
+    caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
+    note:'24 logical CPUs. No players or plugins. Full GC before each reading. Excludes native allocations and unused heap.',
+    labels:jvms, values:data.budget.live['1024'], digits:2});
   poster({id:'packets', title:'Chunk packet encoding', metric:'Packets per second  ·  Higher is better',
     caption:'One logical CPU  ·  Median of three starts  ·  540,000 packets per run  ·  Java 25',
     note:'Includes chunk and light data from 225 loaded chunks. Excludes compression, network delivery and rendering.',

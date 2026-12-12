@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
-index ae8b0f5..3db9294 100644
+index ae8b0f5..b1d2046 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 @@ -3,9 +3,7 @@ package net.minecraft.world.level.levelgen;
@@ -18,9 +18,9 @@ index ae8b0f5..3db9294 100644
  import net.minecraft.world.level.chunk.ChunkAccess;
 +import net.minecraft.world.level.chunk.LevelChunkSection;
  import org.slf4j.Logger;
- 
+
  public class Heightmap {
-@@ -32,59 +31,177 @@ public class Heightmap {
+@@ -32,59 +31,180 @@ public class Heightmap {
      private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = (blockstate) -> {
          return blockstate.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
      };
@@ -66,23 +66,26 @@ index ae8b0f5..3db9294 100644
 +    }
 +
      private final BitStorage data;
-+    private final short[] heights = new short[256];
++    // Generation writes each column repeatedly. Saved chunks stay packed,
++    // even after edits, and need no second 256-entry height array.
++    private short[] heights;
 +    private final int minY;
++    private boolean loaded;
 +    private boolean dirty;
      private final Predicate<BlockState> isOpaque;
 +    private final int opaqueFlagBit;
      private final ChunkAccess chunk;
- 
+
      public Heightmap(ChunkAccess chunk, Heightmap.Types heightmapType) {
          this.isOpaque = heightmapType.isOpaque();
 +        this.opaqueFlagBit = bitForType(heightmapType);
          this.chunk = chunk;
 +        this.minY = chunk.getMinY();
          int i = Mth.ceillog2(chunk.getHeight() + 1);
- 
+
          this.data = new SimpleBitStorage(i, 256);
      }
- 
+
 -    public static void primeHeightmaps(ChunkAccess chunk, Set<Heightmap.Types> types) {
 -        if (!types.isEmpty()) {
 -            int i = types.size();
@@ -111,7 +114,7 @@ index ae8b0f5..3db9294 100644
 +        }
 +        return this.isOpaque.test(state);
 +    }
- 
+
 -                    for (int i1 = j - 1; i1 >= chunk.getMinY(); --i1) {
 -                        blockpos_mutableblockpos.set(k, i1, l);
 -                        BlockState blockstate = chunk.getBlockState(blockpos_mutableblockpos);
@@ -122,7 +125,7 @@ index ae8b0f5..3db9294 100644
 +        }
 +        return (getHeightmapFlags(sid, null) & bit) != 0;
 +    }
- 
+
 -                        if (!blockstate.is(Blocks.AIR)) {
 -                            for (int j1 = 0; j1 < ((List) list1).size(); ++j1) {
 -                                Heightmap heightmap = (Heightmap) list1.get(j1);
@@ -141,7 +144,7 @@ index ae8b0f5..3db9294 100644
 +            allBits[idx] = hm.opaqueFlagBit;
 +            ++idx;
 +        }
- 
+
 -                                if (heightmap.isOpaque.test(blockstate)) {
 -                                    heightmap.setHeight(k, l, i1 + 1);
 -                                    list1.remove(j1);
@@ -227,8 +230,8 @@ index ae8b0f5..3db9294 100644
 -
          }
      }
- 
-@@ -94,23 +211,60 @@ public class Heightmap {
+
+@@ -94,23 +214,60 @@ public class Heightmap {
          if (localY <= l - 2) {
              return false;
          } else {
@@ -292,41 +295,45 @@ index ae8b0f5..3db9294 100644
 +                    }
 +                    y = secBaseY - 1;
                  }
- 
+
 -                this.setHeight(localX, localZ, this.chunk.getMinY());
 +                this.setHeight(localX, localZ, worldMinY);
                  return true;
              }
- 
-@@ -127,11 +281,12 @@ public class Heightmap {
+
+@@ -127,11 +284,17 @@ public class Heightmap {
      }
- 
+
      private int getFirstAvailable(int index) {
 -        return this.data.get(index) + this.chunk.getMinY();
-+        return this.heights[index] + this.minY;
++        return (this.heights != null ? this.heights[index] : this.data.get(index)) + this.minY;
      }
- 
+
      private void setHeight(int x, int z, int height) {
 -        this.data.set(getIndex(x, z), height - this.chunk.getMinY());
++        if (this.loaded) {
++            this.data.set(getIndex(x, z), height - this.minY);
++            return;
++        }
++        if (this.heights == null) this.heights = new short[256];
 +        this.heights[getIndex(x, z)] = (short) (height - this.minY);
 +        this.dirty = true;
      }
- 
+
      public void setRawData(ChunkAccess chunk, Heightmap.Types type, long[] data) {
-@@ -139,6 +294,10 @@ public class Heightmap {
- 
+@@ -139,6 +302,9 @@ public class Heightmap {
+
          if (along1.length == data.length) {
              System.arraycopy(data, 0, along1, 0, data.length);
-+            for (int i = 0; i < 256; ++i) {
-+                this.heights[i] = (short) this.data.get(i);
-+            }
++            this.loaded = true;
++            this.heights = null;
 +            this.dirty = false;
          } else {
              Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), along1.length, data.length});
              primeHeightmaps(chunk, EnumSet.of(type));
-@@ -146,6 +305,12 @@ public class Heightmap {
+@@ -146,6 +312,12 @@ public class Heightmap {
      }
- 
+
      public long[] getRawData() {
 +        if (this.dirty) {
 +            for (int i = 0; i < 256; ++i) {
@@ -336,4 +343,4 @@ index ae8b0f5..3db9294 100644
 +        }
          return this.data.getRaw();
      }
- 
+

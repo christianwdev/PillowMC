@@ -39,6 +39,12 @@ public final class VerifyTracking extends JavaPlugin {
     private long nanos, bytes, queryNanos, queryBytes, hits;
 
     public void onEnable() {
+        if (Boolean.getBoolean("probe.small")) {
+            long max = Runtime.getRuntime().maxMemory();
+            int cpus = Runtime.getRuntime().availableProcessors();
+            if (max != 512L * 1024 * 1024 || cpus != 2) throw new AssertionError("Budget " + max + " bytes, " + cpus + " CPUs");
+            getLogger().info("Verified 512 MiB heap limit and two logical CPUs");
+        }
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             try { step(); }
             catch (Exception e) { throw new AssertionError(e); }

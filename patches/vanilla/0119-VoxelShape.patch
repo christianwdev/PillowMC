@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java b/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
-index 7e66659..5093958 100644
+index 7e66659..2bb7e81 100644
 --- a/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
 +++ b/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
 @@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.doubles.DoubleList;
@@ -10,10 +10,13 @@ index 7e66659..5093958 100644
  import net.minecraft.core.AxisCycle;
  import net.minecraft.core.BlockPos;
  import net.minecraft.core.Direction;
-@@ -22,11 +23,95 @@ public abstract class VoxelShape {
+@@ -21,12 +22,97 @@ import org.jspecify.annotations.Nullable;
+ public abstract class VoxelShape {
 
      protected final DiscreteVoxelShape shape;
-     private @Nullable VoxelShape @Nullable [] faces;
+-    private @Nullable VoxelShape @Nullable [] faces;
++    private static final java.lang.invoke.VarHandle FACE = java.lang.invoke.MethodHandles.arrayElementVarHandle(VoxelShape[].class);
++    private volatile @Nullable VoxelShape @Nullable [] faces;
 +    // PillowMC: the many unused face slices need no bounds. Publish all six
 +    // coordinates and the classification together on first collision.
 +    private record CollisionBox(byte kind, double minX, double minY, double minZ,
@@ -106,7 +109,7 @@ index 7e66659..5093958 100644
      public double min(Direction.Axis axis) {
          int i = this.shape.firstFull(axis);
 
-@@ -65,12 +150,41 @@ public abstract class VoxelShape {
+@@ -65,12 +151,41 @@ public abstract class VoxelShape {
          return this.move(delta.x, delta.y, delta.z);
      }
 
@@ -149,7 +152,49 @@ index 7e66659..5093958 100644
      }
 
      public VoxelShape optimize() {
-@@ -222,6 +336,60 @@ public abstract class VoxelShape {
+@@ -171,24 +286,25 @@ public abstract class VoxelShape {
+     }
+
+     public VoxelShape getFaceShape(Direction direction) {
+-        if (!this.isEmpty() && this != Shapes.block()) {
+-            if (this.faces != null) {
+-                VoxelShape voxelshape = this.faces[direction.ordinal()];
+-
+-                if (voxelshape != null) {
+-                    return voxelshape;
+-                }
+-            } else {
+-                this.faces = new VoxelShape[6];
+-            }
+-
+-            VoxelShape voxelshape1 = this.calculateFace(direction);
++        VoxelShape[] cached = this.faces;
++        if (cached != null) {
++            VoxelShape face = (VoxelShape) FACE.getAcquire(cached, direction.ordinal());
++            if (face != null) return face;
++        }
++        if (this == Shapes.block() || this.isEmpty()) return this;
++        return this.cacheFace(direction);
++    }
+
+-            this.faces[direction.ordinal()] = voxelshape1;
+-            return voxelshape1;
+-        } else {
+-            return this;
++    // First use can now come from several chunk workers, after registry bootstrap.
++    private synchronized VoxelShape cacheFace(Direction direction) {
++        VoxelShape[] cached = this.faces;
++        if (cached == null) cached = new VoxelShape[6];
++        int i = direction.ordinal();
++        if (cached[i] == null) {
++            FACE.setRelease(cached, i, this.calculateFace(direction));
++            this.faces = cached;
+         }
++        return cached[i];
+     }
+
+     private VoxelShape calculateFace(Direction direction) {
+@@ -222,6 +338,60 @@ public abstract class VoxelShape {
      }
 
      public double collide(Direction.Axis axis, AABB moving, double distance) {

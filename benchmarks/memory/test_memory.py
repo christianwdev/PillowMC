@@ -7,10 +7,69 @@ from statistics import median
 from unittest.mock import Mock, patch
 
 import measure
+import budget
 import cycles
 import generation
 import live_heap
 from summarize import PHASES, read_run
+
+
+class BudgetTests(unittest.TestCase):
+    def test_rotated_fresh_starts(self):
+        trials = list(budget.plan("small"))
+        self.assertEqual(len(set(folder for folder, _ in trials)), 9)
+        for i in range(3):
+            self.assertEqual({name for _, name in trials[i::3]}, set(budget.ENGINES))
+            self.assertEqual({name for _, name in trials[3*i:3*i+3]}, set(budget.ENGINES))
+
+    def test_pause_log_rejects_partial_and_wrong_collectors(self):
+        log = "Using G1\nGC(0) Pause Young 93M->20M(128M) 2.125ms\nGC(1) Pause Full 28.281ms\n"
+        self.assertEqual(budget.pauses(log), dict(count=2, total_ms=30.406, longest_ms=28.281, full=1))
+        for text in ("Using G1", log.replace("G1", "Serial"), log.rstrip()[:-1]):
+            with self.assertRaises(ValueError):
+                budget.pauses(text)
+
+    def test_budget_is_same_for_every_launch(self):
+        java = budget.flags()
+        self.assertEqual([x for x in java if x.startswith("-Xmx")], ["-Xmx512M"])
+        self.assertEqual([x for x in java if x.startswith("-Xms")], ["-Xms96M"])
+        self.assertIn("-XX:+UseG1GC", java)
+        self.assertNotIn("-XX:NativeMemoryTracking=summary", java)
+        with tempfile.TemporaryDirectory() as temp, patch.object(budget, "Session") as session:
+            server = session.return_value
+            server.result = {"still_loaded": 1}
+            for name in budget.ENGINES:
+                with self.assertRaisesRegex(RuntimeError, "Unreleased"):
+                    budget.trial(Path(temp), name)
+                self.assertEqual(session.call_args.kwargs["java"], java)
+            self.assertEqual(server.finish.call_count, 3)
+
+    def test_live_summary_requires_matching_scan_and_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            command = measure.JAVA + ["-XX:NativeMemoryTracking=summary", "-Xlog:gc:file=gc.log",
+                                      "-jar", "pillow.jar", "--nogui"]
+            result = dict(command=command, seed=measure.SEED, sha256="jar", engine="pillow", cpus=[0], phases={})
+            for phase in ("idle", "loaded", "released"):
+                n = 25000 if phase == "loaded" else 0
+                text = (f"1: {n} 1234 net.minecraft.world.level.chunk.LevelChunkSection\n"
+                        "2: 500 1000 net.minecraft.world.level.chunk.PalettedContainer$PackedRows\n"
+                        f"Total {n+500} 2234\n")
+                (folder / (phase + "-histo")).write_text(text)
+                result["phases"][phase] = live_heap.histogram(text)
+            def check():
+                (folder / "result.json").write_text(json.dumps(result))
+                return budget.live_run(folder, "pillow", "jar")
+            self.assertEqual(check()["phases"]["loaded"]["row_dictionaries"], 500)
+            for key, value in [("engine", "vanilla"), ("command", ["java"]), ("sha256", "wrong")]:
+                with patch.dict(result, {key:value}), self.assertRaises(ValueError):
+                    check()
+            with patch.dict(result["phases"]["idle"], {"live_bytes":999}), self.assertRaises(ValueError):
+                check()
+            (folder / "released-histo").write_text((folder / "loaded-histo").read_text())
+            result["phases"]["released"] = result["phases"]["loaded"]
+            with self.assertRaisesRegex(ValueError, "retained"):
+                check()
 
 
 class CensusTests(unittest.TestCase):

@@ -24,7 +24,9 @@ public final class VerifyFlatPalette {
         verifyUniform(registry, Strategy.createForBiomes(ids), 3);
         verifyConcurrent(registry, strategy);
         verifyConflict(registry, strategy);
-        verifySnapshot(registry, strategy);
+        verifySnapshot(registry, strategy, false);
+        verifySnapshot(registry, strategy, true);
+        verifyRows(registry, strategy);
         Random rng = new Random(54321);
         for (int count : new int[] {1, 2, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 1024}) {
             for (int span : new int[] {1, 13, 4096}) {
@@ -68,15 +70,20 @@ public final class VerifyFlatPalette {
         if (Arrays.asList(args).contains("--bench")) benchmarkPacking(registry, strategy);
     }
 
-    private static void verifySnapshot(Object[] entries, Strategy<Object> strategy) throws Exception {
+    private static void verifySnapshot(Object[] entries, Strategy<Object> strategy, boolean compact) throws Exception {
         // Equal objects are distinct registry values. Duplicate IDs for the same
         // object must collapse. The first two input words need the same remap.
         Object a = new String("same"), b = new String("same");
         long[] words = new long[256];
         Arrays.fill(words, 0x3120312031203120L);
         words[255] = 0x0000000000000002L;
+        if (!compact) {
+            // Keep the original disposable-array ownership check on an uncompressed section.
+            for (int i = 2; i < 255; i++) words[i] = (i & 3) | ((i & 12) << 2) | ((i & 48) << 4) | ((i & 192) << 6);
+        }
         var live = PalettedContainer.unpackDirect(strategy, List.of(a, b, a, entries[4]), words);
         var snapshot = live.copy();
+        if ((snapshot.packedRows() != null) != compact) throw new AssertionError("Unexpected snapshot representation");
         var field = PalettedContainer.class.getDeclaredField("data");
         field.setAccessible(true);
         long[] owned = ((PalettedContainer.Data<?>) field.get(snapshot)).storage().getRaw();
@@ -85,7 +92,8 @@ public final class VerifyFlatPalette {
         long[] reference = expected.storage().orElseThrow().toArray();
         live.set(0, 0, 0, entries[99]);
         var packed = CompletableFuture.supplyAsync(() -> snapshot.takePackedSnapshot(strategy)).join();
-        if (packed.rawStorage() != owned || packed.paletteEntries().size() != 3
+        // A dictionary owns no flat array. getRaw must return an isolated expansion.
+        if ((packed.rawStorage() == owned) == compact || packed.paletteEntries().size() != 3
                 || packed.paletteEntries().get(0) != a || packed.paletteEntries().get(1) != b
                 || !Arrays.equals(reference, packed.rawStorage())) throw new AssertionError("Snapshot reindexing");
         snapshot.set(0, 0, 0, entries[7]);
@@ -95,6 +103,65 @@ public final class VerifyFlatPalette {
         verifyStorage(restored, strategy);
         packed.rawStorage()[0] = 0;
         if (live.get(0, 0, 0) != entries[99]) throw new AssertionError("NBT mutation reached live chunk");
+    }
+
+    private static void verifyRows(Object[] entries, Strategy<Object> strategy) {
+        List<Object> palette = Arrays.asList(entries).subList(0, 16);
+        for (int count : new int[]{1, 2, 15, 63, 127, 128, 129, 159, 160, 161, 255, 256}) {
+            long[] raw = new long[256];
+            for (int r = 0; r < 256; r++) {
+                long v = (r * 157) % count;
+                raw[r] = v ^ (v << 32) ^ 0xfedcba9876543210L; // colliding Long.hashCode, signed words
+            }
+            var loaded = PalettedContainer.unpackDirect(strategy, palette, raw.clone());
+            if ((loaded.packedRows() != null) != (count <= 160)) throw new AssertionError("Row threshold " + count);
+            var plain = new PalettedContainer<>(entries[0], strategy);
+            for (int i = 0; i < 16; i++) plain.setUnchecked(i,0,0,entries[i]);
+            int[] counts = new int[16];
+            for (int i = 0; i < 4096; i++) {
+                int id = (int) (raw[i >> 4] >>> ((i & 15) * 4)) & 15;
+                counts[id]++;
+                plain.setUnchecked(i & 15, i >> 8, i >> 4 & 15, entries[id]);
+                if (loaded.get(i) != entries[id]) throw new AssertionError("Row index " + i);
+            }
+            loaded.count((v, n) -> counts[palette.indexOf(v)] -= n);
+            if (!Arrays.equals(counts, new int[16])) throw new AssertionError("Row histogram");
+            byte[] wire = encode(plain);
+            if (wire.length != loaded.getSerializedSize() || !Arrays.equals(wire, encode(loaded)))
+                throw new AssertionError("Row wire " + count);
+            FriendlyByteBuf direct = new FriendlyByteBuf(Unpooled.directBuffer());
+            try {
+                loaded.write(direct);
+                byte[] bytes = new byte[direct.readableBytes()];
+                direct.readBytes(bytes);
+                if (!Arrays.equals(wire, bytes)) throw new AssertionError("Direct wire");
+            } finally { direct.release(); }
+            verifyStorage(loaded, strategy);
+            var copy = loaded.copy();
+            var replaced = loaded.copy();
+            var input = new FriendlyByteBuf(Unpooled.wrappedBuffer(wire));
+            try {
+                replaced.read(input);
+                if (input.isReadable() || !Arrays.equals(encode(replaced), wire)) throw new AssertionError("Row read");
+            } finally { input.release(); }
+            Object before = loaded.get(1,2,3);
+            if (copy.getAndSet(1,2,3,entries[6]) != before || copy.get(1,2,3) != entries[6])
+                throw new AssertionError("Previous block");
+            var filled = loaded.copy();
+            filled.fillWithExistingPalette(entries[2]);
+            if (filled.get(15,15,15) != entries[2]) throw new AssertionError("Fill");
+            var unchecked = loaded.copy();
+            unchecked.setUnchecked(15,15,15,entries[7]);
+            if (unchecked.get(4095) != entries[7]) throw new AssertionError("Unchecked write");
+            var resize = loaded.copy();
+            resize.set(0,0,0,entries[16]);
+            plain.set(0,0,0,entries[16]);
+            if (!Arrays.equals(encode(plain), encode(resize)) || !Arrays.equals(encode(loaded), wire))
+                throw new AssertionError("Row snapshot or resize");
+            verifyStorage(resize, strategy);
+        }
+        if (PalettedContainer.unpackDirect(strategy, palette, new long[255]) != null)
+            throw new AssertionError("Short row data accepted");
     }
 
     private static void verifyUniform(Object[] entries, Strategy<Object> strategy, int max) throws ReflectiveOperationException {

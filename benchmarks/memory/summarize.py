@@ -12,12 +12,12 @@ from measure import ASSETS, CONFIG, JAVA, SCENES, SEED, digest
 PHASES = ("idle", "256", "1024", "released")
 
 
-def read_run(folder, engine, sha):
+def read_run(folder, engine, sha, *, java=JAVA):
     result = json.loads((folder / "result.json").read_text())
     if result["engine"] != engine or result["sha256"] != sha or result["seed"] != SEED:
         raise ValueError(f"Unexpected engine, build or seed in {folder}")
     command = result["command"]
-    expected = ["calcite"] if engine == "calcite" else JAVA + ["-jar", engine + ".jar", "--nogui"]
+    expected = ["calcite"] if engine == "calcite" else java + ["-jar", engine + ".jar", "--nogui"]
     if [Path(arg).name for arg in command] != expected:
         raise ValueError(f"Unexpected command in {folder}")
     if result["still_loaded"]:
