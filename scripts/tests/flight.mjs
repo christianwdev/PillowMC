@@ -24,10 +24,35 @@ export function view(x, z, radius) {
   return wanted;
 }
 
+// Spigot validates a teleport acknowledgement as movement. Before the first
+// connection tick its movement baseline can still be (0, 0, 0). Wait for a
+// complete tick between two VerifyChunkSender pulses before acknowledging.
+export function flightClock() {
+  let pending, pulses = 0;
+  return {
+    position(ack) {
+      assert.ok(!pending, 'Position correction before acknowledgement');
+      pending = ack;
+      pulses = 0;
+    },
+    pulse(packet) {
+      if (packet.readFloatBE() !== 0.5 || decode(packet, 4)[0] !== 7) return false;
+      if (!pending) return true;
+      if (++pulses === 2) {
+        const ack = pending;
+        pending = undefined;
+        ack();
+      }
+      return false;
+    }
+  };
+}
+
 export async function flight(cwd, radius, speed, quota, multiplier = 20, threshold = -1, flags = []) {
   await installPlugin(cwd, 'ChunkSender');
   const port = await loopbackPort();
   const seen = new Set();
+  const clock = flightClock();
   let socket, timer, fail, command, send, batch = null, batches = 0;
   let received = 0, forgotten = 0, tick = 0, stable = 0, moved = 0;
   let cx, cz, x, y, z, home, phase = 'spawn', turn = false, returned = false;
@@ -88,17 +113,22 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
       x = p.readDoubleBE(i);
       y = p.readDoubleBE(i + 8);
       z = p.readDoubleBE(i + 16);
-      send(0, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
-      if (!timer) {
-        send(44);
-        timer = setInterval(() => { try { move(); } catch (e) { fail(e); } }, 50);
-      } else {
+      canMove = false;
+      if (timer) {
         assert.equal(phase, 'teleport', 'Unexpected position correction');
-        assert.equal(key(x,z), '-0.5,-0.5');
-        home = '-1,-1';
-        phase = 'out';
+        assert.deepEqual([x,y,z], [-0.5,180,-0.5]);
       }
-    } else if (id === 105) {
+      clock.position(() => {
+        send(0, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+        if (!timer) {
+          send(44);
+          timer = setInterval(() => { try { move(); } catch (e) { fail(e); } }, 50);
+        } else {
+          home = '-1,-1';
+          phase = 'out';
+        }
+      });
+    } else if (id === 105 && clock.pulse(p)) {
       canMove = true;
     } else if (id === 96) {
       const [a,i] = decode(p);
@@ -152,6 +182,7 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
     close() { clearInterval(timer); socket?.destroy(); }
   });
   assert.equal(phase, 'done', 'Never stabilized. Inspect flight.jsonl');
+  assert.doesNotMatch(output, /FlyProbe moved too quickly!/);
   if (threshold >= 0) assert.equal(compressedChunks, received, 'Expected all chunk packets to be compressed');
   requireLine(output, new RegExp('FLIGHT_SPEED_' + multiplier + 'X'));
   requireLine(output, /LATE_READY_OK /);

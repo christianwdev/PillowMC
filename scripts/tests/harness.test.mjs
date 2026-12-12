@@ -5,11 +5,29 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { at, dir, files, requireLine, run } from './harness.mjs';
 import { validate } from './coverage.mjs';
-import { view, inView } from './flight.mjs';
+import { view, inView, flightClock } from './flight.mjs';
 import { heapBytes, readRollup } from '../../benchmarks/plugins/memory.mjs';
 
 const work = mkdtempSync(join(dir(at('.tools/tests')), 'runner-'));
 const child = (source, options) => run(work, process.execPath, ['-e', source], options);
+
+test('Spawn and route teleports need a full tick before acknowledgement and reject corrections', () => {
+  const clock = flightClock();
+  const pulse = Buffer.from([0x3f,0,0,0,7,0]);
+  let acks = 0;
+  for (const expected of [1, 2]) {
+    clock.position(() => acks++);
+    assert.equal(clock.pulse(Buffer.alloc(6)), false);
+    assert.equal(clock.pulse(pulse), false);
+    assert.equal(clock.pulse(Buffer.from([0x3f,0,0,0,0,0])), false);
+    assert.equal(acks, expected - 1);
+    assert.throws(() => clock.position(() => {}), /correction/);
+    assert.equal(clock.pulse(pulse), false);
+    assert.equal(acks, expected);
+    assert.equal(clock.pulse(pulse), true);
+    assert.equal(acks, expected);
+  }
+});
 
 test('Line observers receive the PID of the actual child', async () => {
   let observed;
