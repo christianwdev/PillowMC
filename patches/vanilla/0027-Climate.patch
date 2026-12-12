@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index cf4ff2c..b1dda61 100644
+index cf4ff2c..7771a2b 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
-@@ -53,11 +53,336 @@ public class Climate {
+@@ -53,11 +53,382 @@ public class Climate {
      protected static final class RTree<T> {
  
          private static final int CHILDREN_PER_NODE = 19;
@@ -25,6 +25,8 @@ index cf4ff2c..b1dda61 100644
 +        private final Object[] flatLeaves;
 +        private final long globalMinDepth;
 +        private final long globalMaxDepth;
++        private record DepthGroups(int first, int second, int[] exceptions) {}
++        private final @Nullable DepthGroups depthGroups;
 +        private final ThreadLocal<int[]> flatLastLeaf = ThreadLocal.withInitial(() -> new int[]{-1});
  
          private RTree(Climate.RTree.Node<T> root) {
@@ -111,6 +113,34 @@ index cf4ff2c..b1dda61 100644
 +            }
 +            this.globalMinDepth = minD4;
 +            this.globalMaxDepth = maxD4;
++            this.depthGroups = findDepthGroups();
++        }
++
++        // Most Overworld entries use two point depths. Discover these from
++        // the loaded tree and fall back for more complicated custom biome sets.
++        private @Nullable DepthGroups findDepthGroups() {
++            if (this.flatBoundsInt == null || this.flatLeaves.length < 32) return null;
++            int[] leaves = new int[8];
++            var counts = new java.util.HashMap<Integer, Integer>();
++            for (int node = 0; node < this.flatChildStart.length; node++) {
++                if (this.flatChildStart[node] >= 0) continue;
++                int low = this.flatBoundsInt[node * 12];
++                if (low == this.flatBoundsInt[node * 12 + 1]) counts.merge(low, 1, Integer::sum);
++                if (counts.size() > leaves.length + 2) return null;
++            }
++            int[] depths = counts.entrySet().stream().filter(e -> e.getValue() > leaves.length)
++                    .mapToInt(e -> e.getKey()).toArray();
++            if (depths.length != 2) return null;
++            int count = 0;
++            for (int node = 0; node < this.flatChildStart.length; node++) {
++                if (this.flatChildStart[node] >= 0) continue;
++                int low = this.flatBoundsInt[node * 12];
++                int high = this.flatBoundsInt[node * 12 + 1];
++                if (low == high && (low == depths[0] || low == depths[1])) continue;
++                if (count == leaves.length) return null;
++                leaves[count++] = node;
++            }
++            return new DepthGroups(depths[0], depths[1], Arrays.copyOf(leaves, count));
 +        }
 +
 +        public long getGlobalMinDepth() {
@@ -165,6 +195,22 @@ index cf4ff2c..b1dda61 100644
 +                    }
 +                } else {
 +                    bestDist = Long.MAX_VALUE;
++                }
++                // If depth alone rules out every grouped leaf, only the exceptions
++                // can improve the hint. Equal distances always keep the hint.
++                DepthGroups groups = this.depthGroups;
++                if (bestNode >= 0 && groups != null && bestDist >= 0) {
++                    long nearest = Math.min(Math.abs(t4 - groups.first), Math.abs(t4 - groups.second));
++                    if (bestDist <= nearest * nearest) {
++                        boolean wins = true;
++                        for (int node : groups.exceptions) {
++                            if (nodeDistFullInt(bi, this.flatOffsetSq, node, i0, i1, i2, i3, i4, i5) < bestDist) {
++                                wins = false;
++                                break;
++                            }
++                        }
++                        if (wins) return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++                    }
 +                }
 +                SearchState st = SEARCH_STATE.get();
 +                st.bestDist = bestDist;
@@ -340,7 +386,7 @@ index cf4ff2c..b1dda61 100644
          }
  
          public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
-@@ -185,7 +510,7 @@ public class Climate {
+@@ -185,7 +556,7 @@ public class Climate {
                  List<Climate.Parameter> list1 = Lists.newArrayList();
  
                  for (int j = 0; j < 7; ++j) {
@@ -349,7 +395,7 @@ index cf4ff2c..b1dda61 100644
                  }
  
                  for (Climate.RTree.Node<T> climate_rtree_node : children) {
-@@ -290,7 +615,7 @@ public class Climate {
+@@ -290,7 +661,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -358,7 +404,7 @@ index cf4ff2c..b1dda61 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -338,7 +663,31 @@ public class Climate {
+@@ -338,7 +709,31 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {

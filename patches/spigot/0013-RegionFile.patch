@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..502e9c58e 100644
+index 8ea795818..a0f515848 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -150,7 +150,11 @@ index 8ea795818..502e9c58e 100644
 +                return dis == null ? null : NbtIo.read((DataInput) dis);
 +            }
 +        }
-+
+
+-            this.file.read(bytebuffer, (long) (j * 4096));
+-            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-            if (bytebuffer.remaining() < 5) {
+-                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
 +        // Fast path 1: VERSION_DEFLATE (id == 2, standard Anvil compression)
 +        if (versionId == 2) {
 +            int inflatedLen = scratch.inflate(scratch.compressedBuf, 5, compressedLen);
@@ -158,11 +162,7 @@ index 8ea795818..502e9c58e 100644
 +            input.reset(scratch.inflatedBuf, 0, inflatedLen);
 +            return NbtIo.read((DataInput) input);
 +        }
- 
--            this.file.read(bytebuffer, (long) (j * 4096));
--            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
--            if (bytebuffer.remaining() < 5) {
--                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
++
 +        // Fast path 2: VERSION_NONE (id == 3)
 +        if (versionId == 3) {
 +            FastByteArrayDataInput input = scratch.dataInput;
@@ -520,7 +520,7 @@ index 8ea795818..502e9c58e 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +607,483 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +607,490 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -549,8 +549,10 @@ index 8ea795818..502e9c58e 100644
 +    private static final class WriteScratch {
 +        private final FastByteArrayDataOutput nbtOut = new FastByteArrayDataOutput(32768);
 +        private static final int DEFLATE_LEVEL = Integer.getInteger("pillowmc.deflateLevel", Deflater.DEFAULT_COMPRESSION);
-+        private final Deflater deflater = new Deflater(DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
-+                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION);
++        private static final int LEVEL = DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
++                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION;
++        private final @Nullable ChunkDeflater nativeWriter = ChunkDeflater.create(LEVEL);
++        private final Deflater deflater = new Deflater(LEVEL);
 +        private byte[] outBuf = new byte[16384];
 +
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
@@ -559,6 +561,18 @@ index 8ea795818..502e9c58e 100644
 +            int rawLen = this.nbtOut.size();
 +            byte[] rawBuf = this.nbtOut.backingArray();
 +
++            byte[] result = this.nativeWriter == null ? null : this.nativeWriter.compress(rawBuf, rawLen);
++            if (result == null) result = this.compressJdk(rawBuf, rawLen);
++            int headerLen = result.length - 4;
++            result[0] = (byte) (headerLen >>> 24);
++            result[1] = (byte) (headerLen >>> 16);
++            result[2] = (byte) (headerLen >>> 8);
++            result[3] = (byte) headerLen;
++            result[4] = (byte) versionId;
++            return result;
++        }
++
++        private byte[] compressJdk(byte[] rawBuf, int rawLen) throws IOException {
 +            Deflater def = this.deflater;
 +            def.reset();
 +            def.setInput(rawBuf, 0, rawLen);
@@ -576,14 +590,7 @@ index 8ea795818..502e9c58e 100644
 +                total += n;
 +            }
 +
-+            byte[] result = Arrays.copyOf(this.outBuf, total);
-+            int headerLen = total - 4; // compressedLen + 1 (version byte)
-+            result[0] = (byte) (headerLen >>> 24);
-+            result[1] = (byte) (headerLen >>> 16);
-+            result[2] = (byte) (headerLen >>> 8);
-+            result[3] = (byte) headerLen;
-+            result[4] = (byte) versionId;
-+            return result;
++            return Arrays.copyOf(this.outBuf, total);
 +        }
 +    }
 +

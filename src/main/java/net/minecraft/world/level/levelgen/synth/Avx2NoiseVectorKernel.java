@@ -16,6 +16,35 @@ public final class Avx2NoiseVectorKernel implements NoiseVectorOps.Kernel {
 
     public Avx2NoiseVectorKernel() {}
 
+    // All eight Y coordinates share the same lattice corners. Preserve each
+    // multiplication and addition in the scalar noise evaluation, including -1.
+    static void addRun(float[] raw, int base, int start, int end, float[] frac, float[] smooth,
+            float fx, float fz, float amplitude, float f1, float f2, float f3, float f4,
+            float f5, float f6, float f7, float f8, float f9, float f10, float f11, float f12,
+            float f13, float f14, float f15, float f16) {
+        for (int i = start; i < end; i += 8) {
+            FloatVector y = FloatVector.fromArray(SPECIES, frac, i);
+            FloatVector ym1 = y.sub(1.0F);
+            FloatVector ys = FloatVector.fromArray(SPECIES, smooth, i);
+            FloatVector a0 = y.mul(f9).add(f1);
+            FloatVector a1 = y.mul(f10).add(f2);
+            FloatVector a2 = ym1.mul(f11).add(f3);
+            FloatVector a3 = ym1.mul(f12).add(f4);
+            FloatVector a4 = y.mul(f13).add(f5);
+            FloatVector a5 = y.mul(f14).add(f6);
+            FloatVector a6 = ym1.mul(f15).add(f7);
+            FloatVector a7 = ym1.mul(f16).add(f8);
+            FloatVector x0 = a0.add(a1.sub(a0).mul(fx));
+            FloatVector x1 = a2.add(a3.sub(a2).mul(fx));
+            FloatVector x2 = a4.add(a5.sub(a4).mul(fx));
+            FloatVector x3 = a6.add(a7.sub(a6).mul(fx));
+            FloatVector y0 = x0.add(ys.mul(x1.sub(x0)));
+            FloatVector y1 = x2.add(ys.mul(x3.sub(x2)));
+            FloatVector value = y0.add(y1.sub(y0).mul(fz)).mul(amplitude);
+            FloatVector.fromArray(SPECIES, raw, base + i).add(value).intoArray(raw, base + i);
+        }
+    }
+
     @Override
     public void trilinearLerpAdd(
             float[] raw, int colBase, int sizeY,

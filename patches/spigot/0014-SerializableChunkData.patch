@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
-index 1ec8e8d1f..62d9e2b67 100644
+index 1ec8e8d1f..b85d4d1a4 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 @@ -77,7 +77,12 @@ import net.minecraft.nbt.Tag;
@@ -318,22 +318,43 @@ index 1ec8e8d1f..62d9e2b67 100644
              }
  
              if (serializablechunkdata_sectiondata.blockLight != null) {
-@@ -446,8 +550,16 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -446,8 +550,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
      }
  
      private static void saveTicks(CompoundTag levelData, ChunkAccess.PackedTicks ticksForSerialization) {
 -        levelData.store("block_ticks", SerializableChunkData.BLOCK_TICKS_CODEC, ticksForSerialization.blocks());
 -        levelData.store("fluid_ticks", SerializableChunkData.FLUID_TICKS_CODEC, ticksForSerialization.fluids());
-+        if (ticksForSerialization.blocks().isEmpty()) {
-+            levelData.put("block_ticks", new ListTag());
-+        } else {
-+            levelData.store("block_ticks", SerializableChunkData.BLOCK_TICKS_CODEC, ticksForSerialization.blocks());
++        saveTickList(levelData, "block_ticks", ticksForSerialization.blocks(), BuiltInRegistries.BLOCK, BLOCK_TICKS_CODEC);
++        saveTickList(levelData, "fluid_ticks", ticksForSerialization.fluids(), BuiltInRegistries.FLUID, FLUID_TICKS_CODEC);
++    }
++
++    // Mirror SavedTick.codec's 26.3 NBT layout. Keep the original codec's
++    // error handling for unregistered values, including defaulted registries.
++    static <T> void saveTickList(CompoundTag output, String name, List<SavedTick<T>> ticks,
++            Registry<T> registry, Codec<List<SavedTick<T>>> codec) {
++        ListTag list = new ListTag();
++        T previous = null;
++        String id = null;
++        for (SavedTick<T> tick : ticks) {
++            if (tick.type() != previous || id == null) {
++                if (!(registry.wrapAsHolder(tick.type()) instanceof Holder.Reference<T> reference)) {
++                    output.store(name, codec, ticks);
++                    return;
++                }
++                previous = tick.type();
++                id = reference.key().identifier().toString();
++            }
++            BlockPos pos = tick.pos();
++            CompoundTag tag = new CompoundTag();
++            tag.putString("i", id);
++            tag.putInt("x", pos.getX());
++            tag.putInt("y", pos.getY());
++            tag.putInt("z", pos.getZ());
++            tag.putInt("t", tick.delay());
++            tag.putInt("p", tick.priority().getValue());
++            list.add(tag);
 +        }
-+        if (ticksForSerialization.fluids().isEmpty()) {
-+            levelData.put("fluid_ticks", new ListTag());
-+        } else {
-+            levelData.store("fluid_ticks", SerializableChunkData.FLUID_TICKS_CODEC, ticksForSerialization.fluids());
-+        }
++        output.put(name, list);
      }
  
      public static ChunkStatus getChunkStatusFromTag(@Nullable CompoundTag tag) {

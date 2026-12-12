@@ -91,6 +91,64 @@ The top-level throughput, elapsed time, measured CPU and compiler fields in `BEN
 
 For the Docker suite, `-PinnedWindows 4 -Passes 2` enables this tracking on the two pinned pregen targets, reversing the areas on even passes. The suite retains its radius-16 pinned warmup. The native example uses radius 32. Allow space for all generated regions. Run the Linux harness checks with `python3 -B -m unittest discover -s benchmarks/docker`.
 
+### Optional libdeflate chunk saves
+
+The default is the JDK zlib writer. For a 64-bit Java 25 server with a trusted system installation of libdeflate, pass both options in the example below. Supply the absolute path for your host. Native access applies to all unnamed modules in this JVM, including plugins. Only enable it when you trust the code running on the server.
+
+```bash
+lib=/lib/x86_64-linux-gnu/libdeflate.so.0
+java --enable-native-access=ALL-UNNAMED "-Dpillowmc.libdeflate=$lib" \
+  -jar benchmarks/pillow-compact.jar --nogui
+```
+
+This affects parallel Anvil saves using zlib. Each writer thread reuses a compressor and two 128 KiB work buffers. Records larger than the input or output buffer use the JDK writer. Missing native access, a missing library or incompatible symbols also leave the JDK writer available. To check that the requested library loaded, look for `Loaded libdeflate for Anvil chunk saves` in the server log.
+
+The native writer defaults to level 6. It is the recommended option for both region files and backups. An explicit `-Dpillowmc.deflateLevel=0` through `9` fixes the level and overrides adaptive mode. Level 1 can substantially increase disk use.
+
+The experimental `-Dpillowmc.adaptiveDeflate=true` mode first tries level 4, counts the five Anvil header bytes and retries at level 6 only when the spill into another 4 KiB sector is at most 1/16 of the record. It keeps the shorter stream. Each adaptive writer uses a second compressor and another 128 KiB output buffer. This mode can increase backup size even when it reduces disk allocation.
+
+For the native Linux pregen example, set the options only for the PillowMC command. Use a fresh directory for each pass and repeat with `--reverse-windows`. Record the library version, mode and target Anvil sectors alongside throughput. Compare complete region files separately after shutdown. Sector padding, unused space and compression of backups all affect storage differently.
+
+```bash
+JDK_JAVA_OPTIONS="--enable-native-access=ALL-UNNAMED -Dpillowmc.libdeflate=$lib -Dpillowmc.adaptiveDeflate=true" \
+  taskset -c "$cpu" python3 benchmarks/docker/run.py "${workload[@]}" \
+    --windows 4 --snapshot --target pillow-pregen --pillow-jar benchmarks/pillow-compact.jar \
+    --pregen-dir "$root/native-forward"
+grep 'Loaded libdeflate for Anvil chunk saves' "$root/native-forward/logs/latest.log"
+
+bundle="$root/native-forward/bundler"
+cp="$bundle/versions/*:$bundle/libraries/*:$root/tests"
+javac -proc:none -cp "$cp" -d "$root/tests" scripts/tools/Verify{ChunkWrites,AdaptiveDeflate}.java
+java --enable-native-access=ALL-UNNAMED "-Dpillowmc.libdeflate=$lib" \
+  -Dpillowmc.adaptiveDeflate=true -cp "$cp" net.minecraft.world.level.chunk.storage.VerifyChunkWrites native
+```
+
+To isolate compression from generation order, use the earlier JDK snapshots as input. This checks every boundary through 128 KiB, decompresses each target, compares the chosen stream with independent fixed-level compressors and verifies the NBT bytes after inflation. The fallback count uses the original JDK allocation.
+
+```bash
+for order in forward reverse; do
+  for center in 62500 62756 63012 63268; do
+    lo=$((center-32))
+    hi=$((center+32))
+    java --enable-native-access=ALL-UNNAMED "-Dpillowmc.libdeflate=$lib" \
+      -cp "$cp" net.minecraft.world.level.chunk.storage.VerifyAdaptiveDeflate \
+      "$root/$order-pillow-pregen/at-completion" "$lo" "$lo" "$hi" "$hi" || exit 1
+  done
+done
+```
+
+For the [compact build measurements](../results/compact_ryzen_9900x.json), each run also produced three size totals after shutdown. This example prints region file lengths, allocated storage and a compressed archive size in bytes. Run it in each fresh world and add the two passes per configuration. These totals include spawn and neighboring chunks. They exclude entities, points of interest and other dimensions.
+
+```bash
+(
+  set -eo pipefail
+  cd "$root/native-forward/world/dimensions/minecraft/overworld/region"
+  export LC_ALL=C
+  stat -c '%s %b' -- *.mca | awk '{lengths += $1; allocated += $2 * 512} END {print lengths, allocated}'
+  tar --sort=name -cf - -- *.mca | zstd -q --single-thread -3 -c | wc -c
+)
+```
+
 ## Benchmarking Notes & Accuracy Best Practices
 
 - **Always use `--tmpfs /work` (enabled by default in `run_suite.ps1`):** Writing `.mca` region files to Docker's `overlay2` layer (especially inside Docker Desktop's WSL2 VHDX) stalls multi-threaded pregen and causes up to 2× variance. With `--tmpfs /work`, run-to-run jitter drops to `±0.3%–2.3%`.

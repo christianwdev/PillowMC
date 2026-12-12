@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-index 80c413c..0fbbcc6 100644
+index 80c413c..be32f8d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
 @@ -15,6 +15,13 @@ public class SamplerContext {
@@ -16,7 +16,7 @@ index 80c413c..0fbbcc6 100644
  
      private SamplerContext(ContextMap userFields, DensityBufferArena bufferArena, boolean enableCaches) {
          this.userFields = userFields;
-@@ -38,6 +45,31 @@ public class SamplerContext {
+@@ -38,6 +45,53 @@ public class SamplerContext {
          return this.bufferArena.acquire(volume.size());
      }
  
@@ -30,25 +30,47 @@ index 80c413c..0fbbcc6 100644
 +        if (this.coarseSampler1 == input && this.coarseBuf1 != null && cellVol.equals(this.coarseVol1)) {
 +            return this.coarseBuf1.rawValues();
 +        }
++        // Evaluate before shifting slots. A nested sample can update the cache too.
++        ScopedDensityBuffer fresh = this.acquireBuffer(cellVol);
++        try {
++            input.sampleVolume(this, fresh, cellVol);
++        } catch (Throwable failure) {
++            fresh.close();
++            throw failure;
++        }
 +        if (this.coarseBuf1 != null) {
 +            this.coarseBuf1.close();
 +        }
 +        this.coarseSampler1 = this.coarseSampler0;
 +        this.coarseVol1 = this.coarseVol0;
 +        this.coarseBuf1 = this.coarseBuf0;
-+
-+        ScopedDensityBuffer fresh = this.acquireBuffer(cellVol);
-+        input.sampleVolume(this, fresh, cellVol);
 +        this.coarseSampler0 = input;
 +        this.coarseVol0 = cellVol;
 +        this.coarseBuf0 = fresh;
 +        return fresh.rawValues();
 +    }
 +
++    /** The owning NoiseChunk has finished terrain, surface and carving work. */
++    public void releaseCachedBuffers() {
++        if (this.cacheCells == null) return;
++        for (CacheCell cell : this.cacheCells) {
++            if (cell.buffer != null) {
++                cell.buffer.close();
++                cell.buffer = null;
++                cell.volume = null;
++            }
++        }
++        if (this.coarseBuf0 != null) this.coarseBuf0.close();
++        if (this.coarseBuf1 != null) this.coarseBuf1.close();
++        this.coarseBuf0 = this.coarseBuf1 = null;
++        this.coarseVol0 = this.coarseVol1 = null;
++        this.coarseSampler0 = this.coarseSampler1 = null;
++    }
++
      private SamplerContext.@Nullable CacheCell getCacheCell(int cacheId) {
          if (this.cacheCells == null) {
              return null;
-@@ -47,7 +79,7 @@ public class SamplerContext {
+@@ -47,7 +101,7 @@ public class SamplerContext {
              if (cacheId >= j) {
                  int k = Mth.roundToward(cacheId + 1, 16);
  
@@ -57,7 +79,7 @@ index 80c413c..0fbbcc6 100644
  
                  for (int l = j; l < k; ++l) {
                      this.cacheCells[l] = new SamplerContext.CacheCell();
-@@ -59,23 +91,61 @@ public class SamplerContext {
+@@ -59,23 +113,68 @@ public class SamplerContext {
      }
  
      void sampleVolumeCached(int cacheId, DensitySampler input, DensityBuffer outputBuffer, DensityVolume volume) {
@@ -85,8 +107,6 @@ index 80c413c..0fbbcc6 100644
 +                System.arraycopy(cachedBuf.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
 +                return;
              }
--
--            outputBuffer.copyFrom(samplercontext_cachecell.buffer);
 +            // PillowMC: serve sub-volume queries directly by slicing a cached superset volume without recomputing or evicting
 +            int stepX = cached.stepBlockX();
 +            int stepY = cached.stepBlockY();
@@ -121,12 +141,20 @@ index 80c413c..0fbbcc6 100644
 +                }
 +            }
 +            cachedBuf.close();
-         }
-+
-+        cell.volume = volume;
++            cell.buffer = null;
++            cell.volume = null;
++        }
+
+-            outputBuffer.copyFrom(samplercontext_cachecell.buffer);
 +        ScopedDensityBuffer fresh = this.acquireBuffer(volume);
++        try {
++            input.sampleVolume(this, fresh, volume);
++        } catch (Throwable failure) {
++            fresh.close();
++            throw failure;
+         }
++        cell.volume = volume;
 +        cell.buffer = fresh;
-+        input.sampleVolume(this, fresh, volume);
 +        System.arraycopy(fresh.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
      }
  

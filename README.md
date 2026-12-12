@@ -4,7 +4,60 @@ PillowMC is a Java 25 performance fork of **Spigot 26.3**. Its goal is faster wo
 
 ## Current development build
 
-### First area and sustained generation on one CPU
+### Storage and one-core generation
+
+[Compact build results](benchmarks/results/compact_ryzen_9900x.json) cover two passes in opposite orders on the Ryzen 9 9900X. Both new modes write standard zlib Anvil chunks. The JDK writer remains the default. For users who enable the native writer, **keep its default level 6**. It used 0.8% less region storage and 1.0% less archive space than the earlier JDK runs. On CPU 3 it reached 228.29 sustained chunks/s versus 223.56 for the previous Calcite run. First-area throughput still trailed Calcite by 12.2%. See [configuration and replay commands](benchmarks/docker/README.md#optional-libdeflate-chunk-saves).
+
+| CPU | Build | First chunks/s | Sustained chunks/s | CPU ms/chunk | JIT share | Regions MiB | Archive MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | Earlier JDK | 178.48 | 202.92 | 4.865 | 5.47% | 522.46 | 314.46 |
+| 10 | Earlier native 1 | 191.23 | 230.19 | 4.280 | 5.57% | 552.59 | 344.91 |
+| 10 | Adaptive | 190.89 | 227.01 | 4.342 | 6.16% | 519.25 | 324.53 |
+| 10 | Earlier Calcite | 225.35 | 227.31 | 4.362 | — | — | — |
+| 3 | Native 6 | 195.47 | 228.29 | 4.310 | 5.78% | 518.33 | 311.36 |
+| 3 | Earlier Calcite | 222.67 | 223.56 | 4.434 | — | — | — |
+
+The experimental adaptive writer starts at level 4 and retries at level 6 when a record barely spills into another 4 KiB sector. Replaying 33,800 identical JDK records triggered 3,822 retries and 36 JDK fallbacks. It used 77,245 sectors, down from 77,981. All native results decompressed to the original bytes. In fresh worlds, adaptive compression used 0.6% less region storage and 3.2% more archive space than the earlier JDK runs. The extra complexity did not show a clear speed advantage over level 6.
+
+Storage columns sum the whole overworld terrain region directories across both passes after shutdown, including spawn and neighboring chunks. Archives use tar and zstd level 3. Timers include compilation and the save flush. First covers two areas and sustained covers the six later areas, weighted by elapsed time. CPU cost and compiler share cover sustained generation. The new modes ran concurrently on separate logical CPUs with separate L3 caches. Compare throughput within each CPU group. Reference runs are from earlier sessions. With one seed and two orders, a small lead can fall within run variation.
+
+During cave carving, single-block surface queries now evaluate only the needed branches of built-in rule trees. Custom rules keep the original compiler. A diagnostic build confirmed that both evaluators agreed on at least 60,000 positions. Independent snapshot reads verified all 67,600 targets across the two final configurations. Multi-worker adaptive generation verified 16,641 FULL chunks before shutdown. Stock Spigot and PillowMC agreed on 81 reloaded chunks including lighting and packets. Terrain, fresh lighting, plugin callbacks and both fixed decoration orders passed. Unrestricted hybrid generation still varied between stock runs.
+
+### Earlier one-core measurements with compilation and saving included
+
+In the [Ryzen 9 9900X measurements](benchmarks/results/tuned_ryzen_9900x.json), both engines ran their own pregen commands on the same seed. Each process warmed up at spawn, then generated four fresh areas. The second pass reversed their order. The first-area rate combines the first measurement from each pass. Sustained throughput divides the total chunks in the other six areas by their total elapsed time. Each timer runs through the acknowledgement of `save-all flush`. Copies and verification run between timers.
+
+| Logical CPU | Build and compression | First area, chunks/s | Sustained, chunks/s | Sustained CPU ms/chunk | Sustained compiler CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10 | Previous PillowMC, JDK | 175.70 | 196.56 | 5.027 | 4.83% |
+| 10 | PillowMC, JDK default | 178.48 | 202.92 | 4.865 | 5.47% |
+| 10 | PillowMC, libdeflate 6 | 190.27 | 220.47 | 4.477 | 5.78% |
+| 10 | PillowMC, libdeflate 1 repeat | 191.23 | 230.19 | 4.280 | 5.57% |
+| 10 | Previous Calcite run | 225.35 | 227.31 | 4.362 | — |
+| 3 | PillowMC, libdeflate 1 | 192.91 | 231.47 | 4.254 | 6.05% |
+| 3 | Calcite, fresh run | 222.67 | 223.56 | 4.434 | — |
+
+With the JDK writer, sustained throughput rose 3.2% on CPU 10. The fresh comparison on CPU 3 put PillowMC with libdeflate level 1 **3.5% ahead on sustained throughput** and **13.4% behind on the first area**. The faster setting used 7.6% more target Anvil sectors than the JDK writer across the same 33,800 PillowMC chunks. Level 6 used 1.0% fewer. These figures exclude unused space and non-target chunks.
+
+The first two CPU groups overlapped on separate cores with separate L3 caches and shared NVMe storage. Compare results within each group. A separate level 1 repeat ran on CPU 10 after both groups finished. It reached 230.19 sustained chunks/s, 17.1% above the previous PillowMC run and 1.3% above the earlier Calcite run on that core. The earlier CPU 10 references used the same harness and machine in a previous session. Each area has 4,225 PillowMC targets and 4,096 Calcite targets because of different edge conventions. The results cover one seed and two orders. They do not establish general language performance or a change in live-server tick time.
+
+### Terrain and Anvil saves
+
+Noise chunks now return cached density buffers after carving. Aquifer queries reuse the same twelve ranked distances for the barrier check and preserve the higher-index tie break. Ore generation rejects rows whose cell centers are already outside the sphere. The Perlin kernel handles runs of eight Y samples in the same lattice cell with the Vector API, retaining the scalar tail and ordinary Java fallback.
+
+Biome lookup can skip a tree walk when depth alone rules out the common surface entries and no remaining entry improves the previous match. Trees without two dominant point depths or with more than eight exceptions use the general search. Skylight propagation reads opacity and shape flags from flat section IDs when the source has an empty occlusion shape.
+
+Scheduled block and fluid ticks use the 26.3 NBT fields directly for registered types. Unregistered types go through the original codec. The optional libdeflate writer produces standard zlib Anvil records. The JDK writer remains the default. See [compression settings and checks](benchmarks/docker/README.md#optional-libdeflate-chunk-saves) for the runtime options.
+
+In separate Flight Recorder runs over the same two later areas, estimated allocation at the density buffer constructor fell from 849 MB to 29 MB. Total estimated allocations fell from 13.86 GB to 11.33 GB. These are weighted samples across 8,450 targets per build. The profile runs used different cores and are excluded from throughput measurements.
+
+### Compatibility checks on the earlier tuned build
+
+- Stock Spigot and PillowMC matched on two terrain seeds, fresh lighting and packet bytes, lighting updates, plugin callbacks and custom generators. Unrestricted hybrid generation varied on both engines, including two stock runs. Both servers matched when replaying either recorded decoration order.
+- A separate multi-worker generation with libdeflate level 6 verified 16,641 FULL chunks before shutdown. Stock Spigot and PillowMC reloaded the same saved world and matched on 81 sampled chunks, including lighting and packets. Cancellation preserved an existing forced chunk.
+- [Scheduled tick and compression tests](scripts/tools/VerifyChunkWrites.java) checked 9,037 scheduled ticks against Minecraft's codec and tested zlib round trips with both writers and an unavailable library. [Terrain tests](scripts/tools/VerifyTerrainKernels.java) checked 100,000 aquifer rankings and 429,030 exact samples in each noise mode. The [biome](scripts/tools/VerifyBiomeLookup.java) and [buffer](scripts/tools/VerifyDensityBuffers.java) tests covered 320,000 queries and 1,000 nested cache lifetimes.
+
+### Previous baseline for first area and sustained generation on one CPU
 
 The [pregen runner](benchmarks/docker/README.md#first-area-and-sustained-generation) now times both servers through an explicit `save-all flush` acknowledgement. It checks every target before the next command. The [Ryzen 9 9900X results](benchmarks/results/sustained_ryzen_9900x.json) include the original single-area workload and two four-area passes on the same server builds. Each process used one logical CPU, a radius-32 warmup at spawn, and radius-32 measurements in a fresh world. Each PillowMC area has 4,225 targets and each Calcite area has 4,096.
 
@@ -366,7 +419,7 @@ Rebuild ChunkBench first. The [paired test](scripts/test-worldgen-parity.ps1) ru
 The bulk check compares deterministic plugin outputs directly. When hybrid hashes differ, the harness repeats stock in a fresh world and reports which fields also varied on stock. It warns about any differences the stock control did not reproduce. It replays each distinct order from the original stock and PillowMC runs on both engines. A mismatch in a controlled replay fails the test, including a difference in any individual chunk record.
 
 ```powershell
-.\scripts\test-worldgen-parity.ps1 -StockJar benchmarks\spigot-stock-26.3.jar -ServerJar benchmarks\pillow-flush.jar
+.\scripts\test-worldgen-parity.ps1 -StockJar benchmarks\spigot-stock-26.3.jar -ServerJar benchmarks\pillow-tuned.jar
 ```
 
 The [palette regression test](scripts/tools/VerifyFlatPalette.java) checks 39 wire encodings and compares 103 Anvil palettes and packed arrays with the standard packer. It includes overwrites, unused states, repeated rows and transitions to the global palette. The optional `--bench` argument times a mix of 256 four-bit sections. After the paired run, use JDK 25 with the unpacked server libraries.
@@ -374,7 +427,13 @@ The [palette regression test](scripts/tools/VerifyFlatPalette.java) checks 39 wi
 ```powershell
 $bundler = 'benchmarks\run_wg_parity_fresh_pillow\bundler'
 $cp = "$bundler\versions\*;$bundler\libraries\*;.tools\palette-test"
-javac -proc:none -cp $cp -d .tools\palette-test scripts\tools\VerifyFlatPalette.java scripts\tools\VerifyPendingWrites.java scripts\tools\VerifySculkSpread.java scripts\tools\VerifyFeaturePlacement.java
+$tests = (Get-ChildItem scripts\tools\Verify*.java).FullName
+javac -proc:none -cp $cp -d .tools\palette-test @tests
+java -cp $cp net.minecraft.world.level.levelgen.VerifyTerrainKernels
+java --add-modules=jdk.incubator.vector -cp $cp net.minecraft.world.level.levelgen.VerifyTerrainKernels
+java -cp $cp net.minecraft.world.level.biome.VerifyBiomeLookup
+java -cp $cp net.minecraft.world.level.levelgen.densityfunction.VerifyDensityBuffers
+java -cp $cp net.minecraft.world.level.chunk.storage.VerifyChunkWrites
 java -cp $cp net.minecraft.world.level.block.VerifySculkSpread
 java -cp $cp VerifyFeaturePlacement
 java -cp $cp net.minecraft.world.level.chunk.storage.VerifyPendingWrites
