@@ -65,8 +65,10 @@ test('Wire comparisons verify every pulse, listener mode and event trace', () =>
 });
 
 test('Active mob results require eight complete runs with matching callback counts', () => {
-  const data = read('mobs');
+  const data = read('mob_contacts');
   const result = mobSeries(data);
+  const summary = [result.tick50.pillow, result.tick50.stock].map(value => value.toFixed(2) + ' ms/tick').join(' | ');
+  assert.ok(readFileSync('README.md', 'utf8').includes('640 pigs | ' + summary + ' |'));
   const bytes = data.samples.filter(r => r.server === 'stock').map(r => r.bytes).sort((a,b) => a-b);
   assert.ok(Math.abs(result.allocation.stock - (bytes[1] + bytes[2]) / 200 / 1048576) < 1e-9);
   for (const change of [
@@ -191,6 +193,10 @@ test('Reported regression suite and all settled client views belong to the measu
 for (const clients of [12, 48]) test('Seven plugins with ' + clients + ' clients and across a restart', () => {
   const {builds} = read('mobs'), operations = read('mobs_operations');
   const session = read(clients === 12 ? 'mobs_plugins' : 'mobs_plugins_48');
+  checkPlugins(clients, builds, operations, session);
+});
+
+function checkPlugins(clients, builds, operations, session) {
   assert.equal(session.joinIntervalMs, clients === 12 ? 0 : 200);
   assert.equal(session.preventCramming, clients === 48);
   assert.deepEqual(session.builds, builds);
@@ -210,7 +216,7 @@ for (const clients of [12, 48]) test('Seven plugins with ' + clients + ' clients
       assert.deepEqual(result.versions, operations.stock.phases.write.versions);
     }
   }
-});
+}
 
 test('Live heap diagnostics cover all phases and no retained sections', () => {
   const {builds} = read('mobs'), runs = read('mobs_heap');
@@ -232,7 +238,7 @@ test('Live heap diagnostics cover all phases and no retained sections', () => {
 
 test('Published gameplay tables agree with the raw runs', () => {
   const workload = readFileSync('benchmarks/tracking/README.md', 'utf8');
-  const mobs = mobSeries(read('mobs')), wires = wireSeries(read('wires'));
+  const mobs = mobSeries(read('mob_contacts')), wires = wireSeries(read('wires'));
   for (const [key, label] of [['pillow','PillowMC'], ['stock','Stock Spigot']]) {
     const mobRow = [label, mobs.tick50[key].toFixed(2) + ' ms', mobs.tick95[key].toFixed(2) + ' ms',
       mobs.allocation[key].toFixed(2) + ' MiB'];
@@ -248,12 +254,38 @@ const profile = readFileSync('benchmarks/memory/small-linux.args', 'utf8');
 const profileHash = createHash('sha256').update(profile).digest('hex');
 
 test('Memory build regression evidence covers the entire suite and the small-profile recheck', () => {
-  const {suite, recheck, profile_sha256} = read('memory_regressions');
-  assert.equal(profile_sha256, profileHash);
   const {builds} = read('live');
+  checkRegressions(read('memory_regressions'), {pillow:builds.pillow.sha256, stock:builds.spigot.sha256},
+    ['FlatPalette','LegacyBlocks','StateTransitions','TickQueues','ChunkWrappers','SaveSnapshots','Reload','NormalFlight']);
+});
+
+test('Active mob measurements match the regression, plugin restart and 512 MiB connected runs', () => {
+  const {builds} = read('mob_contacts');
+  const checks = read('mob_contact_checks');
+  checkRegressions(checks, builds, ['Gameplay','Movement','ActiveMobs','StockActiveMobs','FastFlight']);
+  for (const batch of [checks.suite, checks.recheck]) {
+    assert.equal(batch.flight.FastFlight.saved, 3725);
+    for (const state of Object.values(batch.flight)) assert.equal(state.saved, state.loaded);
+  }
+  assert.deepEqual(checks.connected.profile, {name:'small-linux', sha256:profileHash});
+  assert.equal(checks.additional_small_flights.length, 2);
+  for (const run of checks.additional_small_flights) {
+    assert.equal(run.sha256, builds.pillow);
+    assert.deepEqual(run.profile, checks.connected.profile);
+    assert.equal(run.phase, 'settle');
+    assert.equal(run.saved, 3725);
+    assert.equal(run.loaded, run.saved);
+    assert.equal(run.received - run.forgotten, run.loaded);
+    assert.equal(run.missing + run.extra, 0);
+  }
+  checkPlugins(48, builds, checks.operations, checks.connected);
+});
+
+function checkRegressions({suite, recheck, profile_sha256}, builds, expected) {
+  assert.equal(profile_sha256, profileHash);
   for (const batch of [suite, recheck]) {
-    assert.equal(batch.pillow, builds.pillow.sha256);
-    assert.equal(batch.spigot, builds.spigot.sha256);
+    assert.equal(batch.pillow, builds.pillow);
+    assert.equal(batch.spigot, builds.stock);
     for (const state of Object.values(batch.flight)) {
       assert.equal(state.phase, 'settle');
       assert.equal(state.loaded, state.received - state.forgotten);
@@ -266,10 +298,9 @@ test('Memory build regression evidence covers the entire suite and the small-pro
     .split(/\r?\n/).filter(line => /^\w+ \w+$/.test(line)).map(line => line.split(' ')[1]);
   assert.deepEqual(suite.results.map(r => r.name), ['Compile', ...cases]);
   assert.ok(suite.results.every(r => r.status === 'passed'));
-  assert.deepEqual(recheck.results.map(r => r.name).sort(), ['Compile','FlatPalette','LegacyBlocks','StateTransitions',
-    'TickQueues','ChunkWrappers','SaveSnapshots','Reload','NormalFlight'].sort());
+  assert.deepEqual(recheck.results.map(r => r.name).sort(), ['Compile', ...expected].sort());
   assert.ok(recheck.results.every(x => x.status === 'passed'));
-});
+}
 
 for (const mode of ['small', 'elastic']) {
   test(mode + ' plugin runs used seven pinned plugins and the measured JARs and profile', () => {

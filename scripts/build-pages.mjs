@@ -43,7 +43,7 @@ const compilerTables = ['standard', 'small'].map(mode => {
 const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
 data.packets = packetSeries(packets);
 data.wires = wireSeries(JSON.parse(read('benchmarks/results/wires_ryzen_9900x.json')));
-data.mobs = mobSeries(JSON.parse(read('benchmarks/results/mobs_ryzen_9900x.json')));
+data.mobs = mobSeries(JSON.parse(read('benchmarks/results/mob_contacts_ryzen_9900x.json')));
 data.tracking = {
   12:trackingSeries(JSON.parse(read('benchmarks/results/tracking_ryzen_9900x.json'))),
   48:trackingSeries(JSON.parse(read('benchmarks/results/tracking_48_ryzen_9900x.json')), 48)

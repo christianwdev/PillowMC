@@ -33,19 +33,23 @@ Median tick time was 39.1% lower and P95 was 41.2% lower. The tracking pass took
 
 ## Active mobs
 
-[All eight runs and JAR hashes](../results/mobs_ryzen_9900x.json) · [Test plugin](../../scripts/tools/VerifyActiveMobs.java) · [Interactive chart](https://christianwdev.github.io/PillowMC/#mobs)
+[All eight runs and JAR hashes](../results/mob_contacts_ryzen_9900x.json) · [Test plugin](../../scripts/tools/VerifyActiveMobs.java) · [Interactive chart](https://christianwdev.github.io/PillowMC/#mobs)
 
 | Server | Median tick | P95 tick | Server-thread allocation per tick |
 | --- | ---: | ---: | ---: |
-| PillowMC | 5.06 ms | 6.04 ms | 2.64 MiB |
-| Stock Spigot | 6.12 ms | 7.13 ms | 3.50 MiB |
+| PillowMC | 4.72 ms | 5.66 ms | 2.10 MiB |
+| Stock Spigot | 6.27 ms | 7.23 ms | 3.54 MiB |
 
-Median tick time was 17.4% lower, P95 was 15.4% lower and server-thread allocation was 24.5% lower. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
+With 640 active pigs, PillowMC reduced median tick time by 24.7%, P95 by 21.8% and server-thread allocation by 40.6% compared with stock Spigot. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
 
 * Each fresh flat world had 36 force-loaded chunks and no clients. Both servers used Spigot’s `animals: 0` activation range to keep animals active without nearby players. We spawned 640 pigs in the same grid with normal AI and an extra counting goal that claims no controls. Movement and collisions can vary between starts.
 * After 120 warmup ticks, the test plugin called `setRemainingAir` on each pig once per tick for 100 ticks. It alternated between cancelling the event and replacing the amount. The probe checked the resulting value, all 64,000 callbacks, and exactly 100 counting-goal ticks for each of the 640 valid pigs.
 * The server’s 100 most recent tick durations give the 50th and 95th sorted values in nanoseconds. Allocation is the change in the server thread’s allocation counter across the same 100 ticks, including the plugin and other work on that thread. It excludes native memory and other threads. It does not measure retained heap.
 * Each column is the median across four fresh JVMs per server. Starting order alternated by pair. Profiling runs are excluded. This dense passive-mob workload cannot predict capacity for combat, pathfinding across terrain or multiplayer traffic.
+
+The [regression and plugin results](../results/mob_contact_checks_ryzen_9900x.json) use the same JAR hashes as the timing table. We checked contact order, support selection, suffocation and exact movement against stock, then tested block-effect callbacks across steps and entity removal. Separate tests covered seven plugins across a restart and 48 paced clients with those plugins on two logical CPUs and a 512 MiB heap. The connected test used 1,024 armor stands and checked 2,457,600 query matches per server.
+
+In a separate small-heap stress test, a client flying at 20× speed with a view distance of 32 received its full view before the server exhausted its heap while saving. The server now limits outstanding chunk snapshots during shutdown. The flight tests read every record in the final view from disk after exit, including all 3,725 chunks in this case. This test pushes the heap close to its limit. Use a lower view distance for a small server.
 
 ## Redstone and plugin events
 
@@ -79,7 +83,8 @@ Use an isolated Linux account, Node 22 and JDK 25. Use these test runners only i
 ```bash
 export PILLOW_JAR=/absolute/path/to/pillow.jar
 export SPIGOT_JAR=/absolute/path/to/spigot.jar
-node scripts/test.mjs Tracking StockTracking ActiveMobs StockActiveMobs Movement
+node scripts/test.mjs Tracking StockTracking ActiveMobs StockActiveMobs Movement Gameplay
+PILLOW_TEST_PROFILE=small-linux taskset -c 0,1 node scripts/test.mjs Gameplay Movement ActiveMobs StockActiveMobs FastFlight
 taskset -c 0-5 node benchmarks/tracking/measure.mjs
 taskset -c 0-5 node benchmarks/tracking/measure.mjs --48
 taskset -c 0-5 node benchmarks/tracking/mobs.mjs

@@ -70,7 +70,7 @@ PillowMC used optional native compression. Worker counts and square boundaries d
 | Workload | PillowMC | Stock Spigot |
 | --- | ---: | ---: |
 | [Player tracking](benchmarks/tracking/README.md#forty-eight-connected-clients) · 48 clients and 1,024 armor stands | 5.59 ms/tick | 9.17 ms/tick |
-| [Active mobs](benchmarks/tracking/README.md#active-mobs) · 640 pigs | 5.06 ms/tick | 6.12 ms/tick |
+| [Active mobs](benchmarks/tracking/README.md#active-mobs) · 640 pigs | 4.72 ms/tick | 6.27 ms/tick |
 | [Redstone](benchmarks/tracking/README.md#redstone-and-plugin-events) · 12-block wire with event listeners | 417.21 µs/pulse | 429.12 µs/pulse |
 | [Chunk packets](benchmarks/packets/README.md) · encoding on one CPU | 153,911 packets/s | 104,444 packets/s |
 | [Process memory](benchmarks/memory/README.md#standard-process-memory-in-mib) · standard launch | 1,007.79 MiB | 1,098.38 MiB |
