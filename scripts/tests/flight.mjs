@@ -219,4 +219,5 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20) {
   });
   assert.equal(phase, 'done', 'Never stabilized. Inspect flight.jsonl');
   requireLine(output, new RegExp('FLIGHT_SPEED_' + multiplier + 'X'));
+  requireLine(output, /LATE_READY_OK /);
 }

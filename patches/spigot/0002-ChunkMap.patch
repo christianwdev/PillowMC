@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 1ddf32a20..55df110a4 100644
+index 1ddf32a20..5bce10dfb 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -133,6 +133,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
@@ -168,7 +168,25 @@ index 1ddf32a20..55df110a4 100644
                  });
              }
          };
-@@ -873,11 +929,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -791,14 +847,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+
+     private void onChunkReadyToSend(ChunkHolder chunkHolder, LevelChunk chunk) {
+-        ChunkPos chunkpos = chunk.getPos();
+-
+-        for (ServerPlayer serverplayer : this.playerMap.getAllPlayers()) {
+-            if (serverplayer.getChunkTrackingView().contains(chunkpos)) {
+-                markChunkPendingToSend(serverplayer, chunk);
+-            }
+-        }
+-
++        // View entry already queued every position. getChunkToSend can see
++        // sendSync complete before this continuation runs. Requeueing here
++        // would resend a delivered chunk and suppress its next unload.
+         this.level.getChunkSource().onChunkReadyToSend(chunkHolder);
+         this.level.debugSynchronizers().registerChunk(chunk);
+     }
+@@ -873,11 +924,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  this.activeChunkWrites.incrementAndGet();
                  SerializableChunkData serializablechunkdata = SerializableChunkData.copyOf(this.level, chunk);
  
@@ -187,7 +205,7 @@ index 1ddf32a20..55df110a4 100644
                      if (throwable != null) {
                          this.level.getServer().reportChunkSaveFailure(throwable, this.storageInfo(), chunkpos);
                      }
-@@ -939,12 +998,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -939,16 +993,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
 
      private void markChunkPendingToSend(ServerPlayer player, ChunkPos pos) {
@@ -197,13 +215,17 @@ index 1ddf32a20..55df110a4 100644
 -            markChunkPendingToSend(player, levelchunk);
 -        }
 -
+-    }
+-
+-    private static void markChunkPendingToSend(ServerPlayer player, LevelChunk chunk) {
+-        player.connection.chunkSender.markChunkPendingToSend(chunk);
 +        // Track the whole view from entry until delivery, even if the holder
 +        // is not ready yet. Leaving before delivery cancels the pending send.
 +        player.connection.chunkSender.markChunkPendingToSend(pos);
      }
 
-     private static void markChunkPendingToSend(ServerPlayer player, LevelChunk chunk) {
-@@ -1675,4 +1731,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     private static void dropChunk(ServerPlayer player, ChunkPos pos) {
+@@ -1675,4 +1722,64 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          }
      }

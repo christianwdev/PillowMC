@@ -7,6 +7,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.PlayerChunkSender;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -20,6 +22,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 /** Runs only on a disposable server. Supply actual ticking chunks to the production sender. */
 public final class VerifyChunkSender extends JavaPlugin implements Listener {
+    private boolean testedLateReady;
     @Override public void onEnable() {
         if (Boolean.getBoolean("probe.flight")) {
             Bukkit.getPluginManager().registerEvents(this, this);
@@ -47,10 +50,35 @@ public final class VerifyChunkSender extends JavaPlugin implements Listener {
         player.onUpdateAbilities();
         // A packet per server tick lets the client pace flight even during a long generation stall.
         Bukkit.getScheduler().runTaskTimer(this, task -> {
-            if (event.getPlayer().isOnline()) event.getPlayer().sendExperienceChange(0.5F, 7);
-            else task.cancel();
+            if (!event.getPlayer().isOnline()) {
+                task.cancel();
+                return;
+            }
+            event.getPlayer().sendExperienceChange(0.5F, 7);
+            if (!testedLateReady) verifyDelayedReady(player);
         }, 1, 1);
         getLogger().info("FLIGHT_SPEED_" + multiplier + "X");
+    }
+
+    // A completed sendSync future makes the holder readable before its main-thread
+    // continuation runs. Replay that continuation after delivery to the real client.
+    private void verifyDelayedReady(ServerPlayer player) {
+        var pos = player.chunkPosition();
+        var sender = player.connection.chunkSender;
+        if (!player.getChunkTrackingView().contains(pos) || sender.isPending(pos.pack())) return;
+        var map = player.level().getChunkSource().chunkMap;
+        var holder = map.getUpdatingChunkIfPresent(pos.pack());
+        if (holder == null || holder.getChunkToSend() == null) return;
+        testedLateReady = true;
+        try {
+            var ready = ChunkMap.class.getDeclaredMethod("onChunkReadyToSend", ChunkHolder.class, LevelChunk.class);
+            ready.setAccessible(true);
+            ready.invoke(map, holder, holder.getChunkToSend());
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        if (sender.isPending(pos.pack())) throw new AssertionError("Late readiness requeued " + pos);
+        getLogger().info("LATE_READY_OK " + pos);
     }
 
     @SuppressWarnings("unchecked")
