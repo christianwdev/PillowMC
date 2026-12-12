@@ -11,14 +11,11 @@ This test measures synchronized item transfers on a dedicated Ryzen 9 9900X. It 
 | Server | 10,000 hoppers | 50,000 hoppers | 100,000 hoppers |
 | :--- | ---: | ---: | ---: |
 | **PillowMC 26.3** | 1.00 | 1.16 | 1.47 |
-| PillowMC 26.3 with shared cooldowns only | 1.17 | 1.45 | 1.94 |
-| PillowMC 26.3 before batching | 1.94 | 7.38 | 19.20 |
-| PillowMC 26.3 before hopper optimizations | 7.23 | 36.24 | 72.33 |
 | Stock Spigot 26.3 | 7.48 | 34.63 | 71.16 |
 | Vanilla 26.3 | 2.14 | 7.73 | 20.57 |
 | Calcite 26.4 | 1.67 | 1.66 | 1.68 |
 
-Each process warmed up for 128 ticks and reported five 64-tick sprint averages. Each run takes the median of those averages. The table reports the median across five fresh worlds per server at 100,000 hoppers for the current PillowMC and Calcite builds, and three each at 10,000 and 50,000. Earlier PillowMC builds used three runs each at 100,000 except the original baseline. The [raw samples](../results/hoppers_ryzen_9900x.json) give the run count for every cell.
+Each process warmed up for 128 ticks and reported five 64-tick sprint averages. Each run takes the median of those averages. The table reports the median across five fresh worlds per server at 100,000 hoppers for PillowMC and Calcite, and three each at 10,000 and 50,000. The [raw samples](../results/hoppers_ryzen_9900x.json) give the run count for every cell.
 
 | 100,000 hoppers | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -29,14 +26,11 @@ The 100,000-hopper field moved **5,700,000 stone** on every server. Six sprint c
 
 ### Synchronized spikes
 
-The server's final tick query covers the last 100 ticks. These are the medians of the reported percentiles across five runs for the current servers and three for each intermediate build. The units are milliseconds. The final build reduced spikes in synchronized smelting. Calcite still had a lower P95 and P99.
+The server's final tick query covers the last 100 ticks. These are the medians of the reported percentiles across five runs per server. The units are milliseconds. Calcite had a lower P95 and P99.
 
 | 100,000 hoppers | P50 | P95 | P99 |
 | :--- | ---: | ---: | ---: |
 | **PillowMC 26.3** | 1.0 | 3.2 | 5.1 |
-| PillowMC before the furnace change | 1.0 | 3.9 | 15.6 |
-| PillowMC with shared cooldowns only | 1.0 | 7.3 | 15.5 |
-| PillowMC before batching | 11.8 | 69.0 | 76.5 |
 | Calcite 26.4 | 1.6 | 1.8 | 4.7 |
 
 ### How the servers differ
@@ -63,11 +57,6 @@ The same harness first ticks an empty field, then replaces the hoppers and times
 | :--- | ---: | ---: |
 | **PillowMC 26.3** | 0.71 | 0.25 |
 | PillowMC 26.3 repeat | 0.72 | 0.25 |
-| PillowMC with shared cooldowns only | 0.68 | 0.84 |
-| PillowMC with shared cooldowns only, repeat | 0.82 | 0.65 |
-| PillowMC 26.3 before batching | 17.61 | 14.49 |
-| PillowMC 26.3 before batching, repeat | 15.02 | 15.90 |
-| PillowMC 26.3 before hopper optimizations | 18.23 | 67.33 |
 | Stock Spigot 26.3 | 15.60 | 68.97 |
 | Vanilla 26.3 | 16.95 | 14.27 |
 | Calcite 26.4 | 0.07 | 0.07 |

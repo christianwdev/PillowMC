@@ -125,7 +125,7 @@ test('Memory chart checks the sample medians and unloading', () => {
 
 test('Packet chart checks rotations, CPU masks, payload, build identity and elapsed time', () => {
   const data = read('packets');
-  assert.equal(Object.keys(packetSeries(data)['1']).length, 3);
+  for (const rows of Object.values(packetSeries(data))) assert.deepEqual(Object.keys(rows), ['pillow', 'stock']);
   for (const change of [
     d => d.samples.pop(),
     d => d.samples[0].rotation = 3,

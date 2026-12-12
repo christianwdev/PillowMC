@@ -7,15 +7,13 @@ Minecraft 26.3 on an AMD Ryzen 9 9900X with Ubuntu 24.04 and Temurin 25.0.5.1. E
 | Logical CPUs available | Server | Packets/s | CPU seconds | Allocated MiB | GC time (ms) |
 | ---: | --- | ---: | ---: | ---: | ---: |
 | 1 | Spigot | 104,444 | 4.69 | 18,426 | 49 |
-| 1 | PillowMC before ([4f5e6d8](https://github.com/christianwdev/PillowMC/commit/4f5e6d8)) | 114,733 | 4.19 | 18,633 | 37 |
-| 1 | PillowMC with packet changes | **153,911** | 3.08 | 18,332 | 37 |
+| 1 | PillowMC | **153,911** | 3.08 | 18,332 | 37 |
 | 6 | Spigot | 118,558 | 4.56 | 18,427 | 16 |
-| 6 | PillowMC before | 124,465 | 4.34 | 18,630 | 15 |
-| 6 | PillowMC with packet changes | **172,656** | 3.13 | 18,358 | 16 |
+| 6 | PillowMC | **172,656** | 3.13 | 18,358 | 16 |
 
 ## What this measures
 
-The server thread constructs and encodes complete chunk-with-light packets to a reusable heap buffer. Each JVM gets 2 GiB of heap, a fresh copy of the same saved Vanilla world and one benchmark plugin. Runs rotate stock, baseline and candidate through each position once per CPU setting. CPU affinity includes compilation and garbage collection. There are no concurrent encoding workers. This measures repeated encoding of hot chunks, excluding disk reads, compression, connection handling, client rendering and startup. It cannot predict flight speed or tick latency.
+The server thread constructs and encodes complete chunk-with-light packets to a reusable heap buffer. Each JVM gets 2 GiB of heap, a fresh copy of the same saved Vanilla world and one benchmark plugin. Each server ran once in each position per CPU setting. The raw file includes an additional development control. CPU affinity includes compilation and garbage collection. There are no concurrent encoding workers. This measures repeated encoding of hot chunks, excluding disk reads, compression, connection handling, client rendering and startup. It cannot predict flight speed or tick latency.
 
 Each run covers a 15 × 15 square centered on chunk (1040, 1040), with 15 warmup passes followed by 2,400 timed passes. The last warmup decodes every frame and checks coordinates and remaining bytes. Outside timing, the verifier decodes sections, hashes block and biome IDs, canonical heightmaps and block entity locations and tags, and hashes encoded light data. The timed loop must write exactly 7,674,463 bytes per pass in aggregate on this fixture. The comparison rejects differing digests or byte counts. This allows equivalent palette ordering. Allocation is an estimate from the difference between sums over live JVM threads, so thread exits can affect it. Each metric has its own median.
 
@@ -80,4 +78,4 @@ python3 "$repo/benchmarks/packets/measure_compression.py" \
   --plugin bench.jar --fixture fixture --eula assets/eula.txt --work compression
 ```
 
-The packet encoding table used the earlier packet build `d9de40a9`. The compression comparison used `23016c3f` with both encoders. The two stages have separate timers and cannot be added as throughput figures.
+The packet encoding table used build `d9de40a9`. The compression comparison used `23016c3f` with both encoders. The two stages have separate timers and cannot be added as throughput figures.

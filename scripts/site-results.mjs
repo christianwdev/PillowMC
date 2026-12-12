@@ -114,11 +114,13 @@ export function packetSeries(results) {
       assert.match(results.builds[build], /^[0-9a-f]{64}$/);
       const rows = results.samples.filter(row => row.build === build && row.cpus.length === count);
       assert.deepEqual(rows.map(row => row.rotation).sort(), [1, 2, 3]);
-      series[count][key] = median(rows.map(row => {
+      const rate = median(rows.map(row => {
         assert.deepEqual(row.cpus, Array.from({length:count}, (_, i) => i));
         assert.ok(Math.abs(225 * results.passes / row.ops_per_sec - row.wall_sec) < 0.00006, 'Incorrect rate');
         return row.ops_per_sec;
       }));
+      // Validate all rotations, but publish only one build per server.
+      if (build !== 'baseline') series[count][key] = rate;
     }
   }
   return series;

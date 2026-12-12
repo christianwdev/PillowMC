@@ -4,35 +4,32 @@
 
 ## Results
 
-The new code reduced the live Java heap by **25.1 MiB** with 1,024 target chunks loaded. The optional Linux profile produced the lowest resident memory in the repeated load test. It also increased total GC pause time. All 36 load and unload cycles completed with every target accounted for.
+The optional Linux profile produced the lowest resident memory in the repeated load test. It also increased total GC pause time. All 36 load and unload cycles completed with every target accounted for.
 
 | Configuration | Idle PSS | Loaded PSS | Cooled down PSS | Total GC pauses | Longest pause |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Previous build | 832 MiB | 1,213 MiB | 1,303 MiB | 185 ms | 13.4 ms |
-| New build, same JVM flags | 832 MiB | 1,437 MiB | 1,445 MiB | 145 ms | 11.8 ms |
-| New build, low-memory profile | 613 MiB | 1,025 MiB | 985 MiB | 288 ms | 9.2 ms |
-| New build, low-memory profile plus Linux trimming | 492 MiB | 811 MiB | 651 MiB | 296 ms | 9.3 ms |
+| PillowMC, standard flags | 832 MiB | 1,437 MiB | 1,445 MiB | 145 ms | 11.8 ms |
+| PillowMC, low-memory profile | 613 MiB | 1,025 MiB | 985 MiB | 288 ms | 9.2 ms |
+| PillowMC, low-memory profile plus Linux trimming | 492 MiB | 811 MiB | 651 MiB | 296 ms | 9.3 ms |
 
 [All cycle measurements and build hashes](../results/memory_cycles_ryzen_9900x.json) include the median for each phase in each trial. PSS is proportional set size. The values above are medians across three starts, including the median of the three longest pauses.
 
-The previous and new builds overlapped substantially with the same JVM flags. Loaded memory ranged from 1,200 to 1,485 MiB on the previous build and from 1,291 to 1,456 MiB on the new build. G1 expanded the heap earlier in some runs, and the new build's median **increased by 18.5%**. These runs provide no evidence of a default resident-memory improvement. With the optional profile the range was 986 to 1,074 MiB. Relative to the previous build, median loaded memory fell 15.5% and memory after cooldown fell 24.4%.
+Loaded PSS ranged from 1,291 to 1,456 MiB with standard flags and 986 to 1,074 MiB with the low-memory profile. Adding native heap trimming brought the range to 808–824 MiB. The trimming trials ran separately, so timing and host activity could have affected the difference.
 
-The Linux follow-up added native heap trimming to the low-memory profile. Across three starts, loaded PSS ranged from 808 to 824 MiB. The median fell another 20.9% compared with the low-memory profile alone. Relative to the previous build, the combined reduction was **33.1% loaded and 50.0% after cooldown**. The Linux trials ran after the initial three-way comparison, so host activity and timing could have affected the difference.
+### Heap diagnostics
 
-### Where the heap savings came from
+| Diagnostic | PillowMC |
+| --- | ---: |
+| Loaded chunk sections | 69,312 |
+| Palette containers | 138,625 |
+| Palette backing objects | 24,060 |
+| Standalone threading detectors | 0 |
+| Live objects | 3,563,229 |
+| Loaded live heap | 229.1 MiB |
+| Live heap increase since idle | 100.2 MiB |
+| Live heap after release | 151.7 MiB |
 
-| Diagnostic | Previous build | New build |
-| --- | ---: | ---: |
-| Loaded chunk sections | 69,312 | 69,312 |
-| Palette containers | 138,625 | 138,625 |
-| Palette backing objects | 138,625 | 24,060 |
-| Standalone threading detectors | 138,625 | 0 |
-| Live objects | 4,578,126 | 3,563,229 |
-| Loaded live heap | 254.3 MiB | 229.1 MiB |
-| Live heap increase since idle | 125.3 MiB | 100.2 MiB |
-| Live heap after release | 150.4 MiB | 151.7 MiB |
-
-Both [heap snapshots](../results/memory_heap_ryzen_9900x.json) showed zero retained chunk sections after release. The number of sections includes neighbors beyond the target area. A single diagnostic run per build cannot establish long-term leak behavior.
+The [heap snapshots](../results/memory_heap_ryzen_9900x.json) showed zero retained chunk sections after release. The number of sections includes neighbors beyond the target area. A single diagnostic run per build cannot establish long-term leak behavior.
 
 ### Fresh terrain generation
 
@@ -40,12 +37,11 @@ All 76,832 timed target records passed the independent disk check with no additi
 
 | Configuration | First area, chunks/s | Sustained, chunks/s | Overall, chunks/s | CPU ms/chunk | Peak RSS, forward / reverse |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Previous build | 1,184 | 1,412 | 1,347 | 12.09 | 2,725 / 3,268 MiB |
-| New build, same JVM flags | 1,207 | 1,448 | 1,379 | 11.89 | 2,594 / 2,876 MiB |
-| New build, low-memory profile | 1,133 | 1,469 | 1,368 | 12.03 | 2,185 / 2,904 MiB |
-| New build, low-memory profile plus Linux trimming | 1,147 | 1,407 | 1,332 | 12.21 | 2,777 / 2,896 MiB |
+| PillowMC, standard flags | 1,207 | 1,448 | 1,379 | 11.89 | 2,594 / 2,876 MiB |
+| PillowMC, low-memory profile | 1,133 | 1,469 | 1,368 | 12.03 | 2,185 / 2,904 MiB |
+| PillowMC, low-memory profile plus Linux trimming | 1,147 | 1,407 | 1,332 | 12.21 | 2,777 / 2,896 MiB |
 
-The Linux trimming profile averaged 1.1% fewer saved chunks per second than the previous build and 3.4% fewer than the new build with unchanged flags. Peak RSS still reached 2,896 MiB during generation. The [per-area data](../results/memory_generation_ryzen_9900x.json) show meaningful variation in compiler CPU time. Two passes give limited precision for small speed differences.
+The Linux trimming profile averaged 3.4% fewer saved chunks per second than the standard profile. Peak RSS still reached 2,896 MiB during generation. The [per-area data](../results/memory_generation_ryzen_9900x.json) show meaningful variation in compiler CPU time. Two passes give limited precision for small speed differences.
 
 ## Running the memory profile
 
@@ -73,7 +69,7 @@ The container tracks access in one field. A concurrent writer triggers the stock
 
 ## Workloads
 
-All runs used one Ryzen 9 9900X with 24 logical CPUs, Temurin 25.0.5.1+2, Minecraft 26.3 and seed `114862964781274189`. There were no players or plugins. Runs were serial. The previous server includes the flight fix in `8af3826`. The new server includes the palette changes in `0865b7f`. Both ran with `-Xms512M -Xmx4G`, then the new build was also tested with the optional profile. The separate [five-server study](README.md) loads the world in stages and has a different timing protocol.
+All runs used one Ryzen 9 9900X with 24 logical CPUs, Temurin 25.0.5.1+2, Minecraft 26.3 and seed `114862964781274189`. There were no players or plugins. Runs were serial. PillowMC `0865b7f` used `-Xms512M -Xmx4G` with the profiles above. The raw runs also include a development control. The separate [five-server study](README.md) loads the world in stages and has a different timing protocol.
 
 1. **Process memory.** Each trial starts from a fresh copy of the verified Vanilla fixture. Force-load 1,024 targets at once, check all coordinates, measure, remove all tickets and wait for all targets to unload. Repeat three times in the same process. Check the targets on both sides of each loaded and released measurement. After the last release measurement, wait another 20 seconds and measure again. Each phase includes three seconds to settle and nine samples at approximately 250 ms intervals. The loaded value is the median of the three loaded phase medians. Rotate the order across three trials per configuration and report medians across trials. No forced GC. GC totals include startup and shutdown, and measure logged pauses rather than concurrent work or player tick times.
 2. **Live heap.** Use a separate run per build with native memory tracking and the original heap flags. Capture a HotSpot class histogram at idle, with 1,024 targets loaded, and after release. Histograms trigger full collections. The live byte count includes reachable Java objects and excludes native allocations, heap headroom and process overhead. Each build gets one diagnostic run.

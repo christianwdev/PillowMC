@@ -53,7 +53,7 @@ function updateMemory() {
 function updatePackets() {
   const cpus = selected('packets');
   chart('packet-chart', results.packets[cpus], {
-    pillow: 'PillowMC', baseline: 'PillowMC 4f5e6d8', stock: 'Stock Spigot'
+    pillow: 'PillowMC', stock: 'Stock Spigot'
   }, 0);
   byId('packet-note').textContent = cpus + (cpus === '1' ? ' logical CPU' : ' logical CPUs') +
     ' · Median of three starts · 540,000 packets per run · Minecraft 26.3';

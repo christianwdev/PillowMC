@@ -31,7 +31,7 @@ PillowMC uses optional native compression. Paper and C2ME run Chunky 1.5.66. Cal
 
 [Methodology and exact builds](benchmarks/README.md) · [Per-area timings and verification](benchmarks/results/comparison_ryzen_9900x.json)
 
-In a [separate follow-up with Calcite](benchmarks/README.md#two-server-follow-up), the newer PillowMC build sustained **245.53 vs 226.63 chunks/s** on one CPU and **2,343.03 vs 2,355.09** on 24. Calcite led in the first area at both CPU settings. The follow-up ran one server at a time.
+In a [separate follow-up with Calcite](benchmarks/README.md#two-server-follow-up), PillowMC sustained **245.53 vs 226.63 chunks/s** on one CPU and **2,343.03 vs 2,355.09** on 24. Calcite led in the first area at both CPU settings. The follow-up ran one server at a time.
 
 ## Hopper ticking
 
@@ -77,7 +77,7 @@ Omit the world name to use the first loaded world. Only one job can run at a tim
 
 ## Chunk packet encoding
 
-On one logical CPU, PillowMC encoded **153,911 packets/s** in a saved-world test. The previous build encoded 114,733 and stock Spigot encoded 104,444. Each result is the median of three JVM starts on the same Ryzen 9 9900X. The test covers chunk and lighting data before network compression and delivery.
+On one logical CPU, PillowMC encoded **153,911 packets/s** in a saved-world test. Stock Spigot encoded 104,444. Each result is the median of three JVM starts on the same Ryzen 9 9900X. The test covers chunk and lighting data before network compression and delivery.
 
 In a separate compression test, the default encoder reduced Java heap allocation from **34,129 to 65 bytes per packet** with identical output and similar throughput. Optional libdeflate compressed **6,572 packets/s** against 1,921 for the default encoder and produced 0.52% more bytes. These are isolated measurements on the same 225 captured packets.
 

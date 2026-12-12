@@ -10,34 +10,31 @@ A section with full sunlight in all 4,096 cells now loads as a single light valu
 
 ## Measurements
 
-The comparison used the same Ryzen 9 9900X, Temurin 25 and Minecraft 26.3 fixture as the [previous experiment](experiments.md). Both builds used `-Xms512M -Xmx4G`. The baseline includes the uniform palette optimization in `0865b7f`. The new build adds the snapshot and skylight changes in `4f5e6d8`. In the raw cycle data, the profile named `before` uses the previous experiment's `after.jar` and the profile named `after` uses `snapshot.jar`. The build hashes identify both across all runs.
+The comparison used the same Ryzen 9 9900X, Temurin 25 and Minecraft 26.3 fixture as the [previous experiment](experiments.md). PillowMC `4f5e6d8` used `-Xms512M -Xmx4G`. The tables use the `after` series in the raw runs, which also include a development control.
 
 ### Memory on 1,024 target chunks
 
-| Metric | Previous build | New build |
-| --- | ---: | ---: |
-| Allocated while copying and packing 24,576 block sections | 51.1 MiB | 34.4 MiB |
-| Live Java heap after loading | 228.7 MiB | 224.1 MiB |
-| Live Java heap after release | 150.6 MiB | 149.5 MiB |
-| Chunk sections retained after release | 0 | 0 |
+| Metric | PillowMC |
+| --- | ---: |
+| Allocated while copying and packing 24,576 block sections | 34.4 MiB |
+| Live Java heap after loading | 224.1 MiB |
+| Live Java heap after release | 149.5 MiB |
+| Chunk sections retained after release | 0 |
 
-The isolated [allocation probe](SaveAllocations.java) measured **32.7% fewer allocated bytes** for copying and packing block palettes. It excludes other save operations such as NBT tag creation, lighting, compression and disk writes. Of the 24,576 sections, 7,005 had four-bit storage. The new build allocated 48.2 MiB when forced to produce a separate output array. Handing off the private snapshot saved another 13.8 MiB, exactly one 2,064-byte array per four-bit section on this JVM.
+The isolated [allocation probe](SaveAllocations.java) measured copying and packing block palettes. It excludes other save operations such as NBT tag creation, lighting, compression and disk writes. Of the 24,576 sections, 7,005 had four-bit storage. The same build allocated 48.2 MiB when forced to produce a separate output array. Handing off the private snapshot saved another 13.8 MiB, exactly one 2,064-byte array per four-bit section on this JVM.
 
-The live heap measurements come from one separate full-GC histogram per phase and build. Both had 69,312 sections loaded including neighbors. The 4.6 MiB difference includes the effects of compact skylight and ordinary variation between starts. Neither retained any sections after unloading.
+The live heap measurements come from one separate full-GC histogram per phase. The test loaded 69,312 sections including neighbors and retained none after unloading.
 
 ### Resident memory and GC pauses
 
 | Configuration | Idle PSS | Loaded PSS | After cooldown | Total pauses | Longest pause |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Previous build | 833 MiB | 1,241 MiB | 1,250 MiB | 156 ms | 12.2 ms |
-| New build | 830 MiB | 1,256 MiB | 1,281 MiB | 153 ms | 11.5 ms |
-| New build with Linux trimming | 765 MiB | 958 MiB | 957 MiB | 166 ms | 11.9 ms |
+| PillowMC | 830 MiB | 1,256 MiB | 1,281 MiB | 153 ms | 11.5 ms |
+| PillowMC with Linux trimming | 765 MiB | 958 MiB | 957 MiB | 166 ms | 11.9 ms |
 
 Each row shows medians across three server starts, with three load and unload cycles per start and a 20-second cooldown. PSS measures the process's proportional share of resident memory. The longest pause column shows the median of the three run maxima. There were no players or plugins.
 
-The default loaded ranges overlapped substantially at 1,124–1,462 MiB and 1,103–1,415 MiB. The new median rose 1.2%. This test showed no reliable reduction in resident memory from the code change alone.
-
-On Ubuntu with glibc and Temurin 25, adding only `-XX:TrimNativeHeapInterval=5000` to the new build lowered median loaded PSS by **23.7%** and cooled PSS by **25.3%**. Loaded memory ranged from 936 to 1,223 MiB. Total GC pause time rose by 13 ms. The trimming trials ran separately after the paired comparison, so timing and host activity can affect the difference.
+On Ubuntu with glibc and Temurin 25, adding only `-XX:TrimNativeHeapInterval=5000` to PillowMC lowered median loaded PSS by **23.7%** and cooled PSS by **25.3%**. Loaded memory ranged from 936 to 1,223 MiB. Total GC pause time rose by 13 ms. The trimming trials ran separately after the paired comparison, so timing and host activity can affect the difference.
 
 ```bash
 java -Xms512M -Xmx4G -XX:TrimNativeHeapInterval=5000 -jar pillow.jar --nogui
@@ -49,17 +46,15 @@ This optional Linux command keeps the standard G1 settings in the comparison. It
 
 | Build and settings | Area | Timed chunks | Overall chunks/s | Sustained chunks/s | CPU ms/chunk |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Previous | 49 × 49 | 38,416 | 1,396 | 1,473 | 11.84 |
-| New | 49 × 49 | 38,416 | 1,368 | 1,442 | 11.88 |
-| New with Linux trimming | 49 × 49 | 19,208 | 1,350 | 1,438 | 11.95 |
-| Previous | 97 × 97 | 75,272 | 1,833 | 2,000 | 9.18 |
-| New | 97 × 97 | 75,272 | 1,844 | 2,010 | 9.25 |
+| PillowMC | 49 × 49 | 38,416 | 1,368 | 1,442 | 11.88 |
+| PillowMC with Linux trimming | 49 × 49 | 19,208 | 1,350 | 1,438 | 11.95 |
+| PillowMC | 97 × 97 | 75,272 | 1,844 | 2,010 | 9.25 |
 
-All passes used 16 background workers, the Vector API, JDK compression and the same seed. Each process warmed up on 1,089 chunks and generated four fresh areas. Rates include saving. Sustained rates exclude each process's first timed area. The two default builds ran two forward/reverse pairs on smaller areas, with the starting build swapped for the second pair. The larger areas and Linux trimming each ran one pair. The verifier read the timed records from snapshots taken before shutdown.
+All passes used 16 background workers, the Vector API, JDK compression and the same seed. Each process warmed up on 1,089 chunks and generated four fresh areas. Rates include saving. Sustained rates exclude each process's first timed area. The standard configuration ran two forward/reverse pairs on smaller areas. The larger areas and Linux trimming each ran one pair. The verifier read the timed records from snapshots taken before shutdown.
 
-All 246,584 timed target records passed disk verification without an extra flush. For the new build's 38,416 small-area records with default flags, a separate check also reconstructed the saved heightmaps using stock block predicates.
+All 246,584 timed target records passed disk verification without an extra flush. For PillowMC’s 38,416 small-area records with default flags, a separate check also reconstructed the saved heightmaps using stock block predicates.
 
-With the same JVM flags, the new build was 2.0% slower overall on small areas and 0.6% faster on large areas. These measurements show no consistent throughput improvement. Linux trimming was 1.3% slower on the small areas than the new default build, with only one forward/reverse pair.
+Linux trimming was 1.3% slower on the small areas than the standard configuration, with only one forward/reverse pair.
 
 ### Correctness
 

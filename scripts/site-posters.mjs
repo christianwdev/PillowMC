@@ -49,7 +49,7 @@ export function posters(data) {
   poster({id:'packets', title:'Chunk packet encoding', metric:'Packets per second  ·  Higher is better',
     caption:'One logical CPU  ·  Median of three starts  ·  540,000 packets per run  ·  Java 25',
     note:'Includes chunk and light data from 225 loaded chunks. Excludes compression, network delivery and rendering.',
-    labels:{pillow:'PillowMC', baseline:'PillowMC 4f5e6d8', stock:'Stock Spigot'},
+    labels:{pillow:'PillowMC', stock:'Stock Spigot'},
     values:data.packets[1], digits:0});
   poster({id:'compression', title:'Chunk packet compression', metric:'Packets per second  ·  Higher is better',
     caption:'One logical CPU  ·  Median of three starts  ·  13,500 timed packets per run  ·  Java 25',
