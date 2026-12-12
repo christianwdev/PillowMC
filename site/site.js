@@ -221,9 +221,32 @@ copy.onclick = async () => {
 
 const menu = byId('menu');
 const nav = byId('nav');
+const directory = byId('directory');
+const compact = matchMedia('(max-width: 960px)');
 function setMenu(open) {
   menu.setAttribute('aria-expanded', String(open));
-  nav.classList.toggle('open', open);
 }
+function layoutMenu() {
+  // The same button opens just the benchmark list on desktop and all links on mobile.
+  const popup = compact.matches ? nav : directory;
+  if (popup.contains(document.activeElement)) menu.focus();
+  setMenu(false);
+  nav.classList.toggle('popup', compact.matches);
+  directory.classList.toggle('popup', !compact.matches);
+  menu.setAttribute('aria-controls', popup.id);
+}
+layoutMenu();
+compact.addEventListener('change', layoutMenu);
 menu.onclick = () => setMenu(menu.getAttribute('aria-expanded') !== 'true');
-nav.onclick = () => setMenu(false);
+document.addEventListener('click', event => {
+  if (!menu.contains(event.target) && (!nav.contains(event.target) || event.target.closest('a'))) setMenu(false);
+});
+document.addEventListener('focusin', event => {
+  if (event.target !== menu && !(compact.matches ? nav : directory).contains(event.target)) setMenu(false);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true') {
+    setMenu(false);
+    menu.focus();
+  }
+});

@@ -5,6 +5,20 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { budgetSeries, compilerSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
 
+test('Every benchmark and resource has one direct link in the main navigation', () => {
+  const html = readFileSync('site/index.html', 'utf8');
+  const nav = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
+  const sections = [...html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
+  const links = [...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
+  assert.ok(sections.length > 0);
+  assert.equal(new Set(sections).size, sections.length);
+  assert.deepEqual(links.sort(), sections.sort());
+  for (const [, id, icon, label] of nav.matchAll(/<a href="#([^"]+)"><img src="([^"]+)" alt="">([^<]+)<\/a>/g)) {
+    const section = html.split('<section id="' + id + '"')[1].split('</section>')[0];
+    assert.ok(section.includes('<h2><img src="' + icon + '" alt="">' + label + '</h2>'), id);
+  }
+});
+
 test('Player load requires alternating pairs, complete ticks and all expected query hits', () => {
   const data = read('tracking');
   const large = read('tracking_48');

@@ -1,51 +1,20 @@
 # PillowMC
 
-PillowMC is a **Spigot 26.3** fork for **Java 25**. It optimizes terrain generation, lighting, chunk saves and hopper transfers while targeting compatibility with Spigot worlds and Bukkit plugins.
+PillowMC is a performance-focused fork of **Spigot 26.3** for **Java 25**. It aims to reduce tick time and memory use while preserving Minecraft world generation, Spigot behavior and Bukkit plugin compatibility.
 
-[Live benchmarks](https://christianwdev.github.io/PillowMC/) · [Build from source](#build-from-source) · [Pregenerate a world](#pregenerate-a-world) · [Compatibility](#compatibility) · [Benchmark guide](benchmarks/README.md)
+[Interactive benchmarks](https://christianwdev.github.io/PillowMC/) · [Build from source](#build-from-source) · [Pregenerate a world](#pregenerate-a-world) · [Development guide](docs/development.md)
 
-## World generation benchmarks
+## Compatibility
 
-![PillowMC sustained 236.0 saved chunks per second on one logical CPU and 2,289.8 on 24, compared with Calcite, Paper and C2ME.](benchmarks/art/pillowmc-world-generation.png)
+PillowMC is a development build. Back up your world and test a copy with your plugins before migrating.
 
-We measured **saved chunks per second** on one dedicated AMD Ryzen 9 9900X server with 12 cores, 24 hardware threads, NVMe RAID 1 and Ubuntu 24.04. Each server ran Minecraft 26.3 with the same seed and no players.
-
-<details>
-<summary>First-run and sustained results, CPU settings and verification</summary>
-
-| Server | 1 CPU · first | 1 CPU · sustained | 24 CPUs · first | 24 CPUs · sustained |
-| :--- | ---: | ---: | ---: | ---: |
-| **PillowMC** | 196.0 | 236.0 | 2,072.5 | 2,289.8 |
-| Paper + Chunky | 88.7 | 94.3 | 830.7 | 925.3 |
-| Fabric + C2ME + Chunky | 74.0 | 77.4 | 750.0 | 812.2 |
-| Calcite | 223.6 | 226.9 | 2,341.1 | 2,350.6 |
-
-**First** measures the first area after warming up at spawn. **Sustained** combines the next three areas. Rates pool two passes in opposite orders and include the save flush. We counted only target chunks verified on disk before shutdown.
-
-- **1 CPU** — The entire server runs on one hardware thread with a 32-chunk radius.
-- **24 CPUs** — All hardware threads are available with a 64-chunk radius. Java servers use 16 workers and Calcite uses 24.
-
-PillowMC uses optional native compression. Paper and C2ME run Chunky 1.5.66. Calcite excludes the upper edge of each square, so the exact chunk counts differ. This test measures pregeneration throughput. It cannot predict tick times with players online.
-
-</details>
-
-[Methodology and exact builds](benchmarks/README.md) · [Per-area timings and verification](benchmarks/results/comparison_ryzen_9900x.json)
-
-In a [separate follow-up with Calcite](benchmarks/README.md#two-server-follow-up), PillowMC sustained **245.53 vs 226.63 chunks/s** on one CPU and **2,343.03 vs 2,355.09** on 24. Calcite led in the first area at both CPU settings. The follow-up ran one server at a time.
-
-## Hopper ticking
-
-![PillowMC measured 1.00, 1.16 and 1.47 ms per tick with 10,000, 50,000 and 100,000 active hoppers. Calcite measured 1.67, 1.66 and 1.68 ms per tick.](benchmarks/art/pillowmc-hoppers.png)
-
-With **100,000 synchronized hoppers** on the same Ryzen 9 9900X, PillowMC measured **1.47 ms/tick**, Calcite 26.4 measured **1.68 ms/tick** and stock Spigot 26.3 measured **71.16 ms/tick**. PillowMC and Calcite each ran five fresh worlds. Stock Spigot ran once.
-
-All three moved 5.7 million items into barrels. The workload also includes 768 cooking blocks and 544 entities. Spigot and PillowMC completed 1,536 smelts, while Calcite completed 3,328. Calcite led in the hopper-only control and on the slowest ticks. These runs used no players or plugins.
-
-[Hopper results, tick percentiles and verification](benchmarks/hoppers/README.md) · [Raw samples](benchmarks/results/hoppers_ryzen_9900x.json)
+- **Plugins.** WorldEdit, WorldGuard, LuckPerms, PlaceholderAPI, CoreProtect, GriefPrevention and Multiverse-Core passed [operation, restart and cross-server read tests](benchmarks/plugins/README.md). We also tested all seven together with 12 and 48 connected clients.
+- **World generation.** Parallel decoration order can vary between runs on stock Spigot. PillowMC matched Spigot when we replayed the same order. TerraformGenerator and Chunky produced different hashes across repeated runs on stock and across builds.
+- **Lighting.** VoidGen matched during fresh generation. Skylight and packet hashes varied after reload. See the [plugin reports](benchmarks/plugins/README.md) for the tested versions and remaining differences.
 
 ## Build from source
 
-Install Git and JDK 25 on Windows. Save [Spigot BuildTools](https://www.spigotmc.org/wiki/buildtools/) as `buildtools\BuildTools.jar` in a fresh directory. From the repository root, run these commands in PowerShell.
+On Windows, install Git and JDK 25. Download [Spigot BuildTools](https://www.spigotmc.org/wiki/buildtools/) to `buildtools\BuildTools.jar` in a fresh checkout. Run the following in PowerShell from the repository root.
 
 ```powershell
 Push-Location .\buildtools
@@ -55,80 +24,73 @@ Pop-Location
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools
 ```
 
-The build leaves the stock JAR in `buildtools` and writes the patched server to `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar`. Copy the patched JAR to a separate server directory as `pillow.jar` and start it there.
+Copy `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar` to a separate server directory as `pillow.jar`. Start the server from that directory.
 
 ```sh
 java -Xms2G -Xmx6G -jar pillow.jar --nogui
 ```
 
-Adjust the heap to fit your host. See [server settings](benchmarks/README.md#server-settings) to enable the Vector API or native compression. Linux hosts can also try the [tuned 4 GiB profile](benchmarks/memory/README.md#tuned-4-gib-heap-on-linux) or the [512 MiB profile](benchmarks/memory/README.md#small-linux-servers). Back up existing worlds before trying a development build.
+Adjust the heap to fit your host. Leave room for the rest of the JVM and the operating system. See [server settings](benchmarks/README.md#server-settings) for the Vector API and native compression, or [Linux memory profiles](benchmarks/memory/README.md) for smaller hosts.
 
 ## Pregenerate a world
 
-Use the server console or a player account with `pillowmc.pregen`. Coordinates and radius are in **blocks**. The example generates a square centered at the origin with a radius of 1,024 blocks.
+Run these commands from the server console or as a player with `pillowmc.pregen`. Coordinates and radius are in blocks.
 
-```text
-/pillow pregen 0 0 1024 world
-/pillow pregen status
-/pillow pregen cancel
-```
+| Command | Action |
+| --- | --- |
+| `/pillow pregen 0 0 1024 world` | Generate a square centered at the origin with a radius of 1,024 blocks in `world`. |
+| `/pillow pregen status` | Check the current job. |
+| `/pillow pregen cancel` | Stop the job and release its temporary chunk tickets. |
 
-Omit the world name to use the first loaded world. Only one job can run at a time. Cancelling releases the job's temporary tickets and preserves existing forced chunks. It leaves generated terrain in place.
+Only one job can run at a time. Omitting the world name selects the first loaded world. Cancellation preserves generated terrain and existing forced chunks.
 
-## Player tracking, active mobs and memory
+[Estimate the chunk count and generation time](https://christianwdev.github.io/PillowMC/#estimate)
 
-With 1,024 armor stands, each tick included a tracking pass and one nearby-entity query per connected client. The clients stayed still during timing. Each result is the median of four starts per server on six logical CPUs.
+## Benchmarks
 
-| Clients | PillowMC median | Spigot median | PillowMC P95 | Spigot P95 |
-| ---: | ---: | ---: | ---: | ---: |
-| 12 | 3.95 ms | 4.91 ms | 4.37 ms | 5.39 ms |
-| 48 | 5.59 ms | 9.17 ms | 6.73 ms | 11.46 ms |
+We ran these workloads on a dedicated **AMD Ryzen 9 9900X** with 12 cores, 24 hardware threads, NVMe RAID 1 and Ubuntu 24.04. The [benchmark site](https://christianwdev.github.io/PillowMC/) includes interactive charts, raw samples and reproduction instructions. Each workload measures a different part of the server. The results do not establish a player limit.
 
-The query loop allocated 75% fewer bytes at 12 clients but took 7% longer. At 48 clients it took 14% less time. Separate [plugin checks](benchmarks/plugins/README.md#connected-clients) passed at both counts with seven plugins enabled. The 48-client check paced logins and prevented cramming damage. These tests do not establish a player limit.
+### World generation benchmarks
 
-In a separate [640-pig workload](benchmarks/tracking/README.md#active-mobs), PillowMC measured **5.06 ms per tick** against Spigot’s **6.12 ms**. The server thread allocated **24.5% fewer bytes per tick**. Every pig ran its AI each tick and the test plugin handled 64,000 air changes per run. No players were connected.
+[![Sustained saved chunks per second on one and 24 logical CPUs for PillowMC, Calcite, Paper and Fabric with C2ME.](benchmarks/art/pillowmc-world-generation.png)](https://christianwdev.github.io/PillowMC/#generation)
 
-With **1,024 saved chunks targeted**, PillowMC used **161.10 MiB of live Java heap**. That’s 28.1% less than Spigot (223.94 MiB) and 31.0% less than Vanilla (233.50 MiB). PillowMC also retained less heap at idle and after release. These measurements count reachable objects after collection. The [memory charts](https://christianwdev.github.io/PillowMC/#memory) include separate whole-process tests.
+| Server | 1 CPU · first area | 1 CPU · sustained | 24 CPUs · first area | 24 CPUs · sustained |
+| --- | ---: | ---: | ---: | ---: |
+| **PillowMC** | 196.0 | 236.0 | 2,072.5 | 2,289.8 |
+| Calcite | 223.6 | 226.9 | 2,341.1 | 2,350.6 |
+| Paper + Chunky | 88.7 | 94.3 | 830.7 | 925.3 |
+| Fabric + C2ME + Chunky | 74.0 | 77.4 | 750.0 | 812.2 |
 
-On the same saved world with 24 logical CPUs, PillowMC’s median **process memory** with all targets loaded was **1,007.79 MiB** on standard settings and **543.15 MiB** on the optional [tuned 4 GiB Linux profile](benchmarks/memory/README.md#tuned-4-gib-heap-on-linux). Calcite measured 575.75 MiB, within the tuned PillowMC range of 522–704 MiB. Calcite used less memory at idle and after release. In a separate generation test, the tuned profile used 2.8% more CPU time per chunk.
+Rates are **saved chunks per second** on Minecraft 26.3 with the same seed and no players. The first area follows spawn warmup. Sustained rates combine the next three areas. Timing includes the save flush, and the verifier checked target chunks on disk before shutdown.
 
-With **two logical CPUs and a 512 MiB heap limit**, PillowMC used **473.30 MiB** of process memory at 1,024 targets. Vanilla used 519.91 MiB and Spigot used 541.82 MiB with the same settings. The [experimental C2 profile](benchmarks/memory/README.md#experimental-c2-profiles) measured **413.67 MiB**, close to Calcite’s 421.02 MiB on two CPUs. C2 slowed startup and early generation. Allow room above the heap limit for the runtime and operating system.
+PillowMC used optional native compression. Worker counts and square boundaries differed by server. See the [test configuration](benchmarks/README.md), [per-area results](benchmarks/results/comparison_ryzen_9900x.json) and [separate two-server comparison](benchmarks/README.md#two-server-follow-up).
 
-[Player workload and tradeoffs](benchmarks/tracking/README.md) · [Heap and resident memory](benchmarks/memory/README.md) · [Interactive charts](https://christianwdev.github.io/PillowMC/#tracking)
+### Gameplay, networking and memory
 
-## Redstone and plugin events
+| Workload | PillowMC | Stock Spigot |
+| --- | ---: | ---: |
+| [Player tracking](benchmarks/tracking/README.md#forty-eight-connected-clients) · 48 clients and 1,024 armor stands | 5.59 ms/tick | 9.17 ms/tick |
+| [Active mobs](benchmarks/tracking/README.md#active-mobs) · 640 pigs | 5.06 ms/tick | 6.12 ms/tick |
+| [Redstone](benchmarks/tracking/README.md#redstone-and-plugin-events) · 12-block wire with event listeners | 417.21 µs/pulse | 429.12 µs/pulse |
+| [Chunk packets](benchmarks/packets/README.md) · encoding on one CPU | 153,911 packets/s | 104,444 packets/s |
+| [Process memory](benchmarks/memory/README.md#standard-process-memory-in-mib) · standard launch | 1,007.79 MiB | 1,098.38 MiB |
+| [Process memory](benchmarks/memory/README.md#small-linux-servers) · two CPUs, 512 MiB heap limit | 473.30 MiB | 541.82 MiB |
+| [Live Java heap](benchmarks/memory/README.md#live-java-heap-with-1024-target-chunks) · after collection | 161.10 MiB | 223.94 MiB |
 
-A 12-block wire crossed a chunk boundary. Each run checked both power levels over 2,048 on/off cycles after 512 warmup pulses. Each number is the median of four fresh starts per server.
+The memory tests loaded 1,024 target chunks from the same saved world. Process memory includes the JVM and native allocations. The [memory study](benchmarks/memory/README.md) also covers Vanilla, Paper, Calcite and the effects of JVM settings on startup, generation and tick latency. [Packet compression](benchmarks/packets/README.md#packet-compression) was measured separately from encoding.
 
-| Listener setup | PillowMC per pulse | Stock Spigot per pulse | Reduction in allocated bytes |
-| --- | ---: | ---: | ---: |
-| No physics or redstone listeners | 308.76 µs | 361.49 µs | 69.1% |
-| Physics and redstone listeners | 417.21 µs | 429.12 µs | 34.0% |
+### Hopper ticking
 
-With listeners enabled, both servers delivered the same 6,369,280 physics events and 147,456 redstone events per run. The measurement covers synchronous pulses and output checks. A whole game tick includes other work.
+[![Median tick times for synchronized transfers at 10,000, 50,000 and 100,000 active hoppers.](benchmarks/art/pillowmc-hoppers.png)](https://christianwdev.github.io/PillowMC/#hoppers)
 
-[Interactive results](https://christianwdev.github.io/PillowMC/#wires) · [Method and raw data](benchmarks/tracking/README.md#redstone-and-plugin-events)
+With 100,000 synchronized hoppers, PillowMC 26.3 measured **1.47 ms/tick**, Calcite 26.4 measured **1.68 ms/tick** and stock Spigot 26.3 measured **71.16 ms/tick**. All three moved 5.7 million items. The mixed workload also included cooking blocks and entities. Smelt counts differed, and Calcite led in the hopper-only control and on the slowest ticks.
 
-## Chunk packet encoding
-
-On one logical CPU, PillowMC encoded **153,911 packets/s** in a saved-world test. Stock Spigot encoded 104,444. Each result is the median of three JVM starts on the same Ryzen 9 9900X. The test covers chunk and lighting data before network compression and delivery.
-
-In a separate compression test, the default encoder reduced Java heap allocation from **34,129 to 65 bytes per packet** with identical output and similar throughput. Optional libdeflate compressed **6,572 packets/s** against 1,921 for the default encoder and produced 0.52% more bytes. These are isolated measurements on the same 225 captured packets.
-
-[Encoding measurements](benchmarks/packets/README.md) · [Compression and configuration](benchmarks/packets/README.md#packet-compression) · [Interactive charts](https://christianwdev.github.io/PillowMC/#packets)
-
-## Compatibility
-
-The [real plugin suite](benchmarks/plugins/README.md) exercises ten pinned releases. Seven plugins passed operation, restart and cross-server read checks. VoidGen matched on fresh generation, but skylight and packet hashes varied on reload. TerraformGenerator and Chunky varied between repeated stock generation runs and across builds. These differences remain visible in the comparison reports.
-
-After building, run `node scripts/test.mjs` with Node.js 22 and JDK 25. The [regression suite](docs/development.md#run-the-regression-suite) checks chunk delivery during high-speed flight, generation, lighting, storage, mob AI, hoppers and plugin callbacks. It compares both servers on identical saved worlds and records logs and hashes for each run.
-
-Parallel generation can change the order in which neighboring chunks receive decorations. Repeated stock Spigot runs also varied in the hybrid plugin test. Both servers matched when the test replayed the same order. The suite covers specific seeds and plugins, so test your own setup before migrating.
+PillowMC and Calcite ran five fresh worlds each. Stock Spigot ran once. See the [workload and tick percentiles](benchmarks/hoppers/README.md) and [raw samples](benchmarks/results/hoppers_ryzen_9900x.json).
 
 ## Development
 
-The repository contains [Spigot patches](patches/spigot), [vanilla patches](patches/vanilla) and [PillowMC source files](src/main/java). See the [development guide](docs/development.md) for patch export, parity tests and runtime benchmarks.
+The repository contains [Spigot patches](patches/spigot), [vanilla patches](patches/vanilla) and [PillowMC source](src/main/java). After building, run `node scripts/test.mjs` with Node.js 22 and JDK 25. The [development guide](docs/development.md#run-the-regression-suite) covers patch export, native dependencies and regression tests for chunk delivery, terrain, lighting, storage, entity behavior and plugin callbacks.
 
 ## License
 
-PillowMC's original code, patches and benchmark tools use the [MIT License](LICENSE). Minecraft and Spigot retain their respective licenses.
+PillowMC’s original code, patches and benchmark tools use the [MIT License](LICENSE). Minecraft and Spigot retain their respective licenses.
