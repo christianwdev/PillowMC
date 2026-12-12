@@ -1,6 +1,6 @@
 # Repeated chunk loading and memory retention
 
-[Five-server comparison](README.md) · [PillowMC](../../README.md)
+[Five-server comparison](README.md) · [Follow-up on chunk saves and skylight](snapshots.md) · [PillowMC](../../README.md)
 
 ## Results
 

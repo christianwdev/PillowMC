@@ -140,6 +140,12 @@ class CycleTests(unittest.TestCase):
 
 
 class GenerationTests(unittest.TestCase):
+    def test_trimming_changes_only_the_base_profile_requested(self):
+        for builds_only, base in [(True, measure.JAVA), (False, cycles.LEAN)]:
+            profiles = {}
+            key = cycles.append_trim(profiles, builds_only)
+            self.assertEqual(profiles, {key: ("after", base + ["-XX:TrimNativeHeapInterval=5000"])})
+
     def test_verifier_requires_the_right_profile_and_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "speed-lean-forward"
@@ -165,6 +171,56 @@ class GenerationTests(unittest.TestCase):
 
 
 class PublishedResultsTests(unittest.TestCase):
+    def test_snapshot_comparison(self):
+        path = Path(__file__).resolve().parents[1] / "results" / "memory_snapshots_ryzen_9900x.json"
+        data = json.loads(path.read_text())
+        churn = data["cycles"]
+        self.assertEqual((churn["rounds"], churn["cycles"], len(churn["runs"])), (3, 3, 9))
+        self.assertEqual(len(set(churn["builds"].values())), 2)
+        self.assertEqual(len(data["generation"]), 2)
+        for profile in ("before", "after", "native"):
+            name, flags = churn["profiles"][profile]
+            self.assertEqual(flags, cycles.NATIVE[1] if profile == "native" else measure.JAVA)
+            heap = data["heap"]["after" if profile == "native" else profile]
+            self.assertEqual(heap["sha256"], churn["builds"][name])
+            self.assertEqual(heap["seed"], measure.SEED)
+            self.assertEqual(heap["cpus"], churn["cpus"])
+            self.assertEqual(heap["phases"]["released"]["sections"], 0)
+            self.assertGreater(heap["phases"]["loaded"]["sections"], 0)
+            rows = [r for r in churn["runs"] if r["profile"] == profile]
+            self.assertEqual([r["round"] for r in rows], [1, 2, 3])
+            for row in rows:
+                self.assertEqual(row["loaded_kib"], median(row["pss_kib"][f"loaded{i}"] for i in (1, 2, 3)))
+            if profile == "native":
+                runs = [(24, data["native_generation"])]
+            else:
+                runs = [(24, pair[profile]) for pair in data["generation"]]
+                runs.append((48, data["large_generation"][profile]))
+            for radius, run in runs:
+                self.assertEqual((run["sha256"], run["java"]), (heap["sha256"], flags))
+                for direction in ("forward", "reverse"):
+                    trial = run[direction]
+                    self.assertEqual((trial["engine"], trial["seed"], trial["threads"]), (profile, str(measure.SEED), 16))
+                    centers = generation.run.pregen_centers(radius * 16, 4, direction == "reverse")
+                    self.assertEqual([w["center"] for w in trial["windows"]], [[c, c] for c in centers])
+                    for window in trial["windows"]:
+                        self.assertEqual(window["chunks"], (radius * 2 + 1)**2)
+                        self.assertGreaterEqual(window["target_sectors"], window["chunks"])
+                recomputed = generation.verify_pair.combine(run["forward"], run["reverse"])
+                for key in ("first", "sustained", "all"):
+                    self.assertEqual(run[key], recomputed[key])
+        for key in ("sections", "containers"):
+            self.assertEqual(data["heap"]["before"]["phases"]["loaded"][key],
+                             data["heap"]["after"]["phases"]["loaded"][key])
+        samples = data["allocation"]
+        self.assertEqual(set(samples), {"before-copy", "after-copy", "after-take"})
+        for sample in samples.values():
+            self.assertEqual(sample["sections"], 1024 * 24)
+            self.assertGreater(sample["four_bit"], 0)
+            self.assertEqual(sample["four_bit"], samples["before-copy"]["four_bit"])
+            self.assertEqual(len(sample["bytes"]), 9)
+            self.assertGreater(min(sample["bytes"]), 0)
+
     def test_comparable_builds_workloads_and_flags(self):
         results = Path(__file__).resolve().parents[1] / "results"
         churn, heap, speed = [json.loads((results / f"memory_{name}_ryzen_9900x.json").read_text())

@@ -11,7 +11,22 @@ from measure import JAVA, SEED, Session, TILES, positions
 ARGS = Path(__file__).with_name("low-memory.args")
 LEAN = ["java"] + [line.strip() for line in ARGS.read_text().splitlines() if line.strip().startswith("-")]
 PROFILES = {"before": ("before", JAVA), "after": ("after", JAVA), "lean": ("after", LEAN)}
-TRIM = ("after", LEAN + ["-XX:TrimNativeHeapInterval=5000"])
+TRIM_FLAG = "-XX:TrimNativeHeapInterval=5000"
+TRIM = ("after", LEAN + [TRIM_FLAG])
+NATIVE = ("after", JAVA + [TRIM_FLAG])
+
+
+def profile_options(parser):
+    parser.add_argument("--builds-only", action="store_true",
+                        help="Omit the low-memory profile and use default flags for both builds")
+    parser.add_argument("--add-linux-trim", action="store_true",
+                        help="Append native trimming to the low-memory profile, or to default flags with --builds-only")
+
+
+def append_trim(profiles, builds_only):
+    name, settings = ("native", NATIVE) if builds_only else ("trim", TRIM)
+    profiles[name] = settings
+    return name
 
 
 def median_pss(readings, label):
@@ -104,17 +119,18 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cycles", type=int, default=3)
     parser.add_argument("--summarize-only", action="store_true")
-    parser.add_argument("--add-linux-trim", action="store_true",
-                        help="Append Linux native heap trimming trials to a completed comparison")
+    profile_options(parser)
     args = parser.parse_args()
     if min(args.rounds, args.cycles) < 1:
         parser.error("Need positive rounds and cycles")
+    if args.builds_only:
+        del PROFILES["lean"]
     if args.add_linux_trim:
         aggregate(args.prefix, args.rounds, args.cycles)
-        PROFILES["trim"] = TRIM
+        added = append_trim(PROFILES, args.builds_only)
     if not args.summarize_only:
         for i in range(args.rounds):
-            order = ["trim"] if args.add_linux_trim else list(PROFILES)
+            order = [added] if args.add_linux_trim else list(PROFILES)
             start = i % len(order)
             for profile in order[start:] + order[:start]:
                 trial(Path(f"{args.prefix}-{i+1}-{profile}"), profile, args.cycles)
