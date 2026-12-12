@@ -6,7 +6,10 @@ import net.minecraft.core.IdMapper;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.level.block.state.StateHolder;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.Fluid;
@@ -28,6 +31,7 @@ public final class VerifyStateTransitions {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         try {
+            checkCustomState();
             int blocks = check(Block.BLOCK_STATE_REGISTRY);
             int fluids = check(Fluid.FLUID_STATE_REGISTRY);
             var air = Blocks.AIR.defaultBlockState();
@@ -41,6 +45,27 @@ public final class VerifyStateTransitions {
                     + HexFormat.of().formatHex(digest.digest()));
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    private static final class Custom extends StateHolder<String, Custom> {
+        Custom(String name, Property<?>[] keys, Comparable<?>[] values) {
+            super(name, keys, values);
+        }
+    }
+
+    private static void checkCustomState() {
+        var middle = IntegerProperty.create("middle", 1, 4);
+        var definition = new StateDefinition.Builder<String, Custom>("custom")
+                .add(BooleanProperty.create("first"), middle, BooleanProperty.create("third"))
+                .create(name -> null, Custom::new);
+        for (var state : definition.getPossibleStates()) {
+            try {
+                state.setValue(middle, Integer.MIN_VALUE);
+                throw new AssertionError("Overflow selected a different property combination");
+            } catch (ArrayIndexOutOfBoundsException expected) {
+                digest.update(expected.getMessage().getBytes(StandardCharsets.UTF_8));
+            }
         }
     }
 
@@ -71,6 +96,15 @@ public final class VerifyStateTransitions {
             IdMapper<S> registry, S state, Property<T> key) {
         T current = state.getValue(key);
         var possible = key.getPossibleValues();
+        if (key instanceof IntegerProperty integer
+                && integer.getInternalIndex(Integer.MIN_VALUE) > 0) {
+            try {
+                state.setValue(integer, Integer.MIN_VALUE);
+                throw new AssertionError("Overflow reached a valid state for " + state + " " + key);
+            } catch (ArrayIndexOutOfBoundsException expected) {
+                digest.update((byte) 0xff);
+            }
+        }
         T next = possible.get((possible.indexOf(current) + 1) % possible.size());
         if (state.cycle(key) != state.setValue(key, next)) throw new AssertionError("Cycle " + state);
         for (T value : possible) {
