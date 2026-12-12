@@ -1,4 +1,5 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
+import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 
 const read = file => readFileSync(file, 'utf8');
@@ -42,5 +43,10 @@ for (const poster of ['world-generation', 'hoppers']) {
   const file = 'pillowmc-' + poster + '.png';
   cpSync('benchmarks/art/' + file, '_site/' + file);
 }
-const template = read('site/index.html');
+// Keep new markup from loading cached scripts or styles from an older deployment.
+let template = read('site/index.html');
+for (const asset of ['style.css', 'site.js']) {
+  const version = createHash('sha256').update(read('site/' + asset)).digest('hex').slice(0, 12);
+  template = template.replace('"' + asset + '"', '"' + asset + '?v=' + version + '"');
+}
 writeFileSync('_site/index.html', template.replace('BENCHMARK_DATA', JSON.stringify(data)));

@@ -123,24 +123,3 @@ function setMenu(open) {
 }
 menu.onclick = () => setMenu(menu.getAttribute('aria-expanded') !== 'true');
 nav.onclick = () => setMenu(false);
-
-const root = document.documentElement;
-const themeButton = byId('theme');
-const themeColor = byId('theme-color');
-const darkQuery = matchMedia('(prefers-color-scheme: dark)');
-const isDark = () => root.dataset.theme === 'dark' || (!root.dataset.theme && darkQuery.matches);
-function syncTheme() {
-  const dark = isDark();
-  const label = dark ? 'Switch to light mode' : 'Switch to dark mode';
-  themeButton.setAttribute('aria-label', label);
-  themeButton.title = label;
-  if (themeColor) themeColor.content = dark ? '#130f22' : '#e1c2ff';
-}
-themeButton.onclick = () => {
-  const next = isDark() ? 'light' : 'dark';
-  root.dataset.theme = next;
-  try { localStorage.setItem('theme', next); } catch {}
-  syncTheme();
-};
-darkQuery.addEventListener('change', syncTheme);
-syncTheme();
