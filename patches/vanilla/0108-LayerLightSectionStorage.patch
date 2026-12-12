@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java b/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
-index 6b7526e..17219f2 100644
+index 6b7526e..fa1c5d8 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
 @@ -3,7 +3,6 @@ package net.minecraft.world.level.lighting;
@@ -201,7 +201,7 @@ index 6b7526e..17219f2 100644
 
          return datalayer != null ? datalayer : new DataLayer();
      }
-@@ -133,8 +221,8 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -133,9 +221,15 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
              LongIterator longiterator = this.toRemove.iterator();
 
              while (longiterator.hasNext()) {
@@ -210,9 +210,16 @@ index 6b7526e..17219f2 100644
 +                long i = longiterator.nextLong();
 +                DataLayer datalayer = this.queuedSections.remove(i);
                  DataLayer datalayer1 = this.updatingSectionData.removeLayer(i);
++                // An invalidated slot may still own the last copy of a removed layer.
++                int slot = writeCacheSlot(i);
++                if (this.writeCacheKeys[slot] == i) {
++                    this.writeCacheGens[slot] = 0;
++                    this.writeCacheLayers[slot] = null;
++                }
 
                  if (this.columnsToRetainQueuedDataFor.contains(SectionPos.getZeroNode(i))) {
-@@ -150,32 +238,31 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+                     if (datalayer != null) {
+@@ -150,32 +244,31 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
              longiterator = this.toRemove.iterator();
 
              while (longiterator.hasNext()) {
@@ -259,7 +266,7 @@ index 6b7526e..17219f2 100644
          }
      }
 
-@@ -189,7 +276,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -189,7 +282,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
          } else {
              this.columnsWithSources.remove(zeroNode);
          }
@@ -267,7 +274,7 @@ index 6b7526e..17219f2 100644
      }
 
      protected boolean lightOnInSection(long sectionNode) {
-@@ -208,17 +294,16 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -208,17 +300,16 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
          } else {
              this.columnsToRetainQueuedDataFor.remove(zeroNode);
          }
@@ -286,7 +293,7 @@ index 6b7526e..17219f2 100644
      }
 
      protected void updateSectionStatus(long sectionNode, boolean sectionEmpty) {
-@@ -241,7 +326,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -241,7 +332,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
                      }
                  }
              }
@@ -294,7 +301,7 @@ index 6b7526e..17219f2 100644
          }
      }
 
-@@ -253,10 +337,12 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -253,10 +343,12 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
          } else if (this.sectionStates.remove(sectionNode) != 0) {
              this.removeSection(sectionNode);
          }
@@ -308,7 +315,7 @@ index 6b7526e..17219f2 100644
          if (!this.toRemove.remove(sectionNode)) {
              this.updatingSectionData.setLayer(sectionNode, this.createDataLayer(sectionNode));
              this.changedSections.add(sectionNode);
-@@ -264,7 +350,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -264,7 +356,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
              this.markSectionAndNeighborsAsAffected(sectionNode);
              this.hasInconsistencies = true;
          }
@@ -316,7 +323,7 @@ index 6b7526e..17219f2 100644
      }
 
      private void removeSection(long sectionNode) {
-@@ -273,11 +358,10 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -273,11 +364,10 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
      }
 
      protected void swapSectionMap() {
@@ -331,7 +338,7 @@ index 6b7526e..17219f2 100644
              this.changedSections.clear();
          }
 
-@@ -291,8 +375,41 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -291,8 +381,41 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
              }
 
              this.sectionsAffectedByLightUpdates.clear();
@@ -359,7 +366,7 @@ index 6b7526e..17219f2 100644
 +        this.sectionStates.clear();
 +        this.columnsWithSources.clear();
 +        this.updatingSectionData.map.clear();
-+        this.updatingSectionData.clearCache();
++        this.updatingSectionData.releaseCachedLayers();
 +        this.changedSections.clear();
 +        this.sectionsAffectedByLightUpdates.clear();
 +        this.queuedSections.clear();

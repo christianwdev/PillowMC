@@ -156,6 +156,11 @@ export function integration(add) {
   });
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
   add('parity', 'StockActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /, stock));
+  add('parity', 'ChunkWrappers', async cwd => {
+    const marker = /WRAPPERS_OK both modes and independent biomes/;
+    await plugin(join(cwd, 'stock'), 'ChunkWrappers', marker, stock);
+    await plugin(join(cwd, 'pillow'), 'ChunkWrappers', marker);
+  });
   add('server', 'SaveSnapshots', cwd => plugin(cwd, 'SaveSnapshots', /SAVE_SNAPSHOTS_OK 17 reverse-order saves/));
   add('server', 'ParallelLight', cwd => plugin(cwd, 'ParallelLight', /PARALLEL_LIGHT_OK 24576 cells/));
   add('server', 'ChunkSender', cwd => plugin(cwd, 'ChunkSender', /SENDER_OK 500 batches/));

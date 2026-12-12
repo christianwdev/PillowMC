@@ -1,0 +1,78 @@
+diff --git a/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java b/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
+index 3ae16bf..fb012ed 100644
+--- a/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -19,25 +19,32 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
+     private final Queue<ScheduledTick<T>> tickQueue;
+     private @Nullable List<SavedTick<T>> pendingTicks;
+-    private final Set<ScheduledTick<?>> ticksPerPosition;
++    private @Nullable Set<ScheduledTick<?>> ticksPerPosition;
+     private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+
+     public LevelChunkTicks() {
+-        this.tickQueue = new PriorityQueue(ScheduledTick.DRAIN_ORDER);
+-        this.ticksPerPosition = new ObjectOpenCustomHashSet(ScheduledTick.UNIQUE_TICK_HASH);
++        this.tickQueue = new PriorityQueue<>(1, ScheduledTick.DRAIN_ORDER);
+     }
+
+     public LevelChunkTicks(List<SavedTick<T>> pendingTicks) {
+-        this.tickQueue = new PriorityQueue(ScheduledTick.DRAIN_ORDER);
+-        this.ticksPerPosition = new ObjectOpenCustomHashSet(ScheduledTick.UNIQUE_TICK_HASH);
++        this();
+         this.pendingTicks = pendingTicks;
+
+         for (SavedTick<T> savedtick : pendingTicks) {
+-            this.ticksPerPosition.add(ScheduledTick.probe(savedtick.type(), savedtick.pos()));
++            this.positionIndex().add(ScheduledTick.probe(savedtick.type(), savedtick.pos()));
+         }
+
+     }
+
++    // Most block and fluid queues never receive a tick. Preserve the stock
++    // identity strategy and queue ordering when the first tick arrives.
++    private Set<ScheduledTick<?>> positionIndex() {
++        if (this.ticksPerPosition == null) {
++            this.ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++        }
++        return this.ticksPerPosition;
++    }
++
+     public void setOnTickAdded(@Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded) {
+         this.onTickAdded = onTickAdded;
+     }
+@@ -50,7 +57,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+         ScheduledTick<T> scheduledtick = (ScheduledTick) this.tickQueue.poll();
+
+         if (scheduledtick != null) {
+-            this.ticksPerPosition.remove(scheduledtick);
++            this.positionIndex().remove(scheduledtick);
+         }
+
+         return scheduledtick;
+@@ -58,7 +65,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+
+     @Override
+     public void schedule(ScheduledTick<T> tick) {
+-        if (this.ticksPerPosition.add(tick)) {
++        if (this.positionIndex().add(tick)) {
+             this.scheduleUnchecked(tick);
+         }
+
+@@ -74,7 +81,7 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+
+     @Override
+     public boolean hasScheduledTick(BlockPos pos, T type) {
+-        return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
++        return this.ticksPerPosition != null && this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
+     }
+
+     public void removeIf(Predicate<ScheduledTick<T>> test) {
+@@ -85,6 +92,6 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+
+             if (test.test(scheduledtick)) {
+                 iterator.remove();
+-                this.ticksPerPosition.remove(scheduledtick);
++                this.positionIndex().remove(scheduledtick);
+             }
+         }

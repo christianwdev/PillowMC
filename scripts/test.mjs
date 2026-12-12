@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { candidate, compile, dir, hash, native, nativeArgs, parity, prune, scratch, setup, stock } from './tests/harness.mjs';
+import { candidate, compile, dir, hash, native, nativeArgs, parity, prune, scratch, serverProfile, setup, stock } from './tests/harness.mjs';
 import { audit } from './tests/coverage.mjs';
 import { units } from './tests/unit.mjs';
 import { integration } from './tests/integration.mjs';
@@ -40,6 +40,7 @@ const results = [];
 setup();
 console.log('Test directory', scratch);
 const report = {candidate, plan, results};
+if (serverProfile) report.serverProfile = {name:process.env.PILLOW_TEST_PROFILE, sha256:hash(serverProfile)};
 async function check(name, action) {
   const start = Date.now();
   const result = {name, status:'passed'};

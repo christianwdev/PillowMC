@@ -27,6 +27,7 @@ public final class VerifyFlatPalette {
         verifySnapshot(registry, strategy, false);
         verifySnapshot(registry, strategy, true);
         verifyRows(registry, strategy);
+        verifyWidePalettes(registry, ids, strategy);
         Random rng = new Random(54321);
         for (int count : new int[] {1, 2, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 1024}) {
             for (int span : new int[] {1, 13, 4096}) {
@@ -103,6 +104,68 @@ public final class VerifyFlatPalette {
         verifyStorage(restored, strategy);
         packed.rawStorage()[0] = 0;
         if (live.get(0, 0, 0) != entries[99]) throw new AssertionError("NBT mutation reached live chunk");
+    }
+
+    private static void verifyWidePalettes(Object[] entries, IdMapper<Object> ids, Strategy<Object> strategy) {
+        Random random = new Random(63547);
+        for (int bits = 5; bits <= 8; bits++) {
+            int size = 1 << bits;
+            int perWord = 64 / bits;
+            for (boolean noisy : new boolean[]{false, true}) {
+                var palette = new ArrayList<>(Arrays.asList(entries).subList(0, size));
+                long[] raw = new long[(4095 / perWord) + 1];
+                var plain = new PalettedContainer<>(entries[0], strategy);
+                for (int i = 0; i < size; i++) plain.setUnchecked(i & 15, i >> 8, i >> 4 & 15, entries[i]);
+                int[] counts = new int[size];
+                for (int i = 0; i < 4096; i++) {
+                    int id = noisy ? random.nextInt(size) : (i % perWord + i / perWord % 19) % size;
+                    raw[i / perWord] |= (long) id << (i % perWord * bits);
+                    counts[id]++;
+                    plain.setUnchecked(i & 15, i >> 8, i >> 4 & 15, entries[id]);
+                }
+                var loaded = PalettedContainer.unpackDirect(strategy, palette, raw.clone());
+                palette.clear();
+                if (loaded == null || loaded.packedRows() != null) throw new AssertionError("Wrong wide representation");
+                byte[] wire = encode(plain);
+                if (wire.length != loaded.getSerializedSize() || !Arrays.equals(wire, encode(loaded)))
+                    throw new AssertionError("Wide wire " + bits);
+                for (int i = 0; i < 4096; i++) {
+                    if (loaded.get(i) != plain.get(i)) throw new AssertionError("Wide read " + i);
+                }
+                loaded.count((v, n) -> counts[ids.getId(v)] -= n);
+                if (!Arrays.equals(counts, new int[size])) throw new AssertionError("Wide histogram");
+                verifyStorage(loaded, strategy);
+                var copy = loaded.copy();
+                var old = copy.getAndSet(3, 1, 2, entries[size - 1]);
+                if (old != plain.getAndSet(3, 1, 2, entries[size - 1])) throw new AssertionError("Old wide value");
+                copy.set(1, 1, 1, entries[size]);
+                plain.set(1, 1, 1, entries[size]);
+                if (!Arrays.equals(encode(plain), encode(copy)) || !Arrays.equals(encode(loaded), wire))
+                    throw new AssertionError("Wide resize " + bits);
+                verifyStorage(copy, strategy);
+                var replaced = loaded.copy();
+                var input = new FriendlyByteBuf(Unpooled.wrappedBuffer(wire));
+                try {
+                    replaced.read(input);
+                    if (input.isReadable() || !Arrays.equals(encode(replaced), wire)) throw new AssertionError("Wide read");
+                } finally { input.release(); }
+                // High padding bits and the last partial word must survive unchanged on the wire.
+                raw[raw.length - 1] |= Long.MIN_VALUE;
+                var padded = PalettedContainer.unpackDirect(strategy, Arrays.asList(entries).subList(0, size), raw);
+                wire[wire.length - 8] |= (byte) 128;
+                if (!Arrays.equals(wire, encode(padded))) throw new AssertionError("Lost padding");
+            }
+        }
+        Object a = new String("same"), b = new String("same");
+        var list = List.of(a, b, a);
+        var saved = new HashMapPalette<>(5, list);
+        var twin = saved.copy();
+        if (saved.getSize() != 3 || saved.valueFor(2) != a || saved.idFor(a, PaletteResize.noResizeExpected()) != 0
+                || saved.idFor(b, PaletteResize.noResizeExpected()) != 1 || !saved.maybeHas(x -> x == b))
+            throw new AssertionError("Palette identity");
+        saved.idFor("new", PaletteResize.noResizeExpected());
+        if (twin.getSize() != 3 || twin.valueFor(1) != b || saved.getSize() != 4)
+            throw new AssertionError("Palette copy");
     }
 
     private static void verifyRows(Object[] entries, Strategy<Object> strategy) {

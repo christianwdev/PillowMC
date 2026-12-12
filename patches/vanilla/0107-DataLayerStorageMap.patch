@@ -1,19 +1,19 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java b/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java
-index 25dfe36..db47280 100644
+index 25dfe36..e75ee75 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/DataLayerStorageMap.java
 @@ -1,15 +1,25 @@
  package net.minecraft.world.level.lighting;
- 
+
  import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 +import it.unimi.dsi.fastutil.longs.LongIterator;
 +import it.unimi.dsi.fastutil.longs.LongSet;
 +import java.util.concurrent.locks.ReentrantReadWriteLock;
  import net.minecraft.world.level.chunk.DataLayer;
  import org.jspecify.annotations.Nullable;
- 
+
  public abstract class DataLayerStorageMap<M extends DataLayerStorageMap<M>> {
- 
+
 -    private static final int CACHE_SIZE = 2;
 -    private final long[] lastSectionKeys = new long[2];
 -    private final @Nullable DataLayer[] lastSections = new DataLayer[2];
@@ -29,12 +29,12 @@ index 25dfe36..db47280 100644
 +    protected boolean lockedVisible;
 +    protected final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
      protected final Long2ObjectOpenHashMap<DataLayer> map;
- 
+
      protected DataLayerStorageMap(Long2ObjectOpenHashMap<DataLayer> map) {
-@@ -18,62 +28,145 @@ public abstract class DataLayerStorageMap<M extends DataLayerStorageMap<M>> {
+@@ -18,62 +28,151 @@ public abstract class DataLayerStorageMap<M extends DataLayerStorageMap<M>> {
          this.cacheEnabled = true;
      }
- 
+
 +    private static int cacheSlot(long key) {
 +        long h = key * 0x9E3779B97F4A7C15L;
 +        // Section X starts at bit 42, so use the high bits of the product.
@@ -42,7 +42,7 @@ index 25dfe36..db47280 100644
 +    }
 +
      public abstract M copy();
- 
+
 +    public void markVisible() {
 +        this.cacheEnabled = false;
 +        this.lockedVisible = true;
@@ -73,7 +73,7 @@ index 25dfe36..db47280 100644
      public DataLayer copyDataLayer(long sectionNode) {
 -        DataLayer datalayer = ((DataLayer) this.map.get(sectionNode)).copy();
 +        DataLayer datalayer = this.map.get(sectionNode).copy();
- 
+
          this.map.put(sectionNode, datalayer);
 -        this.clearCache();
 +        if (this.cacheEnabled) {
@@ -87,7 +87,7 @@ index 25dfe36..db47280 100644
 +        }
          return datalayer;
      }
- 
+
      public boolean hasLayer(long sectionNode) {
 +        if (this.lockedVisible) {
 +            this.rwLock.readLock().lock();
@@ -108,7 +108,7 @@ index 25dfe36..db47280 100644
 +        }
          return this.map.containsKey(sectionNode);
      }
- 
+
      public @Nullable DataLayer getLayer(long sectionNode) {
 -        if (this.cacheEnabled) {
 -            for (int j = 0; j < 2; ++j) {
@@ -160,7 +160,7 @@ index 25dfe36..db47280 100644
 +
 +        return this.map.get(sectionNode);
      }
- 
+
      public @Nullable DataLayer removeLayer(long sectionNode) {
 -        return (DataLayer) this.map.remove(sectionNode);
 +        if (this.cacheEnabled) {
@@ -169,14 +169,15 @@ index 25dfe36..db47280 100644
 +                this.lastLayer0 = null;
 +            }
 +            int slot = cacheSlot(sectionNode);
-+            if (this.lastSectionGens[slot] == this.cacheGen && this.lastSectionKeys[slot] == sectionNode) {
++            // Invalidating a generation does not release references in older slots.
++            if (this.lastSectionKeys[slot] == sectionNode) {
 +                this.lastSectionGens[slot] = 0;
 +                this.lastSections[slot] = null;
 +            }
 +        }
 +        return this.map.remove(sectionNode);
      }
- 
+
      public void setLayer(long sectionNode, DataLayer layer) {
          this.map.put(sectionNode, layer);
 +        if (this.cacheEnabled) {
@@ -189,7 +190,7 @@ index 25dfe36..db47280 100644
 +            }
 +        }
      }
- 
+
      public void clearCache() {
 -        for (int i = 0; i < 2; ++i) {
 -            this.lastSectionKeys[i] = Long.MAX_VALUE;
@@ -200,7 +201,11 @@ index 25dfe36..db47280 100644
 +            this.cacheGen = 1;
 +            java.util.Arrays.fill(this.lastSectionGens, 0);
          }
--
++    }
+
++    void releaseCachedLayers() {
++        this.clearCache();
++        java.util.Arrays.fill(this.lastSections, null);
      }
- 
+
      public void disableCache() {

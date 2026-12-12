@@ -110,6 +110,11 @@ public final class VerifyLightNotifications implements LightChunkGetter {
             storage.updateSectionStatus(key, false);
             storage.updateSectionStatus(key, false);
         }
+        storage.markNewInconsistencies(null);
+        for (long key : sections) {
+            if (storage.getDataLayerToWrite(key) == null) throw new AssertionError("Layer missing before unload");
+        }
+        storage.updatingSectionData.clearCache(); // invalidate without touching the array
         mark(0, 0, 0);
         mark(-1, -1, -1);
         publish();
@@ -137,6 +142,22 @@ public final class VerifyLightNotifications implements LightChunkGetter {
             storage.updateSectionStatus(removed, true);
         }
         if (!storage.sectionStates.isEmpty()) throw new AssertionError("Section counts retained");
+        storage.markNewInconsistencies(null);
+        if (!storage.updatingSectionData.map.isEmpty()) throw new AssertionError("Unloaded layers retained");
+        checkReleased(DataLayerStorageMap.class, storage.updatingSectionData, "lastSections");
+        checkReleased(LayerLightSectionStorage.class, storage, "writeCacheLayers");
+    }
+
+    private static void checkReleased(Class<?> type, Object owner, String field) {
+        try {
+            var access = type.getDeclaredField(field);
+            access.setAccessible(true);
+            for (DataLayer layer : (DataLayer[]) access.get(owner)) {
+                if (layer != null) throw new AssertionError("Unloaded light data still reachable via " + field);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static void checkSources() {

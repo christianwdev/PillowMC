@@ -1,0 +1,74 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/state/StateHolder.java b/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
+index 800a9e8..8c5b4f3 100644
+--- a/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
++++ b/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
+@@ -21,7 +21,12 @@ public abstract class StateHolder<O, S> {
+     protected final O owner;
+     private final Property<?>[] propertyKeys;
+     private final Comparable<?>[] propertyValues;
+-    private S[][] neighbors;
++    private Transitions<S> transitions;
++    private int stateIndex;
++
++    // One table for the whole definition. The last property changes fastest in
++    // Lists.cartesianProduct, so replacing one digit is a single stride step.
++    static record Transitions<S>(S[] states, int[] strides) {}
+
+     protected StateHolder(O owner, Property<?>[] propertyKeys, Comparable<?>[] propertyValues) {
+         assert propertyKeys.length == propertyValues.length;
+@@ -32,7 +37,7 @@ public abstract class StateHolder<O, S> {
+     }
+
+     public <T extends Comparable<T>> S cycle(Property<T> property) {
+-        return (S) this.setValue(property, (Comparable) findNextInCollection(property.getPossibleValues(), this.getValue(property)));
++        return this.setValue(property, findNextInCollection(property.getPossibleValues(), this.getValue(property)));
+     }
+
+     protected static <T> T findNextInCollection(List<T> values, T current) {
+@@ -132,16 +137,17 @@ public abstract class StateHolder<O, S> {
+
+             throw new IllegalArgumentException("Cannot set property " + s + " to " + String.valueOf(value) + " on " + String.valueOf(this.owner) + ", it is not an allowed value");
+         } else {
+-            return (S) this.neighbors[propertyIndex][j];
++            T current = (T) this.propertyValues[propertyIndex];
++            if (current == value) return (S) this;
++            int delta = j - property.getInternalIndex(current);
++            return this.transitions.states[this.stateIndex + delta * this.transitions.strides[propertyIndex]];
+         }
+     }
+
+-    void initializeNeighbors(S[][] neighbors) {
+-        if (this.neighbors != null) {
+-            throw new IllegalStateException();
+-        } else {
+-            this.neighbors = neighbors;
+-        }
++    void initializeTransitions(Transitions<S> table, int index) {
++        if (this.transitions != null) throw new IllegalStateException();
++        this.transitions = table;
++        this.stateIndex = index;
+     }
+
+     public boolean isSingletonState() {
+@@ -157,7 +163,7 @@ public abstract class StateHolder<O, S> {
+     }
+
+     private static <T extends Comparable<T>> Property.Value<T> createValue(Property<T> propertyKey, Comparable<?> propertyValue) {
+-        return new Property.Value<T>(propertyKey, propertyValue);
++        return new Property.Value<T>(propertyKey, propertyKey.getValueClass().cast(propertyValue));
+     }
+
+     protected static <O, S extends StateHolder<O, S>> Codec<S> codec(Codec<O> ownerCodec, Function<O, S> defaultState, Function<O, StateDefinition<O, S>> stateDefinition) {
+@@ -165,10 +171,10 @@ public abstract class StateHolder<O, S> {
+             return stateholder.owner;
+         }, (object) -> {
+             StateDefinition<O, S> statedefinition = (StateDefinition) stateDefinition.apply(object);
+-            S s0 = (StateHolder) defaultState.apply(object);
++            S s0 = defaultState.apply(object);
+
+             return statedefinition.isSingletonState() ? MapCodec.unit(s0) : statedefinition.propertiesCodec().codec().lenientOptionalFieldOf("properties").xmap((optional) -> {
+-                return (StateHolder) optional.orElse(s0);
++                return optional.orElse(s0);
+             }, Optional::of);
+         });
+     }

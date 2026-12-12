@@ -131,6 +131,11 @@ The reload and Chunky checks run `VerifyPregen --heights` against stock Spigot. 
 
 Memory changes should keep the following checks green.
 
+- `StateTransitions` compares every legal property change for registered blocks and fluids against stock Spigot. It checks canonical registry identity, cycles, invalid inputs and reverse transitions.
+- `LegacyBlocks` compares numeric IDs, names and every legacy tag mapping with stock Spigot. It loads the tables both before and after bootstrap, checks concurrent first access and adds a custom mapping in the isolated verifier.
+- `ChunkWrappers` tests writable and read-only chunk views on both servers. Inherited biome edits must stay separate from the wrapped chunk and from other views.
+- `TickQueues` compares scheduling, duplicate suppression, callback order, pending ticks, removal and reuse with stock Spigot over 100 seeded sequences. `LightNotifications` also checks for stale references in both lighting caches after unloading.
+
 - `ParallelGeneration` checks cached support for every direction, support type and registered block state against direct evaluation. It also races the first lookup of shape faces.
 - `DensityBuffers` sweeps caches while eight threads borrow nested buffers. Expiry must drop the cache reference without mutating a checked-out buffer. `ChunkWrites`, `ParallelLight` and `Pregen` exercise the other worker caches.
 - `FlatPalette` checks the dictionary cutoff on both sides, signed row indices, duplicate registry entries, growth, fills, packet reads, direct and heap writes, snapshots and independent mutations. `Gameplay` checks all six heightmap types against packed storage through repeated reloads and edits. `Reload` compares disk and wire results with Spigot.

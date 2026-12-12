@@ -40,6 +40,24 @@ export function units(add) {
     const flags = name === 'TerrainKernels' ? ['-Dpillow.test.expectVector=false'] : [];
     add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
   }
+  add('parity', 'LegacyBlocks', async cwd => {
+    const pattern = /LEGACY_OK \d+ [0-9a-f]{64}/;
+    for (const order of ['early', 'late']) {
+      const stock = await verify(join(cwd, order, 'stock'), 'LegacyBlocks', pattern, [order], [], [classes, classpath('stock')].join(delimiter));
+      const pillow = await verify(join(cwd, order, 'pillow'), 'LegacyBlocks', pattern, [order]);
+      assert.equal(pillow.match(pattern)[0], stock.match(pattern)[0]);
+    }
+  });
+  for (const [name, pattern] of [
+    ['StateTransitions', /TRANSITIONS_OK \d+ \d+ \d+ [0-9a-f]{64}/],
+    ['TickQueues', /TICK_QUEUES_OK [1-9]\d* [0-9a-f]{64}/],
+  ]) {
+    add('parity', name, async cwd => {
+      const stock = await verify(join(cwd, 'stock'), name, pattern, [], [], [classes, classpath('stock')].join(delimiter));
+      const pillow = await verify(join(cwd, 'pillow'), name, pattern);
+      assert.equal(pillow.match(pattern)[0], stock.match(pattern)[0]);
+    });
+  }
   add('parity', 'Movement', async cwd => {
     const pattern = /MOVEMENT_OK [0-9a-f]{64}/;
     const stock = await verify(join(cwd, 'stock'), 'Movement', pattern, [], [], [classes, classpath('stock')].join(delimiter));

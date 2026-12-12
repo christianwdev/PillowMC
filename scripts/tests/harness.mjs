@@ -135,6 +135,12 @@ export async function compile(withStock, sources) {
   }
 }
 
+// Only the server processes launched by server() use the optional profile.
+const profile = process.env.PILLOW_TEST_PROFILE;
+assert.ok(!profile || ['small-linux','elastic-linux'].includes(profile), 'Unknown PILLOW_TEST_PROFILE');
+export const serverProfile = profile && at('benchmarks/memory/' + profile + '.args');
+const serverHeap = serverProfile ? ['@' + serverProfile] : ['-Xms384M','-Xmx3G','-XX:+UseCompactObjectHeaders'];
+
 export function server(cwd, {jar=candidate, flags=[], properties={}, flat=false, tileBudget=50, activeAnimals=false, ...options} = {}) {
   dir(cwd);
   writeFileSync(join(cwd, 'eula.txt'), 'eula=true\n');
@@ -154,7 +160,7 @@ export function server(cwd, {jar=candidate, flags=[], properties={}, flat=false,
   writeFileSync(join(cwd, 'spigot.yml'), 'settings:\n  restart-on-crash: false\n' +
     'world-settings:\n  default:\n    max-tick-time:\n      tile: ' + tileBudget + '\n' +
     (activeAnimals ? '    entity-activation-range:\n      animals: 0\n' : ''));
-  return run(cwd, bin('java'), ['-Xms384M','-Xmx3G','-XX:+UseCompactObjectHeaders', vector,
+  return run(cwd, bin('java'), [...serverHeap, vector,
     ...flags, '-jar', jar, '--nogui'], {seconds:180, ...options});
 }
 

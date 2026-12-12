@@ -1,0 +1,219 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java b/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
+index 6d54232..367774c 100644
+--- a/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
++++ b/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
+@@ -3,7 +3,6 @@ package net.minecraft.world.level.block.state;
+ import com.google.common.base.MoreObjects;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableSortedMap;
+-import com.google.common.collect.Iterables;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Maps;
+ import com.mojang.datafixers.util.Pair;
+@@ -11,10 +10,8 @@ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+-import java.util.Objects;
+ import java.util.function.Function;
+ import java.util.function.Supplier;
+ import java.util.regex.Pattern;
+@@ -27,7 +24,6 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+     private static final Pattern NAME_PATTERN = Pattern.compile("^[a-z0-9_]+$");
+     private static final Comparable<?>[] EMPTY_VALUES = new Comparable[0];
+     private static final Property<?>[] EMPTY_KEYS = new Property[0];
+-    private static final StateHolder<?, ?>[][] EMPTY_NEIGHBORS = new StateHolder[0][];
+     private final O owner;
+     private final ImmutableSortedMap<String, Property<?>> propertiesByName;
+     private final ImmutableList<S> states;
+@@ -44,18 +40,13 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+         } else {
+             this.propertiesByName = ImmutableSortedMap.copyOf(properties);
+             this.propertiesCodec = createCodec(owner, defaultState, this.propertiesByName);
+-            if (i == 1) {
+-                this.states = createSinglePropertyStates(owner, factory, this.propertiesByName);
+-            } else {
+-                this.states = createMultiPropertyStates(owner, factory, this.propertiesByName);
+-            }
++            this.states = createStates(owner, factory, this.propertiesByName);
+         }
+-
+     }
+
+     private static <O, S extends StateHolder<O, S>> MapCodec<S> createCodec(O owner, Function<O, S> defaultState, Map<String, Property<?>> propertiesByName) {
+         Supplier<S> supplier = () -> {
+-            return (StateHolder) defaultState.apply(owner);
++            return defaultState.apply(owner);
+         };
+         MapCodec<S> mapcodec = MapCodec.unit(supplier);
+
+@@ -69,75 +60,38 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+     private static <O, S extends StateHolder<O, S>> ImmutableList<S> createSingletonState(O owner, StateDefinition.Factory<O, S> factory) {
+         S s0 = factory.create(owner, StateDefinition.EMPTY_KEYS, StateDefinition.EMPTY_VALUES);
+
+-        ((StateHolder) s0).initializeNeighbors(emptyNeighbors());
+         return ImmutableList.of(s0);
+     }
+
+-    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createSinglePropertyStates(O owner, StateDefinition.Factory<O, S> factory, Map<String, Property<?>> propertiesByName) {
+-        return createSinglePropertyStates(owner, factory, (Property) Iterables.getOnlyElement(propertiesByName.values()));
+-    }
+-
+-    private static <O, S extends StateHolder<O, S>, T extends Comparable<T>> ImmutableList<S> createSinglePropertyStates(O owner, StateDefinition.Factory<O, S> factory, Property<T> property) {
+-        Property<?>[] aproperty = new Property[]{property};
+-        List<T> list = property.getPossibleValues();
+-        int i = list.size();
+-        ImmutableList.Builder<S> immutablelist_builder = ImmutableList.builderWithExpectedSize(i);
+-        S[] as = new StateHolder[i];
+-        S[][] as1 = new StateHolder[][]{as};
+-
+-        for (int j = 0; j < i; ++j) {
+-            T t0 = (T) (list.get(j));
+-
+-            assert property.getInternalIndex(t0) == j;
++    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createStates(O owner, Factory<O, S> factory, Map<String, Property<?>> properties) {
++        Property<?>[] keys = properties.values().toArray(EMPTY_KEYS);
++        List<List<? extends Comparable<?>>> values = new ArrayList<>(keys.length);
++        for (Property<?> key : keys) values.add(key.getPossibleValues());
+
+-            S s0 = factory.create(owner, aproperty, new Comparable[]{t0});
+-
+-            immutablelist_builder.add(s0);
+-            as[j] = s0;
+-            ((StateHolder) s0).initializeNeighbors(as1);
++        List<List<Comparable<?>>> combinations = Lists.cartesianProduct(values);
++        int[] strides = new int[keys.length];
++        int stride = 1;
++        for (int i = keys.length - 1; i >= 0; --i) {
++            strides[i] = stride;
++            stride *= values.get(i).size();
+         }
+
+-        return immutablelist_builder.build();
+-    }
+-
+-    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createMultiPropertyStates(O owner, StateDefinition.Factory<O, S> factory, Map<String, Property<?>> propertiesByName) {
+-        Property<?>[] aproperty = (Property[]) propertiesByName.values().toArray(StateDefinition.EMPTY_KEYS);
+-        List<List<? extends Comparable<?>>> list = new ArrayList(aproperty.length);
+-
+-        for (Property<?> property : aproperty) {
+-            list.add(property.getPossibleValues());
++        S[] states = (S[]) new StateHolder[combinations.size()];
++        StateHolder.Transitions<S> transitions = new StateHolder.Transitions<>(states, strides);
++        for (int i = 0; i < states.length; ++i) {
++            S state = factory.create(owner, keys, combinations.get(i).toArray(EMPTY_VALUES));
++            states[i] = state;
++            state.initializeTransitions(transitions, i);
+         }
+-
+-        List<List<Comparable<?>>> list1 = Lists.cartesianProduct(list);
+-        Map<List<Comparable<?>>, S> map1 = new HashMap();
+-        ImmutableList.Builder<S> immutablelist_builder = ImmutableList.builderWithExpectedSize(list1.size());
+-
+-        for (List<Comparable<?>> list2 : list1) {
+-            List<Comparable<?>> list3 = List.copyOf(list2);
+-            S s0 = factory.create(owner, aproperty, (Comparable[]) list3.toArray(StateDefinition.EMPTY_VALUES));
+-
+-            map1.put(list3, s0);
+-            immutablelist_builder.add(s0);
+-        }
+-
+-        StateDefinition.StateCollection<S> statedefinition_statecollection = new StateDefinition.StateCollection<S>(map1, new HashMap());
+-
+-        map1.forEach((list4, stateholder) -> {
+-            stateholder.initializeNeighbors(statedefinition_statecollection.fillNeighborsForState(aproperty, list4));
+-        });
+-        return immutablelist_builder.build();
+-    }
+-
+-    private static <S extends StateHolder<?, ?>> S[][] emptyNeighbors() {
+-        return (S[][]) StateDefinition.EMPTY_NEIGHBORS;
++        return ImmutableList.copyOf(states);
+     }
+
+     private static <S extends StateHolder<?, S>, T extends Comparable<T>> MapCodec<S> appendPropertyCodec(MapCodec<S> codec, Supplier<S> defaultSupplier, String name, Property<T> property) {
+         return Codec.mapPair(codec, property.valueCodec().fieldOf(name).orElseGet((s1) -> {
+         }, () -> {
+-            return property.value((StateHolder) defaultSupplier.get());
++            return property.value(defaultSupplier.get());
+         })).xmap((pair) -> {
+-            return (StateHolder) ((StateHolder) pair.getFirst()).setValue(property, ((Property.Value) pair.getSecond()).value());
++            return pair.getFirst().setValue(property, pair.getSecond().value());
+         }, (stateholder) -> {
+             return Pair.of(stateholder, property.value(stateholder));
+         });
+@@ -230,71 +184,6 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+         }
+     }
+
+-    static record StateCollection<S extends StateHolder<?, ?>>(Map<List<Comparable<?>>, S> statesByValues, Map<List<Comparable<?>>, S[]> statesByPivotCache) {
+-
+-        public S[][] fillNeighborsForState(Property<?>[] propertyKeys, List<Comparable<?>> propertyValues) {
+-            S[][] as = new StateHolder[propertyKeys.length][];
+-            List<Comparable<?>> list1 = new ArrayList(propertyValues);
+-
+-            for (int i = 0; i < propertyKeys.length; ++i) {
+-                as[i] = this.fillStatesForPivot(list1, propertyKeys[i], i);
+-            }
+-
+-            return as;
+-        }
+-
+-        private <T extends Comparable<T>> S[] fillStatesForPivot(List<Comparable<?>> valuesKey, Property<T> pivot, int pivotIndex) {
+-            Comparable<?> comparable = (Comparable) valuesKey.set(pivotIndex, StateDefinition.StateCollection.Wildcard.INSTANCE);
+-
+-            S[] as;
+-
+-            try {
+-                S[] as1 = (StateHolder[]) this.statesByPivotCache.get(valuesKey);
+-
+-                if (as1 == null) {
+-                    as = this.computeStatesForPivot(valuesKey, pivot, pivotIndex);
+-                    valuesKey.set(pivotIndex, StateDefinition.StateCollection.Wildcard.INSTANCE);
+-                    this.statesByPivotCache.put(List.copyOf(valuesKey), as);
+-                    StateHolder[] astateholder = as;
+-
+-                    return (S[]) astateholder;
+-                }
+-
+-                as = as1;
+-            } finally {
+-                valuesKey.set(pivotIndex, comparable);
+-            }
+-
+-            return as;
+-        }
+-
+-        private <T extends Comparable<T>> S[] computeStatesForPivot(List<Comparable<?>> valuesKey, Property<T> pivot, int pivotIndex) {
+-            List<T> list1 = pivot.getPossibleValues();
+-            int j = list1.size();
+-            S[] as = new StateHolder[j];
+-
+-            for (int k = 0; k < j; ++k) {
+-                T t0 = (T) (list1.get(k));
+-
+-                assert pivot.getInternalIndex(t0) == k;
+-
+-                valuesKey.set(pivotIndex, t0);
+-                S s0 = (S) (Objects.requireNonNull((StateHolder) this.statesByValues.get(valuesKey)));
+-
+-                as[k] = s0;
+-            }
+-
+-            return as;
+-        }
+-
+-        private static enum Wildcard {
+-
+-            INSTANCE;
+-
+-            private Wildcard() {}
+-        }
+-    }
+-
+     public interface Factory<O, S> {
+
+         S create(O type, Property<?>[] propertyKeys, Comparable<?>[] propertyValues);
