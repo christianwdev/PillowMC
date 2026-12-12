@@ -17,13 +17,14 @@ $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $jdkHome = (Get-ChildItem "$root\.tools\jdk25" -Directory | Select-Object -First 1).FullName
 if (-not $jdkHome) { throw "JDK 25 not found in $root\.tools\jdk25" }
-$javaExe = "$jdkHome\bin\java.exe"
+$javaExe = Join-Path $jdkHome 'bin/java'
+if ($env:OS -eq 'Windows_NT') { $javaExe += '.exe' }
 $jarPath = (Resolve-Path $ServerJar).Path
 $pluginJar = "$root\benchmarks\plugin\target\chunk-bench-plugin-1.0.0.jar"
 if (-not (Test-Path $pluginJar)) { throw "ChunkBench plugin not built: $pluginJar" }
 
-$runDir = "$root\benchmarks\run_wg_$Label"
-$resultsDir = "$root\benchmarks\results"
+$runDir = Join-Path $root "benchmarks/run_wg_$Label"
+$resultsDir = Join-Path $root "benchmarks/results"
 New-Item -ItemType Directory -Force -Path $runDir, "$runDir\plugins", $resultsDir | Out-Null
 
 # Write deterministic minimal server config
@@ -120,7 +121,7 @@ function Clean-RunWorlds($dir) {
         $p = Join-Path $dir $w
         if (Test-Path -LiteralPath $p) {
             $target = (Resolve-Path -LiteralPath $p).Path
-            if ($target -ne "$dir\$w" -or ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if ($target -ne (Join-Path $dir $w) -or ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Unexpected benchmark world path: $target"
             }
             Remove-Item -Recurse -Force -LiteralPath $target
@@ -144,11 +145,11 @@ if ($Mode -eq "worldgen") {
     for ($i = 1; $i -le $Runs; $i++) {
         Write-Host "=== [$Label] Worldgen Run $i/$Runs (radius=$Radius, threads=$Threads, seed=$Seed) ==="
         Clean-RunWorlds $runDir
-        $outJson = "$resultsDir\wg_${Label}_run${i}.json"
+        $outJson = Join-Path $resultsDir "wg_${Label}_run${i}.json"
         if (Test-Path -LiteralPath $outJson) { Remove-Item -LiteralPath $outJson }
         $argsList = @() + $baseJvm
         if ($Jfr -and $i -eq 1) {
-            $jfrFile = "$resultsDir\wg_${Label}.jfr"
+            $jfrFile = Join-Path $resultsDir "wg_${Label}.jfr"
             $argsList += "-XX:StartFlightRecording=filename=$jfrFile,settings=profile,dumponexit=true"
         }
         $argsList += @(
@@ -185,7 +186,7 @@ if ($Mode -eq "worldgen") {
     Write-Host "=== [$Label] $Mode (radius=$Radius, threads=$Threads, seed=$Seed) ==="
     Clean-RunWorlds $runDir
     $prefix = if ($Mode -eq "plugin-compat") { "plugin_compat" } else { $Mode }
-    $parityOut = "$resultsDir\${prefix}_${Label}.txt"
+    $parityOut = Join-Path $resultsDir "${prefix}_${Label}.txt"
     if (Test-Path -LiteralPath $parityOut) { Remove-Item -LiteralPath $parityOut }
     $argsList = @() + $baseJvm + @(
         "-Dbench.mode=$Mode",

@@ -13,11 +13,36 @@ SEED = "114862964781274189"
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
 
-def find_calcite_bin() -> str:
-    for p in glob.glob("/opt/calcite/**/calcite", recursive=True):
+def find_calcite_bin(directory: str) -> str:
+    for p in glob.glob(os.path.join(glob.escape(directory), "**", "calcite"), recursive=True):
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
-    raise FileNotFoundError("calcite binary not found under /opt/calcite")
+    raise FileNotFoundError(f"calcite binary not found under {directory}")
+
+
+def new_pregen_dir(requested: str | None, container_path: str) -> str:
+    if requested is not None:
+        # A native run must never clean a caller-supplied directory.
+        path = os.path.abspath(requested)
+        os.makedirs(path, mode=0o700, exist_ok=False)
+        return path
+    shutil.rmtree(container_path, ignore_errors=True)
+    os.makedirs(container_path, exist_ok=True)
+    return container_path
+
+
+def snapshot_regions(workdir: str, radius: int) -> None:
+    """Preserve the target region files after timing and before sending stop."""
+    region = os.path.join(workdir, "world", "dimensions", "minecraft", "overworld", "region")
+    dest = os.path.join(workdir, "at-completion")
+    os.mkdir(dest)
+    first = (1_000_000 - radius) >> 9
+    last = (1_000_000 + radius) >> 9
+    for z in range(first, last + 1):
+        for x in range(first, last + 1):
+            src = os.path.join(region, f"r.{x}.{z}.mca")
+            if os.path.isfile(src):
+                shutil.copyfile(src, os.path.join(dest, os.path.basename(src)))
 
 
 def read_proc_cpu_sec(root_pid: int) -> float:
@@ -151,13 +176,15 @@ max-world-size=29999984
 """)
 
 
-def run_calcite(threads: int, warmup_blk: int, measured_blk: int, seed: str) -> dict:
-    workdir = "/work/calcite_run"
-    shutil.rmtree(workdir, ignore_errors=True)
-    os.makedirs(workdir, exist_ok=True)
-    if os.path.isdir("/opt/calcite/cache"):
-        shutil.copytree("/opt/calcite/cache", os.path.join(workdir, "cache"))
-    calcite_bin = find_calcite_bin()
+def run_calcite(threads: int, warmup_blk: int, measured_blk: int, seed: str,
+                workdir: str | None = None, calcite_dir: str = "/opt/calcite",
+                snapshot: bool = False) -> dict:
+    calcite_dir = os.path.abspath(calcite_dir)
+    calcite_bin = find_calcite_bin(calcite_dir)
+    workdir = new_pregen_dir(workdir, "/work/calcite_run")
+    cache = os.path.join(calcite_dir, "cache")
+    if os.path.isdir(cache):
+        shutil.copytree(cache, os.path.join(workdir, "cache"))
 
     with open(os.path.join(workdir, "eula.txt"), "w") as f:
         f.write("eula=true\n")
@@ -199,6 +226,7 @@ chunk-workers={threads}
     tail = []
 
     assert proc.stdout is not None and proc.stdin is not None
+    snapshot_error = None
     for line in proc.stdout:
         line_s = line.rstrip("\r\n")
         tail.append(line_s)
@@ -222,10 +250,17 @@ chunk-workers={threads}
                 cpu_after = read_proc_cpu_sec(proc.pid)
                 measured_chunks = int(m.group(1))
                 state = "stopping"
+                if snapshot:
+                    try:
+                        snapshot_regions(workdir, measured_blk)
+                    except OSError as error:
+                        snapshot_error = error
                 proc.stdin.write("stop\n")
                 proc.stdin.flush()
 
     exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
+    if snapshot_error:
+        raise snapshot_error
     if exit_code != 0 or state != "stopping" or measured_chunks == 0:
         raise RuntimeError(f"Calcite failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
 
@@ -455,10 +490,13 @@ def run_pillow_pregen(
     heap_gb: int,
     avx2: bool,
     seed: str,
+    workdir: str | None = None,
+    snapshot: bool = False,
 ) -> dict:
-    workdir = "/work/pillow_pregen_run"
-    shutil.rmtree(workdir, ignore_errors=True)
-    os.makedirs(workdir, exist_ok=True)
+    server_jar = os.path.abspath(server_jar)
+    if not os.path.isfile(server_jar):
+        raise FileNotFoundError(server_jar)
+    workdir = new_pregen_dir(workdir, "/work/pillow_pregen_run")
     write_spigot_configs(workdir, seed)
 
     cmd = [
@@ -495,6 +533,7 @@ def run_pillow_pregen(
     failed = False
     jit_before = {}
     jit_after = {}
+    snapshot_error = None
 
     assert proc.stdout is not None and proc.stdin is not None
     for line in proc.stdout:
@@ -541,10 +580,17 @@ def run_pillow_pregen(
                 jit_after = compiler_ticks(proc.pid)
                 measured_chunks = int(m.group(1))
                 state = "stopping"
+                if snapshot:
+                    try:
+                        snapshot_regions(workdir, measured_blk)
+                    except OSError as error:
+                        snapshot_error = error
                 proc.stdin.write("stop\n")
                 proc.stdin.flush()
 
     exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
+    if snapshot_error:
+        raise snapshot_error
     expected = (2 * (measured_blk // 16) + 1) ** 2
     if failed or exit_code != 0 or state != "stopping" or measured_chunks != expected:
         raise RuntimeError(f"PillowMC pregen failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
@@ -582,10 +628,25 @@ def main():
     ap.add_argument("--heap-gb", type=int, default=8)
     ap.add_argument("--no-avx2", action="store_true")
     ap.add_argument("--seed", default=SEED)
+    ap.add_argument("--pregen-dir", help="Fresh directory to create and retain for this pregen run")
+    ap.add_argument("--snapshot", action="store_true", help="Copy measured region files at command completion, before stop")
+    ap.add_argument("--pillow-jar", help="PillowMC jar for --target pillow-pregen")
+    ap.add_argument("--calcite-dir", help="Unpacked Calcite distribution for --target calcite")
     args = ap.parse_args()
+    if args.snapshot and args.pregen_dir is None:
+        ap.error("--snapshot requires --pregen-dir")
+    if args.pregen_dir is not None and args.target not in ("pillow-pregen", "calcite"):
+        ap.error("--pregen-dir requires a pregen target")
+    if args.pillow_jar and args.target != "pillow-pregen":
+        ap.error("--pillow-jar requires --target pillow-pregen")
+    if args.calcite_dir and args.target != "calcite":
+        ap.error("--calcite-dir requires --target calcite")
+    if (args.pillow_jar or args.calcite_dir) and args.pregen_dir is None:
+        ap.error("supply a fresh --pregen-dir when using a custom build")
 
     if args.target == "calcite":
-        res = run_calcite(args.threads, args.warmup_chunks * 16, args.radius_chunks * 16, args.seed)
+        res = run_calcite(args.threads, args.warmup_chunks * 16, args.radius_chunks * 16, args.seed,
+                          args.pregen_dir, args.calcite_dir or "/opt/calcite", args.snapshot)
     elif args.target == "pillow-cb":
         res = run_chunkbench(
             "/opt/servers/spigot-pillow.jar",
@@ -599,7 +660,7 @@ def main():
         )
     elif args.target == "pillow-pregen":
         res = run_pillow_pregen(
-            "/opt/servers/spigot-pillow.jar",
+            args.pillow_jar or "/opt/servers/spigot-pillow.jar",
             "pillowmc-pregen-avx2" if not args.no_avx2 else "pillowmc-pregen-default",
             args.threads,
             args.warmup_chunks * 16,
@@ -607,6 +668,8 @@ def main():
             args.heap_gb,
             not args.no_avx2,
             args.seed,
+            args.pregen_dir,
+            args.snapshot,
         )
     elif args.target == "pillow-chunky":
         res = run_chunky(

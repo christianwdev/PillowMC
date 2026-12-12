@@ -13,9 +13,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $jdk = (Get-ChildItem "$root\.tools\jdk25" -Directory | Select-Object -First 1).FullName
-$java = "$jdk\bin\java.exe"
+if (-not $jdk) { throw "JDK 25 not found in $root/.tools/jdk25" }
+$java = Join-Path $jdk 'bin/java'
+if ($env:OS -eq 'Windows_NT') { $java += '.exe' }
 $jar = (Resolve-Path -LiteralPath $ServerJar).Path
-$work = "$root\benchmarks\run_pregen_$([guid]::NewGuid().ToString('N'))"
+$work = Join-Path $root "benchmarks/run_pregen_$([guid]::NewGuid().ToString('N'))"
 $minX = ($CenterX - [long]$RadiusBlocks) -shr 4
 $minZ = ($CenterZ - [long]$RadiusBlocks) -shr 4
 $maxX = ($CenterX + [long]$RadiusBlocks) -shr 4
@@ -90,9 +92,10 @@ try {
     }
 
     # Check files before stop, so shutdown cannot hide an incomplete flush.
-    $region = "$work\world\dimensions\minecraft\overworld\region"
-    $cp = "$work\bundler\versions\*;$work\bundler\libraries\*"
-    & $java -Xmx512M -cp $cp "$PSScriptRoot\tools\VerifyPregen.java" $region $minX $minZ $maxX $maxZ
+    $region = Join-Path $work 'world/dimensions/minecraft/overworld/region'
+    $cp = "$work/bundler/versions/*", "$work/bundler/libraries/*" -join [IO.Path]::PathSeparator
+    $verifier = Join-Path $PSScriptRoot 'tools/VerifyPregen.java'
+    & $java -Xmx512M -cp $cp $verifier $region $minX $minZ $maxX $maxZ
     if ($LASTEXITCODE) { throw 'Saved chunk verification failed' }
     $process.StandardInput.WriteLine('stop')
     $remaining = $process.StandardOutput.ReadToEndAsync()

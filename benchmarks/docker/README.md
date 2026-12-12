@@ -43,6 +43,27 @@ docker @limits --mount "type=bind,source=$jar,target=/opt/servers/spigot-pillow.
 
 At radius 32, the expected counts are 4,096 chunks for Calcite and 4,225 for PillowMC. Check that `parallelism` is close to 1.0. For PillowMC pregen, `compiler_cpu_s` estimates the share of `bench_cpu_s` spent on HotSpot C1 and C2 compilation. It counts only compiler threads present at both boundaries and returns `null` if none can be matched. Keep compilation in the total when comparing engines.
 
+### Native Linux pregen without Docker
+
+Use Python 3.10+, Java 25 on `PATH`, and an unpacked Calcite distribution. Run from the repository root. Choose an available logical CPU, use the same storage for each engine, and give every run a new directory. The runner rejects an existing `--pregen-dir` and leaves the world available for inspection.
+
+```bash
+cpu=10
+root=$(mktemp -d "$PWD/pregen.XXXXXXXX")
+workload=(--threads 1 --warmup-chunks 32 --radius-chunks 32 --heap-gb 3)
+taskset -c "$cpu" python3 benchmarks/docker/run.py "${workload[@]}" \
+  --target calcite --calcite-dir benchmarks/calcite --pregen-dir "$root/calcite" --snapshot
+taskset -c "$cpu" python3 benchmarks/docker/run.py "${workload[@]}" \
+  --target pillow-pregen --pillow-jar benchmarks/pillow-flush.jar --pregen-dir "$root/pillow" --snapshot
+bundle="$root/pillow/bundler"
+java -Xmx512M -cp "$bundle/versions/*:$bundle/libraries/*" scripts/tools/VerifyPregen.java \
+  "$root/pillow/at-completion" 62468 62468 62532 62532
+```
+
+The native example uses the repository's filesystem. Keep results separate from Docker tmpfs measurements. Timing ends at each server's completion message. The optional `--snapshot` copies the measured overworld region files to `at-completion` after the timer stops and before sending `stop`. The files are copied sequentially, so an outstanding write can still land during the copy. This checks file visibility without testing power-loss durability.
+
+The verifier above reads that copy and expects all 4,225 PillowMC targets at radius 32 to be FULL with valid coordinates and section palettes. Reading the live world after exit can conceal an early completion message. The bounds are inclusive chunk coordinates for the default measured center at block (1,000,000, 1,000,000). Calcite uses a different upper edge and its own encoding.
+
 ## Benchmarking Notes & Accuracy Best Practices
 
 - **Always use `--tmpfs /work` (enabled by default in `run_suite.ps1`):** Writing `.mca` region files to Docker's `overlay2` layer (especially inside Docker Desktop's WSL2 VHDX) stalls multi-threaded pregen and causes up to 2× variance. With `--tmpfs /work`, run-to-run jitter drops to `±0.3%–2.3%`.

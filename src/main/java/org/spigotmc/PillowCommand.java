@@ -286,14 +286,25 @@ public class PillowCommand extends Command {
 
                 // Propagate arrivals and departures together, retaining shared generation dependencies.
                 cache.pollTask();
-                cache.chunkMap.drainUnloads(() -> false);
+                cache.chunkMap.drainUnloads(inFlightTiles::isEmpty);
                 for (int i = firstNew; i < inFlightTiles.size(); ++i) {
                     Tile tile = inFlightTiles.get(i);
                     tile.awaitFull(cache).whenComplete((result, error) ->
                             runOnMainNext(() -> onTileComplete(tile, error)));
                 }
                 if (inFlightTiles.isEmpty()) {
-                    finishAndFlush();
+                    // Save dependencies can finish off-thread and queue more unloads.
+                    // Drain again on the main thread before flushing the region files.
+                    var pending = cache.chunkMap.pendingPregenUnloads(minCx, minCz, maxCx, maxCz);
+                    if (pending == null) {
+                        finishAndFlush();
+                    } else {
+                        pending.whenComplete((ignored, error) -> runOnMainNext(() -> {
+                            if (cancelled || finished) return;
+                            if (error != null) fail(error);
+                            else pump();
+                        }));
+                    }
                 }
             } catch (RuntimeException e) {
                 if (finished) throw e;

@@ -4,7 +4,40 @@ PillowMC is a Java 25 performance fork of **Spigot 26.3**. Its goal is faster wo
 
 ## Current development build
 
-### Chunk saves, ore placement and sculk
+### World generation and block positions
+
+Sculk generation reuses three mutable positions inside each spread call. Each attempt checks the current blocks and reuses the support it just read. Accepted positions are immutable before chunk postprocessing and Bukkit events. Cancelling a placement still consumes that direction. Live spreading and external predicates keep their ordinary paths.
+
+Feature placement now pushes only siblings onto its work stack. When the built-in square modifier immediately precedes a height range, PillowMC draws X, Z and height in that order and creates one position. Custom square modifiers retain their own callbacks.
+
+The [sculk test](scripts/tools/VerifySculkSpread.java) compared 10,000 evolving neighbourhoods. Both paths made the same 21,515 placement attempts in order, accepted 9,616 and produced identical final blocks. Block-state reads fell from 563,422 to 461,816 in this test. The [placement test](scripts/tools/VerifyFeaturePlacement.java) compared 10,000 modifier chains with a depth-first reference, including empty outputs, branches and a custom square modifier. All 21,646 feature calls, return flags and subsequent random values matched.
+
+### Saving the last pregen tiles
+
+A chunk can leave the visible map while generation still holds a reference. Its unload callback queues the save only after generation releases that reference. In one diagnostic run, the disk flush returned with 1,222 unload callbacks still queued. [PillowCommand](src/main/java/org/spigotmc/PillowCommand.java) now waits for pending unloads inside the target rectangle, drains the callbacks on the server thread and checks again before the final flush. Other commands retain the existing save path.
+
+The [native Linux runner](benchmarks/docker/README.md#native-linux-pregen-without-docker) can now copy region files when the completion message arrives, before sending `stop`. In the third round these copies contained 3,913 of 4,225 FULL chunks on the previous build, 3,900 of 4,225 on the intermediate placement build and 3,666 of 4,096 on Calcite. Every target was FULL after shutdown. A post-shutdown check alone missed the problem.
+
+The fixed build passed [VerifyPregen](scripts/tools/VerifyPregen.java) on **4,225 of 4,225** target chunks in each of three pre-shutdown copies, including coordinates and block palettes. With default workers, a separate 16,641-chunk run reached 1,636.41 chunks/s and passed the same checks before shutdown. The copies are sequential and the tests do not establish power-loss durability.
+
+Stock Spigot and the fixed build matched on two terrain seeds, 81 freshly generated chunks with serial features, 81 reloaded chunks, lighting, packet bytes, sequential plugin generation, bulk callback counts and both decoration replays. Cancelling an active job, starting a second job and checking a pre-existing `/forceload` ticket also passed.
+
+Unrestricted hybrid generation remains sensitive to scheduling. Two stock runs differed in block hashes for 41 of 81 chunks and lighting hashes for 29. Both servers agreed when replaying the same order, although a replay can differ from the original bulk run.
+
+### Single CPU on the dedicated server
+
+The [runs, hashes and verification results](benchmarks/results/positions_ryzen_9900x.json) use a Ryzen 9 9900X, native Linux and NVMe storage. CPU affinity restricted the entire process tree to one logical CPU. Each process warmed up at radius 32 and generated a fresh radius-32 target. Java 25 used a 3 GiB heap, compact object headers and the Vector API. The [earlier local runs](benchmarks/results/positions_local_i5_12600k.json) shared the machine with other workloads and are excluded.
+
+| Build | Runs in chunks/s | Median chunks/s | Median CPU ms/chunk |
+| --- | --- | ---: | ---: |
+| Previous PillowMC, `65fe75b` | 158.85, 165.82, 159.02 | 159.02 | 6.26 |
+| Placement changes only | 162.91, 164.06, 162.87 | 162.91 | 6.11 |
+| Placement changes and completion fix | 159.57, 161.39, 159.70 | 159.70 | 6.23 |
+| Calcite 26.3 nightly, 2026-12-09 | 213.49, 211.43, 216.32 | 213.49 | 4.69 |
+
+Each timer stops at the engine's completion message. The previous build, the placement build and Calcite ran in rotating order for three rounds. The fixed build ran three times afterward. Its median was 0.4% above the previous PillowMC build, within the observed variation, and 25.2% below Calcite. The engines count edges differently and had different amounts of save work remaining. Live tick times and throughput through a common save boundary require separate measurements. The bundled Calcite release identifies its language as Calx.
+
+### Previous build with queued chunk saves, ore placement and sculk
 
 A parallel chunk read could reach disk while a newer save was waiting for compression. One 16,641-chunk pregen left two targets at intermediate generation stages after shutdown. The new [queued-write regression](scripts/tools/VerifyPendingWrites.java) exposed stale reads on the preceding build and on the intermediate ore and palette build. It holds a save open while issuing loads, a scan and another save. It also checks that a different chunk remains readable.
 
@@ -316,7 +349,7 @@ Rebuild ChunkBench first. The [paired test](scripts/test-worldgen-parity.ps1) ru
 The bulk check compares deterministic plugin outputs directly. When hybrid hashes differ, the harness repeats stock in a fresh world and reports which fields also varied on stock. It warns about any differences the stock control did not reproduce. It replays each distinct order from the original stock and PillowMC runs on both engines. A mismatch in a controlled replay fails the test, including a difference in any individual chunk record.
 
 ```powershell
-.\scripts\test-worldgen-parity.ps1 -StockJar benchmarks\spigot-stock-26.3.jar -ServerJar benchmarks\pillow-io.jar
+.\scripts\test-worldgen-parity.ps1 -StockJar benchmarks\spigot-stock-26.3.jar -ServerJar benchmarks\pillow-flush.jar
 ```
 
 The [palette regression test](scripts/tools/VerifyFlatPalette.java) checks 39 wire encodings and compares 103 Anvil palettes and packed arrays with the standard packer. It includes overwrites, unused states, repeated rows and transitions to the global palette. The optional `--bench` argument times a mix of 256 four-bit sections. After the paired run, use JDK 25 with the unpacked server libraries.
@@ -324,7 +357,9 @@ The [palette regression test](scripts/tools/VerifyFlatPalette.java) checks 39 wi
 ```powershell
 $bundler = 'benchmarks\run_wg_parity_fresh_pillow\bundler'
 $cp = "$bundler\versions\*;$bundler\libraries\*;.tools\palette-test"
-javac -proc:none -cp $cp -d .tools\palette-test scripts\tools\VerifyFlatPalette.java scripts\tools\VerifyPendingWrites.java
+javac -proc:none -cp $cp -d .tools\palette-test scripts\tools\VerifyFlatPalette.java scripts\tools\VerifyPendingWrites.java scripts\tools\VerifySculkSpread.java scripts\tools\VerifyFeaturePlacement.java
+java -cp $cp net.minecraft.world.level.block.VerifySculkSpread
+java -cp $cp VerifyFeaturePlacement
 java -cp $cp net.minecraft.world.level.chunk.storage.VerifyPendingWrites
 java -Xms512M -Xmx512M -XX:+UseCompactObjectHeaders -cp $cp net.minecraft.world.level.chunk.VerifyFlatPalette --bench
 ```
