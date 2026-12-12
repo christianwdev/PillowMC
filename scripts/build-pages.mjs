@@ -1,7 +1,7 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
-import { compressionSeries, generationPair, memorySeries, packetSeries } from './site-results.mjs';
+import { compressionSeries, generationPair, memorySeries, packetSeries, trackingSeries } from './site-results.mjs';
 import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
@@ -18,6 +18,10 @@ const data = { world: {}, hopper: {}, control: {}, spikes: {} };
 data.memory = memorySeries(JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json')));
 const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
 data.packets = packetSeries(packets);
+data.tracking = {
+  12:trackingSeries(JSON.parse(read('benchmarks/results/tracking_ryzen_9900x.json'))),
+  48:trackingSeries(JSON.parse(read('benchmarks/results/tracking_48_ryzen_9900x.json')), 48)
+};
 const compression = JSON.parse(read('benchmarks/results/compression_ryzen_9900x.json'));
 data.compression = compressionSeries(compression, packets);
 data.pair = generationPair(JSON.parse(read('benchmarks/results/generation_pair_ryzen_9900x.json')), world, compression);

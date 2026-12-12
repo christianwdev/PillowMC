@@ -75,6 +75,21 @@ Use the server console or a player account with `pillowmc.pregen`. Coordinates a
 
 Omit the world name to use the first loaded world. Only one job can run at a time. Cancelling releases the job's temporary tickets and preserves existing forced chunks. It leaves generated terrain in place.
 
+## Player tracking and memory
+
+With 1,024 armor stands, each tick included a tracking pass and one nearby-entity query per connected client. The clients stayed still during timing. Each result is the median of four starts per server on six logical CPUs.
+
+| Clients | PillowMC median | Spigot median | PillowMC P95 | Spigot P95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 12 | 3.95 ms | 4.91 ms | 4.37 ms | 5.39 ms |
+| 48 | 5.59 ms | 9.17 ms | 6.73 ms | 11.46 ms |
+
+The query loop allocated 75% fewer bytes at 12 clients but took 7% longer. At 48 clients it took 14% less time. A separate check ran with seven real plugins enabled. These tests do not establish a player limit.
+
+With 1,024 saved chunks targeted and no players, PillowMC used **213.64 MiB** of live Java heap against Spigot’s **224.74 MiB**. Spigot used less heap at idle and after unloading. These full-GC diagnostics measure reachable Java objects.
+
+[Player workload and tradeoffs](benchmarks/tracking/README.md) · [Heap and resident memory](benchmarks/memory/README.md) · [Interactive charts](https://christianwdev.github.io/PillowMC/#tracking)
+
 ## Chunk packet encoding
 
 On one logical CPU, PillowMC encoded **153,911 packets/s** in a saved-world test. Stock Spigot encoded 104,444. Each result is the median of three JVM starts on the same Ryzen 9 9900X. The test covers chunk and lighting data before network compression and delivery.

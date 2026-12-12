@@ -38,7 +38,7 @@ def capture(server, phase):
             server.result["phases"][phase] = histogram(output)
 
 
-def profile(path, name):
+def profile(path, name, *, cooldown=False):
     server = Session(path, name, False, java=JAVA + ["-XX:NativeMemoryTracking=summary", "-Xlog:gc:file=gc.log"])
     targets = positions(TILES)
     try:
@@ -54,15 +54,37 @@ def profile(path, name):
         capture(server, "released")
         if server.census(targets):
             raise RuntimeError("Unreleased targets")
+        if cooldown:
+            time.sleep(75)
+            capture(server, "late")
+            if server.census(targets):
+                raise RuntimeError("Targets reloaded during cooldown")
     finally:
         server.finish()
     (path / "result.json").write_text(json.dumps(server.result, indent=2) + "\n")
     return server.result["phases"]
 
 
+def compare(prefix):
+    for trial in range(1, 4):
+        order = ("spigot", "pillow") if trial % 2 else ("pillow", "spigot")
+        for build in order:
+            folder = Path(f"{prefix}-{trial}-{build}")
+            print(trial, build, profile(folder, build), flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--prefix", default="live")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cooldown", action="store_true", help="One pair with a second reading after 75 more seconds")
+    mode.add_argument("--compare", action="store_true", help="Run three alternating rounds with spigot.jar and pillow.jar")
     args = parser.parse_args()
-    for build in ("before", "after"):
-        print(build, profile(Path(args.prefix + "-" + build), build), flush=True)
+    if args.compare:
+        compare(args.prefix)
+    elif args.cooldown:
+        for build in ('pillow', 'spigot'):
+            print(build, profile(Path(args.prefix + '-' + build), build, cooldown=True), flush=True)
+    else:
+        for build in ("before", "after"):
+            print(build, profile(Path(args.prefix + "-" + build), build), flush=True)

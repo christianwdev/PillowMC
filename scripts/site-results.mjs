@@ -100,6 +100,38 @@ export function compressionSeries(results, packets) {
   return series;
 }
 
+// Four paired rounds alternate startup order. Each tick percentile is from
+// one server's 100-tick ring, so aggregate the per-run values independently.
+export function trackingSeries({builds, samples}, players = 12) {
+  assert.notEqual(builds.pillow, builds.stock);
+  assert.equal(samples.length, 8);
+  const series = {tick50:{}, tick95:{}, tracking:{}, queries:{}};
+  for (const [index, row] of samples.entries()) {
+    assert.equal(row.server, ['stock','pillow','pillow','stock'][index % 4]);
+    assert.equal(row.round, Math.floor(index / 2) + 1);
+    assert.equal(row.players, players);
+    assert.equal(row.stands, 1024);
+    assert.equal(row.runs, 100);
+    assert.equal(row.hits, row.players * row.stands / 2 * row.runs);
+    for (const key of ['ns','queryNs','tick50','tick95','bytes','queryBytes'])
+      assert.ok(Number.isSafeInteger(row[key]) && row[key] > 0);
+    assert.ok(row.tick95 >= row.tick50);
+  }
+  for (const server of ['pillow','stock']) {
+    assert.match(builds[server], /^[0-9a-f]{64}$/);
+    const rows = samples.filter(row => row.server === server);
+    const middle = fn => {
+      const values = rows.map(fn).sort((a,b) => a - b);
+      return (values[1] + values[2]) / 2;
+    };
+    series.tick50[server] = middle(r => r.tick50 / 1e6);
+    series.tick95[server] = middle(r => r.tick95 / 1e6);
+    series.tracking[server] = middle(r => r.ns / r.runs / 1e3);
+    series.queries[server] = middle(r => r.queryNs / r.runs / 1e3);
+  }
+  return series;
+}
+
 export function packetSeries(results) {
   assert.equal(results.samples.length, 18);
   assert.equal(results.passes, 2400);

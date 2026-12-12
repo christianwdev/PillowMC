@@ -2,7 +2,11 @@
 
 [Operations and restart logs (summarized)](../results/plugins_ryzen_9900x.json) · [Repeated generation](../results/plugin_generation_ryzen_9900x.json) · [Ordered control](../results/plugin_ordered_ryzen_9900x.json) · [Flight Recorder profiles](../results/plugin_profiles_ryzen_9900x.json)
 
-We ran ten pinned plugins on Spigot 26.3 and PillowMC with Java 25 on the same Ryzen 9 9900X. The operations, frozen reload and repeated generation comparisons use the build identified by SHA-256 `23016c3f…` in the operations report. The earlier profiles and ordered control use `c37f68ef…` from the baseline. Stock was `131caf7e…` throughout. These tests exercise specific APIs and saved data with no players. They do not cover every command, listener, configuration or plugin interaction.
+We ran ten pinned plugins on Spigot 26.3 and PillowMC with Java 25 on the same Ryzen 9 9900X. The operations, frozen reload and repeated generation comparisons use the build identified by SHA-256 `23016c3f…` in the operations report. The earlier profiles and ordered control use `c37f68ef…` from the baseline. Stock was `131caf7e…` throughout. The operation, generation and reload tests exercise specific APIs and saved data without players. They do not cover every command, listener, configuration or plugin interaction.
+
+## Connected clients
+
+The [player tracking workload](../tracking/README.md) ran separately on both servers with 12 loopback clients, 1,024 armor stands and the seven plugins below. All seven stayed enabled at the start and end of the measurement. The [client report](../results/tracking_plugins_ryzen_9900x.json) and [operations and restart report for the tracking build](../results/tracking_operations_ryzen_9900x.json) identify the builds. GriefPrevention used Survival claims and a 12-client loopback limit for the connected test.
 
 ## Seven plugins together
 

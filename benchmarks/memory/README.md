@@ -20,6 +20,25 @@ At 1,024 targets, PillowMC used 72.72 MiB less than Spigot, 343.51 MiB less than
 
 Calcite returned close to its idle footprint within the observation window. All 15 runs released every target. JVMs can retain committed pages after objects become unreachable. These short measurements cannot establish a leak or predict steady-state usage with players. Loading neighbors, startup compilation, Paper's initial world migration, caches and server-specific defaults all contribute to the totals. Dividing the difference by 1,024 would give a misleading estimate of chunk size.
 
+### Live Java heap with 1,024 target chunks
+
+[Six runs and build hashes](../results/tracking_heap_ryzen_9900x.json) · [Player tracking measurements](../tracking/README.md)
+
+We compared the tracking build to stock Spigot in a separate diagnostic. Each phase used a full-GC class histogram. These values measure reachable Java objects and exclude native allocations, unused heap and other process overhead. They cannot be compared directly with the resident memory values above.
+
+| Server | Idle | Loaded | Increase since idle | After release |
+| --- | ---: | ---: | ---: | ---: |
+| PillowMC | 126.53 MiB | 213.64 MiB | 87.16 MiB | 147.11 MiB |
+| Stock Spigot | 111.65 MiB | 224.74 MiB | 113.01 MiB | 125.69 MiB |
+
+PillowMC used 11.10 MiB less live heap when loaded and 21.42 MiB more after release. Neither server retained any chunk sections after release. The difference includes caches and worker buffers. Lower allocation during tracking does not imply a smaller idle process.
+
+PillowMC trims repeated bytes from the ends of saved light arrays. Packet and save snapshots reconstruct all 2,048 bytes, and edits materialize a writable array. Explicit all-zero arrays keep their packet data mask. Two-dimensional noise tables initialize on first use, and entity trackers use smaller initial viewer sets.
+
+The table uses medians across three fresh starts per server, with the increase calculated per run before taking the median. Each run used the fixture below, 24 logical CPUs, `-Xms512M -Xmx4G` and no players or plugins. Stock went first in rounds one and three. Some heap captures overlapped separate regression work on the host. No timing or RSS conclusions are drawn from those runs. The harness checks all 1,024 targets, removes their tickets, waits ten seconds and samples after another three seconds. For reproduction, use the fixture and run `python3 "$repo/benchmarks/memory/live_heap.py" --compare` from the working directory.
+
+In a [separate cooldown check](../results/tracking_cooldown_ryzen_9900x.json), we waited 75 more seconds and took one additional histogram. PillowMC went from 146.69 to 137.11 MiB and Spigot from 125.91 to 125.75 MiB. Neither reloaded any targets. The gap narrowed but remained at 11.36 MiB. This was one run per server, with PillowMC first. Use `--cooldown` instead of `--compare` to repeat it.
+
 ### Method
 
 - PillowMC `29c7704` (before the subsequent player delivery fix), Spigot `4666-Spigot-bed90fc-ffc5805`, Vanilla 26.3, Paper build 273 and Calcite nightly `65da8b78` from December 9, 2026. All four JVMs used Temurin 25.0.5.1+2 with `-Xms512M -Xmx4G`. The native server used its defaults.

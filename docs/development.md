@@ -50,6 +50,8 @@ The audit and runner tests work on a clean checkout. For a focused run, supply g
 | `parity` | Stock AI and hopper controls, 80 path queries, collisions, entity queries, redstone, fluids, packets, two copies of the same save reopened on different servers, and all three world-generation suites below |
 | `native` | Native memory bounds, zlib round trips, adaptive compression of saved chunks, packet compression and a fifth flight route. Set `PILLOW_LIBDEFLATE` to a 64-bit library path. Without it the default run reports skips and an explicit native run fails. |
 
+Run `node scripts/test.mjs Tracking StockTracking` to compare player visibility and plugin queries. Two loopback clients check entity spawn and removal packets through hide/show and teleport cycles. The verifier also checks nested passenger range, query ordering across zero, a nested query, entity removal and a throwing predicate. [Larger runs](../benchmarks/tracking/README.md) use the same protocol client.
+
 The compressed flight routes negotiate a 256-byte threshold and fly at 20×. The client verifies framing, inflated size and complete consumption of each zlib stream. Run `node scripts/test.mjs PacketCompression StockPacketCompression PacketFallback CompressedFlight native` to cover Java, missing-library fallback and native compression together. Light packet tests also replay all 256 combinations of early and late column activation around a single nonempty section.
 
 Override the default builds with `PILLOW_JAR` and `SPIGOT_JAR`. Java discovery tries `PILLOW_TEST_JDK`, a local JDK in `.tools/jdk25`, then `JAVA_HOME`. The [CI workflow](../.github/workflows/regression.yml) builds both servers and a pinned libdeflate revision on pull requests and pushes to main.
@@ -58,7 +60,7 @@ Each run writes `.tools/tests/run-*/report.json` with the JAR digests, test plan
 
 ### Recorded checks for the packet build
 
-The [dedicated-machine report](../benchmarks/results/regressions_ryzen_9900x.json) includes build digests, outcomes and final views. All 45 cases plus compilation passed, with zero skips. The 32-chunk view settled with 3,725 chunks. Each compressed route settled with 473. All five routes ended with zero missing and zero extra chunks. The extended run repeated lighting and compression after adding the controlled void and native bounds cases. Source coverage is an inventory, without a guarantee that every execution path was exercised.
+The [dedicated-machine report](../benchmarks/results/regressions_ryzen_9900x.json) includes build digests, outcomes and final views. All 47 cases plus compilation passed, with zero skips. The 32-chunk view settled with 3,725 chunks. Each compressed route settled with 473. All five routes ended with zero missing and zero extra chunks. Both tracking tests verified visibility packets and plugin query order. Source coverage is an inventory, without a guarantee that every execution path was exercised.
 
 Separately, on Windows the pinned Lithium pack ran 41 tests three times per server. PillowMC passed all 38 cases that passed consistently on stock. In total PillowMC passed 119/123 and stock passed 118/123. Both failed all three lava push speed attempts and timed out on one llama pathfinding attempt. Stock timed out once on the villager hide test. Both logged nine invalid block attachment positions. These are compatibility observations, with no performance inference.
 

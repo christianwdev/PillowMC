@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PillowMC Benchmarks</title>
-  <meta name="description" content="Compare world generation, hopper tick times, memory use and chunk packet encoding on one Ryzen 9 9900X. Explore plugin tests and estimate PillowMC pregeneration time.">
+  <meta name="description" content="Compare world generation, hopper tick times, memory use, chunk packets and player tracking on one Ryzen 9 9900X. Explore plugin tests and estimate PillowMC pregeneration time.">
   <meta name="theme-color" id="theme-color" content="#e1c2ff">
   <meta property="og:image" content="https://christianwdev.github.io/PillowMC/valley.png">
   <link rel="icon" href="pillow.svg">
@@ -63,6 +63,7 @@
       <a href="#hoppers">Hoppers</a>
       <a href="#memory">Memory</a>
       <a href="#packets">Packets</a>
+      <a href="#tracking">Players</a>
       <a href="#plugins">Plugins</a>
       <a href="#estimate">Calculator</a>
       <a class="button" href="https://github.com/christianwdev/PillowMC">
@@ -177,6 +178,11 @@
           <div class="note" id="memory-note"></div>
         </div>
         <p>Each server opened a fresh copy of the same Vanilla world. Proportional set size (PSS) counts private memory in full and splits shared pages between processes. The JVM can retain memory after chunks unload. The test setup identifies the exact builds measured.</p>
+        <details>
+          <summary>How much Java heap stayed live?</summary>
+          <p>In separate full-GC diagnostics with 1,024 targets, PillowMC used 213.64 MiB of live Java heap and Spigot used 224.74 MiB. Spigot used less at idle and after unloading. Neither retained any chunk sections. Live heap excludes unused pages and native allocations.</p>
+          <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/memory/README.md#live-java-heap-with-1024-target-chunks">All phases and build hashes ↗</a>
+        </details>
         <div class="links">
           <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/memory/README.md">Test setup ↗</a>
           <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/memory_ryzen_9900x.json">Raw samples ↗</a>
@@ -227,9 +233,37 @@
           <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/compression_ryzen_9900x.json">Raw samples ↗</a>
         </div>
       </section>
+      <section id="tracking">
+        <div class="heading">
+          <h2><img src="tracking.svg" alt="">Player tracking</h2>
+          <a download href="pillowmc-tracking.svg" aria-label="Download player tracking poster"><svg class="icon"><use href="#download"/></svg><span>Download poster</span></a>
+        </div>
+        <div class="panel">
+          <div class="toolbar">
+            <div class="segments" role="group" aria-label="Connected clients">
+              <button data-viewers="12" aria-pressed="true">12 clients</button>
+              <button data-viewers="48" aria-pressed="false">48 clients</button>
+            </div>
+            <div class="segments" role="group" aria-label="Player workload metric">
+              <button data-load="tick50" aria-pressed="true">Median</button>
+              <button data-load="tick95" aria-pressed="false">P95</button>
+              <button data-load="tracking" aria-pressed="false">Tracking</button>
+              <button data-load="queries" aria-pressed="false">Queries</button>
+            </div>
+          </div>
+          <div class="metric" id="load-metric"></div>
+          <div class="chart" id="load-chart" aria-live="polite"></div>
+          <div class="note">1,024 armor stands · Median of four starts · Six logical CPUs</div>
+        </div>
+        <p>Each tick a test plugin refreshed tracking and ran one nearby-entity query per player. Half the stands were in range. The clients stayed still during timing. With 12 clients, PillowMC allocated 75% fewer bytes in the query loop, though those queries took 7% longer. With 48 clients the queries took 14% less time. This measures a repeatable workload and cannot predict a server’s player limit.</p>
+        <div class="links">
+          <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/tracking/README.md">Test setup and allocations ↗</a>
+          <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/tracking_ryzen_9900x.json">Raw samples ↗</a>
+        </div>
+      </section>
       <section id="plugins">
         <h2>Plugin compatibility</h2>
-        <p>WorldEdit, WorldGuard, LuckPerms, PlaceholderAPI, CoreProtect, GriefPrevention and Multiverse-Core passed operations, restarts and cross-server reads. With time frozen, both servers read the same saved TerraformGenerator and Chunky regions with matching hashes.</p>
+        <p>WorldEdit, WorldGuard, LuckPerms, PlaceholderAPI, CoreProtect, GriefPrevention and Multiverse-Core passed operations, restarts and cross-server reads. We also ran the tracking checks with all seven enabled and 12 clients connected. With time frozen, both servers read the same saved TerraformGenerator and Chunky regions with matching hashes.</p>
         <details open>
           <summary>Generation and lighting differences</summary>
           <p>TerraformGenerator and Chunky produced different hashes on repeat runs of stock Spigot and across servers. Chunky saved all 1,089 targets with valid heightmaps. Exact world parity remains unverified for these workloads.</p>
@@ -257,7 +291,7 @@
       </section>
       <section id="method">
         <h2>Methodology</h2>
-        <p>All tests ran without players on one dedicated AMD Ryzen 9 9900X with 12 cores, 24 hardware threads and NVMe RAID 1. We used Ubuntu 24.04 and Temurin 25 for the Java servers.</p>
+        <p>We ran the benchmarks on one dedicated AMD Ryzen 9 9900X with 12 cores, 24 hardware threads and NVMe RAID 1. We used Ubuntu 24.04 and Temurin 25 for the Java servers. Only the player tracking workload and compatibility checks used connected clients.</p>
         <details>
           <summary>What counts as a saved chunk?</summary>
           <p>We generated Minecraft 26.3 worlds with seed <code>114862964781274189</code>. Each server ran two passes in opposite orders. Timing includes flushing saves to disk. We counted only target chunks verified on disk before shutdown and divided the total by elapsed time. Calcite excludes the upper edge of the square, so its actual chunk count differs.</p>

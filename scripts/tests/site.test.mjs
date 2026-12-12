@@ -1,7 +1,33 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compressionSeries, generationPair, memorySeries, packetSeries } from '../site-results.mjs';
+import { compressionSeries, generationPair, memorySeries, packetSeries, trackingSeries } from '../site-results.mjs';
+
+test('Player load requires alternating pairs, complete ticks and all expected query hits', () => {
+  const data = read('tracking');
+  const large = read('tracking_48');
+  assert.deepEqual(data.builds, large.builds);
+  trackingSeries(large, 48);
+  assert.throws(() => trackingSeries(large, 12));
+  const series = trackingSeries(data);
+  const times = data.samples.filter(r => r.server === 'pillow').map(r => r.tick95).sort((a,b) => a-b);
+  assert.ok(Math.abs(series.tick95.pillow - (times[1] + times[2]) / 2e6) < 1e-9);
+  for (const change of [
+    d => d.builds.pillow = d.builds.stock,
+    d => d.samples.pop(),
+    d => d.samples.reverse(),
+    d => d.samples[3].round--,
+    d => d.samples[5].runs--,
+    d => d.samples[1].hits--,
+    d => d.samples[4].tick95 = 1,
+    d => d.samples[0].queryNs = Infinity,
+    d => delete d.samples[7].bytes
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    assert.throws(() => trackingSeries(copy));
+  }
+});
 
 const read = name => JSON.parse(readFileSync('benchmarks/results/' + name + '_ryzen_9900x.json', 'utf8'));
 
@@ -90,20 +116,59 @@ test('Published plugin claims agree with the two writers, both readers and fresh
 });
 
 test('Reported regression suite and all settled client views belong to the measured build', () => {
-  const {full, extended} = read('regressions'), builds = read('compression').hashes;
-  for (const suite of [full, extended]) {
-    assert.equal(suite.sha256, builds.candidate);
-    assert.equal(suite.stock.sha256, builds.stock);
-    assert.deepEqual(suite.results.map(r => r.name), ['Compile', ...suite.plan]);
-    assert.ok(suite.results.every(r => r.status === 'passed'));
-  }
-  assert.equal(new Set(full.plan).size, 45);
+  const {full} = read('regressions'), {builds} = read('tracking');
+  assert.equal(full.sha256, builds.pillow);
+  assert.equal(full.stock.sha256, builds.stock);
+  assert.deepEqual(full.results.map(r => r.name), ['Compile', ...full.plan]);
+  assert.ok(full.results.every(r => r.status === 'passed'));
+  assert.equal(new Set(full.plan).size, 47);
+  for (const name of ['Tracking','StockTracking','ChunkWrites','LightPackets','StockLightPackets',
+    'NativePackets','VectorKernels','TerrainKernels','plugins']) assert.ok(full.plan.includes(name));
   for (const route of ['NormalFlight','FastFlight','SlowClient','CompressedFlight','NativeFlight']) {
     const end = full.flight_last[route];
     assert.equal(end.phase, 'settle');
     assert.ok(end.loaded > 0 && end.received - end.forgotten === end.loaded);
     assert.equal(end.missing, 0);
     assert.equal(end.extra, 0);
+  }
+});
+
+test('Tracking build ran all seven plugins with clients and across a restart', () => {
+  const {builds} = read('tracking'), session = read('tracking_plugins'), operations = read('tracking_operations');
+  assert.deepEqual(session.builds, builds);
+  assert.equal(session.lock, operations.lock);
+  assert.deepEqual(operations.stock.dependencies, operations.pillow.dependencies);
+  assert.deepEqual(session.passed.map(row => row.server), ['stock','pillow']);
+  for (const row of session.passed) {
+    assert.equal(row.clients, 12);
+    assert.equal(row.stands, 1024);
+    assert.equal(row.queryHits, 614400);
+    assert.equal(operations[row.server].binary, builds[row.server]);
+    for (const phase of ['write','read']) {
+      const result = operations[row.server].phases[phase];
+      assert.equal(result.phase, phase);
+      assert.deepEqual(result.checks, read('plugins').stock.phases.write.checks);
+      assert.deepEqual(Object.keys(result.versions).sort(), [...session.plugins].sort());
+      assert.deepEqual(result.versions, operations.stock.phases.write.versions);
+    }
+  }
+});
+
+test('Live heap diagnostics cover all phases and no retained sections', () => {
+  const {builds} = read('tracking'), runs = read('tracking_heap');
+  for (const key of ['stock','pillow']) {
+    const cooldown = read('tracking_cooldown')[key];
+    assert.equal(cooldown.sha256, builds[key]);
+    assert.equal(cooldown.phases.released.sections, 0);
+    assert.equal(cooldown.phases.late.sections, 0);
+    assert.ok(cooldown.phases.late.live_bytes > 0);
+    assert.equal(runs[key].length, 3);
+    for (const run of runs[key]) {
+      assert.equal(run.sha256, builds[key]);
+      for (const phase of ['idle','loaded','released']) assert.ok(run.phases[phase].live_bytes > 0);
+      assert.ok(run.phases.loaded.sections >= 1024 * 24);
+      assert.equal(run.phases.released.sections, 0);
+    }
   }
 });
 

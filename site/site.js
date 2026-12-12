@@ -59,6 +59,16 @@ function updatePackets() {
     ' · Median of three starts · 540,000 packets per run · Minecraft 26.3';
 }
 
+function updateLoad() {
+  const metric = selected('load'), clients = selected('viewers');
+  const labels = {tick50:'Median ms per tick', tick95:'95th percentile ms per tick',
+    tracking:'µs per tracking pass', queries:'µs per ' + clients + ' queries'};
+  const hint = document.createElement('span');
+  hint.textContent = '↓ Lower is better';
+  byId('load-metric').replaceChildren(labels[metric], hint);
+  chart('load-chart', results.tracking[clients][metric], {pillow:'PillowMC', stock:'Stock Spigot'}, 2);
+}
+
 function updateCompression() {
   const metric = selected('compression');
   const units = {rate:'Packets per second', heap:'Heap bytes per packet', bytes:'Compressed bytes per packet'};
@@ -115,6 +125,7 @@ for (const group of document.querySelectorAll('.segments')) {
       else if (button.dataset.memory) updateMemory();
       else if (button.dataset.packets) updatePackets();
       else if (button.dataset.compression) updateCompression();
+      else if (button.dataset.load || button.dataset.viewers) updateLoad();
       else updateWorld();
     };
   }
@@ -125,6 +136,7 @@ updateHoppers();
 updateMemory();
 updatePackets();
 updateCompression();
+updateLoad();
 
 function duration(seconds) {
   if (seconds < 1) return '< 1s';

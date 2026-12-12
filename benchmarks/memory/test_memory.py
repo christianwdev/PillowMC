@@ -30,6 +30,23 @@ class CensusTests(unittest.TestCase):
             with self.subTest(total=total), self.assertRaises(ValueError):
                 live_heap.histogram(rows + total)
 
+    def test_live_heap_pairs_use_fresh_directories_and_alternate(self):
+        with patch.object(live_heap, "profile") as profile, patch("builtins.print"):
+            live_heap.compare("fixture")
+        self.assertEqual([c.args[1] for c in profile.call_args_list],
+                         ["spigot", "pillow", "pillow", "spigot", "spigot", "pillow"])
+        self.assertEqual(len({c.args[0] for c in profile.call_args_list}), 6)
+
+    def test_cooldown_checks_the_final_census(self):
+        with (patch.object(live_heap, "Session") as session, patch.object(live_heap, "capture") as capture,
+              patch.object(live_heap.time, "sleep"), tempfile.TemporaryDirectory() as tmp):
+            server = session.return_value
+            server.census.side_effect = [1024, 0, 1]
+            with self.assertRaisesRegex(RuntimeError, "reloaded during cooldown"):
+                live_heap.profile(Path(tmp), "pillow", cooldown=True)
+            self.assertEqual([call.args[1] for call in capture.call_args_list], ["idle", "loaded", "released", "late"])
+            server.finish.assert_called_once()
+
     def test_target_tiles(self):
         coords = measure.positions(measure.TILES)
         self.assertEqual(len(coords), 1024)
