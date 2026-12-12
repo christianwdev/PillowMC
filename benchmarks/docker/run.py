@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unified Linux benchmark runner for Calcite 26.3, PillowMC, and Stock Spigot 26.3."""
 import argparse
+from collections import deque
 import glob
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+import zlib
 
 SEED = "114862964781274189"
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
@@ -31,13 +33,54 @@ def new_pregen_dir(requested: str | None, container_path: str) -> str:
     return container_path
 
 
-def snapshot_regions(workdir: str, radius: int) -> None:
+def pregen_centers(radius: int, windows: int, reverse: bool) -> list[int]:
+    """Keep X=Z, with the same region alignment and a buffer between areas."""
+    step = max(4096, ((2 * radius + 1024 + 511) // 512) * 512)
+    if windows < 1 or radius < 0 or 1_000_000 + (windows - 1) * step + radius > 29_999_984:
+        raise ValueError("Invalid pregen window count or radius for the world border")
+    centers = [1_000_000 + i * step for i in range(windows)]
+    return centers[::-1] if reverse else centers
+
+
+def verify_pregen(workdir: str, radius: int, chunks: int, inclusive: bool, snapshot: bool,
+                  center: int = 1_000_000) -> None:
+    """Reject incomplete pre-stop saves outside the timed window."""
+    first = (center - radius) >> 4
+    end = ((center + radius) >> 4) + int(inclusive)
+    if chunks != (end - first) ** 2 or not chunks:
+        raise RuntimeError(f"Unexpected pregen count: {chunks}, expected {(end - first) ** 2}")
+    region = (os.path.join(workdir, "at-completion") if snapshot else
+              os.path.join(workdir, "world", "dimensions", "minecraft", "overworld", "region"))
+    for rz in range(first >> 5, ((end - 1) >> 5) + 1):
+        for rx in range(first >> 5, ((end - 1) >> 5) + 1):
+            with open(os.path.join(region, f"r.{rx}.{rz}.mca"), "rb") as f:
+                header = f.read(4096)
+                for z in range(max(first, rz * 32), min(end, rz * 32 + 32)):
+                    for x in range(max(first, rx * 32), min(end, rx * 32 + 32)):
+                        slot = 4 * ((z & 31) * 32 + (x & 31))
+                        entry = int.from_bytes(header[slot:slot + 4], "big")
+                        sector, count = entry >> 8, entry & 255
+                        if sector < 2 or not count:
+                            raise RuntimeError(f"Missing saved chunk at {x},{z}")
+                        f.seek(sector * 4096)
+                        length = int.from_bytes(f.read(4), "big")
+                        if not 1 < length <= count * 4096 - 4 or f.read(1) != b"\x02":
+                            raise RuntimeError(f"Invalid zlib chunk at {x},{z}")
+                        data = zlib.decompress(f.read(length - 1))
+                        # Both 26.3 writers emit Status first in the root compound.
+                        if (not data.startswith(b"\x0a\x00\x00\x08\x00\x06Status\x00\x0eminecraft:full")
+                                or b"\x03\x00\x04xPos" + x.to_bytes(4, "big", signed=True) not in data
+                                or b"\x03\x00\x04zPos" + z.to_bytes(4, "big", signed=True) not in data):
+                            raise RuntimeError(f"Incomplete or misplaced saved chunk at {x},{z}")
+
+
+def snapshot_regions(workdir: str, radius: int, center: int = 1_000_000) -> None:
     """Preserve the target region files after timing and before sending stop."""
     region = os.path.join(workdir, "world", "dimensions", "minecraft", "overworld", "region")
     dest = os.path.join(workdir, "at-completion")
-    os.mkdir(dest)
-    first = (1_000_000 - radius) >> 9
-    last = (1_000_000 + radius) >> 9
+    os.makedirs(dest, exist_ok=True)
+    first = (center - radius) >> 9
+    last = (center + radius) >> 9
     for z in range(first, last + 1):
         for x in range(first, last + 1):
             src = os.path.join(region, f"r.{x}.{z}.mca")
@@ -176,9 +219,111 @@ max-world-size=29999984
 """)
 
 
+def summarize_windows(windows: list[dict]) -> dict:
+    """Aggregate work and elapsed time before rounding, even for unequal windows."""
+    chunks = sum(w["chunks"] for w in windows)
+    wall = sum(w["wall_s"] for w in windows)
+    cpu = sum(w["bench_cpu_s"] for w in windows)
+    result = {
+        "chunks": chunks, "wall_s": round(wall, 3), "cps": round(chunks / wall, 2),
+        "bench_cpu_s": round(cpu, 2), "parallelism": round(cpu / wall, 2),
+        "cpu_ms_per_chunk": round(cpu * 1000 / chunks, 2),
+    }
+    if "compiler_cpu_s" in windows[0]:
+        values = [w["compiler_cpu_s"] for w in windows]
+        jit = None if None in values else sum(values)
+        result["compiler_cpu_s"] = None if jit is None else round(jit, 2)
+        result["compiler_cpu_pct"] = None if jit is None or not cpu else round(100 * jit / cpu, 2)
+    return result
+
+
+def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: int,
+                       radius: int, centers: list[int], snapshot: bool) -> dict:
+    """Both engines use the same command, save, measure and verification boundaries."""
+    ready = re.compile(r"Done \(" if pillow else r"Done \(|Listening on|Server ready|ready for")
+    done = re.compile((r"\[PillowMC\] " if pillow else "") + r"Pregen \S+ done:\s*(\d+)\s+chunks")
+    saved = re.compile(r"\bSaved the game\s*$")
+    failure = re.compile(r"/(?:ERROR|SEVERE)\]|Saving failed|Unknown command|Unknown or incomplete command"
+                         r"|\[PillowMC\] Pregen .* (?:failed|error:)")
+    tail = deque(maxlen=40)
+    windows = []
+
+    proc = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def expect(pattern):
+        for line in proc.stdout:
+            tail.append(line.rstrip())
+            if failure.search(line):
+                raise RuntimeError("Pregen failed:\n" + "\n".join(tail))
+            match = pattern.search(line)
+            if match:
+                return match
+        raise RuntimeError(f"Server exited waiting for {pattern.pattern}:\n" + "\n".join(tail))
+
+    def generate(center, blocks):
+        command = (f"pillow pregen {center} {center} {blocks}" if pillow else
+                   f"pregen center {center} {center}\npregen radius {blocks}\npregen start")
+        print(command, file=proc.stdin, flush=True)
+        match = expect(done)
+        print("save-all flush", file=proc.stdin, flush=True)
+        expect(saved)
+        return int(match.group(1))
+
+    shutdown_error = None
+    try:
+        expect(ready)
+        if warmup:
+            generate(0, warmup)
+        for center in centers:
+            jit_before = compiler_ticks(proc.pid) if pillow else {}
+            cpu_before = read_proc_cpu_sec(proc.pid)
+            start = time.monotonic()
+            chunks = generate(center, radius)
+            wall = time.monotonic() - start
+            cpu_after = read_proc_cpu_sec(proc.pid)
+            window = {"chunks": chunks, "wall_s": wall, "bench_cpu_s": cpu_after - cpu_before}
+            if pillow:
+                jit_after = compiler_ticks(proc.pid)
+                common = jit_before.keys() & jit_after.keys()
+                ticks = sum(max(0, jit_after[t] - jit_before[t]) for t in common)
+                window["compiler_cpu_s"] = ticks / CLK_TCK if common else None
+            if snapshot:
+                snapshot_regions(workdir, radius, center)
+            verify_pregen(workdir, radius, chunks, pillow, snapshot, center)
+            windows.append(window)
+            if len(centers) > 1:
+                print(f"Verified window {len(windows)}/{len(centers)} at {center},{center}: "
+                      f"{chunks} FULL, {chunks / wall:.2f} chunks/s", flush=True)
+    finally:
+        try:
+            print("stop", file=proc.stdin, flush=True)
+        except BrokenPipeError:
+            pass
+        for line in proc.stdout:
+            tail.append(line.rstrip())
+            if failure.search(line):
+                shutdown_error = line.strip()
+        exit_code, total_cpu, peak_rss = wait_child_rusage(proc)
+        proc.returncode = exit_code
+        proc.stdout.close()
+        proc.stdin.close()
+    if exit_code or shutdown_error:
+        raise RuntimeError(f"Server shutdown failed (rc={exit_code}, error={shutdown_error}):\n" + "\n".join(tail))
+
+    # Preserve the original single-area result for existing consumers.
+    result = summarize_windows(windows[:1])
+    result.update(total_cpu_s=round(total_cpu, 2), peak_rss_mb=round(peak_rss, 1))
+    if len(windows) > 1:
+        result["windows"] = [dict(center=[c, c], **summarize_windows([w])) for c, w in zip(centers, windows)]
+        result["sustained"] = summarize_windows(windows[1:])
+    return result
+
+
 def run_calcite(threads: int, warmup_blk: int, measured_blk: int, seed: str,
                 workdir: str | None = None, calcite_dir: str = "/opt/calcite",
-                snapshot: bool = False) -> dict:
+                snapshot: bool = False, *, centers: list[int]) -> dict:
     calcite_dir = os.path.abspath(calcite_dir)
     calcite_bin = find_calcite_bin(calcite_dir)
     workdir = new_pregen_dir(workdir, "/work/calcite_run")
@@ -204,87 +349,15 @@ chunk-workers={threads}
 """)
 
     stage_file = os.path.join(workdir, "stage-times.txt")
-    proc = subprocess.Popen(
-        [calcite_bin, "--stage-times", stage_file],
-        cwd=workdir,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-
-    ready_re = re.compile(r"Done \(|Listening on|Server ready|ready for")
-    done_re = re.compile(r"Pregen \S+ done:\s*(\d+)\s+chunks")
-
-    state = "boot"
-    measured_start = 0.0
-    measured_wall = 0.0
-    measured_chunks = 0
-    cpu_before = 0.0
-    cpu_after = 0.0
-    tail = []
-
-    assert proc.stdout is not None and proc.stdin is not None
-    snapshot_error = None
-    for line in proc.stdout:
-        line_s = line.rstrip("\r\n")
-        tail.append(line_s)
-        if len(tail) > 40:
-            tail.pop(0)
-
-        if state == "boot" and ready_re.search(line_s):
-            state = "warmup"
-            proc.stdin.write(f"pregen center 0 0\npregen radius {warmup_blk}\npregen start\n")
-            proc.stdin.flush()
-        elif state == "warmup" and done_re.search(line_s):
-            state = "measured"
-            cpu_before = read_proc_cpu_sec(proc.pid)
-            measured_start = time.monotonic()
-            proc.stdin.write(f"pregen center 1000000 1000000\npregen radius {measured_blk}\npregen start\n")
-            proc.stdin.flush()
-        elif state == "measured":
-            m = done_re.search(line_s)
-            if m:
-                measured_wall = time.monotonic() - measured_start
-                cpu_after = read_proc_cpu_sec(proc.pid)
-                measured_chunks = int(m.group(1))
-                state = "stopping"
-                if snapshot:
-                    try:
-                        snapshot_regions(workdir, measured_blk)
-                    except OSError as error:
-                        snapshot_error = error
-                proc.stdin.write("stop\n")
-                proc.stdin.flush()
-
-    exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
-    if snapshot_error:
-        raise snapshot_error
-    if exit_code != 0 or state != "stopping" or measured_chunks == 0:
-        raise RuntimeError(f"Calcite failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
-
+    result = run_pregen_process([calcite_bin, "--stage-times", stage_file], workdir, pillow=False,
+                                warmup=warmup_blk, radius=measured_blk, centers=centers, snapshot=snapshot)
     stage_times = ""
     if os.path.exists(stage_file):
         with open(stage_file) as sf:
             stage_times = sf.read().strip()
 
-    bench_cpu_s = max(0.0, cpu_after - cpu_before)
-    cps = measured_chunks / measured_wall
-    return {
-        "engine": "calcite-26.3-linux",
-        "mode": "pregen-disk",
-        "threads": threads,
-        "chunks": measured_chunks,
-        "wall_s": round(measured_wall, 3),
-        "cps": round(cps, 2),
-        "bench_cpu_s": round(bench_cpu_s, 2),
-        "parallelism": round(bench_cpu_s / measured_wall, 2) if measured_wall > 0 else 0,
-        "cpu_ms_per_chunk": round((bench_cpu_s * 1000.0) / measured_chunks, 2),
-        "total_cpu_s": round(total_cpu_sec, 2),
-        "peak_rss_mb": round(peak_rss_mb, 1),
-        "stage_times": stage_times,
-    }
+    return {"engine": "calcite-26.3-linux", "mode": "pregen-disk", "threads": threads,
+            **result, "stage_times": stage_times}
 
 
 def run_chunkbench(
@@ -492,6 +565,7 @@ def run_pillow_pregen(
     seed: str,
     workdir: str | None = None,
     snapshot: bool = False,
+    *, centers: list[int],
 ) -> dict:
     server_jar = os.path.abspath(server_jar)
     if not os.path.isfile(server_jar):
@@ -511,110 +585,9 @@ def run_pillow_pregen(
         cmd.append(f"-Dmax.bg.threads={threads}")
     cmd.extend(["-jar", server_jar, "--nogui"])
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=workdir,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-
-    ready_re = re.compile(r"Done \(")
-    done_re = re.compile(r"\[PillowMC\] Pregen \S+ done:\s*(\d+)\s+chunks")
-    state = "boot"
-    measured_start = 0.0
-    measured_wall = 0.0
-    measured_chunks = 0
-    cpu_before = 0.0
-    cpu_after = 0.0
-    tail = []
-    failed = False
-    jit_before = {}
-    jit_after = {}
-    snapshot_error = None
-
-    assert proc.stdout is not None and proc.stdin is not None
-    for line in proc.stdout:
-        line_s = line.rstrip("\r\n")
-        tail.append(line_s)
-        if len(tail) > 40:
-            tail.pop(0)
-
-        if not failed and ("/ERROR]" in line_s or "/SEVERE]" in line_s or
-                           re.search(r"\[PillowMC\] Pregen .* (failed|error:)", line_s)):
-            failed = True
-            if state != "stopping":
-                try:
-                    proc.stdin.write("stop\n")
-                    proc.stdin.flush()
-                except BrokenPipeError:
-                    pass  # wait_child_rusage still needs to reap the process.
-        if failed:
-            continue
-        if state == "boot" and ready_re.search(line_s):
-            if warmup_blk > 0:
-                state = "warmup"
-                proc.stdin.write(f"pillow pregen 0 0 {warmup_blk}\n")
-                proc.stdin.flush()
-            else:
-                state = "measured"
-                jit_before = compiler_ticks(proc.pid)
-                cpu_before = read_proc_cpu_sec(proc.pid)
-                measured_start = time.monotonic()
-                proc.stdin.write(f"pillow pregen 1000000 1000000 {measured_blk}\n")
-                proc.stdin.flush()
-        elif state == "warmup" and done_re.search(line_s):
-            state = "measured"
-            jit_before = compiler_ticks(proc.pid)
-            cpu_before = read_proc_cpu_sec(proc.pid)
-            measured_start = time.monotonic()
-            proc.stdin.write(f"pillow pregen 1000000 1000000 {measured_blk}\n")
-            proc.stdin.flush()
-        elif state == "measured":
-            m = done_re.search(line_s)
-            if m:
-                measured_wall = time.monotonic() - measured_start
-                cpu_after = read_proc_cpu_sec(proc.pid)
-                jit_after = compiler_ticks(proc.pid)
-                measured_chunks = int(m.group(1))
-                state = "stopping"
-                if snapshot:
-                    try:
-                        snapshot_regions(workdir, measured_blk)
-                    except OSError as error:
-                        snapshot_error = error
-                proc.stdin.write("stop\n")
-                proc.stdin.flush()
-
-    exit_code, total_cpu_sec, peak_rss_mb = wait_child_rusage(proc)
-    if snapshot_error:
-        raise snapshot_error
-    expected = (2 * (measured_blk // 16) + 1) ** 2
-    if failed or exit_code != 0 or state != "stopping" or measured_chunks != expected:
-        raise RuntimeError(f"PillowMC pregen failed (state={state}, rc={exit_code}):\n" + "\n".join(tail))
-
-    bench_cpu_s = max(0.0, cpu_after - cpu_before)
-    cps = measured_chunks / measured_wall
-    # Only count compiler threads visible in both snapshots. This is part of
-    # bench_cpu_s, and can undercount if a compiler thread starts or exits.
-    common = jit_before.keys() & jit_after.keys()
-    jit_ticks = sum(max(0, jit_after[tid] - jit_before[tid]) for tid in common)
-    return {
-        "engine": engine_name,
-        "mode": "pillow-pregen-disk",
-        "compiler_cpu_s": round(jit_ticks / CLK_TCK, 2) if common else None,
-        "threads": threads,
-        "chunks": measured_chunks,
-        "wall_s": round(measured_wall, 3),
-        "cps": round(cps, 2),
-        "bench_cpu_s": round(bench_cpu_s, 2),
-        "parallelism": round(bench_cpu_s / measured_wall, 2) if measured_wall > 0 else 0,
-        "cpu_ms_per_chunk": round((bench_cpu_s * 1000.0) / measured_chunks, 2),
-        "total_cpu_s": round(total_cpu_sec, 2),
-        "peak_rss_mb": round(peak_rss_mb, 1),
-    }
+    result = run_pregen_process(cmd, workdir, pillow=True, warmup=warmup_blk,
+                                radius=measured_blk, centers=centers, snapshot=snapshot)
+    return {"engine": engine_name, "mode": "pillow-pregen-disk", "threads": threads, **result}
 
 
 def main():
@@ -629,10 +602,21 @@ def main():
     ap.add_argument("--no-avx2", action="store_true")
     ap.add_argument("--seed", default=SEED)
     ap.add_argument("--pregen-dir", help="Fresh directory to create and retain for this pregen run")
-    ap.add_argument("--snapshot", action="store_true", help="Copy measured region files at command completion, before stop")
+    ap.add_argument("--windows", type=int, default=1, help="Fresh pregen areas measured in one server process")
+    ap.add_argument("--reverse-windows", action="store_true", help="Visit the same areas in reverse order")
+    ap.add_argument("--snapshot", action="store_true", help="Copy measured region files after each save flush, before stop")
     ap.add_argument("--pillow-jar", help="PillowMC jar for --target pillow-pregen")
     ap.add_argument("--calcite-dir", help="Unpacked Calcite distribution for --target calcite")
     args = ap.parse_args()
+    if args.target in ("calcite", "pillow-pregen"):
+        try:
+            centers = pregen_centers(args.radius_chunks * 16, args.windows, args.reverse_windows)
+        except ValueError as error:
+            ap.error(str(error))
+        if args.warmup_chunks < 0 or (args.warmup_chunks + args.radius_chunks) * 16 + 512 >= min(centers):
+            ap.error("Warmup must be nonnegative and separate from the measured areas")
+    elif args.windows != 1 or args.reverse_windows:
+        ap.error("Window options require a pregen target")
     if args.snapshot and args.pregen_dir is None:
         ap.error("--snapshot requires --pregen-dir")
     if args.pregen_dir is not None and args.target not in ("pillow-pregen", "calcite"):
@@ -646,7 +630,7 @@ def main():
 
     if args.target == "calcite":
         res = run_calcite(args.threads, args.warmup_chunks * 16, args.radius_chunks * 16, args.seed,
-                          args.pregen_dir, args.calcite_dir or "/opt/calcite", args.snapshot)
+                          args.pregen_dir, args.calcite_dir or "/opt/calcite", args.snapshot, centers=centers)
     elif args.target == "pillow-cb":
         res = run_chunkbench(
             "/opt/servers/spigot-pillow.jar",
@@ -670,6 +654,7 @@ def main():
             args.seed,
             args.pregen_dir,
             args.snapshot,
+            centers=centers,
         )
     elif args.target == "pillow-chunky":
         res = run_chunky(

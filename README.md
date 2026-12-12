@@ -4,6 +4,23 @@ PillowMC is a Java 25 performance fork of **Spigot 26.3**. Its goal is faster wo
 
 ## Current development build
 
+### First area and sustained generation on one CPU
+
+The [pregen runner](benchmarks/docker/README.md#first-area-and-sustained-generation) now times both servers through an explicit `save-all flush` acknowledgement. It checks every target before the next command. The [Ryzen 9 9900X results](benchmarks/results/sustained_ryzen_9900x.json) include the original single-area workload and two four-area passes on the same server builds. Each process used one logical CPU, a radius-32 warmup at spawn, and radius-32 measurements in a fresh world. Each PillowMC area has 4,225 targets and each Calcite area has 4,096.
+
+| Workload | PillowMC chunks/s | Calcite chunks/s | PillowMC below Calcite | PillowMC compiler share |
+| --- | ---: | ---: | ---: | ---: |
+| Original single area, median of three runs | 159.03 | 208.76 | 23.8% | 13.2% |
+| First area, both orders | 175.70 | 225.35 | 22.0% | 13.3% |
+| Sustained, areas 2–4 in both orders | 196.56 | 227.31 | 13.5% | 4.8% |
+| Last area alone, both orders | 203.23 | 224.36 | 9.4% | 2.5% |
+
+Each four-area pass kept one server running. The second pass reversed both the engine order and the areas. The first and last rows of the four-area experiment therefore measure the same two locations. The original single-area test always uses one of those locations. The combined rates divide total chunks by total elapsed time, including compilation and saving. Verification between commands is untimed. The final area is part of the sustained result. Two orders are enough to reveal sensitivity to terrain and warmup, but cannot establish a stable long-run rate.
+
+Across the six later areas, PillowMC used 5.03 CPU ms/chunk and Calcite used 4.36. HotSpot compiler threads accounted for about 0.24 ms/chunk, leaving roughly 0.42 ms/chunk of the difference in other work. Removing compilation would also change how quickly the generated code runs.
+
+In a separate PillowMC run, Java Flight Recorder collected 7,392 CPU samples from Java threads during areas 2 and 3. Region-file compression was the active call in 1,176 samples (15.9%), ore vein placement in 369 (5.0%) and aquifer substance selection in 260 (3.5%). These shares identify where PillowMC spends time. Estimating the gain from any change requires a separate comparison.
+
 ### World generation and block positions
 
 Sculk generation reuses three mutable positions inside each spread call. Each attempt checks the current blocks and reuses the support it just read. Accepted positions are immutable before chunk postprocessing and Bukkit events. Cancelling a placement still consumes that direction. Live spreading and external predicates keep their ordinary paths.
@@ -24,7 +41,7 @@ Stock Spigot and the fixed build matched on two terrain seeds, 81 freshly genera
 
 Unrestricted hybrid generation remains sensitive to scheduling. Two stock runs differed in block hashes for 41 of 81 chunks and lighting hashes for 29. Both servers agreed when replaying the same order, although a replay can differ from the original bulk run.
 
-### Single CPU on the dedicated server
+### Earlier command-completion timings on the dedicated server
 
 The [runs, hashes and verification results](benchmarks/results/positions_ryzen_9900x.json) use a Ryzen 9 9900X, native Linux and NVMe storage. CPU affinity restricted the entire process tree to one logical CPU. Each process warmed up at radius 32 and generated a fresh radius-32 target. Java 25 used a 3 GiB heap, compact object headers and the Vector API. The [earlier local runs](benchmarks/results/positions_local_i5_12600k.json) shared the machine with other workloads and are excluded.
 

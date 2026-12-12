@@ -4,7 +4,8 @@ param(
     [string]$PluginJar = "$PSScriptRoot\..\plugin\target\chunk-bench-plugin-1.0.0.jar",
     [int]$Passes = 3,
     [int]$AllThreads = 0,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [ValidateRange(1, 2147483647)][int]$PinnedWindows = 1
 )
 
 $ErrorActionPreference = "Stop"
@@ -79,6 +80,9 @@ function Invoke-Bench {
     $obj | Add-Member -NotePropertyName "pass" -NotePropertyValue $Pass
     $obj | Add-Member -NotePropertyName "cpuset" -NotePropertyValue $CpuSet
     Write-Host ("    -> {0} c/s | wall={1}s | cpu={2}s ({3}x, {4} ms/ch) | rss={5} MB" -f $obj.cps, $obj.wall_s, $obj.bench_cpu_s, $obj.parallelism, $obj.cpu_ms_per_chunk, $obj.peak_rss_mb)
+    if ($obj.sustained) {
+        Write-Host ("    -> sustained {0} c/s | {1} ms/ch across {2} further areas" -f $obj.sustained.cps, $obj.sustained.cpu_ms_per_chunk, ($obj.windows.Count - 1))
+    }
     $script:allResults += $obj
     $script:allResults | ConvertTo-Json -Depth 6 | Set-Content -Path $outFile -Encoding UTF8
     Start-Sleep -Seconds 5
@@ -94,8 +98,13 @@ Invoke-Bench -Group "allT_stock_cb" -Pass 1 -CpuSet $allCpuSet -MemLimit "12g" -
 
 # 2. Strict 1-Core Pinned (cpuset=0, r=32 chunks / 512 blocks)
 for ($p = 1; $p -le $Passes; $p++) {
-    Invoke-Bench -Group "1T_pin_calcite"       -Pass $p -CpuSet "0" -MemLimit "8g" -TmpfsSize "2g" -ArgsList @("--target", "calcite",       "--threads", "1", "--radius-chunks", "32", "--warmup-chunks", "16")
-    Invoke-Bench -Group "1T_pin_pillow_pregen" -Pass $p -CpuSet "0" -MemLimit "8g" -TmpfsSize "2g" -ArgsList @("--target", "pillow-pregen", "--threads", "1", "--radius-chunks", "32", "--warmup-chunks", "16", "--heap-gb", "4")
+    $pregen = @("--threads", "1", "--radius-chunks", "32", "--warmup-chunks", "16")
+    if ($PinnedWindows -gt 1) {
+        $pregen += @("--windows", "$PinnedWindows")
+        if ($p % 2 -eq 0) { $pregen += "--reverse-windows" }
+    }
+    Invoke-Bench -Group "1T_pin_calcite"       -Pass $p -CpuSet "0" -MemLimit "8g" -TmpfsSize "2g" -ArgsList ($pregen + @("--target", "calcite"))
+    Invoke-Bench -Group "1T_pin_pillow_pregen" -Pass $p -CpuSet "0" -MemLimit "8g" -TmpfsSize "2g" -ArgsList ($pregen + @("--target", "pillow-pregen", "--heap-gb", "4"))
     Invoke-Bench -Group "1T_pin_pillow_cb"     -Pass $p -CpuSet "0" -MemLimit "8g" -TmpfsSize "1g" -ArgsList @("--target", "pillow-cb",     "--threads", "1", "--radius-chunks", "32", "--warmup-chunks", "16", "--heap-gb", "4")
 }
 Invoke-Bench -Group "1T_pin_stock_cb" -Pass 1 -CpuSet "0" -MemLimit "8g" -TmpfsSize "1g" -ArgsList @("--target", "stock-cb", "--threads", "1", "--radius-chunks", "32", "--warmup-chunks", "16", "--heap-gb", "4")

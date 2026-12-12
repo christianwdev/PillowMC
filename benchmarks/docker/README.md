@@ -25,7 +25,7 @@ docker @limits pillowmc-bench:26.3 --target calcite --threads 16 --radius-chunks
 docker @limits pillowmc-bench:26.3 --target pillow-pregen --threads 0 --radius-chunks 64 --warmup-chunks 32 --heap-gb 3
 ```
 
-These settings use 16 logical CPUs. The harness times each command through the engine's completion message. At radius 64, Calcite reports 16,384 chunks and PillowMC reports 16,641 because their edge conventions differ. Compare chunks per second and process CPU per chunk. A tmpfs run includes serialization and filesystem writes in memory. It does not measure persistent storage latency.
+These settings use 16 logical CPUs. For both built-in pregenerators the harness flushes the warmup before timing. The timed command includes `save-all flush` through its acknowledgement. The runner then checks every target for a readable zlib record, FULL status and matching coordinates before issuing another command or stopping. A failed check rejects the run. At radius 64, Calcite reports 16,384 chunks and PillowMC reports 16,641 because their edge conventions differ. Compare chunks per second and process CPU per chunk. A tmpfs run includes serialization and filesystem writes in memory. It does not measure persistent storage latency.
 
 ### Pin the entire server to one logical CPU
 
@@ -60,9 +60,36 @@ java -Xmx512M -cp "$bundle/versions/*:$bundle/libraries/*" scripts/tools/VerifyP
   "$root/pillow/at-completion" 62468 62468 62532 62532
 ```
 
-The native example uses the repository's filesystem. Keep results separate from Docker tmpfs measurements. Timing ends at each server's completion message. The optional `--snapshot` copies the measured overworld region files to `at-completion` after the timer stops and before sending `stop`. The files are copied sequentially, so an outstanding write can still land during the copy. This checks file visibility without testing power-loss durability.
+The native example uses the repository's filesystem. Keep results separate from Docker tmpfs measurements. The optional `--snapshot` copies the measured overworld region files to `at-completion` after the save acknowledgement and before verification. The files are copied sequentially, so an outstanding write can still land during the copy. This checks file visibility without testing power-loss durability.
 
 The verifier above reads that copy and expects all 4,225 PillowMC targets at radius 32 to be FULL with valid coordinates and section palettes. Reading the live world after exit can conceal an early completion message. The bounds are inclusive chunk coordinates for the default measured center at block (1,000,000, 1,000,000). Calcite uses a different upper edge and its own encoding.
+
+### First area and sustained generation
+
+The default `--windows 1` keeps the original single-area workload. For `calcite` and `pillow-pregen`, `--windows 4` measures four fresh areas in one process after a single warmup. The first area starts at block (1,000,000, 1,000,000). At radius 32, both coordinates increase by 4,096 blocks per area. The spacing grows for larger radii so areas never share region files. Each area has its own timer, flush and disk check. Verification between areas is outside the timers, so the JVM can do background work during those gaps.
+
+To separate terrain differences from JVM warmup, repeat with `--reverse-windows` in a fresh world. This swaps which areas are measured first and last. The following native Linux example also reverses the engine order. Use the `cpu`, `root` and `workload` variables from the example above.
+
+```bash
+for order in forward reverse; do
+  options=(--windows 4 --snapshot)
+  engines=(calcite pillow-pregen)
+  if [[ $order == reverse ]]; then
+    options+=(--reverse-windows)
+    engines=(pillow-pregen calcite)
+  fi
+  for engine in "${engines[@]}"; do
+    build=(--calcite-dir benchmarks/calcite)
+    if [[ $engine == pillow-pregen ]]; then build=(--pillow-jar benchmarks/pillow-flush.jar); fi
+    taskset -c "$cpu" python3 benchmarks/docker/run.py "${workload[@]}" "${options[@]}" \
+      --target "$engine" "${build[@]}" --pregen-dir "$root/$order-$engine" || exit 1
+  done
+done
+```
+
+The top-level throughput, elapsed time, measured CPU and compiler fields in `BENCH_JSON` describe the **first area**. With multiple areas, `windows` lists every result in execution order with its center. `sustained` combines the second and subsequent areas by dividing total chunks by total timed seconds. It excludes the first area by definition and does not assume that JIT compilation has stopped. `compiler_cpu_pct` estimates the compiler share of measured CPU and is null if compiler samples are missing. Peak RSS, total process CPU and Calcite's stage report cover the process as a whole.
+
+For the Docker suite, `-PinnedWindows 4 -Passes 2` enables this tracking on the two pinned pregen targets, reversing the areas on even passes. The suite retains its radius-16 pinned warmup. The native example uses radius 32. Allow space for all generated regions. Run the Linux harness checks with `python3 -B -m unittest discover -s benchmarks/docker`.
 
 ## Benchmarking Notes & Accuracy Best Practices
 
