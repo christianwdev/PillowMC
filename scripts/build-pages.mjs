@@ -1,6 +1,8 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { compressionSeries, memorySeries, packetSeries } from './site-results.mjs';
+import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
 const world = JSON.parse(read('benchmarks/results/comparison_ryzen_9900x.json'));
@@ -13,6 +15,10 @@ function positive(value) {
 
 // Export just the plotted values. The full per-run records are linked on GitHub.
 const data = { world: {}, hopper: {}, control: {}, spikes: {} };
+data.memory = memorySeries(JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json')));
+const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
+data.packets = packetSeries(packets);
+data.compression = compressionSeries(JSON.parse(read('benchmarks/results/compression_ryzen_9900x.json')), packets);
 for (const cpu of ['one', 'many']) {
   data.world[cpu] = {};
   for (const phase of ['first', 'sustained', 'all']) {
@@ -39,6 +45,7 @@ for (const engine of ['pillow', 'calcite']) {
 }
 
 cpSync('site', '_site', { recursive: true });
+posters(data);
 for (const poster of ['world-generation', 'hoppers']) {
   const file = 'pillowmc-' + poster + '.png';
   cpSync('benchmarks/art/' + file, '_site/' + file);

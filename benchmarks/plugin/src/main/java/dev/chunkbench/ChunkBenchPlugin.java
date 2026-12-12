@@ -94,8 +94,27 @@ public class ChunkBenchPlugin extends JavaPlugin {
             return;
         }
         getLogger().info("[ChunkBench] Scheduled mode=" + mode);
-        // Wait 20 ticks after startup so world init settles cleanly
-        Bukkit.getScheduler().runTaskLater(this, () -> runMode(mode), 20L);
+        // Saved spawn chunks may receive random or scheduled ticks before the
+        // benchmark starts. Freeze both readers at POSTWORLD for reload checks.
+        if (Boolean.getBoolean("bench.frozenReload")) {
+            if (!mode.equals("wg-parity-exact") && !mode.equals("third-party-gen"))
+                throw new IllegalArgumentException("Frozen reload requires a parity mode");
+            var world = Bukkit.getWorlds().getFirst();
+            var manager = ((CraftWorld) world).getHandle().getServer().tickRateManager();
+            manager.setFrozen(true);
+            long start = world.getGameTime();
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (!manager.isFrozen() || world.getGameTime() != start) {
+                    getLogger().severe("World advanced during frozen reload");
+                    Bukkit.shutdown();
+                    return;
+                }
+                getLogger().info("FROZEN_RELOAD_OK time=" + start);
+                runMode(mode);
+            }, 20L);
+        } else {
+            Bukkit.getScheduler().runTaskLater(this, () -> runMode(mode), 20L);
+        }
     }
 
     private void runMode(String mode) {
@@ -668,6 +687,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
         generateSequentially(chunkSource, centerX, centerZ, radius + halo);
 
         try {
+            if (Boolean.getBoolean("bench.frozenReload")) awaitRegionLight(level, centerX, centerZ, radius);
             ParityResult result = verifyRegionParity(level, chunkSource, centerX, centerZ, radius, Path.of(outFile));
             getLogger().info("[ChunkBench] WG-PARITY-EXACT verified " + result.chunks + " chunks (" + result.blocks + " blocks) | "
                     + "BLOCKS=" + result.blocksSha + " BIOMES=" + result.biomesSha
@@ -1686,6 +1706,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
             if (w == null) {
                 throw new IllegalStateException("WorldCreator returned null for generator: " + genPlugin);
             }
+            if (w.getSeed() != seed) throw new IllegalStateException("Wrong world seed for " + genPlugin);
             if (w.getGenerator() == null) {
                 throw new IllegalStateException("World created with null ChunkGenerator for plugin: " + genPlugin);
             }
@@ -1699,10 +1720,14 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
             int side = 2 * radius + 1;
             int totalChunks = side * side;
+            // Keep ordered diagnostics outside the spawn neighborhood.
+            boolean ordered = Boolean.getBoolean("bench.orderedFeatures");
+            int center = ordered ? 512 : 0;
             long t0 = System.nanoTime();
             long cpu0 = totalCpuNanos();
+            if (ordered) generateSequentially(chunkSource, center, center, radius);
             CompletableFuture<?> loadFuture = chunkSource.addTicketAndLoadWithRadius(
-                    TicketType.FORCED, new ChunkPos(0, 0), radius);
+                    TicketType.FORCED, new ChunkPos(center, center), radius);
 
             loadFuture.whenComplete((v, ex) -> Bukkit.getScheduler().runTask(this, () -> {
                 if (ex != null) {
@@ -1720,8 +1745,11 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
                 try {
                     Path detailOut = Path.of(outFile + ".detail.txt");
-                    ParityResult pr = verifyRegionParity(level, chunkSource, 0, 0, radius, detailOut);
+                    if (Boolean.getBoolean("bench.frozenReload")) awaitRegionLight(level, center, center, radius);
+                    ParityResult pr = verifyRegionParity(level, chunkSource, center, center, radius, detailOut);
                     String summary = "PLUGIN=" + genPlugin + "\n"
+                            + "CENTER=" + center + "\n"
+                            + "ORDERED=" + ordered + "\n"
                             + "GENERATOR=" + genClass + "\n"
                             + "CHUNKS=" + pr.chunks() + "\n"
                             + "BLOCKS_COUNT=" + pr.blocks() + "\n"
@@ -1796,6 +1824,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                                 TicketType.FORCED, new ChunkPos(0, 0), 4);
                         loadParity.whenComplete((v, ex) -> Bukkit.getScheduler().runTask(this, () -> {
                             try {
+                                if (ex != null) throw new IllegalStateException("Chunky verification load failed", ex);
                                 ParityResult pr = verifyRegionParity(level, chunkSource, 0, 0, 4, Path.of(outFile + ".detail.txt"));
                                 String summary = "PLUGIN=Chunky\n"
                                         + "CHUNKY_RADIUS_BLOCKS=" + radiusBlocks + "\n"

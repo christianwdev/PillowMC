@@ -11,6 +11,10 @@ const tests = {
   FeaturePlacement: /10000 modifier chains passed/,
   SculkSpread: /10000 sculk cases passed/,
   LightNotifications: /Verified 4096 local positions/,
+  LightPackets: /Verified 1024 filtered light packets and 2000 concurrent snapshots, 256 void reload orders/,
+  VarInts: /Verified 827800 VarInts across five buffer types and 15 partial writes/,
+  SurfaceRules: /Verified 672000 surface gradient decisions with two random factories/,
+  PacketCompression: /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
   FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
   ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
@@ -35,6 +39,13 @@ export function units(add) {
     add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
   }
   add('parity', 'StockMobAi', cwd => verify(cwd, 'MobAi', tests.MobAi, [], [], [classes, classpath('stock')].join(delimiter)));
+  add('parity', 'StockLightPackets', cwd => verify(cwd, 'LightPackets', tests.LightPackets, [], [], [classes, classpath('stock')].join(delimiter)));
+  add('parity', 'StockVarInts', cwd => verify(cwd, 'VarInts', tests.VarInts, [], [], [classes, classpath('stock')].join(delimiter)));
+  add('parity', 'StockPacketCompression', cwd => verify(cwd, 'PacketCompression', tests.PacketCompression, [], ['-Dpillow.test.stock=true'], [classes, classpath('stock')].join(delimiter)));
   add('unit', 'VectorKernels', cwd => verify(cwd, 'TerrainKernels', tests.TerrainKernels, [], [vector, '-Dpillow.test.expectVector=true']));
   add('native', 'NativeWrites', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=true/, ['native'], nativeArgs));
+  add('unit', 'PacketFallback', cwd => verify(cwd, 'PacketCompression', tests.PacketCompression,
+    [], ['-Dpillowmc.nativePackets=true']));
+  add('native', 'NativePackets', cwd => verify(cwd, 'PacketCompression', /1200 compression cases, limit and pipeline removal, exact=false/,
+    [], [...nativeArgs, '-Dpillowmc.nativePackets=true', '-Dpillow.test.nativePackets=true']));
 }

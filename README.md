@@ -73,7 +73,17 @@ Use the server console or a player account with `pillowmc.pregen`. Coordinates a
 
 Omit the world name to use the first loaded world. Only one job can run at a time. Cancelling releases the job's temporary tickets and preserves existing forced chunks. It leaves generated terrain in place.
 
+## Chunk packet encoding
+
+On one logical CPU, PillowMC encoded **153,911 packets/s** in a saved-world test. The previous build encoded 114,733 and stock Spigot encoded 104,444. Each result is the median of three JVM starts on the same Ryzen 9 9900X. The test covers chunk and lighting data before network compression and delivery.
+
+In a separate compression test, the default encoder reduced Java heap allocation from **34,129 to 65 bytes per packet** with identical output and similar throughput. Optional libdeflate compressed **6,572 packets/s** against 1,921 for the default encoder and produced 0.52% more bytes. These are isolated measurements on the same 225 captured packets.
+
+[Encoding measurements](benchmarks/packets/README.md) · [Compression and configuration](benchmarks/packets/README.md#packet-compression) · [Interactive charts](https://christianwdev.github.io/PillowMC/#packets)
+
 ## Compatibility
+
+The [real plugin suite](benchmarks/plugins/README.md) exercises ten pinned releases. Seven plugins passed operation, restart and cross-server read checks. VoidGen matched on fresh generation, but skylight and packet hashes varied on reload. TerraformGenerator and Chunky varied between repeated stock generation runs and across builds. These differences remain visible in the comparison reports.
 
 After building, run `node scripts/test.mjs` with Node.js 22 and JDK 25. The [regression suite](docs/development.md#run-the-regression-suite) checks chunk delivery during high-speed flight, generation, lighting, storage, mob AI, hoppers and plugin callbacks. It compares both servers on identical saved worlds and records logs and hashes for each run.
 

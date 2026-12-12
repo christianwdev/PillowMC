@@ -1,11 +1,11 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
-index 4d1ff11..0098f51 100644
+index 4d1ff11..af14712 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
 @@ -46,18 +46,38 @@ public class LevelLightEngine implements LightEventListener {
          return this.skyEngine != null && this.skyEngine.hasLightWork() ? true : this.blockEngine != null && this.blockEngine.hasLightWork();
      }
- 
+
 +    private static final boolean PARALLEL_LIGHT_LAYERS = net.minecraft.util.Util.maxAllowedExecutorThreads() >= 4;
 +
      @Override
@@ -31,7 +31,7 @@ index 4d1ff11..0098f51 100644
 +            this.skyEngine.swapSectionMapOnly();
 +            return blockOps + skyOps;
 +        }
- 
+
 -        if (this.blockEngine != null) {
 +        int i = 0;
 +        if (hasBlock) {
@@ -45,8 +45,25 @@ index 4d1ff11..0098f51 100644
 -
          return i;
      }
- 
-@@ -169,4 +189,50 @@ public class LevelLightEngine implements LightEventListener {
+
+@@ -101,6 +121,16 @@ public class LevelLightEngine implements LightEventListener {
+         return (LayerLightEventListener) (layer == LightLayer.BLOCK ? (this.blockEngine == null ? LayerLightEventListener.DummyLightLayerEventListener.INSTANCE : this.blockEngine) : (this.skyEngine == null ? LayerLightEventListener.DummyLightLayerEventListener.INSTANCE : this.skyEngine));
+     }
+
++    public static void readPacketColumn(LayerLightEventListener listener, ChunkPos pos, int minY, DataLayer[] layers) {
++        if (listener instanceof BlockLightEngine || listener instanceof SkyLightEngine) {
++            ((LightEngine<?, ?>) listener).storage.readPacketColumn(pos.x(), pos.z(), minY, layers);
++        } else {
++            for (int i = 0; i < layers.length; i++) {
++                layers[i] = listener.getDataLayerData(SectionPos.of(pos, minY + i));
++            }
++        }
++    }
++
+     public String getDebugData(LightLayer layer, SectionPos pos) {
+         if (layer == LightLayer.BLOCK) {
+             if (this.blockEngine != null) {
+@@ -169,4 +199,50 @@ public class LevelLightEngine implements LightEventListener {
      public int getMaxLightSection() {
          return this.getMinLightSection() + this.getLightSectionCount();
      }

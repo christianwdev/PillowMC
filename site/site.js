@@ -41,6 +41,35 @@ function updateWorld() {
     (cpu === 'one' ? '32' : '64') + '-chunk radius · Save flush included';
 }
 
+function updateMemory() {
+  const phase = selected('memory');
+  chart('memory-chart', results.memory[phase], {
+    calcite: 'Calcite', pillow: 'PillowMC', vanilla: 'Vanilla', spigot: 'Stock Spigot', paper: 'Paper'
+  }, 2);
+  const stage = {idle: 'Idle after startup', 256: '256 targets', 1024: '1,024 targets', released: 'After release'};
+  byId('memory-note').textContent = stage[phase] + ' · Median of three starts · Minecraft 26.3 · No forced GC';
+}
+
+function updatePackets() {
+  const cpus = selected('packets');
+  chart('packet-chart', results.packets[cpus], {
+    pillow: 'PillowMC', baseline: 'PillowMC 4f5e6d8', stock: 'Stock Spigot'
+  }, 0);
+  byId('packet-note').textContent = cpus + (cpus === '1' ? ' logical CPU' : ' logical CPUs') +
+    ' · Median of three starts · 540,000 packets per run · Minecraft 26.3';
+}
+
+function updateCompression() {
+  const metric = selected('compression');
+  const units = {rate:'Packets per second', heap:'Heap bytes per packet', bytes:'Compressed bytes per packet'};
+  const hint = document.createElement('span');
+  hint.textContent = metric === 'rate' ? '↑ Higher is better' : '↓ Lower is better';
+  byId('compression-metric').replaceChildren(units[metric], hint);
+  chart('compression-chart', results.compression[metric], {
+    pillow:'PillowMC default', native:'PillowMC + libdeflate', stock:'Stock Spigot'
+  }, metric === 'rate' ? 0 : 1);
+}
+
 function updateHoppers() {
   const count = Number(selected('count'));
   const labels = { pillow: 'PillowMC 26.3', calcite: 'Calcite 26.4' };
@@ -69,6 +98,9 @@ for (const group of document.querySelectorAll('.segments')) {
     button.onclick = () => {
       for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
       if (button.dataset.count) updateHoppers();
+      else if (button.dataset.memory) updateMemory();
+      else if (button.dataset.packets) updatePackets();
+      else if (button.dataset.compression) updateCompression();
       else updateWorld();
     };
   }
@@ -76,6 +108,9 @@ for (const group of document.querySelectorAll('.segments')) {
 byId('baselines').onchange = updateHoppers;
 updateWorld();
 updateHoppers();
+updateMemory();
+updatePackets();
+updateCompression();
 
 function duration(seconds) {
   if (seconds < 1) return '< 1s';

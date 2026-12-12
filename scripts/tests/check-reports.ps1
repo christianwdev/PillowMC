@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $path = Join-Path $Directory 'fixture.txt'
 function Test-InvalidReport([string[]]$Lines, [string]$Reason) {
     Set-Content -LiteralPath $path -Value $Lines
-    try { Assert-Report 'wg-parity-exact' $path 1 }
+    try { Assert-Report 'wg-parity-exact' $path 1 -Center 0 }
     catch {
         if ($_.Exception.Message -notmatch $Reason) { throw }
         Write-Host "Rejected malformed report ($Reason)"
@@ -23,10 +23,11 @@ $fields = @(foreach ($name in 'BLOCKS','BIOMES','HEIGHTMAPS','LIGHT','BLOCKENTIT
 })
 $valid = $rows + $fields
 Set-Content -LiteralPath $path -Value $valid
-Assert-Report 'wg-parity-exact' $path 1
+Assert-Report 'wg-parity-exact' $path 1 -Center 0
 Test-InvalidReport ($valid -notmatch '^PACKETS=') 'single PACKETS'
 Test-InvalidReport ($valid + "LIGHT=$digest") 'single LIGHT'
 Test-InvalidReport ($valid -replace '^MASTER=.*','MASTER=invalid') 'single MASTER'
 Test-InvalidReport ($rows[1..8] + $fields) '9 distinct chunk'
 Test-InvalidReport ($rows[1..8] + $rows[1] + $fields) '9 distinct chunk'
-Write-Host 'Verified complete input and rejected five corrupt reports'
+Test-InvalidReport ($valid -replace '^-1,-1=', '2,2=') 'outside expected square'
+Write-Host 'Verified complete input and rejected six corrupt reports'

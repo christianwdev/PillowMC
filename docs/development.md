@@ -35,12 +35,12 @@ Use Node.js 22, JDK 25 and PowerShell on Windows. Build a clean stock and patche
 
 ```powershell
 node scripts/test.mjs --audit
-node --test scripts/tests/harness.test.mjs
+node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs
 node scripts/test.mjs --list
 node scripts/test.mjs
 ```
 
-The audit and runner tests work on a clean checkout. For a focused run, supply group or case names. For example, `node scripts/test.mjs FlightTickets ChunkSender flight` exercises the ticket race, sender and all three client routes. Rebuild after changing any server source or patch. The runner uses the built JARs on disk.
+The audit and runner tests work on a clean checkout. For a focused run, supply group or case names. For example, `node scripts/test.mjs FlightTickets ChunkSender flight` exercises the ticket race, sender and four client routes. Rebuild after changing any server source or patch. The runner uses the built JARs on disk.
 
 | Group | Checks |
 | --- | --- |
@@ -48,11 +48,19 @@ The audit and runner tests work on a clean checkout. For a focused run, supply g
 | `server` | 17 reverse-order chunk saves during Bukkit edits, sender ordering and quotas over 500 batches, light propagation across chunk borders, inventory events, hopper batching, region attributes, cancellation with work in flight, existing forced chunks and 49 saved chunks across four regions before and after shutdown |
 | `flight` | A protocol 777 client teleports, crosses negative coordinates, reverses and stops. It checks each chunk arrival, unload and batch, then requires three complete view samples. Each route also invokes a late readiness callback after delivery and rejects a requeued chunk. The normal route uses 1× speed at distance 10. At 20× the slow client requests two chunks per batch at distance 8 and the fast client requests 24 at distance 32. |
 | `parity` | Stock AI and hopper controls, 80 path queries, collisions, entity queries, redstone, fluids, packets, two copies of the same save reopened on different servers, and all three world-generation suites below |
-| `native` | Native zlib round trips and adaptive compression of actual saved chunks. Set `PILLOW_LIBDEFLATE` to a 64-bit library path. Without it the default run reports skips and an explicit native run fails. |
+| `native` | Native memory bounds, zlib round trips, adaptive compression of saved chunks, packet compression and a fifth flight route. Set `PILLOW_LIBDEFLATE` to a 64-bit library path. Without it the default run reports skips and an explicit native run fails. |
+
+The compressed flight routes negotiate a 256-byte threshold and fly at 20×. The client verifies framing, inflated size and complete consumption of each zlib stream. Run `node scripts/test.mjs PacketCompression StockPacketCompression PacketFallback CompressedFlight native` to cover Java, missing-library fallback and native compression together. Light packet tests also replay all 256 combinations of early and late column activation around a single nonempty section.
 
 Override the default builds with `PILLOW_JAR` and `SPIGOT_JAR`. Java discovery tries `PILLOW_TEST_JDK`, a local JDK in `.tools/jdk25`, then `JAVA_HOME`. The [CI workflow](../.github/workflows/regression.yml) builds both servers and a pinned libdeflate revision on pull requests and pushes to main.
 
 Each run writes `.tools/tests/run-*/report.json` with the JAR digests, test plan, outcomes, durations and errors. Look inside a case directory for commands, server logs, parity files or `flight.jsonl`. Missing chunks during movement can reflect queued work. An in-view unload, stale delivery, duplicate, unexpected correction or incomplete view after settling fails the route. The client observes server traffic and cannot detect a rendering-only glitch. Successful cases discard temporary worlds and extracted libraries by default. Set `PILLOW_KEEP_TEST_DATA=1` to retain them.
+
+### Recorded checks for the packet build
+
+The [dedicated-machine report](../benchmarks/results/regressions_ryzen_9900x.json) includes build digests, outcomes and final views. All 45 cases plus compilation passed, with zero skips. The 32-chunk view settled with 3,725 chunks. Each compressed route settled with 473. All five routes ended with zero missing and zero extra chunks. The extended run repeated lighting and compression after adding the controlled void and native bounds cases. Source coverage is an inventory, without a guarantee that every execution path was exercised.
+
+Separately, on Windows the pinned Lithium pack ran 41 tests three times per server. PillowMC passed all 38 cases that passed consistently on stock. In total PillowMC passed 119/123 and stock passed 118/123. Both failed all three lava push speed attempts and timed out on one llama pathfinding attempt. Stock timed out once on the villager hide test. Both logged nine invalid block attachment positions. These are compatibility observations, with no performance inference.
 
 ### Adding a regression
 
@@ -86,6 +94,8 @@ For hybrid generation, the driver repeats stock when the first hashes differ. It
 
 ## External compatibility checks
 
+The [pinned plugin suite](../benchmarks/plugins/README.md) downloads ten verified releases, exercises seven plugins across a restart and records paired generation tests. Use it when changing server lifecycle, registry, plugin, lighting or persistence code. Run the [packet benchmark](../benchmarks/packets/README.md) separately from profiling. The regression suite also checks light snapshots under concurrent publication, VarInt byte boundaries, section buffer ownership and vertical material thresholds.
+
 These optional Windows checks use the same JDK and ChunkBench build as the paired driver. Use empty workspaces to keep old output from satisfying a new run. The Lithium driver fetches a pinned test pack with Git. For the plugin driver, put one JAR each for VoidGen 2.4.0, TerraformGenerator 28.1.2 and Chunky **Bukkit** 1.5.66 in the plugin directory. The Paper distribution of Chunky cannot load on stock Spigot.
 
 ```powershell
@@ -107,6 +117,8 @@ Run these standard-library tests on Linux. They exercise workload and measuremen
 ```bash
 python3 -m unittest discover -s benchmarks/docker -v
 python3 -m unittest discover -s benchmarks/memory -v
+python3 -m unittest discover -s benchmarks/plugins -v
+python3 -m unittest discover -s benchmarks/packets -v
 ```
 
 ## Other workloads

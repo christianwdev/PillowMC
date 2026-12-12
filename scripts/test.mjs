@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { candidate, compile, dir, hash, native, parity, prune, scratch, setup, stock } from './tests/harness.mjs';
+import { candidate, compile, dir, hash, native, nativeArgs, parity, prune, scratch, setup, stock } from './tests/harness.mjs';
 import { audit } from './tests/coverage.mjs';
 import { units } from './tests/unit.mjs';
 import { integration } from './tests/integration.mjs';
@@ -17,6 +17,8 @@ integration(add);
 add('flight', 'NormalFlight', cwd => flight(cwd, 10, 0.75, 8, 1));
 add('flight', 'SlowClient', cwd => flight(cwd, 8, 4, 2));
 add('flight', 'FastFlight', cwd => flight(cwd, 32, 14, 24));
+add('flight', 'CompressedFlight', cwd => flight(cwd, 10, 14, 12, 20, 256));
+add('native', 'NativeFlight', cwd => flight(cwd, 10, 14, 12, 20, 256, [...nativeArgs, '-Dpillowmc.nativePackets=true']));
 for (const suite of ['terrain','lighting','plugins']) add('parity', suite, cwd => parity(cwd, suite));
 
 const selected = process.argv.slice(2);

@@ -5,6 +5,8 @@ import java.util.*;
 public class JfrAnalyze {
     public static void main(String[] args) throws Exception {
         Path p = Path.of(args[0]);
+        // Keep only samples whose stack reaches the requested workload or plugin.
+        var filter = args.length > 1 ? java.util.regex.Pattern.compile(args[1]) : null;
         Map<String, Long> selfCpu = new HashMap<>();
         Map<String, Long> inclCpu = new HashMap<>();
         Map<String, Long> allocBytes = new HashMap<>();
@@ -17,6 +19,12 @@ public class JfrAnalyze {
             while (rf.hasMoreEvents()) {
                 RecordedEvent e = rf.readEvent();
                 String name = e.getEventType().getName();
+                if (filter != null) {
+                    if (!name.equals("jdk.ExecutionSample") && !name.equals("jdk.ObjectAllocationSample")
+                            && !name.startsWith("jdk.ObjectAllocationIn") && !name.equals("jdk.ObjectAllocationOutsideTLAB")) continue;
+                    var stack = e.getStackTrace();
+                    if (stack == null || stack.getFrames().stream().noneMatch(f -> filter.matcher(fmt(f)).find())) continue;
+                }
                 if (name.equals("jdk.Compilation")) {
                     RecordedMethod method = e.getValue("method");
                     if (method == null) continue;

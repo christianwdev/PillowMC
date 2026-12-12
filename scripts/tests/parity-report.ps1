@@ -1,4 +1,4 @@
-function Assert-Report([string]$Mode, [string]$Path, [int]$Radius = 4) {
+function Assert-Report([string]$Mode, [string]$Path, [int]$Radius = 4, [Nullable[int]]$Center = $null) {
     $lines = @(Get-Content -LiteralPath $Path)
     $expected = (2 * $Radius + 1) * (2 * $Radius + 1)
     $required = @()
@@ -13,6 +13,14 @@ function Assert-Report([string]$Mode, [string]$Path, [int]$Radius = 4) {
             $coords = @($chunks | ForEach-Object { $_.Split('=')[0] } | Sort-Object -Unique)
             if ($chunks.Count -ne $expected -or $coords.Count -ne $expected) {
                 throw "Expected $expected distinct chunk digests in $Path, got $($coords.Count)"
+            }
+            if ($null -ne $Center) {
+                foreach ($pair in $coords) {
+                    $x, $z = $pair.Split(',')
+                    if ([Math]::Abs([long]$x - $Center) -gt $Radius -or [Math]::Abs([long]$z - $Center) -gt $Radius) {
+                        throw "Chunk $pair outside expected square in $Path"
+                    }
+                }
             }
         }
         'light-parity' {

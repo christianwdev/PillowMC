@@ -1,0 +1,66 @@
+diff --git a/src/main/java/net/minecraft/network/CompressionEncoder.java b/src/main/java/net/minecraft/network/CompressionEncoder.java
+index 40411fc..d2a1d5d 100644
+--- a/src/main/java/net/minecraft/network/CompressionEncoder.java
++++ b/src/main/java/net/minecraft/network/CompressionEncoder.java
+@@ -7,6 +7,7 @@ import java.util.zip.Deflater;
+
+ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+
++    private static final boolean NATIVE_PACKETS = Boolean.getBoolean("pillowmc.nativePackets");
+     private final byte[] encodeBuf = new byte[8192];
+     private final Deflater deflater;
+     private int threshold;
+@@ -26,25 +27,40 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+                 VarInt.write(out, 0);
+                 out.writeBytes(uncompressed);
+             } else {
+-                byte[] abyte = new byte[i];
+-
+-                uncompressed.readBytes(abyte);
+-                VarInt.write(out, abyte.length);
+-                this.deflater.setInput(abyte, 0, i);
+-                this.deflater.finish();
+-
+-                while (!this.deflater.finished()) {
+-                    int j = this.deflater.deflate(this.encodeBuf);
+-
+-                    out.writeBytes(this.encodeBuf, 0, j);
++                VarInt.write(out, i);
++                if (NATIVE_PACKETS && PacketDeflater.tryEncode(uncompressed, out, i)) return;
++                // Netty owns the frame until encode returns. Finish and detach the
++                // Deflater before that reference can be released or recycled.
++                try {
++                    if (uncompressed.hasArray()) {
++                        this.deflater.setInput(uncompressed.array(), uncompressed.arrayOffset() + uncompressed.readerIndex(), i);
++                    } else if (uncompressed.nioBufferCount() == 1) {
++                        this.deflater.setInput(uncompressed.nioBuffer());
++                    } else {
++                        byte[] copy = new byte[i];
++                        uncompressed.getBytes(uncompressed.readerIndex(), copy);
++                        this.deflater.setInput(copy);
++                    }
++                    uncompressed.skipBytes(i);
++                    this.deflater.finish();
++                    while (!this.deflater.finished()) {
++                        int j = this.deflater.deflate(this.encodeBuf);
++                        out.writeBytes(this.encodeBuf, 0, j);
++                    }
++                } finally {
++                    this.deflater.reset();
+                 }
+-
+-                this.deflater.reset();
+             }
+
+         }
+     }
+
++    @Override
++    public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
++        this.deflater.end();
++        super.handlerRemoved(ctx);
++    }
++
+     public int getThreshold() {
+         return this.threshold;
+     }

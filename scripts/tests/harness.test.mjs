@@ -15,7 +15,7 @@ test('parity reports require unique chunk coordinates and complete hashes', asyn
     '-NoProfile', ...(windows ? ['-ExecutionPolicy','Bypass'] : []),
     '-File', at('scripts/tests/check-reports.ps1'), '-Directory', work
   ]);
-  requireLine(output, /Verified complete input and rejected five corrupt reports/);
+  requireLine(output, /Verified complete input and rejected six corrupt reports/);
 });
 
 test('missing or duplicate success markers fail even with exit code zero', () => {

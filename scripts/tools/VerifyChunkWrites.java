@@ -3,6 +3,8 @@ package net.minecraft.world.level.chunk.storage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -16,6 +18,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.util.NativeDeflater;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.ticks.SavedTick;
 import net.minecraft.world.ticks.TickPriority;
@@ -28,6 +31,7 @@ public final class VerifyChunkWrites {
         try {
             boolean expectNative = args.length == 1 && args[0].equals("native");
             if ((ChunkDeflater.create(6) != null) != expectNative) throw new AssertionError("Unexpected compressor");
+            if (expectNative) checkNativeBounds();
             checkSkyLight();
             int count = checkTicks(BuiltInRegistries.BLOCK) + checkTicks(BuiltInRegistries.FLUID);
             Random rng = new Random(183);
@@ -44,6 +48,36 @@ public final class VerifyChunkWrites {
             System.out.println("Verified " + count + " scheduled ticks and 12 zlib records, native=" + expectNative);
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    private static void checkNativeBounds() {
+        NativeDeflater compressor;
+        try (var arena = Arena.ofConfined()) {
+            compressor = java.util.Objects.requireNonNull(NativeDeflater.create(arena, 6));
+            var input = arena.allocate(4096);
+            var output = arena.allocate(4096);
+            for (int length : new int[]{-1, 4097}) {
+                try {
+                    compressor.compress(input, length, output);
+                    throw new AssertionError("Unchecked native length");
+                } catch (IndexOutOfBoundsException expected) {}
+            }
+            for (var invalid : List.of(input.asSlice(27), output.asReadOnly(), MemorySegment.ofArray(new byte[256]))) {
+                try {
+                    compressor.compress(input, 4096, invalid);
+                    throw new AssertionError("Invalid native output accepted");
+                } catch (IllegalArgumentException expected) {}
+            }
+            if (compressor.compress(input, 4096, output.asSlice(0, 1)) != 0
+                    || compressor.compress(input.asReadOnly(), 4096, output) <= 0)
+                throw new AssertionError("Compressor failed to recover from a short buffer");
+        }
+        try (var arena = Arena.ofConfined()) {
+            try {
+                compressor.compress(arena.allocate(128), 128, arena.allocate(128));
+                throw new AssertionError("Accepted released compressor");
+            } catch (IllegalStateException expected) {}
         }
     }
 

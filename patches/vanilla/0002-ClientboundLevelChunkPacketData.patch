@@ -1,10 +1,10 @@
 diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
-index 14e7216..651caee 100644
+index 14e7216..1333633 100644
 --- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 +++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 @@ -1,14 +1,12 @@
  package net.minecraft.network.protocol.game;
- 
+
 -import com.google.common.collect.Lists;
  import io.netty.buffer.ByteBuf;
  import io.netty.buffer.Unpooled;
@@ -18,15 +18,21 @@ index 14e7216..651caee 100644
  import net.minecraft.core.BlockPos;
  import net.minecraft.core.SectionPos;
  import net.minecraft.core.registries.Registries;
-@@ -42,19 +40,26 @@ public class ClientboundLevelChunkPacketData {
+@@ -42,19 +40,25 @@ public class ClientboundLevelChunkPacketData {
      private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
- 
+
      public ClientboundLevelChunkPacketData(LevelChunk levelChunk) {
 -        this.heightmaps = (Map) levelChunk.getHeightmaps().stream().filter((entry) -> {
 -            return ((Heightmap.Types) entry.getKey()).sendToClient();
 -        }).collect(Collectors.toMap(Entry::getKey, (entry) -> {
 -            return (long[]) ((Heightmap) entry.getValue()).getRawData().clone();
 -        }));
+-        this.buffer = new byte[calculateChunkSize(levelChunk)];
+-        extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk);
+-        this.blockEntitiesData = Lists.newArrayList();
+-
+-        for (Map.Entry<BlockPos, BlockEntity> map_entry : levelChunk.getBlockEntities().entrySet()) {
+-            this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create((BlockEntity) map_entry.getValue()));
 +        // Fork optimization: direct EnumMap avoids Stream + Collectors.toMap HashMap allocations
 +        EnumMap<Heightmap.Types, long[]> hm = new EnumMap<>(Heightmap.Types.class);
 +        for (Map.Entry<Heightmap.Types, Heightmap> entry : levelChunk.getHeightmaps()) {
@@ -36,12 +42,7 @@ index 14e7216..651caee 100644
 +            }
 +        }
 +        this.heightmaps = hm;
-         this.buffer = new byte[calculateChunkSize(levelChunk)];
-         extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk);
--        this.blockEntitiesData = Lists.newArrayList();
--
--        for (Map.Entry<BlockPos, BlockEntity> map_entry : levelChunk.getBlockEntities().entrySet()) {
--            this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create((BlockEntity) map_entry.getValue()));
++        this.buffer = encodeSections(levelChunk);
 +        Map<BlockPos, BlockEntity> blockEntities = levelChunk.getBlockEntities();
 +        if (blockEntities.isEmpty()) {
 +            this.blockEntitiesData = List.of();
@@ -53,16 +54,73 @@ index 14e7216..651caee 100644
          }
 -
      }
- 
+
      private ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] buffer, List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData) {
-@@ -102,9 +107,8 @@ public class ClientboundLevelChunkPacketData {
+@@ -63,28 +67,40 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+
+-    private static int calculateChunkSize(LevelChunk chunk) {
+-        int i = 0;
+-
+-        for (LevelChunkSection levelchunksection : chunk.getSections()) {
+-            i += levelchunksection.getSerializedSize();
++    // Packet construction normally runs on the server thread. Bound the idle buffer
++    // per thread and lend it exclusively, including if a custom section re-enters us.
++    private static final ThreadLocal<FriendlyByteBuf> SECTION_BUFFER = new ThreadLocal<>();
++
++    private static byte[] encodeSections(LevelChunk chunk) {
++        FriendlyByteBuf scratch = SECTION_BUFFER.get();
++        if (scratch == null) {
++            scratch = new FriendlyByteBuf(Unpooled.buffer(32768));
++        } else {
++            SECTION_BUFFER.set(null);
++            scratch.clear();
++        }
++        try {
++            writeSections(scratch, chunk);
++            byte[] bytes = new byte[scratch.readableBytes()];
++            scratch.readBytes(bytes);
++            return bytes;
++        } finally {
++            if (scratch.capacity() <= 65536 && SECTION_BUFFER.get() == null) {
++                SECTION_BUFFER.set(scratch);
++            } else {
++                scratch.release();
++            }
+         }
+-
+-        return i;
+     }
+
+-    private ByteBuf getWriteBuffer() {
+-        ByteBuf bytebuf = Unpooled.wrappedBuffer(this.buffer);
+-
+-        bytebuf.writerIndex(0);
+-        return bytebuf;
++    private static void writeSections(FriendlyByteBuf buffer, LevelChunk chunk) {
++        for (LevelChunkSection section : chunk.getSections()) {
++            section.write(buffer);
++        }
+     }
+
+     public static void extractChunkData(FriendlyByteBuf buffer, LevelChunk chunk) {
+-        for (LevelChunkSection levelchunksection : chunk.getSections()) {
+-            levelchunksection.write(buffer);
+-        }
+-
++        writeSections(buffer, chunk);
+         if (buffer.writerIndex() != buffer.capacity()) {
+             int i = buffer.capacity();
+
+@@ -102,9 +118,8 @@ public class ClientboundLevelChunkPacketData {
              int j1 = l + SectionPos.sectionRelative(clientboundlevelchunkpacketdata_blockentityinfo.packedXZ);
- 
+
              blockpos_mutableblockpos.set(i1, clientboundlevelchunkpacketdata_blockentityinfo.y, j1);
 -            output.accept(blockpos_mutableblockpos, clientboundlevelchunkpacketdata_blockentityinfo.type, (CompoundTag) clientboundlevelchunkpacketdata_blockentityinfo.tag.orElse((Object) null));
 +            output.accept(blockpos_mutableblockpos, clientboundlevelchunkpacketdata_blockentityinfo.type, clientboundlevelchunkpacketdata_blockentityinfo.tag.orElse(null));
          }
 -
      }
- 
+
      public FriendlyByteBuf getReadBuffer() {

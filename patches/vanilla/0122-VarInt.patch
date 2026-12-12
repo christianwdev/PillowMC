@@ -1,0 +1,27 @@
+diff --git a/src/main/java/net/minecraft/network/VarInt.java b/src/main/java/net/minecraft/network/VarInt.java
+index aeb189e..7ae6b7e 100644
+--- a/src/main/java/net/minecraft/network/VarInt.java
++++ b/src/main/java/net/minecraft/network/VarInt.java
+@@ -43,6 +43,22 @@ public class VarInt {
+     }
+
+     public static ByteBuf write(ByteBuf output, int value) {
++        if ((value & ~127) == 0) {
++            output.writeByte(value);
++            return output;
++        }
++        // Pack common registry IDs into one Netty write. Swapped and small
++        // buffers keep the bytewise path, including partial writes on overflow.
++        if ((value >>> 21) == 0 && output.writableBytes() >= 3 && output.order() == java.nio.ByteOrder.BIG_ENDIAN) {
++            int first = (value & 127) | 128;
++            if (value < 16384) {
++                output.writeShort((first << 8) | (value >>> 7));
++            } else {
++                int second = ((value >>> 7) & 127) | 128;
++                output.writeMedium((first << 16) | (second << 8) | (value >>> 14));
++            }
++            return output;
++        }
+         while ((value & Byte.MIN_VALUE) != 0) {
+             output.writeByte(value & 127 | 128);
+             value >>>= 7;

@@ -160,6 +160,7 @@ public final class RuntimeBenchSuite {
 
             // 5. Exact Chunk+Light Packet serialization parity across 9x9 = 81 deterministic chunks
             String packetSha = verifyPacketParity(level, 0, 0, 4);
+            verifyPacketBuffers(level, level.getChunkSource().getChunkNow(-2, 1));
 
             String summary = "PATHFINDER=" + pathSha + "\n"
                     + "BLOCK_COLLISIONS=" + blockColSha + "\n"
@@ -577,35 +578,69 @@ public final class RuntimeBenchSuite {
         ServerLevel level = ((CraftWorld) world).getHandle();
         ServerChunkCache chunkSource = level.getChunkSource();
         int radius = 7; // 15x15 = 225 real vanilla Overworld chunks
-        int cx0 = 30, cz0 = 30;
+        int cx0 = Integer.getInteger("bench.packetCenter", 30), cz0 = cx0;
+        int passes = Integer.getInteger("bench.packetPasses", 80);
+        if (passes < 1 || passes > 10000) throw new IllegalArgumentException("Invalid packet pass count");
         forceLoadRadius(level, cx0, cz0, radius);
 
         List<LevelChunk> chunks = new ArrayList<>((2 * radius + 1) * (2 * radius + 1));
         for (int cx = cx0 - radius; cx <= cx0 + radius; cx++) {
             for (int cz = cz0 - radius; cz <= cz0 + radius; cz++) {
                 LevelChunk lc = chunkSource.getChunkNow(cx, cz);
-                if (lc != null) chunks.add(lc);
+                if (lc == null || lc.getPos().x() != cx || lc.getPos().z() != cz)
+                    throw new IllegalStateException("Missing or misplaced packet chunk " + cx + "," + cz);
+                chunks.add(lc);
             }
         }
 
-        LevelLightEngine lightEngine = chunkSource.getLightEngine();
-        ByteBuf rawBuf = Unpooled.buffer(131072);
+        String digest = verifyPacketParity(level, cx0, cz0, radius);
+        ByteBuf buffer = Unpooled.buffer(131072);
+        try {
+            return timePackets(level, chunks, passes, digest, buffer);
+        } finally {
+            buffer.release();
+        }
+    }
+
+    private static BenchMetrics timePackets(ServerLevel level, List<LevelChunk> chunks, int passes,
+                                            String digest, ByteBuf rawBuf) throws Exception {
+        LevelLightEngine lightEngine = level.getChunkSource().getLightEngine();
         RegistryFriendlyByteBuf regBuf = new RegistryFriendlyByteBuf(rawBuf, level.registryAccess());
 
-        // Warmup 15 passes so HotSpot C2 fully compiles packet encoders on both Stock & PillowMC
+        // Export input to the separate compression verifier only on explicit fixture runs.
+        String corpus = System.getProperty("bench.packetCorpus");
+        if (corpus != null) {
+            try (var file = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
+                    Files.newOutputStream(Path.of(corpus), java.nio.file.StandardOpenOption.CREATE_NEW)))) {
+                for (LevelChunk chunk : chunks) {
+                    rawBuf.clear();
+                    regBuf.writeVarInt(46); // GameProtocols clientbound chunk with light, 26.3
+                    ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(regBuf,
+                            new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null));
+                    file.writeInt(rawBuf.readableBytes());
+                    rawBuf.readBytes(file, rawBuf.readableBytes());
+                }
+            }
+        }
+        // Establish the byte count before timing. The complete codec includes the two coordinates.
+        long onePass = 0;
         for (int pass = 0; pass < 15; pass++) {
             for (LevelChunk lc : chunks) {
                 rawBuf.clear();
                 ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(lc, lightEngine, null, null);
-                ClientboundLevelChunkPacketData.STREAM_CODEC.encode(regBuf, pkt.chunkData());
-                ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
+                ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(regBuf, pkt);
+                if (pass == 14) {
+                    onePass += rawBuf.readableBytes();
+                    var decoded = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(regBuf);
+                    if (rawBuf.isReadable() || decoded.x() != pkt.x() || decoded.z() != pkt.z())
+                        throw new IllegalStateException("Bad packet framing for " + lc.getPos());
+                }
             }
         }
 
         System.gc();
         try { Thread.sleep(100); } catch (InterruptedException ignored) {}
 
-        int passes = 80;
         long totalBytes = 0;
         int totalPackets = passes * chunks.size();
         GcSnapshot gc0 = GcSnapshot.capture();
@@ -616,8 +651,7 @@ public final class RuntimeBenchSuite {
             for (LevelChunk lc : chunks) {
                 rawBuf.clear();
                 ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(lc, lightEngine, null, null);
-                ClientboundLevelChunkPacketData.STREAM_CODEC.encode(regBuf, pkt.chunkData());
-                ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
+                ClientboundLevelChunkWithLightPacket.STREAM_CODEC.encode(regBuf, pkt);
                 totalBytes += rawBuf.readableBytes();
             }
         }
@@ -625,11 +659,12 @@ public final class RuntimeBenchSuite {
         long cpuNs = totalCpuNanos() - cpu0;
         long allocBytes = totalAllocatedBytes() - alloc0;
         GcSnapshot gc1 = GcSnapshot.capture();
-        rawBuf.release();
+        if (onePass <= 0 || totalBytes != passes * onePass)
+            throw new IllegalStateException("Packet payload size changed during measurement");
 
         double wallSec = wallNs / 1e9;
         double pktsPerSec = totalPackets / wallSec;
-        String detail = "chunks=" + chunks.size() + ",packets=" + totalPackets + ",wireMB=" + String.format(Locale.ROOT, "%.1f", totalBytes / (1024.0 * 1024.0));
+        String detail = "chunks=" + chunks.size() + ",packets=" + totalPackets + ",bytes=" + totalBytes + "," + digest + ",wireMB=" + String.format(Locale.ROOT, "%.1f", totalBytes / (1024.0 * 1024.0));
         return new BenchMetrics(0, 0, 0, pktsPerSec, wallSec, cpuNs / 1e9, allocBytes / (1024.0 * 1024.0), gc1.count - gc0.count, gc1.timeMs - gc0.timeMs, detail);
     }
 
@@ -853,6 +888,54 @@ public final class RuntimeBenchSuite {
             }
         }
         return HexFormat.of().formatHex(md.digest());
+    }
+
+    private static byte[] sectionPayload(ClientboundLevelChunkPacketData packet) {
+        var input = packet.getReadBuffer();
+        try {
+            byte[] payload = new byte[input.readableBytes()];
+            input.readBytes(payload);
+            return payload;
+        } finally {
+            input.release();
+        }
+    }
+
+    // Exercise growth beyond a normal terrain packet and reuse after shrinkage. Only
+    // the disposable parity world is used, on the server thread with no intervening ticks.
+    private static void verifyPacketBuffers(ServerLevel level, LevelChunk chunk) {
+        var sections = chunk.getSections();
+        var saved = sections.clone();
+        var packets = new ArrayList<ClientboundLevelChunkPacketData>();
+        var expected = new ArrayList<byte[]>();
+        try {
+            for (int entries : new int[]{1, 2, 16, 17, 32, 33, 128, 256, 257, 4096, 1, 17}) {
+                var section = new net.minecraft.world.level.chunk.LevelChunkSection(level.palettedContainerFactory());
+                for (int i = 0; i < 4096; i++) {
+                    section.setBlockState(i & 15, i >> 8, i >> 4 & 15, Block.stateById(i % entries));
+                }
+                Arrays.fill(sections, section);
+                int length = sections.length * section.getSerializedSize();
+                if (entries == 4096 && length <= 131072) throw new AssertionError("Missing dense section case");
+                var reference = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer(length, length));
+                try {
+                    for (var part : sections) part.write(reference);
+                    if (reference.readableBytes() != length) throw new AssertionError("Section length mismatch");
+                    byte[] bytes = new byte[length];
+                    reference.readBytes(bytes);
+                    expected.add(bytes);
+                } finally {
+                    reference.release();
+                }
+                packets.add(new ClientboundLevelChunkPacketData(chunk));
+                for (int i = 0; i < packets.size(); i++) {
+                    if (!Arrays.equals(expected.get(i), sectionPayload(packets.get(i))))
+                        throw new AssertionError("Section payload overwritten at " + entries + " entries");
+                }
+            }
+        } finally {
+            System.arraycopy(saved, 0, sections, 0, sections.length);
+        }
     }
 
     private static String verifyPacketParity(ServerLevel level, int cx0, int cz0, int radius) throws Exception {

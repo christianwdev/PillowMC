@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { deflateSync, inflateSync } from 'node:zlib';
 import { once } from 'node:events';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,7 +8,7 @@ import { requireLine, server } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
 
 // Minecraft Java 26.3, protocol 777. Packet IDs come from GameProtocols and
-// ConfigurationProtocols. The local fixture disables compression and authentication.
+// ConfigurationProtocols. The loopback fixture supports negotiated zlib compression.
 function varint(n) {
   const bytes = [];
   do {
@@ -49,7 +50,7 @@ export function view(x, z, radius) {
   return wanted;
 }
 
-export async function flight(cwd, radius, speed, quota, multiplier = 20) {
+export async function flight(cwd, radius, speed, quota, multiplier = 20, threshold = -1, flags = []) {
   await installPlugin(cwd, 'ChunkSender');
   const portProbe = net.createServer().listen(0, '127.0.0.1');
   await once(portProbe, 'listening');
@@ -61,9 +62,13 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20) {
   let cx, cz, x, y, z, home, phase = 'spawn', turn = false, returned = false;
   let buffer = Buffer.alloc(0);
   let canMove = false;
+  let compression = -1, compressedChunks = 0;
 
   function send(id, ...payload) {
-    const body = Buffer.concat([varint(id), ...payload]);
+    let body = Buffer.concat([varint(id), ...payload]);
+    if (compression >= 0) body = body.length < compression
+      ? Buffer.concat([varint(0), body])
+      : Buffer.concat([varint(body.length), deflateSync(body)]);
     socket.write(Buffer.concat([varint(body.length), body]));
   }
 
@@ -116,6 +121,16 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20) {
 
   function packet(id, p) {
     if (state === 'login') {
+      if (id === 3) {
+        assert.equal(compression, -1, 'Repeated Set Compression');
+        const [value, end] = decode(p);
+        assert.equal(end, p.length);
+        assert.ok(value >= 0);
+        assert.equal(value, threshold);
+        compression = value;
+        return;
+      }
+      assert.equal(compression, threshold, 'Missing compression negotiation');
       assert.equal(id, 2, 'Login failed ' + p.toString().slice(0,100));
       send(3);
       state = 'config';
@@ -196,9 +211,27 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20) {
           if (!i) return;
           assert.ok(length > 0 && length <= 2097151, 'Invalid packet length');
           if (buffer.length < i + length) return;
-          const body = buffer.subarray(i, i + length);
+          let body = buffer.subarray(i, i + length);
           buffer = buffer.subarray(i + length);
+          let compressed = false;
+          if (compression >= 0) {
+            const [size, offset] = decode(body);
+            assert.ok(offset && size >= 0 && size <= 8388608);
+            body = body.subarray(offset);
+            if (size === 0) {
+              assert.ok(body.length < compression, 'Missing packet compression');
+            } else {
+              assert.ok(size >= compression, 'Compressed below threshold');
+              const {buffer: inflated, engine} = inflateSync(body, {info:true, maxOutputLength:size});
+              assert.equal(engine.bytesWritten, body.length, 'Trailing zlib bytes');
+              assert.equal(inflated.length, size);
+              body = inflated;
+              compressed = true;
+            }
+          }
           const [id, start] = decode(body);
+          assert.ok(start, 'Missing packet ID');
+          if (compressed && state === 'play' && id === 46) compressedChunks++;
           packet(id,body.subarray(start));
         }
       } catch (e) { fail(e); }
@@ -206,7 +239,8 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20) {
   }
 
   const output = await server(cwd, {
-    flags:['-Dprobe.flight=true', '-Dprobe.multiplier=' + multiplier], properties:{'server-port':port, 'gamemode':'spectator',
+    flags:['-Dprobe.flight=true', '-Dprobe.multiplier=' + multiplier, ...flags], properties:{'server-port':port, 'gamemode':'spectator',
+      'network-compression-threshold':threshold,
       'view-distance':radius, 'simulation-distance':8},
     line(text, sendCommand, reject) {
       if (text.includes('Done (') && !socket) {
@@ -218,6 +252,7 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20) {
     close() { clearInterval(timer); socket?.destroy(); }
   });
   assert.equal(phase, 'done', 'Never stabilized. Inspect flight.jsonl');
+  if (threshold >= 0) assert.equal(compressedChunks, received, 'Expected all chunk packets to be compressed');
   requireLine(output, new RegExp('FLIGHT_SPEED_' + multiplier + 'X'));
   requireLine(output, /LATE_READY_OK /);
 }
