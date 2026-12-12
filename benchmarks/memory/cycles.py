@@ -11,6 +11,7 @@ from measure import JAVA, SEED, Session, TILES, positions
 ARGS = Path(__file__).with_name("low-memory.args")
 LEAN = ["java"] + [line.strip() for line in ARGS.read_text().splitlines() if line.strip().startswith("-")]
 PROFILES = {"before": ("before", JAVA), "after": ("after", JAVA), "lean": ("after", LEAN)}
+TRIM = ("after", LEAN + ["-XX:TrimNativeHeapInterval=5000"])
 
 
 def median_pss(readings, label):
@@ -103,12 +104,17 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cycles", type=int, default=3)
     parser.add_argument("--summarize-only", action="store_true")
+    parser.add_argument("--add-linux-trim", action="store_true",
+                        help="Append Linux native heap trimming trials to a completed comparison")
     args = parser.parse_args()
     if min(args.rounds, args.cycles) < 1:
         parser.error("Need positive rounds and cycles")
+    if args.add_linux_trim:
+        aggregate(args.prefix, args.rounds, args.cycles)
+        PROFILES["trim"] = TRIM
     if not args.summarize_only:
         for i in range(args.rounds):
-            order = list(PROFILES)
+            order = ["trim"] if args.add_linux_trim else list(PROFILES)
             start = i % len(order)
             for profile in order[start:] + order[:start]:
                 trial(Path(f"{args.prefix}-{i+1}-{profile}"), profile, args.cycles)

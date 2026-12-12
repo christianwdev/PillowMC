@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from cycles import PROFILES
+from cycles import PROFILES, TRIM
 from measure import ASSETS, SEED, digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "docker"))
@@ -45,15 +45,19 @@ if __name__ == "__main__":
     parser.add_argument("--radius", type=int, default=24)
     parser.add_argument("--classpath", required=True, help="VerifyPregen classes and Spigot classpath")
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--add-linux-trim", action="store_true",
+                        help="Append the Linux native heap trimming profile to a completed comparison")
     args = parser.parse_args()
     if args.radius < 1:
         parser.error("Radius must be positive")
+    if args.add_linux_trim:
+        PROFILES["trim"] = TRIM
     passes = {profile: [] for profile in PROFILES}
     for reverse in [False, True]:
         for profile in (reversed(PROFILES) if reverse else PROFILES):
             folder = Path(f"{args.prefix}-{profile}-" + ("reverse" if reverse else "forward"))
             print(folder, flush=True)
-            if not args.verify_only:
+            if not args.verify_only and (not args.add_linux_trim or profile == "trim"):
                 trial(folder, profile, reverse, args.radius)
             passes[profile].append(read_trial(folder, profile, reverse, args.radius, args.classpath))
     summary = {name: verify_pair.combine(*pair) for name, pair in passes.items()}

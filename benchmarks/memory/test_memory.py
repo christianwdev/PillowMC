@@ -177,7 +177,10 @@ class PublishedResultsTests(unittest.TestCase):
         for key in ("sections", "containers"):
             self.assertGreater(heap["before"]["phases"]["loaded"][key], 0)
             self.assertEqual(heap["before"]["phases"]["loaded"][key], heap["after"]["phases"]["loaded"][key])
-        for profile, (name, java) in cycles.PROFILES.items():
+        profiles = cycles.PROFILES | {"trim": cycles.TRIM}
+        self.assertEqual(set(churn["profiles"]), set(profiles))
+        self.assertEqual(set(speed), set(profiles))
+        for profile, (name, java) in profiles.items():
             self.assertEqual(churn["profiles"][profile], [name, java])
             self.assertEqual(speed[profile]["sha256"], churn["builds"][name])
             self.assertEqual(speed[profile]["java"], java)

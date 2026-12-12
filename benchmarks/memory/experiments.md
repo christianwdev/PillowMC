@@ -4,17 +4,20 @@
 
 ## Results
 
-The new code reduced the live Java heap by **25.1 MiB** with 1,024 target chunks loaded. The optional JVM profile produced the lowest resident memory in the repeated load test. It also increased total GC pause time. All 27 load and unload cycles completed with every target accounted for.
+The new code reduced the live Java heap by **25.1 MiB** with 1,024 target chunks loaded. The optional Linux profile produced the lowest resident memory in the repeated load test. It also increased total GC pause time. All 36 load and unload cycles completed with every target accounted for.
 
 | Configuration | Idle PSS | Loaded PSS | Cooled down PSS | Total GC pauses | Longest pause |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Previous build | 832 MiB | 1,213 MiB | 1,303 MiB | 185 ms | 13.4 ms |
 | New build, same JVM flags | 832 MiB | 1,437 MiB | 1,445 MiB | 145 ms | 11.8 ms |
 | New build, low-memory profile | 613 MiB | 1,025 MiB | 985 MiB | 288 ms | 9.2 ms |
+| New build, low-memory profile plus Linux trimming | 492 MiB | 811 MiB | 651 MiB | 296 ms | 9.3 ms |
 
 [All cycle measurements and build hashes](../results/memory_cycles_ryzen_9900x.json) include the median for each phase in each trial. PSS is proportional set size. The values above are medians across three starts, including the median of the three longest pauses.
 
 The previous and new builds overlapped substantially with the same JVM flags. Loaded memory ranged from 1,200 to 1,485 MiB on the previous build and from 1,291 to 1,456 MiB on the new build. G1 expanded the heap earlier in some runs, and the new build's median **increased by 18.5%**. These runs provide no evidence of a default resident-memory improvement. With the optional profile the range was 986 to 1,074 MiB. Relative to the previous build, median loaded memory fell 15.5% and memory after cooldown fell 24.4%.
+
+The Linux follow-up added native heap trimming to the low-memory profile. Across three starts, loaded PSS ranged from 808 to 824 MiB. The median fell another 20.9% compared with the low-memory profile alone. Relative to the previous build, the combined reduction was **33.1% loaded and 50.0% after cooldown**. The Linux trials ran after the initial three-way comparison, so host activity and timing could have affected the difference.
 
 ### Where the heap savings came from
 
@@ -33,15 +36,16 @@ Both [heap snapshots](../results/memory_heap_ryzen_9900x.json) showed zero retai
 
 ### Fresh terrain generation
 
-All 57,624 timed target records passed the independent disk check with no additional flushes. Each row combines two passes over the same terrain in opposite orders. Rates include save time. Peak RSS is the maximum resident set recorded by Linux for each process, including startup and shutdown.
+All 76,832 timed target records passed the independent disk check with no additional flushes. Each row combines two passes over the same terrain in opposite orders. Rates include save time. Peak RSS is the maximum resident set recorded by Linux for each process, including startup and shutdown.
 
 | Configuration | First area, chunks/s | Sustained, chunks/s | Overall, chunks/s | CPU ms/chunk | Peak RSS, forward / reverse |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Previous build | 1,184 | 1,412 | 1,347 | 12.09 | 2,725 / 3,268 MiB |
 | New build, same JVM flags | 1,207 | 1,448 | 1,379 | 11.89 | 2,594 / 2,876 MiB |
 | New build, low-memory profile | 1,133 | 1,469 | 1,368 | 12.03 | 2,185 / 2,904 MiB |
+| New build, low-memory profile plus Linux trimming | 1,147 | 1,407 | 1,332 | 12.21 | 2,777 / 2,896 MiB |
 
-The optional profile had a slower first area and similar overall throughput. The [per-area data](../results/memory_generation_ryzen_9900x.json) show meaningful variation in compiler CPU time. Two passes give limited precision for small speed differences.
+The Linux trimming profile averaged 1.1% fewer saved chunks per second than the previous build and 3.4% fewer than the new build with unchanged flags. Peak RSS still reached 2,896 MiB during generation. The [per-area data](../results/memory_generation_ryzen_9900x.json) show meaningful variation in compiler CPU time. Two passes give limited precision for small speed differences.
 
 ## Running the memory profile
 
@@ -53,7 +57,13 @@ java @low-memory.args -jar pillow.jar --nogui
 
 In PowerShell, quote the argument as `'@low-memory.args'`. The file sets an initial heap of 128 MiB and a maximum of 4 GiB. Size the maximum for your workload and leave room for native memory. The JVM can expand beyond the initial size immediately. The file also enables compact headers, lowers G1's free-space targets, and requests periodic collections during quiet intervals. Avoid combining these settings with a fixed minimum heap, a different collector, or another tuning preset.
 
-These settings trade more frequent collections for lower resident memory. Measure tick times with your own players and plugins before adopting them on a busy server. The standard server JAR does not enable this profile automatically.
+For a Linux host using glibc, the following variant also asks HotSpot to return unused native heap pages to the operating system every five seconds. We tested this flag on Ubuntu with Temurin 25. Keep the argument file and omit the extra flag on Windows.
+
+```sh
+java @low-memory.args -XX:TrimNativeHeapInterval=5000 -jar pillow.jar --nogui
+```
+
+These settings trade more frequent collections for lower resident memory. Measure tick times with your own players and plugins before adopting them on a busy server. The standard server JAR does not enable either profile automatically.
 
 ## What changed in the server
 
@@ -81,6 +91,9 @@ mkdir verifier
 cp="verifier:$bundle/versions/*:$bundle/libraries/*"
 javac -proc:none -cp "$cp" -d verifier "$repo/scripts/tools/VerifyPregen.java"
 python3 "$repo/benchmarks/memory/generation.py" --classpath "$cp"
+# Optional follow-up on Linux with glibc
+python3 "$repo/benchmarks/memory/cycles.py" --add-linux-trim
+python3 "$repo/benchmarks/memory/generation.py" --classpath "$cp" --add-linux-trim
 ```
 
-The output files are `cycles.json`, `live-before/result.json`, `live-after/result.json` and `speed.json`. Keep the raw per-trial directories to re-run aggregation with `cycles.py --summarize-only` or disk validation with `generation.py --verify-only --classpath "$cp"`.
+The output files are `cycles.json`, `live-before/result.json`, `live-after/result.json` and `speed.json`. Keep the raw per-trial directories to re-run aggregation with `cycles.py --summarize-only` or disk validation with `generation.py --verify-only --classpath "$cp"`. Include `--add-linux-trim` on both commands to include the follow-up results.
