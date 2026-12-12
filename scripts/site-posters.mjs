@@ -47,6 +47,10 @@ export function posters(data) {
     labels:{calcite:'Calcite', pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot', paper:'Paper'},
     values:data.memory['1024'], digits:2});
   const jvms = {pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot'};
+  poster({id:'elastic', art:'memory', title:'Tuned 4 GiB heap', metric:'Process tree PSS in MiB  ·  Lower is better',
+    caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
+    note:'24 logical CPUs. Same G1 and glibc settings for each JVM. No players, plugins or forced collections.',
+    labels:jvms, values:data.budget.elastic['1024'], digits:2});
   poster({id:'small', art:'memory', title:'512 MiB heap limit', metric:'Process tree PSS in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
     note:'Two logical CPUs. Same G1 settings for each server. No players or plugins. Process memory includes more than heap.',

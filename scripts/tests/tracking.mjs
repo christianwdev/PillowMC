@@ -3,7 +3,7 @@ import { connectClient, loopbackPort, decode, varint } from './client.mjs';
 import { server, requireLine } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
 
-export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joinIntervalMs = 0) {
+export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joinIntervalMs = 0, probe) {
   await installPlugin(cwd, 'Tracking');
   const port = await loopbackPort();
   const clients = [];
@@ -43,7 +43,7 @@ export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joi
   const output = await server(cwd, {jar, flat:true, flags:[...flags,
     '-Dprobe.players=' + count, '-Dprobe.stands=' + stands],
     properties:{'server-port':port, 'gamemode':'creative', 'max-players':count},
-    line(text, send, reject) {
+    line(text, send, reject, pid) {
       if (text.includes('Done (') && !clients.length) {
         if (joinIntervalMs) {
           // The probe starts only after all clients are online.
@@ -58,7 +58,10 @@ export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joi
         }
       }
       if (text.includes('TARGET ')) target = Number(text.split('TARGET ')[1]);
+      const sample = probe && text.match(/TRACKING_SAMPLE (\d+)$/);
+      if (sample) probe.sample(pid, Number(sample[1]));
       if (text.includes('TRACKING_OK ')) {
+        probe?.finish(pid);
         done = true;
         send('stop');
       }

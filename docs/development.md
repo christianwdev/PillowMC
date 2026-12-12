@@ -73,9 +73,11 @@ The test follows Bukkit’s [listener priority and cancellation rules](https://h
 * The signal test retains every position passed to a probe, mutates the original input position and checks the retained values against stock. The server caches immutable coordinates only. Every request still reads current power and block state.
 * The terrain test compares shifted samples against individual lookups in scalar and vector modes, including 257 × 257 columns and one-layer input/output aliasing.
 
-### Recorded checks for the gameplay build
+### Recorded checks
 
-The [dedicated-machine report](../benchmarks/results/regressions_ryzen_9900x.json) includes build digests, outcomes and final views. All 51 cases plus compilation passed, with zero skips. The 32-chunk view settled with 3,725 chunks. Each compressed route settled with 473. All five routes ended with zero missing and zero extra chunks. Both tracking tests verified visibility packets and plugin query order. We also reran the gameplay test after adding mid-update registration and off-thread checks. We repeated the runtime test across five fresh pairs on two, 18 and 24 logical CPUs. The report includes the follow-up hashes. Source coverage is an inventory, without a guarantee that every execution path was exercised.
+The [memory build report](../benchmarks/results/memory_regressions_ryzen_9900x.json) covers compilation and all 55 regression cases with zero skips. All five flight routes ended with zero missing and zero extra chunks. Fast flight settled at 3,725 chunks, the slow client at 329 and each other route at 473. Both tracking tests verified visibility packets and plugin query order. The second run checked the same binaries with the small Linux launch profile for server processes. It passed compilation and all eight selected checks.
+
+The [gameplay report](../benchmarks/results/regressions_ryzen_9900x.json) includes additional follow-ups. We reran the gameplay test after adding mid-update registration and off-thread checks. We repeated the runtime test across five fresh pairs on two, 18 and 24 logical CPUs. The report includes the follow-up hashes. Source coverage is an inventory, without a guarantee that every execution path was exercised.
 
 Separately, on Windows the pinned Lithium pack ran 41 tests three times per server. PillowMC passed all 38 cases that passed consistently on stock. In total PillowMC passed 119/123 and stock passed 118/123. Both failed all three lava push speed attempts and timed out on one llama pathfinding attempt. Stock timed out once on the villager hide test. Both logged nine invalid block attachment positions. These are compatibility observations, with no performance inference.
 

@@ -1,12 +1,14 @@
 """Paired, repeated load/unload measurements. Run beside the verified fixture."""
 import argparse
 import json
+import os
 import re
 import statistics
 import time
 from pathlib import Path
 
 from measure import JAVA, SEED, Session, TILES, positions
+from budget import ARGS as SMALL, flags
 
 ARGS = Path(__file__).with_name("low-memory.args")
 LEAN = ["java"] + [line.strip() for line in ARGS.read_text().splitlines() if line.strip().startswith("-")]
@@ -14,6 +16,10 @@ PROFILES = {"before": ("before", JAVA), "after": ("after", JAVA), "lean": ("afte
 TRIM_FLAG = "-XX:TrimNativeHeapInterval=5000"
 TRIM = ("after", LEAN + [TRIM_FLAG])
 NATIVE = ("after", JAVA + [TRIM_FLAG])
+
+
+def small_profiles():
+    return {name: (name, flags(SMALL, log=False)) for name in ("pillow", "spigot")}
 
 
 def profile_options(parser):
@@ -119,10 +125,18 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cycles", type=int, default=3)
     parser.add_argument("--summarize-only", action="store_true")
+    parser.add_argument("--small-linux", action="store_true",
+                        help="Compare pillow.jar and spigot.jar on two CPUs with the small Linux profile")
     profile_options(parser)
     args = parser.parse_args()
     if min(args.rounds, args.cycles) < 1:
         parser.error("Need positive rounds and cycles")
+    if args.small_linux:
+        if args.builds_only or args.add_linux_trim:
+            parser.error("Use --small-linux alone for the matched two-server run")
+        if not args.summarize_only and len(os.sched_getaffinity(0)) != 2:
+            parser.error("Use taskset to select two logical CPUs")
+        PROFILES = small_profiles()
     if args.builds_only:
         del PROFILES["lean"]
     if args.add_linux_trim:
@@ -135,4 +149,6 @@ if __name__ == "__main__":
             for profile in order[start:] + order[:start]:
                 trial(Path(f"{args.prefix}-{i+1}-{profile}"), profile, args.cycles)
     result = aggregate(args.prefix, args.rounds, args.cycles)
+    if args.small_linux and len(result["cpus"]) != 2:
+        parser.error("Expected two-CPU results")
     Path(args.prefix + ".json").write_text(json.dumps(result, indent=2) + "\n")

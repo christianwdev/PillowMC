@@ -61,7 +61,7 @@ The build leaves the stock JAR in `buildtools` and writes the patched server to 
 java -Xms2G -Xmx6G -jar pillow.jar --nogui
 ```
 
-Adjust the heap to fit your host. See [server settings](benchmarks/README.md#server-settings) to enable the Vector API or native compression. For smaller Linux hosts, see the [512 MiB heap profile and its limits](benchmarks/memory/README.md#small-linux-servers). Back up existing worlds before trying a development build.
+Adjust the heap to fit your host. See [server settings](benchmarks/README.md#server-settings) to enable the Vector API or native compression. Linux hosts can also try the [tuned 4 GiB profile](benchmarks/memory/README.md#tuned-4-gib-heap-on-linux) or the [512 MiB profile](benchmarks/memory/README.md#small-linux-servers). Back up existing worlds before trying a development build.
 
 ## Pregenerate a world
 
@@ -88,9 +88,11 @@ The query loop allocated 75% fewer bytes at 12 clients but took 7% longer. At 48
 
 In a separate [640-pig workload](benchmarks/tracking/README.md#active-mobs), PillowMC measured **5.06 ms per tick** against Spigot’s **6.12 ms**. The server thread allocated **24.5% fewer bytes per tick**. Every pig ran its AI each tick and the test plugin handled 64,000 air changes per run. No players were connected.
 
-With 1,024 saved chunks targeted, PillowMC used **184.87 MiB** of live Java heap, compared with **234.28 MiB** for Vanilla and **224.63 MiB** for Spigot. That’s 21.1% below Vanilla and 17.7% below Spigot. Spigot used slightly less at idle and after unloading. These diagnostics measure reachable Java objects after collection. The [memory charts](https://christianwdev.github.io/PillowMC/#memory) also show whole-process measurements.
+With **1,024 saved chunks targeted**, PillowMC used **168.14 MiB of live Java heap**. That’s 25.1% less than Spigot (224.48 MiB) and 28.5% less than Vanilla (235.08 MiB). PillowMC also retained less heap at idle and after release. These measurements count reachable objects after collection. The [memory charts](https://christianwdev.github.io/PillowMC/#memory) include separate whole-process tests.
 
-With **two logical CPUs and a 512 MiB heap limit**, PillowMC used **501.32 MiB** of process memory at 1,024 targets. Vanilla used 518.45 MiB and Spigot used 541.17 MiB with the same settings. PillowMC’s sampled peak RSS reached 578.3 MiB. A 512 MiB heap needs additional host memory.
+On the same saved world, PillowMC’s median **process memory** with all targets loaded was **1,012.48 MiB** on standard settings and **564.47 MiB** on the optional [tuned 4 GiB Linux profile](benchmarks/memory/README.md#tuned-4-gib-heap-on-linux). Calcite measured 576.16 MiB, within the tuned PillowMC range of 529–709 MiB. Calcite used less memory after release. The tuned profile cost 4.4% more CPU time per chunk in a separate generation test.
+
+With **two logical CPUs and a 512 MiB heap limit**, PillowMC used **478.26 MiB** of process memory at 1,024 targets. Vanilla used 518.37 MiB and Spigot used 550.70 MiB with the same settings. PillowMC’s sampled peak RSS reached 565.0 MiB. Leave room above the heap limit for the rest of the process and the operating system.
 
 [Player workload and tradeoffs](benchmarks/tracking/README.md) · [Heap and resident memory](benchmarks/memory/README.md) · [Interactive charts](https://christianwdev.github.io/PillowMC/#tracking)
 

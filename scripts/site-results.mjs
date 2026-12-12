@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 
 function median(values) {
   assert.equal(values.length, 3, 'Expected three independent runs');
@@ -48,8 +49,30 @@ export function generationPair(results, original, compression) {
 
 const jvms = ['pillow', 'vanilla', 'spigot'];
 
-export function budgetSeries(small, live, standard, args) {
-  for (const study of [small, live]) {
+export function connectedMemory({passed, ...settings}, {passed: expected, ...reference}) {
+  assert.deepEqual(settings, reference);
+  assert.deepEqual(passed.map(r => r.server), ['stock','pillow','pillow','stock','pillow','stock','stock','pillow']);
+  const values = {pillow:[], stock:[]};
+  for (const {memory, ...row} of passed) {
+    assert.deepEqual(row, expected.find(r => r.server === row.server));
+    assert.ok(Number.isSafeInteger(memory.live_bytes) && memory.live_bytes > 0);
+    assert.equal(memory.samples_kib.length, 9);
+    const samples = memory.samples_kib.map(({rss, pss}) => {
+      assert.ok(Number.isSafeInteger(rss) && Number.isSafeInteger(pss) && rss >= pss && pss > 0);
+      return pss;
+    });
+    values[row.server].push({pss:samples.sort((a,b) => a-b)[4] / 1024, live:memory.live_bytes / 1048576});
+  }
+  function middle(runs, key) {
+    const sorted = runs.map(r => r[key]).sort((a,b) => a-b);
+    return (sorted[1] + sorted[2]) / 2;
+  }
+  return Object.fromEntries(Object.entries(values).map(([key, runs]) =>
+    [key, {pss:middle(runs, 'pss'), live:middle(runs, 'live')}]));
+}
+
+export function budgetSeries(small, live, standard, args, elastic, elasticArgs) {
+  for (const study of [small, live, elastic]) {
     assert.deepEqual(study.order, [...jvms, 'vanilla', 'spigot', 'pillow', 'spigot', 'pillow', 'vanilla']);
     assert.equal(study.java[0], standard.java[0]);
     assert.equal(study.minecraft, standard.minecraft);
@@ -62,10 +85,14 @@ export function budgetSeries(small, live, standard, args) {
   assert.equal(new Set(small.cpus).size, 2);
   assert.ok(small.cpus.every(cpu => standard.cpus.includes(cpu)));
   assert.deepEqual(live.cpus, standard.cpus);
-  assert.equal(small.seed, live.seed);
-  assert.match(small.profile_sha256, /^[a-f0-9]{64}$/);
-  assert.deepEqual(small.flags, [...args.trim().split(/\r?\n/).filter(line => line.startsWith('-')), '-Xlog:gc:file=gc.log']);
-  assert.ok(small.flags.includes('-Xmx512M'));
+  assert.deepEqual(elastic.cpus, standard.cpus);
+  assert.deepEqual(elastic.environment, {MALLOC_ARENA_MAX:'4'});
+  for (const [study, profile, heap] of [[small, args, '-Xmx512M'], [elastic, elasticArgs, '-Xmx4G']]) {
+    assert.equal(study.seed, live.seed);
+    assert.equal(study.profile_sha256, createHash('sha256').update(profile).digest('hex'));
+    assert.deepEqual(study.flags, [...profile.trim().split(/\r?\n/).filter(line => line.startsWith('-')), '-Xlog:gc:file=gc.log']);
+    assert.ok(study.flags.includes(heap));
+  }
   assert.deepEqual(live.flags, ['-Xms512M', '-Xmx4G', '-XX:NativeMemoryTracking=summary', '-Xlog:gc:file=gc.log']);
   const heap = {idle:{}, 1024:{}, released:{}};
   for (const name of jvms) {
@@ -76,6 +103,11 @@ export function budgetSeries(small, live, standard, args) {
       for (const key of ['idle', 'loaded', 'released']) {
         const phase = trial.phases[key];
         assert.ok(Number.isSafeInteger(phase.live_bytes) && phase.live_bytes > 0);
+        const commitments = phase.committed_kib;
+        assert.ok(commitments['Java Heap'] * 1024 >= phase.live_bytes);
+        for (const label of ['Metaspace', 'GC', 'Code', 'Class']) {
+          assert.ok(Number.isSafeInteger(commitments[label]) && commitments[label] > 0);
+        }
         if (name === 'pillow' && key === 'loaded') assert.ok(phase.row_dictionaries > 0);
         else assert.equal(phase.row_dictionaries, 0);
       }
@@ -86,14 +118,15 @@ export function budgetSeries(small, live, standard, args) {
       assert.ok(Math.abs(value - build.median_mib[phase]) <= 0.00501);
       heap[key][name] = build.median_mib[phase];
     }
-    const limited = small.builds[name];
-    for (const run of limited.runs) {
-      assert.ok(run.gc.count > 0 && run.gc.longest_ms > 0 && run.gc.total_ms >= run.gc.longest_ms);
-      for (const p of Object.values(run.phases_kib)) assert.ok(run.peak_rss_kib >= p.rss && p.rss >= p.pss);
+    for (const limited of [small.builds[name], elastic.builds[name]]) {
+      for (const run of limited.runs) {
+        assert.ok(run.gc.count > 0 && run.gc.longest_ms > 0 && run.gc.total_ms >= run.gc.longest_ms);
+        for (const p of Object.values(run.phases_kib)) assert.ok(run.peak_rss_kib >= p.rss && p.rss >= p.pss);
+      }
+      assert.ok(Math.abs(median(limited.runs.map(r => r.peak_rss_kib)) / 1024 - limited.median_mib.peak_rss) <= 0.00501);
     }
-    assert.ok(Math.abs(median(limited.runs.map(r => r.peak_rss_kib)) / 1024 - limited.median_mib.peak_rss) <= 0.00501);
   }
-  return {small: samplePss(small, jvms), live: heap};
+  return {small: samplePss(small, jvms), elastic: samplePss(elastic, jvms), live: heap};
 }
 
 export function memorySeries(results) {

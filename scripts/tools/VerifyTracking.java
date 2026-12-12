@@ -26,6 +26,7 @@ public final class VerifyTracking extends JavaPlugin {
     private final int size = Integer.getInteger("probe.stands", 32);
     private final int warm = size >= 512 ? 80 : 5;
     private final int runs = size >= 512 ? 100 : 10;
+    private final boolean measureMemory = Boolean.getBoolean("probe.memory");
     private final ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     private final List<ServerPlayer> players = new ArrayList<>();
     private final List<ArmorStand> stands = new ArrayList<>();
@@ -39,6 +40,13 @@ public final class VerifyTracking extends JavaPlugin {
     private long nanos, bytes, queryNanos, queryBytes, hits;
 
     public void onEnable() {
+        if (Boolean.getBoolean("probe.elastic")) {
+            long max = Runtime.getRuntime().maxMemory();
+            if (max != 4L * 1024 * 1024 * 1024 || !"4".equals(System.getenv("MALLOC_ARENA_MAX"))) {
+                throw new AssertionError("Expected 4 GiB heap and MALLOC_ARENA_MAX=4");
+            }
+            getLogger().info("Verified 4 GiB heap limit and glibc arena setting");
+        }
         if (Boolean.getBoolean("probe.small")) {
             long max = Runtime.getRuntime().maxMemory();
             int cpus = Runtime.getRuntime().availableProcessors();
@@ -193,6 +201,7 @@ public final class VerifyTracking extends JavaPlugin {
                 queryNanos += elapsed;
                 queryBytes += qAllocated;
                 hits += found;
+                if (measureMemory && tick >= 210 && tick % 5 == 0) getLogger().info("TRACKING_SAMPLE " + tick);
             }
         } else if (tick == 71 + warm + runs) {
             checkField();

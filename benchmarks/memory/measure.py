@@ -70,7 +70,7 @@ def sample(leader):
 
 
 class Session:
-    def __init__(self, folder, name, prepare, *, java=JAVA):
+    def __init__(self, folder, name, prepare, *, java=JAVA, environment=None):
         self.folder = folder
         folder.mkdir()
         binary = ASSETS / ("calcite" if name == "calcite" else name + ".jar")
@@ -90,7 +90,9 @@ class Session:
         self.result["command"] = args
         self.lines = queue.Queue()
         self.errors = []
-        self.proc = subprocess.Popen(args, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        if environment:
+            self.result["environment"] = environment
+        self.proc = subprocess.Popen(args, cwd=folder, env=(os.environ | environment) if environment else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()

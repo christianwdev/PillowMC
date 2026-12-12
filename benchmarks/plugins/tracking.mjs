@@ -5,11 +5,23 @@ import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { at, candidate, compile, dir, hash, prune, scratch, setup, stock } from '../../scripts/tests/harness.mjs';
 import { tracking } from '../../scripts/tests/tracking.mjs';
+import { memoryProbe } from './memory.mjs';
 
 const cache = process.argv[2];
 const small = process.argv.includes('--small-linux');
-const profile = at('benchmarks/memory/small-linux.args');
+const elastic = process.argv.includes('--elastic-linux');
+assert.ok(!(small && elastic), 'Choose one Linux profile');
+assert.ok(!process.env.PILLOW_TEST_PROFILE, 'Use the tracking runner profile options');
+const profileName = elastic ? 'elastic-linux' : 'small-linux';
+const profile = at('benchmarks/memory/' + profileName + '.args');
+if (elastic) {
+  assert.equal(process.env.MALLOC_ARENA_MAX, '4', 'Set MALLOC_ARENA_MAX=4');
+  assert.ok(!process.env.GLIBC_TUNABLES?.includes('glibc.malloc.arena_max='));
+}
 const clients = process.argv.includes('--48') ? 48 : 12;
+const memory = process.argv.includes('--memory');
+if (memory) assert.ok(process.platform === 'linux' && elastic && clients === 48,
+  'Use --memory with --elastic-linux --48 on Linux');
 assert.ok(cache, 'Supply the path to the verified plugin cache');
 const lock = at('benchmarks/plugins/plugins.lock.json');
 const pins = JSON.parse(readFileSync(lock, 'utf8'));
@@ -22,9 +34,14 @@ await compile(false, [at('scripts/tools/VerifyTracking.java')]);
 const joinIntervalMs = clients === 48 ? 200 : 0;
 const preventCramming = clients === 48;
 const report = {joinIntervalMs, preventCramming, plugins, lock:hash(lock), builds:{stock:hash(stock), pillow:hash(candidate)}, passed:[]};
-if (small) report.profile = {name:'small-linux', sha256:hash(profile)};
-for (const [label, jar] of Object.entries({stock, pillow:candidate})) {
-  const cwd = dir(join(scratch, label + '-plugins'));
+if (small || elastic) report.profile = {name:profileName, sha256:hash(profile)};
+if (elastic) report.environment = {MALLOC_ARENA_MAX:process.env.MALLOC_ARENA_MAX};
+const servers = {stock, pillow:candidate};
+const pair = Object.keys(servers);
+const order = memory ? [...pair, ...pair.toReversed(), ...pair.toReversed(), ...pair] : pair;
+for (const [index, label] of order.entries()) {
+  const jar = servers[label];
+  const cwd = dir(join(scratch, (memory ? index + '-' : '') + label + '-plugins'));
   const target = dir(join(cwd, 'plugins'));
   for (const name of plugins) {
     const key = name.toLowerCase();
@@ -38,13 +55,17 @@ for (const [label, jar] of Object.entries({stock, pillow:candidate})) {
   writeFileSync(join(dir(join(target, 'GriefPreventionData')), 'config.yml'),
     'GriefPrevention:\n  MaxPlayersPerIpAddress: ' + clients + '\n  Claims:\n    Mode:\n      world: Survival\n');
   const flags = ['-Duser.home=' + cwd, '-Dprobe.preventCramming=' + preventCramming, '-Dprobe.plugins=' + plugins.join(',')];
-  if (small) flags.push('@' + profile, '-Dprobe.small=true');
-  const result = await tracking(cwd, jar, clients, 1024, flags, joinIntervalMs);
+  if (small || elastic) flags.push('@' + profile, small ? '-Dprobe.small=true' : '-Dprobe.elastic=true');
+  const probe = memory ? memoryProbe(cwd) : undefined;
+  if (memory) flags.push('-Dprobe.memory=true');
+  const result = await tracking(cwd, jar, clients, 1024, flags, joinIntervalMs, probe);
   assert.equal(result.players, clients);
   assert.equal(result.stands, 1024);
   assert.equal(result.runs, 100);
   assert.equal(result.hits, clients * 512 * result.runs);
-  report.passed.push({server:label, clients:result.players, stands:result.stands, queryHits:result.hits});
+  const row = {server:label, clients:result.players, stands:result.stands, queryHits:result.hits};
+  if (probe) row.memory = probe.result();
+  report.passed.push(row);
   prune(cwd);
 }
 writeFileSync(join(scratch, 'plugins.json'), JSON.stringify(report, null, 2) + '\n');

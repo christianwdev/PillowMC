@@ -1,7 +1,7 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
-import { budgetSeries, compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
+import { budgetSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
 import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
@@ -19,7 +19,9 @@ const standard = JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json'));
 data.memory = memorySeries(standard);
 const small = JSON.parse(read('benchmarks/results/small_ryzen_9900x.json'));
 const live = JSON.parse(read('benchmarks/results/live_ryzen_9900x.json'));
-data.budget = budgetSeries(small, live, standard, read('benchmarks/memory/small-linux.args'));
+const elastic = JSON.parse(read('benchmarks/results/elastic_ryzen_9900x.json'));
+data.budget = budgetSeries(small, live, standard, read('benchmarks/memory/small-linux.args'),
+  elastic, read('benchmarks/memory/elastic-linux.args'));
 const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
 data.packets = packetSeries(packets);
 data.wires = wireSeries(JSON.parse(read('benchmarks/results/wires_ryzen_9900x.json')));
@@ -64,6 +66,11 @@ for (const poster of ['world-generation', 'hoppers']) {
 }
 // Keep new markup from loading cached scripts or styles from an older deployment.
 let template = read('site/index.html');
+const connected = connectedMemory(JSON.parse(read('benchmarks/results/elastic_connected_ryzen_9900x.json')),
+  JSON.parse(read('benchmarks/results/elastic_plugins_48_ryzen_9900x.json')));
+template = template.replace('CONNECTED_MEASUREMENTS', Object.entries(connected).map(([key, result]) =>
+  '<tr><th scope="row">' + (key === 'pillow' ? 'PillowMC' : 'Spigot') + '</th><td>' + result.pss.toFixed(2) +
+  '</td><td>' + result.live.toFixed(2) + '</td></tr>').join(''));
 for (const asset of ['style.css', 'site.js']) {
   const version = createHash('sha256').update(read('site/' + asset)).digest('hex').slice(0, 12);
   template = template.replace('"' + asset + '"', '"' + asset + '?v=' + version + '"');

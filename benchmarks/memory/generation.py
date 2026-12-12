@@ -12,8 +12,8 @@ import run
 import verify_pair
 
 
-def trial(path, profile, reverse, radius):
-    name, java = PROFILES[profile]
+def trial(path, profile, reverse, radius, profiles=PROFILES):
+    name, java = profiles[profile]
     binary = ASSETS / (name + ".jar")
     folder = run.new_pregen_dir(str(path), "")
     run.write_spigot_configs(folder, str(SEED))
@@ -26,8 +26,8 @@ def trial(path, profile, reverse, radius):
     Path(str(path) + ".log").write_text("BENCH_JSON:" + json.dumps(result) + "\n")
 
 
-def read_trial(folder, profile, reverse, radius, classpath):
-    name, java = PROFILES[profile]
+def read_trial(folder, profile, reverse, radius, classpath, profiles=PROFILES):
+    name, java = profiles[profile]
     raw = json.loads(Path(str(folder) + ".log").read_text().removeprefix("BENCH_JSON:"))
     if raw["engine"] != profile or raw["threads"] != 16 or raw["mode"] != "pillow-pregen-disk":
         raise ValueError(f"Unexpected engine or worker count in {folder}")

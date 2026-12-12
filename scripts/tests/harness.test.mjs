@@ -6,9 +6,32 @@ import { execFileSync } from 'node:child_process';
 import { at, dir, files, requireLine, run } from './harness.mjs';
 import { validate } from './coverage.mjs';
 import { view, inView } from './flight.mjs';
+import { heapBytes, readRollup } from '../../benchmarks/plugins/memory.mjs';
 
 const work = mkdtempSync(join(dir(at('.tools/tests')), 'runner-'));
 const child = (source, options) => run(work, process.execPath, ['-e', source], options);
+
+test('Line observers receive the PID of the actual child', async () => {
+  let observed;
+  await child('console.log(process.pid)', {line(text, send, fail, pid) {
+    assert.equal(Number(text), pid);
+    observed = pid;
+  }});
+  assert.ok(observed > 0);
+});
+
+test('Connected client memory rejects incomplete or inconsistent snapshots', () => {
+  const rollup = 'Rss:   200 kB\nPss:   180 kB\nPss_Anon:    120 kB\n';
+  assert.deepEqual(readRollup(rollup), {rss:200, pss:180});
+  for (const bad of [rollup + rollup, rollup.slice(0,14), rollup.replace('180','250')]) {
+    assert.throws(() => readRollup(bad));
+  }
+  const histo = '  1:  12  260  [B (java.base)\n  2:  30  200  Test\nTotal 42 460\n';
+  assert.equal(heapBytes(histo), 460);
+  for (const bad of [histo + histo, histo.split('Total')[0], histo.replace('260','250'), histo.replace('42','30')]) {
+    assert.throws(() => heapBytes(bad));
+  }
+});
 
 test('Git parses every checked-out patch including empty context lines', () => {
   for (const kind of ['spigot', 'vanilla']) {

@@ -1,8 +1,9 @@
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { budgetSeries, compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
+import { budgetSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
 
 test('Player load requires alternating pairs, complete ticks and all expected query hits', () => {
   const data = read('tracking');
@@ -232,7 +233,7 @@ test('Published gameplay tables agree with the raw runs', () => {
 const profile = readFileSync('benchmarks/memory/small-linux.args', 'utf8');
 const profileHash = createHash('sha256').update(profile).digest('hex');
 
-test('Memory build regression evidence covers every case, the failed assertion and its recheck', () => {
+test('Memory build regression evidence covers the entire suite and the small-profile recheck', () => {
   const {suite, recheck, profile_sha256} = read('memory_regressions');
   assert.equal(profile_sha256, profileHash);
   const {builds} = read('live');
@@ -247,44 +248,110 @@ test('Memory build regression evidence covers every case, the failed assertion a
   }
   assert.equal(Object.keys(suite.flight).length, 5);
   assert.equal(Object.keys(recheck.flight).length, 1);
-  assert.equal(new Set(suite.results.map(x => x.name)).size, 52);
-  assert.deepEqual(suite.results.filter(x => x.status !== 'passed').map(x => x.name), ['FlatPalette']);
-  assert.match(suite.results.find(r => r.name === 'FlatPalette').error, /Snapshot reindexing/);
-  assert.deepEqual(recheck.results.map(r => r.name), ['Compile','FlatPalette','Reload','NormalFlight']);
+  const cases = execFileSync(process.execPath, ['scripts/test.mjs', '--list'], {encoding:'utf8'})
+    .split(/\r?\n/).filter(line => /^\w+ \w+$/.test(line)).map(line => line.split(' ')[1]);
+  assert.deepEqual(suite.results.map(r => r.name), ['Compile', ...cases]);
+  assert.ok(suite.results.every(r => r.status === 'passed'));
+  assert.deepEqual(recheck.results.map(r => r.name).sort(), ['Compile','FlatPalette','LegacyBlocks','StateTransitions',
+    'TickQueues','ChunkWrappers','SaveSnapshots','Reload','NormalFlight'].sort());
   assert.ok(recheck.results.every(x => x.status === 'passed'));
 });
 
-test('Two-CPU plugin probes used the published profile, seven pinned plugins and identical binaries', () => {
-  const small = read('small');
-  assert.equal(small.profile_sha256, profileHash);
-  for (const clients of [12,48]) {
-    const result = read(clients === 12 ? 'small_plugins' : 'small_plugins_48');
-    assert.equal(result.profile.sha256, profileHash);
-    assert.equal(result.lock, read('mobs_plugins').lock);
-    assert.deepEqual(result.plugins, read('mobs_plugins').plugins);
-    assert.equal(result.joinIntervalMs, clients === 48 ? 200 : 0);
-    assert.equal(result.preventCramming, clients === 48);
-    assert.deepEqual(result.passed.map(row => row.server), ['stock','pillow']);
-    for (const row of result.passed) {
-      assert.equal(result.builds[row.server], small.builds[row.server === 'stock' ? 'spigot' : 'pillow'].sha256);
-      assert.deepEqual(row, {server:row.server, clients, stands:1024, queryHits:clients * 512 * 100});
+for (const mode of ['small', 'elastic']) {
+  test(mode + ' plugin runs used seven pinned plugins and the measured JARs and profile', () => {
+    const study = read(mode);
+    for (const clients of [12,48]) {
+      const result = read(mode + (clients === 12 ? '_plugins' : '_plugins_48'));
+      assert.equal(result.profile.sha256, study.profile_sha256);
+      assert.equal(result.profile.name, mode + '-linux');
+      if (mode === 'elastic') assert.deepEqual(result.environment, study.environment);
+      assert.equal(result.lock, read('mobs_plugins').lock);
+      assert.deepEqual(result.plugins, read('mobs_plugins').plugins);
+      assert.equal(result.joinIntervalMs, clients === 48 ? 200 : 0);
+      assert.equal(result.preventCramming, clients === 48);
+      assert.deepEqual(result.passed.map(row => row.server), ['stock','pillow']);
+      for (const row of result.passed) {
+        assert.equal(result.builds[row.server], study.builds[row.server === 'stock' ? 'spigot' : 'pillow'].sha256);
+        assert.deepEqual(row, {server:row.server, clients, stands:1024, queryHits:clients * 512 * 100});
+      }
+    }
+  });
+}
+
+test('All seven plugin operations survived restart on the measured binaries', () => {
+  const report = read('memory_operations');
+  const reference = read('elastic_plugins_48');
+  assert.equal(report.lock, reference.lock);
+  assert.equal(report.profiled, false);
+  assert.equal(Object.keys(report.stock.dependencies).length, 15);
+  assert.deepEqual(report.stock.dependencies, report.pillow.dependencies);
+  for (const name of ['stock', 'pillow']) {
+    assert.equal(report[name].binary, reference.builds[name]);
+    for (const phase of ['write', 'read']) {
+      const result = report[name].phases[phase];
+      assert.equal(result.phase, phase);
+      assert.deepEqual(result.checks, read('plugins').stock.phases.write.checks);
+      assert.deepEqual(Object.keys(result.versions).sort(), [...reference.plugins].sort());
+      assert.deepEqual(result.versions, report.stock.phases.write.versions);
+    }
+  }
+});
+
+test('Memory under plugin load uses the same verified workload in both starting orders', () => {
+  const data = read('elastic_connected'), reference = read('elastic_plugins_48');
+  const table = connectedMemory(data, reference);
+  const docs = readFileSync('benchmarks/memory/README.md', 'utf8');
+  for (const [key, label] of [['pillow','PillowMC'], ['stock','Spigot']]) {
+    assert.ok(docs.includes('| ' + label + ' | ' + table[key].pss.toFixed(2) + ' MiB | ' + table[key].live.toFixed(2) + ' MiB |'));
+  }
+  for (const change of [
+    d => d.profile.sha256 = 'wrong',
+    d => d.passed[0].queryHits--,
+    d => d.passed[1].memory.samples_kib.pop(),
+    d => d.passed[2].memory.samples_kib[0].pss = 0,
+    d => d.passed[3].memory.live_bytes = -1,
+    d => d.passed.pop()
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    assert.throws(() => connectedMemory(copy, reference));
+  }
+});
+
+test('Small host stress test keeps the same two JARs and covers each release', () => {
+  const study = read('small');
+  const repeat = read('small_cycles');
+  assert.equal(repeat.cycles, 5);
+  assert.deepEqual(repeat.cpus, study.cpus);
+  assert.deepEqual(repeat.runs.map(r => r.profile), ['pillow','spigot']);
+  for (const {profile, pss_kib} of repeat.runs) {
+    assert.equal(study.builds[profile].sha256, repeat.builds[profile]);
+    assert.deepEqual(repeat.profiles[profile], [profile, ['java', ...study.flags.slice(0, -1)]]);
+    assert.ok(pss_kib.idle > 0 && pss_kib.settled > 0);
+    for (let index=1; index<=repeat.cycles; index++) {
+      assert.ok(pss_kib['loaded' + index] > 0 && pss_kib['released' + index] > 0);
     }
   }
 });
 
 test('Live heap and Linux process comparisons agree with their independent raw samples and tables', () => {
   const small = read('small'), live = read('live'), standard = read('memory');
-  const {small: pss, live: heap} = budgetSeries(small, live, standard, profile);
+  const elastic = read('elastic');
+  const elasticArgs = readFileSync('benchmarks/memory/elastic-linux.args', 'utf8');
+  const {small: pss, live: heap, elastic: tuned} = budgetSeries(small, live, standard, profile, elastic, elasticArgs);
   const docs = readFileSync('benchmarks/memory/README.md', 'utf8');
   const mib = v => v.toFixed(2) + ' MiB';
   for (const [k,name] of Object.entries({pillow:'PillowMC',spigot:'Spigot',vanilla:'Vanilla'})) {
     assert.ok(docs.includes('| ' + [name,...[heap.idle[k],heap[1024][k],heap.released[k]].map(mib)].join(' | ') + ' |'));
     const row = [pss.idle[k], pss[256][k], pss[1024][k], pss.released[k], small.builds[k].median_mib.peak_rss];
     assert.ok(docs.includes('| ' + [name,...row.map(mib)].join(' | ') + ' |'));
+    const large = [tuned.idle[k], tuned[256][k], tuned[1024][k], tuned.released[k], elastic.builds[k].median_mib.peak_rss];
+    assert.ok(docs.includes('| ' + [name,...large.map(mib)].join(' | ') + ' |'));
   }
   for (const change of [
     (s,l) => l.builds.vanilla.runs[1].phases.released.sections++,
     (s,l) => l.builds.pillow.runs[0].phases.loaded.row_dictionaries = 0,
+    (s,l) => l.builds.pillow.runs[0].phases.loaded.committed_kib['Java Heap'] = 1,
     (s,l) => l.builds.spigot.median_mib.idle++,
     (s,l) => l.cpus.pop(),
     s => s.cpus.push(3),
@@ -298,7 +365,18 @@ test('Live heap and Linux process comparisons agree with their independent raw s
   ]) {
     const a = structuredClone(small), b = structuredClone(live);
     change(a,b);
-    assert.throws(() => budgetSeries(a,b,standard,profile));
+    assert.throws(() => budgetSeries(a,b,standard,profile,elastic,elasticArgs));
+  }
+  for (const change of [
+    e => e.environment.MALLOC_ARENA_MAX = '8',
+    e => e.cpus.pop(),
+    e => e.flags.pop(),
+    e => e.builds.spigot.runs[1].phases_kib.released.pss++,
+    e => e.builds.pillow.runs[1].still_loaded++
+  ]) {
+    const altered = structuredClone(elastic);
+    change(altered);
+    assert.throws(() => budgetSeries(small,live,standard,profile,altered,elasticArgs));
   }
 });
 

@@ -62,6 +62,7 @@ function updateMemory() {
   byId('memory-method').textContent = live
     ? 'Each reading follows a full garbage collection. These values count reachable Java objects. They exclude unused heap space and native memory. All three servers released every target chunk and retained zero chunk sections.'
     : (standard ? 'Each JVM used a 512 MiB initial heap and a 4 GiB limit. Calcite ran with its native defaults.'
+      : mode === 'elastic' ? 'All three JVMs used the same 96 MiB initial heap, 4 GiB limit, periodic G1 collections and four glibc allocation arenas. These settings can increase collection frequency and slow heavy generation.'
       : 'All three JVMs used the same Linux settings with a 96 MiB initial heap, a 512 MiB limit and periodic G1 collections.')
       + ' Each server opened the same saved Vanilla world. Proportional set size (PSS) includes private memory and a share of common pages. The harness requested no garbage collections.';
   byId('memory-poster').href = 'pillowmc-' + mode + '.svg';

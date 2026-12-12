@@ -98,7 +98,7 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
           fail(new Error(text));
         }
         if (!failure && line) {
-          try { line(text, send, fail); } catch (e) { fail(e); }
+          try { line(text, send, fail, child.pid); } catch (e) { fail(e); }
         }
       });
     }

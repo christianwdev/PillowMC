@@ -10,11 +10,45 @@ import measure
 import budget
 import cycles
 import generation
+import elastic_generation
+import regressions
 import live_heap
 from summarize import PHASES, read_run
 
 
+class RegressionEvidenceTests(unittest.TestCase):
+    def test_wrong_profile_incomplete_run_and_unsettled_view_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "NormalFlight").mkdir()
+            trace = root / "NormalFlight" / "flight.jsonl"
+            state = dict(phase="settle", missing=0, extra=0, loaded=42, received=52, forgotten=10)
+            trace.write_text(json.dumps(state))
+            report = dict(plan=["NormalFlight"], sha256="a", stock={"sha256": "b"},
+                          results=[dict(name=name, status="passed") for name in ("Compile", "NormalFlight")])
+            path = root / "report.json"
+            path.write_text(json.dumps(report))
+            self.assertEqual(regressions.batch(root, None)["flight"]["NormalFlight"], state)
+            with self.assertRaisesRegex(ValueError, "profile"):
+                regressions.batch(root, {"name": "small-linux"})
+            for changes in (dict(phase="back"), dict(missing=1), dict(extra=1), dict(loaded=41)):
+                trace.write_text(json.dumps(state | changes))
+                with self.assertRaisesRegex(ValueError, "Unsettled"):
+                    regressions.batch(root, None)
+            for bad in ([report["results"][0]], [report["results"][0], dict(name="NormalFlight", status="skipped")]):
+                path.write_text(json.dumps(report | dict(results=bad)))
+                with self.assertRaisesRegex(ValueError, "Incomplete"):
+                    regressions.batch(root, None)
+
+
 class BudgetTests(unittest.TestCase):
+    def test_small_cycles_match_the_budget_profile_without_a_second_gc_log(self):
+        profiles = cycles.small_profiles()
+        self.assertEqual(set(profiles), {"pillow", "spigot"})
+        for name, (jar, command) in profiles.items():
+            self.assertEqual(name, jar)
+            self.assertEqual(command + ["-Xlog:gc:file=gc.log"], budget.flags())
+
     def test_rotated_fresh_starts(self):
         trials = list(budget.plan("small"))
         self.assertEqual(len(set(folder for folder, _ in trials)), 9)
@@ -28,6 +62,14 @@ class BudgetTests(unittest.TestCase):
         for text in ("Using G1", log.replace("G1", "Serial"), log.rstrip()[:-1]):
             with self.assertRaises(ValueError):
                 budget.pauses(text)
+
+    def test_elastic_generation_uses_one_binary_and_distinct_launch_settings(self):
+        standard, elastic = (elastic_generation.PROFILES[p] for p in ("standard", "elastic"))
+        self.assertEqual(standard, ("pillow", measure.JAVA + ["-Xlog:gc:file=gc.log"]))
+        self.assertEqual(elastic, ("pillow", budget.flags(budget.ELASTIC)))
+        with patch.dict(budget.os.environ, {"MALLOC_ARENA_MAX": "2"}):
+            with self.assertRaisesRegex(ValueError, "inherited"):
+                elastic_generation.measure("unused", "stock", 24)
 
     def test_budget_is_same_for_every_launch(self):
         java = budget.flags()
@@ -44,6 +86,41 @@ class BudgetTests(unittest.TestCase):
                 self.assertEqual(session.call_args.kwargs["java"], java)
             self.assertEqual(server.finish.call_count, 3)
 
+    def test_elastic_keeps_the_4g_ceiling_and_limits_native_arenas_for_all_engines(self):
+        java = budget.flags(budget.ELASTIC)
+        self.assertEqual([x for x in java if x.startswith("-Xmx")], ["-Xmx4G"])
+        self.assertEqual([x for x in java if x.startswith("-Xms")], ["-Xms96M"])
+        self.assertIn("-XX:G1HeapRegionSize=1M", java)
+        self.assertNotIn("-XX:NativeMemoryTracking=summary", java)
+        with tempfile.TemporaryDirectory() as temp, patch.object(budget, "Session") as session:
+            server = session.return_value
+            server.result = {"still_loaded": 0}
+            with patch.dict(budget.os.environ, {"GLIBC_TUNABLES": "glibc.malloc.arena_max=8"}):
+                with self.assertRaisesRegex(ValueError, "competing"):
+                    budget.trial(Path(temp), "pillow", budget.ELASTIC)
+                session.assert_not_called()
+            for name in budget.ENGINES:
+                budget.trial(Path(temp), name, budget.ELASTIC)
+                self.assertEqual(session.call_args.kwargs["java"], java)
+                self.assertEqual(session.call_args.kwargs["environment"], {"MALLOC_ARENA_MAX": "4"})
+
+    NATIVE = """Total: reserved=512KB, committed=235KB
+-     Java Heap (reserved=256KB, committed=128KB)
+-     Metaspace (reserved=96KB, committed=40KB)
+        (mmap: reserved=96KB, committed=40KB, at peak)
+-            GC (reserved=80KB, committed=30KB)
+-          Code (reserved=40KB, committed=20KB)
+-         Class (reserved=40KB, committed=17KB)
+"""
+
+    def test_native_summary_rejects_mixed_or_missing_categories_and_impossible_values(self):
+        expected = {"Java Heap":128, "Metaspace":40, "GC":30, "Code":20, "Class":17}
+        self.assertEqual(budget.native_committed(self.NATIVE), expected)
+        for bad in (self.NATIVE * 2, self.NATIVE.split("Class")[0], self.NATIVE.replace("128KB", "257KB"),
+                    self.NATIVE.replace("235KB", "135KB"), "Native memory tracking is not enabled"):
+            with self.assertRaises(ValueError):
+                budget.native_committed(bad)
+
     def test_live_summary_requires_matching_scan_and_release(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -56,11 +133,13 @@ class BudgetTests(unittest.TestCase):
                         "2: 500 1000 net.minecraft.world.level.chunk.PalettedContainer$PackedRows\n"
                         f"Total {n+500} 2234\n")
                 (folder / (phase + "-histo")).write_text(text)
+                (folder / (phase + "-native")).write_text(self.NATIVE)
                 result["phases"][phase] = live_heap.histogram(text)
             def check():
                 (folder / "result.json").write_text(json.dumps(result))
                 return budget.live_run(folder, "pillow", "jar")
             self.assertEqual(check()["phases"]["loaded"]["row_dictionaries"], 500)
+            self.assertEqual(check()["phases"]["loaded"]["committed_kib"]["GC"], 30)
             for key, value in [("engine", "vanilla"), ("command", ["java"]), ("sha256", "wrong")]:
                 with patch.dict(result, {key:value}), self.assertRaises(ValueError):
                     check()
@@ -247,6 +326,37 @@ class GenerationTests(unittest.TestCase):
 
 
 class PublishedResultsTests(unittest.TestCase):
+    def test_elastic_generation_uses_the_measured_server_and_counts_every_window(self):
+        root = Path(__file__).resolve().parents[1] / "results"
+        data = json.loads((root / "elastic_generation_ryzen_9900x.json").read_text())
+        process = json.loads((root / "elastic_ryzen_9900x.json").read_text())
+        self.assertEqual(data["pillow_sha256"], process["builds"]["pillow"]["sha256"])
+        self.assertEqual(data["elastic_profile_sha256"], measure.digest(budget.ELASTIC))
+        self.assertEqual(data["elastic_profile_sha256"], process["profile_sha256"])
+        self.assertEqual(data["cpus"], process["cpus"])
+        self.assertEqual((data["radius_chunks"], data["warmup_radius_chunks"]), (24, 16))
+        self.assertEqual(set(data["profiles"]), set(elastic_generation.PROFILES))
+        for key, run in data["profiles"].items():
+            self.assertEqual(run["java"], elastic_generation.PROFILES[key][1])
+            self.assertEqual(run["environment"], budget.ARENAS if key == "elastic" else {})
+            for direction in ("forward", "reverse"):
+                trial = run[direction]
+                self.assertEqual(trial["seed"], str(measure.SEED))
+                self.assertEqual(trial["threads"], 16)
+                self.assertEqual(trial["engine"], key)
+                self.assertEqual(trial["mode"], "pillow-pregen-disk")
+                self.assertGreater(trial["peak_rss_mb"], 0)
+                self.assertGreaterEqual(trial["gc"]["total_ms"], trial["gc"]["longest_ms"])
+                centers = generation.run.pregen_centers(24 * 16, 4, direction == "reverse")
+                self.assertEqual([w["center"] for w in trial["windows"]], [[c, c] for c in centers])
+                for window in trial["windows"]:
+                    self.assertEqual(window["chunks"], 49 ** 2)
+                    self.assertGreaterEqual(window["target_sectors"], window["chunks"])
+                    self.assertGreater(window["wall_s"], 0)
+            recomputed = generation.verify_pair.combine(run["forward"], run["reverse"])
+            for phase in ("first", "sustained", "all"):
+                self.assertEqual(run[phase], recomputed[phase])
+
     def test_snapshot_comparison(self):
         path = Path(__file__).resolve().parents[1] / "results" / "memory_snapshots_ryzen_9900x.json"
         data = json.loads(path.read_text())
