@@ -56,6 +56,11 @@ export function posters(data) {
     note:'One tracking pass and 12 queries per tick. Stationary clients, 80 warmup ticks and 100 measured ticks.',
     labels:{pillow:'PillowMC', stock:'Stock Spigot'},
     values:data.tracking[12].tick50, digits:2});
+  poster({id:'mobs', title:'640 active mobs', metric:'Median milliseconds per tick  ·  Lower is better',
+    caption:'64,000 plugin callbacks  ·  Four starts per server  ·  Six logical CPUs',
+    note:'Pigs with AI enabled in 36 force-loaded chunks. No players. 120 warmup ticks and 100 measured ticks.',
+    labels:{pillow:'PillowMC', stock:'Stock Spigot'},
+    values:data.mobs.tick50, digits:2});
   poster({id:'compression', title:'Chunk packet compression', metric:'Packets per second  ·  Higher is better',
     caption:'One logical CPU  ·  Median of three starts  ·  13,500 timed packets per run  ·  Java 25',
     note:'225 captured Spigot packets. Optional libdeflate produced 0.52% more bytes. Excludes encoding and delivery.',

@@ -69,6 +69,15 @@ function updateLoad() {
   chart('load-chart', results.tracking[clients][metric], {pillow:'PillowMC', stock:'Stock Spigot'}, 2);
 }
 
+function updateMobs() {
+  const metric = selected('mobs');
+  const labels = {tick50:'Median ms per tick', tick95:'P95 ms per tick', allocation:'MiB allocated per tick'};
+  const hint = document.createElement('span');
+  hint.textContent = '↓ Lower is better';
+  byId('mobs-metric').replaceChildren(labels[metric], hint);
+  chart('mobs-chart', results.mobs[metric], {pillow:'PillowMC', stock:'Stock Spigot'}, 2);
+}
+
 function updateCompression() {
   const metric = selected('compression');
   const units = {rate:'Packets per second', heap:'Heap bytes per packet', bytes:'Compressed bytes per packet'};
@@ -126,6 +135,7 @@ for (const group of document.querySelectorAll('.segments')) {
       else if (button.dataset.packets) updatePackets();
       else if (button.dataset.compression) updateCompression();
       else if (button.dataset.load || button.dataset.viewers) updateLoad();
+      else if (button.dataset.mobs) updateMobs();
       else updateWorld();
     };
   }
@@ -137,6 +147,7 @@ updateMemory();
 updatePackets();
 updateCompression();
 updateLoad();
+updateMobs();
 
 function duration(seconds) {
   if (seconds < 1) return '< 1s';

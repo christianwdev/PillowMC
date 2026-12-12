@@ -102,32 +102,58 @@ export function compressionSeries(results, packets) {
 
 // Four paired rounds alternate startup order. Each tick percentile is from
 // one server's 100-tick ring, so aggregate the per-run values independently.
-export function trackingSeries({builds, samples}, players = 12) {
+function checkPairs(builds, samples) {
+  assert.match(builds.stock, /^[0-9a-f]{64}$/);
+  assert.match(builds.pillow, /^[0-9a-f]{64}$/);
   assert.notEqual(builds.pillow, builds.stock);
   assert.equal(samples.length, 8);
-  const series = {tick50:{}, tick95:{}, tracking:{}, queries:{}};
   for (const [index, row] of samples.entries()) {
     assert.equal(row.server, ['stock','pillow','pillow','stock'][index % 4]);
     assert.equal(row.round, Math.floor(index / 2) + 1);
+    for (const key of ['tick50','tick95','bytes']) assert.ok(Number.isSafeInteger(row[key]) && row[key] > 0);
+    assert.ok(row.tick95 >= row.tick50);
+  }
+}
+
+function middle(rows, fn) {
+  assert.equal(rows.length, 4);
+  const values = rows.map(fn).sort((a,b) => a - b);
+  return (values[1] + values[2]) / 2;
+}
+
+export function mobSeries({builds, samples, mobs, warmup, ticks, events}) {
+  checkPairs(builds, samples);
+  assert.equal(mobs, 640);
+  assert.equal(warmup, 120);
+  assert.equal(ticks, 100);
+  assert.equal(events, mobs * ticks);
+  const series = {tick50:{}, tick95:{}, allocation:{}};
+  for (const server of ['pillow','stock']) {
+    const rows = samples.filter(row => row.server === server);
+    series.tick50[server] = middle(rows, r => r.tick50 / 1e6);
+    series.tick95[server] = middle(rows, r => r.tick95 / 1e6);
+    series.allocation[server] = middle(rows, r => r.bytes / ticks / 1048576);
+  }
+  return series;
+}
+
+export function trackingSeries({builds, samples}, players = 12) {
+  checkPairs(builds, samples);
+  const series = {tick50:{}, tick95:{}, tracking:{}, queries:{}};
+  for (const row of samples) {
     assert.equal(row.players, players);
     assert.equal(row.stands, 1024);
     assert.equal(row.runs, 100);
     assert.equal(row.hits, row.players * row.stands / 2 * row.runs);
-    for (const key of ['ns','queryNs','tick50','tick95','bytes','queryBytes'])
+    for (const key of ['ns','queryNs','queryBytes'])
       assert.ok(Number.isSafeInteger(row[key]) && row[key] > 0);
-    assert.ok(row.tick95 >= row.tick50);
   }
   for (const server of ['pillow','stock']) {
-    assert.match(builds[server], /^[0-9a-f]{64}$/);
     const rows = samples.filter(row => row.server === server);
-    const middle = fn => {
-      const values = rows.map(fn).sort((a,b) => a - b);
-      return (values[1] + values[2]) / 2;
-    };
-    series.tick50[server] = middle(r => r.tick50 / 1e6);
-    series.tick95[server] = middle(r => r.tick95 / 1e6);
-    series.tracking[server] = middle(r => r.ns / r.runs / 1e3);
-    series.queries[server] = middle(r => r.queryNs / r.runs / 1e3);
+    series.tick50[server] = middle(rows, r => r.tick50 / 1e6);
+    series.tick95[server] = middle(rows, r => r.tick95 / 1e6);
+    series.tracking[server] = middle(rows, r => r.ns / r.runs / 1e3);
+    series.queries[server] = middle(rows, r => r.queryNs / r.runs / 1e3);
   }
   return series;
 }

@@ -19,7 +19,7 @@ export async function installPlugin(cwd, name) {
 async function plugin(cwd, name, marker, jar = candidate) {
   await installPlugin(cwd, name);
   const output = await server(cwd, {
-    jar, flat:name !== 'RegionAttributes',
+    jar, flat:name !== 'RegionAttributes', activeAnimals:name === 'ActiveMobs',
     // Manual tick loops must finish every tile, even on a cold or busy JVM.
     tileBudget:name === 'HopperBatches' ? 60000 : 50,
     flags:['-Dpillowmc.verifyRegionAttributes=true', '-Dpillow.test.expectBatch=' + (jar === candidate)],
@@ -134,6 +134,8 @@ async function reload(cwd) {
 }
 
 export function integration(add) {
+  add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
+  add('parity', 'StockActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /, stock));
   add('server', 'SaveSnapshots', cwd => plugin(cwd, 'SaveSnapshots', /SAVE_SNAPSHOTS_OK 17 reverse-order saves/));
   add('server', 'ParallelLight', cwd => plugin(cwd, 'ParallelLight', /PARALLEL_LIGHT_OK 24576 cells/));
   add('server', 'ChunkSender', cwd => plugin(cwd, 'ChunkSender', /SENDER_OK 500 batches/));

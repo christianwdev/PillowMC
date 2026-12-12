@@ -6,7 +6,9 @@ We ran ten pinned plugins on Spigot 26.3 and PillowMC with Java 25 on the same R
 
 ## Connected clients
 
-The [player tracking workload](../tracking/README.md) ran separately on both servers with 12 loopback clients, 1,024 armor stands and the seven plugins below. All seven stayed enabled at the start and end of the measurement. The [client report](../results/tracking_plugins_ryzen_9900x.json) and [operations and restart report for the tracking build](../results/tracking_operations_ryzen_9900x.json) identify the builds. GriefPrevention used Survival claims and a 12-client loopback limit for the connected test.
+We repeated the [tracking workload](../tracking/README.md) with all seven plugins enabled and 1,024 armor stands. Both servers passed the [12-client test](../results/mobs_plugins_ryzen_9900x.json), the [48-client test](../results/mobs_plugins_48_ryzen_9900x.json) and the [operations and restart checks](../results/mobs_operations_ryzen_9900x.json). The connected checks verified spawn and removal packets, viewer counts, plugin status, player survival and 614,400 or 2,457,600 query matches.
+
+A burst of 48 simultaneous logins filled WorldGuard’s join queue on stock. A paced trial then lost one PillowMC viewer to cramming damage when all clients shared one position in a Multiverse Survival world. For the final 48-client check, both servers admitted a client every 200 ms and disabled cramming damage in the disposable test world. The 12-client check used simultaneous joins and normal cramming rules. GriefPrevention used Survival claims and an IP limit matching the client count. This tests connected clients after login. It does not establish burst login capacity.
 
 ## Seven plugins together
 

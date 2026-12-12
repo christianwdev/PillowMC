@@ -143,6 +143,9 @@ public final class RuntimeBenchSuite {
             forceLoadRadius(level, 0, 0, 5);
             configureDeterministicRules(level, 0);
 
+            awaitTickingArea(level, 4);
+            ChunkBenchPlugin.awaitRegionLight(level, 0, 0, 5);
+
             // Build deterministic obstacle maze for PathFinder + BlockCollisions + Redstone + Fluids
             buildMazeArena(world, 0, 0, 48);
 
@@ -155,7 +158,7 @@ public final class RuntimeBenchSuite {
             // 3. Exact EntitySectionStorage spatial query parity: 120 static entities + 400 AABB queries
             String entityQuerySha = verifyEntityQueryParity(world, level);
 
-            // 4. Exact Redstone + Fluid tick parity: 16 circuits + 8 water cascades ticked 80 times
+            // 4. Exact Redstone + Fluid tick parity: 8 circuits + 6 water cascades ticked 80 times
             String redstoneFluidSha = verifyRedstoneAndFluidParity(world, level);
 
             // 5. Exact Chunk+Light Packet serialization parity across 9x9 = 81 deterministic chunks
@@ -859,6 +862,27 @@ public final class RuntimeBenchSuite {
         return HexFormat.of().formatHex(md.digest()) + " (hits=" + totalFound + ")";
     }
 
+    // A FULL chunk can still be waiting for its entity data. Scheduled block and
+    // fluid ticks skip such chunks, so never start the fixture in a partial view.
+    private static void awaitTickingArea(ServerLevel level, int radius) {
+        long start = System.nanoTime();
+        // EntityStorage deserializes on the server executor, not the chunk queue.
+        level.getServer().managedBlock(() -> {
+            level.entityManager.processPendingLoads();
+            for (int z = -radius; z <= radius; z++) {
+                for (int x = -radius; x <= radius; x++) {
+                    if (!level.isPositionTickingWithEntitiesLoaded(ChunkPos.pack(x, z))) {
+                        if (System.nanoTime() - start > 15_000_000_000L) {
+                            throw new IllegalStateException("Runtime chunk not ticking at " + x + "," + z);
+                        }
+                        return false;
+                    }
+                }
+            }
+            return true;
+        });
+    }
+
     private static String verifyRedstoneAndFluidParity(World world, ServerLevel level) throws Exception {
         for (int c = 0; c < 8; c++) {
             int ox = -48 + (c % 4) * 24;
@@ -871,8 +895,20 @@ public final class RuntimeBenchSuite {
             world.getBlockAt(wx, 75, wz).setType(Material.STONE, false);
             world.getBlockAt(wx, 76, wz).setType(Material.WATER, true);
         }
+        // Manual ticks run back-to-back. Let light from this tick propagate before
+        // the next wave of fluid and redstone edits, including the neighbor ring.
+        ChunkBenchPlugin.awaitRegionLight(level, 0, 0, 5);
         for (int t = 0; t < 80; t++) {
             level.tick(() -> true);
+            ChunkBenchPlugin.awaitRegionLight(level, 0, 0, 5);
+        }
+        // Equal hashes are insufficient if neither world processed scheduled fluid ticks.
+        for (int w = 0; w < 6; w++) {
+            int wx = -40 + (w % 3) * 24;
+            int wz = 24 + (w / 3) * 20;
+            if (world.getBlockAt(wx + 1, 75, wz).getType() != Material.WATER) {
+                throw new AssertionError("Water cascade did not flow at " + wx + "," + wz);
+            }
         }
         MessageDigest md = MessageDigest.getInstance("SHA-256");
         ByteBuffer buf = ByteBuffer.allocate(4);
@@ -941,14 +977,7 @@ public final class RuntimeBenchSuite {
     private static String verifyPacketParity(ServerLevel level, int cx0, int cz0, int radius) throws Exception {
         ServerChunkCache chunkSource = level.getChunkSource();
         net.minecraft.server.level.ThreadedLevelLightEngine lightEngine = chunkSource.getLightEngine();
-        // Drain light engine cleanly
-        CompletableFuture<?> wf = lightEngine.waitForPendingTasks(cx0, cz0);
-        lightEngine.tryScheduleUpdate();
-        while (!wf.isDone()) {
-            if (!chunkSource.pollTask()) Thread.onSpinWait();
-        }
-        wf.join();
-        while (chunkSource.pollTask()) {}
+        ChunkBenchPlugin.awaitRegionLight(level, cx0, cz0, radius);
 
         MessageDigest mdChunk = MessageDigest.getInstance("SHA-256");
         MessageDigest mdLight = MessageDigest.getInstance("SHA-256");

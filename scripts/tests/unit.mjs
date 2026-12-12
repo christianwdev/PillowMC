@@ -1,4 +1,5 @@
-import { delimiter } from 'node:path';
+import assert from 'node:assert/strict';
+import { delimiter, join } from 'node:path';
 import { at, bin, classes, classpath, nativeArgs, read, requireLine, run, testPath, vector } from './harness.mjs';
 
 const tests = {
@@ -31,6 +32,7 @@ export async function verify(cwd, name, pattern, args=[], flags=[], cp=testPath)
   const output = await run(cwd, bin('java'), ['-Xmx768M', '-XX:ActiveProcessorCount=4', ...flags,
     '-cp', cp, verifier(name), ...args.map(String)], {log:name+'.log'});
   requireLine(output, pattern);
+  return output;
 }
 
 export function units(add) {
@@ -38,6 +40,12 @@ export function units(add) {
     const flags = name === 'TerrainKernels' ? ['-Dpillow.test.expectVector=false'] : [];
     add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
   }
+  add('parity', 'Movement', async cwd => {
+    const pattern = /MOVEMENT_OK [0-9a-f]{64}/;
+    const stock = await verify(join(cwd, 'stock'), 'Movement', pattern, [], [], [classes, classpath('stock')].join(delimiter));
+    const pillow = await verify(join(cwd, 'pillow'), 'Movement', pattern);
+    assert.equal(pillow.match(pattern)[0], stock.match(pattern)[0]);
+  });
   add('parity', 'StockMobAi', cwd => verify(cwd, 'MobAi', tests.MobAi, [], [], [classes, classpath('stock')].join(delimiter)));
   add('parity', 'StockLightPackets', cwd => verify(cwd, 'LightPackets', tests.LightPackets, [], [], [classes, classpath('stock')].join(delimiter)));
   add('parity', 'StockVarInts', cwd => verify(cwd, 'VarInts', tests.VarInts, [], [], [classes, classpath('stock')].join(delimiter)));

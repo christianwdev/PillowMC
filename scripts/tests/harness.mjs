@@ -135,7 +135,7 @@ export async function compile(withStock, sources) {
   }
 }
 
-export function server(cwd, {jar=candidate, flags=[], properties={}, flat=false, tileBudget=50, ...options} = {}) {
+export function server(cwd, {jar=candidate, flags=[], properties={}, flat=false, tileBudget=50, activeAnimals=false, ...options} = {}) {
   dir(cwd);
   writeFileSync(join(cwd, 'eula.txt'), 'eula=true\n');
   const config = {
@@ -152,7 +152,8 @@ export function server(cwd, {jar=candidate, flags=[], properties={}, flat=false,
   writeFileSync(join(cwd, 'server.properties'), Object.entries(config).map(([k,v]) => k+'='+v+'\n').join(''));
   writeFileSync(join(cwd, 'bukkit.yml'), 'settings:\n  allow-end: false\n  connection-throttle: -1\n');
   writeFileSync(join(cwd, 'spigot.yml'), 'settings:\n  restart-on-crash: false\n' +
-    'world-settings:\n  default:\n    max-tick-time:\n      tile: ' + tileBudget + '\n');
+    'world-settings:\n  default:\n    max-tick-time:\n      tile: ' + tileBudget + '\n' +
+    (activeAnimals ? '    entity-activation-range:\n      animals: 0\n' : ''));
   return run(cwd, bin('java'), ['-Xms384M','-Xmx3G','-XX:+UseCompactObjectHeaders', vector,
     ...flags, '-jar', jar, '--nogui'], {seconds:180, ...options});
 }

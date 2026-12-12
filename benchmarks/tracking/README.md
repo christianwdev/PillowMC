@@ -31,11 +31,27 @@ Median tick time was 39.1% lower and P95 was 41.2% lower. The tracking pass took
 * After 80 warmup ticks, the plugin times 100 passes. The server's 100-entry tick ring supplies the 50th and 95th sorted samples. Tracking and queries use separate elapsed timers within the tick. Their values are means per tick within each JVM. Allocation uses the [current thread’s allocation counter](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/ThreadMXBean.html#getCurrentThreadAllocatedBytes()). It excludes other threads and native memory. The per-run counters in the JSON are totals across the timed loop, except for the two tick percentiles.
 * The harness rejects missing viewers, incorrect hide/show or teleport packets, stale passenger ranges, incorrect query results and incomplete runs. It checks query iteration order across negative section coordinates, including when a predicate performs a nested query or removes an entity.
 
+## Active mobs
+
+[All eight runs and JAR hashes](../results/mobs_ryzen_9900x.json) · [Test plugin](../../scripts/tools/VerifyActiveMobs.java) · [Interactive chart](https://christianwdev.github.io/PillowMC/#mobs)
+
+| Server | Median tick | P95 tick | Server-thread allocation per tick |
+| --- | ---: | ---: | ---: |
+| PillowMC | 5.21 ms | 6.17 ms | 2.69 MiB |
+| Stock Spigot | 6.17 ms | 7.21 ms | 3.60 MiB |
+
+Median tick time was 15.7% lower, P95 was 14.3% lower and server-thread allocation was 25.3% lower. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
+
+* Each fresh flat world had 36 force-loaded chunks and no clients. Both servers used Spigot’s `animals: 0` activation range to keep animals active without nearby players. We spawned 640 pigs in the same grid with normal AI and an extra counting goal that claims no controls. Movement and collisions can vary between starts.
+* After 120 warmup ticks, the test plugin called `setRemainingAir` on each pig once per tick for 100 ticks. It alternated between cancelling the event and replacing the amount. The probe checked the resulting value, all 64,000 callbacks, and exactly 100 counting-goal ticks for each of the 640 valid pigs.
+* The server’s 100 most recent tick durations give the 50th and 95th sorted values in nanoseconds. Allocation is the change in the server thread’s allocation counter across the same 100 ticks, including the plugin and other work on that thread. It excludes native memory and other threads. It does not measure retained heap.
+* Each column is the median across four fresh JVMs per server. Starting order alternated by pair. Profiling runs are excluded. This dense passive-mob workload cannot predict capacity for combat, pathfinding across terrain or multiplayer traffic.
+
 ## With real plugins
 
-[Both servers passed](../results/tracking_plugins_ryzen_9900x.json) a separate 12-client check with WorldEdit, WorldGuard, LuckPerms, GriefPrevention, CoreProtect, PlaceholderAPI and Multiverse-Core enabled together. Each returned 614,400 matching entities across the timed queries. This was a compatibility test. The timing table above uses only the test plugin.
+Both servers passed separate [12-client](../results/mobs_plugins_ryzen_9900x.json) and [48-client](../results/mobs_plugins_48_ryzen_9900x.json) checks with WorldEdit, WorldGuard, LuckPerms, GriefPrevention, CoreProtect, PlaceholderAPI and Multiverse-Core enabled together. Each returned 614,400 and 2,457,600 matching entities respectively. This was a compatibility test. The timing table above uses only the test plugin.
 
-GriefPrevention’s default creative claims cancelled the armor stand spawns on stock, and its default three-player limit per IP rejected clients sharing loopback. The isolated test config uses Survival claims in the test world and allows 12 clients per IP. Those settings apply to both servers. No production defaults changed.
+GriefPrevention’s default creative claims cancelled the armor stand spawns on stock, and its default three-player limit per IP rejected clients sharing loopback. The isolated test config uses Survival claims in the test world and allows one IP to connect the configured number of clients. For 48 clients, we also [paced logins and prevented cramming damage](../plugins/README.md#connected-clients). Those settings apply to both servers. No production defaults changed.
 
 ## Reproduce
 
@@ -44,9 +60,10 @@ Use an isolated Linux account, Node 22 and JDK 25. Use these test runners only i
 ```bash
 export PILLOW_JAR=/absolute/path/to/pillow.jar
 export SPIGOT_JAR=/absolute/path/to/spigot.jar
-node scripts/test.mjs Tracking StockTracking
+node scripts/test.mjs Tracking StockTracking ActiveMobs StockActiveMobs Movement
 taskset -c 0-5 node benchmarks/tracking/measure.mjs
 taskset -c 0-5 node benchmarks/tracking/measure.mjs --48
+taskset -c 0-5 node benchmarks/tracking/mobs.mjs
 ```
 
-The runner prints its output directory. Allow the two measurements to finish in sequence. Use `--profile` for a separate pair of Flight Recorder runs excluded from the benchmark. To include the seven plugins, populate the [verified cache](../plugins/README.md#reproduce) first and run `node benchmarks/plugins/tracking.mjs "$cache"`. The client test checks SHA-512 hashes before startup.
+The runner prints its output directory. Allow the measurements to finish in sequence. Use `--profile` for a separate pair of Flight Recorder runs excluded from the benchmark. To include the seven plugins, populate the [verified cache](../plugins/README.md#reproduce) first and run `node benchmarks/plugins/tracking.mjs "$cache"` with and without `--48`. The client test checks SHA-512 hashes before startup.

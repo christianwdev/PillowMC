@@ -1297,7 +1297,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
     // Stock queues work by chunk and priority. A fence on the center chunk can
     // complete while updates for other coordinates are still waiting to run.
-    private static void awaitRegionLight(ServerLevel level, int cx, int cz, int radius) {
+    static void awaitRegionLight(ServerLevel level, int cx, int cz, int radius) {
         var source = level.getChunkSource();
         var engine = source.getLightEngine();
         while (source.pollTask()) {}

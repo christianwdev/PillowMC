@@ -5,6 +5,10 @@ import java.util.Random;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
+import net.minecraft.world.level.levelgen.densityfunction.generator.NoiseFunction;
+import net.minecraft.world.level.levelgen.synth.NoiseStack;
 import net.minecraft.world.level.levelgen.synth.PerlinNoise;
 
 /** Check ties, the second aquifer search, partial vectors and non-unit volume strides. */
@@ -57,7 +61,34 @@ public final class VerifyTerrainKernels {
         }
     }
 
+    private record Shift(float amount) implements DensitySampler {
+        public float sampleValue(SamplerContext c, int x, int y, int z) { return amount; }
+        public void sampleVolume(SamplerContext c, DensityBuffer output, DensityVolume volume) { output.fill(amount); }
+    }
+
+    private static void verifyShiftedVolumes() {
+        var random = RandomSource.create(492);
+        var stack = NoiseStack.builder().add(new PerlinNoise(random), 1.0, 0.5F)
+                .add(new PerlinNoise(random), 0.25, -0.25F).build();
+        var sampler = new NoiseFunction.ShiftedXzSampler(new Shift(-0.125F), new Shift(0.25F), stack, 0.031, 0, true);
+        var context = SamplerContext.builder().build();
+        for (int side : new int[]{2, 5, 16, 17, 64, 65, 3, 32, 4}) {
+            for (int height : new int[]{1, 3}) {
+                var volume = new DensityVolume(side, height, side, -73, 9, 37, 2, 1, 3);
+                var out = DensityBuffer.createUnpooled(volume.size());
+                sampler.sampleVolume(context, out, volume);
+                int index = 0;
+                for (int z = 0; z < side; z++) for (int x = 0; x < side; x++) for (int y = 0; y < height; y++) {
+                    float expected = sampler.sampleValue(context, volume.blockX(x), volume.blockY(y), volume.blockZ(z));
+                    if (Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(out.get(index++)))
+                        throw new AssertionError("Shifted column mismatch at side " + side + ", height " + height);
+                }
+            }
+        }
+    }
+
     private static void verify() {
+        verifyShiftedVolumes();
         Random rng = new Random(53);
         int[] ranks = new int[12];
         for (int n = 0; n < 100000; n++) {

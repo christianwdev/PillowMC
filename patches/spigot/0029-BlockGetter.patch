@@ -1,0 +1,76 @@
+diff --git a/src/main/java/net/minecraft/world/level/BlockGetter.java b/src/main/java/net/minecraft/world/level/BlockGetter.java
+index d8a6afc80..66e081eb9 100644
+--- a/src/main/java/net/minecraft/world/level/BlockGetter.java
++++ b/src/main/java/net/minecraft/world/level/BlockGetter.java
+@@ -189,28 +189,31 @@ public interface BlockGetter extends LevelHeightAccessor {
+
+             return true;
+         } else {
+-            LongSet longset = new LongOpenHashSet();
++            LongOpenHashSet longset = BlockVisitScratch.acquire();
++            try {
++                for (BlockPos blockpos1 : BlockPos.betweenCornersInDirection(aabbAtTarget.move(vec32.scale(-1.0D)), vec32)) {
++                    if (!visitor.visit(blockpos1, 0)) {
++                        return false;
++                    }
+
+-            for (BlockPos blockpos1 : BlockPos.betweenCornersInDirection(aabbAtTarget.move(vec32.scale(-1.0D)), vec32)) {
+-                if (!visitor.visit(blockpos1, 0)) {
+-                    return false;
++                    longset.add(blockpos1.asLong());
+                 }
+
+-                longset.add(blockpos1.asLong());
+-            }
+-
+-            int i = addCollisionsAlongTravel(longset, vec32, aabbAtTarget, visitor);
++                int i = addCollisionsAlongTravel(longset, vec32, aabbAtTarget, visitor);
+
+-            if (i < 0) {
+-                return false;
+-            } else {
+-                for (BlockPos blockpos2 : BlockPos.betweenCornersInDirection(aabbAtTarget, vec32)) {
+-                    if (longset.add(blockpos2.asLong()) && !visitor.visit(blockpos2, i + 1)) {
+-                        return false;
++                if (i < 0) {
++                    return false;
++                } else {
++                    for (BlockPos blockpos2 : BlockPos.betweenCornersInDirection(aabbAtTarget, vec32)) {
++                        if (longset.add(blockpos2.asLong()) && !visitor.visit(blockpos2, i + 1)) {
++                            return false;
++                        }
+                     }
+-                }
+
+-                return true;
++                    return true;
++                }
++            } finally {
++                BlockVisitScratch.release(longset);
+             }
+         }
+     }
+@@ -295,3 +298,23 @@ public interface BlockGetter extends LevelHeightAccessor {
+         boolean visit(BlockPos pos, int iteration);
+     }
+ }
++
++// PillowMC: own the set for the entire walk, including calls back into plugins.
++final class BlockVisitScratch {
++    private static final ThreadLocal<LongOpenHashSet> FREE = new ThreadLocal<>();
++
++    static LongOpenHashSet acquire() {
++        LongOpenHashSet set = FREE.get();
++        if (set == null) return new LongOpenHashSet();
++        FREE.set(null);
++        return set;
++    }
++
++    static void release(LongOpenHashSet set) {
++        // A long sweep or unusually large entity must not pin its backing array.
++        if (set.size() <= 256) {
++            set.clear();
++            FREE.set(set);
++        }
++    }
++}

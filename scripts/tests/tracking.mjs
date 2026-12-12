@@ -3,11 +3,11 @@ import { connectClient, loopbackPort, decode, varint } from './client.mjs';
 import { server, requireLine } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
 
-export async function tracking(cwd, jar, count = 2, stands = 32, flags = []) {
+export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joinIntervalMs = 0) {
   await installPlugin(cwd, 'Tracking');
   const port = await loopbackPort();
   const clients = [];
-  let done = false, target;
+  let done = false, target, loginTimer;
   function join(index, fail) {
     const events = new Map();
     let ready = false;
@@ -45,7 +45,17 @@ export async function tracking(cwd, jar, count = 2, stands = 32, flags = []) {
     properties:{'server-port':port, 'gamemode':'creative', 'max-players':count},
     line(text, send, reject) {
       if (text.includes('Done (') && !clients.length) {
-        for (let i = 0; i < count; i++) join(i, reject);
+        if (joinIntervalMs) {
+          // The probe starts only after all clients are online.
+          join(0, reject);
+          loginTimer = setInterval(() => {
+            if (clients.length >= count) return clearInterval(loginTimer);
+            try { join(clients.length, reject); }
+            catch (error) { clearInterval(loginTimer); reject(error); }
+          }, joinIntervalMs);
+        } else {
+          for (let i = 0; i < count; i++) join(i, reject);
+        }
       }
       if (text.includes('TARGET ')) target = Number(text.split('TARGET ')[1]);
       if (text.includes('TRACKING_OK ')) {
@@ -53,7 +63,10 @@ export async function tracking(cwd, jar, count = 2, stands = 32, flags = []) {
         send('stop');
       }
     },
-    close() { for (const client of clients) client.socket.destroy(); }
+    close() {
+      clearInterval(loginTimer);
+      for (const client of clients) client.socket.destroy();
+    }
   });
   requireLine(output, /TRACKING_OK /);
   assert.equal(clients.length, count);

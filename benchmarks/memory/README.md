@@ -22,22 +22,22 @@ Calcite returned close to its idle footprint within the observation window. All 
 
 ### Live Java heap with 1,024 target chunks
 
-[Six runs and build hashes](../results/tracking_heap_ryzen_9900x.json) · [Player tracking measurements](../tracking/README.md)
+[Six runs and build hashes](../results/mobs_heap_ryzen_9900x.json) · [Active mob measurements](../tracking/README.md#active-mobs)
 
-We compared the tracking build to stock Spigot in a separate diagnostic. Each phase used a full-GC class histogram. These values measure reachable Java objects and exclude native allocations, unused heap and other process overhead. They cannot be compared directly with the resident memory values above.
+We compared the build used for the active mob benchmark to stock Spigot in a separate diagnostic. Each phase used a full-GC class histogram. These values measure reachable Java objects and exclude native allocations, unused heap and other process overhead. They cannot be compared directly with the resident memory values above.
 
 | Server | Idle | Loaded | Increase since idle | After release |
 | --- | ---: | ---: | ---: | ---: |
-| PillowMC | 126.53 MiB | 213.64 MiB | 87.16 MiB | 147.11 MiB |
-| Stock Spigot | 111.65 MiB | 224.74 MiB | 113.01 MiB | 125.69 MiB |
+| PillowMC | 123.61 MiB | 210.32 MiB | 86.73 MiB | 144.33 MiB |
+| Stock Spigot | 111.77 MiB | 224.31 MiB | 112.60 MiB | 126.35 MiB |
 
-PillowMC used 11.10 MiB less live heap when loaded and 21.42 MiB more after release. Neither server retained any chunk sections after release. The difference includes caches and worker buffers. Lower allocation during tracking does not imply a smaller idle process.
+PillowMC used 13.99 MiB less live heap when loaded and 17.98 MiB more after release. Neither server retained any chunk sections after release. The difference includes caches and worker buffers. Lower allocation during tracking does not imply a smaller idle process.
 
-PillowMC trims repeated bytes from the ends of saved light arrays. Packet and save snapshots reconstruct all 2,048 bytes, and edits materialize a writable array. Explicit all-zero arrays keep their packet data mask. Two-dimensional noise tables initialize on first use, and entity trackers use smaller initial viewer sets.
+PillowMC trims repeated bytes from the ends of saved light arrays. Packet and save snapshots reconstruct all 2,048 bytes, and edits materialize a writable array. Explicit all-zero arrays keep their packet data mask. Collision shapes now allocate their bounds when needed. The heap histogram counted 48,198 face slices at idle, so avoiding six doubles in each slice saves about 2.21 MiB of field storage. Terrain workers grow their shifted noise buffers on demand and keep at most 4,096 columns per worker.
 
-The table uses medians across three fresh starts per server, with the increase calculated per run before taking the median. Each run used the fixture below, 24 logical CPUs, `-Xms512M -Xmx4G` and no players or plugins. Stock went first in rounds one and three. Some heap captures overlapped separate regression work on the host. No timing or RSS conclusions are drawn from those runs. The harness checks all 1,024 targets, removes their tickets, waits ten seconds and samples after another three seconds. For reproduction, use the fixture and run `python3 "$repo/benchmarks/memory/live_heap.py" --compare` from the working directory.
+The table uses medians across three fresh starts per server, with the increase calculated per run before taking the median. Each run used the fixture below, 24 logical CPUs, `-Xms512M -Xmx4G` and no players or plugins. PillowMC went first in rounds one and three. The reproduction script defaults to the reverse order. Some heap captures overlapped separate regression work on the host. No timing or RSS conclusions are drawn from those runs. The harness checks all 1,024 targets, removes their tickets, waits ten seconds and samples after another three seconds. For reproduction, use the fixture and run `python3 "$repo/benchmarks/memory/live_heap.py" --compare` from the working directory.
 
-In a [separate cooldown check](../results/tracking_cooldown_ryzen_9900x.json), we waited 75 more seconds and took one additional histogram. PillowMC went from 146.69 to 137.11 MiB and Spigot from 125.91 to 125.75 MiB. Neither reloaded any targets. The gap narrowed but remained at 11.36 MiB. This was one run per server, with PillowMC first. Use `--cooldown` instead of `--compare` to repeat it.
+In a [separate cooldown check](../results/mobs_cooldown_ryzen_9900x.json), we waited 75 more seconds and took one additional histogram. PillowMC went from 144.74 to 134.97 MiB and Spigot from 125.21 to 125.18 MiB. Neither reloaded any targets. The gap narrowed but remained at 9.80 MiB. This was one run per server, with PillowMC first. Use `--cooldown` instead of `--compare` to repeat it.
 
 ### Method
 

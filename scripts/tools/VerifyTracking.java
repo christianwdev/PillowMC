@@ -133,6 +133,9 @@ public final class VerifyTracking extends JavaPlugin {
         tick++;
         if (tick == 6) {
             world = (CraftWorld) Bukkit.getWorlds().getFirst();
+            // Plugin-managed worlds can put our overlapping clients in survival.
+            if (Boolean.getBoolean("probe.preventCramming") && !world.setGameRule(org.bukkit.GameRule.MAX_ENTITY_CRAMMING, 0))
+                throw new AssertionError("could not configure test world cramming");
             map = world.getHandle().getChunkSource().chunkMap;
             home = new Location(world, -0.5, 90, -0.5);
             for (int i = 0; i < count; i++) {
@@ -196,6 +199,9 @@ public final class VerifyTracking extends JavaPlugin {
     }
 
     private void checkField() {
+        for (ServerPlayer player : players) {
+            if (!player.isAlive()) throw new AssertionError("dead test client " + player.getScoreboardName());
+        }
         String required = System.getProperty("probe.plugins", "");
         if (!required.isEmpty()) {
             for (String name : required.split(",")) {

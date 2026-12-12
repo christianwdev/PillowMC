@@ -1,21 +1,21 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
-index 69b4983..61ec2de 100644
+index 69b4983..d62c878 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
 @@ -33,7 +33,8 @@ public record NoiseFunction(Holder<NormalNoise> noise, double xzScale, double yS
              DensitySampler densitysampler1 = this.shiftZ.compileSampler(context);
- 
+
              if (this.shiftY.equals(DensityFunctions.zero())) {
 -                return new NoiseFunction.ShiftedXzSampler(densitysampler, densitysampler1, noise, this.xzScale, this.yScale);
 +                boolean yInvariant = this.yScale == 0.0D && ((this.shiftX.domainAxes() | this.shiftZ.domainAxes()) & DensityFunction.AXIS_Y) == 0;
 +                return new NoiseFunction.ShiftedXzSampler(densitysampler, densitysampler1, noise, this.xzScale, this.yScale, yInvariant);
              } else {
                  DensitySampler densitysampler2 = this.shiftY.compileSampler(context);
- 
+
 @@ -90,34 +91,140 @@ public record NoiseFunction(Holder<NormalNoise> noise, double xzScale, double yS
              this.noise.addToVolume(outputBuffer, volume, this.xzScale, this.yScale, 1.0F);
          }
- 
+
 +        @Override
 +        public void sampleVolumeMasked(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume, float[] mask, float skipValue) {
 +            if (this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns) {
@@ -31,27 +31,29 @@ index 69b4983..61ec2de 100644
              return this.noise.get((double) blockX * this.xzScale, (double) blockY * this.yScale, (double) blockZ * this.xzScale);
          }
      }
- 
+
 -    public static record ShiftedXzSampler(DensitySampler shiftX, DensitySampler shiftZ, Noise noise, double xzScale, double yScale) implements DensitySampler {
 +    public static record ShiftedXzSampler(DensitySampler shiftX, DensitySampler shiftZ, Noise noise, double xzScale, double yScale, boolean yInvariant) implements DensitySampler {
 +
-+        private static final class Shifted2DScratch {
-+            double[] xs = new double[4096];
-+            double[] zs = new double[4096];
-+            float[] vals = new float[4096];
++        // Most terrain calls cover at most one chunk. Grow for larger requests,
++        // but never retain an oversized custom volume on every worker thread.
++        private record Shifted2DScratch(double[] xs, double[] zs, float[] vals) {
++            private static final ThreadLocal<Shifted2DScratch> LOCAL = new ThreadLocal<>();
 +
-+            void ensure(int n) {
-+                if (this.xs.length < n) {
-+                    int cap = Math.max(n, this.xs.length << 1);
-+                    this.xs = new double[cap];
-+                    this.zs = new double[cap];
-+                    this.vals = new float[cap];
-+                }
++            private Shifted2DScratch(int n) {
++                this(new double[n], new double[n], new float[n]);
++            }
++
++            static Shifted2DScratch forColumns(int n) {
++                Shifted2DScratch cached = LOCAL.get();
++                if (cached != null && cached.xs.length >= n) return cached;
++                if (n > 4096) return new Shifted2DScratch(n);
++                Shifted2DScratch larger = new Shifted2DScratch(Math.max(64, Integer.highestOneBit(n - 1) << 1));
++                LOCAL.set(larger);
++                return larger;
 +            }
 +        }
-+
-+        private static final ThreadLocal<Shifted2DScratch> SHIFTED_2D_SCRATCH = ThreadLocal.withInitial(Shifted2DScratch::new);
- 
+
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
 +            final int sizeX = volume.sizeX();
@@ -69,8 +71,7 @@ index 69b4983..61ec2de 100644
 +                    final float[] sz = szBuf.rawValues();
 +                    final int totalCols = sizeX * sizeZ;
 +                    if (this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns && totalCols >= 4) {
-+                        Shifted2DScratch sc = SHIFTED_2D_SCRATCH.get();
-+                        sc.ensure(totalCols);
++                        Shifted2DScratch sc = Shifted2DScratch.forColumns(totalCols);
 +                        final double[] xs = sc.xs;
 +                        final double[] zs = sc.zs;
 +                        final float[] vals = sc.vals;
@@ -109,7 +110,7 @@ index 69b4983..61ec2de 100644
 +            }
 +
              this.shiftX.sampleVolume(context, outputBuffer, volume);
- 
+
              try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(volume)) {
                  this.shiftZ.sampleVolume(context, scopeddensitybuffer, volume);
 +                final float[] sz = scopeddensitybuffer.rawValues();
@@ -118,8 +119,7 @@ index 69b4983..61ec2de 100644
 +                if (sizeY == 1 && this.yScale == 0.0D && this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns) {
 +                    final int totalCols = sizeX * sizeZ;
 +                    if (totalCols >= 4) {
-+                        Shifted2DScratch sc = SHIFTED_2D_SCRATCH.get();
-+                        sc.ensure(totalCols);
++                        Shifted2DScratch sc = Shifted2DScratch.forColumns(totalCols);
 +                        final double[] xs = sc.xs;
 +                        final double[] zs = sc.zs;
 +                        int col = 0;
@@ -138,15 +138,15 @@ index 69b4983..61ec2de 100644
 +                }
 +
                  int i = 0;
- 
+
 -                for (int j = 0; j < volume.sizeZ(); ++j) {
 +                for (int j = 0; j < sizeZ; ++j) {
                      double d0 = (double) volume.blockZ(j) * this.xzScale;
- 
+
 -                    for (int k = 0; k < volume.sizeX(); ++k) {
 +                    for (int k = 0; k < sizeX; ++k) {
                          double d1 = (double) volume.blockX(k) * this.xzScale;
- 
+
 -                        for (int l = 0; l < volume.sizeY(); ++l) {
 -                            double d2 = d1 + (double) outputBuffer.get(i);
 +                        for (int l = 0; l < sizeY; ++l) {
@@ -154,7 +154,7 @@ index 69b4983..61ec2de 100644
                              double d3 = (double) volume.blockY(l) * this.yScale;
 -                            double d4 = d0 + (double) scopeddensitybuffer.get(i);
 +                            double d4 = d0 + (double) sz[i];
- 
+
 -                            outputBuffer.set(i, this.noise.get(d2, d3, d4));
 +                            out[i] = this.noise.get(d2, d3, d4);
                              ++i;
