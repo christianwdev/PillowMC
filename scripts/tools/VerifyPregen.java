@@ -11,6 +11,10 @@ import net.minecraft.nbt.NbtIo;
 /** Validate the benchmark's default zlib Anvil files independently of the running chunk cache. */
 public class VerifyPregen {
     public static void main(String[] args) throws IOException {
+        boolean portable = args.length == 6 && args[5].equals("--portable");
+        if (args.length != 5 && !portable) {
+            throw new IllegalArgumentException("Expected regionDir minX minZ maxX maxZ [--portable]");
+        }
         Path region = Path.of(args[0]);
         int minX = Integer.parseInt(args[1]), minZ = Integer.parseInt(args[2]);
         int maxX = Integer.parseInt(args[3]), maxZ = Integer.parseInt(args[4]);
@@ -23,7 +27,7 @@ public class VerifyPregen {
                 try (var file = new RandomAccessFile(path.toFile(), "r")) {
                     for (int z = Math.max(minZ, rz * 32); z <= Math.min(maxZ, rz * 32 + 31); z++) {
                         for (int x = Math.max(minX, rx * 32); x <= Math.min(maxX, rx * 32 + 31); x++) {
-                            sectors += verify(file, x, z);
+                            sectors += verify(file, x, z, portable);
                             verified++;
                         }
                     }
@@ -33,7 +37,7 @@ public class VerifyPregen {
         System.out.println("Verified " + verified + " FULL chunks in " + sectors + " Anvil sectors");
     }
 
-    private static int verify(RandomAccessFile file, int x, int z) throws IOException {
+    private static int verify(RandomAccessFile file, int x, int z, boolean portable) throws IOException {
         file.seek(4L * ((x & 31) + (z & 31) * 32));
         int entry = file.readInt();
         int sector = entry >>> 8, count = entry & 255;
@@ -57,14 +61,14 @@ public class VerifyPregen {
             if (!"minecraft:full".equals(status)) {
                 throw new IOException("Incomplete chunk at " + x + "," + z + " with status " + status);
             }
-            verifySections(tag, x, z);
+            verifySections(tag, x, z, portable);
         }
         return count;
     }
 
     // This benchmark generates a fresh default Overworld. Its 24 sections span
     // Y=-4..19, with optional light-only entries just outside the build range.
-    private static void verifySections(CompoundTag chunk, int x, int z) throws IOException {
+    private static void verifySections(CompoundTag chunk, int x, int z, boolean portable) throws IOException {
         ListTag sections = chunk.getListOrEmpty("sections");
         int seen = 0;
         for (int i = 0; i < sections.size(); i++) {
@@ -75,16 +79,16 @@ public class VerifyPregen {
                 throw new IOException("Invalid or duplicate section at " + x + "," + y + "," + z);
             }
             seen |= 1 << (y + 4);
-            if (!validBlockStates(section.getCompoundOrEmpty("block_states"))) {
+            if (!validBlockStates(section.getCompoundOrEmpty("block_states"), portable)) {
                 throw new IOException("Invalid block palette or packed data at " + x + "," + y + "," + z);
             }
         }
         if (seen != 0xffffff) throw new IOException("Missing section at " + x + "," + z);
     }
 
-    // Spigot's packer adds entries on first use in storage order. Check the
-    // encoded output independently, without using the server's palette reader.
-    private static boolean validBlockStates(CompoundTag states) {
+    // Spigot's packer adds entries on first use in storage order. Other
+    // writers may order their palettes differently or retain unused states.
+    private static boolean validBlockStates(CompoundTag states, boolean portable) {
         int count = states.getListOrEmpty("palette").size();
         if (count == 1) return !states.contains("data");
         if (count < 2 || count > 4096) return false;
@@ -99,13 +103,13 @@ public class VerifyPregen {
             int cells = Math.min(remaining, perWord);
             for (int i = 0; i < cells; ++i) {
                 int id = (int) word & mask;
-                if (id > nextId) return false;
+                if (id >= count || (!portable && id > nextId)) return false;
                 if (id == nextId) nextId++;
                 word >>>= bits;
             }
             if (word != 0) return false;
             remaining -= cells;
         }
-        return nextId == count;
+        return portable || nextId == count;
     }
 }

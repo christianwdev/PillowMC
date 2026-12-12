@@ -1,8 +1,14 @@
 diff --git a/src/main/java/net/minecraft/server/level/WorldGenRegion.java b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
-index 94545deaa..4294299ee 100644
+index 94545deaa..1860508e2 100644
 --- a/src/main/java/net/minecraft/server/level/WorldGenRegion.java
 +++ b/src/main/java/net/minecraft/server/level/WorldGenRegion.java
-@@ -92,6 +92,13 @@ public class WorldGenRegion implements WorldGenLevel {
+@@ -87,20 +87,21 @@ public class WorldGenRegion implements WorldGenLevel {
+     private final ChunkStep generatingStep;
+     private @Nullable Supplier<String> currentlyGenerating;
+     private final AtomicLong subTickCount = new AtomicLong();
+-    private final EnvironmentAttributeSystem environmentAttributes;
++    private volatile @Nullable EnvironmentAttributeSystem environmentAttributes;
+     private final BiomeResolver uncachedBiomeResolver;
      private final int centerChunkX;
      private final int centerChunkZ;
      private final int writeRadius;
@@ -16,16 +22,33 @@ index 94545deaa..4294299ee 100644
  
      public WorldGenRegion(ServerLevel level, StaticCache2D<GenerationChunkHolder> cache, ChunkStep generatingStep, ChunkAccess center) {
          this.generatingStep = generatingStep;
-@@ -116,6 +123,28 @@ public class WorldGenRegion implements WorldGenLevel {
+-        this.cache = cache.<ChunkAccess>map((generationchunkholder, i, j) -> {
+-            int k = center.getPos().getChessboardDistance(i, j);
+-            ChunkStatus chunkstatus = k >= generatingStep.directDependencies().size() ? null : generatingStep.directDependencies().get(k);
+-
+-            return chunkstatus == null ? null : generationchunkholder.getChunkIfPresentUnchecked(chunkstatus);
+-        });
+         this.center = center;
+         this.level = level;
+         this.seed = level.getSeed();
+@@ -116,7 +117,35 @@ public class WorldGenRegion implements WorldGenLevel {
          this.centerChunkX = chunkpos.x();
          this.centerChunkZ = chunkpos.z();
          this.writeRadius = generatingStep.blockStateWriteRadius();
+-        this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
 +        ChunkDependencies deps = generatingStep.directDependencies();
 +        this.depSize = deps.size();
 +        this.depStatuses = new ChunkStatus[this.depSize];
 +        for (int di = 0; di < this.depSize; ++di) {
 +            this.depStatuses[di] = deps.get(di);
 +        }
++        // The task cache includes transitive dependencies of every stage.
++        // Snapshot only the square this step can read, at the same statuses.
++        this.cache = StaticCache2D.create(this.centerChunkX, this.centerChunkZ, deps.getRadius(), (x, z) -> {
++            int distance = chunkpos.getChessboardDistance(x, z);
++            if (distance >= this.depSize || !cache.contains(x, z)) return null;
++            return cache.get(x, z).getChunkIfPresentUnchecked(this.depStatuses[distance]);
++        });
 +        this.centerMaxStatus = this.depSize > 0 ? this.depStatuses[0] : null;
 +        this.radius1MaxStatus = this.depSize > 1 ? this.depStatuses[1] : null;
 +        this.centerHasBiomes = this.centerMaxStatus != null && ChunkStatus.BIOMES.isOrBefore(this.centerMaxStatus);
@@ -42,9 +65,9 @@ index 94545deaa..4294299ee 100644
 +            this.writeZone3x3 = null;
 +            this.radius1HasBiomes = false;
 +        }
-         this.environmentAttributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
      }
  
+     public boolean isOldChunkAround(ChunkPos pos, int range) {
 @@ -134,13 +163,42 @@ public class WorldGenRegion implements WorldGenLevel {
  
      @Override
@@ -205,3 +228,24 @@ index 94545deaa..4294299ee 100644
  
          this.warnIfReadOutsideWriteZone(k, l);
          return this.getChunk(k, l).getHeight(type, x & 15, z & 15) + 1;
+@@ -543,6 +669,19 @@ public class WorldGenRegion implements WorldGenLevel {
+
+     @Override
+     public EnvironmentAttributeReader environmentAttributes() {
+-        return this.environmentAttributes;
++        // Most generation steps never query environmental attributes. Bake
++        // the static layers only on demand, keeping this region's biome
++        // resolver and a single reader even if multiple workers request it.
++        EnvironmentAttributeSystem reader = this.environmentAttributes;
++        if (reader == null) {
++            synchronized (this) {
++                reader = this.environmentAttributes;
++                if (reader == null) {
++                    reader = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
++                    this.environmentAttributes = reader;
++                }
++            }
++        }
++        return reader;
+     }
+ }

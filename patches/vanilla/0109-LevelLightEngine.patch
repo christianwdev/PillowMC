@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
-index 4d1ff11..c545736 100644
+index 4d1ff11..0098f51 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
-@@ -46,18 +46,31 @@ public class LevelLightEngine implements LightEventListener {
+@@ -46,18 +46,38 @@ public class LevelLightEngine implements LightEventListener {
          return this.skyEngine != null && this.skyEngine.hasLightWork() ? true : this.blockEngine != null && this.blockEngine.hasLightWork();
      }
  
@@ -17,9 +17,16 @@ index 4d1ff11..c545736 100644
 +        if (PARALLEL_LIGHT_LAYERS && hasBlock && hasSky && this.blockEngine.hasPropagationWork() && this.skyEngine.hasPropagationWork()) {
 +            // Fork optimization: BlockLight and SkyLight storages are completely disjoint; run propagation in parallel!
 +            java.util.concurrent.CompletableFuture<Integer> blockFuture = java.util.concurrent.CompletableFuture.supplyAsync(
-+                    this.blockEngine::runLightWorkOnly, net.minecraft.util.Util.backgroundExecutor().forName("blockLight"));
-+            int skyOps = this.skyEngine.runLightWorkOnly();
-+            int blockOps = blockFuture.join();
++                    this.blockEngine::runLightWorkOnly, net.minecraft.util.Util.blockLightExecutor().forName("blockLight"));
++            int skyOps;
++            int blockOps;
++            try {
++                skyOps = this.skyEngine.runLightWorkOnly();
++            } finally {
++                // Even a failed sky pass must not leave a worker mutating
++                // storage when the next batch starts.
++                blockOps = blockFuture.join();
++            }
 +            this.blockEngine.swapSectionMapOnly();
 +            this.skyEngine.swapSectionMapOnly();
 +            return blockOps + skyOps;
@@ -39,7 +46,7 @@ index 4d1ff11..c545736 100644
          return i;
      }
  
-@@ -169,4 +182,50 @@ public class LevelLightEngine implements LightEventListener {
+@@ -169,4 +189,50 @@ public class LevelLightEngine implements LightEventListener {
      public int getMaxLightSection() {
          return this.getMinLightSection() + this.getLightSectionCount();
      }

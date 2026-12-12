@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
-index f57d3e9..a9b1088 100644
+index f57d3e9..20f8fa5 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 @@ -1,6 +1,5 @@
@@ -17,7 +17,7 @@ index f57d3e9..a9b1088 100644
  import net.minecraft.world.level.chunk.LightChunk;
  import net.minecraft.world.level.chunk.LightChunkGetter;
  import net.minecraft.world.phys.shapes.Shapes;
-@@ -27,11 +27,28 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -27,11 +27,29 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      protected final LightChunkGetter chunkSource;
      protected final S storage;
      private final LongOpenHashSet blockNodesToCheck = new LongOpenHashSet(512, 0.5F);
@@ -28,7 +28,8 @@ index f57d3e9..a9b1088 100644
 -    private final LightChunk[] lastChunk = new LightChunk[2];
 +    private final LightQueue decreaseQueue = new LightQueue();
 +    private final LightQueue increaseQueue = new LightQueue();
-+    private static final int CACHE_SIZE = 4;
++    private static final int CACHE_SIDE = 16;
++    private static final int CACHE_SIZE = CACHE_SIDE * CACHE_SIDE;
 +    private final long[] lastChunkPos = new long[CACHE_SIZE];
 +    private final LightChunk[] lastChunk = new LightChunk[CACHE_SIZE];
 +    protected static final BlockState AIR_STATE = Blocks.AIR.defaultBlockState();
@@ -51,7 +52,7 @@ index f57d3e9..a9b1088 100644
  
      protected LightEngine(LightChunkGetter chunkSource, S storage) {
          this.chunkSource = chunkSource;
-@@ -87,27 +104,68 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -87,27 +105,60 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      protected @Nullable LightChunk getChunk(int chunkX, int chunkZ) {
          long k = ChunkPos.pack(chunkX, chunkZ);
  
@@ -60,29 +61,20 @@ index f57d3e9..a9b1088 100644
 -                return this.lastChunk[l];
 -            }
 -        }
-+        if (k == this.lastChunkPos[0]) return this.lastChunk[0];
-+        if (k == this.lastChunkPos[1]) return this.lastChunk[1];
-+        if (k == this.lastChunkPos[2]) return this.lastChunk[2];
-+        if (k == this.lastChunkPos[3]) return this.lastChunk[3];
- 
+-
++        // A batch can span many columns. Index nearby columns by their
++        // low coordinate bits and compare the entire key on every hit.
++        int slot = (chunkX & (CACHE_SIDE - 1)) * CACHE_SIDE + (chunkZ & (CACHE_SIDE - 1));
++        if (this.lastChunkPos[slot] == k) return this.lastChunk[slot];
          LightChunk lightchunk = this.chunkSource.getChunkForLighting(chunkX, chunkZ);
++        this.lastChunkPos[slot] = lightchunk == null ? ChunkPos.INVALID_CHUNK_POS : k;
++        this.lastChunk[slot] = lightchunk;
++        return lightchunk;
++    }
  
 -        for (int i1 = 1; i1 > 0; --i1) {
 -            this.lastChunkPos[i1] = this.lastChunkPos[i1 - 1];
 -            this.lastChunk[i1] = this.lastChunk[i1 - 1];
--        }
--
-+        this.lastChunkPos[3] = this.lastChunkPos[2];
-+        this.lastChunk[3] = this.lastChunk[2];
-+        this.lastChunkPos[2] = this.lastChunkPos[1];
-+        this.lastChunk[2] = this.lastChunk[1];
-+        this.lastChunkPos[1] = this.lastChunkPos[0];
-+        this.lastChunk[1] = this.lastChunk[0];
-         this.lastChunkPos[0] = k;
-         this.lastChunk[0] = lightchunk;
-         return lightchunk;
-     }
- 
 +    protected @Nullable LevelChunkSection getChunkSection(@Nullable LightChunk chunk, int secY) {
 +        if (chunk instanceof net.minecraft.world.level.chunk.ChunkAccess ca) {
 +            int idx = secY - ca.getMinSectionY();
@@ -90,10 +82,13 @@ index f57d3e9..a9b1088 100644
 +            if (idx >= 0 && idx < secs.length) {
 +                return secs[idx];
 +            }
-+        }
+         }
 +        return null;
 +    }
-+
+
+-        this.lastChunkPos[0] = k;
+-        this.lastChunk[0] = lightchunk;
+-        return lightchunk;
 +    protected BlockState getStateDirect(@Nullable LightChunk chunk, @Nullable LevelChunkSection section, int bx, int by, int bz, BlockPos.MutableBlockPos mpos) {
 +        if (section != null) {
 +            return section.hasOnlyAir() ? AIR_STATE : section.getBlockState(bx & 15, by & 15, bz & 15);
@@ -102,8 +97,8 @@ index f57d3e9..a9b1088 100644
 +            return BEDROCK_STATE;
 +        }
 +        return chunk.getBlockState(mpos.set(bx, by, bz));
-+    }
-+
+     }
+
      private void clearChunkCache() {
          Arrays.fill(this.lastChunkPos, ChunkPos.INVALID_CHUNK_POS);
          Arrays.fill(this.lastChunk, (Object) null);
@@ -130,7 +125,7 @@ index f57d3e9..a9b1088 100644
      }
  
      @Override
-@@ -135,42 +193,95 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -135,42 +186,95 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
  
      @Override
      public int runLightUpdates() {
@@ -239,7 +234,7 @@ index f57d3e9..a9b1088 100644
  
          return i;
      }
-@@ -179,8 +290,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -179,8 +283,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
          int i;
 
          for (i = 0; !this.decreaseQueue.isEmpty(); ++i) {
@@ -250,7 +245,7 @@ index f57d3e9..a9b1088 100644
 
              this.propagateDecrease(j, k);
          }
-@@ -189,18 +300,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -189,18 +293,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      }
 
      protected void enqueueDecrease(long fromNode, long decreaseData) {
@@ -276,7 +271,7 @@ index f57d3e9..a9b1088 100644
      }
  
      @Override
-@@ -227,6 +340,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -227,6 +333,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
 
      protected abstract void propagateDecrease(long fromNode, long decreaseData);
 
@@ -328,3 +323,14 @@ index f57d3e9..a9b1088 100644
      public static class QueueEntry {
 
          private static final int FROM_LEVEL_BITS = 4;
+@@ -318,6 +469,10 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+             return (entry & 2048L) != 0L;
+         }
+
++        static int directions(long entry) {
++            return (int) (entry & DIRECTIONS_MASK) >>> FROM_LEVEL_BITS;
++        }
++
+         public static boolean shouldPropagateInDirection(long entry, Direction direction) {
+             return (entry & 1L << direction.ordinal() + 4) != 0L;
+         }

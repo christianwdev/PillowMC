@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Linux benchmark runner for Calcite 26.3, PillowMC, and Stock Spigot 26.3."""
+"""Linux benchmarks for PillowMC, Spigot, Paper, Fabric with C2ME and Calcite."""
 import argparse
 from collections import deque
 import glob
@@ -42,8 +42,12 @@ def pregen_centers(radius: int, windows: int, reverse: bool) -> list[int]:
     return centers[::-1] if reverse else centers
 
 
+class PendingChunk(RuntimeError):
+    """A target is missing or has not reached FULL on disk yet."""
+
+
 def verify_pregen(workdir: str, radius: int, chunks: int, inclusive: bool, snapshot: bool,
-                  center: int = 1_000_000) -> None:
+                  center: int = 1_000_000, *, unordered: bool = False) -> None:
     """Reject incomplete pre-stop saves outside the timed window."""
     first = (center - radius) >> 4
     end = ((center + radius) >> 4) + int(inclusive)
@@ -61,31 +65,34 @@ def verify_pregen(workdir: str, radius: int, chunks: int, inclusive: bool, snaps
                         entry = int.from_bytes(header[slot:slot + 4], "big")
                         sector, count = entry >> 8, entry & 255
                         if sector < 2 or not count:
-                            raise RuntimeError(f"Missing saved chunk at {x},{z}")
+                            raise PendingChunk(f"Missing saved chunk at {x},{z}")
                         f.seek(sector * 4096)
                         length = int.from_bytes(f.read(4), "big")
                         if not 1 < length <= count * 4096 - 4 or f.read(1) != b"\x02":
                             raise RuntimeError(f"Invalid zlib chunk at {x},{z}")
                         data = zlib.decompress(f.read(length - 1))
-                        # Both 26.3 writers emit Status first in the root compound.
-                        if (not data.startswith(b"\x0a\x00\x00\x08\x00\x06Status\x00\x0eminecraft:full")
+                        # Root tag order varies by writer. Check the record here and
+                        # use the independent NBT reader on the published snapshots.
+                        if (not data.startswith(b"\x0a\x00\x00")
                                 or b"\x03\x00\x04xPos" + x.to_bytes(4, "big", signed=True) not in data
                                 or b"\x03\x00\x04zPos" + z.to_bytes(4, "big", signed=True) not in data):
-                            raise RuntimeError(f"Incomplete or misplaced saved chunk at {x},{z}")
+                            raise RuntimeError(f"Misplaced saved chunk at {x},{z}")
+                        status = b"\x08\x00\x06Status\x00\x0eminecraft:full"
+                        if not (status in data if unordered else data.startswith(status, 3)):
+                            raise PendingChunk(f"Incomplete saved chunk at {x},{z}")
 
 
-def snapshot_regions(workdir: str, radius: int, center: int = 1_000_000) -> None:
+def snapshot_regions(workdir: str, radius: int, center: int = 1_000_000, *, inclusive: bool = True) -> None:
     """Preserve the target region files after timing and before sending stop."""
     region = os.path.join(workdir, "world", "dimensions", "minecraft", "overworld", "region")
     dest = os.path.join(workdir, "at-completion")
     os.makedirs(dest, exist_ok=True)
     first = (center - radius) >> 9
-    last = (center + radius) >> 9
+    last = (center + radius - int(not inclusive)) >> 9
     for z in range(first, last + 1):
         for x in range(first, last + 1):
             src = os.path.join(region, f"r.{x}.{z}.mca")
-            if os.path.isfile(src):
-                shutil.copyfile(src, os.path.join(dest, os.path.basename(src)))
+            shutil.copyfile(src, os.path.join(dest, os.path.basename(src)))
 
 
 def read_proc_cpu_sec(root_pid: int) -> float:
@@ -238,12 +245,15 @@ def summarize_windows(windows: list[dict]) -> dict:
 
 
 def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: int,
-                       radius: int, centers: list[int], snapshot: bool) -> dict:
-    """Both engines use the same command, save, measure and verification boundaries."""
-    ready = re.compile(r"Done \(" if pillow else r"Done \(|Listening on|Server ready|ready for")
+                       radius: int, centers: list[int], snapshot: bool, chunky: bool = False) -> dict:
+    """Time the server command through save acknowledgement on every engine."""
+    java = pillow or chunky
+    ready = re.compile(r"Done \(" if java else r"Done \(|Listening on|Server ready|ready for")
     done = re.compile((r"\[PillowMC\] " if pillow else "") + r"Pregen \S+ done:\s*(\d+)\s+chunks")
+    if chunky:
+        done = re.compile(r"\[Chunky\] Task finished for minecraft:overworld\. Processed: ([\d,]+) chunks \(100\.00%\)")
     saved = re.compile(r"\bSaved the game\s*$")
-    failure = re.compile(r"/(?:ERROR|SEVERE)\]|Saving failed|Unknown command|Unknown or incomplete command"
+    failure = re.compile(r"[/ ](?:ERROR|SEVERE)\]|Saving failed|Unknown command|Unknown or incomplete command"
                          r"|\[PillowMC\] Pregen .* (?:failed|error:)")
     tail = deque(maxlen=40)
     windows = []
@@ -263,13 +273,17 @@ def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: in
         raise RuntimeError(f"Server exited waiting for {pattern.pattern}:\n" + "\n".join(tail))
 
     def generate(center, blocks):
-        command = (f"pillow pregen {center} {center} {blocks}" if pillow else
-                   f"pregen center {center} {center}\npregen radius {blocks}\npregen start")
+        if chunky:
+            command = f"chunky center {center} {center}\nchunky radius {blocks}\nchunky start"
+        elif pillow:
+            command = f"pillow pregen {center} {center} {blocks}"
+        else:
+            command = f"pregen center {center} {center}\npregen radius {blocks}\npregen start"
         print(command, file=proc.stdin, flush=True)
         match = expect(done)
         print("save-all flush", file=proc.stdin, flush=True)
         expect(saved)
-        return int(match.group(1))
+        return int(match.group(1).replace(",", ""))
 
     shutdown_error = None
     try:
@@ -277,21 +291,33 @@ def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: in
         if warmup:
             generate(0, warmup)
         for center in centers:
-            jit_before = compiler_ticks(proc.pid) if pillow else {}
+            jit_before = compiler_ticks(proc.pid) if java else {}
             cpu_before = read_proc_cpu_sec(proc.pid)
             start = time.monotonic()
             chunks = generate(center, radius)
-            wall = time.monotonic() - start
-            cpu_after = read_proc_cpu_sec(proc.pid)
-            window = {"chunks": chunks, "wall_s": wall, "bench_cpu_s": cpu_after - cpu_before}
-            if pillow:
-                jit_after = compiler_ticks(proc.pid)
+            # Only the successful snapshot and readback are untimed. A stale
+            # save keeps the original clock running through the next flush.
+            for retry in range(4):
+                wall = time.monotonic() - start
+                cpu_after = read_proc_cpu_sec(proc.pid)
+                jit_after = compiler_ticks(proc.pid) if java else {}
+                try:
+                    if snapshot:
+                        snapshot_regions(workdir, radius, center, inclusive=java)
+                    verify_pregen(workdir, radius, chunks, java, snapshot, center, unordered=chunky)
+                    break
+                except (PendingChunk, FileNotFoundError) as exc:
+                    if retry == 3:
+                        raise
+                    print(f"Retrying incomplete flush at {center}: {exc}", flush=True)
+                    print("save-all flush", file=proc.stdin, flush=True)
+                    expect(saved)
+            window = {"chunks": chunks, "wall_s": wall, "bench_cpu_s": cpu_after - cpu_before,
+                      "flush_retries": retry}
+            if java:
                 common = jit_before.keys() & jit_after.keys()
                 ticks = sum(max(0, jit_after[t] - jit_before[t]) for t in common)
                 window["compiler_cpu_s"] = ticks / CLK_TCK if common else None
-            if snapshot:
-                snapshot_regions(workdir, radius, center)
-            verify_pregen(workdir, radius, chunks, pillow, snapshot, center)
             windows.append(window)
             if len(centers) > 1:
                 print(f"Verified window {len(windows)}/{len(centers)} at {center},{center}: "
@@ -316,7 +342,8 @@ def run_pregen_process(cmd: list[str], workdir: str, *, pillow: bool, warmup: in
     result = summarize_windows(windows[:1])
     result.update(total_cpu_s=round(total_cpu, 2), peak_rss_mb=round(peak_rss, 1))
     if len(windows) > 1:
-        result["windows"] = [dict(center=[c, c], **summarize_windows([w])) for c, w in zip(centers, windows)]
+        result["windows"] = [dict(center=[c, c], flush_retries=w["flush_retries"], **summarize_windows([w]))
+                             for c, w in zip(centers, windows)]
         result["sustained"] = summarize_windows(windows[1:])
     return result
 
@@ -341,6 +368,7 @@ level-seed={seed}
 view-distance=10
 simulation-distance=10
 motd=Calcite Linux worldgen benchmark
+sync-chunk-writes=false
 """)
     with open(os.path.join(workdir, "calcite.properties"), "w") as f:
         f.write(f"""console-dashboard=off
@@ -590,10 +618,47 @@ def run_pillow_pregen(
     return {"engine": engine_name, "mode": "pillow-pregen-disk", "threads": threads, **result}
 
 
+def run_chunky_pregen(engine: str, assets: str, workdir: str, seed: str, threads: int,
+                      heap_gb: int, avx2: bool, warmup: int, radius: int, centers: list[int]) -> dict:
+    """Run Chunky on a clean Paper or Fabric server using local, version-pinned jars."""
+    from pathlib import Path
+
+    jars = Path(assets).resolve()
+    root = Path(workdir).resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    write_spigot_configs(str(root), seed)
+    (root / "config").mkdir()
+    if engine == "paper":
+        server = jars / "paper.jar"
+        (root / "plugins").mkdir()
+        shutil.copyfile(jars / "chunky-paper.jar", root / "plugins/Chunky.jar")
+        (root / "cache").mkdir()
+        shutil.copyfile(jars / "vanilla.jar", root / "cache/mojang_26.3.jar")
+        if threads:
+            (root / "config/paper-global.yml").write_text(
+                f"_version: 31\nchunk-system:\n  worker-threads: {threads}\n")
+    else:
+        server = jars / "fabric.jar"
+        (root / "mods").mkdir()
+        for name in ("c2me.jar", "fabric-api.jar", "chunky-fabric.jar"):
+            shutil.copyfile(jars / name, root / "mods" / name)
+        shutil.copyfile(jars / "vanilla.jar", root / "server.jar")
+        if threads:
+            (root / "config/c2me.toml").write_text(f"version = 3\nglobalExecutorParallelism = {threads}\n")
+
+    cmd = ["java", f"-Xms{heap_gb}G", f"-Xmx{heap_gb}G", "-XX:+UseCompactObjectHeaders"]
+    if avx2:
+        cmd.append("--add-modules=jdk.incubator.vector")
+    cmd.extend(["-jar", str(server), "--nogui"])
+    result = run_pregen_process(cmd, str(root), pillow=False, chunky=True, warmup=warmup,
+                                radius=radius, centers=centers, snapshot=True)
+    return {"engine": engine, "mode": "chunky-pregen-disk", "threads": threads, **result}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True, choices=[
-        "calcite", "pillow-cb", "pillow-pregen", "pillow-chunky", "stock-cb"
+        "calcite", "pillow-cb", "pillow-pregen", "pillow-chunky", "stock-cb", "paper-pregen", "c2me-pregen"
     ])
     ap.add_argument("--threads", type=int, default=22)
     ap.add_argument("--radius-chunks", type=int, default=64)
@@ -607,8 +672,15 @@ def main():
     ap.add_argument("--snapshot", action="store_true", help="Copy measured region files after each save flush, before stop")
     ap.add_argument("--pillow-jar", help="PillowMC jar for --target pillow-pregen")
     ap.add_argument("--calcite-dir", help="Unpacked Calcite distribution for --target calcite")
+    ap.add_argument("--chunky-assets", help="Directory of Paper or C2ME and Chunky jars for the disk test")
     args = ap.parse_args()
-    if args.target in ("calcite", "pillow-pregen"):
+    chunky = args.target in ("paper-pregen", "c2me-pregen")
+    disk = chunky or args.target in ("calcite", "pillow-pregen")
+    if chunky and not (args.chunky_assets and args.pregen_dir and args.snapshot):
+        ap.error("Chunky disk targets require --chunky-assets, --pregen-dir and --snapshot")
+    if args.chunky_assets and not chunky:
+        ap.error("--chunky-assets requires paper-pregen or c2me-pregen")
+    if disk:
         try:
             centers = pregen_centers(args.radius_chunks * 16, args.windows, args.reverse_windows)
         except ValueError as error:
@@ -619,7 +691,7 @@ def main():
         ap.error("Window options require a pregen target")
     if args.snapshot and args.pregen_dir is None:
         ap.error("--snapshot requires --pregen-dir")
-    if args.pregen_dir is not None and args.target not in ("pillow-pregen", "calcite"):
+    if args.pregen_dir is not None and not disk:
         ap.error("--pregen-dir requires a pregen target")
     if args.pillow_jar and args.target != "pillow-pregen":
         ap.error("--pillow-jar requires --target pillow-pregen")
@@ -628,7 +700,11 @@ def main():
     if (args.pillow_jar or args.calcite_dir) and args.pregen_dir is None:
         ap.error("supply a fresh --pregen-dir when using a custom build")
 
-    if args.target == "calcite":
+    if chunky:
+        res = run_chunky_pregen(args.target.removesuffix("-pregen"), args.chunky_assets,
+                                args.pregen_dir, args.seed, args.threads, args.heap_gb, not args.no_avx2,
+                                args.warmup_chunks * 16, args.radius_chunks * 16, centers)
+    elif args.target == "calcite":
         res = run_calcite(args.threads, args.warmup_chunks * 16, args.radius_chunks * 16, args.seed,
                           args.pregen_dir, args.calcite_dir or "/opt/calcite", args.snapshot, centers=centers)
     elif args.target == "pillow-cb":

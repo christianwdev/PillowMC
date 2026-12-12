@@ -1,8 +1,21 @@
 diff --git a/src/main/java/net/minecraft/util/Util.java b/src/main/java/net/minecraft/util/Util.java
-index c3a05be..0a287d4 100644
+index c3a05be..3efdf25 100644
 --- a/src/main/java/net/minecraft/util/Util.java
 +++ b/src/main/java/net/minecraft/util/Util.java
-@@ -183,8 +183,9 @@ public class Util {
+@@ -107,6 +107,12 @@ public class Util {
+     private static final int DEFAULT_SAFE_FILE_OPERATION_RETRIES = 10;
+     private static final String MAX_THREADS_SYSTEM_PROPERTY = "max.bg.threads";
+     private static final TracingExecutor BACKGROUND_EXECUTOR = makeExecutor("Main");
++    // Terrain jobs can fill the entire work-stealing pool. Give lighting
++    // bounded capacity across worlds. A light job can join a block job, so
++    // the two stages must never compete for the same fixed pool.
++    private static final int LIGHT_THREADS = Math.min(4, maxAllowedExecutorThreads() / 8);
++    private static final TracingExecutor LIGHT_EXECUTOR = makeLightExecutor("Light-");
++    private static final TracingExecutor BLOCK_LIGHT_EXECUTOR = makeLightExecutor("BlockLight-");
+     private static final TracingExecutor IO_POOL = makeIoExecutor("IO-Worker-", false);
+     private static final TracingExecutor DOWNLOAD_POOL = makeIoExecutor("Download-", true);
+     private static final DateTimeFormatter FILENAME_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss", Locale.ROOT);
+@@ -183,8 +189,9 @@ public class Util {
          return Collectors.toCollection(Lists::newArrayList);
      }
  
@@ -13,7 +26,7 @@ index c3a05be..0a287d4 100644
      }
  
      public static String makeDescriptionId(String prefix, @Nullable Identifier location) {
-@@ -234,6 +235,7 @@ public class Util {
+@@ -234,6 +241,7 @@ public class Util {
          } else {
              AtomicInteger atomicinteger = new AtomicInteger(1);
  
@@ -21,7 +34,7 @@ index c3a05be..0a287d4 100644
              executorservice = new ForkJoinPool(i, (forkjoinpool) -> {
                  final String s1 = "Worker-" + name + "-" + atomicinteger.getAndIncrement();
                  ForkJoinWorkerThread forkjoinworkerthread = new ForkJoinWorkerThread(forkjoinpool) {
-@@ -255,7 +257,7 @@ public class Util {
+@@ -255,7 +263,7 @@ public class Util {
  
                  forkjoinworkerthread.setName(s1);
                  return forkjoinworkerthread;
@@ -30,7 +43,39 @@ index c3a05be..0a287d4 100644
          }
  
          return new TracingExecutor(executorservice);
-@@ -418,8 +420,9 @@ public class Util {
+@@ -289,6 +297,20 @@ public class Util {
+         return Util.BACKGROUND_EXECUTOR;
+     }
+
++    private static TracingExecutor makeLightExecutor(String prefix) {
++        if (LIGHT_THREADS == 0) return BACKGROUND_EXECUTOR;
++        return new TracingExecutor(Executors.newFixedThreadPool(LIGHT_THREADS,
++                Thread.ofPlatform().daemon().name(prefix, 1).uncaughtExceptionHandler(Util::onThreadException).factory()));
++    }
++
++    public static Executor lightExecutor(Executor fallback) {
++        return LIGHT_THREADS == 0 ? fallback : LIGHT_EXECUTOR;
++    }
++
++    public static TracingExecutor blockLightExecutor() {
++        return BLOCK_LIGHT_EXECUTOR;
++    }
++
+     public static TracingExecutor ioPool() {
+         return Util.IO_POOL;
+     }
+@@ -298,6 +320,10 @@ public class Util {
+     }
+
+     public static void shutdownExecutors() {
++        if (LIGHT_THREADS != 0) {
++            LIGHT_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
++            BLOCK_LIGHT_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
++        }
+         Util.BACKGROUND_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
+         Util.IO_POOL.shutdownAndAwait(3L, TimeUnit.SECONDS);
+     }
+@@ -418,8 +444,9 @@ public class Util {
          };
      }
  
@@ -41,7 +86,7 @@ index c3a05be..0a287d4 100644
      }
  
      public static <T> Predicate<T> allOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -498,8 +501,9 @@ public class Util {
+@@ -498,8 +525,9 @@ public class Util {
          };
      }
  
@@ -52,7 +97,7 @@ index c3a05be..0a287d4 100644
      }
  
      public static <T> Predicate<T> anyOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -694,7 +698,7 @@ public class Util {
+@@ -694,7 +722,7 @@ public class Util {
      public static <K extends Enum<K>, V> Map<K, V> makeEnumMap(Class<K> keyType, Function<K, V> function) {
          EnumMap<K, V> enummap = new EnumMap(keyType);
  
@@ -61,7 +106,7 @@ index c3a05be..0a287d4 100644
              enummap.put(k0, function.apply(k0));
          }
  
-@@ -756,11 +760,12 @@ public class Util {
+@@ -756,11 +784,12 @@ public class Util {
          CompletableFuture<?>[] acompletablefuture = new CompletableFuture[futures.size()];
  
          for (int i = 0; i < futures.size(); ++i) {
@@ -76,7 +121,7 @@ index c3a05be..0a287d4 100644
                  }
  
              });
-@@ -1265,15 +1270,15 @@ public class Util {
+@@ -1265,15 +1294,15 @@ public class Util {
      }
  
      public static <T> List<T> copyAndAdd(List<T> list, T element) {
@@ -95,7 +140,7 @@ index c3a05be..0a287d4 100644
      }
  
      public static <T> List<T> join(Collection<T> first, Collection<T> second) {
-@@ -1301,7 +1306,7 @@ public class Util {
+@@ -1301,7 +1330,7 @@ public class Util {
      }
  
      public static <K, V> Map<K, V> copyAndPut(Map<K, V> map, K key, V value) {

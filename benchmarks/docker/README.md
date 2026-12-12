@@ -1,4 +1,6 @@
-# Linux Docker Benchmark Harness (Calcite 26.3 vs. PillowMC vs. Stock Spigot)
+# Linux benchmark harness
+
+For the [PillowMC, Paper, C2ME and Calcite comparison](../README.md), run the native Linux protocol. It uses the disk targets in [run.py](run.py) and [verify_pair.py](verify_pair.py) for independent snapshot checks. The older Docker suite below uses different workloads and storage.
 
 Reproducible Ubuntu 24.04 + Temurin JDK 25 LTS container harness for head-to-head worldgen benchmarking across:
 - **Calcite 26.3** (`nightly-26.3` Linux x64 binary, built-in `pregen` with `--stage-times`)
@@ -25,7 +27,7 @@ docker @limits pillowmc-bench:26.3 --target calcite --threads 16 --radius-chunks
 docker @limits pillowmc-bench:26.3 --target pillow-pregen --threads 0 --radius-chunks 64 --warmup-chunks 32 --heap-gb 3
 ```
 
-These settings use 16 logical CPUs. For both built-in pregenerators the harness flushes the warmup before timing. The timed command includes `save-all flush` through its acknowledgement. The runner then checks every target for a readable zlib record, FULL status and matching coordinates before issuing another command or stopping. A failed check rejects the run. At radius 64, Calcite reports 16,384 chunks and PillowMC reports 16,641 because their edge conventions differ. Compare chunks per second and process CPU per chunk. A tmpfs run includes serialization and filesystem writes in memory. It does not measure persistent storage latency.
+These settings use 16 logical CPUs. For both built-in pregenerators the harness flushes the warmup before timing. The timed command includes `save-all flush` through its acknowledgement. The runner then checks every target for a readable zlib record, FULL status and matching coordinates before issuing another command or stopping. If a target is missing or has not reached FULL, the runner retries the flush up to three times on the original timer. It rejects malformed records and any area still incomplete after those retries. At radius 64, Calcite reports 16,384 chunks and PillowMC reports 16,641 because their edge conventions differ. Compare chunks per second and process CPU per chunk. A tmpfs run includes serialization and filesystem writes in memory. It does not measure persistent storage latency.
 
 ### Pin the entire server to one logical CPU
 
@@ -66,7 +68,9 @@ The verifier above reads that copy and expects all 4,225 PillowMC targets at rad
 
 ### First area and sustained generation
 
-The default `--windows 1` keeps the original single-area workload. For `calcite` and `pillow-pregen`, `--windows 4` measures four fresh areas in one process after a single warmup. The first area starts at block (1,000,000, 1,000,000). At radius 32, both coordinates increase by 4,096 blocks per area. The spacing grows for larger radii so areas never share region files. Each area has its own timer, flush and disk check. Verification between areas is outside the timers, so the JVM can do background work during those gaps.
+The runner sets `sync-chunk-writes=false` for both servers. Earlier Calcite runs left this setting at its default of true. On the dedicated host the default yielded 467 sustained chunks/s versus 2,349 with synchronous writes disabled. Compare runs with matching settings. Both modes still time through the explicit save acknowledgement.
+
+The default `--windows 1` keeps the original single-area workload. For `calcite`, `pillow-pregen`, `paper-pregen` and `c2me-pregen`, `--windows 4` measures four fresh areas in one process after a single warmup. The first area starts at block (1,000,000, 1,000,000). At radius 32, both coordinates increase by 4,096 blocks per area. The spacing grows for larger radii so areas never share region files. Each timer includes the final successful flush and any retries. Successful verification happens between areas, so the JVM can do background work during those gaps.
 
 To separate terrain differences from JVM warmup, repeat with `--reverse-windows` in a fresh world. This swaps which areas are measured first and last. The following native Linux example also reverses the engine order. Use the `cpu`, `root` and `workload` variables from the example above.
 
@@ -90,6 +94,96 @@ done
 The top-level throughput, elapsed time, measured CPU and compiler fields in `BENCH_JSON` describe the **first area**. With multiple areas, `windows` lists every result in execution order with its center. `sustained` combines the second and subsequent areas by dividing total chunks by total timed seconds. It excludes the first area by definition and does not assume that JIT compilation has stopped. `compiler_cpu_pct` estimates the compiler share of measured CPU and is null if compiler samples are missing. Peak RSS, total process CPU and Calcite's stage report cover the process as a whole.
 
 For the Docker suite, `-PinnedWindows 4 -Passes 2` enables this tracking on the two pinned pregen targets, reversing the areas on even passes. The suite retains its radius-16 pinned warmup. The native example uses radius 32. Allow space for all generated regions. Run the Linux harness checks with `python3 -B -m unittest discover -s benchmarks/docker`.
+
+### Reproduce the region and lighting benchmarks
+
+Use a fresh output directory for each run. The Ryzen 9 9900X tests left all 24 logical CPUs available. On this host, 16 background workers left more CPU time for lighting, the main thread and I/O. This setting is specific to the machine and workload. The server's automatic background worker count is unchanged.
+
+The following commands use the optional native library described below. The benchmark starts a new server for each pass. It generates a radius-32 warmup and four radius-64 areas. Each timed interval ends after the explicit save and flush. The runner verifies the files before starting the next area or stopping the server.
+
+```bash
+root=$(mktemp -d "$PWD/regions.XXXXXXXX")
+lib=/lib/x86_64-linux-gnu/libdeflate.so.0
+workload=(--warmup-chunks 32 --radius-chunks 64 --windows 4 --heap-gb 6 --snapshot)
+for engine in calcite pillow-regions pillow-parallel; do
+  for order in forward reverse; do
+    flags=()
+    if [[ $order == reverse ]]; then flags+=(--reverse-windows); fi
+    flags+=(--pregen-dir "$root/$engine-$order")
+    if [[ $engine == calcite ]]; then
+      python3 benchmarks/docker/run.py "${workload[@]}" "${flags[@]}" \
+        --target calcite --calcite-dir benchmarks/calcite --threads 24 || exit 1
+    else
+      JDK_JAVA_OPTIONS="--enable-native-access=ALL-UNNAMED -Dpillowmc.libdeflate=$lib" \
+        python3 benchmarks/docker/run.py "${workload[@]}" "${flags[@]}" \
+        --target pillow-pregen --pillow-jar "benchmarks/$engine.jar" --threads 16 || exit 1
+    fi
+  done
+done
+
+bundle="$root/pillow-regions-forward/bundler"
+cp="$bundle/versions/*:$bundle/libraries/*:$root/tests"
+mkdir -p "$root/tests"
+javac -proc:none -cp "$cp" -d "$root/tests" scripts/tools/Verify{LightNotifications,RegionFlush}.java
+java -Xmx1G -cp "$cp" net.minecraft.world.level.lighting.VerifyLightNotifications
+java -Xmx1G -XX:ActiveProcessorCount=16 -cp "$cp" VerifyRegionFlush
+java -Xmx1G -XX:ActiveProcessorCount=1 -cp "$cp" VerifyRegionFlush
+```
+
+For the automatic-worker comparison, repeat both `pillow-regions` passes in fresh directories with `--threads 0`. For the second seed, add `--seed=-4242424242424242` to `workload` and use fresh directories again. Run PillowMC forward, Calcite forward, Calcite reverse and PillowMC reverse with the original 16 and 24 workers.
+
+For the first-area and sustained rates, divide total chunks by total elapsed seconds within each group. The first group contains one area per pass and the sustained group contains the other six. Keep JVM compilation time in both. The [results](../results/regions_ryzen_9900x.json) include each window, the two-pass totals and the earlier automatic-worker reference.
+
+#### Check environment attributes during population
+
+The [test plugin](../../scripts/tools/VerifyRegionAttributes.java) compares the region's attribute reader with freshly built static layers at positions crossing chunk and section boundaries. It generates chunks in two distant locations. Use a disposable world with no existing data at those coordinates. This check is separate from all timings.
+
+After the runs above, start the test with the same `root` and `cp` shell variables. Wait for the plugin to report the number of verified queries, then enter `stop`. To repeat on stock Spigot, use another empty directory and the stock jar.
+
+```bash
+probe=$(mktemp -d "$root/attribute-check.XXXXXXXX")
+mkdir -p "$probe/classes" "$probe/plugins"
+javac -proc:none -cp "$cp" -d "$probe/classes" scripts/tools/VerifyRegionAttributes.java
+cat > "$probe/classes/plugin.yml" <<'YML'
+name: VerifyRegionAttributes
+version: 1.0.0
+main: dev.pillowmc.verify.VerifyRegionAttributes
+api-version: '26.1'
+YML
+jar --create --file "$probe/plugins/attributes.jar" -C "$probe/classes" .
+cp "$root/pillow-regions-forward"/{eula.txt,server.properties,spigot.yml,bukkit.yml} "$probe/"
+server="$PWD/benchmarks/pillow-regions.jar"
+(cd "$probe" && java -Xmx2G -Dpillowmc.verifyRegionAttributes=true -jar "$server" --nogui)
+```
+
+### Multicore scaling
+
+The [Ryzen 9 9900X runs](../results/scaling_ryzen_9900x.json) used an idle benchmark slot for each process, first allowing one hardware thread per physical core, then adding SMT siblings. Check the host topology with `lscpu -e=CPU,CORE,CACHE`. The CPU sets here apply to this particular machine. PillowMC uses automatic background worker sizing with `--threads 0`, which generally reserves one processor. The affinity limit applies to the entire process including compilation, lighting and I/O.
+
+Run from the repository root with the native library setup described below. The short sweep uses one spawn warmup and two measured areas. Treat it as a scaling diagnostic. The reported throughput for the larger workload uses two radius-64 passes in opposite orders, with `--heap-gb 6 --windows 4` and all 24 logical CPUs available.
+
+```bash
+root=$(mktemp -d "$PWD/scaling.XXXXXXXX")
+lib=/lib/x86_64-linux-gnu/libdeflate.so.0
+workload=(--warmup-chunks 32 --radius-chunks 32 --windows 2 --heap-gb 3 --snapshot)
+for pair in 1:3 2:2-3 4:0-3 8:0-7 12:0-11 16:0-15 24:0-23; do
+  n=${pair%:*}
+  cpus=${pair#*:}
+  JDK_JAVA_OPTIONS="--enable-native-access=ALL-UNNAMED -Dpillowmc.libdeflate=$lib" \
+    taskset -c "$cpus" python3 benchmarks/docker/run.py "${workload[@]}" \
+    --target pillow-pregen --threads 0 --pillow-jar benchmarks/pillow-parallel.jar \
+    --pregen-dir "$root/pillow-$n" || exit 1
+  taskset -c "$cpus" python3 benchmarks/docker/run.py "${workload[@]}" \
+    --target calcite --threads "$n" --calcite-dir benchmarks/calcite \
+    --pregen-dir "$root/calcite-$n" || exit 1
+done
+
+bundle="$root/pillow-24/bundler"
+cp="$bundle/versions/*:$bundle/libraries/*:$root/tests"
+javac -proc:none -cp "$cp" -d "$root/tests" scripts/tools/Verify{ParallelGeneration,SculkSpread}.java
+java -Xmx1G -cp "$cp" VerifyParallelGeneration
+java -Xmx1G -cp "$cp" net.minecraft.world.level.block.VerifySculkSpread
+```
 
 ### Optional libdeflate chunk saves
 

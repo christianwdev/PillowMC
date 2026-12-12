@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index afd0252..a6c9a87 100644
+index afd0252..8f1fa1b 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -2,7 +2,6 @@ package net.minecraft.world.level.chunk.storage;
@@ -10,15 +10,28 @@ index afd0252..a6c9a87 100644
  import java.io.DataInputStream;
  import java.io.DataOutput;
  import java.io.DataOutputStream;
-@@ -12,6 +11,7 @@ import java.nio.file.LinkOption;
+@@ -10,8 +9,12 @@ import java.io.IOException;
+ import java.nio.file.Files;
+ import java.nio.file.LinkOption;
  import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
  import java.util.Objects;
  import java.util.Optional;
++import java.util.concurrent.CompletableFuture;
 +import java.util.concurrent.locks.ReentrantReadWriteLock;
  import net.minecraft.SharedConstants;
  import net.minecraft.nbt.CompoundTag;
  import net.minecraft.nbt.NbtAccounter;
-@@ -27,6 +27,7 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -19,6 +22,7 @@ import net.minecraft.nbt.NbtIo;
+ import net.minecraft.nbt.StreamTagVisitor;
+ import net.minecraft.util.ExceptionCollector;
+ import net.minecraft.util.FileUtil;
++import net.minecraft.util.Util;
+ import net.minecraft.world.level.ChunkPos;
+ import org.jspecify.annotations.Nullable;
+
+@@ -27,6 +31,7 @@ public final class RegionFileStorage implements AutoCloseable {
      public static final String ANVIL_EXTENSION = ".mca";
      private static final int MAX_CACHE_SIZE = 256;
      public final Long2ObjectLinkedOpenHashMap<Optional<RegionFile>> regionCache = new Long2ObjectLinkedOpenHashMap();
@@ -26,7 +39,7 @@ index afd0252..a6c9a87 100644
      private final RegionStorageInfo info;
      private final Path folder;
      private final boolean sync;
-@@ -46,62 +47,79 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -46,62 +51,79 @@ public final class RegionFileStorage implements AutoCloseable {
  
      private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
          long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
@@ -136,7 +149,7 @@ index afd0252..a6c9a87 100644
      }
  
      public void scanChunk(ChunkPos pos, StreamTagVisitor scanner) throws IOException {
-@@ -113,55 +131,67 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -113,55 +135,95 @@ public final class RegionFileStorage implements AutoCloseable {
                      NbtIo.parse(datainputstream, scanner, NbtAccounter.unlimitedHeap());
                  }
              }
@@ -204,25 +217,54 @@ index afd0252..a6c9a87 100644
  
      public void flush() throws IOException {
 -        ObjectIterator objectiterator = this.regionCache.values().iterator();
-+        this.cacheLock.readLock().lock();
-+        try {
-+            ObjectIterator<Optional<RegionFile>> objectiterator = this.regionCache.values().iterator();
- 
+-
 -        while (objectiterator.hasNext()) {
 -            Optional<RegionFile> optional = (Optional) objectiterator.next();
-+            while (objectiterator.hasNext()) {
-+                Optional<RegionFile> optional = objectiterator.next();
- 
+-
 -            if (optional.isPresent()) {
 -                ((RegionFile) optional.get()).flush();
-+                if (optional.isPresent()) {
-+                    optional.get().flush();
++        this.cacheLock.readLock().lock();
++        try {
++            // Keep the read lock until every force(true) finishes, so no
++            // region can be evicted or closed underneath an outstanding flush.
++            List<RegionFile> files = new ArrayList<>(this.regionCache.size());
++            for (Optional<RegionFile> region : this.regionCache.values()) region.ifPresent(files::add);
++            if (files.isEmpty()) return;
++            if (files.size() == 1) {
++                files.getFirst().flush();
++                return;
++            }
++            int workers = Math.min(files.size(), Math.min(8, Util.maxAllowedExecutorThreads()));
++
++            IOException[] errors = new IOException[files.size()];
++            List<CompletableFuture<Void>> pending = new ArrayList<>(workers - 1);
++            try {
++                for (int i = 1; i < workers; i++) {
++                    int start = i;
++                    pending.add(CompletableFuture.runAsync(() -> flushStripe(files, start, workers, errors), Util.ioPool()));
 +                }
++                flushStripe(files, 0, workers, errors);
++            } finally {
++                CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).join();
++            }
++            ExceptionCollector<IOException> failures = new ExceptionCollector<>();
++            for (IOException error : errors) {
++                if (error != null) failures.add(error);
              }
++            failures.throwIfPresent();
 +        } finally {
 +            this.cacheLock.readLock().unlock();
          }
--
++    }
+
++    private static void flushStripe(List<RegionFile> files, int start, int stride, IOException[] errors) {
++        for (int i = start; i < files.size(); i += stride) {
++            try {
++                files.get(i).flush();
++            } catch (IOException error) {
++                errors[i] = error;
++            }
++        }
      }
  
      public RegionStorageInfo info() {
