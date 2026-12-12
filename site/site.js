@@ -69,6 +69,14 @@ function updateLoad() {
   chart('load-chart', results.tracking[clients][metric], {pillow:'PillowMC', stock:'Stock Spigot'}, 2);
 }
 
+function updateWires() {
+  const metric = selected('wires'), mode = selected('events');
+  const hint = document.createElement('span');
+  hint.textContent = '↓ Lower is better';
+  byId('wires-metric').replaceChildren(metric === 'time' ? 'µs per pulse' : 'KiB allocated per pulse', hint);
+  chart('wires-chart', results.wires[mode][metric], {pillow:'PillowMC', stock:'Stock Spigot'}, 2);
+}
+
 function updateMobs() {
   const metric = selected('mobs');
   const labels = {tick50:'Median ms per tick', tick95:'P95 ms per tick', allocation:'MiB allocated per tick'};
@@ -135,6 +143,7 @@ for (const group of document.querySelectorAll('.segments')) {
       else if (button.dataset.packets) updatePackets();
       else if (button.dataset.compression) updateCompression();
       else if (button.dataset.load || button.dataset.viewers) updateLoad();
+      else if (button.dataset.events || button.dataset.wires) updateWires();
       else if (button.dataset.mobs) updateMobs();
       else updateWorld();
     };
@@ -148,6 +157,7 @@ updatePackets();
 updateCompression();
 updateLoad();
 updateMobs();
+updateWires();
 
 function duration(seconds) {
   if (seconds < 1) return '< 1s';

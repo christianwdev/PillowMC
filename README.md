@@ -86,11 +86,24 @@ With 1,024 armor stands, each tick included a tracking pass and one nearby-entit
 
 The query loop allocated 75% fewer bytes at 12 clients but took 7% longer. At 48 clients it took 14% less time. Separate [plugin checks](benchmarks/plugins/README.md#connected-clients) passed at both counts with seven plugins enabled. The 48-client check paced logins and prevented cramming damage. These tests do not establish a player limit.
 
-In a separate [640-pig workload](benchmarks/tracking/README.md#active-mobs), PillowMC measured **5.21 ms per tick** against Spigot’s **6.17 ms**. The server thread allocated **25.3% fewer bytes per tick**. Every pig ran its AI each tick and the test plugin handled 64,000 air changes per run. No players were connected.
+In a separate [640-pig workload](benchmarks/tracking/README.md#active-mobs), PillowMC measured **5.06 ms per tick** against Spigot’s **6.12 ms**. The server thread allocated **24.5% fewer bytes per tick**. Every pig ran its AI each tick and the test plugin handled 64,000 air changes per run. No players were connected.
 
-With 1,024 saved chunks targeted and no players, PillowMC used **210.32 MiB** of live Java heap against Spigot’s **224.31 MiB**. Spigot used less heap at idle and after unloading. These full-GC diagnostics measure reachable Java objects.
+With 1,024 saved chunks targeted and no players, PillowMC used **209.15 MiB** of live Java heap against Spigot’s **225.67 MiB**. Spigot used less heap at idle and after unloading. These full-GC diagnostics measure reachable Java objects.
 
 [Player workload and tradeoffs](benchmarks/tracking/README.md) · [Heap and resident memory](benchmarks/memory/README.md) · [Interactive charts](https://christianwdev.github.io/PillowMC/#tracking)
+
+## Redstone and plugin events
+
+A 12-block wire crossed a chunk boundary. Each run checked both power levels over 2,048 on/off cycles after 512 warmup pulses. Each number is the median of four fresh starts per server.
+
+| Listener setup | PillowMC per pulse | Stock Spigot per pulse | Reduction in allocated bytes |
+| --- | ---: | ---: | ---: |
+| No physics or redstone listeners | 308.76 µs | 361.49 µs | 69.1% |
+| Physics and redstone listeners | 417.21 µs | 429.12 µs | 34.0% |
+
+With listeners enabled, both servers delivered the same 6,369,280 physics events and 147,456 redstone events per run. The measurement covers synchronous pulses and output checks. A whole game tick includes other work.
+
+[Interactive results](https://christianwdev.github.io/PillowMC/#wires) · [Method and raw data](benchmarks/tracking/README.md#redstone-and-plugin-events)
 
 ## Chunk packet encoding
 

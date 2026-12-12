@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries } from '../site-results.mjs';
+import { compressionSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
 
 test('Player load requires alternating pairs, complete ticks and all expected query hits', () => {
   const data = read('tracking');
@@ -26,6 +26,25 @@ test('Player load requires alternating pairs, complete ticks and all expected qu
     const copy = structuredClone(data);
     change(copy);
     assert.throws(() => trackingSeries(copy));
+  }
+});
+
+test('Wire comparisons verify every pulse, listener mode and event trace', () => {
+  const data = read('wires');
+  assert.deepEqual(data.builds, read('mobs').builds);
+  const series = wireSeries(data);
+  for (const side of ['pillow','stock']) for (const state of ['plain','listeners']) {
+    assert.ok(series[state].time[side] > 0 && series[state].allocation[side] > 0);
+  }
+  for (const change of [
+    d => d.builds.pillow = d.builds.stock, d => d.samples.pop(), d => d.samples.reverse(),
+    d => d.wires--, d => d.pulses--, d => d.warmup--, d => d.samples[2].listen = false,
+    d => d.samples[1].physics++, d => d.samples[2].redstone--, d => d.samples[3].trace = '1',
+    d => d.samples[9].ns = Infinity, d => d.samples[10].bytes = -2
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    assert.throws(() => wireSeries(copy));
   }
 });
 
@@ -141,8 +160,8 @@ test('Reported regression suite and all settled client views belong to the measu
   assert.equal(full.stock.sha256, builds.stock);
   assert.deepEqual(full.results.map(r => r.name), ['Compile', ...full.plan]);
   assert.ok(full.results.every(r => r.status === 'passed'));
-  assert.equal(new Set(full.plan).size, 50);
-  for (const name of ['Tracking','StockTracking','Movement','ActiveMobs','StockActiveMobs','ChunkWrites','LightPackets','StockLightPackets',
+  assert.equal(new Set(full.plan).size, 51);
+  for (const name of ['Tracking','StockTracking','Movement','Gameplay','ActiveMobs','StockActiveMobs','ChunkWrites','LightPackets','StockLightPackets',
     'NativePackets','VectorKernels','TerrainKernels','plugins']) assert.ok(full.plan.includes(name));
   for (const route of ['NormalFlight','FastFlight','SlowClient','CompressedFlight','NativeFlight']) {
     const end = full.flight_last[route];
@@ -192,6 +211,25 @@ test('Live heap diagnostics cover all phases and no retained sections', () => {
       assert.ok(run.phases.loaded.sections >= 1024 * 24);
       assert.equal(run.phases.released.sections, 0);
     }
+  }
+});
+
+test('Published gameplay and live heap tables agree with the raw runs', () => {
+  const workload = readFileSync('benchmarks/tracking/README.md', 'utf8');
+  const memory = readFileSync('benchmarks/memory/README.md', 'utf8');
+  const mobs = mobSeries(read('mobs')), wires = wireSeries(read('wires')), heap = read('mobs_heap');
+  for (const [key, label] of [['pillow','PillowMC'], ['stock','Stock Spigot']]) {
+    const mobRow = [label, mobs.tick50[key].toFixed(2) + ' ms', mobs.tick95[key].toFixed(2) + ' ms',
+      mobs.allocation[key].toFixed(2) + ' MiB'];
+    assert.ok(workload.includes('| ' + mobRow.join(' | ') + ' |'), label + ' active mobs');
+    for (const [mode, name] of [['plain','Off'], ['listeners','On']]) {
+      const row = [name, label, wires[mode].time[key].toFixed(2) + ' µs', wires[mode].allocation[key].toFixed(2) + ' KiB'];
+      assert.ok(workload.includes('| ' + row.join(' | ') + ' |'), label + ' wire ' + mode);
+    }
+    const middle = field => (heap[key].map(({phases: p}) => field(p)).sort((a,b) => a-b)[1] / 1048576).toFixed(2) + ' MiB';
+    const phases = [middle(p => p.idle.live_bytes), middle(p => p.loaded.live_bytes),
+      middle(p => p.loaded.live_bytes - p.idle.live_bytes), middle(p => p.released.live_bytes)];
+    assert.ok(memory.includes('| ' + [label,...phases].join(' | ') + ' |'), label + ' live heap');
   }
 });
 

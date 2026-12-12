@@ -5,6 +5,7 @@ import java.util.stream.IntStream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.SignalGetter;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.BooleanOp;
@@ -43,7 +44,32 @@ public final class VerifyMovement {
         add(complete ? 1 : 0);
     }
 
+    private void signals() {
+        var held = new java.util.ArrayList<BlockPos>();
+        SignalGetter getter = (SignalGetter) java.lang.reflect.Proxy.newProxyInstance(
+            SignalGetter.class.getClassLoader(), new Class<?>[]{SignalGetter.class}, (proxy, method, args) -> {
+                if (method.getName().equals("getSignal") || method.getName().equals("getDirectSignal")) {
+                    BlockPos pos = (BlockPos) args[0];
+                    held.add(pos);
+                    add(pos.getX()); add(pos.getY()); add(pos.getZ());
+                    add(((Direction) args[1]).ordinal());
+                    return pos.hashCode() & 15;
+                }
+                return java.lang.reflect.InvocationHandler.invokeDefault(proxy, method, args);
+            });
+        for (int i = -512; i < 512; i++) {
+            var pos = new BlockPos.MutableBlockPos(i * 1024, i % 320, -i * 31);
+            add(getter.getBestNeighborSignal(pos));
+            add(getter.getDirectSignalTo(pos));
+            pos.set(0, 0, 0);
+        }
+        for (BlockPos pos : held) {
+            add(pos.getX()); add(pos.getY()); add(pos.getZ());
+        }
+    }
+
     private void run() {
+        signals();
         Random random = new Random(71829);
         VoxelShape slab = Shapes.box(0, 0, 0, 1, 0.5, 1);
         VoxelShape corner = Shapes.or(slab, Shapes.box(0, 0, 0, 0.5, 1, 1));

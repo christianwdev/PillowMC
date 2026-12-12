@@ -134,6 +134,18 @@ async function reload(cwd) {
 }
 
 export function integration(add) {
+  add('parity', 'Gameplay', async cwd => {
+    const traces = [];
+    for (const [side, jar] of [['stock',stock],['pillow',candidate]]) {
+      const work = dir(join(cwd, side));
+      await installPlugin(work, 'Gameplay');
+      const output = await server(work, {jar, flat:true, activeAnimals:true});
+      const marker = /GAMEPLAY_OK trace=[0-9a-f]+ physics=[1-9]\d* redstone=[1-9]\d* air=2/;
+      requireLine(output, marker);
+      traces.push(output.match(marker)[0]);
+    }
+    assert.equal(traces[1], traces[0], 'Gameplay callbacks or collision results differ');
+  });
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
   add('parity', 'StockActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /, stock));
   add('server', 'SaveSnapshots', cwd => plugin(cwd, 'SaveSnapshots', /SAVE_SNAPSHOTS_OK 17 reverse-order saves/));

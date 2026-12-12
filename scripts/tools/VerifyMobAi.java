@@ -1,3 +1,10 @@
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.entity.ChunkEntities;
+import net.minecraft.world.level.entity.EntityPersistentStorage;
+import net.minecraft.world.level.entity.PersistentEntitySectionManager;
+import net.minecraft.world.level.entity.Visibility;
 import java.util.EnumSet;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.SharedConstants;
@@ -30,6 +37,8 @@ public final class VerifyMobAi {
         Bootstrap.bootStrap();
         try {
             for (var flag : Flag.values()) verifyFlag(flag);
+            verifyVisibility();
+            verifySelectorGrowth();
             var memory = MemorySlot.<Object>create();
             var value = new Object();
             memory.set(value, 1);
@@ -60,6 +69,59 @@ public final class VerifyMobAi {
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
         }
+    }
+
+    private static void verifyVisibility() {
+        var storage = new EntityPersistentStorage<Entity>() {
+            public java.util.concurrent.CompletableFuture<ChunkEntities<Entity>> loadEntities(ChunkPos pos) {
+                return new java.util.concurrent.CompletableFuture<>();
+            }
+            public void storeEntities(ChunkEntities<Entity> chunk) { throw new AssertionError(); }
+            public void flush(boolean sync) { throw new AssertionError(); }
+        };
+        var manager = new PersistentEntitySectionManager<>(Entity.class, null, storage);
+        var random = new java.util.Random(303);
+        boolean[] ticking = new boolean[256];
+        for (int i = 0; i < 8192; i++) {
+            int slot = random.nextInt(256);
+            var pos = new ChunkPos((slot % 16 - 8) * 64, slot / 16 - 8);
+            var status = Visibility.values()[random.nextInt(3)];
+            manager.updateChunkStatus(pos, status);
+            ticking[slot] = status.isTicking();
+            for (int probe : new int[]{slot, random.nextInt(256), slot}) {
+                var other = new ChunkPos((probe % 16 - 8) * 64, probe / 16 - 8);
+                var block = new BlockPos(other.getMinBlockX() + 15, -5, other.getMinBlockZ());
+                check(manager.canPositionTick(other) == ticking[probe], "Chunk visibility " + i);
+                check(manager.canPositionTick(block) == ticking[probe], "Block visibility " + i);
+            }
+        }
+    }
+
+    private static void verifySelectorGrowth() {
+        var selector = new GoalSelector();
+        selector.tick();
+        selector.tickRunningGoals(false);
+        var probes = new Probe[96];
+        var order = new java.util.ArrayList<Integer>();
+        for (int i = 0; i < probes.length; i++) {
+            int index = i;
+            probes[i] = new Probe() {
+                @Override public void tick() { order.add(index); }
+                @Override public boolean requiresUpdateEveryTick() { return index % 2 == 0; }
+            };
+            selector.addGoal(i, probes[i]);
+        }
+        selector.tick();
+        check(order.equals(java.util.stream.IntStream.range(0, 96).boxed().toList()), "Goal order after growth");
+        order.clear();
+        selector.tickRunningGoals(false);
+        check(order.equals(java.util.stream.IntStream.range(0, 48).map(i -> 2 * i).boxed().toList()), "Reduced tick");
+        selector.removeAllGoals(goal -> true);
+        selector.tick();
+        for (Probe p : probes) check(p.starts == 1 && p.stops == 1, "Removal after growth");
+        selector.addGoal(1, probes[0]);
+        selector.tick();
+        check(probes[0].starts == 2, "Reuse after clear");
     }
 
     private static void verifyFlag(Flag flag) {

@@ -56,6 +56,11 @@ export function posters(data) {
     note:'One tracking pass and 12 queries per tick. Stationary clients, 80 warmup ticks and 100 measured ticks.',
     labels:{pillow:'PillowMC', stock:'Stock Spigot'},
     values:data.tracking[12].tick50, digits:2});
+  poster({id:'wires', title:'Redstone with plugin listeners', metric:'Microseconds per pulse  ·  Lower is better',
+    caption:'12 wire blocks  ·  2,048 pulses  ·  Four starts per server  ·  Six logical CPUs',
+    note:'Each pulse switches power on and off. Includes physics and redstone callbacks and output checks.',
+    labels:{pillow:'PillowMC', stock:'Stock Spigot'},
+    values:data.wires.listeners.time, digits:2});
   poster({id:'mobs', title:'640 active mobs', metric:'Median milliseconds per tick  ·  Lower is better',
     caption:'64,000 plugin callbacks  ·  Four starts per server  ·  Six logical CPUs',
     note:'Pigs with AI enabled in 36 force-loaded chunks. No players. 120 warmup ticks and 100 measured ticks.',

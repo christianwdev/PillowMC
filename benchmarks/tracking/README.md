@@ -1,4 +1,4 @@
-# Player tracking and plugin queries
+# Player tracking, mobs and redstone
 
 [Raw samples and build hashes](../results/tracking_ryzen_9900x.json) · [Test plugin](../../scripts/tools/VerifyTracking.java) · [Interactive results](https://christianwdev.github.io/PillowMC/#tracking)
 
@@ -37,15 +37,34 @@ Median tick time was 39.1% lower and P95 was 41.2% lower. The tracking pass took
 
 | Server | Median tick | P95 tick | Server-thread allocation per tick |
 | --- | ---: | ---: | ---: |
-| PillowMC | 5.21 ms | 6.17 ms | 2.69 MiB |
-| Stock Spigot | 6.17 ms | 7.21 ms | 3.60 MiB |
+| PillowMC | 5.06 ms | 6.04 ms | 2.64 MiB |
+| Stock Spigot | 6.12 ms | 7.13 ms | 3.50 MiB |
 
-Median tick time was 15.7% lower, P95 was 14.3% lower and server-thread allocation was 25.3% lower. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
+Median tick time was 17.4% lower, P95 was 15.4% lower and server-thread allocation was 24.5% lower. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
 
 * Each fresh flat world had 36 force-loaded chunks and no clients. Both servers used Spigot’s `animals: 0` activation range to keep animals active without nearby players. We spawned 640 pigs in the same grid with normal AI and an extra counting goal that claims no controls. Movement and collisions can vary between starts.
 * After 120 warmup ticks, the test plugin called `setRemainingAir` on each pig once per tick for 100 ticks. It alternated between cancelling the event and replacing the amount. The probe checked the resulting value, all 64,000 callbacks, and exactly 100 counting-goal ticks for each of the 640 valid pigs.
 * The server’s 100 most recent tick durations give the 50th and 95th sorted values in nanoseconds. Allocation is the change in the server thread’s allocation counter across the same 100 ticks, including the plugin and other work on that thread. It excludes native memory and other threads. It does not measure retained heap.
 * Each column is the median across four fresh JVMs per server. Starting order alternated by pair. Profiling runs are excluded. This dense passive-mob workload cannot predict capacity for combat, pathfinding across terrain or multiplayer traffic.
+
+## Redstone and plugin events
+
+[All 16 runs and build hashes](../results/wires_ryzen_9900x.json) · [Test plugin](../../scripts/tools/VerifyGameplay.java) · [Interactive chart](https://christianwdev.github.io/PillowMC/#wires)
+
+| Listeners | Server | Time per pulse | Allocated per pulse |
+| --- | --- | ---: | ---: |
+| Off | PillowMC | 308.76 µs | 175.91 KiB |
+| Off | Stock Spigot | 361.49 µs | 568.45 KiB |
+| On | PillowMC | 417.21 µs | 375.39 KiB |
+| On | Stock Spigot | 429.12 µs | 568.45 KiB |
+
+With listeners off, PillowMC used 14.6% less time and allocated 69.1% fewer bytes per pulse. With listeners on, the differences were 2.8% and 34.0% respectively. The small timing difference with listeners is specific to four starts and this circuit. Both servers handle the same event trace. We use unrounded measurements for percentages.
+
+The plugin places 12 wire blocks across a chunk boundary, from X = −8 to X = 3. Each pulse places a redstone block at X = −9, checks that the far end reaches power 4, removes the power source and checks that the output returns to zero. The loop runs synchronously on the main thread. It includes the two output checks per pulse and excludes unrelated tick work, startup and world setup.
+
+Each trial starts a fresh JVM with six logical CPUs, the same heap settings as the player tests and a flat world with no clients. We run 512 warmup pulses and 2,048 measured pulses. We alternate both the starting server and the starting listener mode across four rounds. The table gives the median of four per-run means per server and mode. One microsecond is 0.001 milliseconds. Allocation measures bytes allocated on the server thread, including temporary objects.
+
+With listeners on, each timed run must deliver 6,369,280 physics events and 147,456 redstone events. The probe records block coordinates, changed materials and power transitions. With listeners off, the same plugin drives and verifies the circuit with no registered physics or redstone handlers. The comparison rejects different callback counts or trace hashes. Separate checks cover event cancellation, priority, registration changes within an update, thread checks and collision rules. This synthetic circuit measures synchronous wire propagation. It cannot predict whole-server tick time or the cost of arbitrary plugin code.
 
 ## With real plugins
 
@@ -64,6 +83,7 @@ node scripts/test.mjs Tracking StockTracking ActiveMobs StockActiveMobs Movement
 taskset -c 0-5 node benchmarks/tracking/measure.mjs
 taskset -c 0-5 node benchmarks/tracking/measure.mjs --48
 taskset -c 0-5 node benchmarks/tracking/mobs.mjs
+taskset -c 0-5 node benchmarks/tracking/wires.mjs
 ```
 
 The runner prints its output directory. Allow the measurements to finish in sequence. Use `--profile` for a separate pair of Flight Recorder runs excluded from the benchmark. To include the seven plugins, populate the [verified cache](../plugins/README.md#reproduce) first and run `node benchmarks/plugins/tracking.mjs "$cache"` with and without `--48`. The client test checks SHA-512 hashes before startup.

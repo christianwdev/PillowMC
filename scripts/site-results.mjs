@@ -102,7 +102,7 @@ export function compressionSeries(results, packets) {
 
 // Four paired rounds alternate startup order. Each tick percentile is from
 // one server's 100-tick ring, so aggregate the per-run values independently.
-function checkPairs(builds, samples) {
+function checkPairs(builds, samples, metrics = ['tick50','tick95','bytes']) {
   assert.match(builds.stock, /^[0-9a-f]{64}$/);
   assert.match(builds.pillow, /^[0-9a-f]{64}$/);
   assert.notEqual(builds.pillow, builds.stock);
@@ -110,8 +110,8 @@ function checkPairs(builds, samples) {
   for (const [index, row] of samples.entries()) {
     assert.equal(row.server, ['stock','pillow','pillow','stock'][index % 4]);
     assert.equal(row.round, Math.floor(index / 2) + 1);
-    for (const key of ['tick50','tick95','bytes']) assert.ok(Number.isSafeInteger(row[key]) && row[key] > 0);
-    assert.ok(row.tick95 >= row.tick50);
+    for (const key of metrics) assert.ok(Number.isSafeInteger(row[key]) && row[key] > 0);
+    if (metrics.includes('tick95')) assert.ok(row.tick95 >= row.tick50);
   }
 }
 
@@ -119,6 +119,33 @@ function middle(rows, fn) {
   assert.equal(rows.length, 4);
   const values = rows.map(fn).sort((a,b) => a - b);
   return (values[1] + values[2]) / 2;
+}
+
+export function wireSeries({builds, warmup, pulses, wires, samples}) {
+  assert.equal(warmup, 512);
+  assert.equal(pulses, 2048);
+  assert.equal(wires, 12);
+  assert.equal(samples.length, 16);
+  const series = {};
+  for (const [index, row] of samples.entries()) {
+    assert.equal(row.listen, [false,true,true,false][Math.floor(index / 2) % 4]);
+    assert.equal(row.round, Math.floor(index / 4) + 1);
+    assert.equal(row.physics, row.listen ? 3110 * pulses : 0);
+    assert.equal(row.redstone, row.listen ? 72 * pulses : 0);
+    assert.match(row.trace, /^[0-9a-f]{1,16}$/);
+  }
+  for (const listen of [false,true]) {
+    const pair = samples.filter(row => row.listen === listen);
+    checkPairs(builds, pair, ['ns','bytes']);
+    assert.equal(new Set(pair.map(row => row.trace)).size, 1);
+    const group = series[listen ? 'listeners' : 'plain'] = {time:{}, allocation:{}};
+    for (const server of ['pillow','stock']) {
+      const rows = pair.filter(row => row.server === server);
+      group.time[server] = middle(rows, r => r.ns / pulses / 1000);
+      group.allocation[server] = middle(rows, r => r.bytes / pulses / 1024);
+    }
+  }
+  return series;
 }
 
 export function mobSeries({builds, samples, mobs, warmup, ticks, events}) {

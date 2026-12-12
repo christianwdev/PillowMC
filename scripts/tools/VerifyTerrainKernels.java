@@ -62,8 +62,13 @@ public final class VerifyTerrainKernels {
     }
 
     private record Shift(float amount) implements DensitySampler {
-        public float sampleValue(SamplerContext c, int x, int y, int z) { return amount; }
-        public void sampleVolume(SamplerContext c, DensityBuffer output, DensityVolume volume) { output.fill(amount); }
+        public float sampleValue(SamplerContext c, int x, int y, int z) { return amount * ((x * 37 + z) & 15); }
+        public void sampleVolume(SamplerContext c, DensityBuffer output, DensityVolume volume) {
+            int index = 0;
+            for (int z = 0; z < volume.sizeZ(); z++) for (int x = 0; x < volume.sizeX(); x++)
+                for (int y = 0; y < volume.sizeY(); y++)
+                    output.rawValues()[index++] = sampleValue(c, volume.blockX(x), volume.blockY(y), volume.blockZ(z));
+        }
     }
 
     private static void verifyShiftedVolumes() {
@@ -72,7 +77,7 @@ public final class VerifyTerrainKernels {
                 .add(new PerlinNoise(random), 0.25, -0.25F).build();
         var sampler = new NoiseFunction.ShiftedXzSampler(new Shift(-0.125F), new Shift(0.25F), stack, 0.031, 0, true);
         var context = SamplerContext.builder().build();
-        for (int side : new int[]{2, 5, 16, 17, 64, 65, 3, 32, 4}) {
+        for (int side : new int[]{2, 5, 16, 17, 64, 65, 3, 32, 4, 257}) {
             for (int height : new int[]{1, 3}) {
                 var volume = new DensityVolume(side, height, side, -73, 9, 37, 2, 1, 3);
                 var out = DensityBuffer.createUnpooled(volume.size());

@@ -1,0 +1,202 @@
+package dev.pillowmc.test;
+
+import com.sun.management.ThreadMXBean;
+import java.lang.management.ManagementFactory;
+import java.util.List;
+import net.minecraft.world.entity.EntitySelector;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.data.AnaloguePowerable;
+import org.bukkit.craftbukkit.entity.CraftPig;
+import org.bukkit.entity.Pig;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockPhysicsEvent;
+import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.entity.EntityAirChangeEvent;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scoreboard.Team;
+
+/** Identical plugin for both servers, including listener changes within one tick. */
+public final class VerifyGameplay extends JavaPlugin implements Listener {
+    private final ThreadMXBean bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    private long trace = 1;
+    private int physics, redstone, filtered, observed, air;
+    private boolean cancel, limit;
+    private World world;
+
+    private void record(int value) { trace = trace * 1000003 + value; }
+    private static void check(boolean ok, String detail) {
+        if (!ok) throw new AssertionError(detail);
+    }
+
+    @Override public void onEnable() {
+        Bukkit.getScheduler().runTask(this, () -> {
+            world = Bukkit.getWorlds().getFirst();
+            for (int x = -2; x <= 1; x++) for (int z = -1; z <= 0; z++) world.setChunkForceLoaded(x, z, true);
+            Bukkit.getScheduler().runTaskLater(this, this::runChecks, 10L);
+        });
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST) public void physics(BlockPhysicsEvent e) {
+        physics++;
+        Block b = e.getBlock();
+        record(b.getX()); record(b.getY()); record(b.getZ()); record(e.getChangedType().ordinal());
+        if (cancel) e.setCancelled(true);
+    }
+
+    @EventHandler(ignoreCancelled = true) public void filtered(BlockPhysicsEvent e) { filtered++; }
+    @EventHandler(priority = EventPriority.MONITOR) public void observe(BlockPhysicsEvent e) {
+        check(e.isCancelled() == cancel, "physics cancellation");
+        observed++;
+    }
+
+    @EventHandler public void power(BlockRedstoneEvent e) {
+        redstone++;
+        record(e.getBlock().getX()); record(e.getOldCurrent()); record(e.getNewCurrent());
+        if (limit && e.getNewCurrent() > 0) e.setNewCurrent(0);
+    }
+
+    @EventHandler public void air(EntityAirChangeEvent e) {
+        air++;
+        if (e.getAmount() == 201) e.setCancelled(true);
+        else e.setAmount(e.getAmount() + 1);
+    }
+
+    private int power(int x) {
+        return ((AnaloguePowerable) world.getBlockAt(x, 70, -1).getBlockData()).getPower();
+    }
+
+    private void pulse(Block input, int count) {
+        for (int i = 0; i < count; i++) {
+            input.setType(Material.REDSTONE_BLOCK, true);
+            int output = power(3);
+            if (output != (limit ? 0 : 4)) throw new AssertionError("wire output " + output);
+            input.setType(Material.AIR, true);
+            check(power(3) == 0, "wire stuck");
+        }
+    }
+
+    private void collision(Pig a, Pig b) {
+        var first = ((CraftPig) a).getHandle();
+        var second = ((CraftPig) b).getHandle();
+        var level = first.level();
+        check(first.isPushable() && second.isPushable(), "inactive collision fixture");
+        var team = Bukkit.getScoreboardManager().getMainScoreboard().registerNewTeam("probe");
+        team.addEntry(b.getUniqueId().toString());
+        for (int n = 0; n < 128; n++) {
+            a.setCollidable((n & 1) == 0);
+            b.setCollidable((n & 2) == 0);
+            a.getCollidableExemptions().clear();
+            b.getCollidableExemptions().clear();
+            if ((n & 4) != 0) a.getCollidableExemptions().add(b.getUniqueId());
+            if ((n & 8) != 0) b.getCollidableExemptions().add(a.getUniqueId());
+            if ((n & 16) != 0) team.addEntry(a.getUniqueId().toString());
+            else team.removeEntry(a.getUniqueId().toString());
+            team.setOption(Team.Option.COLLISION_RULE, Team.OptionStatus.values()[n >> 5]);
+            boolean expected = EntitySelector.pushableBy(first).test(second);
+            var found = level.getPushableEntities(first, first.getBoundingBox());
+            check(expected == found.contains(second) && !found.contains(first), "pushability " + n);
+            record(found.size()); record(first.canCollideWithBukkit(second) ? 1 : 0);
+        }
+        team.unregister();
+        a.setCollidable(true); b.setCollidable(true);
+        a.getCollidableExemptions().clear(); b.getCollidableExemptions().clear();
+        check(level.getPushableEntities(first, first.getBoundingBox()).equals(List.of(second)), "reset");
+    }
+
+    private void dynamicListeners(Block input) {
+        int[] calls = new int[2];
+        Listener once = new Listener() {
+            @EventHandler public void physics(BlockPhysicsEvent event) {
+                ++calls[1];
+                HandlerList.unregisterAll(this);
+            }
+        };
+        Listener install = new Listener() {
+            @EventHandler public void redstone(BlockRedstoneEvent event) {
+                ++calls[0];
+                HandlerList.unregisterAll(this);
+                Bukkit.getPluginManager().registerEvents(once, VerifyGameplay.this);
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(install, this);
+        pulse(input, 1);
+        check(calls[0] == 1 && calls[1] == 1, "mid-update registration");
+        check(BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0
+                && BlockRedstoneEvent.getHandlerList().getRegisteredListeners().length == 0, "listeners left installed");
+    }
+
+    private void checkThread(Pig pig) {
+        var result = new java.util.concurrent.CompletableFuture<Throwable>();
+        Thread.ofPlatform().start(() -> {
+            try {
+                pig.setRemainingAir(198);
+                result.complete(null);
+            } catch (Throwable t) {
+                result.complete(t);
+            }
+        });
+        Throwable thrown = result.orTimeout(5, java.util.concurrent.TimeUnit.SECONDS).join();
+        check(thrown instanceof IllegalStateException && thrown.getMessage().contains("EntityAirChangeEvent")
+                && pig.getRemainingAir() == 200, "async dispatch " + thrown);
+    }
+
+    private void runChecks() {
+        Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
+        Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
+        collision(a, b);
+        Block input = world.getBlockAt(-9, 70, -1);
+        for (int x = -9; x <= 3; x++) world.getBlockAt(x, 69, -1).setType(Material.STONE, false);
+        for (int x = -8; x <= 3; x++) world.getBlockAt(x, 70, -1).setType(Material.REDSTONE_WIRE, true);
+        pulse(input, 2);
+        a.setRemainingAir(200);
+        check(a.getRemainingAir() == 200, "initial air");
+        checkThread(a);
+        dynamicListeners(input);
+        Bukkit.getPluginManager().registerEvents(this, this);
+        a.setRemainingAir(201);
+        check(a.getRemainingAir() == 200, "cancelled air");
+        a.setRemainingAir(202);
+        check(a.getRemainingAir() == 203 && air == 2, "modified air");
+        limit = true;
+        pulse(input, 1);
+        check(redstone > 0 && observed == physics && filtered == physics, "listener order");
+        limit = false;
+        cancel = true;
+        int before = filtered;
+        world.getBlockAt(-18, 70, -1).setType(Material.STONE, true);
+        check(filtered == before && physics > before && physics == observed, "ignoreCancelled");
+        cancel = false;
+        pulse(input, 2);
+        HandlerList.unregisterAll((Listener) this);
+        int calls = physics + redstone;
+        a.setRemainingAir(201);
+        pulse(input, 2);
+        check(air == 2 && a.getRemainingAir() == 201 && calls == physics + redstone, "unregistration");
+
+        int repeats = Integer.getInteger("probe.pulses", 0);
+        if (repeats > 0) {
+            boolean listen = Boolean.getBoolean("probe.listen");
+            if (listen) Bukkit.getPluginManager().registerEvents(this, this);
+            pulse(input, 512);
+            int p = physics, r = redstone;
+            long startBytes = bean.getCurrentThreadAllocatedBytes();
+            long start = System.nanoTime();
+            pulse(input, repeats);
+            long nanos = System.nanoTime() - start;
+            long bytes = bean.getCurrentThreadAllocatedBytes() - startBytes;
+            check((physics > p && redstone > r) == listen, "listener state");
+            getLogger().info("PULSES listen=" + listen + " count=" + repeats + " ns=" + nanos +
+                    " bytes=" + bytes + " physics=" + (physics - p) + " redstone=" + (redstone - r));
+        }
+        getLogger().info("GAMEPLAY_OK trace=" + Long.toHexString(trace) + " physics=" + physics +
+                " redstone=" + redstone + " air=" + air);
+        Bukkit.shutdown();
+    }
+}

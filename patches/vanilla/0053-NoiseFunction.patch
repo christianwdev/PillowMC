@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
-index 69b4983..d62c878 100644
+index 69b4983..1b11508 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/NoiseFunction.java
 @@ -33,7 +33,8 @@ public record NoiseFunction(Holder<NormalNoise> noise, double xzScale, double yS
@@ -12,7 +12,7 @@ index 69b4983..d62c878 100644
              } else {
                  DensitySampler densitysampler2 = this.shiftY.compileSampler(context);
 
-@@ -90,34 +91,140 @@ public record NoiseFunction(Holder<NormalNoise> noise, double xzScale, double yS
+@@ -90,34 +91,125 @@ public record NoiseFunction(Holder<NormalNoise> noise, double xzScale, double yS
              this.noise.addToVolume(outputBuffer, volume, this.xzScale, this.yScale, 1.0F);
          }
 
@@ -35,23 +35,46 @@ index 69b4983..d62c878 100644
 -    public static record ShiftedXzSampler(DensitySampler shiftX, DensitySampler shiftZ, Noise noise, double xzScale, double yScale) implements DensitySampler {
 +    public static record ShiftedXzSampler(DensitySampler shiftX, DensitySampler shiftZ, Noise noise, double xzScale, double yScale, boolean yInvariant) implements DensitySampler {
 +
-+        // Most terrain calls cover at most one chunk. Grow for larger requests,
-+        // but never retain an oversized custom volume on every worker thread.
-+        private record Shifted2DScratch(double[] xs, double[] zs, float[] vals) {
-+            private static final ThreadLocal<Shifted2DScratch> LOCAL = new ThreadLocal<>();
++        // Keep one chunk of shifted columns per worker, even for huge biome searches.
++        private static final int BATCH = 256;
++        private static final ThreadLocal<Shifted2DScratch> SCRATCH = ThreadLocal.withInitial(Shifted2DScratch::new);
 +
-+            private Shifted2DScratch(int n) {
-+                this(new double[n], new double[n], new float[n]);
-+            }
++        private static final class Shifted2DScratch {
++            final double[] xs = new double[BATCH];
++            final double[] zs = new double[BATCH];
++            final float[] values = new float[BATCH];
++        }
 +
-+            static Shifted2DScratch forColumns(int n) {
-+                Shifted2DScratch cached = LOCAL.get();
-+                if (cached != null && cached.xs.length >= n) return cached;
-+                if (n > 4096) return new Shifted2DScratch(n);
-+                Shifted2DScratch larger = new Shifted2DScratch(Math.max(64, Integer.highestOneBit(n - 1) << 1));
-+                LOCAL.set(larger);
-+                return larger;
++        private boolean sampleColumns(net.minecraft.world.level.levelgen.synth.NoiseStack stack, DensityVolume volume,
++                                      float[] sx, float[] sz, float[] out) {
++            Shifted2DScratch scratch = SCRATCH.get();
++            int height = volume.sizeY();
++            int columns = volume.sizeX() * volume.sizeZ();
++            int col = 0, count = 0, output = 0;
++            for (int z = 0; z < volume.sizeZ(); z++) {
++                double baseZ = volume.blockZ(z) * this.xzScale;
++                for (int x = 0; x < volume.sizeX(); x++) {
++                    scratch.xs[count] = volume.blockX(x) * this.xzScale + sx[col];
++                    scratch.zs[count] = baseZ + sz[col];
++                    count++;
++                    col++;
++                    if (count < BATCH && col < columns) continue;
++                    // Support is constant for a stack. Unsupported stacks decline the first batch.
++                    if (!stack.sampleShiftedAtY0(scratch.xs, scratch.zs, scratch.values, count)) return false;
++                    if (height == 1) {
++                        // sx aliases out here. Only overwrite columns already read.
++                        System.arraycopy(scratch.values, 0, out, output, count);
++                        output += count;
++                    } else {
++                        for (int i = 0; i < count; i++) {
++                            java.util.Arrays.fill(out, output, output + height, scratch.values[i]);
++                            output += height;
++                        }
++                    }
++                    count = 0;
++                }
 +            }
++            return true;
 +        }
 
          @Override
@@ -70,29 +93,8 @@ index 69b4983..d62c878 100644
 +                    final float[] sx = sxBuf.rawValues();
 +                    final float[] sz = szBuf.rawValues();
 +                    final int totalCols = sizeX * sizeZ;
-+                    if (this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns && totalCols >= 4) {
-+                        Shifted2DScratch sc = Shifted2DScratch.forColumns(totalCols);
-+                        final double[] xs = sc.xs;
-+                        final double[] zs = sc.zs;
-+                        final float[] vals = sc.vals;
-+                        int col = 0;
-+                        for (int j = 0; j < sizeZ; ++j) {
-+                            double d0 = (double) volume.blockZ(j) * this.xzScale;
-+                            for (int k = 0; k < sizeX; ++k) {
-+                                xs[col] = (double) volume.blockX(k) * this.xzScale + (double) sx[col];
-+                                zs[col] = d0 + (double) sz[col];
-+                                ++col;
-+                            }
-+                        }
-+                        if (ns.sampleShiftedAtY0(xs, zs, vals, totalCols)) {
-+                            int outOff = 0;
-+                            for (int c = 0; c < totalCols; ++c) {
-+                                java.util.Arrays.fill(out, outOff, outOff + sizeY, vals[c]);
-+                                outOff += sizeY;
-+                            }
-+                            return;
-+                        }
-+                    }
++                    if (totalCols >= 4 && this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns
++                            && sampleColumns(ns, volume, sx, sz, out)) return;
 +                    int col = 0;
 +                    int outOff = 0;
 +                    for (int j = 0; j < sizeZ; ++j) {
@@ -116,26 +118,9 @@ index 69b4983..d62c878 100644
 +                final float[] sz = scopeddensitybuffer.rawValues();
 +
 +                // PillowMC: octave-outer batched 2D evaluation for sizeY == 1 & yScale == 0.0 (e.g. findBiomeHorizontal / SliceFunction)
-+                if (sizeY == 1 && this.yScale == 0.0D && this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns) {
-+                    final int totalCols = sizeX * sizeZ;
-+                    if (totalCols >= 4) {
-+                        Shifted2DScratch sc = Shifted2DScratch.forColumns(totalCols);
-+                        final double[] xs = sc.xs;
-+                        final double[] zs = sc.zs;
-+                        int col = 0;
-+                        for (int j = 0; j < sizeZ; ++j) {
-+                            double d0 = (double) volume.blockZ(j) * this.xzScale;
-+                            for (int k = 0; k < sizeX; ++k) {
-+                                xs[col] = (double) volume.blockX(k) * this.xzScale + (double) out[col];
-+                                zs[col] = d0 + (double) sz[col];
-+                                ++col;
-+                            }
-+                        }
-+                        if (ns.sampleShiftedAtY0(xs, zs, out, totalCols)) {
-+                            return;
-+                        }
-+                    }
-+                }
++                if (sizeY == 1 && this.yScale == 0.0D && sizeX * sizeZ >= 4
++                        && this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns
++                        && sampleColumns(ns, volume, out, sz, out)) return;
 +
                  int i = 0;
 
