@@ -3,18 +3,47 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.zip.InflaterInputStream;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
+import net.minecraft.tags.TagLoader;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
 
 /** Validate the benchmark's default zlib Anvil files independently of the running chunk cache. */
 public class VerifyPregen {
     public static void main(String[] args) throws IOException {
+        boolean heights = args.length == 6 && args[5].equals("--heights");
         boolean portable = args.length == 6 && args[5].equals("--portable");
-        if (args.length != 5 && !portable) {
-            throw new IllegalArgumentException("Expected regionDir minX minZ maxX maxZ [--portable]");
+        if (args.length != 5 && !portable && !heights) {
+            throw new IllegalArgumentException("Expected regionDir minX minZ maxX maxZ [--portable|--heights]");
         }
+        if (heights) {
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+            // Motion-blocking predicates depend on vanilla data pack tags.
+            var registries = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+            try (var resources = new MultiPackResourceManager(PackType.SERVER_DATA,
+                    List.of(ServerPacksSource.createVanillaPackSource().fullResources()))) {
+                for (var tags : TagLoader.loadTagsForExistingRegistries(resources, registries)) tags.apply();
+            }
+        }
+        try {
+            verifyRegion(args, portable || heights, heights);
+        } finally {
+            if (heights) net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    private static void verifyRegion(String[] args, boolean portable, boolean heights) throws IOException {
         Path region = Path.of(args[0]);
         int minX = Integer.parseInt(args[1]), minZ = Integer.parseInt(args[2]);
         int maxX = Integer.parseInt(args[3]), maxZ = Integer.parseInt(args[4]);
@@ -27,7 +56,7 @@ public class VerifyPregen {
                 try (var file = new RandomAccessFile(path.toFile(), "r")) {
                     for (int z = Math.max(minZ, rz * 32); z <= Math.min(maxZ, rz * 32 + 31); z++) {
                         for (int x = Math.max(minX, rx * 32); x <= Math.min(maxX, rx * 32 + 31); x++) {
-                            sectors += verify(file, x, z, portable);
+                            sectors += verify(file, x, z, portable, heights);
                             verified++;
                         }
                     }
@@ -35,9 +64,10 @@ public class VerifyPregen {
             }
         }
         System.out.println("Verified " + verified + " FULL chunks in " + sectors + " Anvil sectors");
+        if (heights) System.out.println("Verified all saved heightmaps for " + verified + " chunks");
     }
 
-    private static int verify(RandomAccessFile file, int x, int z, boolean portable) throws IOException {
+    private static int verify(RandomAccessFile file, int x, int z, boolean portable, boolean heights) throws IOException {
         file.seek(4L * ((x & 31) + (z & 31) * 32));
         int entry = file.readInt();
         int sector = entry >>> 8, count = entry & 255;
@@ -62,8 +92,50 @@ public class VerifyPregen {
                 throw new IOException("Incomplete chunk at " + x + "," + z + " with status " + status);
             }
             verifySections(tag, x, z, portable);
+            if (heights) verifyHeights(tag, x, z);
         }
         return count;
+    }
+
+    // Use stock predicates on the persisted palette. Reconstruct all four maps
+    // from the blocks without invoking the candidate's heightmap implementation.
+    private static void verifyHeights(CompoundTag chunk, int x, int z) throws IOException {
+        int[] flags = new int[384 * 256];
+        var types = Heightmap.Types.values();
+        for (var entry : chunk.getListOrEmpty("sections")) {
+            CompoundTag section = (CompoundTag) entry;
+            if (!section.contains("block_states")) continue;
+            int offset = (section.getByteOr("Y", Byte.MIN_VALUE) + 4) * 4096;
+            var states = section.getCompoundOrEmpty("block_states");
+            var palette = states.getListOrEmpty("palette");
+            int[] lookup = new int[palette.size()];
+            for (int i = 0; i < lookup.length; i++) {
+                var state = BlockState.CODEC.parse(NbtOps.INSTANCE, palette.get(i)).getOrThrow();
+                for (var type : types) {
+                    if (type.keepAfterWorldgen() && type.isOpaque().test(state)) lookup[i] |= 1 << type.ordinal();
+                }
+            }
+            int bits = Math.max(4, Integer.SIZE - Integer.numberOfLeadingZeros(lookup.length - 1));
+            int perWord = 64 / bits;
+            long[] words = states.getLongArray("data").orElse(null);
+            for (int i = 0; i < 4096; i++) {
+                int id = words == null ? 0 : (int) (words[i / perWord] >>> (i % perWord * bits)) & ((1 << bits) - 1);
+                flags[offset + i] = lookup[id];
+            }
+        }
+        var maps = chunk.getCompoundOrEmpty("Heightmaps");
+        for (var type : types) {
+            if (!type.keepAfterWorldgen()) continue;
+            long[] words = maps.getLongArray(type.getSerializationKey()).orElseThrow();
+            if (words.length != 37) throw new IOException("Invalid " + type + " at " + x + "," + z);
+            for (int column = 0; column < 256; column++) {
+                int expected = 384;
+                while (expected > 0 && (flags[(expected - 1) * 256 + column] & (1 << type.ordinal())) == 0) expected--;
+                int actual = (int) (words[column / 7] >>> (column % 7 * 9)) & 511;
+                if (expected != actual) throw new IOException(type + " at block " + (16*x + column%16) + ","
+                        + (16*z + column/16) + " expected " + (expected-64) + " got " + (actual-64));
+            }
+        }
     }
 
     // This benchmark generates a fresh default Overworld. Its 24 sections span

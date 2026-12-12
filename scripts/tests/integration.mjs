@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { bin, candidate, classes, dir, nativeArgs, read, requireLine, run, scratch, server, stock } from './harness.mjs';
+import { delimiter, join } from 'node:path';
+import { bin, candidate, classes, classpath, dir, nativeArgs, read, requireLine, run, scratch, server, stock } from './harness.mjs';
 import { verifier, verify } from './unit.mjs';
 
 export async function installPlugin(cwd, name) {
@@ -101,13 +101,16 @@ async function pregen(cwd, adaptive = false) {
   requireLine(output, /Pregen world done: 49 chunks/);
   if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk saves/);
   await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds);
+  return bounds;
 }
 
 // Both readers get an untouched snapshot, including the same entities and lighting.
 // A generated replacement would invalidate the test, so inspect all 49 disk records first.
 async function reload(cwd) {
   const writer = join(cwd, 'writer');
-  await pregen(writer);
+  const bounds = await pregen(writer);
+  await verify(cwd, 'Pregen', /Verified all saved heightmaps for 49 chunks/,
+    [...bounds, '--heights'], [], [classes, classpath('stock')].join(delimiter));
   const results = [];
   for (const [name, jar] of [['stock',stock],['pillow',candidate]]) {
     const work = dir(join(cwd, name));

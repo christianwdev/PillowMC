@@ -46,7 +46,7 @@ The audit and runner tests work on a clean checkout. For a focused run, supply g
 | --- | --- |
 | `unit` | Delayed player tickets, concurrent generation, goal flags, attributes, memory expiry, density buffers, biome sampling, scalar and vector kernels, feature placement, sculk, light notifications, palettes, storage and I/O failures |
 | `server` | Sender ordering and quotas over 500 batches, direct light propagation across chunk borders, inventory events, hopper batching, region attributes, cancellation with work in flight, existing forced chunks and 49 saved chunks across four regions before and after shutdown |
-| `flight` | A protocol 777 client teleports, crosses negative coordinates, reverses and stops. It checks each chunk arrival, unload and batch, then requires three complete view samples. The normal route uses 1× speed at distance 10. At 20× the slow client requests two chunks per batch at distance 8 and the fast client requests 24 at distance 32. |
+| `flight` | A protocol 777 client teleports, crosses negative coordinates, reverses and stops. It checks each chunk arrival, unload and batch, then requires three complete view samples. Each route also invokes a late readiness callback after delivery and rejects a requeued chunk. The normal route uses 1× speed at distance 10. At 20× the slow client requests two chunks per batch at distance 8 and the fast client requests 24 at distance 32. |
 | `parity` | Stock AI and hopper controls, 80 path queries, collisions, entity queries, redstone, fluids, packets, two copies of the same save reopened on different servers, and all three world-generation suites below |
 | `native` | Native zlib round trips and adaptive compression of actual saved chunks. Set `PILLOW_LIBDEFLATE` to a 64-bit library path. Without it the default run reports skips and an explicit native run fails. |
 
@@ -81,6 +81,31 @@ Use a new `-Label` for each run to keep reports separate. The [paired driver](..
 | `plugins` | Custom generators, hybrid population, markers, event counts and controlled decoration replay |
 
 For hybrid generation, the driver repeats stock when the first hashes differ. It then replays the recorded decoration orders on both servers. Review uncontrolled differences separately from a failure to match a fixed order.
+
+## External compatibility checks
+
+These optional Windows checks use the same JDK and ChunkBench build as the paired driver. Use empty workspaces to keep old output from satisfying a new run. The Lithium driver fetches a pinned test pack with Git. For the plugin driver, put one JAR each for VoidGen 2.4.0, TerraformGenerator 28.1.2 and Chunky **Bukkit** 1.5.66 in the plugin directory. The Paper distribution of Chunky cannot load on stock Spigot.
+
+```powershell
+$run = New-Item -ItemType Directory ".tools/tests/external-$(New-Guid)"
+$games = New-Item -ItemType Directory "$run/lithium"
+$plugins = New-Item -ItemType Directory "$run/plugins"
+.\scripts\run-lithium-gametest.ps1 -Workspace $games.FullName -RepeatCount 3
+.\scripts\run-plugin-tests.ps1 -Workspace $plugins.FullName -PluginDir .\benchmarks\third_party_plugins
+```
+
+Lithium reports all failures separately from the comparison of cases that passed every repetition on stock. Inspect the XML and both server logs, including warnings about invalid block attachments. An empty comparison fails. The plugin driver accepts `-Suite voidgen`, `terraform` or `chunky` for focused checks. For Chunky it checks the completion count and every saved target, then compares hashes for the central 9 × 9 area. A hash mismatch fails even when repeated stock runs also vary. Save the reports from each run to distinguish inconsistent reference output from confirmed regressions.
+
+The reload and Chunky checks run `VerifyPregen --heights` against stock Spigot. It decodes the saved blocks and recomputes all four heightmaps using Vanilla block tags and stock predicates. This assumes the default Overworld build range and unmodified block tags. A match means each map describes its own terrain correctly. Exact parity between worlds is checked separately.
+
+## Benchmark harness tests
+
+Run these standard-library tests on Linux. They exercise workload and measurement validation without starting any servers. See the [memory protocol](../benchmarks/memory/README.md) for the live comparison.
+
+```bash
+python3 -m unittest discover -s benchmarks/docker -v
+python3 -m unittest discover -s benchmarks/memory -v
+```
 
 ## Other workloads
 

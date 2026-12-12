@@ -1,9 +1,12 @@
 param(
-    [string]$StockJar = ".\benchmarks\spigot-stock-26.3.jar",
-    [string]$PillowJar = ".\benchmarks\spigot-pillow-26.3.jar",
+    [string]$StockJar = ".\buildtools\spigot-26.3.jar",
+    [string]$PillowJar = ".\buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar",
     [string]$PluginDir = ".\benchmarks\third_party_plugins",
-    [int]$GenRadius = 4,
-    [int]$ChunkyRadius = 256,
+    [string]$PluginJar,
+    [string]$Workspace = (Join-Path $PSScriptRoot '..\benchmarks'),
+    [ValidateSet('all','voidgen','terraform','chunky')][string]$Suite = 'all',
+    [ValidateRange(0, 128)][int]$GenRadius = 4,
+    [ValidateScript({ $_ -ge 64 -and $_ % 16 -eq 0 })][int]$ChunkyRadius = 256,
     [string]$Seed = "114862964781274189",
     [int]$HeapGB = 4
 )
@@ -13,13 +16,15 @@ $root = (Resolve-Path "$PSScriptRoot\..").Path
 $jdkHome = (Get-ChildItem "$root\.tools\jdk25" -Directory | Select-Object -First 1).FullName
 if (-not $jdkHome) { throw "JDK 25 not found in $root\.tools\jdk25" }
 $javaExe = "$jdkHome\bin\java.exe"
-$benchPluginJar = "$root\benchmarks\plugin\target\chunk-bench-plugin-1.0.0.jar"
+$benchPluginJar = if ($PluginJar) { (Resolve-Path -LiteralPath $PluginJar).Path } else { "$root\benchmarks\plugin\target\chunk-bench-plugin-1.0.0.jar" }
 if (-not (Test-Path $benchPluginJar)) { throw "ChunkBench plugin not built: $benchPluginJar" }
 
 $stockPath = (Resolve-Path $StockJar).Path
 $pillowPath = (Resolve-Path $PillowJar).Path
 $thirdPartyDir = (Resolve-Path $PluginDir).Path
-$resultsDir = "$root\benchmarks\results"
+$Workspace = (Resolve-Path -LiteralPath $Workspace).Path
+$resultsDir = "$Workspace\results"
+. (Join-Path $PSScriptRoot 'tests/parity-report.ps1')
 New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
 
 function Invoke-PluginRun {
@@ -31,8 +36,10 @@ function Invoke-PluginRun {
         [string[]]$ExtraProps,
         [string]$OutFile
     )
-    $runDir = "$root\benchmarks\run_tp_$RunLabel"
-    if (Test-Path $runDir) { Remove-Item -Recurse -Force $runDir }
+    $runDir = "$Workspace\run_tp_$RunLabel"
+    if (Test-Path $runDir) { throw "Use a fresh -Workspace. Existing test directory $runDir" }
+    if (!(Test-Path -LiteralPath $ExtraPluginJar -PathType Leaf)) { throw "Missing plugin for $RunLabel" }
+    if (Test-Path -LiteralPath $OutFile) { throw "Existing output $OutFile" }
     New-Item -ItemType Directory -Force -Path "$runDir\plugins" | Out-Null
 
     Set-Content -Path "$runDir\eula.txt" -Value "eula=true" -Encoding ASCII
@@ -77,10 +84,9 @@ spawn-protection=0
         $ErrorActionPreference = $prevErr
         $logOut | Select-String -Pattern "\[ChunkBench\]|\[VoidGen\]|\[TerraformGenerator\]|\[Chunky\]|Done \(|ERROR|SEVERE|Exception|Caused by" | ForEach-Object { Write-Host $_ }
         if ($exitCode -ne 0) { throw "[$RunLabel] Java exited with code $exitCode" }
-        $errors = $logOut | Select-String -Pattern "Exception|Caused by|SEVERE|\[ERROR\]" | Where-Object { $_ -notmatch "System\.Management\.Automation|error_prone|WARN|slf4j" }
+        $errors = $logOut | Select-String -Pattern "/(ERROR|SEVERE|FATAL)\]|Exception in thread|generated an exception"
         if ($errors) {
-            Write-Warning "[$RunLabel] Detected error lines in log:"
-            $errors | Select-Object -First 10 | ForEach-Object { Write-Warning $_ }
+            throw "[$RunLabel] Server errors in log. $($errors[0])"
         }
     } finally {
         Pop-Location
@@ -88,26 +94,41 @@ spawn-protection=0
     if (-not (Test-Path $OutFile)) {
         throw "[$RunLabel] Missing expected output file: $OutFile"
     }
+    $radius = if ($Mode -eq 'chunky-bench') { 4 } else { $GenRadius }
+    Assert-Report 'wg-parity-exact' "$OutFile.detail.txt" $radius
+    if ($Mode -eq 'chunky-bench') {
+        $r = $ChunkyRadius -shr 4
+        $expected = (2 * $r + 1) * (2 * $r + 1)
+        if (@($logOut -match "\[Chunky\] Task finished for world\. Processed: $expected chunks \(100\.00%\)").Count -ne 1) {
+            throw "Missing Chunky completion for $expected chunks"
+        }
+        $bundle = "$Workspace\run_tp_chunky_stock\bundler"
+        & $javaExe -Xmx768M -cp "$bundle\versions\*;$bundle\libraries\*" "$PSScriptRoot\tools\VerifyPregen.java" "$runDir\world\dimensions\minecraft\overworld\region" (-$r) (-$r) $r $r --heights
+        if ($LASTEXITCODE) { throw "Incomplete Chunky save for $RunLabel" }
+    }
 }
 
 function Compare-HashKeys {
     param([string]$Name, [string]$StockFile, [string]$PillowFile, [string[]]$Keys)
     $sMap = @{}
     foreach ($line in Get-Content $StockFile) {
-        if ($line -match '^([^=]+)=(.*)$') { $sMap[$matches[1]] = $matches[2] }
+        if ($line -match '^([^=]+)=(.*)$') { $sMap.Add($matches[1], $matches[2]) }
     }
     $pMap = @{}
     foreach ($line in Get-Content $PillowFile) {
-        if ($line -match '^([^=]+)=(.*)$') { $pMap[$matches[1]] = $matches[2] }
+        if ($line -match '^([^=]+)=(.*)$') { $pMap.Add($matches[1], $matches[2]) }
     }
     Write-Host "=== [$Name] Head-to-Head Comparison (Stock vs PillowMC) ==="
-    Write-Host ("  Stock  GEN_CPS={0} (GEN_MS={1}, CPU={2}s)" -f $sMap["GEN_CPS"], $sMap["GEN_MS"], $sMap["CPU_SEC"])
-    Write-Host ("  Pillow GEN_CPS={0} (GEN_MS={1}, CPU={2}s)" -f $pMap["GEN_CPS"], $pMap["GEN_MS"], $pMap["CPU_SEC"])
+    if ($sMap.ContainsKey("GEN_CPS")) {
+        Write-Host ("  Stock  GEN_CPS={0} (GEN_MS={1}, CPU={2}s)" -f $sMap["GEN_CPS"], $sMap["GEN_MS"], $sMap["CPU_SEC"])
+        Write-Host ("  Pillow GEN_CPS={0} (GEN_MS={1}, CPU={2}s)" -f $pMap["GEN_CPS"], $pMap["GEN_MS"], $pMap["CPU_SEC"])
+    }
     $mismatches = 0
     foreach ($k in $Keys) {
         $sv = $sMap[$k]
         $pv = $pMap[$k]
-        if ($sv -eq $pv) {
+        if (!$sv -or !$pv) { throw "Missing $k in $Name" }
+        if ($sv -ceq $pv) {
             Write-Host ("  [MATCH] {0} = {1}" -f $k, $sv)
         } else {
             Write-Host ("  [DIFF ] {0}: stock={1} vs pillow={2}" -f $k, $sv, $pv)
@@ -117,28 +138,30 @@ function Compare-HashKeys {
     return $mismatches
 }
 
-# 1. VoidGen 2.4.0
-$voidGenJar = (Get-ChildItem $thirdPartyDir -Filter "VoidGen*.jar" | Select-Object -First 1).FullName
-$vgStock = "$resultsDir\tp_voidgen_stock.txt"
-$vgPillow = "$resultsDir\tp_voidgen_pillow.txt"
-Invoke-PluginRun -RunLabel "voidgen_stock" -ServerJar $stockPath -ExtraPluginJar $voidGenJar -Mode "third-party-gen" -ExtraProps @("-Dbench.genPlugin=VoidGen", "-Dbench.genRadius=$GenRadius") -OutFile $vgStock
-Invoke-PluginRun -RunLabel "voidgen_pillow" -ServerJar $pillowPath -ExtraPluginJar $voidGenJar -Mode "third-party-gen" -ExtraProps @("-Dbench.genPlugin=VoidGen", "-Dbench.genRadius=$GenRadius") -OutFile $vgPillow
-$vgDiffs = Compare-HashKeys -Name "VoidGen 2.4.0" -StockFile $vgStock -PillowFile $vgPillow -Keys @("GENERATOR", "CHUNKS", "BLOCKS_COUNT", "BLOCKS", "BIOMES", "HEIGHTMAPS", "LIGHT", "BLOCK_ENTITIES", "STRUCTURES")
-
-# 2. TerraformGenerator 28.1.2
-$tfJar = (Get-ChildItem $thirdPartyDir -Filter "TerraformGenerator*.jar" | Select-Object -First 1).FullName
-$tfStock = "$resultsDir\tp_terraform_stock.txt"
-$tfPillow = "$resultsDir\tp_terraform_pillow.txt"
-Invoke-PluginRun -RunLabel "terraform_stock" -ServerJar $stockPath -ExtraPluginJar $tfJar -Mode "third-party-gen" -ExtraProps @("-Dbench.genPlugin=TerraformGenerator", "-Dbench.genRadius=$GenRadius") -OutFile $tfStock
-Invoke-PluginRun -RunLabel "terraform_pillow" -ServerJar $pillowPath -ExtraPluginJar $tfJar -Mode "third-party-gen" -ExtraProps @("-Dbench.genPlugin=TerraformGenerator", "-Dbench.genRadius=$GenRadius") -OutFile $tfPillow
-$tfDiffs = Compare-HashKeys -Name "TerraformGenerator 28.1.2" -StockFile $tfStock -PillowFile $tfPillow -Keys @("GENERATOR", "CHUNKS", "BLOCKS_COUNT", "BLOCKS", "BIOMES", "HEIGHTMAPS", "LIGHT", "BLOCK_ENTITIES", "STRUCTURES")
-
-# 3. Chunky 1.5.66 (real Chunky pregen on vanilla Overworld)
-$chunkyJar = (Get-ChildItem $thirdPartyDir -Filter "Chunky*.jar" | Select-Object -First 1).FullName
-$ckStock = "$resultsDir\tp_chunky_stock.txt"
-$ckPillow = "$resultsDir\tp_chunky_pillow.txt"
-Invoke-PluginRun -RunLabel "chunky_stock" -ServerJar $stockPath -ExtraPluginJar $chunkyJar -Mode "chunky-bench" -ExtraProps @("-Dbench.chunkyRadius=$ChunkyRadius") -OutFile $ckStock
-Invoke-PluginRun -RunLabel "chunky_pillow" -ServerJar $pillowPath -ExtraPluginJar $chunkyJar -Mode "chunky-bench" -ExtraProps @("-Dbench.chunkyRadius=$ChunkyRadius") -OutFile $ckPillow
-$ckDiffs = Compare-HashKeys -Name "Chunky 1.5.66" -StockFile $ckStock -PillowFile $ckPillow -Keys @("CHUNKY_CHUNKS", "BLOCKS", "BIOMES", "HEIGHTMAPS", "LIGHT")
-
-Write-Host "=== THIRD-PARTY PLUGIN SUMMARY: VoidGen diffs=$vgDiffs, TerraformGenerator diffs=$tfDiffs, Chunky diffs=$ckDiffs ==="
+$differences = 0
+foreach ($name in 'VoidGen','TerraformGenerator','Chunky') {
+    $label = if ($name -eq 'TerraformGenerator') { 'terraform' } else { $name.ToLowerInvariant() }
+    if ($Suite -notin 'all',$label) { continue }
+    $pattern = if ($name -eq 'Chunky') { 'Chunky-Bukkit*.jar' } else { "$name*.jar" }
+    $jars = @(Get-ChildItem $thirdPartyDir -File -Filter $pattern)
+    if ($jars.Count -ne 1) { throw "Expected exactly one $pattern in $thirdPartyDir" }
+    $options = @{ ExtraPluginJar = $jars[0].FullName }
+    if ($name -eq 'Chunky') {
+        $options.Mode = 'chunky-bench'
+        $options.ExtraProps = @("-Dbench.chunkyRadius=$ChunkyRadius")
+        $keys = 'PLUGIN','CHUNKY_RADIUS_BLOCKS','CHUNKY_CHUNKS'
+    } else {
+        $options.Mode = 'third-party-gen'
+        $options.ExtraProps = @("-Dbench.genPlugin=$name", "-Dbench.genRadius=$GenRadius")
+        $keys = 'PLUGIN','GENERATOR','CHUNKS','BLOCKS_COUNT'
+    }
+    $stockFile = "$resultsDir\tp_$($label)_stock.txt"
+    $pillowFile = "$resultsDir\tp_$($label)_pillow.txt"
+    Invoke-PluginRun @options -RunLabel "$($label)_stock" -ServerJar $stockPath -OutFile $stockFile
+    Invoke-PluginRun @options -RunLabel "$($label)_pillow" -ServerJar $pillowPath -OutFile $pillowFile
+    $differences += Compare-HashKeys $name $stockFile $pillowFile $keys
+    $hashes = 'BLOCKS','BIOMES','HEIGHTMAPS','LIGHT','BLOCKENTITIES','STRUCTURES','PACKETS','MASTER'
+    $differences += Compare-HashKeys "$name region" "$stockFile.detail.txt" "$pillowFile.detail.txt" $hashes
+}
+Write-Host "Third-party plugin suite $Suite recorded $differences differences"
+if ($differences) { throw 'Third-party plugin parity mismatch' }
