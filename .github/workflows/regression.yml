@@ -1,0 +1,70 @@
+name: Server regressions
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regressions:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Check test inventory and runner
+        run: |
+          node scripts/test.mjs --audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test scripts/tests/harness.test.mjs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Build stock Spigot 26.3
+        run: |
+          New-Item -ItemType Directory buildtools
+          Set-Location buildtools
+          Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
+          java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
+      - name: Apply patches and package PillowMC
+        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools
+      - name: Fetch libdeflate 1.24 for native storage tests
+        uses: actions/checkout@v6
+        with:
+          repository: ebiggers/libdeflate
+          ref: 96836d7d9d10e3e0d53e6edb54eb908514e336c4
+          path: .tools/libdeflate
+          persist-credentials: false
+      - name: Compile native library
+        run: |
+          cmake -S .tools/libdeflate -B .tools/native -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build .tools/native --config Release --target libdeflate_shared
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dll = (Resolve-Path .tools/native/Release/deflate.dll).Path
+          "PILLOW_LIBDEFLATE=$dll" >> $env:GITHUB_ENV
+      - name: Run all regressions against both JARs
+        run: node scripts/test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-reports
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .tools/tests/run-*/report.json
+            .tools/tests/run-*/**/*.log
+            .tools/tests/run-*/**/flight.jsonl
+            .tools/tests/run-*/**/results/*.txt
+            .tools/tests/run-*/**/parity.txt
+            .tools/tests/run-*/**/reload.txt

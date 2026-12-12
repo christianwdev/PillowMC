@@ -10,21 +10,25 @@ param(
     [switch]$Jfr,
     [int]$HeapGB = 4,
     [switch]$CompactHeaders,
-    [string[]]$ExtraJvmArgs = @()
+    [string[]]$ExtraJvmArgs = @(),
+    [string]$Workspace,
+    [string]$PluginJar
 )
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..").Path
-$jdkHome = (Get-ChildItem "$root\.tools\jdk25" -Directory | Select-Object -First 1).FullName
+$jdkHome = if ($env:PILLOW_TEST_JDK) { $env:PILLOW_TEST_JDK } else { (Get-ChildItem "$root\.tools\jdk25" -Directory | Select-Object -First 1).FullName }
 if (-not $jdkHome) { throw "JDK 25 not found in $root\.tools\jdk25" }
 $javaExe = Join-Path $jdkHome 'bin/java'
 if ($env:OS -eq 'Windows_NT') { $javaExe += '.exe' }
 $jarPath = (Resolve-Path $ServerJar).Path
-$pluginJar = "$root\benchmarks\plugin\target\chunk-bench-plugin-1.0.0.jar"
+if (!$PluginJar) { $PluginJar = "$root\benchmarks\plugin\target\chunk-bench-plugin-1.0.0.jar" }
 if (-not (Test-Path $pluginJar)) { throw "ChunkBench plugin not built: $pluginJar" }
 
-$runDir = Join-Path $root "benchmarks/run_wg_$Label"
-$resultsDir = Join-Path $root "benchmarks/results"
+if (!$Workspace) { $Workspace = Join-Path $root 'benchmarks' }
+$Workspace = (Resolve-Path -LiteralPath $Workspace).Path
+$runDir = Join-Path $Workspace "run_wg_$Label"
+$resultsDir = Join-Path $Workspace 'results'
 New-Item -ItemType Directory -Force -Path $runDir, "$runDir\plugins", $resultsDir | Out-Null
 
 # Write deterministic minimal server config

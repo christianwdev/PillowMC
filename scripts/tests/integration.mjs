@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { copyFileSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { bin, candidate, classes, dir, nativeArgs, read, requireLine, run, scratch, server, stock } from './harness.mjs';
+import { verifier, verify } from './unit.mjs';
+
+export async function installPlugin(cwd, name) {
+  const path = verifier(name).replaceAll('.', '/');
+  const source = join(classes, path.slice(0, path.lastIndexOf('/')));
+  const stage = dir(join(cwd, 'plugin'));
+  const destination = dir(join(stage, path.slice(0, path.lastIndexOf('/'))));
+  for (const file of readdirSync(source)) {
+    if (file.split(/[.$]/)[0] === 'Verify' + name) copyFileSync(join(source,file), join(destination,file));
+  }
+  writeFileSync(join(stage, 'plugin.yml'), "name: Verify" + name + "\nversion: 1.0\napi-version: '26.1'\nmain: " + verifier(name) + '\n');
+  await run(cwd, bin('jar'), ['cf', join(dir(join(cwd,'plugins')), 'Verify.jar'), '-C', stage, '.']);
+}
+
+async function plugin(cwd, name, marker, jar = candidate) {
+  await installPlugin(cwd, name);
+  const output = await server(cwd, {
+    jar, flat:name !== 'RegionAttributes',
+    // Manual tick loops must finish every tile, even on a cold or busy JVM.
+    tileBudget:name === 'HopperBatches' ? 60000 : 50,
+    flags:['-Dpillowmc.verifyRegionAttributes=true', '-Dpillow.test.expectBatch=' + (jar === candidate)],
+    line(text, send) {
+      if (name === 'RegionAttributes' && marker.test(text)) send('stop');
+    }
+  });
+  requireLine(output, marker);
+}
+
+async function runtime(cwd) {
+  const results = [];
+  for (const [side, jar] of [['stock',stock],['pillow',candidate]]) {
+    const work = dir(join(cwd, side));
+    copyFileSync(join(scratch,'ChunkBench.jar'), join(dir(join(work,'plugins')), 'ChunkBench.jar'));
+    await server(work, {jar, flags:['-Dbench.mode=runtime-parity','-Dbench.parityOut=parity.txt']});
+    const hashes = read(join(work,'parity.txt')).trim().split(/\r?\n/);
+    assert.equal(hashes.length, 5);
+    assert.match(hashes[0], /\(found=80\/80\)$/);
+    assert.match(hashes[1], /\(shapes=[1-9]\d*\)$/);
+    assert.match(hashes[2], /\(hits=[1-9]\d*\)$/);
+    for (const field of ['PATHFINDER','BLOCK_COLLISIONS','ENTITY_QUERIES','REDSTONE_FLUID']) {
+      requireLine(hashes.join('\n'), new RegExp('^' + field + '=[0-9a-f]{64}( |$)'));
+    }
+    requireLine(hashes.join('\n'), /^CHUNK_PACKETS=chunk=[0-9a-f]{64} light=[0-9a-f]{64}$/);
+    results.push(hashes);
+  }
+  assert.deepEqual(results[1], results[0], 'Runtime output differs from stock');
+}
+
+// Cross both negative chunk boundaries and a region boundary, with an existing forced chunk.
+async function pregen(cwd, adaptive = false) {
+  let stage = 'start';
+  let verification;
+  const region = join(cwd, 'world/dimensions/minecraft/overworld/region');
+  const bounds = [region, -62499, 62493, -62493, 62499];
+  let poll;
+  const output = await server(cwd, {
+    flags:adaptive ? [...nativeArgs, '-Dpillowmc.adaptiveDeflate=true'] : [],
+    close:() => clearInterval(poll),
+    line(text, send, fail) {
+      if (/\[PillowMC\]|marked for force loading/i.test(text)) console.log('  ' + text);
+      if (stage === 'start' && /Done \(/.test(text)) {
+        stage = 'starting';
+        send('forceload add -999936 999936');
+        send('pillow pregen -999936 999936 1024');
+        send('pillow pregen -999936 999936 48');
+      } else if (stage === 'starting' && text.includes('Pregen world started: 16641 chunks')) {
+        stage = 'working';
+        poll = setInterval(() => send('pillow pregen status'), 250);
+      } else if (stage === 'working' && /inFlight=[1-9]/.test(text)) {
+        clearInterval(poll);
+        stage = 'cancel';
+        send('pillow pregen cancel');
+      } else if (stage === 'cancel' && text.includes('Cancelled pregen job')) {
+        stage = 'generate';
+        send('pillow pregen -999936 999936 48');
+      } else if (stage === 'generate' && text.includes('Pregen world done:')) {
+        assert.match(text, /done: 49 chunks/);
+        stage = 'verify';
+        // Read disk while the server is still running. Shutdown must not rescue a partial flush.
+        verification = verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds)
+          .then(() => adaptive && verify(cwd, 'AdaptiveDeflate', /records=49 /, bounds, nativeArgs))
+          .then(() => {
+            stage = 'query';
+            send('forceload query -999936 999936');
+          }).catch(fail);
+      } else if (stage === 'query' && /marked for force loading|force loaded/i.test(text)) {
+        assert.match(text, /Chunk at \[-62496, 62496\] in minecraft:overworld is marked for force loading/);
+        stage = 'stop';
+        send('stop');
+      }
+    }
+  });
+  await verification;
+  assert.equal(stage, 'stop');
+  requireLine(output, /A pregen job is already running/);
+  requireLine(output, /Cancelled pregen job/);
+  requireLine(output, /Pregen world done: 49 chunks/);
+  if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk saves/);
+  await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds);
+}
+
+// Both readers get an untouched snapshot, including the same entities and lighting.
+// A generated replacement would invalidate the test, so inspect all 49 disk records first.
+async function reload(cwd) {
+  const writer = join(cwd, 'writer');
+  await pregen(writer);
+  const results = [];
+  for (const [name, jar] of [['stock',stock],['pillow',candidate]]) {
+    const work = dir(join(cwd, name));
+    cpSync(join(writer, 'world'), join(work, 'world'), {recursive:true});
+    copyFileSync(join(scratch,'ChunkBench.jar'), join(dir(join(work,'plugins')), 'ChunkBench.jar'));
+    const output = await server(work, {jar, flags:['-Dbench.mode=wg-parity-exact',
+      '-Dbench.wgCenterX=-62496', '-Dbench.wgCenterZ=62496', '-Dbench.wgRadius=3', '-Dbench.parityOut=reload.txt']});
+    requireLine(output, /WG-PARITY-EXACT verified 49 chunks/);
+    const hashes = read(join(work, 'reload.txt')).trim().split(/\r?\n/);
+    const coords = hashes.filter(line => /^-?\d+,-?\d+=[a-f0-9]{64} blk=[a-f0-9]{12} lgt=[a-f0-9]{12}$/.test(line))
+      .map(line => line.split('=')[0]);
+    const expected = [];
+    for (let x = -62499; x <= -62493; x++) for (let z = 62493; z <= 62499; z++) expected.push(x + ',' + z);
+    assert.deepEqual(coords, expected);
+    for (const field of ['BLOCKS','BIOMES','HEIGHTMAPS','LIGHT','BLOCKENTITIES','STRUCTURES','PACKETS','MASTER']) {
+      requireLine(hashes.join('\n'), new RegExp('^' + field + '=[0-9a-f]{64}$'));
+    }
+    results.push(hashes);
+  }
+  assert.deepEqual(results[1], results[0], 'Reloaded chunks differ from stock');
+}
+
+export function integration(add) {
+  add('server', 'ParallelLight', cwd => plugin(cwd, 'ParallelLight', /PARALLEL_LIGHT_OK 24576 cells/));
+  add('server', 'ChunkSender', cwd => plugin(cwd, 'ChunkSender', /SENDER_OK 500 batches/));
+  add('server', 'HopperEvents', cwd => plugin(cwd, 'HopperEvents', /HOPPER_CHECK_OK/));
+  add('server', 'HopperBatches', cwd => plugin(cwd, 'HopperBatches', /BATCH_CHECK_OK 5235\b/));
+  add('parity', 'StockHopperEvents', cwd => plugin(cwd, 'HopperEvents', /HOPPER_CHECK_OK/, stock));
+  add('parity', 'StockHopperBatches', cwd => plugin(cwd, 'HopperBatches', /BATCH_CHECK_OK 5235\b/, stock));
+  add('server', 'RegionAttributes', cwd => plugin(cwd, 'RegionAttributes', /Verified [1-9]\d* region attribute queries/));
+  add('server', 'Pregen', cwd => pregen(cwd));
+  add('parity', 'Reload', reload);
+  add('parity', 'Runtime', runtime);
+  add('native', 'AdaptiveDeflate', cwd => pregen(cwd, true));
+}

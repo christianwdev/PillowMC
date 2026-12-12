@@ -1,8 +1,18 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java b/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
-index 07b7ccf..01631a2 100644
+index 07b7ccf..0fa650b 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
-@@ -22,9 +22,10 @@ public class GoalSelector {
+@@ -1,9 +1,6 @@
+ package net.minecraft.world.entity.ai.goal;
+
+ import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+-import java.util.EnumMap;
+-import java.util.EnumSet;
+-import java.util.Map;
+ import java.util.Set;
+ import java.util.function.Predicate;
+ import net.minecraft.util.profiling.Profiler;
+@@ -22,9 +19,10 @@ public class GoalSelector {
              return false;
          }
      };
@@ -13,46 +23,40 @@ index 07b7ccf..01631a2 100644
 +    private final WrappedGoal[] lockedFlags = new WrappedGoal[]{NO_GOAL, NO_GOAL, NO_GOAL, NO_GOAL};
 +    private final ObjectLinkedOpenHashSet<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
 +    private int disabledFlagMask;
- 
+
      public GoalSelector() {}
- 
-@@ -33,15 +34,16 @@ public class GoalSelector {
+
+@@ -33,15 +31,13 @@ public class GoalSelector {
      }
- 
+
      public void removeAllGoals(Predicate<Goal> predicate) {
 -        for (WrappedGoal wrappedgoal : this.availableGoals) {
 -            if (predicate.test(wrappedgoal.getGoal()) && wrappedgoal.isRunning()) {
 -                wrappedgoal.stop();
-+        var it = this.availableGoals.iterator();
-+        while (it.hasNext()) {
-+            WrappedGoal wrappedgoal = it.next();
-+            if (predicate.test(wrappedgoal.getGoal())) {
-+                if (wrappedgoal.isRunning()) {
-+                    wrappedgoal.stop();
-+                }
-+                it.remove();
++        // Preserve Spigot's callback order. stop() can affect the predicate.
++        for (WrappedGoal goal : this.availableGoals) {
++            if (predicate.test(goal.getGoal()) && goal.isRunning()) {
++                goal.stop();
              }
          }
 -
 -        this.availableGoals.removeIf((wrappedgoal1) -> {
 -            return predicate.test(wrappedgoal1.getGoal());
 -        });
++        this.availableGoals.removeIf(goal -> predicate.test(goal.getGoal()));
      }
- 
+
      public void removeGoal(Goal toRemove) {
-@@ -50,53 +52,49 @@ public class GoalSelector {
+@@ -50,53 +46,49 @@ public class GoalSelector {
          });
      }
- 
+
 -    private static boolean goalContainsAnyFlags(WrappedGoal goal, EnumSet<Goal.Flag> disabledFlags) {
 -        for (Goal.Flag goal_flag : goal.getFlags()) {
 -            if (disabledFlags.contains(goal_flag)) {
 -                return true;
 -            }
-+    private static boolean goalCanBeReplacedForAllFlags(WrappedGoal goal, int flagMask, WrappedGoal[] lockedFlags) {
-+        if (flagMask == 0) {
-+            return true;
-         }
+-        }
 -
 -        return false;
 -    }
@@ -62,7 +66,10 @@ index 07b7ccf..01631a2 100644
 -            if (!((WrappedGoal) lockedFlags.getOrDefault(goal_flag, GoalSelector.NO_GOAL)).canBeReplacedBy(goal)) {
 -                return false;
 -            }
--        }
++    private static boolean goalCanBeReplacedForAllFlags(WrappedGoal goal, int flagMask, WrappedGoal[] lockedFlags) {
++        if (flagMask == 0) {
++            return true;
+         }
 -
 +        if ((flagMask & 1) != 0 && !lockedFlags[0].canBeReplacedBy(goal)) return false;
 +        if ((flagMask & 2) != 0 && !lockedFlags[1].canBeReplacedBy(goal)) return false;
@@ -70,21 +77,20 @@ index 07b7ccf..01631a2 100644
 +        if ((flagMask & 8) != 0 && !lockedFlags[3].canBeReplacedBy(goal)) return false;
          return true;
      }
- 
+
      public void tick() {
          ProfilerFiller profilerfiller = Profiler.get();
-+        final int disabled = this.disabledFlagMask;
 +        final WrappedGoal[] locked = this.lockedFlags;
- 
+
          profilerfiller.push("goalCleanup");
- 
+
          for (WrappedGoal wrappedgoal : this.availableGoals) {
 -            if (wrappedgoal.isRunning() && (goalContainsAnyFlags(wrappedgoal, this.disabledFlags) || !wrappedgoal.canContinueToUse())) {
-+            if (wrappedgoal.isRunning() && (((wrappedgoal.getFlagMask() & disabled) != 0) || !wrappedgoal.canContinueToUse())) {
++            if (wrappedgoal.isRunning() && (((wrappedgoal.getFlagMask() & this.disabledFlagMask) != 0) || !wrappedgoal.canContinueToUse())) {
                  wrappedgoal.stop();
              }
          }
- 
+
 -        this.lockedFlags.entrySet().removeIf((entry) -> {
 -            return !((WrappedGoal) entry.getValue()).isRunning();
 -        });
@@ -94,7 +100,7 @@ index 07b7ccf..01631a2 100644
 +        if (locked[3] != NO_GOAL && !locked[3].isRunning()) locked[3] = NO_GOAL;
          profilerfiller.pop();
          profilerfiller.push("goalUpdate");
- 
+
          for (WrappedGoal wrappedgoal1 : this.availableGoals) {
 -            if (!wrappedgoal1.isRunning() && !goalContainsAnyFlags(wrappedgoal1, this.disabledFlags) && goalCanBeReplacedForAllFlags(wrappedgoal1, this.lockedFlags) && wrappedgoal1.canUse()) {
 -                for (Goal.Flag goal_flag : wrappedgoal1.getFlags()) {
@@ -104,7 +110,8 @@ index 07b7ccf..01631a2 100644
 -                    this.lockedFlags.put(goal_flag, wrappedgoal1);
 +            if (!wrappedgoal1.isRunning()) {
 +                int mask = wrappedgoal1.getFlagMask();
-+                if ((mask & disabled) == 0 && goalCanBeReplacedForAllFlags(wrappedgoal1, mask, locked) && wrappedgoal1.canUse()) {
++                if ((mask & this.disabledFlagMask) == 0 && goalCanBeReplacedForAllFlags(wrappedgoal1, mask, locked) && wrappedgoal1.canUse()) {
++                    mask = wrappedgoal1.getFlagMask(); // canUse may change the required flags
 +                    if (mask != 0) {
 +                        if ((mask & 1) != 0) { locked[0].stop(); locked[0] = wrappedgoal1; }
 +                        if ((mask & 2) != 0) { locked[1].stop(); locked[1] = wrappedgoal1; }
@@ -117,18 +124,18 @@ index 07b7ccf..01631a2 100644
 -                wrappedgoal1.start();
              }
          }
- 
-@@ -123,11 +121,11 @@ public class GoalSelector {
+
+@@ -123,11 +115,11 @@ public class GoalSelector {
      }
- 
+
      public void disableControlFlag(Goal.Flag flag) {
 -        this.disabledFlags.add(flag);
 +        this.disabledFlagMask |= (1 << flag.ordinal());
      }
- 
+
      public void enableControlFlag(Goal.Flag flag) {
 -        this.disabledFlags.remove(flag);
 +        this.disabledFlagMask &= ~(1 << flag.ordinal());
      }
- 
+
      public void setControlFlag(Goal.Flag flag, boolean enabled) {

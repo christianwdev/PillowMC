@@ -703,8 +703,9 @@ public final class RuntimeBenchSuite {
     private static String verifyPathFinderParity(World world, ServerLevel level) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
         ByteBuffer buf = ByteBuffer.allocate(16);
-        org.bukkit.entity.Zombie z = (org.bukkit.entity.Zombie) world.spawnEntity(new Location(world, 0.5, 65.0, 0.5), EntityType.ZOMBIE);
-        Mob mob = (Mob) ((CraftEntity) z).getHandle();
+        // Natural spawn finalization randomizes age, equipment and follow range.
+        // Use the default adult dimensions and search budget on both servers.
+        Mob mob = new net.minecraft.world.entity.monster.zombie.Zombie(level);
         Random rng = new Random(0x9A7AF1AD1234L);
 
         int pathsFound = 0;
@@ -716,6 +717,9 @@ public final class RuntimeBenchSuite {
             int sy = world.getHighestBlockYAt(sx, sz) + 1;
             int gy = world.getHighestBlockYAt(gx, gz) + 1;
             mob.setPos(sx + 0.5, sy, sz + 0.5);
+            // Direct placement never runs a physics tick. GroundPathNavigation
+            // otherwise rejects every request before the pathfinder runs.
+            mob.setOnGround(true);
             net.minecraft.world.level.pathfinder.Path path = mob.getNavigation().createPath(new BlockPos(gx, gy, gz), 1);
             if (path != null) {
                 pathsFound++;
@@ -735,7 +739,7 @@ public final class RuntimeBenchSuite {
                 md.update((byte) 0xFF);
             }
         }
-        z.remove();
+        if (pathsFound != 80) throw new AssertionError("Expected 80 maze paths, found " + pathsFound);
         return HexFormat.of().formatHex(md.digest()) + " (found=" + pathsFound + "/80)";
     }
 
@@ -943,6 +947,12 @@ public final class RuntimeBenchSuite {
         World w = new WorldCreator(name)
                 .seed(seed)
                 .type(WorldType.FLAT)
+                .generatorSettings("""
+                        {"biome":"minecraft:plains","layers":[
+                          {"block":"minecraft:bedrock","height":1},
+                          {"block":"minecraft:dirt","height":2},
+                          {"block":"minecraft:grass_block","height":1}]}
+                        """)
                 .generator(new DeterministicFlatGenerator())
                 .createWorld();
         if (w == null) throw new IllegalStateException("Failed creating runtime bench world " + name);

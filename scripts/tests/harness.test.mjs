@@ -1,0 +1,63 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { at, dir, requireLine, run } from './harness.mjs';
+import { validate } from './coverage.mjs';
+import { view, inView } from './flight.mjs';
+
+const work = mkdtempSync(join(dir(at('.tools/tests')), 'runner-'));
+const child = (source, options) => run(work, process.execPath, ['-e', source], options);
+
+test('parity reports require unique chunk coordinates and complete hashes', async () => {
+  const windows = process.platform === 'win32';
+  const output = await run(work, windows ? 'powershell.exe' : 'pwsh', [
+    '-NoProfile', ...(windows ? ['-ExecutionPolicy','Bypass'] : []),
+    '-File', at('scripts/tests/check-reports.ps1'), '-Directory', work
+  ]);
+  requireLine(output, /Verified complete input and rejected five corrupt reports/);
+});
+
+test('missing or duplicate success markers fail even with exit code zero', () => {
+  assert.throws(() => requireLine('Done',/^OK$/), /found 0/);
+  assert.throws(() => requireLine('OK\nOK', /^OK$/), /found 2/);
+});
+
+test('a severe error on stderr after success invalidates the result and is kept in the log', async () => {
+  await assert.rejects(child("console.log('OK');console.error('[Server thread/ERROR]: broken')"), /broken/);
+  assert.match(readFileSync(join(work,'output.log'),'utf8'), /broken/);
+});
+
+test('a Bukkit task exception cannot disappear behind a normal shutdown', async () => {
+  await assert.rejects(child("console.log('Task #43 generated an exception')"), /generated an exception/);
+});
+
+test('a timeout and a nonzero process exit both fail', async () => {
+  await assert.rejects(child('setInterval(() => {}, 500)', {seconds:0.25}), /Timed out/);
+  await assert.rejects(child('process.exit(4)'), /Exit 4/);
+});
+
+test('audit rejects unmapped files, stale mappings, duplicate coverage and orphaned checks', () => {
+  const map = {area:{checks:['Test'], sources:['A.java']}};
+  const check = (sources, names=['Test'], tools=['Test']) => validate(map, sources, names, tools);
+  check(['A.java']);
+  assert.throws(() => check(['A.java', 'B.java']), /coverage.json/);
+  assert.throws(() => check([]), /coverage.json/);
+  assert.throws(() => check(['A.java','A.java']), /Duplicate/);
+  assert.throws(() => check(['A.java'], ['Other']), /unknown test/);
+  assert.throws(() => check(['A.java'], ['Test','Unmapped']), /No source area/);
+  assert.throws(() => check(['A.java'], ['Test'], ['Lost']), /Unregistered/);
+  assert.throws(() => validate({...map, second:map.area}, ['A.java'], ['Test'], []), /Duplicate/);
+});
+
+test('view oracle includes the neighbor ring and excludes the circular boundary', () => {
+  assert.equal(view(-1,-1,32).size, 3725);
+  assert.equal(view(0,0,8).size, 329);
+  assert.equal(inView(-9,0,8), true);
+  assert.equal(inView(-10,0,8), false);
+  assert.equal(inView(5,6,5), false);
+  const centered = view(-1, -1, 8);
+  assert.ok(centered.has('-10,-1'));
+  assert.ok(!centered.has('-11,-1'));
+  assert.ok(!centered.has('8,8'));
+});

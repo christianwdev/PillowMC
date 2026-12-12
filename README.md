@@ -75,7 +75,7 @@ Omit the world name to use the first loaded world. Only one job can run at a tim
 
 ## Compatibility
 
-The [Spigot comparison suite](scripts/test-worldgen-parity.ps1) checks terrain, biomes, heightmaps, lighting, chunk packets and plugin callbacks. The [recorded checks](benchmarks/results/regions_ryzen_9900x.json) also cover reloads, cancellation and forced chunks.
+After building, run `node scripts/test.mjs` with Node.js 22 and JDK 25. The [regression suite](docs/development.md#run-the-regression-suite) checks chunk delivery during high-speed flight, generation, lighting, storage, mob AI, hoppers and plugin callbacks. It compares both servers on identical saved worlds and records logs and hashes for each run.
 
 Parallel generation can change the order in which neighboring chunks receive decorations. Repeated stock Spigot runs also varied in the hybrid plugin test. Both servers matched when the test replayed the same order. The suite covers specific seeds and plugins, so test your own setup before migrating.
 

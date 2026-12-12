@@ -10,6 +10,10 @@ import net.minecraft.world.level.levelgen.synth.PerlinNoise;
 /** Check ties, the second aquifer search, partial vectors and non-unit volume strides. */
 public final class VerifyTerrainKernels {
     public static void main(String[] args) {
+        if (System.getProperty("pillow.test.expectVector") != null &&
+                net.minecraft.world.level.levelgen.synth.NoiseVectorOps.AVX2_ACTIVE != Boolean.getBoolean("pillow.test.expectVector")) {
+            throw new AssertionError("Wrong noise kernel, expected vector=" + Boolean.getBoolean("pillow.test.expectVector"));
+        }
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
         try {

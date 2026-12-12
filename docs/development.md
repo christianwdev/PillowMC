@@ -29,6 +29,38 @@ Edit the generated server tree and run the following when ready to export. The s
 git diff --stat -- patches src
 ```
 
+## Run the regression suite
+
+Use Node.js 22, JDK 25 and PowerShell on Windows. Build a clean stock and patched pair first. The runner compiles the Java checks against PillowMC and builds ChunkBench from source against stock. No npm dependencies or running Minecraft client are needed. Test servers bind to loopback on temporary ports, run offline and write an EULA file in their own directory. Run the server tests only if you accept the [Minecraft EULA](https://www.minecraft.net/eula).
+
+```powershell
+node scripts/test.mjs --audit
+node --test scripts/tests/harness.test.mjs
+node scripts/test.mjs --list
+node scripts/test.mjs
+```
+
+The audit and runner tests work on a clean checkout. For a focused run, supply group or case names. For example, `node scripts/test.mjs FlightTickets ChunkSender flight` exercises the ticket race, sender and all three client routes. Rebuild after changing any server source or patch. The runner uses the built JARs on disk.
+
+| Group | Checks |
+| --- | --- |
+| `unit` | Delayed player tickets, concurrent generation, goal flags, attributes, memory expiry, density buffers, biome sampling, scalar and vector kernels, feature placement, sculk, light notifications, palettes, storage and I/O failures |
+| `server` | Sender ordering and quotas over 500 batches, direct light propagation across chunk borders, inventory events, hopper batching, region attributes, cancellation with work in flight, existing forced chunks and 49 saved chunks across four regions before and after shutdown |
+| `flight` | A protocol 777 client teleports, crosses negative coordinates, reverses and stops. It checks each chunk arrival, unload and batch, then requires three complete view samples. The normal route uses 1× speed at distance 10. At 20× the slow client requests two chunks per batch at distance 8 and the fast client requests 24 at distance 32. |
+| `parity` | Stock AI and hopper controls, 80 path queries, collisions, entity queries, redstone, fluids, packets, two copies of the same save reopened on different servers, and all three world-generation suites below |
+| `native` | Native zlib round trips and adaptive compression of actual saved chunks. Set `PILLOW_LIBDEFLATE` to a 64-bit library path. Without it the default run reports skips and an explicit native run fails. |
+
+Override the default builds with `PILLOW_JAR` and `SPIGOT_JAR`. Java discovery tries `PILLOW_TEST_JDK`, a local JDK in `.tools/jdk25`, then `JAVA_HOME`. The [CI workflow](../.github/workflows/regression.yml) builds both servers and a pinned libdeflate revision on pull requests and pushes to main.
+
+Each run writes `.tools/tests/run-*/report.json` with the JAR digests, test plan, outcomes, durations and errors. Look inside a case directory for commands, server logs, parity files or `flight.jsonl`. Missing chunks during movement can reflect queued work. An in-view unload, stale delivery, duplicate, unexpected correction or incomplete view after settling fails the route. The client observes server traffic and cannot detect a rendering-only glitch. Successful cases discard temporary worlds and extracted libraries by default. Set `PILLOW_KEEP_TEST_DATA=1` to retain them.
+
+### Adding a regression
+
+1. Reproduce the failure with a fixed seed, event sequence or controlled queue. Check the old JAR fails and the corrected one passes. Include useful coordinates, flags or counts in the assertion.
+2. Put independent Java checks in [scripts/tools](../scripts/tools), and register each case in [the test runner](../scripts/test.mjs) or a suite module. For a live test, require evidence the action occurred and a unique completion marker. For shared behavior run the same fixture against stock.
+3. Update the [coverage map](../scripts/tests/coverage.json) when adding or moving a patch or Java file. The audit checks every destination, the vanilla manifest, Java verifier names and references to test cases in both directions. The map documents which tests exercise each area. It does not measure line coverage. The experimental parallel lighter has its own direct test and stays off in normal generation.
+4. Run the focused cases, then the full suite before release. Keep uncontrolled decoration-order differences separate from failures in controlled replay.
+
 ## Test against stock Spigot
 
 The PowerShell test drivers expect JDK 25 under `.tools\jdk25\<jdk-directory>\bin`. Use Maven with the stock Spigot 26.3 dependency installed by BuildTools. Build the test plugin before running the checks. Test servers use disposable worlds and write their own EULA files. Run them only if you accept the [Minecraft EULA](https://www.minecraft.net/eula).
