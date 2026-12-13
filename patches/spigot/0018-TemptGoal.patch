@@ -1,0 +1,68 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java b/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
+index 272491f4a..1ce978155 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
++++ b/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
+@@ -65,7 +65,11 @@ public class TemptGoal extends Goal {
+             --this.calmDown;
+             return false;
+         } else {
+-            this.player = getServerLevel((Entity) this.mob).getNearestPlayer(this.targetingConditions.range(this.mob.getAttributeValue(Attributes.TEMPT_RANGE)), this.mob);
++            // PillowMC: check distance before shouldFollow() item-tag tests (exact parity with TargetingConditions.test)
++            net.minecraft.server.level.ServerLevel serverLevel = getServerLevel((Entity) this.mob);
++            double range = this.mob.getAttributeValue(Attributes.TEMPT_RANGE);
++            this.targetingConditions.range(range);
++            this.player = findNearestTemptingPlayer(serverLevel, range);
+             // CraftBukkit start
+             if (this.player != null) {
+                 EntityTargetLivingEntityEvent event = CraftEventFactory.callEntityTargetLivingEvent(this.mob, this.player, EntityTargetEvent.TargetReason.TEMPT);
+@@ -79,6 +83,50 @@ public class TemptGoal extends Goal {
+         }
+     }
+ 
++    private @Nullable Player findNearestTemptingPlayer(net.minecraft.server.level.ServerLevel serverLevel, double range) {
++        java.util.List<net.minecraft.server.level.ServerPlayer> players = serverLevel.players();
++        int n = players.size();
++        if (n == 0) {
++            return null;
++        }
++        double mx = this.mob.getX();
++        double my = this.mob.getY();
++        double mz = this.mob.getZ();
++        double maxPossible = range > 0.0D ? Math.max(range * 10.0D, 2.0D) : Double.POSITIVE_INFINITY;
++        double maxPossibleSqr = maxPossible * maxPossible;
++        double bestDist = -1.0D;
++        Player best = null;
++        for (int i = 0; i < n; ++i) {
++            net.minecraft.server.level.ServerPlayer candidate = players.get(i);
++            if (!candidate.canBeSeenByAnyone()) {
++                continue;
++            }
++            double dx = candidate.getX() - mx;
++            double dy = candidate.getY() - my;
++            double dz = candidate.getZ() - mz;
++            double d2 = dx * dx + dy * dy + dz * dz;
++            if (bestDist != -1.0D && d2 >= bestDist) {
++                continue;
++            }
++            if (range > 0.0D && candidate.getClass() == net.minecraft.server.level.ServerPlayer.class && d2 > maxPossibleSqr) {
++                continue;
++            }
++            if (!this.shouldFollow(candidate)) {
++                continue;
++            }
++            if (range > 0.0D) {
++                double vis = candidate.getVisibilityPercent(serverLevel, this.mob);
++                double eff = Math.max(range * vis, 2.0D);
++                if (d2 > eff * eff) {
++                    continue;
++                }
++            }
++            bestDist = d2;
++            best = candidate;
++        }
++        return best;
++    }
++
+     private boolean shouldFollow(LivingEntity player) {
+         return this.items.test(player.getMainHandItem()) || this.items.test(player.getOffhandItem());
+     }

@@ -127,6 +127,44 @@ public final class HopperBatch {
         static void detach(NonNullList<ItemStack> list) {
             if (list instanceof Slots slots && slots.batch != null) slots.batch.release();
         }
+
+        // PillowMC: direct snapshot copy for plain container items (avoids Codec/NBT round-trip while preserving HopperBatch isolation)
+        static boolean copyFastForSnapshot(NonNullList<ItemStack> src, NonNullList<ItemStack> dst) {
+            int size = src.size();
+            if (size != dst.size()) {
+                return false;
+            }
+            int start = 0;
+            if (src instanceof Slots slots) {
+                int moved = slots.batch == null ? 0 : slots.batch.moved;
+                ItemStack first = slots.peek();
+                int count = first.getCount() + (slots.barrelIndex < 0 ? -moved : moved);
+                if (first == ItemStack.EMPTY && moved > 0) {
+                    first = slots.batch.sources[slots.barrelIndex];
+                }
+                if (count > 0) {
+                    if (first.isEmpty() || count > 99 || !first.isComponentsPatchEmpty() || first.getItem().builtInRegistryHolder() != first.typeHolder()) {
+                        return false;
+                    }
+                    dst.set(0, new ItemStack(first.typeHolder(), count));
+                } else if (count < 0) {
+                    return false;
+                }
+                start = 1;
+            }
+            for (int i = start; i < size; i++) {
+                ItemStack stack = src.get(i);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                int count = stack.getCount();
+                if (count < 1 || count > 99 || !stack.isComponentsPatchEmpty() || stack.getItem().builtInRegistryHolder() != stack.typeHolder()) {
+                    return false;
+                }
+                dst.set(i, new ItemStack(stack.typeHolder(), count));
+            }
+            return true;
+        }
     }
 
     private static boolean enabled(ServerLevel level) {

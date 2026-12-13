@@ -1,0 +1,127 @@
+diff --git a/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java b/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+index 8df103f..c10e8bb 100644
+--- a/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
++++ b/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+@@ -25,24 +25,109 @@ public abstract class RedstoneWireEvaluator {
+         return state.is(this.wireBlock) ? (Integer) state.getValue(RedstoneWireBlock.POWER) : 0;
+     }
+ 
+-    protected int getIncomingWireSignal(Level level, BlockPos pos) {
+-        int i = 0;
++    private static final Direction[] HORIZONTAL = new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
+ 
+-        for (Direction direction : Direction.Plane.HORIZONTAL) {
+-            BlockPos blockpos1 = pos.relative(direction);
+-            BlockState blockstate = level.getBlockState(blockpos1);
++    protected int getIncomingWireSignal(Level level, BlockPos pos) {
++        int px = pos.getX();
++        int py = pos.getY();
++        int pz = pos.getZ();
++        boolean isDefaultEvaluator = this.getClass() == DefaultRedstoneWireEvaluator.class;
++        // PillowMC: section-local zero-BlockPos fast path when all 4 horizontal + up/down diagonal neighbors lie in one section
++        if (isDefaultEvaluator
++                && level.getClass() == net.minecraft.server.level.ServerLevel.class
++                && !level.isDebug() && !level.captureTreeGeneration && !level.captureBlockStates
++                && level.isInValidBounds(pos)) {
++            int lx = px & 15;
++            int ly = py & 15;
++            int lz = pz & 15;
++            if (lx >= 1 && lx <= 14 && ly >= 1 && ly <= 14 && lz >= 1 && lz <= 14) {
++                net.minecraft.world.level.chunk.LevelChunk chunk = ((net.minecraft.server.level.ServerLevel) level).getChunk(px >> 4, pz >> 4);
++                net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(level.getSectionIndex(py));
++                if (!section.maybeHasSignal()) {
++                    return 0;
++                }
++                int base = (ly << 8) | (lz << 4) | lx;
++                int best = 0;
++                int aboveConductor = -1;
++                BlockPos.MutableBlockPos mpos = null;
++                RedstoneWireBlock wire = this.wireBlock;
+ 
+-            i = Math.max(i, this.getWireSignal(blockpos1, blockstate));
+-            BlockPos blockpos2 = pos.above();
++                // Exact Direction.Plane.HORIZONTAL order: NORTH (-16), EAST (+1), SOUTH (+16), WEST (-1)
++                for (int d = 0; d < 4; ++d) {
++                    int delta = d == 0 ? -16 : (d == 1 ? 1 : (d == 2 ? 16 : -1));
++                    int nIdx = base + delta;
++                    BlockState nState = section.getBlockStateByIndex(nIdx);
++                    if (nState.getBlock() == wire) {
++                        int p = nState.getValue(RedstoneWireBlock.POWER);
++                        if (p > best) best = p;
++                    }
++                    boolean conductor;
++                    if (nState.pillowHasDefaultRedstoneConductor()) {
++                        conductor = nState.isRedstoneConductor(level, pos);
++                    } else {
++                        if (mpos == null) mpos = new BlockPos.MutableBlockPos();
++                        Direction dir = HORIZONTAL[d];
++                        mpos.set(px + dir.getStepX(), py, pz + dir.getStepZ());
++                        conductor = nState.isRedstoneConductor(level, mpos);
++                    }
++                    if (conductor) {
++                        if (aboveConductor < 0) {
++                            BlockState upState = section.getBlockStateByIndex(base + 256);
++                            if (upState.pillowHasDefaultRedstoneConductor()) {
++                                aboveConductor = upState.isRedstoneConductor(level, pos) ? 1 : 0;
++                            } else {
++                                if (mpos == null) mpos = new BlockPos.MutableBlockPos();
++                                mpos.set(px, py + 1, pz);
++                                aboveConductor = upState.isRedstoneConductor(level, mpos) ? 1 : 0;
++                            }
++                        }
++                        if (aboveConductor == 0) {
++                            BlockState diagUp = section.getBlockStateByIndex(nIdx + 256);
++                            if (diagUp.getBlock() == wire) {
++                                int p = diagUp.getValue(RedstoneWireBlock.POWER);
++                                if (p > best) best = p;
++                            }
++                        }
++                    } else {
++                        BlockState diagDown = section.getBlockStateByIndex(nIdx - 256);
++                        if (diagDown.getBlock() == wire) {
++                            int p = diagDown.getValue(RedstoneWireBlock.POWER);
++                            if (p > best) best = p;
++                        }
++                    }
++                }
++                return Math.max(0, best - 1);
++            }
++        }
++        int i = 0;
++        int aboveConductor = -1; // -1 = unknown, 0 = false, 1 = true
++        BlockPos.MutableBlockPos mpos = isDefaultEvaluator ? new BlockPos.MutableBlockPos() : null;
+ 
+-            if (blockstate.isRedstoneConductor(level, blockpos1) && !level.getBlockState(blockpos2).isRedstoneConductor(level, blockpos2)) {
+-                BlockPos blockpos3 = blockpos1.above();
++        for (Direction direction : HORIZONTAL) {
++            BlockPos neighborPos = isDefaultEvaluator
++                    ? mpos.set(px + direction.getStepX(), py, pz + direction.getStepZ())
++                    : pos.relative(direction);
++            BlockState blockstate = level.getBlockState(neighborPos);
+ 
+-                i = Math.max(i, this.getWireSignal(blockpos3, level.getBlockState(blockpos3)));
+-            } else if (!blockstate.isRedstoneConductor(level, blockpos1)) {
+-                BlockPos blockpos4 = blockpos1.below();
++            i = Math.max(i, this.getWireSignal(neighborPos, blockstate));
+ 
+-                i = Math.max(i, this.getWireSignal(blockpos4, level.getBlockState(blockpos4)));
++            boolean conductor = blockstate.isRedstoneConductor(level, neighborPos);
++            if (conductor) {
++                if (aboveConductor < 0) {
++                    BlockPos upPos = isDefaultEvaluator ? mpos.set(px, py + 1, pz) : pos.above();
++                    aboveConductor = level.getBlockState(upPos).isRedstoneConductor(level, upPos) ? 1 : 0;
++                }
++                if (aboveConductor == 0) {
++                    BlockPos diagUp = isDefaultEvaluator
++                            ? mpos.set(px + direction.getStepX(), py + 1, pz + direction.getStepZ())
++                            : neighborPos.above();
++                    i = Math.max(i, this.getWireSignal(diagUp, level.getBlockState(diagUp)));
++                }
++            } else {
++                BlockPos diagDown = isDefaultEvaluator
++                        ? mpos.set(px + direction.getStepX(), py - 1, pz + direction.getStepZ())
++                        : neighborPos.below();
++                i = Math.max(i, this.getWireSignal(diagDown, level.getBlockState(diagDown)));
+             }
+         }
+ 

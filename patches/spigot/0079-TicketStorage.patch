@@ -1,0 +1,243 @@
+diff --git a/src/main/java/net/minecraft/world/level/TicketStorage.java b/src/main/java/net/minecraft/world/level/TicketStorage.java
+index f924f66d7..83bbfde5e 100644
+--- a/src/main/java/net/minecraft/world/level/TicketStorage.java
++++ b/src/main/java/net/minecraft/world/level/TicketStorage.java
+@@ -47,6 +47,25 @@ public class TicketStorage extends SavedData {
+     public final Long2ObjectOpenHashMap<List<Ticket>> tickets;
+     private final Long2ObjectOpenHashMap<List<Ticket>> deactivatedTickets;
+     private LongSet chunksWithForcedTickets;
++    // PillowMC: O(1) keep-dimension-active count + expiring-ticket chunk index for purgeStaleTickets()
++    private int keepDimensionActiveCount;
++    private final LongOpenHashSet chunksWithExpiringTickets = new LongOpenHashSet();
++    // PillowMC: monotonic epoch incremented on purgeStaleTickets / UNKNOWN ticket removal for ServerChunkCache fast path
++    public int pillowUnknownTicketEpoch = 1;
++    private @Nullable Runnable pillowEpochInvalidator;
++
++    public void pillowSetUnknownTicketEpochInvalidator(@Nullable Runnable invalidator) {
++        this.pillowEpochInvalidator = invalidator;
++    }
++
++    private void bumpUnknownTicketEpoch() {
++        int next = this.pillowUnknownTicketEpoch + 1;
++        this.pillowUnknownTicketEpoch = next == 0 ? 1 : next;
++        Runnable inv = this.pillowEpochInvalidator;
++        if (inv != null) {
++            inv.run();
++        }
++    }
+     private TicketStorage.@Nullable ChunkUpdated loadingChunkUpdatedListener;
+     private TicketStorage.@Nullable ChunkUpdated simulationChunkUpdatedListener;
+ 
+@@ -54,9 +73,28 @@ public class TicketStorage extends SavedData {
+         this.chunksWithForcedTickets = new LongOpenHashSet();
+         this.tickets = tickets;
+         this.deactivatedTickets = deactivatedTickets;
++        this.rebuildTicketIndices();
+         this.updateForcedChunks();
+     }
+ 
++    private void rebuildTicketIndices() {
++        this.keepDimensionActiveCount = 0;
++        this.chunksWithExpiringTickets.clear();
++        ObjectIterator<Long2ObjectMap.Entry<List<Ticket>>> it = Long2ObjectMaps.fastIterable(this.tickets).iterator();
++        while (it.hasNext()) {
++            Long2ObjectMap.Entry<List<Ticket>> e = it.next();
++            long key = e.getLongKey();
++            for (Ticket t : e.getValue()) {
++                if (t.getType().shouldKeepDimensionActive()) {
++                    ++this.keepDimensionActiveCount;
++                }
++                if (t.getType().hasTimeout()) {
++                    this.chunksWithExpiringTickets.add(key);
++                }
++            }
++        }
++    }
++
+     public TicketStorage() {
+         this(new Long2ObjectOpenHashMap(4), new Long2ObjectOpenHashMap());
+     }
+@@ -134,19 +172,7 @@ public class TicketStorage extends SavedData {
+     }
+ 
+     public boolean shouldKeepDimensionActive() {
+-        ObjectIterator objectiterator = this.tickets.values().iterator();
+-
+-        while (objectiterator.hasNext()) {
+-            List<Ticket> list = (List) objectiterator.next();
+-
+-            for (Ticket ticket : list) {
+-                if (ticket.getType().shouldKeepDimensionActive()) {
+-                    return true;
+-                }
+-            }
+-        }
+-
+-        return false;
++        return this.keepDimensionActiveCount > 0;
+     }
+ 
+     public List<Ticket> getTickets(long key) {
+@@ -184,6 +210,12 @@ public class TicketStorage extends SavedData {
+         int k = getTicketLevelAt(list, false);
+ 
+         list.add(ticket);
++        if (ticket.getType().shouldKeepDimensionActive()) {
++            ++this.keepDimensionActiveCount;
++        }
++        if (ticket.getType().hasTimeout()) {
++            this.chunksWithExpiringTickets.add(key);
++        }
+         if (SharedConstants.DEBUG_VERBOSE_SERVER_EVENTS) {
+             TicketStorage.LOGGER.debug("ATI {} {}", ChunkPos.unpack(key), ticket);
+         }
+@@ -262,6 +294,9 @@ public class TicketStorage extends SavedData {
+ 
+                 if (isTicketSameTypeAndLevel(ticket, ticket1)) {
+                     iterator.remove();
++                    if (ticket1.getType().shouldKeepDimensionActive()) {
++                        --this.keepDimensionActiveCount;
++                    }
+                     if (SharedConstants.DEBUG_VERBOSE_SERVER_EVENTS) {
+                         TicketStorage.LOGGER.debug("RTI {} {}", ChunkPos.unpack(key), ticket1);
+                     }
+@@ -276,6 +311,18 @@ public class TicketStorage extends SavedData {
+             } else {
+                 if (list.isEmpty()) {
+                     this.tickets.remove(key);
++                    this.chunksWithExpiringTickets.remove(key);
++                } else if (ticket.getType().hasTimeout()) {
++                    boolean stillExpiring = false;
++                    for (int idx = 0, len = list.size(); idx < len; ++idx) {
++                        if (list.get(idx).getType().hasTimeout()) {
++                            stillExpiring = true;
++                            break;
++                        }
++                    }
++                    if (!stillExpiring) {
++                        this.chunksWithExpiringTickets.remove(key);
++                    }
+                 }
+ 
+                 if (ticket.getType().doesSimulate() && this.simulationChunkUpdatedListener != null) {
+@@ -288,6 +335,8 @@ public class TicketStorage extends SavedData {
+ 
+                 if (ticket.getType().equals(TicketType.FORCED)) {
+                     this.updateForcedChunks();
++                } else if (ticket.getType() == TicketType.UNKNOWN) {
++                    this.bumpUnknownTicketEpoch();
+                 }
+ 
+                 this.setDirty();
+@@ -310,14 +359,66 @@ public class TicketStorage extends SavedData {
+     }
+ 
+     public void purgeStaleTickets(ChunkMap chunkMap) {
+-        this.removeTicketIf((ticket, i) -> {
+-            if (this.canTicketExpire(chunkMap, ticket, i)) {
+-                ticket.decreaseTicksLeft();
+-                return ticket.isTimedOut();
+-            } else {
+-                return false;
++        this.bumpUnknownTicketEpoch();
++        if (!this.chunksWithExpiringTickets.isEmpty()) {
++            boolean forcedChanged = false;
++            it.unimi.dsi.fastutil.longs.LongIterator chunkIt = this.chunksWithExpiringTickets.iterator();
++            while (chunkIt.hasNext()) {
++                long chunkKey = chunkIt.nextLong();
++                List<Ticket> list = this.tickets.get(chunkKey);
++                if (list == null || list.isEmpty()) {
++                    chunkIt.remove();
++                    continue;
++                }
++                boolean simChanged = false;
++                boolean loadChanged = false;
++                boolean hasExpiring = false;
++                Iterator<Ticket> it = list.iterator();
++                while (it.hasNext()) {
++                    Ticket ticket = it.next();
++                    if (ticket.getType().hasTimeout()) {
++                        if (this.canTicketExpire(chunkMap, ticket, chunkKey)) {
++                            ticket.decreaseTicksLeft();
++                            if (ticket.isTimedOut()) {
++                                it.remove();
++                                if (ticket.getType().shouldKeepDimensionActive()) {
++                                    --this.keepDimensionActiveCount;
++                                }
++                                if (ticket.getType().doesLoad()) {
++                                    loadChanged = true;
++                                }
++                                if (ticket.getType().doesSimulate()) {
++                                    simChanged = true;
++                                }
++                                if (ticket.getType().equals(TicketType.FORCED)) {
++                                    forcedChanged = true;
++                                }
++                                continue;
++                            }
++                        }
++                        hasExpiring = true;
++                    }
++                }
++                if (!hasExpiring) {
++                    chunkIt.remove();
++                }
++                if (loadChanged || simChanged) {
++                    if (loadChanged && this.loadingChunkUpdatedListener != null) {
++                        this.loadingChunkUpdatedListener.update(chunkKey, getTicketLevelAt(list, false), false);
++                    }
++                    if (simChanged && this.simulationChunkUpdatedListener != null) {
++                        this.simulationChunkUpdatedListener.update(chunkKey, getTicketLevelAt(list, true), false);
++                    }
++                    this.setDirty();
++                    if (list.isEmpty()) {
++                        this.tickets.remove(chunkKey);
++                    }
++                }
++            }
++            if (forcedChanged) {
++                this.updateForcedChunks();
+             }
+-        }, (Long2ObjectOpenHashMap) null);
++        }
+         this.setDirty();
+     }
+ 
+@@ -340,6 +441,7 @@ public class TicketStorage extends SavedData {
+     }
+ 
+     public void removeTicketIf(TicketStorage.TicketPredicate predicate, @Nullable Long2ObjectOpenHashMap<List<Ticket>> removedTickets) {
++        this.bumpUnknownTicketEpoch();
+         ObjectIterator<Long2ObjectMap.Entry<List<Ticket>>> objectiterator = this.tickets.long2ObjectEntrySet().fastIterator();
+         boolean flag = false;
+ 
+@@ -363,6 +465,9 @@ public class TicketStorage extends SavedData {
+                     }
+ 
+                     iterator.remove();
++                    if (ticket.getType().shouldKeepDimensionActive()) {
++                        --this.keepDimensionActiveCount;
++                    }
+                     if (ticket.getType().doesLoad()) {
+                         flag2 = true;
+                     }
+@@ -389,6 +494,19 @@ public class TicketStorage extends SavedData {
+                 this.setDirty();
+                 if (((List) long2objectmap_entry.getValue()).isEmpty()) {
+                     objectiterator.remove();
++                    this.chunksWithExpiringTickets.remove(i);
++                } else if (this.chunksWithExpiringTickets.contains(i)) {
++                    boolean stillExpiring = false;
++                    List<Ticket> remList = long2objectmap_entry.getValue();
++                    for (int idx = 0, len = remList.size(); idx < len; ++idx) {
++                        if (remList.get(idx).getType().hasTimeout()) {
++                            stillExpiring = true;
++                            break;
++                        }
++                    }
++                    if (!stillExpiring) {
++                        this.chunksWithExpiringTickets.remove(i);
++                    }
+                 }
+             }
+         }

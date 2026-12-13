@@ -1,0 +1,178 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/navigation/PathNavigation.java b/src/main/java/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+index f3b3a2e..9d4e362 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/navigation/PathNavigation.java
++++ b/src/main/java/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+@@ -56,6 +56,87 @@ public abstract class PathNavigation {
+     private final PathFinder pathFinder;
+     private boolean isStuck;
+     private float requiredPathLength;
++    // PillowMC: O(1) spatial-bucketed active-path registration in ServerLevel
++    public int pillowActiveIdx = -1;
++    public long pillowActiveBucketKey = Long.MIN_VALUE;
++    public boolean pillowActiveInLongList;
++
++    private static final ClassValue<Boolean> PILLOW_STANDARD_NAV = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            return type == GroundPathNavigation.class
++                    || type == FlyingPathNavigation.class
++                    || type == WaterBoundPathNavigation.class
++                    || type == WallClimberNavigation.class
++                    || type == AmphibiousPathNavigation.class;
++        }
++    };
++
++    public static boolean pillowIsStandardNavigation(PathNavigation nav) {
++        return nav != null && PILLOW_STANDARD_NAV.get(nav.getClass());
++    }
++
++    public Mob pillowGetMob() {
++        return this.mob;
++    }
++
++    public boolean pillowHasActivePath() {
++        return !this.hasDelayedRecomputation && this.path != null && !this.path.isDone() && this.path.getNodeCount() != 0;
++    }
++
++    public long pillowDesiredBucketKey() {
++        Path p = this.path;
++        if (p == null || p.getNodeCount() > 20) {
++            return Long.MIN_VALUE;
++        }
++        Node end = p.getEndNode();
++        if (end == null) {
++            return Long.MIN_VALUE;
++        }
++        if (Math.abs(this.mob.getX() - (double) end.x) > 20.0D || Math.abs(this.mob.getZ() - (double) end.z) > 20.0D) {
++            return Long.MIN_VALUE;
++        }
++        return net.minecraft.world.level.ChunkPos.pack(end.x >> 5, end.z >> 5);
++    }
++
++    public void pillowCheckBucketDistance() {
++        if (this.pillowActiveIdx >= 0 && !this.pillowActiveInLongList) {
++            Path p = this.path;
++            Node end = p == null ? null : p.getEndNode();
++            if (end == null || Math.abs(this.mob.getX() - (double) end.x) > 20.0D || Math.abs(this.mob.getZ() - (double) end.z) > 20.0D) {
++                this.pillowSyncActivePath();
++            }
++        }
++    }
++
++    public void pillowSyncActivePath() {
++        if (!(this.level instanceof ServerLevel sl)) {
++            return;
++        }
++        if (this.mob.pillowNavigatingTracked && this.mob.pillowOwnNavigation() != this.mob.pillowRegisteredNav) {
++            sl.pillowReconcileMobNavigation(this.mob);
++            return;
++        }
++        if (!PILLOW_STANDARD_NAV.get(this.getClass()) || !this.mob.pillowUsesStandardGetNavigation() || this.mob.pillowRegisteredNav != this) {
++            if (this.pillowActiveIdx >= 0) {
++                sl.pillowRemoveActiveNavigation(this);
++            }
++            return;
++        }
++        if (this.pillowHasActivePath()) {
++            if (sl.pillowIsNavigatingMob(this.mob)) {
++                long desiredKey = this.pillowDesiredBucketKey();
++                if (this.pillowActiveIdx < 0) {
++                    sl.pillowAddActiveNavigation(this, desiredKey);
++                } else if (this.pillowActiveInLongList ? desiredKey != Long.MIN_VALUE : this.pillowActiveBucketKey != desiredKey) {
++                    sl.pillowRemoveActiveNavigation(this);
++                    sl.pillowAddActiveNavigation(this, desiredKey);
++                }
++            }
++        } else if (this.pillowActiveIdx >= 0) {
++            sl.pillowRemoveActiveNavigation(this);
++        }
++    }
+ 
+     public PathNavigation(Mob mob, Level level) {
+         this.lastStuckCheckPos = Vec3.ZERO;
+@@ -120,6 +201,7 @@ public abstract class PathNavigation {
+         } else {
+             this.hasDelayedRecomputation = true;
+         }
++        this.pillowSyncActivePath();
+ 
+     }
+ 
+@@ -201,6 +283,7 @@ public abstract class PathNavigation {
+     public boolean moveTo(@Nullable Path newPath, double speedModifier) {
+         if (newPath == null) {
+             this.path = null;
++            this.pillowSyncActivePath();
+             return false;
+         } else {
+             if (!newPath.sameAs(this.path)) {
+@@ -208,10 +291,12 @@ public abstract class PathNavigation {
+             }
+ 
+             if (this.isDone()) {
++                this.pillowSyncActivePath();
+                 return false;
+             } else {
+                 this.trimPath();
+                 if (this.path.getNodeCount() <= 0) {
++                    this.pillowSyncActivePath();
+                     return false;
+                 } else {
+                     this.speedModifier = speedModifier;
+@@ -219,6 +304,7 @@ public abstract class PathNavigation {
+ 
+                     this.lastStuckCheck = this.tick;
+                     this.lastStuckCheckPos = vec3;
++                    this.pillowSyncActivePath();
+                     return true;
+                 }
+             }
+@@ -236,6 +322,7 @@ public abstract class PathNavigation {
+         }
+ 
+         if (!this.isDone()) {
++            this.pillowCheckBucketDistance();
+             if (this.canUpdatePath()) {
+                 this.followThePath();
+             } else if (this.path != null && !this.path.isDone()) {
+@@ -244,6 +331,9 @@ public abstract class PathNavigation {
+ 
+                 if (vec3.y > vec31.y && !this.mob.onGround() && Mth.floor(vec3.x) == Mth.floor(vec31.x) && Mth.floor(vec3.z) == Mth.floor(vec31.z)) {
+                     this.path.advance();
++                    if (this.path.isDone()) {
++                        this.pillowSyncActivePath();
++                    }
+                 }
+             }
+ 
+@@ -273,6 +363,9 @@ public abstract class PathNavigation {
+ 
+         if (flag || this.canCutCorner(this.path.getNextNode().type) && this.shouldTargetNextNodeInDirection(vec3)) {
+             this.path.advance();
++            if (this.path.isDone()) {
++                this.pillowSyncActivePath();
++            }
+         }
+ 
+         this.doStuckDetection(vec3);
+@@ -369,6 +462,7 @@ public abstract class PathNavigation {
+ 
+     public void stop() {
+         this.path = null;
++        this.pillowSyncActivePath();
+     }
+ 
+     protected abstract Vec3 getTempMobPos();
+@@ -430,9 +524,9 @@ public abstract class PathNavigation {
+             return false;
+         } else if (this.path != null && !this.path.isDone() && this.path.getNodeCount() != 0) {
+             Node node = this.path.getEndNode();
+-            Vec3 vec3 = new Vec3(((double) node.x + this.mob.getX()) / 2.0D, ((double) node.y + this.mob.getY()) / 2.0D, ((double) node.z + this.mob.getZ()) / 2.0D);
+-
+-            return pos.closerToCenterThan(vec3, (double) (this.path.getNodeCount() - this.path.getNextNodeIndex()));
++            // PillowMC: avoid allocating Vec3 on every navigation check
++            double maxDist = (double) (this.path.getNodeCount() - this.path.getNextNodeIndex());
++            return pos.distToCenterSqr(((double) node.x + this.mob.getX()) / 2.0D, ((double) node.y + this.mob.getY()) / 2.0D, ((double) node.z + this.mob.getZ()) / 2.0D) < maxDist * maxDist;
+         } else {
+             return false;
+         }

@@ -1,0 +1,250 @@
+diff --git a/src/main/java/net/minecraft/world/level/entity/EntitySection.java b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
+index b28825e..0c7dd09 100644
+--- a/src/main/java/net/minecraft/world/level/entity/EntitySection.java
++++ b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
+@@ -15,22 +15,224 @@ public class EntitySection<T extends EntityAccess> {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final ClassInstanceMultiMap<T> storage;
+     private Visibility chunkStatus;
++    // PillowMC: per-section index of hard-collidable entities (Boat/Shulker/HappyGhast/custom overrides of canBeCollidedWith)
++    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> hardCollidables;
++    // PillowMC: per-section list of Container entities (MinecartChest/MinecartHopper/ChestBoat) for O(1) hopper skip
++    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> containerEntities;
++    // PillowMC: tick stamp when all entities in this section are already activated (skips redundant overlapping player scans)
++    private int pillowAllActivatedTick = Integer.MIN_VALUE;
++    private @org.jspecify.annotations.Nullable EntitySectionStorage<T> owner;
+ 
+     public EntitySection(Class<T> entityClass, Visibility chunkStatus) {
+         this.chunkStatus = chunkStatus;
+         this.storage = new ClassInstanceMultiMap<T>(entityClass);
+     }
+ 
++    void setOwner(EntitySectionStorage<T> owner) {
++        this.owner = owner;
++    }
++
++    void clearOwner() {
++        this.owner = null;
++    }
++
++    private static boolean isHardCollidable(EntityAccess entity) {
++        return entity instanceof net.minecraft.world.entity.Entity e && net.minecraft.world.entity.Entity.overridesCanBeCollidedWith(e);
++    }
++
++    public boolean hasHardCollidable() {
++        return this.hardCollidables != null && !this.hardCollidables.isEmpty();
++    }
++
++    public int hardCollidableCount() {
++        return this.hardCollidables == null ? 0 : this.hardCollidables.size();
++    }
++
++    public boolean hasContainerEntity() {
++        return this.containerEntities != null && !this.containerEntities.isEmpty();
++    }
++
++    public int containerEntityCount() {
++        return this.containerEntities == null ? 0 : this.containerEntities.size();
++    }
++
+     public void add(T entity) {
+-        this.storage.add(entity);
++        boolean hard = isHardCollidable(entity);
++        boolean container = entity instanceof net.minecraft.world.Container;
++        if (this.storage.add(entity)) {
++            this.pillowAllActivatedTick = Integer.MIN_VALUE;
++            if (hard) {
++                if (this.hardCollidables == null) {
++                    this.hardCollidables = new java.util.ArrayList<>(2);
++                }
++                this.hardCollidables.add(entity);
++                if (this.owner != null) {
++                    this.owner.onHardCollidableDelta(1);
++                }
++            }
++            if (container) {
++                if (this.containerEntities == null) {
++                    this.containerEntities = new java.util.ArrayList<>(2);
++                }
++                this.containerEntities.add(entity);
++                if (this.owner != null) {
++                    this.owner.onContainerEntityDelta(1);
++                }
++            }
++        }
+     }
+ 
+     public boolean remove(T entity) {
+-        return this.storage.remove(entity);
++        boolean removed = this.storage.remove(entity);
++        if (removed) {
++            if (this.hardCollidables != null && isHardCollidable(entity)) {
++                if (this.hardCollidables.remove(entity)) {
++                    if (this.hardCollidables.isEmpty()) {
++                        this.hardCollidables = null;
++                    }
++                    if (this.owner != null) {
++                        this.owner.onHardCollidableDelta(-1);
++                    }
++                }
++            }
++            if (this.containerEntities != null && entity instanceof net.minecraft.world.Container) {
++                if (this.containerEntities.remove(entity)) {
++                    if (this.containerEntities.isEmpty()) {
++                        this.containerEntities = null;
++                    }
++                    if (this.owner != null) {
++                        this.owner.onContainerEntityDelta(-1);
++                    }
++                }
++            }
++        }
++        return removed;
++    }
++
++    public void forEachEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                output.accept(t0);
++            }
++        }
++    }
++
++    // PillowMC: monomorphic pushable-entity collection (eliminates Consumer/bridge dispatch and per-entity ticking lookup)
++    public java.util.ArrayList<net.minecraft.world.entity.Entity> collectPushableEntities(
++            net.minecraft.world.entity.Entity pusher, boolean pusherVerified,
++            boolean chunkEntityTicking, long sectionChunkKey,
++            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
++            java.util.@org.jspecify.annotations.Nullable ArrayList<net.minecraft.world.entity.Entity> out) {
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0 == pusher || !t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                continue;
++            }
++            if (!(t0 instanceof net.minecraft.world.entity.Entity entity)) {
++                continue;
++            }
++            if (entity.isSpectator()) {
++                continue;
++            }
++            if (chunkEntityTicking && entity instanceof net.minecraft.world.entity.LivingEntity le
++                    && le.chunkPosition().pack() == sectionChunkKey
++                    && le.collidableExemptions.isEmpty()
++                    && !net.minecraft.world.entity.LivingEntity.pillowOverridesCanCollideWithBukkit(le.getClass())
++                    && net.minecraft.world.entity.LivingEntity.pillowHasStandardIsPushable(le.getClass())) {
++                if (!le.collides || !le.isAlive() || le.onClimbable()) {
++                    continue;
++                }
++            } else if (!entity.canCollideWithBukkit(pusher)) {
++                continue;
++            }
++            if (!pusherVerified && !pusher.canCollideWithBukkit(entity)) {
++                continue;
++            }
++            if (out == null) {
++                out = new java.util.ArrayList<>(4);
++            }
++            out.add(entity);
++        }
++        return out;
++    }
++
++    // PillowMC: monomorphic entity-predicate collection (eliminates Consumer lambda & bridge dispatch in Level.collectEntities)
++    public void collectMatchingEntities(
++            @org.jspecify.annotations.Nullable T except,
++            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
++            java.util.function.Predicate<? super T> selector,
++            java.util.List<T> out) {
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0 != except && t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ) && selector.test(t0)) {
++                out.add(t0);
++            }
++        }
++    }
++
++    // PillowMC: dedicated monomorphic activation scan with per-section tick stamp skip for overlapping players
++    public void forEachActivationEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, int currentTick, java.util.function.Consumer<T> output) {
++        if (this.pillowAllActivatedTick == currentTick) {
++            return;
++        }
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        boolean allActive = true;
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0 instanceof net.minecraft.world.entity.Entity e) {
++                if (e.activatedTick < currentTick) {
++                    if (e.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                        output.accept(t0);
++                    }
++                    if (e.activatedTick < currentTick) {
++                        allActive = false;
++                    }
++                }
++            } else if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                output.accept(t0);
++                allActive = false;
++            }
++        }
++        if (allActive) {
++            this.pillowAllActivatedTick = currentTick;
++        }
++    }
++
++    public void forEachContainerEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.ArrayList<T> list = this.containerEntities;
++        if (list == null) {
++            return;
++        }
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                output.accept(t0);
++            }
++        }
++    }
++
++    public void forEachHardCollidableEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.ArrayList<T> list = this.hardCollidables;
++        if (list == null) {
++            return;
++        }
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                output.accept(t0);
++            }
++        }
+     }
+ 
+     public Continuation getEntities(AABB bb, AbortableIterationConsumer<T> entities) {
+-        for (T t0 : this.storage) {
++        // PillowMC: direct indexed loop avoids unmodifiableIterator + ArrayList$Itr allocation on every section
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
+             if (t0.getBoundingBox().intersects(bb) && entities.accept(t0).shouldAbort()) {
+                 return Continuation.ABORT;
+             }
+@@ -40,12 +242,13 @@ public class EntitySection<T extends EntityAccess> {
+     }
+ 
+     public <U extends T> Continuation getEntities(EntityTypeTest<T, U> type, AABB bb, AbortableIterationConsumer<? super U> consumer) {
+-        Collection<? extends T> collection = this.storage.<T>find(type.getBaseClass());
+-
+-        if (collection.isEmpty()) {
++        java.util.List<? extends T> list = this.storage.findRaw(type.getBaseClass());
++        int n = list.size();
++        if (n == 0) {
+             return Continuation.CONTINUE;
+         } else {
+-            for (T t0 : collection) {
++            for (int i = 0; i < n; ++i) {
++                T t0 = list.get(i);
+                 U u0 = (U) ((EntityAccess) type.tryCast(t0));
+ 
+                 if (u0 != null && t0.getBoundingBox().intersects(bb) && consumer.accept(u0).shouldAbort()) {

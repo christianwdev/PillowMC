@@ -1,0 +1,326 @@
+package dev.pillowmc.test;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.animal.pig.Pig;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.pathfinder.Path;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Chest;
+import org.bukkit.block.Container;
+import org.bukkit.block.DoubleChest;
+import org.bukkit.block.Hopper;
+import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.craftbukkit.block.CraftBlockEntityState;
+import org.bukkit.craftbukkit.util.CraftMagicNumbers;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.EntityType;
+import org.bukkit.entity.minecart.StorageMinecart;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockPhysicsEvent;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.inventory.BrewerInventory;
+import org.bukkit.inventory.FurnaceInventory;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.loot.LootTables;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+
+/** Stock-vs-PillowMC parity verifier for 40-player capacity optimization waves (Waves A-D). */
+public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
+
+    private final List<String> moveTrace = new ArrayList<>();
+    private final List<String> physicsTrace = new ArrayList<>();
+    private Block physicsMutateTarget;
+
+    @Override
+    public void onEnable() {
+        Bukkit.getScheduler().runTask(this, () -> {
+            org.bukkit.World world = Bukkit.getWorlds().getFirst();
+            for (int cx = 1; cx <= 11; cx++) {
+                for (int cz = 0; cz <= 2; cz++) {
+                    world.setChunkForceLoaded(cx, cz, true);
+                }
+            }
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                try {
+                    String hash = verify();
+                    getLogger().info("CAPACITY_WAVES_OK " + hash);
+                } finally {
+                    Bukkit.shutdown();
+                }
+            }, 5L);
+        });
+    }
+
+    @EventHandler
+    public void onMove(InventoryMoveItemEvent event) {
+        InventoryHolder src = event.getSource().getHolder();
+        InventoryHolder dst = event.getDestination().getHolder();
+        String srcName = src == null ? "null" : src.getClass().getSimpleName();
+        String dstName = dst == null ? "null" : dst.getClass().getSimpleName();
+        moveTrace.add(srcName + "->" + dstName + ":" + event.getDestination().getClass().getSimpleName()
+                + ":" + event.getItem().getType().name() + "x" + event.getItem().getAmount());
+    }
+
+    @EventHandler(priority = EventPriority.LOW)
+    public void onPhysicsLow(BlockPhysicsEvent event) {
+        if (physicsMutateTarget != null && event.getBlock().equals(physicsMutateTarget)) {
+            Material before = event.getBlock().getType();
+            Material changed = event.getChangedType();
+            event.getBlock().setType(Material.DIAMOND_BLOCK, false);
+            Material after = event.getBlock().getType();
+            physicsTrace.add("LOW:" + before + ":" + changed + ":" + after);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onPhysicsHigh(BlockPhysicsEvent event) {
+        if (physicsMutateTarget != null && event.getBlock().equals(physicsMutateTarget)) {
+            physicsTrace.add("HIGH:" + event.getBlock().getType() + ":" + event.getChangedType());
+        }
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    private static void tickHopper(ServerLevel level, HopperBlockEntity hopper, int ticks) {
+        BlockPos pos = hopper.getBlockPos();
+        for (int i = 0; i < ticks; i++) {
+            HopperBlockEntity.pushItemsTick(level, pos, level.getBlockState(pos), hopper);
+        }
+    }
+
+    private String verify() {
+        CraftWorld world = (CraftWorld) Bukkit.getWorlds().getFirst();
+        ServerLevel level = world.getHandle();
+        StringBuilder out = new StringBuilder();
+
+        // 1. Container snapshot parity across all 6 fast-cloned container types + edge cases
+        Material[] containers = {
+            Material.HOPPER, Material.BARREL, Material.CHEST,
+            Material.TRAPPED_CHEST, Material.DISPENSER, Material.DROPPER
+        };
+        NamespacedKey pdcKey = new NamespacedKey(this, "tag");
+        for (int idx = 0; idx < containers.length; idx++) {
+            Block b = world.getBlockAt(20 + idx * 3, 120, 20);
+            b.setType(containers[idx], false);
+            Container c = (Container) b.getState();
+            c.getSnapshotInventory().setItem(0, new ItemStack(Material.COBBLESTONE, 17));
+            c.getSnapshotInventory().setItem(2, new ItemStack(Material.IRON_INGOT, 5));
+            c.getPersistentDataContainer().set(pdcKey, PersistentDataType.STRING, "v" + idx);
+            c.update();
+
+            // Fresh snapshot + isolation check
+            CraftBlockEntityState<?> snap = (CraftBlockEntityState<?>) b.getState();
+            CompoundTag snapNbt = snap.getSnapshotNBT();
+            out.append("C").append(idx).append("=").append(snapNbt.toString()).append('\n');
+
+            // Mutate live inventory and live PDC; snapshot must remain untouched
+            ((Container) b.getState()).getInventory().setItem(0, new ItemStack(Material.GOLD_INGOT, 3));
+            Container live2 = (Container) b.getState();
+            live2.getPersistentDataContainer().set(pdcKey, PersistentDataType.STRING, "mutated");
+            live2.update();
+
+            Container snapC = (Container) snap;
+            check(snapC.getSnapshotInventory().getItem(0).getType() == Material.COBBLESTONE
+                    && snapC.getSnapshotInventory().getItem(0).getAmount() == 17, "snapshot item isolated " + idx);
+            check("v".concat(Integer.toString(idx)).equals(snap.getPersistentDataContainer().get(pdcKey, PersistentDataType.STRING)),
+                    "snapshot pdc isolated " + idx);
+
+            // Edge cases: custom name, lock, loot table, enchanted item
+            Container edge = (Container) b.getState();
+            edge.setCustomName("Box-" + idx);
+            edge.setLock("Key-" + idx);
+            ItemStack sword = new ItemStack(Material.DIAMOND_SWORD, 1);
+            ItemMeta meta = sword.getItemMeta();
+            meta.setDisplayName("Blade-" + idx);
+            meta.addEnchant(Enchantment.SHARPNESS, 3, true);
+            sword.setItemMeta(meta);
+            edge.getSnapshotInventory().setItem(1, sword);
+            edge.update();
+            CraftBlockEntityState<?> edgeRead = (CraftBlockEntityState<?>) b.getState();
+            out.append("E").append(idx).append("=").append(edgeRead.getSnapshotNBT().toString()).append('\n');
+
+            if (edgeRead instanceof org.bukkit.loot.Lootable lootable) {
+                lootable.setLootTable(LootTables.SIMPLE_DUNGEON.getLootTable());
+                lootable.setSeed(12345L + idx);
+                edgeRead.update();
+                CraftBlockEntityState<?> lootRead = (CraftBlockEntityState<?>) b.getState();
+                out.append("L").append(idx).append("=").append(lootRead.getSnapshotNBT().toString()).append('\n');
+            }
+        }
+
+        // 2. Hopper events across Barrel, Single Chest, Double Chest, Furnace, Brewing Stand, and StorageMinecart
+        Bukkit.getPluginManager().registerEvents(this, this);
+        try {
+            // 2a. Hopper -> Barrel
+            setupHopperPair(world, level, 60, 120, 20, Material.BARREL, new ItemStack(Material.STONE, 2));
+            // 2b. Hopper -> Single Chest
+            setupHopperPair(world, level, 64, 120, 20, Material.CHEST, new ItemStack(Material.STONE, 2));
+            // 2c. Hopper -> Double Chest
+            Block dc1 = world.getBlockAt(68, 119, 20);
+            Block dc2 = world.getBlockAt(69, 119, 20);
+            dc1.setType(Material.CHEST, false);
+            dc2.setType(Material.CHEST, false);
+            org.bukkit.block.data.type.Chest d1 = (org.bukkit.block.data.type.Chest) dc1.getBlockData();
+            org.bukkit.block.data.type.Chest d2 = (org.bukkit.block.data.type.Chest) dc2.getBlockData();
+            d1.setType(org.bukkit.block.data.type.Chest.Type.LEFT);
+            d2.setType(org.bukkit.block.data.type.Chest.Type.RIGHT);
+            dc1.setBlockData(d1, false);
+            dc2.setBlockData(d2, false);
+            Block dh = world.getBlockAt(68, 120, 20);
+            dh.setType(Material.HOPPER, false);
+            ((Hopper) dh.getState()).getInventory().setItem(0, new ItemStack(Material.DIRT, 2));
+            tickHopper(level, (HopperBlockEntity) level.getBlockEntity(new BlockPos(68, 120, 20)), 1);
+            check(((Chest) dc1.getState()).getInventory().getHolder() instanceof DoubleChest, "double chest holder");
+
+            // 2d. Hopper -> Furnace & Brewing Stand
+            setupHopperPair(world, level, 74, 120, 20, Material.FURNACE, new ItemStack(Material.RAW_IRON, 2));
+            setupHopperPair(world, level, 78, 120, 20, Material.BREWING_STAND, new ItemStack(Material.NETHER_WART, 2));
+            check(((Container) world.getBlockAt(74, 119, 20).getState()).getInventory() instanceof FurnaceInventory, "furnace inv");
+            check(((Container) world.getBlockAt(78, 119, 20).getState()).getInventory() instanceof BrewerInventory, "brewer inv");
+
+            // 2e. Hopper sucking from StorageMinecart (tests EntitySection containerEntities index)
+            Block mh = world.getBlockAt(84, 120, 20);
+            world.getBlockAt(84, 121, 20).setType(Material.AIR, false);
+            mh.setType(Material.HOPPER, false);
+            StorageMinecart cart = (StorageMinecart) world.spawnEntity(new Location(world, 84.5, 121.0, 20.5), EntityType.CHEST_MINECART);
+            cart.getInventory().setItem(0, new ItemStack(Material.GOLD_INGOT, 3));
+            HopperBlockEntity mhNms = (HopperBlockEntity) level.getBlockEntity(new BlockPos(84, 120, 20));
+            tickHopper(level, mhNms, 1);
+            check(mhNms.getItem(0).getCount() == 1, "minecart suck failed: " + mhNms.getItem(0));
+            cart.remove();
+            check(HopperBlockEntity.getContainerAt(level, new BlockPos(84, 121, 20)) == null,
+                    "minecart container still visible after removal");
+            tickHopper(level, mhNms, 9);
+            out.append("MC=").append(mhNms.getItem(0)).append('\n');
+
+            // 3. CraftBlock version-validated cache invalidation mid-BlockPhysicsEvent
+            Block phys = world.getBlockAt(100, 120, 20);
+            phys.setType(Material.SAND, false);
+            physicsMutateTarget = phys;
+            world.getBlockAt(100, 120, 21).setType(Material.STONE, true);
+            physicsMutateTarget = null;
+            check(physicsTrace.size() >= 2, "physics listeners did not fire: " + physicsTrace);
+            check(physicsTrace.get(0).equals("LOW:SAND:SAND:DIAMOND_BLOCK"), "LOW physics mismatch: " + physicsTrace.get(0));
+            check(physicsTrace.get(1).equals("HIGH:DIAMOND_BLOCK:SAND"), "HIGH physics saw stale CraftBlock cache: " + physicsTrace.get(1));
+        } finally {
+            HandlerList.unregisterAll((Listener) this);
+        }
+
+        // 4. CraftMagicNumbers fast lookups (normal, legacy, null)
+        check(CraftMagicNumbers.getMaterial((net.minecraft.world.level.block.Block) null) == null, "null block");
+        check(CraftMagicNumbers.getBlock((Material) null) == null, "null mat block");
+        check(CraftMagicNumbers.getItem((Material) null) == null, "null mat item");
+        check(CraftMagicNumbers.getMaterial(Blocks.REDSTONE_WIRE) == Material.REDSTONE_WIRE, "redstone wire mat");
+        check(CraftMagicNumbers.getBlock(Material.HOPPER) == Blocks.HOPPER, "hopper block");
+
+        // 5. ServerLevel.sendBlockUpdated active-path spatial buckets (short path + long path)
+        for (int x = 120; x <= 165; x++) {
+            for (int z = 18; z <= 22; z++) {
+                world.getBlockAt(x, 119, z).setType(Material.STONE, false);
+                world.getBlockAt(x, 120, z).setType(Material.AIR, false);
+                world.getBlockAt(x, 121, z).setType(Material.AIR, false);
+            }
+        }
+        org.bukkit.entity.Pig pig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 122.5, 120.0, 20.5), EntityType.PIG);
+        Pig nmsPig = ((org.bukkit.craftbukkit.entity.CraftPig) pig).getHandle();
+        nmsPig.setOnGround(true);
+        PathNavigation nav = nmsPig.getNavigation();
+        Path shortPath = nav.createPath(new BlockPos(130, 120, 20), 0);
+        check(shortPath != null && nav.moveTo(shortPath, 1.0D), "short path setup");
+        // Block the path -> sendBlockUpdated must flag recomputation
+        world.getBlockAt(126, 120, 20).setType(Material.STONE, true);
+        boolean recomputedShort = !nav.shouldRecomputePath(new BlockPos(126, 120, 20));
+        check(recomputedShort, "short path was not invalidated by sendBlockUpdated");
+
+        // Long path (> 20 nodes) -> longActivePathNavigations fallback
+        world.getBlockAt(126, 120, 20).setType(Material.AIR, false);
+        nav.stop();
+        nmsPig.setOnGround(true);
+        Path longPath = nav.createPath(new BlockPos(155, 120, 20), 0, 48);
+        check(longPath != null && longPath.getNodeCount() > 20 && nav.moveTo(longPath, 1.0D), "long path setup");
+        world.getBlockAt(140, 120, 20).setType(Material.STONE, true);
+        boolean recomputedLong = !nav.shouldRecomputePath(new BlockPos(140, 120, 20));
+        check(recomputedLong, "long path was not invalidated by sendBlockUpdated");
+
+        // Same-world teleport of short-path mob must promote bucket so midpoint updates still invalidate
+        world.getBlockAt(140, 120, 20).setType(Material.AIR, false);
+        nav.stop();
+        nmsPig.setOnGround(true);
+        Path tpShort = nav.createPath(new BlockPos(130, 120, 20), 0);
+        check(tpShort != null && nav.moveTo(tpShort, 1.0D), "tp short path setup");
+        pig.teleport(new Location(world, 122.5 + 80.0, 120.0, 20.5));
+        // Midpoint between (202.5, 120, 20.5) and end (130, 120, 20) is ~(166, 120, 20) -> outside 32-block bucket of end!
+        world.getBlockAt(166, 120, 20).setType(Material.STONE, true);
+        check(!nav.shouldRecomputePath(new BlockPos(166, 120, 20)), "teleported short path was not invalidated");
+        world.getBlockAt(166, 120, 20).setType(Material.AIR, false);
+        pig.teleport(new Location(world, 122.5, 120.0, 20.5));
+
+        // Null safety for CraftBlockStates.createNewTileEntity(null)
+        check(org.bukkit.craftbukkit.block.CraftBlockStates.createNewTileEntity(null) == null, "null tile entity");
+
+        // 6. LivingEntity collidable + collidableExemptions parity
+        org.bukkit.entity.Pig pig2 = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 122.5, 120.0, 20.5), EntityType.PIG);
+        net.minecraft.world.entity.LivingEntity nmsPig2 = ((org.bukkit.craftbukkit.entity.CraftPig) pig2).getHandle();
+        boolean c1 = nmsPig.canCollideWithBukkit(nmsPig2);
+        pig.setCollidable(false);
+        boolean c2 = nmsPig.canCollideWithBukkit(nmsPig2);
+        pig.getCollidableExemptions().add(pig2.getUniqueId());
+        boolean c3 = nmsPig.canCollideWithBukkit(nmsPig2);
+        pig.setCollidable(true);
+        boolean c4 = nmsPig.canCollideWithBukkit(nmsPig2);
+        out.append("COLLIDE=").append(c1).append(',').append(c2).append(',').append(c3).append(',').append(c4).append('\n');
+        pig.remove();
+        pig2.remove();
+
+        // 7. SimulationChunkTracker level consistency
+        ChunkPos cp = new ChunkPos(7, 1);
+        out.append("SIM=").append(level.getChunkSource().chunkMap.getDistanceManager().inBlockTickingRange(cp.pack())).append('\n');
+
+        out.append("MOVES=").append(moveTrace).append('\n');
+        out.append("PHYSICS=").append(physicsTrace).append('\n');
+
+        return sha256(out.toString());
+    }
+
+    private static void setupHopperPair(CraftWorld world, ServerLevel level, int x, int y, int z, Material destMat, ItemStack item) {
+        Block dst = world.getBlockAt(x, y - 1, z);
+        Block src = world.getBlockAt(x, y, z);
+        dst.setType(destMat, false);
+        src.setType(Material.HOPPER, false);
+        ((Hopper) src.getState()).getInventory().setItem(0, item);
+        tickHopper(level, (HopperBlockEntity) level.getBlockEntity(new BlockPos(x, y, z)), 1);
+    }
+
+    private static String sha256(String s) {
+        try {
+            byte[] dig = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(dig.length * 2);
+            for (byte b : dig) hex.append(String.format("%02x", b));
+            return hex.toString();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+}

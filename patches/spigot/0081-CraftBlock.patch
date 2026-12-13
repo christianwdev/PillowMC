@@ -1,0 +1,113 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index 3d34730dd..5ff262fd4 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -64,6 +64,11 @@ import org.bukkit.util.Vector;
+ public class CraftBlock implements Block {
+     private final net.minecraft.world.level.LevelAccessor world;
+     private final BlockPos position;
++    // PillowMC: lazy version-validated BlockState cache populated on live getNMS() reads
++    private net.minecraft.world.level.block.state.BlockState cachedState;
++    private long cachedVersion = -1L;
++    private net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> cachedStates;
++    private int cachedStatesVersion;
+ 
+     public CraftBlock(LevelAccessor world, BlockPos position) {
+         this.world = world;
+@@ -74,7 +79,63 @@ public class CraftBlock implements Block {
+         return new CraftBlock(world, position);
+     }
+ 
++    private void seedValidatedCache(net.minecraft.server.level.ServerLevel level, net.minecraft.world.level.block.state.BlockState state, long version) {
++        int y = this.position.getY();
++        if (!level.isOutsideBuildHeight(y) && !level.isDebug()) {
++            net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getChunkNow(this.position.getX() >> 4, this.position.getZ() >> 4);
++            if (chunk != null) {
++                net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(level.getSectionIndex(y));
++                if (section.getFlatIdsOrNull() == null) {
++                    net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states = section.getStates();
++                    int statesVer = states.pillowModVersion;
++                    if (level.pillowBlockChangeCount == version && states.pillowModVersion == statesVer) {
++                        this.cachedState = state;
++                        this.cachedVersion = version;
++                        this.cachedStates = states;
++                        this.cachedStatesVersion = statesVer;
++                        return;
++                    }
++                }
++            }
++        }
++        this.cachedState = null;
++        this.cachedStates = null;
++    }
++
++    // PillowMC: seed version-validated cache only when caller captured version BEFORE reading knownState
++    public static CraftBlock atValidated(net.minecraft.world.level.Level world, BlockPos position, net.minecraft.world.level.block.state.BlockState knownState, long capturedVersion) {
++        CraftBlock block = new CraftBlock(world, position);
++        if (world.getClass() == net.minecraft.server.level.ServerLevel.class
++                && !world.captureTreeGeneration && !world.captureBlockStates
++                && Thread.currentThread() == world.thread
++                && world.pillowBlockChangeCount == capturedVersion) {
++            block.seedValidatedCache((net.minecraft.server.level.ServerLevel) world, knownState, capturedVersion);
++        }
++        return block;
++    }
++
+     public net.minecraft.world.level.block.state.BlockState getNMS() {
++        if (this.world.getClass() == net.minecraft.server.level.ServerLevel.class) {
++            net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) this.world;
++            if (!level.captureTreeGeneration && !level.captureBlockStates && Thread.currentThread() == level.thread) {
++                long ver = level.pillowBlockChangeCount;
++                net.minecraft.world.level.block.state.BlockState cached = this.cachedState;
++                net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states = this.cachedStates;
++                if (cached != null && states != null && this.cachedVersion == ver && states.pillowModVersion == this.cachedStatesVersion) {
++                    return cached;
++                }
++                net.minecraft.world.level.block.state.BlockState fresh = level.getBlockState(this.position);
++                if (!level.captureTreeGeneration && !level.captureBlockStates && level.pillowBlockChangeCount == ver) {
++                    this.seedValidatedCache(level, fresh, ver);
++                } else {
++                    this.cachedState = null;
++                    this.cachedStates = null;
++                }
++                return fresh;
++            }
++            this.cachedState = null;
++            this.cachedStates = null;
++        }
+         return world.getBlockState(position);
+     }
+ 
+@@ -156,7 +217,7 @@ public class CraftBlock implements Block {
+ 
+     @Override
+     public byte getData() {
+-        net.minecraft.world.level.block.state.BlockState blockData = world.getBlockState(position);
++        net.minecraft.world.level.block.state.BlockState blockData = getNMS();
+         return CraftMagicNumbers.toLegacyData(blockData);
+     }
+ 
+@@ -173,6 +234,14 @@ public class CraftBlock implements Block {
+     @Override
+     public void setType(Material type, boolean applyPhysics) {
+         Preconditions.checkArgument(type != null, "Material cannot be null");
++        // PillowMC: avoid allocating throwaway CraftBlockData wrapper for standard block Materials
++        if (!type.isLegacy()) {
++            net.minecraft.world.level.block.Block block = CraftBlockType.bukkitToMinecraft(type);
++            if (block != null) {
++                setTypeAndData(block.defaultBlockState(), applyPhysics);
++                return;
++            }
++        }
+         setBlockData(type.createBlockData(), applyPhysics);
+     }
+ 
+@@ -222,7 +291,7 @@ public class CraftBlock implements Block {
+ 
+     @Override
+     public Material getType() {
+-        return CraftBlockType.minecraftToBukkit(world.getBlockState(position).getBlock());
++        return CraftBlockType.minecraftToBukkit(getNMS().getBlock());
+     }
+ 
+     @Override

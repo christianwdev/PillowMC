@@ -1,0 +1,39 @@
+diff --git a/src/main/java/net/minecraft/world/item/ItemStack.java b/src/main/java/net/minecraft/world/item/ItemStack.java
+index caf2f3482..5ed18cc30 100644
+--- a/src/main/java/net/minecraft/world/item/ItemStack.java
++++ b/src/main/java/net/minecraft/world/item/ItemStack.java
+@@ -196,8 +196,11 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
+                 } else {
+                     output.writeVarInt(itemStack.getCount());
+                     // Spigot start - filter
+-                    itemStack = itemStack.copy();
+-                    CraftItemStack.setItemMeta(itemStack, CraftItemStack.getItemMeta(itemStack));
++                    // PillowMC: skip copy() + getItemMeta() + setItemMeta() when component patch is empty
++                    if (!itemStack.components.isPatchEmpty()) {
++                        itemStack = itemStack.copy();
++                        CraftItemStack.setItemMeta(itemStack, CraftItemStack.getItemMeta(itemStack));
++                    }
+                     // Spigot end
+                     Item.STREAM_CODEC.encode(output, itemStack.typeHolder());
+                     patchCodec.encode(output, itemStack.components.asPatch());
+@@ -251,6 +254,11 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
+         return !this.isEmpty() && this.components.hasNonDefault(type);
+     }
+ 
++    // PillowMC: O(1) check whether this stack has no component patch overrides
++    public boolean isComponentsPatchEmpty() {
++        return this.isEmpty() || this.components.isPatchEmpty();
++    }
++
+     public ItemStack(ItemLike item, int count) {
+         this((Holder) item.asItem().builtInRegistryHolder(), count);
+     }
+@@ -882,7 +890,7 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
+     }
+ 
+     public static boolean isSameItemSameComponents(ItemStack a, ItemStack b) {
+-        return !a.is(b.getItem()) ? false : (a.isEmpty() && b.isEmpty() ? true : Objects.equals(a.components, b.components));
++        return a == b || (a.is(b.getItem()) && ((a.isEmpty() && b.isEmpty()) || Objects.equals(a.components, b.components)));
+     }
+ 
+     public static boolean matchesIgnoringComponents(ItemStack a, ItemStack b, Predicate<DataComponentType<?>> ignoredPredicate) {

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 1ddf32a20..dd218a11a 100644
+index 1ddf32a20..2ceddd978 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -3,7 +3,6 @@ package net.minecraft.server.level;
@@ -42,14 +42,47 @@ index 1ddf32a20..dd218a11a 100644
      public volatile Long2ObjectLinkedOpenHashMap<ChunkHolder> visibleChunkMap;
      private final Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads;
      private final List<ChunkGenerationTask> pendingGenerationTasks;
-@@ -150,12 +156,75 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -150,12 +156,108 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      private final ChunkStatusUpdateListener chunkStatusListener;
      public final ChunkMap.DistanceManager distanceManager;
      private final PlayerMap playerMap;
 +    // PillowMC: O(1) per-chunk tracked-player index, per-player reverse seenBy index, and spatial tracked-entity chunk index
 +    private static final int INDEXED_ENTITY_RANGE_MAX = 96;
 +    private final Long2ObjectOpenHashMap<ObjectArrayList<ServerPlayer>> trackedPlayersByChunk = new Long2ObjectOpenHashMap<>();
-+    private final IdentityHashMap<ServerPlayerConnection, ReferenceOpenHashSet<ChunkMap.TrackedEntity>> playerTrackedEntities = new IdentityHashMap<>();
++    private static final class TrackedList {
++        final ObjectArrayList<ChunkMap.TrackedEntity> items = new ObjectArrayList<>(64);
++        final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<ChunkMap.TrackedEntity> indices = new it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<>(64);
++
++        TrackedList() {
++            this.indices.defaultReturnValue(-1);
++        }
++
++        void add(ChunkMap.TrackedEntity tracker) {
++            if (!this.indices.containsKey(tracker)) {
++                this.indices.put(tracker, this.items.size());
++                this.items.add(tracker);
++            }
++        }
++
++        void remove(ChunkMap.TrackedEntity tracker) {
++            int idx = this.indices.removeInt(tracker);
++            if (idx >= 0) {
++                int last = this.items.size() - 1;
++                if (idx != last) {
++                    ChunkMap.TrackedEntity moved = this.items.get(last);
++                    this.items.set(idx, moved);
++                    this.indices.put(moved, idx);
++                }
++                this.items.remove(last);
++            }
++        }
++
++        boolean isEmpty() {
++            return this.items.isEmpty();
++        }
++    }
++
++    private final IdentityHashMap<ServerPlayerConnection, TrackedList> playerTrackedEntities = new IdentityHashMap<>();
 +    private final Long2ObjectOpenHashMap<ObjectArrayList<ChunkMap.TrackedEntity>> trackedEntitiesByChunk = new Long2ObjectOpenHashMap<>();
 +    private final ReferenceOpenHashSet<ChunkMap.TrackedEntity> largeRangeEntities = new ReferenceOpenHashSet<>();
 +    private final ObjectArrayList<ChunkMap.TrackedEntity> movedPlayerScratch = new ObjectArrayList<>(64);
@@ -118,7 +151,7 @@ index 1ddf32a20..dd218a11a 100644
      public int serverViewDistance;
      private final WorldGenContext worldGenContext;
  
-@@ -182,7 +251,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -182,7 +284,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
      public ChunkMap(ServerLevel level, LevelStorageSource.LevelStorageAccess levelStorage, DataFixer dataFixer, StructureTemplateManager structureManager, Executor executor, BlockableEventLoop<Runnable> mainThreadExecutor, LightChunkGetter chunkGetter, ChunkGenerator generator, ChunkStatusUpdateListener chunkStatusListener, TicketStorage ticketStorage, int serverViewDistance, boolean syncWrites) {
          super(new RegionStorageInfo(levelStorage.getLevelId(), level.dimension(), "chunk"), levelStorage.getDimensionPath(level.dimension()).resolve("region"), dataFixer, syncWrites, DataFixTypes.CHUNK);
@@ -128,7 +161,7 @@ index 1ddf32a20..dd218a11a 100644
          this.pendingUnloads = new Long2ObjectLinkedOpenHashMap();
          this.pendingGenerationTasks = new ArrayList();
          this.toDrop = new LongOpenHashSet();
-@@ -216,7 +286,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -216,7 +319,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          ConsecutiveExecutor consecutiveexecutor = new ConsecutiveExecutor(executor, "worldgen");
  
          this.chunkStatusListener = chunkStatusListener;
@@ -137,7 +170,7 @@ index 1ddf32a20..dd218a11a 100644
  
          this.worldgenTaskDispatcher = new ChunkTaskDispatcher(consecutiveexecutor, executor);
          this.lightTaskDispatcher = new ChunkTaskDispatcher(consecutiveexecutor1, executor);
-@@ -426,6 +496,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -426,6 +529,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  }
  
                  this.updatingChunkMap.put(node, chunk);
@@ -145,7 +178,7 @@ index 1ddf32a20..dd218a11a 100644
                  this.modified = true;
              }
  
-@@ -503,7 +574,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -503,7 +607,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public boolean hasWork() {
@@ -171,7 +204,7 @@ index 1ddf32a20..dd218a11a 100644
      }
  
      private void processUnloads(BooleanSupplier haveTime) {
-@@ -513,6 +601,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -513,6 +634,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
              if (chunkholder != null) {
                  this.updatingChunkMap.remove(i);
@@ -179,7 +212,7 @@ index 1ddf32a20..dd218a11a 100644
                  this.pendingUnloads.put(i, chunkholder);
                  this.modified = true;
                  this.scheduleUnload(i, chunkholder);
-@@ -536,7 +625,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -536,7 +658,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          int j = 0;
          LongIterator longiterator = this.chunksToEagerlySave.iterator();
  
@@ -188,7 +221,7 @@ index 1ddf32a20..dd218a11a 100644
              long k = longiterator.nextLong();
              ChunkHolder chunkholder = (ChunkHolder) this.visibleChunkMap.get(k);
              ChunkAccess chunkaccess = chunkholder != null ? chunkholder.getLatestChunk() : null;
-@@ -599,24 +688,47 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -599,24 +721,47 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          if (!this.modified) {
              return false;
          } else {
@@ -209,7 +242,7 @@ index 1ddf32a20..dd218a11a 100644
 +        if (preloaded != null) {
 +            return CompletableFuture.completedFuture(preloaded);
 +        }
-+
+ 
 +        // PillowMC: zero-hop fast path when both chunk and POI regions are already known absent in cache/header.
 +        if (this.isDefinitelyAbsent(pos)) {
 +            CompletableFuture<?> poiFuture = this.poiManager.prefetch(pos);
@@ -220,7 +253,7 @@ index 1ddf32a20..dd218a11a 100644
 +                return this.handleChunkLoadFailure(throwable, pos);
 +            }, this.mainThreadExecutor);
 +        }
- 
++
 +        // PillowMC: single-pass direct streaming NBT parse into SerializableChunkData on parallel IO reader threads,
 +        // falling back seamlessly to upgradeChunkTag + SerializableChunkData.parse for legacy/special/corrupt chunks.
 +        int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
@@ -243,7 +276,7 @@ index 1ddf32a20..dd218a11a 100644
          CompletableFuture<?> completablefuture1 = this.poiManager.prefetch(pos);
  
          return completablefuture.thenCombine(completablefuture1, (optional, object) -> {
-@@ -680,11 +792,15 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -680,11 +825,15 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void markPositionReplaceable(ChunkPos pos) {
@@ -261,7 +294,7 @@ index 1ddf32a20..dd218a11a 100644
      }
  
      @Override
-@@ -712,7 +828,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -712,7 +861,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  ChunkAccess chunkaccess = generationchunkholder1.getChunkIfPresentUnchecked(step.targetStatus().getParent());
  
                  if (chunkaccess == null) {
@@ -270,7 +303,7 @@ index 1ddf32a20..dd218a11a 100644
                  } else {
                      return step.apply(this.worldGenContext, cache, chunkaccess);
                  }
-@@ -741,14 +857,47 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -741,14 +890,47 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void runGenerationTask(ChunkGenerationTask task) {
@@ -321,7 +354,7 @@ index 1ddf32a20..dd218a11a 100644
                  });
              }
          };
-@@ -791,14 +940,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -791,14 +973,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void onChunkReadyToSend(ChunkHolder chunkHolder, LevelChunk chunk) {
@@ -339,7 +372,7 @@ index 1ddf32a20..dd218a11a 100644
          this.level.getChunkSource().onChunkReadyToSend(chunkHolder);
          this.level.debugSynchronizers().registerChunk(chunk);
      }
-@@ -869,15 +1013,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -869,15 +1046,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      }
                  }
  
@@ -363,7 +396,7 @@ index 1ddf32a20..dd218a11a 100644
                      if (throwable != null) {
                          this.level.getServer().reportChunkSaveFailure(throwable, this.storageInfo(), chunkpos);
                      }
-@@ -895,7 +1040,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -895,7 +1073,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private boolean isExistingChunkFull(ChunkPos pos) {
@@ -375,7 +408,7 @@ index 1ddf32a20..dd218a11a 100644
  
          if (b0 != 0) {
              return b0 == 1;
-@@ -920,6 +1068,55 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -920,6 +1101,55 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          }
      }
  
@@ -431,7 +464,7 @@ index 1ddf32a20..dd218a11a 100644
      protected void setServerViewDistance(int newViewDistance) {
          int j = Mth.clamp(newViewDistance, 2, 32);
  
-@@ -939,16 +1136,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -939,16 +1169,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void markChunkPendingToSend(ServerPlayer player, ChunkPos pos) {
@@ -451,7 +484,7 @@ index 1ddf32a20..dd218a11a 100644
      }
  
      private static void dropChunk(ServerPlayer player, ChunkPos pos) {
-@@ -1186,8 +1376,60 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1186,8 +1409,60 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              }
  
              this.applyChunkTrackingView(player, ChunkTrackingView.EMPTY);
@@ -489,20 +522,20 @@ index 1ddf32a20..dd218a11a 100644
 +                    this.trackedPlayersByChunk.remove(chunkKey);
 +                }
 +            }
-+        }
+         }
 +    }
 +
 +    private void addPlayerTrackedEntity(ServerPlayerConnection conn, ChunkMap.TrackedEntity tracker) {
-+        ReferenceOpenHashSet<ChunkMap.TrackedEntity> set = this.playerTrackedEntities.get(conn);
++        TrackedList set = this.playerTrackedEntities.get(conn);
 +        if (set == null) {
-+            set = new ReferenceOpenHashSet<>(64);
++            set = new TrackedList();
 +            this.playerTrackedEntities.put(conn, set);
-         }
++        }
 +        set.add(tracker);
 +    }
  
 +    private void removePlayerTrackedEntity(ServerPlayerConnection conn, ChunkMap.TrackedEntity tracker) {
-+        ReferenceOpenHashSet<ChunkMap.TrackedEntity> set = this.playerTrackedEntities.get(conn);
++        TrackedList set = this.playerTrackedEntities.get(conn);
 +        if (set != null) {
 +            set.remove(tracker);
 +            if (set.isEmpty()) {
@@ -512,7 +545,7 @@ index 1ddf32a20..dd218a11a 100644
      }
  
      private void updatePlayerPos(ServerPlayer player) {
-@@ -1197,17 +1439,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1197,17 +1472,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public void move(ServerPlayer player) {
@@ -535,7 +568,7 @@ index 1ddf32a20..dd218a11a 100644
  
          SectionPos sectionpos = player.getLastSectionPos();
          SectionPos sectionpos1 = SectionPos.of((EntityAccess) player);
-@@ -1274,26 +1511,295 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1274,26 +1544,347 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              }
  
              ChunkTrackingView.difference(chunktrackingview1, next, (chunkpos) -> {
@@ -724,7 +757,7 @@ index 1ddf32a20..dd218a11a 100644
 +            while (objectiterator.hasNext()) {
 +                ChunkMap.TrackedEntity tracker = objectiterator.next();
 +                if (tracker.entity != player) {
-+                    tracker.updatePlayerFast(player, px, pz, viewDistBlocks, view, conn, chunkSender, craftPlayer);
++                    tracker.updatePlayerFast(player, px, pz, viewDistBlocks, player.getChunkTrackingView(), conn, chunkSender, craftPlayer);
 +                }
 +            }
 +            return;
@@ -740,21 +773,23 @@ index 1ddf32a20..dd218a11a 100644
 +        }
 +
 +        // 1. Re-evaluate every entity currently tracked by this player (guarantees prompt untracking when moving away)
-+        ReferenceOpenHashSet<ChunkMap.TrackedEntity> currentlyTracked = this.playerTrackedEntities.get(conn);
++        boolean exactCraftPlayer = craftPlayer.getClass() == org.bukkit.craftbukkit.entity.CraftPlayer.class;
++        int rangeScale = this.lastBroadcastRangeScale;
++        TrackedList currentlyTracked = this.playerTrackedEntities.get(conn);
 +        if (currentlyTracked != null && !currentlyTracked.isEmpty()) {
 +            boolean useScratch = !this.movedPlayerScratchInUse;
-+            ObjectArrayList<ChunkMap.TrackedEntity> snap = useScratch ? this.movedPlayerScratch : new ObjectArrayList<>(currentlyTracked.size());
++            ObjectArrayList<ChunkMap.TrackedEntity> snap = useScratch ? this.movedPlayerScratch : new ObjectArrayList<>(currentlyTracked.items.size());
 +            if (useScratch) {
 +                this.movedPlayerScratchInUse = true;
 +            }
 +            try {
 +                snap.clear();
-+                snap.addAll(currentlyTracked);
++                snap.addAll(currentlyTracked.items);
 +                for (int i = 0, len = snap.size(); i < len; ++i) {
 +                    ChunkMap.TrackedEntity tracker = snap.get(i);
 +                    if (tracker.entity != player) {
 +                        tracker.lastMoveEvalStamp = stamp;
-+                        tracker.updatePlayerFast(player, px, pz, viewDistBlocks, view, conn, chunkSender, craftPlayer);
++                        tracker.updateAlreadyTrackedPlayerFast(player, px, pz, viewDistBlocks, rangeScale, chunkSender, craftPlayer, exactCraftPlayer);
 +                    }
 +                }
 +            } finally {
@@ -778,13 +813,21 @@ index 1ddf32a20..dd218a11a 100644
 +                int maxZ = pChunk.z() + r;
 +                for (int cx = minX; cx <= maxX; ++cx) {
 +                    for (int cz = minZ; cz <= maxZ; ++cz) {
-+                        ObjectArrayList<ChunkMap.TrackedEntity> bucket = this.trackedEntitiesByChunk.get(ChunkPos.pack(cx, cz));
++                        ChunkTrackingView curView = player.getChunkTrackingView();
++                        if (!curView.contains(cx, cz)) {
++                            continue;
++                        }
++                        long chunkKey = ChunkPos.pack(cx, cz);
++                        if (chunkSender.isPending(chunkKey)) {
++                            continue;
++                        }
++                        ObjectArrayList<ChunkMap.TrackedEntity> bucket = this.trackedEntitiesByChunk.get(chunkKey);
 +                        if (bucket != null) {
 +                            for (int i = 0, len = bucket.size(); i < len; ++i) {
 +                                ChunkMap.TrackedEntity tracker = bucket.get(i);
 +                                if (!tracker.spatialRemoved && tracker.entity != player && tracker.lastMoveEvalStamp != stamp) {
 +                                    tracker.lastMoveEvalStamp = stamp;
-+                                    tracker.updatePlayerFast(player, px, pz, viewDistBlocks, view, conn, chunkSender, craftPlayer);
++                                    tracker.updateUntrackedInVisibleChunkFast(player, px, pz, viewDistBlocks, rangeScale, chunkSender, chunkKey, conn, craftPlayer, exactCraftPlayer);
 +                                }
 +                            }
 +                        }
@@ -796,7 +839,49 @@ index 1ddf32a20..dd218a11a 100644
 +                for (ChunkMap.TrackedEntity tracker : this.largeRangeEntities) {
 +                    if (!tracker.spatialRemoved && tracker.entity != player && tracker.lastMoveEvalStamp != stamp) {
 +                        tracker.lastMoveEvalStamp = stamp;
-+                        tracker.updatePlayerFast(player, px, pz, viewDistBlocks, view, conn, chunkSender, craftPlayer);
++                        tracker.updatePlayerFast(player, px, pz, viewDistBlocks, player.getChunkTrackingView(), conn, chunkSender, craftPlayer);
++                    }
++                }
++            }
++        } finally {
++            if (--this.spatialScanDepth == 0) {
++                this.flushDeferredSpatialOps();
++            }
++        }
++    }
++
++    // PillowMC: re-evaluate stationary entities in a newly delivered chunk (plus large-range entities)
++    public void pillowOnChunkSentToPlayer(ServerPlayer player, long chunkKey) {
++        ObjectArrayList<ChunkMap.TrackedEntity> bucket = this.trackedEntitiesByChunk.get(chunkKey);
++        if ((bucket == null || bucket.isEmpty()) && this.largeRangeEntities.isEmpty()) {
++            return;
++        }
++        int viewDistBlocks = this.getPlayerViewDistance(player) * 16;
++        if (viewDistBlocks <= 0) {
++            return;
++        }
++        ServerPlayerConnection conn = player.connection;
++        net.minecraft.server.network.PlayerChunkSender chunkSender = player.connection.chunkSender;
++        org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer = player.getBukkitEntity();
++        boolean exactCraftPlayer = craftPlayer.getClass() == org.bukkit.craftbukkit.entity.CraftPlayer.class;
++        double px = player.getX();
++        double pz = player.getZ();
++        int rangeScale = this.lastBroadcastRangeScale;
++
++        ++this.spatialScanDepth;
++        try {
++            if (bucket != null && !bucket.isEmpty()) {
++                for (int i = 0, len = bucket.size(); i < len; ++i) {
++                    ChunkMap.TrackedEntity tracker = bucket.get(i);
++                    if (!tracker.spatialRemoved && tracker.entity != player && !tracker.seenBy.contains(conn)) {
++                        tracker.updateUntrackedInVisibleChunkFast(player, px, pz, viewDistBlocks, rangeScale, chunkSender, chunkKey, conn, craftPlayer, exactCraftPlayer);
++                    }
++                }
++            }
++            if (!this.largeRangeEntities.isEmpty()) {
++                for (ChunkMap.TrackedEntity tracker : this.largeRangeEntities) {
++                    if (!tracker.spatialRemoved && tracker.entity != player && !tracker.seenBy.contains(conn)) {
++                        tracker.updatePlayerFast(player, px, pz, viewDistBlocks, player.getChunkTrackingView(), conn, chunkSender, craftPlayer);
 +                    }
 +                }
 +            }
@@ -836,7 +921,7 @@ index 1ddf32a20..dd218a11a 100644
      }
  
      public boolean hasEntityWithId(int id) {
-@@ -1315,20 +1821,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1315,20 +1906,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      ChunkMap.TrackedEntity chunkmap_trackedentity = new ChunkMap.TrackedEntity(entity, i, updateinterval, entitytype.trackDeltas());
  
                      this.entityMap.put(entity.getId(), chunkmap_trackedentity);
@@ -860,7 +945,7 @@ index 1ddf32a20..dd218a11a 100644
                      }
  
                  }
-@@ -1340,63 +1839,78 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1340,63 +1924,79 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          org.spigotmc.AsyncCatcher.catchOp("entity untrack"); // Spigot
          if (entity instanceof ServerPlayer serverplayer) {
              this.updatePlayerStatus(serverplayer, false);
@@ -870,10 +955,11 @@ index 1ddf32a20..dd218a11a 100644
 -                ChunkMap.TrackedEntity chunkmap_trackedentity = (ChunkMap.TrackedEntity) objectiterator.next();
 -
 -                chunkmap_trackedentity.removePlayer(serverplayer);
-+            ReferenceOpenHashSet<ChunkMap.TrackedEntity> seen = this.playerTrackedEntities.remove(serverplayer.connection);
++            TrackedList seen = this.playerTrackedEntities.remove(serverplayer.connection);
 +            if (seen != null) {
-+                for (ChunkMap.TrackedEntity chunkmap_trackedentity : seen) {
-+                    chunkmap_trackedentity.removePlayerFast(serverplayer, false);
++                ObjectArrayList<ChunkMap.TrackedEntity> items = seen.items;
++                for (int i = 0, len = items.size(); i < len; ++i) {
++                    items.get(i).removePlayerFast(serverplayer, false);
 +                }
              }
          }
@@ -965,7 +1051,7 @@ index 1ddf32a20..dd218a11a 100644
              }
          }
  
-@@ -1436,12 +1950,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1436,13 +2036,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public void forEachEntityTrackedBy(ServerPlayer player, Consumer<Entity> consumer) {
@@ -975,13 +1061,29 @@ index 1ddf32a20..dd218a11a 100644
 -            ChunkMap.TrackedEntity chunkmap_trackedentity = (ChunkMap.TrackedEntity) objectiterator.next();
 -
 -            if (chunkmap_trackedentity.seenBy.contains(player.connection)) {
-+        ReferenceOpenHashSet<ChunkMap.TrackedEntity> seen = this.playerTrackedEntities.get(player.connection);
+-                consumer.accept(chunkmap_trackedentity.entity);
++        TrackedList seen = this.playerTrackedEntities.get(player.connection);
 +        if (seen != null && !seen.isEmpty()) {
-+            for (ChunkMap.TrackedEntity chunkmap_trackedentity : seen) {
-                 consumer.accept(chunkmap_trackedentity.entity);
++            boolean useScratch = !this.movedPlayerScratchInUse;
++            ObjectArrayList<ChunkMap.TrackedEntity> snap = useScratch ? this.movedPlayerScratch : new ObjectArrayList<>(seen.items.size());
++            if (useScratch) {
++                this.movedPlayerScratchInUse = true;
++            }
++            try {
++                snap.clear();
++                snap.addAll(seen.items);
++                for (int i = 0, len = snap.size(); i < len; ++i) {
++                    consumer.accept(snap.get(i).entity);
++                }
++            } finally {
++                snap.clear();
++                if (useScratch) {
++                    this.movedPlayerScratchInUse = false;
++                }
              }
          }
-@@ -1537,12 +2048,21 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+@@ -1537,12 +2148,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          private final Entity entity;
          private final int range;
          private SectionPos lastSectionPos;
@@ -993,6 +1095,9 @@ index 1ddf32a20..dd218a11a 100644
 +        boolean spatialOpQueued;
 +        boolean needsViewerRefresh;
 +        int lastMoveEvalStamp;
++        // PillowMC: cache scaled tracking range against ChunkMap.lastBroadcastRangeScale
++        private int cachedScaledRange;
++        private int cachedRangeScale = -1;
          public final Set<ServerPlayerConnection> seenBy;
  
          public TrackedEntity(Entity entity, int range, UpdateInterval updateInterval, boolean trackDelta) {
@@ -1004,7 +1109,7 @@ index 1ddf32a20..dd218a11a 100644
              this.serverEntity = new ServerEntity(ChunkMap.this.level, entity, updateInterval, trackDelta, this, seenBy); // CraftBukkit
              this.entity = entity;
              this.range = range;
-@@ -1603,6 +2123,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1603,6 +2226,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          public void broadcastRemoved() {
              for (ServerPlayerConnection serverplayerconnection : this.seenBy) {
@@ -1012,7 +1117,7 @@ index 1ddf32a20..dd218a11a 100644
                  this.serverEntity.removePairing(serverplayerconnection.getPlayer());
              }
  
-@@ -1610,43 +2131,90 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1610,43 +2234,143 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          public void removePlayer(ServerPlayer player) {
              org.spigotmc.AsyncCatcher.catchOp("player tracker clear"); // Spigot
@@ -1046,7 +1151,61 @@ index 1ddf32a20..dd218a11a 100644
 -                // CraftBukkit start - respect vanish API
 -                if (!player.getBukkitEntity().canSee(this.entity.getBukkitEntity())) {
 -                    flag = false;
--                }
++                Vec3 viewer = player.position();
++                this.updatePlayerFast(player, viewer.x, viewer.z, ChunkMap.this.getPlayerViewDistance(player) * 16, player.getChunkTrackingView(), player.connection, player.connection.chunkSender, player.getBukkitEntity());
++            }
++        }
++
++        // PillowMC: fast path for entities already in playerTrackedEntities (skips IdentityHashMap seenBy.add() on steady-state hit!)
++        private void updateAlreadyTrackedPlayerFast(ServerPlayer player, double px, double pz, int viewDistBlocks, int rangeScale, net.minecraft.server.network.PlayerChunkSender chunkSender, org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer, boolean exactCraftPlayer) {
++            Vec3 target = this.entity.position();
++            double dx = px - target.x;
++            double dz = pz - target.z;
++            int eff = (!this.entity.isVehicle() && rangeScale >= 0 && this.cachedRangeScale == rangeScale)
++                    ? this.cachedScaledRange
++                    : this.getEffectiveRange();
++            double d0 = (double) Math.min(eff, viewDistBlocks);
++            if (dx * dx + dz * dz > d0 * d0) {
++                this.removePlayerFast(player, true);
++                return;
++            }
++            ChunkPos eChunk = this.entity.chunkPosition();
++            boolean keep = player.getChunkTrackingView().contains(eChunk.x(), eChunk.z())
++                    && !chunkSender.isPending(eChunk.pack())
++                    && this.entity.broadcastToPlayer(player)
++                    && (exactCraftPlayer && craftPlayer.hasNoInvertedVisibility() ? this.entity.visibleByDefault : craftPlayer.canSee(this.entity.getBukkitEntity()));
++            if (!keep) {
++                this.removePlayerFast(player, true);
++            }
++        }
++
++        // PillowMC: fast path for untracked entities in a chunk already verified visible & non-pending
++        private void updateUntrackedInVisibleChunkFast(ServerPlayer player, double px, double pz, int viewDistBlocks, int rangeScale, net.minecraft.server.network.PlayerChunkSender chunkSender, long bucketChunkKey, ServerPlayerConnection conn, org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer, boolean exactCraftPlayer) {
++            Vec3 target = this.entity.position();
++            double dx = px - target.x;
++            double dz = pz - target.z;
++            int eff = (!this.entity.isVehicle() && rangeScale >= 0 && this.cachedRangeScale == rangeScale)
++                    ? this.cachedScaledRange
++                    : this.getEffectiveRange();
++            double d0 = (double) Math.min(eff, viewDistBlocks);
++            if (dx * dx + dz * dz > d0 * d0) {
++                return;
++            }
++            ChunkPos eChunk = this.entity.chunkPosition();
++            long eKey = eChunk.pack();
++            if (!player.getChunkTrackingView().contains(eChunk.x(), eChunk.z()) || chunkSender.isPending(eKey)) {
++                return;
++            }
++            if (this.entity.broadcastToPlayer(player)
++                    && (exactCraftPlayer && craftPlayer.hasNoInvertedVisibility() ? this.entity.visibleByDefault : craftPlayer.canSee(this.entity.getBukkitEntity()))) {
++                if (this.seenBy.add(conn)) {
++                    ChunkMap.this.addPlayerTrackedEntity(conn, this);
++                    this.serverEntity.addPairing(player);
++                    if (this.seenBy.size() == 1) {
++                        ChunkMap.this.level.debugSynchronizers().registerEntity(this.entity);
++                    }
++                    ChunkMap.this.level.debugSynchronizers().startTrackingEntity(player, this.entity);
+                 }
 -                // CraftBukkit end
 -                if (flag) {
 -                    if (this.seenBy.add(player.connection)) {
@@ -1054,8 +1213,6 @@ index 1ddf32a20..dd218a11a 100644
 -                        if (this.seenBy.size() == 1) {
 -                            ChunkMap.this.level.debugSynchronizers().registerEntity(this.entity);
 -                        }
-+                Vec3 viewer = player.position();
-+                this.updatePlayerFast(player, viewer.x, viewer.z, ChunkMap.this.getPlayerViewDistance(player) * 16, player.getChunkTrackingView(), player.connection, player.connection.chunkSender, player.getBukkitEntity());
 +            }
 +        }
  
@@ -1126,15 +1283,26 @@ index 1ddf32a20..dd218a11a 100644
              }
          }
  
-@@ -1655,6 +2223,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1655,6 +2379,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          }
  
          private int getEffectiveRange() {
-+            if (!this.entity.isVehicle()) return this.scaledRange(this.range);
++            if (!this.entity.isVehicle()) {
++                int scale = ChunkMap.this.lastBroadcastRangeScale;
++                if (scale >= 0 && this.cachedRangeScale == scale) {
++                    return this.cachedScaledRange;
++                }
++                int scaled = this.scaledRange(this.range);
++                if (scale >= 0) {
++                    this.cachedScaledRange = scaled;
++                    this.cachedRangeScale = scale;
++                }
++                return scaled;
++            }
              int i = this.range;
  
              for (Entity entity : this.entity.getIndirectPassengers()) {
-@@ -1675,4 +2244,75 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1675,4 +2411,75 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          }
      }

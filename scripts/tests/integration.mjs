@@ -178,6 +178,18 @@ export function integration(add) {
     }
     assert.equal(hashes[1], hashes[0], 'AiFluidsTickLoop AI/fluid/tickloop output differs from stock');
   });
+  add('parity', 'CapacityWaves', async cwd => {
+    const hashes = [];
+    for (const [side, jar] of [['stock',stock],['pillow',candidate]]) {
+      const work = dir(join(cwd, side));
+      await installPlugin(work, 'CapacityWaves');
+      const output = await server(work, {jar, flat:true});
+      const marker = /CAPACITY_WAVES_OK [0-9a-f]{64}/;
+      requireLine(output, marker);
+      hashes.push(output.match(marker)[0]);
+    }
+    assert.equal(hashes[1], hashes[0], 'CapacityWaves output differs from stock');
+  });
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
   add('server', 'PaperApi', cwd => plugin(cwd, 'PaperApi', /PAPER_API_OK /));
   add('parity', 'EventDispatch', async cwd => {

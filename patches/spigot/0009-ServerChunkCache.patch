@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-index 803f9a1a2..72305066d 100644
+index 803f9a1a2..fb70c798f 100644
 --- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 +++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-@@ -69,8 +69,54 @@ public class ServerChunkCache extends ChunkSource {
+@@ -69,8 +69,58 @@ public class ServerChunkCache extends ChunkSource {
      private final long[] lastChunkPos = new long[4];
      private final @Nullable ChunkStatus[] lastChunkStatus = new ChunkStatus[4];
      private final @Nullable ChunkAccess[] lastChunk = new ChunkAccess[4];
@@ -13,6 +13,10 @@ index 803f9a1a2..72305066d 100644
 +    private static final int FULL_CHUNK_TICKET_LEVEL = ChunkLevel.byStatus(ChunkStatus.FULL);
 +    private final long[] fastFullChunkPos = new long[FAST_CACHE_SIZE];
 +    private final @Nullable LevelChunk[] fastFullChunks = new LevelChunk[FAST_CACHE_SIZE];
++    // PillowMC: 1-slot L1 last-accessed FULL chunk (generating-ticketed in current epoch)
++    private int lastFastX = Integer.MIN_VALUE;
++    private int lastFastZ = Integer.MIN_VALUE;
++    private @Nullable LevelChunk lastFastChunk;
      private final List<LevelChunk> spawningChunks = new ObjectArrayList();
      private final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceOpenHashSet();
 +    // PillowMC start - coalesced async chunk loading with full lifecycle tracking (World.getChunkAtAsync)
@@ -57,27 +61,94 @@ index 803f9a1a2..72305066d 100644
      @VisibleForDebug
      private NaturalSpawner.@Nullable SpawnState lastSpawnState;
  
-@@ -115,6 +161,11 @@ public class ServerChunkCache extends ChunkSource {
+@@ -88,6 +138,7 @@ public class ServerChunkCache extends ChunkSource {
+ 
+         this.savedDataStorage = new SavedDataStorage(path, fixerUpper, level.registryAccess());
+         this.ticketStorage = (TicketStorage) this.savedDataStorage.computeIfAbsent(TicketStorage.TYPE);
++        this.ticketStorage.pillowSetUnknownTicketEpochInvalidator(this::clearFastFullCache);
+         this.chunkMap = new ChunkMap(level, levelStorage, fixerUpper, structureTemplateManager, executor, this.mainThreadProcessor, this, generator, chunkStatusListener, this.ticketStorage, viewDistance, syncWrites);
+         this.lightEngine = this.chunkMap.getLightEngine();
+         this.distanceManager = this.chunkMap.getDistanceManager();
+@@ -114,7 +165,26 @@ public class ServerChunkCache extends ChunkSource {
+         return this.chunkMap.getVisibleChunkIfPresent(key);
      }
  
++    private void clearFastFullCache() {
++        Arrays.fill(this.fastFullChunkPos, ChunkPos.INVALID_CHUNK_POS);
++        Arrays.fill(this.fastFullChunks, null);
++        this.lastFastX = Integer.MIN_VALUE;
++        this.lastFastZ = Integer.MIN_VALUE;
++        this.lastFastChunk = null;
++    }
++
      private void storeInCache(long pos, @Nullable ChunkAccess chunk, ChunkStatus status) {
-+        if (status == ChunkStatus.FULL && chunk instanceof LevelChunk lc) {
-+            int slot = ((int) pos & FAST_CACHE_MASK) | (((int) (pos >>> 32) & FAST_CACHE_MASK) << FAST_CACHE_BITS);
++        if (status == ChunkStatus.FULL && chunk instanceof LevelChunk lc
++                && lc.pillowUnknownTicketEpoch == this.ticketStorage.pillowUnknownTicketEpoch) {
++            int cx = (int) pos;
++            int cz = (int) (pos >>> 32);
++            int slot = (cx & FAST_CACHE_MASK) | ((cz & FAST_CACHE_MASK) << FAST_CACHE_BITS);
 +            this.fastFullChunkPos[slot] = pos;
 +            this.fastFullChunks[slot] = lc;
++            this.lastFastX = cx;
++            this.lastFastZ = cz;
++            this.lastFastChunk = lc;
 +        }
          for (int j = 3; j > 0; --j) {
              this.lastChunkPos[j] = this.lastChunkPos[j - 1];
              this.lastChunkStatus[j] = this.lastChunkStatus[j - 1];
-@@ -148,6 +199,27 @@ public class ServerChunkCache extends ChunkSource {
+@@ -126,6 +196,31 @@ public class ServerChunkCache extends ChunkSource {
+         this.lastChunk[0] = chunk;
+     }
+ 
++    // PillowMC: L1 + 1024-slot direct-mapped FULL chunk fast path for ServerLevel.getChunk(x, z)
++    // Only contains chunks whose TicketType.UNKNOWN was refreshed in the current purge epoch (cleared on every epoch bump).
++    public LevelChunk getFullChunkFast(int x, int z) {
++        if (Thread.currentThread() == this.mainThread) {
++            if (x == this.lastFastX && z == this.lastFastZ) {
++                LevelChunk last = this.lastFastChunk;
++                if (last != null) {
++                    return last;
++                }
++            }
++            long k = ChunkPos.pack(x, z);
++            int slot = (x & FAST_CACHE_MASK) | ((z & FAST_CACHE_MASK) << FAST_CACHE_BITS);
++            if (this.fastFullChunkPos[slot] == k) {
++                LevelChunk cached = this.fastFullChunks[slot];
++                if (cached != null) {
++                    this.lastFastX = x;
++                    this.lastFastZ = z;
++                    this.lastFastChunk = cached;
++                    return cached;
++                }
++            }
++        }
++        return (LevelChunk) this.getChunk(x, z, ChunkStatus.FULL, true);
++    }
++
+     @Override
+     public @Nullable ChunkAccess getChunk(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
+         if (Thread.currentThread() != this.mainThread) {
+@@ -143,11 +238,56 @@ public class ServerChunkCache extends ChunkSource {
+                     ChunkAccess chunkaccess = this.lastChunk[l];
+ 
+                     if (chunkaccess != null) { // CraftBukkit - the chunk can become accessible in the meantime TODO for non-null chunks it might also make sense to check that the chunk's state hasn't changed in the meantime
++                        if (targetStatus == ChunkStatus.FULL && loadOrGenerate && chunkaccess instanceof LevelChunk lc
++                                && lc.pillowUnknownTicketEpoch != this.ticketStorage.pillowUnknownTicketEpoch) {
++                            break;
++                        }
+                         return chunkaccess;
+                     }
                  }
              }
  
-+            if (targetStatus == ChunkStatus.FULL && !loadOrGenerate) {
++            if (targetStatus == ChunkStatus.FULL) {
 +                int slot = (x & FAST_CACHE_MASK) | ((z & FAST_CACHE_MASK) << FAST_CACHE_BITS);
 +                if (this.fastFullChunkPos[slot] == k) {
 +                    LevelChunk cached = this.fastFullChunks[slot];
 +                    if (cached != null) {
++                        this.lastFastX = x;
++                        this.lastFastZ = z;
++                        this.lastFastChunk = cached;
 +                        this.storeInCache(k, cached, ChunkStatus.FULL);
 +                        return cached;
 +                    }
@@ -86,10 +157,27 @@ index 803f9a1a2..72305066d 100644
 +                if (holder != null) {
 +                    LevelChunk full = holder.getFullChunkNow();
 +                    if (full != null) {
-+                        this.fastFullChunkPos[slot] = k;
-+                        this.fastFullChunks[slot] = full;
-+                        this.storeInCache(k, full, ChunkStatus.FULL);
-+                        return full;
++                        if (!loadOrGenerate) {
++                            this.storeInCache(k, full, ChunkStatus.FULL);
++                            return full;
++                        }
++                        FullChunkStatus oldChunkState = ChunkLevel.fullStatus(holder.oldTicketLevel);
++                        FullChunkStatus currentChunkState = ChunkLevel.fullStatus(holder.getTicketLevel());
++                        boolean currentlyUnloading = (oldChunkState.isOrAfter(FullChunkStatus.FULL) && !currentChunkState.isOrAfter(FullChunkStatus.FULL));
++                        if (!currentlyUnloading) {
++                            int ticketEpoch = this.ticketStorage.pillowUnknownTicketEpoch;
++                            if (full.pillowUnknownTicketEpoch != ticketEpoch) {
++                                this.addTicket(new Ticket(TicketType.UNKNOWN, FULL_CHUNK_TICKET_LEVEL), full.getPos());
++                                full.pillowUnknownTicketEpoch = ticketEpoch;
++                            }
++                            this.fastFullChunkPos[slot] = k;
++                            this.fastFullChunks[slot] = full;
++                            this.lastFastX = x;
++                            this.lastFastZ = z;
++                            this.lastFastChunk = full;
++                            this.storeInCache(k, full, ChunkStatus.FULL);
++                            return full;
++                        }
 +                    }
 +                }
 +            }
@@ -97,7 +185,7 @@ index 803f9a1a2..72305066d 100644
              profilerfiller.incrementCounter("getChunkCacheMiss");
              level.timings.syncChunkLoadTimer.startTiming(); // Spigot
              CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = this.getChunkFutureMainThread(x, z, targetStatus, loadOrGenerate);
-@@ -179,17 +251,18 @@ public class ServerChunkCache extends ChunkSource {
+@@ -179,17 +319,18 @@ public class ServerChunkCache extends ChunkSource {
              for (int l = 0; l < 4; ++l) {
                  if (k == this.lastChunkPos[l] && this.lastChunkStatus[l] == ChunkStatus.FULL) {
                      ChunkAccess chunkaccess = this.lastChunk[l];
@@ -125,7 +213,7 @@ index 803f9a1a2..72305066d 100644
                  }
              }
  
-@@ -200,13 +273,11 @@ public class ServerChunkCache extends ChunkSource {
+@@ -200,13 +341,9 @@ public class ServerChunkCache extends ChunkSource {
              } else {
                  ChunkAccess chunkaccess1 = chunkholder.getChunkIfPresent(ChunkStatus.FULL);
  
@@ -137,23 +225,21 @@ index 803f9a1a2..72305066d 100644
 -                        return levelchunk2;
 -                    }
 +                if (chunkaccess1 instanceof LevelChunk levelchunk2) {
-+                    this.fastFullChunkPos[slot] = k;
-+                    this.fastFullChunks[slot] = levelchunk2;
 +                    this.storeInCache(k, levelchunk2, ChunkStatus.FULL);
 +                    return levelchunk2;
                  }
  
                  return null;
-@@ -218,6 +289,8 @@ public class ServerChunkCache extends ChunkSource {
+@@ -218,6 +355,8 @@ public class ServerChunkCache extends ChunkSource {
          Arrays.fill(this.lastChunkPos, ChunkPos.INVALID_CHUNK_POS);
          Arrays.fill(this.lastChunkStatus, (Object) null);
          Arrays.fill(this.lastChunk, (Object) null);
-+        Arrays.fill(this.fastFullChunkPos, ChunkPos.INVALID_CHUNK_POS);
-+        Arrays.fill(this.fastFullChunks, null);
++        this.clearFastFullCache();
++        ++this.level.pillowBlockChangeCount;
      }
  
      public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFuture(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
-@@ -241,6 +314,293 @@ public class ServerChunkCache extends ChunkSource {
+@@ -241,6 +380,293 @@ public class ServerChunkCache extends ChunkSource {
          return completablefuture;
      }
  
@@ -447,7 +533,7 @@ index 803f9a1a2..72305066d 100644
      private CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
          ChunkPos chunkpos = new ChunkPos(x, z);
          long k = chunkpos.pack();
-@@ -337,6 +697,22 @@ public class ServerChunkCache extends ChunkSource {
+@@ -337,6 +763,22 @@ public class ServerChunkCache extends ChunkSource {
      }
  
      public void close(boolean save) throws IOException {
@@ -470,7 +556,24 @@ index 803f9a1a2..72305066d 100644
          if (save) {
              this.save(true);
          }
-@@ -697,6 +1073,23 @@ public class ServerChunkCache extends ChunkSource {
+@@ -484,6 +926,16 @@ public class ServerChunkCache extends ChunkSource {
+     }
+ 
+     private void getFullChunk(long chunkKey, Consumer<LevelChunk> output) {
++        if (Thread.currentThread() == this.mainThread) {
++            int slot = (ChunkPos.getX(chunkKey) & FAST_CACHE_MASK) | ((ChunkPos.getZ(chunkKey) & FAST_CACHE_MASK) << FAST_CACHE_BITS);
++            if (this.fastFullChunkPos[slot] == chunkKey) {
++                LevelChunk cached = this.fastFullChunks[slot];
++                if (cached != null) {
++                    output.accept(cached);
++                    return;
++                }
++            }
++        }
+         ChunkHolder chunkholder = this.getVisibleChunkIfPresent(chunkKey);
+ 
+         if (chunkholder != null) {
+@@ -697,6 +1149,23 @@ public class ServerChunkCache extends ChunkSource {
              super.doRunTask(task);
          }
  
