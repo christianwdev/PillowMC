@@ -6,10 +6,11 @@ import {parseArgs} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {at,bin,candidate,dir,hash,prune,run,scratch,server,serverProfile,setup} from '../../scripts/tests/harness.mjs';
 import {connectClient,decode,loopbackPort,varint} from '../../scripts/tests/client.mjs';
-import {destination,reviewSwarm,scoreSwarm} from './swarm-report.mjs';
+import {destination,inInitialView,reviewSwarm,scoreSwarm,swarmOrder} from './swarm-report.mjs';
 
 const {values:args} = parseArgs({options:{calcite:{type:'string'},players:{type:'string',default:'32'},
-  smoke:{type:'boolean'},servers:{type:'string',default:'calcite,pillow'}}});
+  smoke:{type:'boolean'},'compare-pacing':{type:'boolean'},servers:{type:'string',default:'calcite,pillow'}}});
+const comparePacing = !!args['compare-pacing'];
 const engines = args.servers.split(',');
 assert.ok(engines.every(e => ['calcite','pillow'].includes(e)) && engines.length === new Set(engines).size);
 const players = Number(args.players), view = 10, steps = args.smoke ? 200 : 600;
@@ -20,14 +21,14 @@ const rounds = args.smoke ? 1 : 3;
 setup();
 console.log('Output', scratch);
 
-async function trial(engine,round) {
+async function trial({engine,pacing},round) {
   const calcite = engine === 'calcite';
   const port = await loopbackPort();
-  const cwd = dir(join(scratch,engine+'-'+round));
+  const cwd = dir(join(scratch,engine+(pacing?'-paced':'')+'-'+round));
   const clients = [], sent = new Map(), times = [], schedule = [];
   let started, login, timer, command, done = false, start, end;
   function connect(index,fail) {
-    const stats = {chunks:0, batches:0, centers:[], deliveries:{}, viewMs:null};
+    const stats = {chunks:0, batches:0, centers:[], deliveries:{}, viewMs:null, initialBatches:[]};
     let position, accept, batch = null;
     const joined = performance.now();
     stats.joinMs = joined-started;
@@ -51,9 +52,14 @@ async function trial(engine,round) {
           assert.notEqual(batch,null);
           batch++;
           stats.chunks++;
-          seen.add(p.readBigInt64BE().toString());
+          if (stats.viewMs === null) {
+            assert.ok(position && inInitialView(position,p.readInt32BE(),p.readInt32BE(4)), 'Unexpected initial chunk');
+            seen.add(p.readBigInt64BE());
+          }
         } else if (id === 11) {
           assert.equal(decode(p)[0],batch);
+          const elapsed = performance.now()-joined;
+          if (stats.viewMs === null) stats.initialBatches.push([batch,elapsed]);
           stats.batches++;
           batch = null;
           if (accept) { accept(); accept = null; }
@@ -61,7 +67,7 @@ async function trial(engine,round) {
           reply.writeFloatBE(25);
           send(11,reply);
           if (stats.viewMs === null && seen.size >= 473 && position) {
-            stats.viewMs = performance.now()-joined;
+            stats.viewMs = elapsed;
             stats.uniqueView = seen.size;
             send(44);
           }
@@ -143,12 +149,13 @@ async function trial(engine,round) {
     'sync-chunk-writes':false,'spawn-protection':0,'pause-when-empty-seconds':-1};
   if (calcite) {
     writeFileSync(join(cwd,'server.properties'),Object.entries(properties).map(([k,v])=>k+'='+v+'\n').join(''));
-    writeFileSync(join(cwd,'calcite.properties'),'console-dashboard=off\nrecord-inputs=false\nheartbeat=false\n');
+    const config = {'console-dashboard':'off','record-inputs':false,heartbeat:false,...pacing};
+    writeFileSync(join(cwd,'calcite.properties'),Object.entries(config).map(([k,v])=>k+'='+v+'\n').join(''));
     writeFileSync(join(cwd,'eula.txt'),'eula=true\n');
     await run(cwd,exe,['--nogui'],options);
   } else await server(cwd,{...options,properties,flags:['-Duser.home='+cwd]});
   assert.ok(done,'Server stopped before completion');
-  const result = {engine,round,times,schedule,clients:clients.map(c=>c.stats)};
+  const result = {engine,pacing,round,times,schedule,clients:clients.map(c=>c.stats)};
   writeFileSync(join(cwd,'traffic.json'),JSON.stringify(result));
   result.metrics = scoreSwarm(result,players,steps);
   console.log(engine,result.metrics);
@@ -156,16 +163,16 @@ async function trial(engine,round) {
   prune(cwd);
   return result;
 }
-const report = {players,view,steps,rounds,engines,seed,runner:hash(fileURLToPath(import.meta.url)),
+const report = {players,view,steps,rounds,engines,seed,comparePacing,runner:hash(fileURLToPath(import.meta.url)),
   smoke:!!args.smoke,client:hash(at('scripts/tests/client.mjs')),scoring:hash(at('benchmarks/capacity/swarm-report.mjs')),
   started:new Date().toISOString(), versions:{calcite:'26.4',pillow:'26.3'},
   java:engines.includes('pillow') ? (await run(scratch,bin('java'),['-version'])).trim() : undefined,
   profile:serverProfile ? hash(serverProfile) : null,
   host:{cpu:cpus()[0].model,logical:availableParallelism(),os:platform(),release:release(),node:process.version},
   builds:Object.fromEntries(engines.map(e=>[e,hash(e==='calcite'?exe:candidate)])),trials:[]};
-for(let round=1;round<=rounds;round++) for(const engine of round%2 ? engines : [...engines].reverse()) {
-  console.log('RUN',engine,round);
-  report.trials.push(await trial(engine,round));
+for(let round=1;round<=rounds;round++) for(const config of swarmOrder(engines,round,comparePacing)) {
+  console.log('RUN',config.engine,config.pacing?'paced':'default',round);
+  report.trials.push(await trial(config,round));
   writeFileSync(join(scratch,'swarm.json'),JSON.stringify(report)+'\n');
 }
 report.complete = true;

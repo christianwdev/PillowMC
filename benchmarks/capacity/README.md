@@ -6,25 +6,34 @@ Use the [tracking benchmark](../tracking/README.md) for a narrower measurement o
 
 ## Shared workload with Calcite
 
-We ran [Calcite 26.4 nightly c769615](https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-13) and PillowMC 26.3 `6b93351` on the same Windows desktop with an Intel Core i5-12600K. The driver uses both servers' native protocol versions. [Calcite's plugin API](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/README.md) differs from Bukkit, so both servers ran without plugins. This comparison covers joining, walking, streaming chunks and chat. It cannot compare Bukkit performance.
+We ran [Calcite 26.4 nightly c769615](https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-13) and PillowMC 26.3 `4b2cfb9` on the same Windows desktop with an Intel Core i5-12600K. The driver uses both servers' native protocol versions. [Calcite's plugin API](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/README.md) differs from Bukkit, so both servers ran without plugins. This comparison covers joining, walking, streaming chunks and chat. It cannot compare Bukkit performance.
 
-Medians of three fresh starts per engine, with the order reversed in round two. View and chat percentiles are computed within each run before taking the median. Lower latency is better.
+Each row shows the median of three fresh starts. We compute view and chat percentiles within each run before taking the median. Lower latency is better.
 
-| 100 clients (i5-12600K Windows, `6b93351`) | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
+| 100 clients (i5-12600K Windows, `4b2cfb9`) | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
 | --- | ---: | ---: | ---: | ---: |
-| Calcite | 19.99 | 552 ms | 574 ms | 15.67 ms |
-| PillowMC | 20.00 | 1,115 ms | 1,965 ms | 32.31 ms |
+| Calcite, default | 19.99 | 550 ms | 570 ms | 16.64 ms |
+| Calcite, matched pacing | 19.99 | 1,102 ms | 1,119 ms | 9.19 ms |
+| PillowMC | 20.00 | 1,110 ms | 1,579 ms | 4.66 ms |
 
-We also ran the identical 100-client swarm on the dedicated Linux **AMD Ryzen 9 9900X** comparing the same [Calcite 26.4 nightly c769615](https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-13) Linux binary against the merged M1–M21 PillowMC build `f3682b3` ([compressed raw observations](../results/capacity_swarm_100_ryzen_9900x.json.gz)):
+PillowMC's first ten connections took a median 408 ms to receive their first batch and 1,579 ms to finish the view. The remaining 90 took 166 ms and 1,107 ms respectively. Each value is the median of the three group medians. The difference starts before the first batch arrives.
+
+Chat p95 ranged from 4.21 to 10.87 ms for PillowMC, 15.30 to 16.99 ms for default Calcite and 5.14 to 26.01 ms for paced Calcite. Three runs give limited evidence about variability. An earlier attempt stopped when the client driver stalled for 3.6 seconds and failed the game-time coverage check. We repeated all nine starts.
+
+The earlier [Ryzen 9 9900X Linux run](../results/capacity_swarm_100_ryzen_9900x.json.gz) used default pacing for both servers and reversed their order in round two. The machines and binaries differ. Compare rows within each table.
 
 | 100 clients (Ryzen 9 9900X Linux, `f3682b3`) | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
 | --- | ---: | ---: | ---: | ---: |
 | Calcite | 20.00 | 554 ms | 563 ms | 26.70 ms |
 | PillowMC | 20.00 | 1,101 ms | 1,342 ms | 41.79 ms |
 
-Per-client receipts show PillowMC clients #10–#99 complete their initial 473-chunk view at 1,085 ms flat (Vanilla's 1-batch-per-tick cadence at 25 chunks/tick: 20 ticks plus handshake, ~31 total batches/client), while Calcite sends ~144 batches/client across the same run. PillowMC's p95 tail (1,342 ms) comes from the first 10 joining clients waiting on cold flat-world chunk generation and packet-encoder JIT.
+On the Ryzen host the median initial view took 1,342 ms for PillowMC's first ten clients and 1,089 ms for the next 90, using the median of the three group medians. These observations cannot isolate the contributions of startup, compilation, terrain generation or packet delivery.
 
-The [shared driver](swarm.mjs) adapts [Calcite's bot scenario](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/bench/README.md#bot-benchmark). Both engines start fresh flat worlds with the same seed, four terrain layers, peaceful difficulty, view and simulation distances of ten and a compression threshold of 256 bytes. The driver requests a new connection every 50 ms and acknowledges batches at 25 chunks per tick. Actual time to initiate the last connection ranged from 5.24 to 5.57 seconds. Initial view latency runs from starting a connection until the end of the batch containing the 473rd unique chunk.
+[Calcite's default configuration](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/src/server/config.calx#L129-L142) boosts a request for 25 chunks per tick to 64 and permits eight batches per tick. PillowMC honors 25 and sends one batch per tick. Initial view latency therefore includes a policy difference.
+
+Use `--compare-pacing` to retain both defaults and add a third run with the same Calcite binary, `chunk-send-boost=1`, `chunk-send-multiplier=1`, `chunk-send-cap=64` and `chunk-send-batches=1`. The three configurations rotate through the three starting positions. This controls the outbound rate policy while leaving chunk loading and generation alone. The driver checks each initial coordinate against the spawn view. The report records the size and completion time of each initial batch and verifies the total of 473 chunks and the per-batch limit for the two unboosted configurations.
+
+The [shared driver](swarm.mjs) adapts [Calcite's bot scenario](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/bench/README.md#bot-benchmark). Both engines start fresh flat worlds with the same seed, four terrain layers, peaceful difficulty, view and simulation distances of ten and a compression threshold of 256 bytes. The driver requests a new connection every 50 ms and acknowledges batches at 25 chunks per tick. On the Windows desktop, time to initiate the last connection ranged from 5.21 to 5.67 seconds. Initial view latency runs from starting a connection until the end of the batch containing the 473rd unique chunk.
 
 Two seconds after the last view fills, all clients start 600 paced moves at 0.21585 blocks per 50 ms, spreading out at golden-angle intervals from their assigned spawns. Each sends three uniquely tagged chat messages. Every client must receive every message, stream more chunks and reach the expected final chunk as reported by the server. Each run verified 30,000 deliveries. Unsolicited position corrections invalidate a run.
 
@@ -34,6 +43,7 @@ Use the same EULA and test-account precautions as below. Set `PILLOW_JAR` and po
 
 ```sh
 node benchmarks/capacity/swarm.mjs --calcite=/path/to/calcite --players=100
+node benchmarks/capacity/swarm.mjs --calcite=/path/to/calcite --players=100 --compare-pacing
 node benchmarks/capacity/swarm-report.mjs benchmarks/results/capacity_swarm_100_i5_12600k.json.gz
 ```
 
@@ -60,41 +70,45 @@ Use `--profiles=balanced --stack=full` to look for improvements across multiple 
 ```sh
 node benchmarks/capacity/run.mjs --fetch --profiles=balanced --stack=full --players=40 --servers=pillow --calibrate --sample
 node benchmarks/capacity/run.mjs --profiles=balanced --stack=full --players=40 --servers=pillow
-node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_balanced_profile_i5_12600k.json
+node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_balanced_profile_m21_i5_12600k.json
 node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_balanced_i5_12600k.json
 ```
 
 At 40 connected clients there are ten stations. Each group has one explorer, three walkers, an attack target and an additional short redstone pulse every 20 ticks. The probe holds the three station chunks per group with Bukkit plugin tickets before setup, leaving the exploration route beyond the stations unticketed. At each station it also runs the following work.
 
 * Four pens of 32 AI pigs each. A Bukkit nearby-entity query checks each pen every tick. All 1,280 pigs must survive with AI enabled.
-* Two decks of 256 loaded hoppers each, plus the original barrel-fed hopper. Each deck hopper must transfer at least 80% of nominal throughput during measurement. The standard Spigot block entity tick budget stays enabled.
+* Two decks of 256 loaded hoppers each, plus the original barrel-fed hopper. Each must transfer at least 80% of nominal throughput during measurement. The standard Spigot block entity tick budget stays enabled. Schema 2 reports include the 512 deck counts followed by the barrel-fed count per station. Replay checks each count and their sum. Earlier schema 1 runs checked the deck hoppers live and retained only the aggregate. When a station falls short, inspect `feeders.json` in that trial directory. Failed trials have no capacity score.
 * Two independent twelve-block lines switch every tick. Their endpoints must reflect each change. `--circuits` only tunes the separate stress profile.
 * WorldEdit alternates a 16 × 16 × 2 volume between stone and andesite each tick. Each station submits two CoreProtect requests. Each player runs one group of five plugin queries per tick, with full-stack activity on its own schedule.
 
 ### Baseline with 40 players and 41 plugins
 
-PillowMC `6b93351` sustained **9.40 TPS** across [three unprofiled starts](../results/capacity_full_balanced_i5_12600k.json) on the shared Windows desktop with the i5-12600K and Temurin 25.0.5.1. Across all 3,600 measured ticks, mean tick duration was 96.01 ms and p95 was 128.71 ms. Main-thread allocation averaged 86.24 MiB per tick. Every tick exceeded 50 ms. This is a deliberately overloaded test, not a player limit.
+PillowMC `4b2cfb9` sustained **10.15 TPS** across [three unprofiled starts](../results/capacity_full_balanced_i5_12600k.json) on a shared Windows desktop with an i5-12600K and Temurin 25.0.5.1. Across 3,600 measured ticks, mean tick duration was 90.90 ms, p95 was 122.15 ms and p99 was 140.78 ms. Main-thread allocation averaged 83.65 MiB per tick. Every tick exceeded 50 ms. This deliberately overloaded test cannot establish player capacity.
 
 | Start | TPS | Slowest 100 ticks (TPS) | p95 (ms) | Hopper transfers | Items per second |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 9.18 | 8.85 | 131.38 | 748,143 | 5,723 |
-| 2 | 9.28 | 9.09 | 130.76 | 719,000 | 5,558 |
-| 3 | 9.75 | 9.43 | 121.02 | 768,363 | 6,245 |
+| 1 | 9.63 | 8.36 | 132.09 | 755,202 | 6,063 |
+| 2 | 10.65 | 9.98 | 108.82 | 768,719 | 6,821 |
+| 3 | 10.22 | 9.09 | 118.47 | 767,313 | 6,533 |
+
+An earlier attempt failed the 120-item minimum on a deck hopper. We added per-hopper recording, extended the same minimum to the barrel-fed hopper and repeated the complete suite. All 5,130 hoppers moved between 147 and 150 items apiece in each accepted start. Host idle CPU ranged from 66.8% to 71.8%. The fastest start also had the most idle CPU.
 
 Each trial verified 48,000 nearby-entity scans, 24,000 circuit transitions, 6,144,000 edited blocks, 24,000 audit submissions, 600 damaging hits and 1,560 newly generated chunks. Each also completed 2,400 payment pairs, skill awards, quest checks and TAB updates, plus 600 hologram updates and 480 menu checks. The fixed tick budget can affect hopper throughput. Compare completed transfers alongside TPS.
 
 ### Where the main thread spends time
 
-The [40-player profile](../results/capacity_full_balanced_profile_i5_12600k.json) used one 300-tick measurement after 300 warmup ticks. Java Flight Recorder sampled execution every 4 ms. The [classifier](TickSamples.java) assigns each server-thread sample to one category. A listener triggered by a hopper transfer counts toward hopper work. Direct plugin calls therefore capture only part of plugin cost. The percentages exclude worker threads, waiting and native execution that JFR did not sample.
+The [40-player profile](../results/capacity_full_balanced_profile_m21_i5_12600k.json) used the same server binary as the unprofiled starts, with one 300-tick measurement after 300 warmup ticks. Java Flight Recorder sampled execution every 4 ms. The [classifier](TickSamples.java) assigns each server-thread sample to one category. A listener triggered by a hopper transfer counts toward hopper work. Direct plugin calls therefore capture only part of plugin cost. The percentages exclude worker threads, waiting and native execution that JFR did not sample.
 
 | Work | Samples | Share |
 | --- | ---: | ---: |
-| Hoppers | 1,411 | 28.0% |
-| Redstone | 1,209 | 24.0% |
-| Chunks and networking | 969 | 19.2% |
-| Entities | 572 | 11.4% |
-| WorldEdit and audit work | 525 | 10.4% |
-| Scheduler, direct plugin calls, scans and other | 350 | 7.0% |
+| Hoppers | 1,629 | 36.3% |
+| Redstone | 1,015 | 22.6% |
+| Chunks and networking | 723 | 16.1% |
+| WorldEdit and audit work | 425 | 9.5% |
+| Entities | 390 | 8.7% |
+| Scheduler, direct plugin calls, scans and other | 303 | 6.8% |
+
+**Concentration warning.** Only three categories exceeded 10% of the 4,485 samples. The workload stayed fixed for this rerun. Hoppers accounted for the largest share, including any plugin listeners triggered by transfers.
 
 The reader marks the workload as distributed when at least 1,000 samples cover four or more named categories at 10% or more each, and no category exceeds 40%. This heuristic flags concentration for review. It does not change the workload, score or TPS thresholds. Hardware, plugins and optimizations can shift these shares. The runner retains `measurement.jfr` in the trial directory. Sampling is restricted to calibration and cannot establish capacity.
 

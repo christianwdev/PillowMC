@@ -4,6 +4,22 @@ import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gunzipSync} from 'node:zlib';
 
+// The control changes only Calcite's outbound pacing. Keep its default run
+// and rotate all three positions so no configuration always goes first.
+export const matchedPacing = {'chunk-send-cap':64,'chunk-send-multiplier':1,'chunk-send-boost':1,'chunk-send-batches':1};
+export function swarmOrder(engines, round, control) {
+  if (!control) return (round%2 ? engines : [...engines].reverse()).map(engine=>({engine}));
+  assert.deepEqual(engines,['calcite','pillow'],'Pacing comparison requires both servers in default order');
+  const runs = [{engine:'calcite'}, {engine:'pillow'}, {engine:'calcite',pacing:matchedPacing}];
+  return [...runs.slice(round-1), ...runs.slice(0,round-1)];
+}
+
+export function inInitialView(spawn,x,z) {
+  const dx = Math.max(0,Math.abs(x-Math.floor(spawn[0]/16))-2);
+  const dz = Math.max(0,Math.abs(z-Math.floor(spawn[2]/16))-2);
+  return dx*dx+dz*dz < 100;
+}
+
 export function destination(spawn,index,step) {
   const angle = index * Math.PI*(3-Math.sqrt(5));
   const dist = 0.21585*step;
@@ -65,14 +81,28 @@ export function reviewSwarm(data) {
   assert.equal(steps,smoke?200:600);
   assert.ok(Number.isInteger(players) && players>=1 && players<=100);
   assert.ok(engines.length && new Set(engines).size===engines.length);
-  assert.equal(trials.length,rounds*engines.length);
+  if (data.comparePacing !== undefined) assert.equal(typeof data.comparePacing,'boolean');
+  assert.equal(trials.length,rounds*(engines.length + (data.comparePacing ? 1 : 0)));
+  assert.deepEqual(Object.keys(data.builds).sort(),[...engines].sort());
   assert.equal(new Set(Object.values(data.builds)).size,engines.length);
   let at=0;
-  for(let round=1;round<=rounds;round++) for(const engine of round%2 ? engines : [...engines].reverse()) {
+  for(let round=1;round<=rounds;round++) for(const {engine,pacing} of swarmOrder(engines,round,data.comparePacing)) {
     assert.ok(['calcite','pillow'].includes(engine));
     assert.match(data.builds[engine],/^[a-f0-9]{64}$/);
     const t=trials[at++];
-    assert.deepEqual([t.engine,t.round],[engine,round]);
+    assert.deepEqual([t.engine,t.round,t.pacing],[engine,round,pacing]);
+    if (data.comparePacing) for (const c of t.clients) {
+      assert.ok(c.initialBatches.length>0 && c.initialBatches.length<=c.batches);
+      let chunks=0, last=0;
+      for (const [count,ms] of c.initialBatches) {
+        assert.ok(Number.isSafeInteger(count) && count>0 && Number.isFinite(ms) && ms>=last);
+        if (engine==='pillow' || pacing) assert.ok(count<=25,'Chunk batch exceeded client request');
+        chunks+=count;
+        last=ms;
+      }
+      assert.equal(chunks,473);
+      assert.equal(last,c.viewMs);
+    }
     assert.deepEqual(t.metrics,scoreSwarm(t,players,steps));
   }
 }
@@ -86,6 +116,6 @@ export function loadSwarm(file) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const data = loadSwarm(process.argv[2]);
-  console.table(data.trials.map(t=>({server:t.engine,round:t.round,
+  console.table(data.trials.map(t=>({server:t.pacing?'calcite-paced':t.engine,round:t.round,
     ...Object.fromEntries(Object.entries(t.metrics).map(([key,v])=>[key,Number(v.toFixed(3))]))})));
 }

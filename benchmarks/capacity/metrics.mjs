@@ -47,6 +47,19 @@ export function sampleMix(samples) {
   return {total,shares,largest,substantial,distributed:total>=1000 && largest<=.4 && substantial>=4};
 }
 
+export function validateFeeders(players, ticks, stations, transferred) {
+  assert.ok(Array.isArray(stations) && stations.length===players/4, 'Missing farm stations');
+  let total=0;
+  for (const bins of stations) {
+    assert.ok(Array.isArray(bins) && bins.length===513, 'Missing hopper counts');
+    for (const items of bins) {
+      assert.ok(Number.isSafeInteger(items) && items>=ticks/10, 'Individual hopper below 80% of nominal');
+      total+=items;
+    }
+  }
+  assert.equal(total,transferred,'Hopper totals disagree');
+}
+
 export function validateWork({players, ticks, warmup, profile, circuits, stack}, work, moves, clients) {
   assert.ok(['mixed','heavy','stress','balanced'].includes(profile));
   validateCircuits([profile], circuits);

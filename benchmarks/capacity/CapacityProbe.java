@@ -204,9 +204,10 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         final Inventory[] bins = new Inventory[balanced ? 512 : 0];
         final Inventory[] feeds = new Inventory[bins.length];
         final int[] initial = new int[bins.length];
+        final int[] transfers = new int[bins.length + 1];
         final Location[] pens = new Location[4];
         final Block[] inputs = new Block[circuits], ends = new Block[circuits];
-        int previous;
+        int previous, previousBarrel;
         boolean stone;
 
         Station(int group) {
@@ -292,11 +293,13 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
 
         int items(boolean finish) {
             int count = Arrays.stream(output.getInventory().getContents()).filter(s -> s != null).mapToInt(ItemStack::getAmount).sum();
+            if (!finish) previousBarrel = count;
+            else transfers[bins.length] = count - previousBarrel;
             for (int i = 0; i < bins.length; i++) {
                 int amount = 0;
                 for (var item : bins[i].getContents()) if (item != null) amount += item.getAmount();
                 if (!finish) initial[i] = amount;
-                else check(amount - initial[i] >= ticks/10, "idle feeder");
+                else transfers[i] = amount - initial[i];
                 count += amount;
             }
             return count;
@@ -399,12 +402,27 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             recording.dump(Path.of("measurement.jfr"));
             recording.close();
         }
+        StringBuilder data = new StringBuilder();
+        for (int i = 0; i < ticks; i++) data.append(durations[i]).append('\t').append(intervals[i]).append('\n');
+        Files.writeString(Path.of("ticks.tsv"), data);
+        Files.writeString(Path.of("moves.txt"), Arrays.toString(moves));
         int transferred = 0;
         for (Station station : stations) {
             int delta = station.items(true) - station.previous;
-            check(delta > 0, "idle hopper");
+            if (!balanced) check(delta > 0, "idle hopper");
             transferred += delta;
             for (Pig pig : station.pigs) check(pig.isValid() && pig.hasAI(), "lost farm mob");
+        }
+        if (balanced) {
+            // Preserve every station even when the tick budget starves a feeder.
+            int[][] counts = Arrays.stream(stations).map(s -> s.transfers).toArray(int[][]::new);
+            Files.writeString(Path.of("feeders.json"), Arrays.deepToString(counts));
+            int slow = 0, min = Integer.MAX_VALUE;
+            for (int[] station : counts) for (int moved : station) {
+                if (moved < ticks / 10) slow++;
+                min = Math.min(min, moved);
+            }
+            check(slow == 0, slow + " slow hoppers, minimum " + min + ", required " + ticks / 10);
         }
         check(Bukkit.getOnlinePlayers().size() == count, "player count");
         for (int i = 0; i < count; i++) {
@@ -412,10 +430,6 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             if (i % 4 == 0) check(players[i].getLocation().getX() > (warmup + ticks) * 0.7, "explorer stopped");
         }
         for (String name : getDescription().getDepend()) check(Bukkit.getPluginManager().isPluginEnabled(name), name);
-        StringBuilder data = new StringBuilder();
-        for (int i = 0; i < ticks; i++) data.append(durations[i]).append('\t').append(intervals[i]).append('\n');
-        Files.writeString(Path.of("ticks.tsv"), data);
-        Files.writeString(Path.of("moves.txt"), Arrays.toString(moves));
         getLogger().info("CAPACITY_OK players=" + count + " ticks=" + ticks + " hits=" + hits + " pulses=" + pulses
                 + " transferred=" + transferred + " queries=" + queries + " edits=" + edits + " logs=" + logs
                 + " generated=" + generated + " bytes=" + bytes

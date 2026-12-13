@@ -8,7 +8,7 @@ import {at, bin, candidate, classpath, dir, hash, prune, read, requireLine, run,
   serverProfile, setup, stock} from '../../scripts/tests/harness.mjs';
 import {connectClient, decode, loopbackPort, varint} from '../../scripts/tests/client.mjs';
 import {flightClock} from '../../scripts/tests/flight.mjs';
-import {capacity, checkShutdown, limits, stackPlugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
+import {capacity, checkShutdown, limits, stackPlugins, summarize, validateCircuits, validateFeeders, validateWork, workload} from './metrics.mjs';
 
 const {values:args} = parseArgs({options:{
   cache:{type:'string', default:at('.tools/cache')}, fetch:{type:'boolean'}, smoke:{type:'boolean'},
@@ -229,6 +229,8 @@ async function measure(trial) {
   const moves = JSON.parse(read(join(cwd,'moves.txt')));
   const traffic = clients.map(c => c.stats);
   validateWork(trial, work, moves, traffic);
+  const feeders = profile === 'balanced' ? JSON.parse(read(join(cwd,'feeders.json'))) : undefined;
+  if (profile === 'balanced') validateFeeders(players,ticks,feeders,work.transferred);
   const rows = read(join(cwd,'ticks.tsv')).trim().split(/\r?\n/).map(r => r.split('\t').map(Number));
   const metrics = summarize(rows, ticks);
   let samples;
@@ -260,12 +262,12 @@ async function measure(trial) {
   prune(cwd, ['libraries','plugins']);
   assert.ok(start && end && start.cores === end.cores);
   const hostCpu = {cores:start.cores, elapsedMs:end.time-start.time, idleMs:end.idle-start.idle};
-  return {...trial, versions, hooks, work, hostCpu, moves, traffic, rows, metrics, samples};
+  return {...trial, versions, hooks, work, hostCpu, moves, traffic, rows, metrics, samples, feeders};
 }
 
 const builds = Object.fromEntries(servers.map(k => [k,hash(jars[k])]));
 assert.equal(new Set(Object.values(builds)).size, servers.length, 'Identical server JARs');
-const report = {schema:1, mode, levels, repeats, profiles, circuits, servers, builds, stack:args.stack, settle,
+const report = {schema:2, mode, levels, repeats, profiles, circuits, servers, builds, stack:args.stack, settle,
   sampled:!!args.sample,
   ...(args.sample ? {classifier:hash(join(folder,'TickSamples.java'))} : {}),
   ...(full ? {fullPins:hash(fullLock), fullProbe:hash(join(folder,'FullWork.java'))} : {}),

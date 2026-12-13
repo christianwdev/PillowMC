@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {capacity, limits, sampleMix, stackPlugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
+import {capacity, limits, sampleMix, stackPlugins, summarize, validateCircuits, validateFeeders, validateWork, workload} from './metrics.mjs';
 
 // Treat a saved result as untrusted input. Recompute the score from every tick and cross-check the matrix.
 export function review(report) {
   const {mode, servers, builds, profiles, levels, repeats, trials} = report;
-  assert.equal(report.schema, 1);
+  assert.ok([1,2].includes(report.schema));
   assert.equal(report.complete, true, 'Incomplete suite');
   const plugins = stackPlugins(report.stack);
   if (report.stack === 'full') {
@@ -58,6 +58,8 @@ export function review(report) {
           }
         }
         validateWork(t,t.work,t.moves,t.traffic);
+        if (report.schema===2 && profile==='balanced') validateFeeders(players,ticks,t.feeders,t.work.transferred);
+        else assert.equal(t.feeders,undefined);
         if (report.sampled) sampleMix(t.samples);
         else assert.equal(t.samples,undefined);
         if (t.hostCpu !== undefined) {
