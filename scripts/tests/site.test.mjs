@@ -87,7 +87,7 @@ const read = name => JSON.parse(readFileSync('benchmarks/results/' + name + '_ry
 test('Generation confirmation checks every window, area order, build and weighted rate', () => {
   const data = read('generation_pair'), original = read('comparison'), compression = read('compression');
   const check = pair => generationPair(pair, original, compression);
-  assert.equal(check(data).many.pillow.sustained, 2372.2);
+  assert.equal(check(data).many.pillow.sustained, 2415.24);
   for (const change of [
     d => d.builds.pillow = d.builds.calcite,
     d => d.seed = '0',
@@ -110,7 +110,7 @@ test('Compression chart checks inputs, rotations, byte counts and excludes warmu
   for (const row of data.samples) row.passes[0].ns = 1;
   assert.deepEqual(compressionSeries(data, packets), series);
   assert.equal(series.bytes.pillow, series.bytes.stock);
-  assert.equal(Math.round(series.rate.native), 6679);
+  assert.equal(Math.round(series.rate.native), 6633);
   for (const change of [
     d => d.samples.pop(),
     d => d.samples[1].rotation++,
@@ -248,6 +248,10 @@ test('Published gameplay tables agree with the raw runs', () => {
       assert.ok(workload.includes('| ' + row.join(' | ') + ' |'), label + ' wire ' + mode);
     }
   }
+  const events = read('events');
+  assert.deepEqual(events.builds, read('mob_contacts').builds);
+  assert.equal(events.samples.length, 8);
+  assert.ok(events.samples.every(s => s.checksum === events.checksum && s.singleNs > 0 && s.multiNs > 0));
 });
 
 const profile = readFileSync('benchmarks/memory/small-linux.args', 'utf8');

@@ -6,10 +6,10 @@ Minecraft 26.3 on an AMD Ryzen 9 9900X with Ubuntu 24.04 and Temurin 25.0.5.1. E
 
 | Logical CPUs available | Server | Packets/s | CPU seconds | Allocated MiB | GC time (ms) |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Spigot | 106,627 | 4.62 | 18,408 | 49 |
-| 1 | PillowMC | **144,077** | 3.36 | 18,312 | 36 |
-| 6 | Spigot | 120,928 | 4.47 | 18,467 | 16 |
-| 6 | PillowMC | **156,109** | 3.46 | 18,313 | 15 |
+| 1 | Spigot | 103,074 | 4.72 | 18,394 | 49 |
+| 1 | PillowMC | **137,486** | 3.51 | 18,313 | 37 |
+| 6 | Spigot | 121,586 | 4.45 | 18,467 | 16 |
+| 6 | PillowMC | **156,938** | 3.44 | 18,340 | 16 |
 
 ## What this measures
 
@@ -51,9 +51,9 @@ Every run compresses identical bytes from **stock** on the same 225 chunks, incl
 
 | Encoder | Packets/s | Thread CPU µs/packet | Heap bytes/packet | Output bytes/packet |
 | --- | ---: | ---: | ---: | ---: |
-| Spigot | 1,924 | 517.5 | 34,129.5 | 5,567.3 |
-| PillowMC default | 1,931 | 515.6 | 64.6 | 5,567.3 |
-| PillowMC with libdeflate 1.19 | 6,679 | 147.1 | 12.7 | 5,596.1 |
+| Spigot | 1,921 | 517.9 | 34,129.5 | 5,577.4 |
+| PillowMC default | 1,929 | 516.2 | 64.6 | 5,577.4 |
+| PillowMC with libdeflate 1.19 | 6,633 | 147.7 | 13.3 | 5,605.5 |
 
 The default change saves an allocation. The throughput difference between the two Java encoders falls within the observed run spread. A separate local Flight Recorder profile of stock attributed about 92% of sampled allocation weight under the compression loop to the input copy. It used another 225-chunk capture. The timed runs above used no profiler.
 
@@ -67,7 +67,7 @@ With a trusted 64-bit [libdeflate](https://github.com/ebiggers/libdeflate) insta
 --enable-native-access=ALL-UNNAMED -Dpillowmc.libdeflate=/usr/lib/x86_64-linux-gnu/libdeflate.so.0 -Dpillowmc.nativePackets=true
 ```
 
-This option trades **0.52% more compressed bytes** for **3.46× the default packet rate** on this capture. Other packets can compress differently. Level 6 uses two 128 KiB native buffers and a compressor per participating event-loop thread, outside the heap allocation counter. Frames below the server threshold stay raw. Compressed inputs outside 1,024–131,072 bytes, outputs that do not fit and unavailable libraries use the JDK path. Short exploratory trials of levels 7 and 8 produced slightly smaller packets but took more CPU time, so we kept level 6 for the opt-in speed setting.
+This option trades **0.50% more compressed bytes** for **3.44× the default packet rate** on this capture. Other packets can compress differently. Level 6 uses two 128 KiB native buffers and a compressor per participating event-loop thread, outside the heap allocation counter. Frames below the server threshold stay raw. Compressed inputs outside 1,024–131,072 bytes, outputs that do not fit and unavailable libraries use the JDK path. Short exploratory trials of levels 7 and 8 produced slightly smaller packets but took more CPU time, so we kept level 6 for the opt-in speed setting.
 
 Use the same fixture and plugin as above. The capture adds a four-byte file length and one-byte packet ID to each packet. The script rejects missing batches, changed input, inconsistent output sizes and native runs that never demonstrate a different stream.
 
@@ -78,4 +78,4 @@ python3 "$repo/benchmarks/packets/measure_compression.py" \
   --plugin bench.jar --fixture fixture --eula assets/eula.txt --work compression
 ```
 
-Both tables used build `477fe165` on the same saved fixture. The two stages have separate timers and cannot be added as throughput figures.
+Both tables used build `445c3814` on the same saved fixture. The two stages have separate timers and cannot be added as throughput figures.

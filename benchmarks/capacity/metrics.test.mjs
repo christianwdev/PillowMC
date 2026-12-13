@@ -68,12 +68,26 @@ test('Shared bot test rejects missing views, movement, broadcasts and client ove
 });
 
 test('All six 100-client walks replay from the recorded endpoints and chat receipts', () => {
-  const report=loadSwarm(new URL('../results/capacity_swarm_100_i5_12600k.json.gz',import.meta.url));
-  assert.deepEqual(report.engines,['calcite','pillow']);
-  assert.equal(report.trials.length,6);
-  assert.ok(report.trials.every(t=>t.metrics.delivered===30000));
-  report.trials.reverse();
-  assert.throws(()=>reviewSwarm(report));
+  for (const name of ['capacity_swarm_100_i5_12600k.json.gz', 'capacity_swarm_100_ryzen_9900x.json.gz']) {
+    const report=loadSwarm(new URL('../results/' + name,import.meta.url));
+    assert.deepEqual(report.engines,['calcite','pillow']);
+    assert.equal(report.trials.length,6);
+    assert.ok(report.trials.every(t=>t.metrics.delivered===30000));
+    report.trials.reverse();
+    assert.throws(()=>reviewSwarm(report));
+  }
+});
+
+test('The Ryzen 9 9900X 41-plugin calibrated Stock vs PillowMC profile replays cleanly', () => {
+  const file = new URL('../results/capacity_full_balanced_profile_ryzen_9900x.json', import.meta.url);
+  const report = JSON.parse(readFileSync(file,'utf8'));
+  assert.deepEqual(review(report),{});
+  assert.equal(report.trials.length,2);
+  for (const trial of report.trials) {
+    const mix = sampleMix(trial.samples);
+    assert.equal(mix.distributed,true);
+    assert.ok(mix.substantial>=4);
+  }
 });
 
 test('An early world save cannot substitute for shutdown or cause a false rejection', () => {

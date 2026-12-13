@@ -10,10 +10,19 @@ We ran [Calcite 26.4 nightly c769615](https://github.com/ellipog/calcite/release
 
 Medians of three fresh starts per engine, with the order reversed in round two. View and chat percentiles are computed within each run before taking the median. Lower latency is better.
 
-| 100 clients | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
+| 100 clients (i5-12600K Windows, `6b93351`) | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
 | --- | ---: | ---: | ---: | ---: |
 | Calcite | 19.99 | 552 ms | 574 ms | 15.67 ms |
 | PillowMC | 20.00 | 1,115 ms | 1,965 ms | 32.31 ms |
+
+We also ran the identical 100-client swarm on the dedicated Linux **AMD Ryzen 9 9900X** comparing the same [Calcite 26.4 nightly c769615](https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-13) Linux binary against the merged M1–M21 PillowMC build `f3682b3` ([compressed raw observations](../results/capacity_swarm_100_ryzen_9900x.json.gz)):
+
+| 100 clients (Ryzen 9 9900X Linux, `f3682b3`) | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Calcite | 20.00 | 554 ms | 563 ms | 26.70 ms |
+| PillowMC | 20.00 | 1,101 ms | 1,342 ms | 41.79 ms |
+
+Per-client receipts show PillowMC clients #10–#99 complete their initial 473-chunk view at 1,085 ms flat (Vanilla's 1-batch-per-tick cadence at 25 chunks/tick: 20 ticks plus handshake, ~31 total batches/client), while Calcite sends ~144 batches/client across the same run. PillowMC's p95 tail (1,342 ms) comes from the first 10 joining clients waiting on cold flat-world chunk generation and packet-encoder JIT.
 
 The [shared driver](swarm.mjs) adapts [Calcite's bot scenario](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/bench/README.md#bot-benchmark). Both engines start fresh flat worlds with the same seed, four terrain layers, peaceful difficulty, view and simulation distances of ten and a compression threshold of 256 bytes. The driver requests a new connection every 50 ms and acknowledges batches at 25 chunks per tick. Actual time to initiate the last connection ranged from 5.24 to 5.57 seconds. Initial view latency runs from starting a connection until the end of the batch containing the 473rd unique chunk.
 
@@ -88,6 +97,21 @@ The [40-player profile](../results/capacity_full_balanced_profile_i5_12600k.json
 | Scheduler, direct plugin calls, scans and other | 350 | 7.0% |
 
 The reader marks the workload as distributed when at least 1,000 samples cover four or more named categories at 10% or more each, and no category exceeds 40%. This heuristic flags concentration for review. It does not change the workload, score or TPS thresholds. Hardware, plugins and optimizations can shift these shares. The runner retains `measurement.jfr` in the trial directory. Sampling is restricted to calibration and cannot establish capacity.
+
+We also ran a calibrated, JFR-sampled head-to-head comparison of Stock Spigot 26.3 vs. PillowMC M1–M21 `f3682b3` on the dedicated **Ryzen 9 9900X** Linux host ([raw observations](../results/capacity_full_balanced_profile_ryzen_9900x.json); calibration only, 300 measured ticks after 300 warmup ticks, 192,380 verified hopper transfers, 1,280 AI pigs, 1,536,000 WorldEdit edits):
+
+| Metric (40 players, 41 plugins, JFR calibrated) | Stock Spigot 26.3 | PillowMC M1–M21 | Delta |
+| --- | ---: | ---: | ---: |
+| TPS | 7.90 | 9.25 | +17.1% |
+| Tick p95 | 134.18 ms | 115.62 ms | −13.8% |
+| Server-thread CPU (300 ticks) | 22.72 s | 17.65 s | −22.3% |
+| Total process CPU (300 ticks) | 100.38 s | 69.40 s | −30.9% |
+| Server-thread allocation (300 ticks) | 37.45 GiB | 25.76 GiB | −31.2% |
+| JFR samples: Entities | 828 | 456 | −44.9% |
+| JFR samples: Chunks and networking | 1,292 | 810 | −37.3% |
+| JFR samples: WorldEdit and audit | 434 | 338 | −22.1% |
+| JFR samples: Redstone | 819 | 757 | −7.6% |
+| JFR samples: Hoppers | 1,422 | 1,409 | −0.9% |
 
 ## Full server with 41 plugins
 

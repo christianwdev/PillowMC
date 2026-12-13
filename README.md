@@ -63,16 +63,17 @@ We ran these workloads on a dedicated **AMD Ryzen 9 9900X** with 12 cores, 24 ha
 
 Rates are **saved chunks per second** on Minecraft 26.3 with the same seed and no players. The first area follows spawn warmup. Sustained rates combine the next three areas. Timing includes the save flush, and the verifier checked target chunks on disk before shutdown.
 
-PillowMC used optional native compression. Worker counts and square boundaries differed by server. See the [test configuration](benchmarks/README.md), [per-area results](benchmarks/results/comparison_ryzen_9900x.json) and [separate two-server comparison](benchmarks/README.md#two-server-follow-up) (where the merged M1–M8 build reached **246.31 c/s** sustained on 1 CPU vs. Calcite’s `225.86 c/s` and **2,372.20 c/s** sustained on 24 CPUs vs. Calcite’s `2,321.06 c/s`).
+PillowMC used optional native compression. Worker counts and square boundaries differed by server. See the [test configuration](benchmarks/README.md), [per-area results](benchmarks/results/comparison_ryzen_9900x.json) and [separate two-server comparison](benchmarks/README.md#two-server-follow-up) (where the merged M1–M21 build reached **2,415.24 c/s** sustained on 24 CPUs vs. Calcite’s `2,340.46 c/s` at `6.94` vs. `7.42 ms/chunk` CPU, and **225.56 c/s** sustained on 1 CPU vs. Calcite’s `226.69 c/s`).
 
 ### Gameplay, networking and memory
 
 | Workload | PillowMC | Stock Spigot |
 | --- | ---: | ---: |
-| [Player tracking](benchmarks/tracking/README.md#forty-eight-connected-clients) · 48 clients and 1,024 armor stands | 5.26 ms/tick | 9.04 ms/tick |
-| [Active mobs](benchmarks/tracking/README.md#active-mobs) · 640 pigs | 3.64 ms/tick | 4.54 ms/tick |
-| [Redstone](benchmarks/tracking/README.md#redstone-and-plugin-events) · 12-block wire with event listeners | 434.57 µs/pulse | 467.70 µs/pulse |
-| [Chunk packets](benchmarks/packets/README.md) · encoding on one CPU | 144,077 packets/s | 106,627 packets/s |
+| [Player tracking](benchmarks/tracking/README.md#forty-eight-connected-clients) · 48 clients and 1,024 armor stands | 5.20 ms/tick | 9.24 ms/tick |
+| [Active mobs](benchmarks/tracking/README.md#active-mobs) · 640 pigs | 2.61 ms/tick | 4.58 ms/tick |
+| [Redstone](benchmarks/tracking/README.md#redstone-and-plugin-events) · 12-block wire with event listeners | 419.66 µs/pulse | 496.36 µs/pulse |
+| [Plugin event dispatch](benchmarks/tracking/README.md#plugin-event-dispatch) · 8 listeners (`callEvent`) | 30.58 ns/call | 52.29 ns/call |
+| [Chunk packets](benchmarks/packets/README.md) · encoding on one CPU | 137,486 packets/s | 103,074 packets/s |
 | [Process memory](benchmarks/memory/README.md#standard-process-memory-in-mib) · standard launch | 1,007.79 MiB | 1,098.38 MiB |
 | [Process memory](benchmarks/memory/README.md#small-linux-servers) · two CPUs, 512 MiB heap limit | 473.30 MiB | 541.82 MiB |
 | [Live Java heap](benchmarks/memory/README.md#live-java-heap-with-1024-target-chunks) · after collection | 161.10 MiB | 223.94 MiB |

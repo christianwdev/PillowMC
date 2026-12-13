@@ -107,7 +107,7 @@ async function pregen(cwd, adaptive = false) {
   requireLine(output, /Cancelled pregen job/);
   assert.match(output, /Cancelled pregen job\.[\s\S]*No active pregen job\.[\s\S]*Pregen world started: 49 chunks/);
   requireLine(output, /Pregen world done: 49 chunks/);
-  if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk saves/);
+  if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk (?:I\/O|saves)/);
   await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds);
   return bounds;
 }
@@ -180,6 +180,18 @@ export function integration(add) {
   });
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
   add('server', 'PaperApi', cwd => plugin(cwd, 'PaperApi', /PAPER_API_OK /));
+  add('parity', 'EventDispatch', async cwd => {
+    const checksums = [];
+    for (const [side, jar] of [['stock',stock],['pillow',candidate]]) {
+      const work = dir(join(cwd, side));
+      await installPlugin(work, 'EventDispatch');
+      const output = await server(work, {jar, flat:true, flags:['-Dprobe.singleCalls=50000','-Dprobe.multiCalls=20000']});
+      const marker = /EVENTS_OK singleCalls=50000 singleNs=\d+ singleBytes=\d+ multiCalls=20000 multiNs=\d+ multiBytes=\d+ checksum=([0-9a-f]+)/;
+      requireLine(output, marker);
+      checksums.push(output.match(marker)[1]);
+    }
+    assert.equal(checksums[1], checksums[0], 'EventDispatch checksum differs from stock');
+  });
   add('parity', 'StockActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /, stock));
   add('parity', 'ChunkWrappers', async cwd => {
     const marker = /WRAPPERS_OK both modes and independent biomes/;

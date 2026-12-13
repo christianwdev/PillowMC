@@ -25,16 +25,16 @@ PillowMC uses JDK compression by default. This test explicitly enables [native c
 
 ### Two-server follow-up
 
-We reran [PillowMC d697a3b](https://github.com/christianwdev/PillowMC/commit/d697a3b) with native Anvil compression and the same Calcite binary. The [32 verified areas](results/generation_pair_ryzen_9900x.json) form a separate comparison. Each server had the machine to itself. The single-CPU scheduling differs from the four-server test. Changes between the two experiments cannot be attributed to a specific patch.
+We reran [PillowMC f3682b3](https://github.com/christianwdev/PillowMC/commit/f3682b3) with native Anvil compression and the same Calcite binary. The [32 verified areas](results/generation_pair_ryzen_9900x.json) form a separate comparison. Each server had the machine to itself. The single-CPU scheduling differs from the four-server test. Changes between the two experiments cannot be attributed to a specific patch.
 
 | Logical CPUs | Server | First chunks/s | Sustained chunks/s | All chunks/s | Sustained CPU ms/chunk |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | PillowMC | 202.36 | 246.31 | 233.62 | 4.00 |
-| 1 | Calcite | 226.98 | 225.86 | 226.14 | 4.38 |
-| 24 | PillowMC | 2,074.55 | 2,372.20 | 2,290.06 | 6.43 |
-| 24 | Calcite | 2,295.96 | 2,321.06 | 2,314.74 | 7.43 |
+| 1 | PillowMC | 180.31 | 225.56 | 212.24 | 4.37 |
+| 1 | Calcite | 227.16 | 226.69 | 226.81 | 4.37 |
+| 24 | PillowMC | 1,948.48 | 2,415.24 | 2,278.77 | 6.94 |
+| 24 | Calcite | 2,314.12 | 2,340.46 | 2,333.82 | 7.42 |
 
-On one CPU, PillowMC led by 9.1% in sustained throughput and 3.3% across all areas. On 24 CPUs, PillowMC led by 2.2% in sustained throughput while Calcite led by 1.1% across all areas due to the first area. PillowMC used less CPU time per sustained chunk on both one CPU (4.00 vs 4.38 ms) and 24 CPUs (6.43 vs 7.43 ms). The Java compiler accounted for 6.27% of PillowMC's sustained CPU time on one CPU and 1.80% on 24. All reported rates include compilation during the measured interval.
+On 24 CPUs, PillowMC led by 3.2% in sustained throughput and used 6.5% less CPU time per sustained chunk (6.94 vs 7.42 ms), while Calcite led by 2.4% across all areas due to the first area. On one CPU, sustained throughput was within 0.5% (225.56 vs 226.69 c/s, both 4.37 ms/chunk), with Calcite leading in the first area and overall. The Java compiler accounted for 6.64% of PillowMC's sustained CPU time on one CPU and 1.71% on 24. All reported rates include compilation during the measured interval.
 
 To reproduce, use the procedure below with only PillowMC and Calcite. Run 24 CPUs first, then one. For each allowance, run PillowMC then Calcite forward, followed by Calcite then PillowMC in reverse. Use CPU 3 for both forward single-CPU runs and CPU 9 for both reverse runs. Keep the same seed, warmup, heaps, radii, worker counts and pre-shutdown verification. Both servers generated eight measured areas per CPU setting.
 

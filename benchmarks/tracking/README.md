@@ -8,10 +8,10 @@ Minecraft 26.3 on the dedicated Ryzen 9 9900X running Ubuntu 24.04.2 and Temurin
 
 | Server | Median tick | P95 tick | Tracking pass | 12 plugin queries | Tracking allocation | Query allocation |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| PillowMC | 2.39 ms | 3.61 ms | 495.61 µs | 111.96 µs | 312 B | 26,976 B |
-| Stock Spigot | 3.45 ms | 4.89 ms | 1,144.89 µs | 74.06 µs | 4,920,696 B | 108,576 B |
+| PillowMC | 3.10 ms | 3.63 ms | 440.52 µs | 117.06 µs | 312 B | 25,920 B |
+| Stock Spigot | 4.73 ms | 5.29 ms | 1,341.90 µs | 83.08 µs | 4,920,696 B | 107,232 B |
 
-PillowMC spent 56.7% less time in tracking. The query loop took 51.2% longer and allocated 75.2% fewer bytes. Median tick time fell 30.7% for this workload. These figures do not establish a player limit or predict latency with gameplay, active mobs, long-distance network links or terrain generation.
+PillowMC spent 67.2% less time in tracking. The query loop took 40.9% longer and allocated 75.8% fewer bytes. Median tick time fell 34.6% for this workload. These figures do not establish a player limit or predict latency with gameplay, active mobs, long-distance network links or terrain generation.
 
 ## Forty-eight connected clients
 
@@ -19,10 +19,10 @@ PillowMC spent 56.7% less time in tracking. The query loop took 51.2% longer and
 
 | Server | Median tick | P95 tick | Tracking pass | 48 plugin queries | Tracking allocation | Query allocation |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| PillowMC | 5.26 ms | 6.46 ms | 1,481.81 µs | 287.64 µs | 2,487 B | 114,891 B |
-| Stock Spigot | 9.04 ms | 11.69 ms | 4,231.24 µs | 317.98 µs | 21,037,464 B | 599,808 B |
+| PillowMC | 5.20 ms | 6.65 ms | 1,312.79 µs | 308.95 µs | 2,712 B | 110,592 B |
+| Stock Spigot | 9.24 ms | 11.86 ms | 4,508.28 µs | 317.12 µs | 21,037,464 B | 595,200 B |
 
-Median tick time was 41.8% lower and P95 was 44.8% lower. The tracking pass took 65.0% less time and the query loop took 9.5% less. Each server matched 2,457,600 entities per run across the measured queries. The smaller initial viewer sets grow as clients arrive. Entities with passengers still check nested tracking ranges.
+Median tick time was 43.7% lower and P95 was 43.9% lower. The tracking pass took 70.9% less time and the query loop took 2.6% less. Each server matched 2,457,600 entities per run across the measured queries. The smaller initial viewer sets grow as clients arrive. Entities with passengers still check nested tracking ranges.
 
 ## Workload
 
@@ -37,10 +37,10 @@ Median tick time was 41.8% lower and P95 was 44.8% lower. The tracking pass took
 
 | Server | Median tick | P95 tick | Server-thread allocation per tick |
 | --- | ---: | ---: | ---: |
-| PillowMC | 3.64 ms | 4.52 ms | 0.70 MiB |
-| Stock Spigot | 4.54 ms | 6.11 ms | 3.58 MiB |
+| PillowMC | 2.61 ms | 3.67 ms | 0.37 MiB |
+| Stock Spigot | 4.58 ms | 6.43 ms | 3.60 MiB |
 
-With 640 active pigs, PillowMC reduced median tick time by 19.9%, P95 by 26.1% and server-thread allocation by 80.6% compared with stock Spigot. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
+With 640 active pigs, PillowMC reduced median tick time by 43.1%, P95 by 43.0% and server-thread allocation by 89.8% compared with stock Spigot. These percentages use unrounded values. The active mob workload ran separately from the connected clients, on the same host with the same Java version, heap flags and CPU affinity. It used the builds identified in its own result file.
 
 * Each fresh flat world had 36 force-loaded chunks and no clients. Both servers used Spigot’s `animals: 0` activation range to keep animals active without nearby players. We spawned 640 pigs in the same grid with normal AI and an extra counting goal that claims no controls. Movement and collisions can vary between starts.
 * After 120 warmup ticks, the test plugin called `setRemainingAir` on each pig once per tick for 100 ticks. It alternated between cancelling the event and replacing the amount. The probe checked the resulting value, all 64,000 callbacks, and exactly 100 counting-goal ticks for each of the 640 valid pigs.
@@ -57,18 +57,29 @@ In a separate small-heap stress test, a client flying at 20× speed with a view 
 
 | Listeners | Server | Time per pulse | Allocated per pulse |
 | --- | --- | ---: | ---: |
-| Off | PillowMC | 308.91 µs | 124.69 KiB |
-| Off | Stock Spigot | 387.26 µs | 568.40 KiB |
-| On | PillowMC | 434.57 µs | 379.25 KiB |
-| On | Stock Spigot | 467.70 µs | 568.40 KiB |
+| Off | PillowMC | 311.80 µs | 140.52 KiB |
+| Off | Stock Spigot | 406.09 µs | 568.37 KiB |
+| On | PillowMC | 419.66 µs | 393.35 KiB |
+| On | Stock Spigot | 496.36 µs | 568.38 KiB |
 
-With listeners off, PillowMC used 20.2% less time and allocated 78.1% fewer bytes per pulse. With listeners on, the differences were 7.1% and 33.3% respectively. The small timing difference with listeners is specific to four starts and this circuit. Both servers handle the same event trace. We use unrounded measurements for percentages.
+With listeners off, PillowMC used 23.2% less time and allocated 75.3% fewer bytes per pulse. With listeners on, the differences were 15.5% and 30.8% respectively. Both servers handle the same event trace. We use unrounded measurements for percentages.
 
 The plugin places 12 wire blocks across a chunk boundary, from X = −8 to X = 3. Each pulse places a redstone block at X = −9, checks that the far end reaches power 4, removes the power source and checks that the output returns to zero. The loop runs synchronously on the main thread. It includes the two output checks per pulse and excludes unrelated tick work, startup and world setup.
 
 Each trial starts a fresh JVM with six logical CPUs, the same heap settings as the player tests and a flat world with no clients. We run 512 warmup pulses and 2,048 measured pulses. We alternate both the starting server and the starting listener mode across four rounds. The table gives the median of four per-run means per server and mode. One microsecond is 0.001 milliseconds. Allocation measures bytes allocated on the server thread, including temporary objects.
 
 With listeners on, each timed run must deliver 6,369,280 physics events and 147,456 redstone events. The probe records block coordinates, changed materials and power transitions. With listeners off, the same plugin drives and verifies the circuit with no registered physics or redstone handlers. The comparison rejects different callback counts or trace hashes. Separate checks cover event cancellation, priority, registration changes within an update, thread checks and collision rules. This synthetic circuit measures synchronous wire propagation. It cannot predict whole-server tick time or the cost of arbitrary plugin code.
+
+## Plugin event dispatch
+
+[All eight runs and build hashes](../results/events_ryzen_9900x.json) · [Test plugin](../../scripts/tools/VerifyEventDispatch.java) · [Runner](events.mjs)
+
+We measured `PluginManager.callEvent()` through real `PluginClassLoader`-loaded listener classes on the same Ryzen 9 9900X host across four alternating starts per server. The single-listener test runs 2,000,000 calls on a cancellable event; the multi-listener test runs 500,000 calls across eight distinct listener classes spanning all six priorities and `ignoreCancelled` combinations, verifying identical final checksums (`c97dee11`).
+
+| Workload | PillowMC | Stock Spigot | Speedup |
+| --- | ---: | ---: | ---: |
+| Single listener (2,000,000 calls) | 5.43 ns/call (10.87 ms) | 8.21 ns/call (16.42 ms) | 1.51× |
+| Eight distinct listeners (500,000 calls) | 30.58 ns/call (15.29 ms) | 52.29 ns/call (26.15 ms) | 1.71× |
 
 ## With real plugins
 
