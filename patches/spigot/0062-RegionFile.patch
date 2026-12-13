@@ -813,7 +813,7 @@ index 8ea795818..4aabee815 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +882,773 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +882,775 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -1034,28 +1034,30 @@ index 8ea795818..4aabee815 100644
 +            Deflater def = this.deflater;
 +            if (def == null) {
 +                this.deflater = def = new Deflater(LEVEL);
-+            } else {
++            }
++            try {
++                def.setInput(rawBuf, 0, rawLen);
++                def.finish();
++
++                byte[] buf = this.outBuf;
++                int total = 5;
++                while (!def.finished()) {
++                    if (total == buf.length) {
++                        buf = Arrays.copyOf(buf, buf.length << 1);
++                    }
++                    int n = def.deflate(buf, total, buf.length - total);
++                    if (n == 0 && !def.finished()) {
++                        throw new IOException("Incomplete chunk compression");
++                    }
++                    total += n;
++                }
++                if (buf.length <= MAX_RETAINED_SCRATCH) {
++                    this.outBuf = buf;
++                }
++                return Arrays.copyOf(buf, total);
++            } finally {
 +                def.reset();
 +            }
-+            def.setInput(rawBuf, 0, rawLen);
-+            def.finish();
-+
-+            byte[] buf = this.outBuf;
-+            int total = 5;
-+            while (!def.finished()) {
-+                if (total == buf.length) {
-+                    buf = Arrays.copyOf(buf, buf.length << 1);
-+                }
-+                int n = def.deflate(buf, total, buf.length - total);
-+                if (n == 0 && !def.finished()) {
-+                    throw new IOException("Incomplete chunk compression");
-+                }
-+                total += n;
-+            }
-+            if (buf.length <= MAX_RETAINED_SCRATCH) {
-+                this.outBuf = buf;
-+            }
-+            return Arrays.copyOf(buf, total);
 +        }
 +    }
 +
