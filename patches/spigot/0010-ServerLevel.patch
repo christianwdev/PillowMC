@@ -1,17 +1,19 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
-index 1575ea979..2d5761ed6 100644
+index 1575ea979..3d3b6e545 100644
 --- a/src/main/java/net/minecraft/server/level/ServerLevel.java
 +++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
-@@ -232,6 +232,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -232,6 +232,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private EnvironmentAttributeSystem environmentAttributes;
      public final PersistentEntitySectionManager<Entity> entityManager;
      private final GameEventDispatcher gameEventDispatcher;
 +    // PillowMC: exact atomic count of registered GameEventListeners in this dimension (enables O(1) GameEventDispatcher short-circuit)
 +    public final java.util.concurrent.atomic.AtomicInteger pillowActiveGameEventListeners = new java.util.concurrent.atomic.AtomicInteger();
++    // PillowMC: cache WorldBorder after initial applyInitialSettings() to avoid SavedDataStorage.computeIfAbsent on every collision/block check
++    private @Nullable WorldBorder cachedWorldBorder;
      public boolean noSave;
      private final SleepStatus sleepStatus;
      private int emptyTime;
-@@ -618,9 +620,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -618,9 +622,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          profilerfiller.push("iceandsnow");
  
@@ -40,11 +42,11 @@ index 1575ea979..2d5761ed6 100644
 +                        continue;
 +                    }
 +                }
-+                this.tickPrecipitation(new BlockPos(j + lx, 0, k + lz));
++                this.tickPrecipitation(chunk, j + lx, k + lz);
              }
          }
  
-@@ -634,24 +658,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -634,24 +660,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  if (levelchunksection.isRandomlyTicking()) {
                      int j1 = chunk.getSectionYFromSectionIndex(i1);
                      int k1 = SectionPos.sectionToBlockCoord(j1);
@@ -93,7 +95,26 @@ index 1575ea979..2d5761ed6 100644
                      }
                  }
              }
-@@ -1298,6 +1331,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -701,7 +736,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @VisibleForTesting
+     public void tickPrecipitation(BlockPos pos) {
+-        BlockPos blockpos1 = this.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos);
++        this.tickPrecipitationAt(this.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos));
++    }
++
++    private void tickPrecipitation(LevelChunk chunk, int bx, int bz) {
++        int hy = (bx >= -30000000 && bz >= -30000000 && bx < 30000000 && bz < 30000000)
++                ? chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, bx & 15, bz & 15) + 1
++                : this.getSeaLevel() + 1;
++        this.tickPrecipitationAt(new BlockPos(bx, hy, bz));
++    }
++
++    private void tickPrecipitationAt(BlockPos blockpos1) {
+         BlockPos blockpos2 = blockpos1.below();
+         Biome biome = (Biome) this.getBiome(blockpos1).value();
+ 
+@@ -1298,6 +1343,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
          // Spigot End
          levelChunk.clearAllBlockEntities();
@@ -101,3 +122,18 @@ index 1575ea979..2d5761ed6 100644
          levelChunk.unregisterTickContainerFromLevel(this);
          this.debugSynchronizers.dropChunk(levelChunk.getPos());
      }
+@@ -1773,9 +1819,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public WorldBorder getWorldBorder() {
++        WorldBorder cached = this.cachedWorldBorder;
++        if (cached != null) {
++            return cached;
++        }
+         WorldBorder worldborder = (WorldBorder) this.getDataStorage().computeIfAbsent(WorldBorder.TYPE);
+ 
+         worldborder.applyInitialSettings(this.levelData.getGameTime());
++        this.cachedWorldBorder = worldborder;
+         return worldborder;
+     }
+ 
