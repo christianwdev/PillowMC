@@ -1,8 +1,27 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..6fbb94689 100644
+index 29f5faf05..0421f641a 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-@@ -187,13 +187,41 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -87,9 +87,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         Aquifer.FluidStatus aquifer_fluidstatus1 = new Aquifer.FluidStatus(i, settings.defaultFluid());
+         Aquifer.FluidStatus aquifer_fluidstatus2 = new Aquifer.FluidStatus(DimensionType.MIN_Y * 2, Blocks.AIR.defaultBlockState());
+ 
+-        return (j, k, l) -> {
+-            return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? aquifer_fluidstatus2 : (k < Math.min(-54, i) ? aquifer_fluidstatus : aquifer_fluidstatus1);
+-        };
++        return new LayeredFluidPicker(Math.min(-54, i), aquifer_fluidstatus, aquifer_fluidstatus1, aquifer_fluidstatus2);
++    }
++
++    record LayeredFluidPicker(int lavaBoundary, Aquifer.FluidStatus lava, Aquifer.FluidStatus fluid,
++                              Aquifer.FluidStatus air) implements Aquifer.FluidPicker {
++        @Override
++        public Aquifer.FluidStatus computeFluid(int x, int y, int z) {
++            return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? air : (y < lavaBoundary ? lava : fluid);
++        }
+     }
+ 
+     @Override
+@@ -187,13 +193,41 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
  
              try (NoiseChunk noisechunk = new NoiseChunk(randomState, (Beardifier) null, this.settings.value(), (Aquifer.FluidPicker) this.globalFluidPicker.get(), Blender.empty(), densityvolume)) {
                  Aquifer aquifer = noisechunk.aquifer();
@@ -27,7 +46,11 @@ index 29f5faf05..6fbb94689 100644
 +                        sampleVol = new DensityVolume(1, subSizeY, 1, blockX, densityvolume.minBlockY(), blockZ, 1, 1, 1);
 +                    }
 +                }
-+
+ 
+-                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(noisechunk.volume())) {
+-                    for (int k = densityvolume.sizeY() - 1; k >= 0; --k) {
+-                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(0, k, 0));
+-                        int l = densityvolume.blockY(k);
 +                if (topSkippedStart < densityvolume.sizeY()) {
 +                    for (int k = densityvolume.sizeY() - 1; k >= topSkippedStart; --k) {
 +                        if (ablockstate != null) {
@@ -38,11 +61,7 @@ index 29f5faf05..6fbb94689 100644
 +                        }
 +                    }
 +                }
- 
--                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(noisechunk.volume())) {
--                    for (int k = densityvolume.sizeY() - 1; k >= 0; --k) {
--                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(0, k, 0));
--                        int l = densityvolume.blockY(k);
++
 +                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(sampleVol)) {
 +                    for (int k = topSkippedStart - 1; k >= 0; --k) {
 +                        float f = scopeddensitybuffer.get(sampleVol.indexUnchecked(0, k, 0));
@@ -50,7 +69,7 @@ index 29f5faf05..6fbb94689 100644
                          BlockState blockstate1 = aquifer.computeSubstance(blockX, l, blockZ, (double) f);
                          BlockState blockstate2 = blockstate1 == null ? blockstate : blockstate1;
  
-@@ -222,55 +250,99 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -222,55 +256,99 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          }
      }
  
@@ -92,14 +111,6 @@ index 29f5faf05..6fbb94689 100644
 +            int minMaskY = worldgenerationcontext.getMinGenY() + 1;
              int k = worldgenerationcontext.getMinGenY() + worldgenerationcontext.getGenDepth() - 1 - j;
 -            CarvingMask carvingmask = new CarvingMask(worldgenerationcontext.getMinGenY() + 1, k);
--
--            for (int l = -8; l <= 8; ++l) {
--                for (int i1 = -8; i1 <= 8; ++i1) {
--                    ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
--                    BiomeGenerationSettings biomegenerationsettings;
--
--                    if (carverBiomeRegion != null) {
--                        ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
 +            CarvingMask carvingmask = CARVING_MASK_SCRATCH.get();
 +            carvingmask.reset(minMaskY, k);
 +
@@ -119,20 +130,28 @@ index 29f5faf05..6fbb94689 100644
 +                            biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 +                        }
  
+-            for (int l = -8; l <= 8; ++l) {
+-                for (int i1 = -8; i1 <= 8; ++i1) {
+-                    ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
+-                    BiomeGenerationSettings biomegenerationsettings;
++                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
++                        int j1 = 0;
+ 
+-                    if (carverBiomeRegion != null) {
+-                        ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
++                        for (Holder<WorldCarver> holder : iterable) {
++                            WorldCarver worldcarver = holder.value();
+ 
 -                        biomegenerationsettings = chunkaccess1.carverBiome(() -> {
 -                            return this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 -                        });
 -                    } else {
 -                        biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 -                    }
-+                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
-+                        int j1 = 0;
- 
+-
 -                    Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
 -                    int j1 = 0;
-+                        for (Holder<WorldCarver> holder : iterable) {
-+                            WorldCarver worldcarver = holder.value();
- 
+-
 -                    for (Holder<WorldCarver> holder : iterable) {
 -                        WorldCarver worldcarver = holder.value();
 +                            // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
@@ -182,7 +201,7 @@ index 29f5faf05..6fbb94689 100644
              }
  
          }
-@@ -281,18 +353,59 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -281,18 +359,59 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
          Aquifer aquifer = noiseChunk.aquifer();
@@ -245,7 +264,7 @@ index 29f5faf05..6fbb94689 100644
                          if (blockstate.is(Blocks.GRASS_BLOCK) || blockstate.is(Blocks.MYCELIUM)) {
                              flag = true;
                          }
-@@ -300,13 +413,14 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -300,13 +419,14 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                          BlockState blockstate1 = aquifer.computeSubstance(i1, k1, j1, 0.0D);
  
                          if (blockstate1 != null) {
@@ -261,7 +280,7 @@ index 29f5faf05..6fbb94689 100644
                                  if (chunk.getBlockState(blockpos_mutableblockpos1).is(Blocks.DIRT)) {
                                      randomState.surfaceSystem().topMaterial(materialRule, randomState, context, biomeGetter, chunk, noiseChunk.cachingSamplers(), blockpos_mutableblockpos1, !blockstate1.getFluidState().isEmpty()).ifPresent((blockstate2) -> {
                                          chunk.setBlockState(blockpos_mutableblockpos1, blockstate2);
-@@ -404,23 +518,208 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -404,23 +524,208 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer aquifer = noiseChunk.aquifer();
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          DensityVolume densityvolume = noiseChunk.volume();
@@ -380,9 +399,7 @@ index 29f5faf05..6fbb94689 100644
 +                            continue;
 +                        }
 +                    }
- 
--        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
++
 +                    for (int i = 0; i < 16; ++i) {
 +                        int j = minBlockZ + i;
 +                        int rowBase = i << 4;
@@ -454,7 +471,9 @@ index 29f5faf05..6fbb94689 100644
 +                }
 +                return;
 +            }
-+
+ 
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
 +            // Fallback path for debug modes or non-standard volumes
 +            for (int i = 0; i < sizeZ; ++i) {
                  int j = densityvolume.blockZ(i);
@@ -477,7 +496,7 @@ index 29f5faf05..6fbb94689 100644
                          }
  
                          blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
-@@ -437,7 +736,313 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -437,7 +742,313 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                  }
              }
          }

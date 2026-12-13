@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-index 803f9a1a2..4c017ba16 100644
+index 803f9a1a2..3b39fb01f 100644
 --- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 +++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 @@ -69,8 +69,59 @@ public class ServerChunkCache extends ChunkSource {
@@ -240,7 +240,7 @@ index 803f9a1a2..4c017ba16 100644
      }
  
      public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFuture(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
-@@ -241,6 +381,238 @@ public class ServerChunkCache extends ChunkSource {
+@@ -241,6 +381,240 @@ public class ServerChunkCache extends ChunkSource {
          return completablefuture;
      }
  
@@ -343,8 +343,10 @@ index 803f9a1a2..4c017ba16 100644
 +            var joined = this.joinExistingAsyncLoadMainThread(existing, urgent);
 +            // A generating caller must still load if the shared existence probe misses.
 +            if (gen && existing.checkingExistence) {
-+                return joined.thenComposeAsync(chunk -> chunk != null ? CompletableFuture.completedFuture(chunk)
-+                        : this.getChunkAtAsyncMainThread(x, z, true, urgent), this.mainThreadProcessor);
++                // Probe callbacks and close both complete on the owner thread. A closed
++                // world's executor may never process another queued continuation.
++                return joined.thenCompose(chunk -> chunk != null ? CompletableFuture.completedFuture(chunk)
++                        : this.getChunkAtAsyncMainThread(x, z, true, urgent));
 +            }
 +            return joined;
 +        }
@@ -479,7 +481,7 @@ index 803f9a1a2..4c017ba16 100644
      private CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
          ChunkPos chunkpos = new ChunkPos(x, z);
          long k = chunkpos.pack();
-@@ -337,6 +709,22 @@ public class ServerChunkCache extends ChunkSource {
+@@ -337,6 +711,22 @@ public class ServerChunkCache extends ChunkSource {
      }
  
      public void close(boolean save) throws IOException {
@@ -502,7 +504,7 @@ index 803f9a1a2..4c017ba16 100644
          if (save) {
              this.save(true);
          }
-@@ -484,6 +872,16 @@ public class ServerChunkCache extends ChunkSource {
+@@ -484,6 +874,16 @@ public class ServerChunkCache extends ChunkSource {
      }
  
      private void getFullChunk(long chunkKey, Consumer<LevelChunk> output) {
@@ -519,7 +521,7 @@ index 803f9a1a2..4c017ba16 100644
          ChunkHolder chunkholder = this.getVisibleChunkIfPresent(chunkKey);
  
          if (chunkholder != null) {
-@@ -697,6 +1095,23 @@ public class ServerChunkCache extends ChunkSource {
+@@ -697,6 +1097,23 @@ public class ServerChunkCache extends ChunkSource {
              super.doRunTask(task);
          }
  

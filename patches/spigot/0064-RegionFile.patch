@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..a2c54bd11 100644
+index 8ea795818..b00cedb83 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,21 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
@@ -35,7 +35,7 @@ index 8ea795818..a2c54bd11 100644
  import net.minecraft.util.Util;
  import net.minecraft.util.profiling.jfr.JvmProfiler;
  import net.minecraft.world.level.ChunkPos;
-@@ -39,7 +49,28 @@ public class RegionFile implements AutoCloseable {
+@@ -39,7 +49,29 @@ public class RegionFile implements AutoCloseable {
      private static final int EXTERNAL_STREAM_FLAG = 128;
      private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
      private static final int CHUNK_NOT_PRESENT = 0;
@@ -57,6 +57,7 @@ index 8ea795818..a2c54bd11 100644
 +    private static final int MAX_RETAINED_READ = 1 << 20;
      private final RegionStorageInfo info;
 +    private int[] extendedCounts;
++    private final java.util.BitSet corruptSlots = new java.util.BitSet();
 +
 +    static NbtAccounter chunkAccounter() {
 +        return NbtAccounter.create(512L << 20);
@@ -64,7 +65,7 @@ index 8ea795818..a2c54bd11 100644
      private final Path path;
      private final FileChannel file;
      private final Path externalFileDir;
-@@ -74,51 +105,70 @@ public class RegionFile implements AutoCloseable {
+@@ -74,49 +106,105 @@ public class RegionFile implements AutoCloseable {
                  this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
              }
  
@@ -126,6 +127,7 @@ index 8ea795818..a2c54bd11 100644
 +            throw new EOFException("Truncated region header: " + this.path);
 +        }
 +        java.util.BitSet occupied = new java.util.BitSet();
++        java.util.BitSet overlaps = new java.util.BitSet();
 +        for (int slot = 0; slot < 1024; slot++) {
 +            int packed = this.offsets.get(slot);
 +            if (packed == 0) continue;
@@ -133,15 +135,16 @@ index 8ea795818..a2c54bd11 100644
 +            int count = getNumSectors(packed);
 +            long start = (long) sector * SECTOR_BYTES;
 +            if (sector < 2 || count == 0 || start >= length) {
-+                throw new IOException("Invalid region slot " + slot + " in " + this.path);
++                this.corruptSlots.set(slot);
++                continue;
 +            }
 +            if (count == 255) {
 +                // Spigot uses 255 as an escape for legacy oversized internal records.
 +                ByteBuffer size = ByteBuffer.allocate(4);
-+                if (readFully(this.file, size, start) != 4) throw new EOFException("Missing extended length");
-+                long bytes = 4L + size.getInt(0);
++                long bytes = readFully(this.file, size, start) == 4 ? 4L + size.getInt(0) : 0;
 +                if (bytes < 5 || bytes > MAX_CHUNK_BYTES || bytes > length - start) {
-+                    throw new IOException("Invalid extended length " + bytes + " in " + this.path);
++                    this.corruptSlots.set(slot);
++                    continue;
 +                }
 +                count = Math.max(255, sizeToSectors((int) bytes));
 +                if (count > 255) {
@@ -149,16 +152,50 @@ index 8ea795818..a2c54bd11 100644
 +                    this.extendedCounts[slot] = count;
                  }
              }
--
-+            int next = occupied.nextSetBit(sector);
-+            if ((next >= 0 && next < sector + count) || start + (long) (count - 1) * SECTOR_BYTES >= length) {
-+                throw new IOException("Overlapping or truncated region allocation at slot " + slot + " in " + this.path);
++            if (start + (long) (count - 1) * SECTOR_BYTES >= length) {
++                this.corruptSlots.set(slot);
++                continue;
++            }
++            // Neither owner of an overlapping sector can be trusted. Keep the
++            // union allocated so unrelated saves cannot overwrite either record.
++            for (int bit = occupied.nextSetBit(sector); bit >= 0 && bit < sector + count; bit = occupied.nextSetBit(bit + 1)) {
++                overlaps.set(bit);
 +            }
 +            occupied.set(sector, sector + count);
 +            this.usedSectors.force(sector, count);
-         }
-     }
++        }
++        if (!overlaps.isEmpty()) {
++            for (int slot = 0; slot < 1024; slot++) {
++                int packed = this.offsets.get(slot);
++                if (packed == 0) continue;
++                int sector = getSectorNumber(packed);
++                int next = overlaps.nextSetBit(sector);
++                if (next >= 0 && next < sector + this.allocationSize(slot, packed)) this.corruptSlots.set(slot);
++            }
++        }
++        if (!this.corruptSlots.isEmpty()) {
++            LOGGER.warn("Quarantined corrupt slots {} in {}", this.corruptSlots, this.path);
++        }
++    }
  
++    private int allocateSectors(int count) {
++        // A truncated or out-of-bounds offset may become addressable as the
++        // file grows. Only fence it off when an allocation would reach it.
++        int start = this.usedSectors.allocate(count);
++        for (int slot = this.corruptSlots.nextSetBit(0); slot >= 0; slot = this.corruptSlots.nextSetBit(slot + 1)) {
++            int packed = this.offsets.get(slot);
++            int sector = getSectorNumber(packed);
++            int size = this.allocationSize(slot, packed);
++            if (sector >= 2 && size > 0 && start < sector + size && sector < start + count) {
++                this.usedSectors.free(start, count);
++                this.usedSectors.force(sector, size);
++                start = this.usedSectors.allocate(count);
++                slot = -1;
++            }
+         }
++        return start;
++    }
++
 +    private int allocationSize(int slot, int packed) {
 +        return this.extendedCounts != null && this.extendedCounts[slot] != 0
 +                ? this.extendedCounts[slot] : getNumSectors(packed);
@@ -168,12 +205,10 @@ index 8ea795818..a2c54bd11 100644
 +        if (packed == 0) return;
 +        this.usedSectors.free(getSectorNumber(packed), this.allocationSize(slot, packed));
 +        if (this.extendedCounts != null) this.extendedCounts[slot] = 0;
-+    }
-+
-     public Path getPath() {
-         return this.path;
      }
-@@ -130,60 +180,162 @@ public class RegionFile implements AutoCloseable {
+ 
+     public Path getPath() {
+@@ -130,60 +218,162 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -310,9 +345,9 @@ index 8ea795818..a2c54bd11 100644
              }
 +        } finally {
 +            scratch.release();
-+        }
-+    }
-+
+         }
+     }
+ 
 +    public record DirectReadResult(@Nullable SerializableChunkData direct, @Nullable CompoundTag fallback) {}
 +
 +    public @Nullable DirectReadResult readChunkDirect(ChunkPos pos, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) throws IOException {
@@ -370,9 +405,9 @@ index 8ea795818..a2c54bd11 100644
 +            return decodeDirectOrFallback(scratch.dataInput, levelHeight, containerFactory, targetVersion);
 +        } finally {
 +            scratch.release();
-         }
-     }
- 
++        }
++    }
++
 +    public @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
 +        RecordData record = this.readRecord(pos, null);
 +        return record == null ? null : this.openStream(pos, record);
@@ -381,7 +416,7 @@ index 8ea795818..a2c54bd11 100644
      private static int getTimestamp() {
          return (int) (Util.getEpochMillis() / 1000L);
      }
-@@ -193,46 +345,27 @@ public class RegionFile implements AutoCloseable {
+@@ -193,46 +383,27 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static byte getExternalChunkVersion(byte version) {
@@ -441,7 +476,7 @@ index 8ea795818..a2c54bd11 100644
      private int packSectorOffset(int index, int size) {
          return index << 8 | size;
      }
-@@ -246,57 +379,32 @@ public class RegionFile implements AutoCloseable {
+@@ -246,117 +417,130 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static int sizeToSectors(int size) {
@@ -449,7 +484,7 @@ index 8ea795818..a2c54bd11 100644
 +        return Math.ceilDiv(size, SECTOR_BYTES);
      }
  
-     public boolean doesChunkExist(ChunkPos pos) {
+-    public boolean doesChunkExist(ChunkPos pos) {
 -        int i = this.getOffset(pos);
 -
 -        if (i == 0) {
@@ -496,6 +531,7 @@ index 8ea795818..a2c54bd11 100644
 -                }
 -            } catch (IOException ioexception) {
 -                return false;
++    public boolean doesChunkExist(ChunkPos pos) throws IOException {
 +        this.rwLock.readLock().lock();
 +        try {
 +            if (this.closed) throw CLOSED_SENTINEL;
@@ -507,21 +543,22 @@ index 8ea795818..a2c54bd11 100644
 +            int length = prefix.getInt(0);
 +            byte version = prefix.get(4);
 +            boolean external = isExternalStreamChunk(version);
-+            if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(version))
++            RegionFileVersion compression = RegionFileVersion.fromId(getExternalChunkVersion(version));
++            if (compression == null || compression == RegionFileVersion.VERSION_CUSTOM
 +                    || length < 1 || length + 4L > (long) this.allocationSize(getOffsetIndex(pos), packed) * SECTOR_BYTES
 +                    || length + 4L > this.file.size() - start
 +                    || (external && (length != 1 || !Files.isRegularFile(this.getExternalChunkPath(pos))))) {
 +                throw new IOException("Invalid region record at " + pos);
              }
 +            return true;
-+        } catch (IOException failure) {
-+            throw new java.io.UncheckedIOException(failure);
 +        } finally {
 +            this.rwLock.readLock().unlock();
          }
      }
  
-@@ -305,58 +413,96 @@ public class RegionFile implements AutoCloseable {
+     public DataOutputStream getChunkDataOutputStream(ChunkPos pos) throws IOException {
++        this.checkSlot(getOffsetIndex(pos));
+         return new DataOutputStream(this.version.wrap((OutputStream) (new RegionFile.ChunkBuffer(pos))));
      }
  
      public void flush() throws IOException {
@@ -582,13 +619,13 @@ index 8ea795818..a2c54bd11 100644
 +        try {
 +            if (this.closed) throw CLOSED_SENTINEL;
 +            int slot = getOffsetIndex(pos);
-+            int old = this.offsets.get(slot);
++            int old = this.getOffset(pos);
 +            if (old == 0 && data == null) return;
 +            int timestamp = this.timestamps.get(slot);
 +            int count = data == null ? 0 : sizeToSectors(data.remaining());
 +            boolean external = count >= EXTERNAL_CHUNK_THRESHOLD;
 +            if (external) count = 1;
-+            int sector = count == 0 ? 0 : this.usedSectors.allocate(count);
++            int sector = count == 0 ? 0 : this.allocateSectors(count);
 +            boolean staged = false;
 +            Path destination = null;
 +            Path backup = null;
@@ -661,7 +698,7 @@ index 8ea795818..a2c54bd11 100644
      }
  
      private ByteBuffer createExternalStub() {
-@@ -368,22 +514,31 @@ public class RegionFile implements AutoCloseable {
+@@ -368,30 +552,63 @@ public class RegionFile implements AutoCloseable {
          return bytebuffer;
      }
  
@@ -700,16 +737,26 @@ index 8ea795818..a2c54bd11 100644
          ((java.nio.Buffer) this.header).position(0); // CraftBukkit - decompile error
 -        this.file.write(this.header, 0L);
 +        writeFully(this.file, this.header, 0L);
++    }
++
++    private void checkSlot(int slot) throws IOException {
++        if (this.corruptSlots.get(slot)) throw new IOException("Corrupt region slot " + slot + " in " + this.path);
      }
  
-     private int getOffset(ChunkPos pos) {
-@@ -391,7 +546,24 @@ public class RegionFile implements AutoCloseable {
+-    private int getOffset(ChunkPos pos) {
+-        return this.offsets.get(getOffsetIndex(pos));
++    private int getOffset(ChunkPos pos) throws IOException {
++        int slot = getOffsetIndex(pos);
++        this.checkSlot(slot);
++        return this.offsets.get(slot);
      }
  
-     public boolean hasChunk(ChunkPos pos) {
+-    public boolean hasChunk(ChunkPos pos) {
 -        return this.getOffset(pos) != 0;
++    public boolean hasChunk(ChunkPos pos) throws IOException {
 +        this.rwLock.readLock().lock();
 +        try {
++            if (this.closed) throw CLOSED_SENTINEL;
 +            return this.getOffset(pos) != 0;
 +        } finally {
 +            this.rwLock.readLock().unlock();
@@ -722,14 +769,14 @@ index 8ea795818..a2c54bd11 100644
 +            return false;
 +        }
 +        try {
-+            return !this.closed && this.getOffset(pos) == 0;
++            return !this.closed && this.offsets.get(getOffsetIndex(pos)) == 0;
 +        } finally {
 +            this.rwLock.readLock().unlock();
 +        }
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,21 +571,29 @@ public class RegionFile implements AutoCloseable {
+@@ -399,21 +616,29 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -766,7 +813,7 @@ index 8ea795818..a2c54bd11 100644
  
          if (i != j) {
              ByteBuffer bytebuffer = RegionFile.PADDING_BUFFER.duplicate();
-@@ -421,7 +601,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +646,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -774,7 +821,7 @@ index 8ea795818..a2c54bd11 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +628,797 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +673,797 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -859,7 +906,7 @@ index 8ea795818..a2c54bd11 100644
 +                        return false;
 +                    }
 +                }
-+                int curPacked = this.offsets.get(slot);
++                int curPacked = this.getOffset(pos);
 +                // Exclude slots that may hold an external 1-sector .mcc stub so .mcc deletion runs through single-chunk write()
 +                if (curPacked != 0 && getNumSectors(curPacked) == 1) {
 +                    return false;
@@ -874,7 +921,7 @@ index 8ea795818..a2c54bd11 100644
 +            for (int idx = 0; idx < count; ++idx) {
 +                byte[] pre = payloads.get(idx);
 +                JvmProfiler.INSTANCE.onRegionFileWrite(this.info, positions.get(idx), this.version, pre.length - 4);
-+                int sec = this.usedSectors.allocate(newCounts[idx]);
++                int sec = this.allocateSectors(newCounts[idx]);
 +                newSectors[idx] = sec;
 +                allocated = idx + 1;
 +                if (sec > 0xffffff) throw new IOException("Region sector offset overflow");
@@ -960,8 +1007,7 @@ index 8ea795818..a2c54bd11 100644
 +        private byte[] finishDeflate(int versionId) throws IOException {
 +            int rawLen = this.nbtOut.size();
 +            byte[] rawBuf = this.nbtOut.backingArray();
- 
--        void run() throws IOException;
++
 +            byte[] result = this.nativeWriter == null ? null : this.nativeWriter.compress(rawBuf, rawLen);
 +            if (result == null && net.minecraft.util.FastDeflater.isEnabled() && rawLen <= net.minecraft.util.FastDeflater.MAX_INPUT_SIZE) {
 +                net.minecraft.util.FastDeflater fw = this.fastWriter;
@@ -1036,7 +1082,8 @@ index 8ea795818..a2c54bd11 100644
 +        FastByteArrayDataOutput(int initialCapacity) {
 +            this.buf = new byte[initialCapacity];
 +        }
-+
+ 
+-        void run() throws IOException;
 +        void reset() {
 +            this.count = 0;
 +        }

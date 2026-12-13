@@ -52,6 +52,8 @@ public final class VerifyChunkIoWorldgenAudit {
     private static Holder<Biome> plains;
 
     public static void main(String[] args) throws Exception {
+        System.setProperty("MC_DEBUG_ENABLED", "true");
+        System.setProperty("MC_DEBUG_FEATURE_COUNT", "true");
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         try {
@@ -219,15 +221,52 @@ public final class VerifyChunkIoWorldgenAudit {
             expect(IOException.class, () -> region.readChunkNbt(POS));
             expect(IOException.class, () -> region.readChunkDirect(POS, HEIGHT, factory, 0));
             expect(IOException.class, () -> region.getChunkDataInputStream(POS));
-            expect(UncheckedIOException.class, () -> region.doesChunkExist(POS));
+            expect(IOException.class, () -> region.doesChunkExist(POS));
             expect(IOException.class, () -> region.scanChunkNbt(POS, new net.minecraft.nbt.visitors.CollectToTag()));
         }
-        ByteBuffer bad = ByteBuffer.allocate(12288).putInt(513).putInt(513);
+        Files.write(file, new byte[8191]);
+        expect(EOFException.class, () -> new RegionFile(info, file, dir, false).close());
+        // Slots 0/1 alias, 2 is healthy, 3 has an invalid extended length,
+        // 4 is out of bounds, 5 uses unsupported custom compression.
+        ByteBuffer bad = ByteBuffer.allocate(6 * 4096);
+        bad.putInt(2 << 8 | 1).putInt(2 << 8 | 1).putInt(3 << 8 | 1)
+                .putInt(4 << 8 | 255).putInt(999 << 8 | 1).putInt(5 << 8 | 1);
+        bad.position(2 * 4096).put(small);
+        bad.position(3 * 4096).put(small);
+        bad.position(4 * 4096).putInt(Integer.MAX_VALUE);
+        bad.position(5 * 4096).putInt(2).put((byte) 127).put((byte) 0);
         Files.write(file, bad.array());
-        expect(IOException.class, () -> new RegionFile(info, file, dir, false).close());
-        bad.putInt(0, 767).putInt(4, 0).putInt(8192, Integer.MAX_VALUE);
-        Files.write(file, bad.array());
-        expect(IOException.class, () -> new RegionFile(info, file, dir, false).close());
+        ChunkPos healthy = new ChunkPos(2, 0);
+        var closed = new RegionFile(info, file, dir, false);
+        try (var region = closed) {
+            for (int slot : new int[]{0, 1, 3, 4}) {
+                ChunkPos pos = new ChunkPos(slot, 0);
+                expect(IOException.class, () -> region.readChunkNbt(pos));
+                expect(IOException.class, () -> region.doesChunkExist(pos));
+                expect(IOException.class, () -> region.hasChunk(pos));
+                expect(IOException.class, () -> region.writePrecompressed(pos, small));
+                expect(IOException.class, () -> region.clear(pos));
+                expect(IOException.class, () -> method(RegionFile.class, "writePrecompressedBatch")
+                        .invoke(region, List.of(pos), List.of(small)));
+                check(!(boolean) method(RegionFile.class, "tryIsChunkAbsent").invoke(region, pos), "corrupt slot considered absent");
+            }
+            expect(IOException.class, () -> region.doesChunkExist(new ChunkPos(5, 0)));
+            check(region.doesChunkExist(healthy) && tag.equals(region.readChunkNbt(healthy)), "healthy record quarantined");
+            tag.putInt("value", 29);
+            region.writePrecompressed(healthy, RegionFile.tryCompressChunk(tag));
+        }
+        try {
+            closed.doesChunkExist(healthy);
+            throw new AssertionError("closed region accepted");
+        } catch (IOException failure) {
+            check(failure == field(RegionFile.class, "CLOSED_SENTINEL").get(null), "wrapped closed sentinel");
+        }
+        try (var region = new RegionFile(info, file, dir, false)) {
+            check(tag.equals(region.readChunkNbt(healthy)), "healthy update lost");
+            expect(IOException.class, () -> region.readChunkNbt(POS));
+            check(Arrays.equals(small, Arrays.copyOfRange(Files.readAllBytes(file), 8192, 8192 + small.length)), "overlap overwritten");
+        }
+        tag.putInt("value", 17);
 
         expect(IOException.class, () -> RegionFile.decompressPrecompressedChunk(Arrays.copyOf(small, small.length - 2)));
         var bomb = new ByteArrayOutputStream();
@@ -294,8 +333,14 @@ public final class VerifyChunkIoWorldgenAudit {
         AtomicInteger attempts = new AtomicInteger(), reports = new AtomicInteger();
         var storage = new SimpleRegionStorage(info, Files.createTempDirectory(Path.of("."), "poi"), null, false, null) {
             public CompletableFuture<Void> write(ChunkPos pos, CompoundTag value) {
-                return attempts.incrementAndGet() == 1 ? first : super.write(pos, value);
+                int attempt = attempts.incrementAndGet();
+                if (persistent) {
+                    if (synchronous) throw new IllegalStateException("serialization failed");
+                    return CompletableFuture.failedFuture(new IOException("read-only region"));
+                }
+                return attempt == 1 ? first : super.write(pos, value);
             }
+            boolean persistent, synchronous;
         };
         var reporter = new ChunkIOErrorReporter() {
             public void reportChunkLoadFailure(Throwable error, RegionStorageInfo i, ChunkPos pos) { throw new AssertionError(error); }
@@ -304,6 +349,13 @@ public final class VerifyChunkIoWorldgenAudit {
         try (var sections = new SectionStorage<Integer, Integer>(storage, Codec.INT, n -> n, (n, dirty) -> n,
                 dirty -> 77, RegistryAccess.EMPTY, reporter, HEIGHT) {
             void change() { getOrCreate(0); setDirty(0); }
+            void drain() {
+                int ticks = 0;
+                while (hasWork()) {
+                    check(++ticks <= 4, "persistent POI failure blocked shutdown");
+                    tick(() -> true);
+                }
+            }
         }) {
             sections.change();
             sections.flushAll();
@@ -313,6 +365,20 @@ public final class VerifyChunkIoWorldgenAudit {
             sections.flush(POS);
             var saved = storage.read(POS).join().orElseThrow();
             check(saved.getCompoundOrEmpty("Sections").getIntOr("0", 0) == 77 && !sections.hasWork(), "section retry");
+            for (boolean synchronous : new boolean[]{false, true}) {
+                int before = attempts.get(), errors = reports.get();
+                storage.persistent = true;
+                storage.synchronous = synchronous;
+                sections.change();
+                sections.drain();
+                check(attempts.get() == before + 2 && reports.get() == errors + 2, "unbounded or missing POI retry");
+                sections.flushAll();
+                sections.drain();
+                check(attempts.get() == before + 3, "flush restarted shutdown loop");
+                storage.persistent = false;
+                sections.flushAll();
+                check(attempts.get() == before + 4 && !sections.hasWork(), "deferred POI write lost");
+            }
         }
     }
 
@@ -327,7 +393,10 @@ public final class VerifyChunkIoWorldgenAudit {
     @SuppressWarnings("unchecked")
     private static void generation() throws Exception {
         var holders = new ArrayList<GenerationHolder>();
+        var delayed = new CompletableFuture<ChunkAccess>();
         var scheduler = new GeneratingChunkMap() {
+            boolean async;
+            GenerationChunkHolder failedHolder;
             public GenerationChunkHolder acquireGeneration(long key) {
                 var holder = new GenerationHolder(ChunkPos.unpack(key));
                 holders.add(holder);
@@ -336,6 +405,8 @@ public final class VerifyChunkIoWorldgenAudit {
             }
             public void releaseGeneration(GenerationChunkHolder holder) { holder.decreaseGenerationRefCount(); }
             public CompletableFuture<ChunkAccess> applyStep(GenerationChunkHolder holder, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache) {
+                failedHolder = holder;
+                if (async) return delayed;
                 throw new IllegalStateException("step failed");
             }
             public ChunkGenerationTask scheduleGenerationTask(ChunkStatus status, ChunkPos pos) { throw new AssertionError(); }
@@ -349,6 +420,39 @@ public final class VerifyChunkIoWorldgenAudit {
         expect(IllegalStateException.class, task::runUntilWait);
         check(holders.size() > 1 && holders.stream().allMatch(h -> h.claim.isDone()), "stranded generation claims");
         check(full.isCompletedExceptionally() && empty.isCompletedExceptionally(), "pending generation futures");
+
+        checkFailedLookups(scheduler.failedHolder);
+        scheduler.async = true;
+        var asyncTask = ChunkGenerationTask.create(scheduler, ChunkStatus.EMPTY, POS);
+        var asyncCenter = asyncTask.getCenter();
+        var pendingStep = asyncTask.runUntilWait();
+        check(pendingStep != null && !pendingStep.isDone(), "async generation never started");
+        CompletableFuture.runAsync(() -> delayed.completeExceptionally(new IOException("step failed"))).join();
+        check(pendingStep.isCompletedExceptionally(), "lost async failure");
+        checkFailedLookups(asyncCenter);
+        expect(CompletionException.class, asyncTask::runUntilWait);
+        check(holders.stream().allMatch(h -> h.claim.isDone()), "async generation claim stranded");
+
+        // Failed promotions feed into ChunkHolder.saveSync. Its completion must
+        // still queue the unload, and the failed step must be safe to inspect.
+        var map = shell(ChunkMap.class);
+        var unloading = new ChunkHolder(POS, 31, HEIGHT, null, null, null);
+        var unloads = new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<ChunkHolder>();
+        var queue = new ConcurrentLinkedQueue<Runnable>();
+        field(ChunkMap.class, "pendingUnloads").set(map, unloads);
+        field(ChunkMap.class, "unloadQueue").set(map, queue);
+        unloads.put(POS.pack(), unloading);
+        method(GenerationChunkHolder.class, "updateHighestAllowedStatus").invoke(unloading, map);
+        scheduler.async = false;
+        expect(IllegalStateException.class, () -> method(GenerationChunkHolder.class, "applyStep").invoke(
+                unloading, ChunkPyramid.LOADING_PYRAMID.getStepTo(ChunkStatus.EMPTY), scheduler, null));
+        var dependency = unloading.scheduleChunkGenerationTask(ChunkStatus.EMPTY, null);
+        check(dependency.isCompletedExceptionally(), "missing failed unload dependency");
+        method(ChunkHolder.class, "addSaveDependency").invoke(unloading, dependency);
+        method(ChunkMap.class, "scheduleUnload").invoke(map, POS.pack(), unloading);
+        check(queue.size() == 1, "failed dependency skipped unload");
+        queue.remove().run();
+        check(unloads.isEmpty(), "failed generation stranded pending unload");
 
         var holder = new GenerationHolder(POS);
         var proto = proto();
@@ -365,6 +469,13 @@ public final class VerifyChunkIoWorldgenAudit {
         publish.invoke(holder, ChunkStatus.FULL, promoted);
         check(holder.getChunkIfPresentUnchecked(ChunkStatus.EMPTY) == wrapper &&
                 holder.getChunkIfPresentUnchecked(ChunkStatus.FULL) == promoted, "late proto publication");
+    }
+
+    private static void checkFailedLookups(GenerationChunkHolder holder) {
+        check(holder.getAllFutures().get(ChunkStatus.EMPTY.getIndex()).getSecond().isCompletedExceptionally(), "missing failed step");
+        check(holder.getLatestChunk() == null, "failed latest chunk");
+        check(holder.getPersistedStatus() == null, "failed persisted status");
+        check(holder.getChunkIfPresentUnchecked(ChunkStatus.EMPTY) == null, "failed status lookup");
     }
 
     private static void palettesAndTicks() throws Exception {
@@ -412,7 +523,10 @@ public final class VerifyChunkIoWorldgenAudit {
         field(ChunkMap.class, "updatingChunkMap").set(map, new it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap<>());
         long previous = TicketType.pluginTimeout;
         try {
+            TicketType.pluginTimeout = 0;
+            check(!TicketType.PLUGIN.hasTimeout(), "zero plugin timeout");
             TicketType.pluginTimeout = 2;
+            check(TicketType.PLUGIN.hasTimeout(), "dynamic plugin timeout ignored");
             var storage = new TicketStorage();
             var plugin = new Ticket(TicketType.PLUGIN, 31);
             storage.addTicket(0, plugin);
@@ -428,6 +542,19 @@ public final class VerifyChunkIoWorldgenAudit {
         }
     }
 
+    // Supply the two boundaries unrelated to the lifecycle under test. The
+    // probe's worker belongs to SimpleRegionStorage and is closed by its owner.
+    private static class ProbeMap extends ChunkMap {
+        ProbeMap() { super(null, null, null, null, null, null, null, null, null, null, 0, false); }
+        @Override public void close() {}
+    }
+
+    private static class ProbeCache extends ServerChunkCache {
+        ProbeCache() { super(null, null, null, null, null, null, 0, 0, false, null); }
+        boolean flushed;
+        @Override public void save(boolean flush) { flushed = flush; }
+    }
+
     @SuppressWarnings("unchecked")
     private static void savesAndUnload() throws Exception {
         ProtoChunk chunk = proto();
@@ -439,8 +566,8 @@ public final class VerifyChunkIoWorldgenAudit {
         method(Heightmap.class, "setHeight").invoke(heights, 7, 5, 49153);
         check(heights.getFirstAvailable(7, 5) == 49153, "unsigned height");
 
-        var map = shell(ChunkMap.class);
-        var cache = shell(ServerChunkCache.class);
+        var map = shell(ProbeMap.class);
+        var cache = shell(ProbeCache.class);
         var tickets = new TicketStorage();
         field(ServerLevel.class, "chunkSource").set(level, cache);
         field(ServerLevel.class, "server").set(level, shell(net.minecraft.server.dedicated.DedicatedServer.class));
@@ -480,6 +607,43 @@ public final class VerifyChunkIoWorldgenAudit {
         PillowCommand.cancelPregenOnUnload(level);
         method(jobType, "pump").invoke(job);
         check(job.isFinished() && current.get() == null && tickets.tickets.isEmpty(), "unload left active job or tickets");
+
+        var completed = new AtomicBoolean();
+        var finishing = (PillowCommand.PregenJob) ctor.newInstance(level, "flush", 0, 0, 1, 1, null,
+                (Runnable) () -> completed.set(true));
+        current.set(finishing);
+        var last = new CompletableFuture<Void>();
+        PillowCommand.trackPregenWrite(level, POS, CompletableFuture.failedFuture(error));
+        PillowCommand.trackPregenWrite(level, POS, last);
+        var logged = new AtomicReference<Throwable>();
+        var logger = new java.util.logging.Logger("audit", null) {
+            @Override public void log(java.util.logging.Level severity, String message, Throwable thrown) {
+                if (severity == java.util.logging.Level.SEVERE && message.contains("failed")) logged.set(thrown);
+            }
+        };
+        Field server = field(org.bukkit.Bukkit.class, "server");
+        Object previous = server.get(null);
+        server.set(null, Proxy.newProxyInstance(org.bukkit.Server.class.getClassLoader(), new Class<?>[]{org.bukkit.Server.class},
+                (p, m, args) -> {
+                    if (m.getName().equals("getLogger")) return logger;
+                    throw new AssertionError(m);
+                }));
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            int initial = last.getNumberOfDependents();
+            var finish = executor.submit(() -> method(jobType, "finishAndFlush").invoke(finishing));
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!finish.isDone() && last.getNumberOfDependents() == initial && System.nanoTime() < deadline) Thread.yield();
+                check(last.getNumberOfDependents() > initial && !finishing.isFinished() && logged.get() == null, "flush skipped pending write");
+            } finally {
+                last.complete(null);
+            }
+            finish.get(5, TimeUnit.SECONDS);
+            check(cache.flushed && finishing.isFinished() && current.get() == null && logged.get() == error && !completed.get(),
+                    "failed pregen reported success");
+        } finally {
+            server.set(null, previous);
+        }
 
         var loads = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
         field(ServerChunkCache.class, "inFlightAsyncLoads").set(cache, loads);
@@ -528,7 +692,17 @@ public final class VerifyChunkIoWorldgenAudit {
 
             var closedJob = (PillowCommand.PregenJob) ctor.newInstance(level, "closed", 0, 0, 1, 1, null, null);
             current.set(closedJob);
-            field(ServerChunkCache.class, "closed").setBoolean(cache, true);
+            probes.set(0);
+            var probing = cache.getChunkAtAsync(0, 0, false, false);
+            var generating = cache.getChunkAtAsync(0, 0, true, false);
+            check(!probing.isDone() && !generating.isDone() && loads.size() == 1 && pending.size() == 1, "missing shared probe");
+            field(ServerChunkCache.class, "pendingAsyncFutures").set(cache, ConcurrentHashMap.newKeySet());
+            field(ServerChunkCache.class, "savedDataStorage").set(cache, new net.minecraft.world.level.storage.SavedDataStorage(
+                    Files.createTempDirectory(Path.of("."), "saved"), null, registries));
+            field(ServerChunkCache.class, "lightEngine").set(cache, shell(ThreadedLevelLightEngine.class));
+            cache.close(false);
+            check(probing.get(2, TimeUnit.SECONDS) == null && generating.get(2, TimeUnit.SECONDS) == null
+                    && joined.get().isDone() && loads.isEmpty() && pending.size() == 1, "unload stranded generating probe join");
             method(jobType, "pump").invoke(closedJob);
             check(current.get() == null && closedJob.isFinished(), "closed cache left active job");
         }
@@ -616,6 +790,16 @@ public final class VerifyChunkIoWorldgenAudit {
                 arena.verify();
             }
         }
+        for (boolean broken : new boolean[]{false, true}) {
+            source.broken = broken;
+            int before = arena.acquired;
+            Action query = () -> check(source.findClosestBiome3d(BlockPos.ZERO, 16, 4, 4, h -> true, random, level)
+                    .getSecond() == plains, "3D biome search");
+            if (broken) expect(IllegalStateException.class, query);
+            else query.run();
+            check(arena.acquired > before, "3D search did not sample");
+            arena.verify();
+        }
         source.broken = false;
         var structure = new Structure(new Structure.StructureSettings(HolderSet.direct(plains))) {
             boolean broken;
@@ -681,12 +865,35 @@ public final class VerifyChunkIoWorldgenAudit {
         var generator = new FlatLevelSource(FlatLevelGeneratorSettings.getDefault(
                 registries.lookupOrThrow(Registries.BIOME), registries.lookupOrThrow(Registries.STRUCTURE_SET),
                 registries.lookupOrThrow(Registries.PLACED_FEATURE)));
+        // A valid structure must be installed without consulting Bukkit when no
+        // listeners exist. An unguarded event would dereference the absent world.
+        var structure = new Structure(new Structure.StructureSettings(HolderSet.direct(plains))) {
+            protected Optional<GenerationStub> findGenerationPoint(GenerationContext context) {
+                return Optional.of(new GenerationStub(BlockPos.ZERO, pieces -> pieces.addPiece(
+                        new net.minecraft.world.level.levelgen.structure.structures.DesertPyramidPiece(context.random(), 0, 0))));
+            }
+            public StructureType<?> type() { throw new UnsupportedOperationException(); }
+        };
+        var chunk = proto();
+        check(org.bukkit.event.world.AsyncStructureSpawnEvent.getHandlerList().getRegisteredListeners().length == 0, "unexpected listeners");
+        check((boolean) method(ChunkGenerator.class, "tryGenerateStructure").invoke(generator,
+                StructureSet.entry(Holder.direct(structure)), new StructureManager(null, null, null), RegistryAccess.EMPTY,
+                null, null, 123L, chunk, POS, Level.OVERWORLD, null) && chunk.getStartForStructure(structure).isValid(),
+                "listener-free structure generation");
+
         var placer = new FeaturePlacer(level, generator);
         var visited = new ArrayList<BlockPos>();
         Feature feature = new Feature() {
             public MapCodec<? extends Feature> codec() { throw new UnsupportedOperationException(); }
             public boolean place(WorldGenLevel w, ChunkGenerator g, RandomSource r, BlockPos p) { return visited.add(p); }
         };
+        check(SharedConstants.DEBUG_FEATURE_COUNT, "feature counting disabled");
+        var counts = (com.google.common.cache.LoadingCache<?, ?>) field(
+                net.minecraft.world.level.levelgen.feature.FeatureCountTracker.class, "data").get(null);
+        check(counts.getIfPresent(level) == null, "unexpected feature counts");
+        check(new PlacedFeature(Holder.direct(feature), List.of()).place(level, generator, RandomSource.create(17), BlockPos.ZERO)
+                && visited.equals(List.of(BlockPos.ZERO)) && counts.getIfPresent(level) != null, "missing debug feature count");
+        visited.clear();
         class Branch implements PlacementModifier {
             boolean broken;
             public MapCodec<? extends PlacementModifier> codec() { throw new UnsupportedOperationException(); }
@@ -769,33 +976,76 @@ public final class VerifyChunkIoWorldgenAudit {
             if (aquifer.shouldScheduleFluidUpdate()) scheduled++;
         }
         check(scheduled > 0 && scheduled < 256, "custom lava boundary ignored distance " + scheduled);
+        var settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        var picker = (Aquifer.FluidPicker) method(NoiseBasedChunkGenerator.class, "createFluidPicker").invoke(null, settings);
+        var standard = config.create(f -> sampler, new XoroshiroRandomSource(31L).forkPositional(), volume, picker);
+        var ocean = picker.computeFluid(0, 31, 0);
+        Arrays.fill((Aquifer.FluidStatus[]) field(standard.getClass(), "aquiferCache").get(standard), ocean);
+        check(standard.computeSubstance(0, 31, 0, -1) == ocean.fluidType() && !standard.shouldScheduleFluidUpdate(), "ocean fluid");
+        Object cube = field(standard.getClass(), "activeCube").get(standard);
+        check(field(cube.getClass(), "uniformStatus").get(cube) == ocean, "uniform ocean fast path disabled");
         check((double) method(aquifer.getClass(), "calculatePressure").invoke(aquifer, 1, 30, 2, water, lava) == 2.0, "flowing pressure");
     }
 
     private static void reloadTags() throws Exception {
         TagKey<Block> tag = TagKey.create(Registries.BLOCK, Identifier.withDefaultNamespace("audit"));
+        // Register one persistent Named instance so reload actually rebinds the
+        // list between size() and stream(), instead of replacing the whole tag.
+        var named = method(MappedRegistry.class, "getOrCreateTagForRegistration").invoke(BuiltInRegistries.BLOCK, tag);
         var test = new TagMatchTest(tag);
         var stone = Blocks.STONE.defaultBlockState();
-        var random = RandomSource.create(7);
-        try (var pool = Executors.newFixedThreadPool(4)) {
-            for (int round = 0; round < 40; round++) {
-                boolean present = (round & 1) != 0;
-                List<Holder<Block>> values = present ? List.of(Blocks.STONE.builtInRegistryHolder()) : List.of();
-                BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(Registries.BLOCK, Map.of(tag, values))).apply();
-                FlatBlockStateIndex.bumpTagEpoch();
-                var runners = new ArrayList<Future<?>>();
-                for (int i = 0; i < 4; i++) runners.add(pool.submit(() -> {
-                    for (int n = 0; n < 1000; n++) {
-                        if ((n & 63) == 0) FlatBlockStateIndex.bumpTagEpoch();
-                        check(test.test(stone, BlockPos.ZERO, random) == present, "stale tag");
+        List<Holder<Block>> small = List.of(Blocks.STONE.builtInRegistryHolder());
+        List<Holder<Block>> large = List.of(Blocks.DIRT, Blocks.GRASS_BLOCK, Blocks.SAND, Blocks.GRAVEL, Blocks.CLAY,
+                Blocks.COBBLESTONE, Blocks.SNOW, Blocks.ICE, Blocks.OAK_LOG, Blocks.BEDROCK).stream()
+                .<Holder<Block>>map(Block::builtInRegistryHolder).toList();
+        Consumer<List<Holder<Block>>> reload = values -> {
+            BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(Registries.BLOCK, Map.of(tag, values))).apply();
+            FlatBlockStateIndex.bumpTagEpoch();
+            check(BuiltInRegistries.BLOCK.get(tag).orElseThrow() == named, "tag not rebound in place");
+        };
+        reload.accept(small);
+        check(test.test(stone, BlockPos.ZERO, null), "initial small tag");
+        Field cached = field(TagMatchTest.class, "cachedTag");
+        Field blocks = field(cached.get(test).getClass(), "blocks");
+        var stop = new AtomicBoolean();
+        var ready = new CountDownLatch(4);
+        var reads = new LongAdder();
+        try (var pool = Executors.newFixedThreadPool(5)) {
+            var readers = new ArrayList<Future<?>>();
+            for (int i = 0; i < 4; i++) readers.add(pool.submit(() -> {
+                ready.countDown();
+                while (!stop.get()) {
+                    for (int n = 0; n < 64; n++) {
+                        test.test(stone, BlockPos.ZERO, null);
+                        check(!test.test(Blocks.GLASS.defaultBlockState(), BlockPos.ZERO, null), "foreign tag member");
+                        check(((Block[]) blocks.get(cached.get(test))).length <= 8, "oversized tag cached");
                     }
-                }));
-                for (var runner : runners) runner.get();
-                test.test(stone, BlockPos.ZERO, random);
-                Object snapshot = field(TagMatchTest.class, "cachedTag").get(test);
-                check(field(snapshot.getClass(), "epoch").getInt(snapshot) == FlatBlockStateIndex.tagEpoch() &&
-                        ((Block[]) field(snapshot.getClass(), "blocks").get(snapshot)).length == values.size(), "epoch/content mismatch");
+                    reads.increment();
+                    FlatBlockStateIndex.bumpTagEpoch();
+                }
+                return null;
+            }));
+            try {
+                pool.submit(() -> {
+                    check(ready.await(5, TimeUnit.SECONDS), "missing readers");
+                    for (int round = 0; round < 100; round++) reload.accept((round & 1) == 0 ? large : small);
+                    return null;
+                }).get(30, TimeUnit.SECONDS);
+            } finally {
+                stop.set(true);
             }
+            for (var reader : readers) reader.get();
+            check(reads.sum() > 0, "no concurrent tag reads");
         }
+        reload.accept(large);
+        check(!test.test(stone, BlockPos.ZERO, null) && test.test(Blocks.BEDROCK.defaultBlockState(), BlockPos.ZERO, null),
+                "large tag fallback");
+        check(((Block[]) blocks.get(cached.get(test))).length <= 8, "large tag cached");
+        reload.accept(small);
+        check(test.test(stone, BlockPos.ZERO, null) && !test.test(Blocks.BEDROCK.defaultBlockState(), BlockPos.ZERO, null),
+                "stale tag after shrinking");
+        Object snapshot = cached.get(test);
+        check(field(snapshot.getClass(), "epoch").getInt(snapshot) == FlatBlockStateIndex.tagEpoch()
+                && Arrays.equals((Block[]) blocks.get(snapshot), new Block[]{Blocks.STONE}), "epoch/content mismatch");
     }
 }
