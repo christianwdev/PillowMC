@@ -1,0 +1,118 @@
+diff --git a/src/main/java/net/minecraft/util/ProblemReporter.java b/src/main/java/net/minecraft/util/ProblemReporter.java
+index d8ba754..1a1c7ef 100644
+--- a/src/main/java/net/minecraft/util/ProblemReporter.java
++++ b/src/main/java/net/minecraft/util/ProblemReporter.java
+@@ -118,8 +118,10 @@ public interface ProblemReporter {
+             return "";
+         };
+         private final ProblemReporter.@Nullable Collector parent;
++        // PillowMC: defer LinkedHashSet/LinkedHashMap allocation on the root Collector until the first problem is actually reported
++        private final ProblemReporter.Collector root;
+         private final ProblemReporter.PathElement element;
+-        private final Set<ProblemReporter.Collector.Entry> problems;
++        private @Nullable Set<ProblemReporter.Collector.Entry> problems;
+ 
+         public Collector() {
+             this(ProblemReporter.Collector.EMPTY_ROOT);
+@@ -127,16 +129,27 @@ public interface ProblemReporter {
+ 
+         public Collector(ProblemReporter.PathElement root) {
+             this.parent = null;
+-            this.problems = new LinkedHashSet();
++            this.root = this;
++            this.problems = null;
+             this.element = root;
+         }
+ 
+         private Collector(ProblemReporter.Collector parent, ProblemReporter.PathElement path) {
+-            this.problems = parent.problems;
++            this.root = parent.root;
++            this.problems = null;
+             this.parent = parent;
+             this.element = path;
+         }
+ 
++        private Set<ProblemReporter.Collector.Entry> getOrCreateProblems() {
++            Set<ProblemReporter.Collector.Entry> set = this.root.problems;
++            if (set == null) {
++                set = new LinkedHashSet<>();
++                this.root.problems = set;
++            }
++            return set;
++        }
++
+         @Override
+         public ProblemReporter forChild(ProblemReporter.PathElement path) {
+             return new ProblemReporter.Collector(this, path);
+@@ -144,15 +157,20 @@ public interface ProblemReporter {
+ 
+         @Override
+         public void report(ProblemReporter.Problem problem) {
+-            this.problems.add(new ProblemReporter.Collector.Entry(this, problem));
++            this.getOrCreateProblems().add(new ProblemReporter.Collector.Entry(this, problem));
+         }
+ 
+         public boolean isEmpty() {
+-            return this.problems.isEmpty();
++            Set<ProblemReporter.Collector.Entry> set = this.root.problems;
++            return set == null || set.isEmpty();
+         }
+ 
+         public boolean hasFatalProblems() {
+-            for (ProblemReporter.Collector.Entry problemreporter_collector_entry : this.problems) {
++            Set<ProblemReporter.Collector.Entry> set = this.root.problems;
++            if (set == null) {
++                return false;
++            }
++            for (ProblemReporter.Collector.Entry problemreporter_collector_entry : set) {
+                 if (problemreporter_collector_entry.problem.isFatal()) {
+                     return true;
+                 }
+@@ -162,10 +180,14 @@ public interface ProblemReporter {
+         }
+ 
+         public void forEach(BiConsumer<String, ProblemReporter.Problem> output) {
++            Set<ProblemReporter.Collector.Entry> set = this.root.problems;
++            if (set == null || set.isEmpty()) {
++                return;
++            }
+             List<ProblemReporter.PathElement> list = new ArrayList();
+             StringBuilder stringbuilder = new StringBuilder();
+ 
+-            for (ProblemReporter.Collector.Entry problemreporter_collector_entry : this.problems) {
++            for (ProblemReporter.Collector.Entry problemreporter_collector_entry : set) {
+                 for (ProblemReporter.Collector problemreporter_collector = problemreporter_collector_entry.source; problemreporter_collector != null; problemreporter_collector = problemreporter_collector.parent) {
+                     list.add(problemreporter_collector.element);
+                 }
+@@ -182,6 +204,9 @@ public interface ProblemReporter {
+         }
+ 
+         public String getReport() {
++            if (this.isEmpty()) {
++                return "";
++            }
+             Multimap<String, ProblemReporter.Problem> multimap = HashMultimap.create();
+ 
+             Objects.requireNonNull(multimap);
+@@ -189,15 +214,19 @@ public interface ProblemReporter {
+             return (String) multimap.asMap().entrySet().stream().map((java_util_map_entry) -> {
+                 String s = (String) java_util_map_entry.getKey();
+ 
+-                return " at " + s + ": " + (String) ((Collection) java_util_map_entry.getValue()).stream().map(ProblemReporter.Problem::description).collect(Collectors.joining("; "));
++                return " at " + s + ": " + (String) ((Collection<ProblemReporter.Problem>) java_util_map_entry.getValue()).stream().map(ProblemReporter.Problem::description).collect(Collectors.joining("; "));
+             }).collect(Collectors.joining("\n"));
+         }
+ 
+         public String getTreeReport() {
++            Set<ProblemReporter.Collector.Entry> set = this.root.problems;
++            if (set == null || set.isEmpty()) {
++                return "";
++            }
+             List<ProblemReporter.PathElement> list = new ArrayList();
+             ProblemReporter.Collector.ProblemTreeNode problemreporter_collector_problemtreenode = new ProblemReporter.Collector.ProblemTreeNode(this.element);
+ 
+-            for (ProblemReporter.Collector.Entry problemreporter_collector_entry : this.problems) {
++            for (ProblemReporter.Collector.Entry problemreporter_collector_entry : set) {
+                 for (ProblemReporter.Collector problemreporter_collector = problemreporter_collector_entry.source; problemreporter_collector != this; problemreporter_collector = problemreporter_collector.parent) {
+                     list.add(problemreporter_collector.element);
+                 }

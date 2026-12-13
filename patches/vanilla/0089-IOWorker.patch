@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index 3f69cb4..f3ac603 100644
+index 3f69cb4..88f08a9 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 @@ -10,7 +10,12 @@ import java.util.Map;
@@ -97,7 +97,7 @@ index 3f69cb4..f3ac603 100644
      }
  
      private boolean isOldChunk(CompoundTag tag) {
-@@ -136,43 +176,83 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -136,43 +176,133 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
      }
  
      public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
@@ -139,24 +139,18 @@ index 3f69cb4..f3ac603 100644
 +        CompletableFuture<Void> viewDone = (view == ready) ? written : view.thenCompose(pending -> pending.result);
 +        viewDone.whenComplete((ignored, error) -> this.pendingWritesView.remove(pos, view));
 +        return written.copy(); // Caller cancellation must not unpublish a pending write.
-     }
- 
--    public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
--        return this.<Optional<CompoundTag>>submitThrowingTask(() -> {
--            IOWorker.PendingStore ioworker_pendingstore = (IOWorker.PendingStore) this.pendingWrites.get(pos);
++    }
++
 +    public boolean isDefinitelyAbsent(ChunkPos pos) {
 +        if (this.shutdownRequested.get()) {
 +            return false;
 +        }
 +        return !this.pendingWritesView.containsKey(pos) && this.storage.isDefinitelyAbsent(pos);
-+    }
+     }
  
--            if (ioworker_pendingstore != null) {
--                return Optional.ofNullable(ioworker_pendingstore.copyData());
--            } else {
--                try {
--                    CompoundTag compoundtag = this.storage.read(pos);
-+    public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
+     public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
+-        return this.<Optional<CompoundTag>>submitThrowingTask(() -> {
+-            IOWorker.PendingStore ioworker_pendingstore = (IOWorker.PendingStore) this.pendingWrites.get(pos);
 +        if (this.shutdownRequested.get()) {
 +            return EMPTY_OPTIONAL_FUTURE;
 +        }
@@ -168,10 +162,11 @@ index 3f69cb4..f3ac603 100644
 +            return EMPTY_OPTIONAL_FUTURE;
 +        }
  
--                    return Optional.ofNullable(compoundtag);
--                } catch (Exception exception) {
--                    IOWorker.LOGGER.warn("Failed to read chunk {}", pos, exception);
--                    throw exception;
+-            if (ioworker_pendingstore != null) {
+-                return Optional.ofNullable(ioworker_pendingstore.copyData());
+-            } else {
+-                try {
+-                    CompoundTag compoundtag = this.storage.read(pos);
 +        // Dispatch disk read + zlib inflate + NBT decode onto multi-threaded reader pool
 +        this.activeReads.register();
 +        CompletableFuture<Optional<CompoundTag>> future = new CompletableFuture<>();
@@ -180,12 +175,66 @@ index 3f69cb4..f3ac603 100644
 +                if (this.shutdownRequested.get()) {
 +                    future.complete(Optional.empty());
 +                    return;
-                 }
++                }
 +                CompoundTag compoundtag = this.storage.read(pos);
 +                future.complete(Optional.ofNullable(compoundtag));
 +            } catch (Exception exception) {
 +                IOWorker.LOGGER.warn("Failed to read chunk {}", pos, exception);
 +                future.completeExceptionally(exception);
++            } finally {
++                this.activeReads.arriveAndDeregister();
++            }
++        });
++        return future;
++    }
+ 
+-                    return Optional.ofNullable(compoundtag);
+-                } catch (Exception exception) {
+-                    IOWorker.LOGGER.warn("Failed to read chunk {}", pos, exception);
+-                    throw exception;
++    /**
++     * PillowMC: parallel direct streaming chunk load into SerializableChunkData (or fallback CompoundTag when upgrade/legacy applies).
++     */
++    public CompletableFuture<Optional<RegionFile.DirectReadResult>> loadChunkDirectAsync(ChunkPos pos, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) {
++        if (this.shutdownRequested.get()) {
++            return CompletableFuture.completedFuture(Optional.empty());
++        }
++        CompletableFuture<PendingStore> pending = this.pendingWritesView.get(pos);
++        if (pending != null) {
++            return pending.thenApplyAsync(write -> {
++                if (write.data != null) {
++                    return Optional.of(new RegionFile.DirectReadResult(null, write.data.copy()));
++                }
++                if (write.precompressed != null) {
++                    try {
++                        return Optional.of(RegionFile.decompressPrecompressedChunkDirect(write.precompressed, levelHeight, containerFactory, targetVersion));
++                    } catch (IOException e) {
++                        throw new java.io.UncheckedIOException(e);
++                    }
++                }
++                return Optional.empty();
++            }, PARALLEL_READ_POOL);
++        }
++        if (this.storage.isDefinitelyAbsent(pos)) {
++            return CompletableFuture.completedFuture(Optional.empty());
++        }
++
++        this.activeReads.register();
++        CompletableFuture<Optional<RegionFile.DirectReadResult>> future = new CompletableFuture<>();
++        PARALLEL_READ_POOL.execute(() -> {
++            try {
++                if (this.shutdownRequested.get()) {
++                    future.complete(Optional.empty());
++                    return;
++                }
++                RegionFile.DirectReadResult result = this.storage.readChunkDirect(pos, levelHeight, containerFactory, targetVersion);
++                future.complete(Optional.ofNullable(result));
++            } catch (Throwable throwable) {
++                IOWorker.LOGGER.warn("Failed to read chunk {}", pos, throwable);
++                future.completeExceptionally(throwable);
++                if (throwable instanceof Error error) {
++                    throw error;
+                 }
 +            } finally {
 +                this.activeReads.arriveAndDeregister();
              }
@@ -205,7 +254,7 @@ index 3f69cb4..f3ac603 100644
          }).thenCompose(Function.identity());
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,56 +274,113 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,56 +324,113 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
@@ -348,7 +397,7 @@ index 3f69cb4..f3ac603 100644
          }
      }
  
-@@ -253,26 +390,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -253,26 +440,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
@@ -387,7 +436,7 @@ index 3f69cb4..f3ac603 100644
          }
      }
  
-@@ -293,26 +429,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -293,26 +479,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          private Priority() {}
      }
  
