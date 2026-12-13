@@ -45,6 +45,15 @@ export function units(add) {
       : name === 'PacketCompression' ? ['-Dpillow.test.fastDeflate=true'] : [];
     add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
   }
+  add('unit', 'LightingConcurrencyAudit', async cwd => {
+    await verify(cwd, 'LightingConcurrencyAudit', /LIGHTING_CONCURRENCY_OK workers=3/, [], ['-Dmax.bg.threads=3']);
+    // With five active processors, Util reserves one and hits the old four-worker threshold.
+    await verify(join(cwd, 'saturated'), 'LightingConcurrencyAudit', /SATURATION_OK workers=4/,
+      ['saturation'], ['-XX:ActiveProcessorCount=5']);
+    // Override the four-worker cap for the verifier's 768 MiB heap.
+    await verify(join(cwd, 'parallel'), 'LightingConcurrencyAudit', /PARALLEL_LAYERS_OK workers=9/,
+      ['parallel'], ['-XX:ActiveProcessorCount=10', '-Dmax.bg.threads=9']);
+  });
   add('parity', 'LegacyBlocks', async cwd => {
     const pattern = /LEGACY_OK \d+ [0-9a-f]{64}/;
     for (const order of ['early', 'late']) {

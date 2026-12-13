@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/Connection.java b/src/main/java/net/minecraft/network/Connection.java
-index d27c588db..6e57df0cb 100644
+index d27c588db..5894556e7 100644
 --- a/src/main/java/net/minecraft/network/Connection.java
 +++ b/src/main/java/net/minecraft/network/Connection.java
 @@ -27,7 +27,10 @@ import java.net.SocketAddress;
@@ -33,15 +33,16 @@ index d27c588db..6e57df0cb 100644
      public Channel channel;
      public SocketAddress address;
      // Spigot Start
-@@ -112,6 +128,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -112,6 +128,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void channelInactive(ChannelHandlerContext ctx) {
-+        this.completeRemainingBarriers();
++        this.failPendingWrites(new ClosedChannelException());
++        this.drainScheduled.set(false);
          this.disconnect((Component) Component.translatable("disconnect.endOfStream"));
      }
  
-@@ -260,10 +277,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -260,10 +278,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              }
  
              boolean flag = protocol.id() == ConnectionProtocol.LOGIN;
@@ -60,7 +61,7 @@ index d27c588db..6e57df0cb 100644
          }
      }
  
-@@ -332,14 +354,231 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -332,14 +355,271 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
      }
  
@@ -104,11 +105,13 @@ index d27c588db..6e57df0cb 100644
 +        return false;
 +    }
 +
-+    private void completeRemainingBarriers() {
++    private void failPendingWrites(Throwable cause) {
 +        QueuedPacket qp;
 +        while ((qp = this.outboundQueue.poll()) != null) {
 +            if (qp.barrierFuture != null) {
-+                qp.barrierFuture.complete(null);
++                qp.barrierFuture.completeExceptionally(cause);
++            } else if (qp.listener != null) {
++                this.channel.newFailedFuture(cause).addListener(qp.listener);
 +            }
 +        }
 +    }
@@ -118,10 +121,16 @@ index d27c588db..6e57df0cb 100644
 +            return;
 +        }
 +        this.drainingOutbound = true;
++        Throwable drainFailure = null;
++        CompletableFuture<Void> activeBarrier = null;
 +        boolean shouldFlush = false;
 +        boolean shouldClose = false;
 +        try {
 +            for (;;) {
++                if (!this.channel.isOpen()) {
++                    this.failPendingWrites(new ClosedChannelException());
++                    return;
++                }
 +                long seenGen = this.outboundWriteGen.get();
 +                QueuedPacket qp;
 +                while ((qp = this.outboundQueue.poll()) != null) {
@@ -135,12 +144,14 @@ index d27c588db..6e57df0cb 100644
 +                        continue;
 +                    }
 +                    if (qp.barrierFuture != null) {
++                        activeBarrier = qp.barrierFuture;
 +                        if (shouldFlush || this.eventLoopUnflushed) {
 +                            this.channel.flush();
 +                            this.eventLoopUnflushed = false;
 +                            shouldFlush = false;
 +                        }
-+                        qp.barrierFuture.complete(null);
++                        activeBarrier.complete(null);
++                        activeBarrier = null;
 +                        continue;
 +                    }
 +                    if (qp == FLUSH_SENTINEL) {
@@ -168,11 +179,15 @@ index d27c588db..6e57df0cb 100644
 +                                this.inListenerCallback = true;
 +                                try {
 +                                    listener.operationComplete(f);
++                                } catch (Throwable failure) {
++                                    this.drainScheduled.set(false);
++                                    this.abortOutbound(failure);
++                                    return;
 +                                } finally {
 +                                    this.inListenerCallback = false;
 +                                    this.awaitingListenerBarrier = false;
-+                                    this.drainOutboundQueue();
 +                                }
++                                this.drainOutboundQueue();
 +                            });
 +                            return;
 +                        }
@@ -198,25 +213,44 @@ index d27c588db..6e57df0cb 100644
 +                }
 +                if (shouldClose) {
 +                    this.eventLoopFlushedGen = this.outboundWriteGen.get();
-+                    this.drainScheduled.set(false);
-+                    this.completeRemainingBarriers();
++                    this.failPendingWrites(new ClosedChannelException());
 +                    this.channel.close();
 +                    return;
 +                }
 +                if (!this.eventLoopUnflushed) {
 +                    this.eventLoopFlushedGen = seenGen;
 +                }
-+                this.drainScheduled.set(false);
-+                if (this.outboundQueue.isEmpty() || !this.drainScheduled.compareAndSet(false, true)) {
-+                    break;
-+                }
++                if (this.outboundQueue.isEmpty()) break;
 +            }
++        } catch (Throwable failure) {
++            drainFailure = failure;
++            this.awaitingListenerBarrier = false;
++            if (activeBarrier != null) activeBarrier.completeExceptionally(failure);
++            this.abortOutbound(failure);
++            throw failure;
 +        } finally {
 +            this.drainingOutbound = false;
-+            if (shouldFlush) {
-+                this.channel.flush();
-+                this.eventLoopUnflushed = false;
++            // A pending listener owns the continuation. Otherwise release and
++            // recheck so a producer racing the last poll cannot lose its wakeup.
++            if (!this.awaitingListenerBarrier) {
++                this.drainScheduled.set(false);
++                if (!this.outboundQueue.isEmpty()) {
++                    try {
++                        this.scheduleDrain();
++                    } catch (RejectedExecutionException rejected) {
++                        if (drainFailure == null) throw rejected;
++                        if (drainFailure != rejected) drainFailure.addSuppressed(rejected);
++                    }
++                }
 +            }
++        }
++    }
++
++    private void abortOutbound(Throwable failure) {
++        try {
++            this.failPendingWrites(failure);
++        } finally {
++            this.channel.close();
 +        }
 +    }
 +
@@ -226,6 +260,7 @@ index d27c588db..6e57df0cb 100644
 +                this.channel.eventLoop().execute(this.drainTask);
 +            } catch (RejectedExecutionException rejected) {
 +                this.drainScheduled.set(false);
++                this.abortOutbound(rejected);
 +                throw rejected;
 +            }
 +        }
@@ -243,18 +278,24 @@ index d27c588db..6e57df0cb 100644
 +        } else if ((this.drainScheduled.get() || !this.outboundQueue.isEmpty() || this.awaitingListenerBarrier) && this.channel.isRegistered() && this.channel.isOpen()) {
 +            CompletableFuture<Void> barrier = new CompletableFuture<>();
 +            this.outboundQueue.add(new QueuedPacket(barrier));
-+            this.channel.closeFuture().addListener((f) -> barrier.complete(null));
++            ChannelFutureListener onClose = ignored -> barrier.completeExceptionally(new ClosedChannelException());
++            ChannelFuture close = this.channel.closeFuture();
++            close.addListener(onClose);
 +            try {
 +                this.scheduleDrain();
-+            } catch (RejectedExecutionException rejected) {
-+                barrier.complete(null);
-+                return;
++                barrier.get(5, java.util.concurrent.TimeUnit.SECONDS);
++            } catch (InterruptedException interrupted) {
++                Thread.currentThread().interrupt();
++                this.abortOutbound(interrupted);
++                throw new ChannelException("Interrupted while draining outbound packets", interrupted);
++            } catch (java.util.concurrent.TimeoutException timeout) {
++                this.abortOutbound(timeout);
++                throw new ChannelException("Timed out draining outbound packets", timeout);
++            } catch (java.util.concurrent.ExecutionException failed) {
++                throw new ChannelException("Outbound drain failed", failed.getCause());
++            } finally {
++                close.removeListener(onClose);
 +            }
-+            if (!this.channel.isOpen()) {
-+                barrier.complete(null);
-+                return;
-+            }
-+            barrier.join();
 +        }
 +    }
 +
@@ -296,7 +337,7 @@ index d27c588db..6e57df0cb 100644
          }
  
      }
-@@ -367,18 +606,32 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -367,18 +647,32 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      private void flush() {
@@ -334,7 +375,7 @@ index d27c588db..6e57df0cb 100644
              synchronized (this.pendingActions) {
                  Consumer<Connection> consumer;
  
-@@ -402,8 +655,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -402,8 +696,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              this.handleDisconnection();
          }
  
@@ -345,7 +386,7 @@ index d27c588db..6e57df0cb 100644
          }
  
          if (this.tickCount++ % 20 == 0) {
-@@ -444,8 +697,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -444,8 +738,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
  
          if (this.isConnected()) {
@@ -366,7 +407,7 @@ index d27c588db..6e57df0cb 100644
          }
  
      }
-@@ -562,6 +826,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -562,6 +867,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setEncryptionKey(Cipher decryptCipher, Cipher encryptCipher) {
@@ -381,7 +422,7 @@ index d27c588db..6e57df0cb 100644
          this.channel.pipeline().addBefore("splitter", "decrypt", new CipherDecoder(decryptCipher));
          this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encryptCipher));
      }
-@@ -590,6 +862,16 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -590,6 +903,16 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setupCompression(int threshold, boolean validateDecompressed) {

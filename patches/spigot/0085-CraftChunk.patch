@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftChunk.java b/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
-index 92ab1ee63..30b56efe2 100644
+index 92ab1ee63..b76c4e473 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
 @@ -56,6 +56,7 @@ public class CraftChunk implements Chunk {
@@ -57,7 +57,19 @@ index 92ab1ee63..30b56efe2 100644
          }
  
          return entities;
-@@ -307,25 +320,26 @@ public class CraftChunk implements Chunk {
+@@ -291,6 +304,11 @@ public class CraftChunk implements Chunk {
+         return false;
+     }
+ 
++    private static byte[] snapshotLight(DataLayer layer, byte[] fallback) {
++        // getData() would expand a compact layer in the published light map.
++        return layer == null ? fallback : layer.copyData();
++    }
++
+     @Override
+     public ChunkSnapshot getChunkSnapshot() {
+         return getChunkSnapshot(true, false, false);
+@@ -307,35 +325,24 @@ public class CraftChunk implements Chunk {
          boolean[] sectionEmpty = new boolean[cs.length];
          PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>>[] biome = (includeBiome || includeBiomeTempRain) ? new PalettedContainer[cs.length] : null;
  
@@ -81,22 +93,22 @@ index 92ab1ee63..30b56efe2 100644
  
 -            LevelLightEngine lightengine = worldServer.getLightEngine();
 -            DataLayer skyLightArray = lightengine.getLayerListener(LightLayer.SKY).getDataLayerData(SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z)); // SPIGOT-7498: Convert section index
-+            SectionPos sectionPos = SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z); // SPIGOT-7498: Convert section index
-+            DataLayer skyLightArray = skyLightListener.getDataLayerData(sectionPos);
-             if (skyLightArray == null) {
+-            if (skyLightArray == null) {
 -                sectionSkyLights[i] = worldServer.dimensionType().hasSkyLight() ? FULL_LIGHT : EMPTY_LIGHT;
-+                sectionSkyLights[i] = hasSkyLight ? FULL_LIGHT : EMPTY_LIGHT;
-             } else {
-                 sectionSkyLights[i] = new byte[2048];
-                 System.arraycopy(skyLightArray.getData(), 0, sectionSkyLights[i], 0, 2048);
-             }
+-            } else {
+-                sectionSkyLights[i] = new byte[2048];
+-                System.arraycopy(skyLightArray.getData(), 0, sectionSkyLights[i], 0, 2048);
+-            }
 -            DataLayer emitLightArray = lightengine.getLayerListener(LightLayer.BLOCK).getDataLayerData(SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z)); // SPIGOT-7498: Convert section index
-+            DataLayer emitLightArray = blockLightListener.getDataLayerData(sectionPos);
-             if (emitLightArray == null) {
-                 sectionEmitLights[i] = EMPTY_LIGHT;
-             } else {
-@@ -334,8 +348,8 @@ public class CraftChunk implements Chunk {
-             }
+-            if (emitLightArray == null) {
+-                sectionEmitLights[i] = EMPTY_LIGHT;
+-            } else {
+-                sectionEmitLights[i] = new byte[2048];
+-                System.arraycopy(emitLightArray.getData(), 0, sectionEmitLights[i], 0, 2048);
+-            }
++            SectionPos sectionPos = SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z); // SPIGOT-7498: Convert section index
++            sectionSkyLights[i] = snapshotLight(skyLightListener.getDataLayerData(sectionPos), hasSkyLight ? FULL_LIGHT : EMPTY_LIGHT);
++            sectionEmitLights[i] = snapshotLight(blockLightListener.getDataLayerData(sectionPos), EMPTY_LIGHT);
  
              if (biome != null) {
 -                data.put("biomes", biomeCodec.encodeStart(NbtOps.INSTANCE, cs[i].getBiomes()).getOrThrow());
@@ -106,7 +118,7 @@ index 92ab1ee63..30b56efe2 100644
              }
          }
  
-@@ -361,7 +375,7 @@ public class CraftChunk implements Chunk {
+@@ -361,7 +368,7 @@ public class CraftChunk implements Chunk {
          if (levelchunk == null) {
              return LoadLevel.UNLOADED;
          }
@@ -115,7 +127,7 @@ index 92ab1ee63..30b56efe2 100644
      }
  
      @Override
-@@ -408,17 +422,18 @@ public class CraftChunk implements Chunk {
+@@ -408,17 +415,18 @@ public class CraftChunk implements Chunk {
          byte[][] skyLight = new byte[hSection][];
          byte[][] emitLight = new byte[hSection][];
          boolean[] empty = new boolean[hSection];
