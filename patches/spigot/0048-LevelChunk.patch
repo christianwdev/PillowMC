@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
-index aa42acc6e..353f5b23d 100644
+index aa42acc6e..5c2cf01f7 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -42,6 +42,7 @@ import net.minecraft.world.level.block.LiquidBlock;
@@ -29,17 +29,56 @@ index aa42acc6e..353f5b23d 100644
  
          for (Heightmap.Types heightmap_types : Heightmap.Types.values()) {
              if (ChunkStatus.FULL.heightmapsAfter().contains(heightmap_types)) {
-@@ -196,6 +198,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -196,14 +198,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          Level level = this.level;
  
          if (level instanceof ServerLevel serverlevel) {
+-            return (GameEventListenerRegistry) this.gameEventListenerRegistrySections.computeIfAbsent(section, (j) -> {
+-                return new EuclideanGameEventListenerRegistry(serverlevel, section, this::removeGameEventListenerRegistry);
+-            });
 +            if (this.gameEventListenerRegistrySections == null) {
 +                this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>(2);
 +            }
-             return (GameEventListenerRegistry) this.gameEventListenerRegistrySections.computeIfAbsent(section, (j) -> {
-                 return new EuclideanGameEventListenerRegistry(serverlevel, section, this::removeGameEventListenerRegistry);
-             });
-@@ -451,6 +456,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
++            GameEventListenerRegistry existing = this.gameEventListenerRegistrySections.get(section);
++            if (existing != null) {
++                return existing;
++            }
++            GameEventListenerRegistry created = new EuclideanGameEventListenerRegistry(serverlevel, section, this::removeGameEventListenerRegistry);
++            this.gameEventListenerRegistrySections.put(section, created);
++            return created;
+         } else {
+             return super.getListenerRegistry(section);
+         }
+     }
+ 
++    @Override
++    public @Nullable GameEventListenerRegistry getListenerRegistryIfPresent(int section) {
++        return this.gameEventListenerRegistrySections == null ? null : this.gameEventListenerRegistrySections.get(section);
++    }
++
++    @Override
++    public boolean hasGameEventListeners() {
++        return this.gameEventListenerRegistrySections != null && !this.gameEventListenerRegistrySections.isEmpty();
++    }
++
++    public void pillowClearGameEventListenerRegistries(ServerLevel serverlevel) {
++        if (this.gameEventListenerRegistrySections != null) {
++            for (GameEventListenerRegistry reg : this.gameEventListenerRegistrySections.values()) {
++                if (reg instanceof EuclideanGameEventListenerRegistry euc) {
++                    int drained = euc.pillowDrainCount();
++                    if (drained > 0) {
++                        serverlevel.pillowActiveGameEventListeners.addAndGet(-drained);
++                    }
++                }
++            }
++            this.gameEventListenerRegistrySections = null;
++        }
++    }
++
+     @Override
+     public BlockState getBlockState(BlockPos pos) {
+         int i = pos.getX();
+@@ -451,6 +484,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          return this.loaded || this.level.isClientSide();
      }
  
@@ -58,13 +97,32 @@ index aa42acc6e..353f5b23d 100644
      private boolean isTicking(BlockPos pos) {
          if (!this.level.getWorldBorder().isWithinBounds(pos)) {
              return false;
-@@ -568,7 +585,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -559,16 +604,29 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+ 
+             if (gameeventlistener != null) {
+                 int i = SectionPos.blockToSectionCoord(blockEntity.getBlockPos().getY());
+-                GameEventListenerRegistry gameeventlistenerregistry = this.getListenerRegistry(i);
++                GameEventListenerRegistry gameeventlistenerregistry = this.getListenerRegistryIfPresent(i);
+ 
+-                gameeventlistenerregistry.unregister(gameeventlistener);
++                if (gameeventlistenerregistry != null) {
++                    gameeventlistenerregistry.unregister(gameeventlistener);
++                }
+             }
+         }
+ 
      }
  
      private void removeGameEventListenerRegistry(int sectionY) {
 -        this.gameEventListenerRegistrySections.remove(sectionY);
 +        if (this.gameEventListenerRegistrySections != null) {
-+            this.gameEventListenerRegistrySections.remove(sectionY);
++            GameEventListenerRegistry removed = this.gameEventListenerRegistrySections.remove(sectionY);
++            if (removed instanceof EuclideanGameEventListenerRegistry euc && this.level instanceof ServerLevel serverlevel) {
++                int drained = euc.pillowDrainCount();
++                if (drained > 0) {
++                    serverlevel.pillowActiveGameEventListeners.addAndGet(-drained);
++                }
++            }
 +            if (this.gameEventListenerRegistrySections.isEmpty()) {
 +                this.gameEventListenerRegistrySections = null;
 +            }
@@ -72,7 +130,7 @@ index aa42acc6e..353f5b23d 100644
      }
  
      private void removeBlockEntityTicker(BlockPos pos) {
-@@ -964,13 +986,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -964,13 +1022,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      private static class RebindableTickingBlockEntityWrapper implements TickingBlockEntity {
  
          private TickingBlockEntity ticker;
@@ -92,7 +150,7 @@ index aa42acc6e..353f5b23d 100644
          }
  
          @Override
-@@ -980,12 +1007,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -980,12 +1043,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
          @Override
          public boolean isRemoved() {

@@ -960,6 +960,94 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().is(nonInternedLogs), "bound datapack non-interned TagKey");
         check(!net.minecraft.world.level.block.Blocks.STONE.builtInRegistryHolder().is(net.minecraft.tags.BlockTags.LOGS), "bound datapack STONE !LOGS");
         record(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().tags().count() > 0 ? 1 : 0);
+
+        // 5. Live-server M10 parity: uniform biome lookup, EnvironmentAttributeSystem, NaturalSpawner, GameEventDispatcher & Sculk Sensor VibrationSystem
+        for (int bx = 0; bx <= 16; bx += 2) {
+            for (int bz = 0; bz <= 16; bz += 4) {
+                BlockPos bp = new BlockPos(bx, 70, bz);
+                var biome = level.getBiome(bp);
+                record(biome.unwrapKey().map(k -> k.identifier().hashCode()).orElse(0));
+                var spawnsPos = level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS, bp);
+                var spawnsVec = level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS, net.minecraft.world.phys.Vec3.atCenterOf(bp));
+                check(spawnsPos.equals(spawnsVec), "EnvironmentAttributeSystem BlockPos vs Vec3 parity");
+                record(spawnsPos.getMobsToSpawn(net.minecraft.world.entity.MobCategory.MONSTER).unwrap().size());
+            }
+        }
+
+        // NaturalSpawner.createState + LocalMobCapCalculator + PotentialCalculator
+        Pig spPig1 = world.spawn(new Location(world, 6.5, 72.0, 6.5), Pig.class, p -> p.setAI(false));
+        Pig spPig2 = world.spawn(new Location(world, 7.5, 72.0, 6.5), Pig.class, p -> p.setAI(false));
+        var localCap = new net.minecraft.world.level.LocalMobCapCalculator(level.getChunkSource().chunkMap);
+        var spawnState = net.minecraft.world.level.NaturalSpawner.createState(1, level, (ck, cb) -> {
+            var ch = level.getChunkSource().getChunkNow(net.minecraft.world.level.ChunkPos.getX(ck), net.minecraft.world.level.ChunkPos.getZ(ck));
+            if (ch != null) cb.accept(ch);
+        }, localCap);
+        check(spawnState.getMobCategoryCounts().getInt(net.minecraft.world.entity.MobCategory.CREATURE) >= 2, "NaturalSpawner counted pigs");
+        record(spawnState.getMobCategoryCounts().getInt(net.minecraft.world.entity.MobCategory.CREATURE));
+        spPig1.remove();
+        spPig2.remove();
+
+        // GameEventDispatcher + GenericGameEvent + Sculk Sensor + BlockReceiveGameEvent + wool occlusion
+        int sx = 8, sy = 73, sz = 8;
+        for (int dx = -4; dx <= 4; dx++) {
+            for (int dy = -1; dy <= 3; dy++) {
+                for (int dz = -4; dz <= 4; dz++) {
+                    world.getBlockAt(sx + dx, sy + dy, sz + dz).setType(dy == -1 ? Material.STONE : Material.AIR, false);
+                }
+            }
+        }
+        // Zero-listener fast path must not throw and must work cleanly
+        level.gameEvent(net.minecraft.world.level.gameevent.GameEvent.STEP, new BlockPos(sx, sy, sz), net.minecraft.world.level.gameevent.GameEvent.Context.of((net.minecraft.world.entity.Entity) null));
+
+        // Register GenericGameEvent + BlockReceiveGameEvent listeners and verify exact delivery, cancellation & wool occlusion
+        final int[] geCount = {0};
+        final int[] brgeCount = {0};
+        org.bukkit.event.Listener geListener = new org.bukkit.event.Listener() {
+            @org.bukkit.event.EventHandler
+            public void onGeneric(org.bukkit.event.world.GenericGameEvent e) {
+                geCount[0]++;
+            }
+            @org.bukkit.event.EventHandler
+            public void onReceive(org.bukkit.event.block.BlockReceiveGameEvent e) {
+                brgeCount[0]++;
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(geListener, this);
+        try {
+            world.getBlockAt(sx, sy, sz).setType(Material.SCULK_SENSOR, false);
+            BlockPos sensorPos = new BlockPos(sx, sy, sz);
+            var sensorBe = (net.minecraft.world.level.block.entity.SculkSensorBlockEntity) level.getBlockEntity(sensorPos);
+            check(sensorBe != null, "sculk sensor block entity created");
+
+            // Unoccluded step event 3 blocks away -> must fire GenericGameEvent & BlockReceiveGameEvent & schedule vibration
+            level.gameEvent(net.minecraft.world.level.gameevent.GameEvent.STEP, new BlockPos(sx + 3, sy, sz), net.minecraft.world.level.gameevent.GameEvent.Context.of((net.minecraft.world.entity.Entity) null));
+            check(geCount[0] >= 1, "GenericGameEvent fired with listener");
+            check(brgeCount[0] >= 1, "BlockReceiveGameEvent fired for sculk sensor");
+            // Clear pending vibration, place wool wall between source and sensor, re-post -> must be occluded!
+            sensorBe.getVibrationData().setCurrentVibration(null);
+            for (int dy = -1; dy <= 2; dy++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    world.getBlockAt(sx + 1, sy + dy, sz + dz).setType(Material.WHITE_WOOL, false);
+                }
+            }
+            // Also verify VibrationSystem handles zero-listener BlockReceiveGameEvent cleanly
+            HandlerList.unregisterAll(geListener);
+            sensorBe.getVibrationData().getSelectionStrategy().startOver();
+            level.gameEvent(net.minecraft.world.level.gameevent.GameEvent.STEP, new BlockPos(sx + 3, sy, sz), net.minecraft.world.level.gameevent.GameEvent.Context.of((net.minecraft.world.entity.Entity) null));
+            check(sensorBe.getVibrationData().getSelectionStrategy().chosenCandidate(level.getGameTime() + 1L).isEmpty(), "wool occluded vibration");
+            // Remove wool and verify vibration schedules with 0 Bukkit listeners!
+            for (int dy = -1; dy <= 2; dy++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    world.getBlockAt(sx + 1, sy + dy, sz + dz).setType(dy == -1 ? Material.STONE : Material.AIR, false);
+                }
+            }
+            level.gameEvent(net.minecraft.world.level.gameevent.GameEvent.STEP, new BlockPos(sx + 3, sy, sz), net.minecraft.world.level.gameevent.GameEvent.Context.of((net.minecraft.world.entity.Entity) null));
+            check(sensorBe.getVibrationData().getSelectionStrategy().chosenCandidate(level.getGameTime() + 1L).isPresent(), "unoccluded vibration scheduled with 0 Bukkit listeners");
+            record(geCount[0] > 0 && brgeCount[0] > 0 ? 1 : 0);
+            world.getBlockAt(sx, sy, sz).setType(Material.AIR, false);
+        } finally {
+            HandlerList.unregisterAll(geListener);
+        }
     }
 
     private void structuresAndSerializationParity() {

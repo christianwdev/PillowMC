@@ -1,0 +1,92 @@
+diff --git a/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java b/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java
+index 263a696..9c08b15 100644
+--- a/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java
++++ b/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java
+@@ -1,10 +1,8 @@
+ package net.minecraft.world.level;
+ 
+-import com.google.common.collect.Maps;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntMap;
+-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
++import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import net.minecraft.server.level.ChunkMap;
+@@ -14,7 +12,8 @@ import net.minecraft.world.entity.MobCategory;
+ public class LocalMobCapCalculator {
+ 
+     private final Long2ObjectMap<List<ServerPlayer>> playersNearChunk = new Long2ObjectOpenHashMap();
+-    private final Map<ServerPlayer, LocalMobCapCalculator.MobCounts> playerMobCounts = Maps.newHashMap();
++    // PillowMC: flat int[] per MobCategory (eliminates Object2IntOpenHashMap + boxed lambda computeInt while preserving exact ServerPlayer equality)
++    private final Map<ServerPlayer, LocalMobCapCalculator.MobCounts> playerMobCounts = new Object2ObjectOpenHashMap<>(8);
+     private final ChunkMap chunkMap;
+ 
+     public LocalMobCapCalculator(ChunkMap chunkMap) {
+@@ -22,23 +21,32 @@ public class LocalMobCapCalculator {
+     }
+ 
+     private List<ServerPlayer> getPlayersNear(ChunkPos pos) {
+-        return (List) this.playersNearChunk.computeIfAbsent(pos.pack(), (i) -> {
+-            return this.chunkMap.getPlayersCloseForSpawning(pos);
+-        });
++        long packed = pos.pack();
++        List<ServerPlayer> list = this.playersNearChunk.get(packed);
++        if (list == null) {
++            list = this.chunkMap.getPlayersCloseForSpawning(pos);
++            this.playersNearChunk.put(packed, list);
++        }
++        return list;
+     }
+ 
+     public void addMob(ChunkPos pos, MobCategory category) {
+-        for (ServerPlayer serverplayer : this.getPlayersNear(pos)) {
+-            ((LocalMobCapCalculator.MobCounts) this.playerMobCounts.computeIfAbsent(serverplayer, (serverplayer1) -> {
+-                return new LocalMobCapCalculator.MobCounts();
+-            })).add(category);
++        List<ServerPlayer> players = this.getPlayersNear(pos);
++        for (int i = 0, len = players.size(); i < len; ++i) {
++            ServerPlayer serverplayer = players.get(i);
++            LocalMobCapCalculator.MobCounts counts = this.playerMobCounts.get(serverplayer);
++            if (counts == null) {
++                counts = new LocalMobCapCalculator.MobCounts();
++                this.playerMobCounts.put(serverplayer, counts);
++            }
++            counts.add(category);
+         }
+-
+     }
+ 
+     public boolean canSpawn(MobCategory mobCategory, ChunkPos pos) {
+-        for (ServerPlayer serverplayer : this.getPlayersNear(pos)) {
+-            LocalMobCapCalculator.MobCounts localmobcapcalculator_mobcounts = (LocalMobCapCalculator.MobCounts) this.playerMobCounts.get(serverplayer);
++        List<ServerPlayer> players = this.getPlayersNear(pos);
++        for (int i = 0, len = players.size(); i < len; ++i) {
++            LocalMobCapCalculator.MobCounts localmobcapcalculator_mobcounts = this.playerMobCounts.get(players.get(i));
+ 
+             if (localmobcapcalculator_mobcounts == null || localmobcapcalculator_mobcounts.canSpawn(mobCategory)) {
+                 return true;
+@@ -50,18 +58,17 @@ public class LocalMobCapCalculator {
+ 
+     private static class MobCounts {
+ 
+-        private final Object2IntMap<MobCategory> counts = new Object2IntOpenHashMap(MobCategory.values().length);
++        private static final int CATEGORY_COUNT = MobCategory.values().length;
++        private final int[] counts = new int[CATEGORY_COUNT];
+ 
+         private MobCounts() {}
+ 
+         public void add(MobCategory category) {
+-            this.counts.computeInt(category, (mobcategory1, integer) -> {
+-                return integer == null ? 1 : integer + 1;
+-            });
++            ++this.counts[category.ordinal()];
+         }
+ 
+         public boolean canSpawn(MobCategory category) {
+-            return this.counts.getOrDefault(category, 0) < category.getMaxInstancesPerChunk();
++            return this.counts[category.ordinal()] < category.getMaxInstancesPerChunk();
+         }
+     }
+ }
