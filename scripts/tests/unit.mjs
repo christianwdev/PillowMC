@@ -20,7 +20,8 @@ const tests = {
   ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
   RegionFlush: /Verified 19 region flushes/,
-  WorldgenScaling: /WORLDGEN_SCALING_OK/
+  WorldgenScaling: /WORLDGEN_SCALING_OK/,
+  WorldgenCpuBreakthroughs: /WORLDGEN_CPU_OK [0-9a-f]{64}/
 };
 
 export function verifier(name) {

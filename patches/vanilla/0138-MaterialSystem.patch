@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
-index 041f31b..63450d8 100644
+index 041f31b..ff94548 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 @@ -31,8 +31,26 @@ import net.minecraft.world.level.levelgen.WorldGenerationContext;
@@ -29,7 +29,54 @@ index 041f31b..63450d8 100644
  import net.minecraft.world.level.levelgen.synth.Noise;
  import org.jspecify.annotations.Nullable;
  
-@@ -119,77 +137,476 @@ public class MaterialSystem {
+@@ -79,8 +97,45 @@ public class MaterialSystem {
+         this.icebergSurfaceNoise = randomState.getOrCreateNoise(Noises.ICEBERG_SURFACE);
+     }
+ 
++    private static final class SurfaceScratch {
++        boolean inUse;
++        final int[] preSurfDepth = new int[256];
++        final int[] preMinSurf = new int[256];
++        boolean[] preFilledSections = new boolean[32];
++        final BlockPos.MutableBlockPos pos1 = new BlockPos.MutableBlockPos();
++        final BlockPos.MutableBlockPos pos2 = new BlockPos.MutableBlockPos();
++
++        boolean[] ensureFilledSections(int secCount) {
++            if (this.preFilledSections.length < secCount) {
++                this.preFilledSections = new boolean[secCount];
++            }
++            Arrays.fill(this.preFilledSections, 0, secCount, false);
++            return this.preFilledSections;
++        }
++    }
++
++    private static final net.minecraft.util.IdleScratch<SurfaceScratch> SURFACE_SCRATCH = new net.minecraft.util.IdleScratch<>(SurfaceScratch::new);
++
+     public void buildSurface(RandomState randomState, BiomeManager biomeManager, WorldGenerationContext generationContext, final ChunkAccess protoChunk, NoiseChunk noiseChunk, MaterialRule ruleSource, @Nullable Set<Holder<Biome>> possibleBiomes) {
+-        final BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
++        final SurfaceScratch pooled = SURFACE_SCRATCH.get();
++        final SurfaceScratch surfScratch;
++        if (!pooled.inUse) {
++            pooled.inUse = true;
++            surfScratch = pooled;
++        } else {
++            surfScratch = new SurfaceScratch();
++        }
++        try {
++            buildSurfaceInternal(randomState, biomeManager, generationContext, protoChunk, noiseChunk, ruleSource, possibleBiomes, surfScratch);
++        } finally {
++            if (surfScratch == pooled) {
++                surfScratch.inUse = false;
++            }
++        }
++    }
++
++    private void buildSurfaceInternal(RandomState randomState, BiomeManager biomeManager, WorldGenerationContext generationContext, final ChunkAccess protoChunk, NoiseChunk noiseChunk, MaterialRule ruleSource, @Nullable Set<Holder<Biome>> possibleBiomes, SurfaceScratch surfScratch) {
++        final BlockPos.MutableBlockPos blockpos_mutableblockpos = surfScratch.pos1;
+         final ChunkPos chunkpos = protoChunk.getPos();
+         int i = chunkpos.getMinBlockX();
+         int j = chunkpos.getMinBlockZ();
+@@ -119,77 +174,476 @@ public class MaterialSystem {
          DensitySamplerSet densitysamplerset = noiseChunk.cachingSamplers();
  
          Objects.requireNonNull(biomeManager);
@@ -49,16 +96,16 @@ index 041f31b..63450d8 100644
 +
 +        try (MaterialRuleContext materialrulecontext = new MaterialRuleContext(this, randomState, densityvolume1, densitysamplerset, biomeManager::getBiome, biomeManager, generationContext, possibleBiomes, noiseChunk.bufferPool())) {
 +            RuleEvaluator ruleevaluator = ruleSource.compile(materialrulecontext);
-+            BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
++            BlockPos.MutableBlockPos blockpos_mutableblockpos1 = surfScratch.pos2;
 +
 +            final int maxSubSurfY = ruleevaluator.maxSubSurfaceY();
 +            final boolean canSkipDeadBand = maxSubSurfY < Integer.MAX_VALUE && !ruleevaluator.subSurfaceUsesDepthOrWater();
 +            final RuleEvaluator subSurfEval = canSkipDeadBand ? ruleevaluator.subSurfaceEvaluator() : ruleevaluator;
 +            final int surfFloorBase = ruleevaluator.maxSurfaceFloorDepthBase();
 +            final boolean surfFloorAddSurf = ruleevaluator.maxSurfaceFloorDepthAddsSurface();
-+            final int[] preSurfDepth = canSkipDeadBand ? new int[256] : null;
-+            final int[] preMinSurf = canSkipDeadBand ? new int[256] : null;
-+            final boolean[] preFilledSections = canSkipDeadBand ? new boolean[secCount] : null;
++            final int[] preSurfDepth = canSkipDeadBand ? surfScratch.preSurfDepth : null;
++            final int[] preMinSurf = canSkipDeadBand ? surfScratch.preMinSurf : null;
++            final boolean[] preFilledSections = canSkipDeadBand ? surfScratch.ensureFilledSections(secCount) : null;
 +
 +            if (canSkipDeadBand) {
 +                this.prefillConstantSubSurfaceSections(sections, minSecY, secCount, k, l, maxSubSurfY, subSurfEval,
@@ -555,7 +602,7 @@ index 041f31b..63450d8 100644
      }
  
      private static int getSurfaceGradientX(ChunkAccess protoChunk, int x, int z) {
-@@ -203,7 +620,17 @@ public class MaterialSystem {
+@@ -203,7 +657,17 @@ public class MaterialSystem {
      protected int getSurfaceDepth(int blockX, int blockZ) {
          double d0 = (double) this.surfaceNoise.get((double) blockX, 0.0D, (double) blockZ);
  
@@ -574,7 +621,7 @@ index 041f31b..63450d8 100644
      }
  
      protected double getSurfaceSecondary(int blockX, int blockZ) {
-@@ -218,12 +645,66 @@ public class MaterialSystem {
+@@ -218,12 +682,66 @@ public class MaterialSystem {
          return this.seaLevel;
      }
  
@@ -642,7 +689,7 @@ index 041f31b..63450d8 100644
          int i = pos.getX();
          int j = pos.getY();
          int k = pos.getZ();
-@@ -232,7 +713,7 @@ public class MaterialSystem {
+@@ -232,7 +750,7 @@ public class MaterialSystem {
  
          materialrulecontext.updateXZ(i, k, l, i1);
          materialrulecontext.updateY(1, 1, underFluid ? j + 1 : Integer.MIN_VALUE, j);

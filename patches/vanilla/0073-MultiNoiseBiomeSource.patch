@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
-index f59a1cd..f2f229e 100644
+index f59a1cd..496ee86 100644
 --- a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
 +++ b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
 @@ -26,6 +26,7 @@ public class MultiNoiseBiomeSource extends BiomeSource {
@@ -32,7 +32,7 @@ index f59a1cd..f2f229e 100644
      }
  
      @Override
-@@ -65,31 +71,250 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+@@ -65,31 +71,401 @@ public class MultiNoiseBiomeSource extends BiomeSource {
  
      @Override
      public BiomeResolver createResolver(Climate.Sampler sampler) {
@@ -52,14 +52,170 @@ index f59a1cd..f2f229e 100644
 +        };
 +    }
 +
++    private static final class ColumnScratch {
++        boolean inUse;
++        long[] t0 = new long[16];
++        long[] t1 = new long[16];
++        long[] t2 = new long[16];
++        long[] t3 = new long[16];
++        long[] t5 = new long[16];
++        long[] lockMinD = new long[16];
++        @SuppressWarnings("unchecked")
++        Holder<Biome>[] lockMinB = new Holder[16];
++        int[] lockMinNode = new int[16];
++        long[] lockMaxD = new long[16];
++        @SuppressWarnings("unchecked")
++        Holder<Biome>[] lockMaxB = new Holder[16];
++        int[] lockMaxNode = new int[16];
++        final int[] sharedHint = new int[]{-1};
++
++        @SuppressWarnings("unchecked")
++        void ensure(int colCount) {
++            if (this.t0.length < colCount) {
++                this.t0 = new long[colCount];
++                this.t1 = new long[colCount];
++                this.t2 = new long[colCount];
++                this.t3 = new long[colCount];
++                this.t5 = new long[colCount];
++                this.lockMinD = new long[colCount];
++                this.lockMinB = new Holder[colCount];
++                this.lockMinNode = new int[colCount];
++                this.lockMaxD = new long[colCount];
++                this.lockMaxB = new Holder[colCount];
++                this.lockMaxNode = new int[colCount];
++            }
++            java.util.Arrays.fill(this.lockMinB, 0, colCount, null);
++            java.util.Arrays.fill(this.lockMaxB, 0, colCount, null);
++            this.sharedHint[0] = -1;
++        }
++
++        void release(int colCount) {
++            java.util.Arrays.fill(this.lockMinB, 0, colCount, null);
++            java.util.Arrays.fill(this.lockMaxB, 0, colCount, null);
++        }
++    }
++
++    private static final net.minecraft.util.IdleScratch<ColumnScratch> COLUMN_SCRATCH = new net.minecraft.util.IdleScratch<>(ColumnScratch::new);
++
 +    @Override
 +    public BiomeSource.ScopedBiomeResolver createScopedResolverForChunk(Climate.Sampler sampler, int minQuartX, int minQuartY, int minQuartZ, int quartSizeX, int quartSizeY, int quartSizeZ) {
 +        final int minBX = QuartPos.toBlock(minQuartX);
 +        final int minBY = QuartPos.toBlock(minQuartY);
 +        final int minBZ = QuartPos.toBlock(minQuartZ);
++        final Climate.ParameterList<Holder<Biome>> params = this.parameters();
++        final int colCount = quartSizeX * quartSizeZ;
++
++        // PillowMC: 2D-aware climate sampling — when the 5 non-depth climate channels are Y-invariant
++        // (true for Overworld & Nether), sample them on 2D (quartSizeX x 1 x quartSizeZ) instead of 3D (96x smaller!)
++        // and pre-quantize once per column instead of once per Y cell (96x fewer quantizations, 0 per-chunk array allocs).
++        final boolean allFive2D = quartSizeY > 1
++                && sampler.temperature().isYInvariant()
++                && sampler.humidity().isYInvariant()
++                && sampler.continentalness().isYInvariant()
++                && sampler.erosion().isYInvariant()
++                && sampler.weirdness().isYInvariant();
++
++        if (allFive2D) {
++            final DensityVolume vol2d = new DensityVolume(quartSizeX, 1, quartSizeZ, minBX, minBY, minBZ, 4, 4, 4);
++            final DensityVolume vol3d = new DensityVolume(quartSizeX, quartSizeY, quartSizeZ, minBX, minBY, minBZ, 4, 4, 4);
++            final boolean depth2D = sampler.depth().isYInvariant();
++            final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db0 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(colCount);
++            final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db1 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(colCount);
++            final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db2 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(colCount);
++            final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db3 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(colCount);
++            final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db4 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(depth2D ? colCount : vol3d.size());
++            final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db5 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(colCount);
++            try {
++                sampler.temperature().sampleVolume(db0, vol2d);
++                sampler.humidity().sampleVolume(db1, vol2d);
++                sampler.continentalness().sampleVolume(db2, vol2d);
++                sampler.erosion().sampleVolume(db3, vol2d);
++                sampler.depth().sampleVolume(db4, depth2D ? vol2d : vol3d);
++                sampler.weirdness().sampleVolume(db5, vol2d);
++            } catch (Throwable t) {
++                db0.close(); db1.close(); db2.close(); db3.close(); db4.close(); db5.close();
++                throw t;
++            }
++            final float[] b0 = db0.rawValues();
++            final float[] b1 = db1.rawValues();
++            final float[] b2 = db2.rawValues();
++            final float[] b3 = db3.rawValues();
++            final float[] b4 = db4.rawValues();
++            final float[] b5 = db5.rawValues();
++            final ColumnScratch pooled = COLUMN_SCRATCH.get();
++            final ColumnScratch sc;
++            if (!pooled.inUse) {
++                pooled.inUse = true;
++                sc = pooled;
++            } else {
++                sc = new ColumnScratch();
++            }
++            sc.ensure(colCount);
++            final long[] t0Arr = sc.t0;
++            final long[] t1Arr = sc.t1;
++            final long[] t2Arr = sc.t2;
++            final long[] t3Arr = sc.t3;
++            final long[] t5Arr = sc.t5;
++            for (int c = 0; c < colCount; ++c) {
++                t0Arr[c] = Climate.quantizeCoord(b0[c]);
++                t1Arr[c] = Climate.quantizeCoord(b1[c]);
++                t2Arr[c] = Climate.quantizeCoord(b2[c]);
++                t3Arr[c] = Climate.quantizeCoord(b3[c]);
++                t5Arr[c] = Climate.quantizeCoord(b5[c]);
++            }
++            // Return the 5 small 2D buffers immediately; only db4 (depth) stays live during fillBiomesFromNoise!
++            db0.close(); db1.close(); db2.close(); db3.close(); db5.close();
++
++            final long globalMinD = params.getGlobalMinDepth();
++            final long globalMaxD = params.getGlobalMaxDepth();
++            final long[] colLockMinD = sc.lockMinD;
++            final Holder<Biome>[] colLockMinB = sc.lockMinB;
++            final int[] colLockMinNode = sc.lockMinNode;
++            final long[] colLockMaxD = sc.lockMaxD;
++            final Holder<Biome>[] colLockMaxB = sc.lockMaxB;
++            final int[] colLockMaxNode = sc.lockMaxNode;
++            final int[] sharedHint = sc.sharedHint;
++
++            return new BiomeSource.ScopedBiomeResolver() {
++                @Override
++                public Holder<Biome> getNoiseBiome(int k1, int l1, int i2) {
++                    int col = (k1 - minQuartX) + (i2 - minQuartZ) * quartSizeX;
++                    long t4 = Climate.quantizeCoord(depth2D ? b4[col] : b4[(l1 - minQuartY) + col * quartSizeY]);
++                    Holder<Biome> lb = colLockMinB[col];
++                    if (lb != null && sharedHint[0] == colLockMinNode[col] && t4 <= colLockMinD[col]) {
++                        return lb;
++                    }
++                    Holder<Biome> hb = colLockMaxB[col];
++                    if (hb != null && sharedHint[0] == colLockMaxNode[col] && t4 >= colLockMaxD[col]) {
++                        return hb;
++                    }
++                    Holder<Biome> res = params.findValueRawWithHint(t0Arr[col], t1Arr[col], t2Arr[col], t3Arr[col], t4, t5Arr[col], sharedHint);
++                    int found = sharedHint[0];
++                    if (t4 <= globalMinD && params.isLeafAtGlobalMinDepth(found)) {
++                        colLockMinD[col] = t4;
++                        colLockMinB[col] = res;
++                        colLockMinNode[col] = found;
++                    } else if (t4 >= globalMaxD && params.isLeafAtGlobalMaxDepth(found)) {
++                        colLockMaxD[col] = t4;
++                        colLockMaxB[col] = res;
++                        colLockMaxNode[col] = found;
++                    }
++                    return res;
++                }
++
++                @Override
++                public void close() {
++                    sc.release(colCount);
++                    if (sc == pooled) {
++                        sc.inUse = false;
++                    }
++                    db4.close();
++                }
++            };
++        }
++
 +        final DensityVolume vol3d = new DensityVolume(quartSizeX, quartSizeY, quartSizeZ, minBX, minBY, minBZ, 4, 4, 4);
 +        final int volSize = vol3d.size();
-+        final Climate.ParameterList<Holder<Biome>> params = this.parameters();
 +
 +        final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db0 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(volSize);
 +        final net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer db1 = net.minecraft.world.level.levelgen.densityfunction.DensityBufferArena.GLOBAL.acquire(volSize);
@@ -114,7 +270,6 @@ index f59a1cd..f2f229e 100644
 +
 +        final long globalMinD = params.getGlobalMinDepth();
 +        final long globalMaxD = params.getGlobalMaxDepth();
-+        final int colCount = quartSizeX * quartSizeZ;
 +
 +        return new BiomeSource.ScopedBiomeResolver() {
 +            private final int[] sharedHint = new int[]{-1};
@@ -146,13 +301,11 @@ index f59a1cd..f2f229e 100644
 +                long t5 = Climate.quantizeCoord(b5[j2]);
 +                if (t0 == this.colLastT0[col] && t1 == this.colLastT1[col] && t2 == this.colLastT2[col] && t3 == this.colLastT3[col] && t5 == this.colLastT5[col]) {
 +                    Holder<Biome> lb = this.colLockMinB[col];
-+                    if (lb != null && t4 <= this.colLockMinD[col]) {
-+                        this.sharedHint[0] = this.colLockMinNode[col];
++                    if (lb != null && this.sharedHint[0] == this.colLockMinNode[col] && t4 <= this.colLockMinD[col]) {
 +                        return lb;
 +                    }
 +                    Holder<Biome> hb = this.colLockMaxB[col];
-+                    if (hb != null && t4 >= this.colLockMaxD[col]) {
-+                        this.sharedHint[0] = this.colLockMaxNode[col];
++                    if (hb != null && this.sharedHint[0] == this.colLockMaxNode[col] && t4 >= this.colLockMaxD[col]) {
 +                        return hb;
 +                    }
 +                } else {
@@ -268,13 +421,11 @@ index f59a1cd..f2f229e 100644
 +                long t5 = Climate.quantizeCoord(b5[j2]);
 +                if (t0 == this.colLastT0[col] && t1 == this.colLastT1[col] && t2 == this.colLastT2[col] && t3 == this.colLastT3[col] && t5 == this.colLastT5[col]) {
 +                    Holder<Biome> lb = this.colLockMinB[col];
-+                    if (lb != null && t4 <= this.colLockMinD[col]) {
-+                        this.sharedHint[0] = this.colLockMinNode[col];
++                    if (lb != null && this.sharedHint[0] == this.colLockMinNode[col] && t4 <= this.colLockMinD[col]) {
 +                        return lb;
 +                    }
 +                    Holder<Biome> hb = this.colLockMaxB[col];
-+                    if (hb != null && t4 >= this.colLockMaxD[col]) {
-+                        this.sharedHint[0] = this.colLockMaxNode[col];
++                    if (hb != null && this.sharedHint[0] == this.colLockMaxNode[col] && t4 >= this.colLockMaxD[col]) {
 +                        return hb;
 +                    }
 +                } else {

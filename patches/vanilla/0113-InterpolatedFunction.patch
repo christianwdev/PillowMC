@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
-index 3aa7b12..60bebbd 100644
+index 3aa7b12..9f0a3d3 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
-@@ -64,99 +64,264 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+@@ -64,99 +64,311 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
  
              try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
                  this.sampleWithBlockStep(context, scopeddensitybuffer, densityvolume1);
@@ -24,7 +24,7 @@ index 3aa7b12..60bebbd 100644
                  }
              }
 +        }
-+
+ 
 +        @Override
 +        public int checkRangeCoarse(SamplerContext context, DensityVolume volume, float minInc, float maxExc) {
 +            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1 || volume.size() < 1024) {
@@ -65,7 +65,7 @@ index 3aa7b12..60bebbd 100644
 +            }
 +            return 0;
 +        }
- 
++
 +        @Override
 +        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
 +            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1) {
@@ -117,7 +117,7 @@ index 3aa7b12..60bebbd 100644
 +            int cellSizeYCount = Math.floorMod(volume.maxBlockY(), cY) == 0 ? l1 : l1 + 1;
 +            int cellSizeZCount = Math.floorMod(volume.maxBlockZ(), cXz) == 0 ? i2 : i2 + 1;
 +            DensityVolume densityvolume1 = new DensityVolume(cellSizeXCount, cellSizeYCount, cellSizeZCount, i * cXz, j * cY, k * cXz, cXz, cY, cXz);
-+
+ 
 +            final float[] out = outputBuffer.rawValues();
 +            final int outSizeX = volume.sizeX();
 +            final int outSizeY = volume.sizeY();
@@ -128,7 +128,7 @@ index 3aa7b12..60bebbd 100644
 +            final int cellMinX = densityvolume1.minBlockX();
 +            final int cellMinY = densityvolume1.minBlockY();
 +            final int cellMinZ = densityvolume1.minBlockZ();
- 
++
 +            float[] cachedCells = context.getOrSampleCoarse(this.input, densityvolume1);
 +            if (cachedCells != null) {
 +                this.interpolateCellsInto(cachedCells, out, outSizeX, outSizeY, outSizeZ, outMinX, outMinY, outMinZ, cellMinX, cellMinY, cellMinZ, cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2);
@@ -217,6 +217,53 @@ index 3aa7b12..60bebbd 100644
 +
 +            // PillowMC: fast unrolled path for full aligned 4x8x4 cells (99.9% of Overworld chunk volume)
 +            if (l >= 0 && i1 >= 0 && j1 >= 0 && l + cXz <= outSizeX && i1 + cY <= outSizeY && j1 + cXz <= outSizeZ) {
++                if (cY == 8 && cXz == 4) {
++                    // PillowMC: interleave all 4 X columns per Z slice to break the 8-deep serial float-add latency chain
++                    // while remaining 100% IEEE-754 bit-exact with scalar f17 += f16!
++                    for (int i3 = 0; i3 < 4; ++i3) {
++                        float f8 = (float) i3 * xzInv;
++                        float f9 = Mth.lerp(f8, v000, v001);
++                        float f10 = Mth.lerp(f8, v010, v011);
++                        float f11 = Mth.lerp(f8, v100, v101);
++                        float f12 = Mth.lerp(f8, v110, v111);
++                        float d0 = f11 - f9;
++                        float d1 = f12 - f10;
++                        int baseCol = l + (j1 + i3) * outSizeX;
++
++                        float a0 = 0.0F * d0 + f9;
++                        float s0 = ((0.0F * d1 + f10) - a0) * yInv;
++                        float a1 = f9 + xzInv * d0;
++                        float s1 = ((f10 + xzInv * d1) - a1) * yInv;
++                        float f13_2 = 2.0F * xzInv;
++                        float a2 = f9 + f13_2 * d0;
++                        float s2 = ((f10 + f13_2 * d1) - a2) * yInv;
++                        float f13_3 = 3.0F * xzInv;
++                        float a3 = f9 + f13_3 * d0;
++                        float s3 = ((f10 + f13_3 * d1) - a3) * yInv;
++
++                        int idx0 = i1 + baseCol * outSizeY;
++                        int idx1 = idx0 + outSizeY;
++                        int idx2 = idx1 + outSizeY;
++                        int idx3 = idx2 + outSizeY;
++
++                        out[idx0] = a0; out[idx1] = a1; out[idx2] = a2; out[idx3] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 1] = a0; out[idx1 + 1] = a1; out[idx2 + 1] = a2; out[idx3 + 1] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 2] = a0; out[idx1 + 2] = a1; out[idx2 + 2] = a2; out[idx3 + 2] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 3] = a0; out[idx1 + 3] = a1; out[idx2 + 3] = a2; out[idx3 + 3] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 4] = a0; out[idx1 + 4] = a1; out[idx2 + 4] = a2; out[idx3 + 4] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 5] = a0; out[idx1 + 5] = a1; out[idx2 + 5] = a2; out[idx3 + 5] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 6] = a0; out[idx1 + 6] = a1; out[idx2 + 6] = a2; out[idx3 + 6] = a3;
++                        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
++                        out[idx0 + 7] = a0; out[idx1 + 7] = a1; out[idx2 + 7] = a2; out[idx3 + 7] = a3;
++                    }
++                    return;
++                }
 +                if (cY == 8) {
 +                    for (int i3 = 0; i3 < cXz; ++i3) {
 +                        float f8 = (float) i3 * xzInv;

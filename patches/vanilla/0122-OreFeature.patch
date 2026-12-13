@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index 9724af5..f484cdf 100644
+index 9724af5..9bfe54f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -1,17 +1,15 @@
@@ -62,7 +62,7 @@ index 9724af5..f484cdf 100644
 +    private volatile short[] replPlainSids;
 +    // Direct-mapped (Y band, state ID) -> first matching target. Only cache deterministic tests.
 +    // Entry format: ((((yBand << 16) | sid) + 1) << 8) | (matchIdx + 1) where matchIdx in [-1..254]; 0 means empty slot
-+    private record MatchCache(int epoch, int[] entries) {}
++    private record MatchCache(int epoch, int[] entries, boolean skipAirSections) {}
 +    private volatile MatchCache matchCache;
 +
      public OreFeature(List<BlockReplacement> targetStates, int size, float discardChanceOnAirExposure) {
@@ -222,7 +222,7 @@ index 9724af5..f484cdf 100644
                              }
                          }
                      }
-@@ -108,67 +227,204 @@ public class OreFeature extends AbstractOreFeature {
+@@ -108,67 +227,305 @@ public class OreFeature extends AbstractOreFeature {
          }
  
          try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
@@ -305,15 +305,34 @@ index 9724af5..f484cdf 100644
 +        return sids;
 +    }
 +
-+    private int[] currentMatches() {
++    private MatchCache currentMatchCache() {
 +        if (!deterministicTargets) return null;
 +        int epoch = FlatBlockStateIndex.tagEpoch();
 +        MatchCache cache = matchCache;
 +        if (cache == null || cache.epoch != epoch) {
++            boolean canSkipAir = this.yBoundCount == 0;
++            if (canSkipAir) {
++                BlockState[] airStates = {
++                    net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
++                    net.minecraft.world.level.block.Blocks.CAVE_AIR.defaultBlockState(),
++                    net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState()
++                };
++                RandomSource dummyRng = RandomSource.create(0L);
++                for (BlockReplacement br : this.targetStates) {
++                    RuleTest rt = br.target();
++                    for (BlockState air : airStates) {
++                        if (rt.test(air, BlockPos.ZERO, dummyRng)) {
++                            canSkipAir = false;
++                            break;
++                        }
++                    }
++                    if (!canSkipAir) break;
++                }
++            }
 +            // A finishing worker may still write to the previous epoch. Never reuse its array.
-+            matchCache = cache = new MatchCache(epoch, new int[512]);
++            matchCache = cache = new MatchCache(epoch, new int[512], canSkipAir);
 +        }
-+        return cache.entries;
++        return cache;
 +    }
 +
 +    private int bandAt(int y) {
@@ -327,16 +346,55 @@ index 9724af5..f484cdf 100644
 +            double[] spheres, OreScratch scratch, long[] visitedBits,
 +            int oreSize, int xStart, int yStart, int zStart, int rowsPerX, int rowWords) {
 +        final BlockPos.MutableBlockPos pos = scratch.orePos;
-+        final int[] matches = currentMatches();
++        final MatchCache cache = currentMatchCache();
++        final int[] matches = cache != null ? cache.entries : null;
++        final boolean skipAirSections = cache != null && cache.skipAirSections;
 +        final short[] replSids = getOrInitReplPlainSids();
 +        final BlockState[] byId = FlatBlockStateIndex.byIdTable();
 +        final boolean[] solid = FlatBlockStateIndex.plainSolidTable();
 +        final int minBuildY = level.getMinY();
 +        final int maxBuildY = level.getMaxY();
++        final boolean noYBounds = this.yBoundCount == 0;
++
++        // PillowMC: when writing through exact WorldGenRegion (non-upgrading), hoist exact writable XZ bounds
++        // once instead of calling level.ensureCanWrite(pos) on every single block inside every sphere.
++        final boolean hasRegionBounds;
++        final int writeMinX, writeMaxX, writeMinZ, writeMaxZ;
++        if (level.getClass() == net.minecraft.server.level.WorldGenRegion.class) {
++            net.minecraft.server.level.WorldGenRegion wgr = (net.minecraft.server.level.WorldGenRegion) level;
++            if (!wgr.pillowIsCenterUpgrading()) {
++                hasRegionBounds = true;
++                writeMinX = wgr.pillowMinWriteBlockX();
++                writeMaxX = wgr.pillowMaxWriteBlockX();
++                writeMinZ = wgr.pillowMinWriteBlockZ();
++                writeMaxZ = wgr.pillowMaxWriteBlockZ();
++            } else {
++                hasRegionBounds = false;
++                writeMinX = Integer.MIN_VALUE;
++                writeMaxX = Integer.MAX_VALUE;
++                writeMinZ = Integer.MIN_VALUE;
++                writeMaxZ = Integer.MAX_VALUE;
++            }
++        } else {
++            hasRegionBounds = false;
++            writeMinX = Integer.MIN_VALUE;
++            writeMaxX = Integer.MAX_VALUE;
++            writeMinZ = Integer.MIN_VALUE;
++            writeMaxZ = Integer.MAX_VALUE;
++        }
 +
 +        int placed = 0;
 +        int lastKey = -1;
 +        int lastMatch = -1;
++
++        // PillowMC: cache active chunk section & flatIds across consecutive (x, y, z) cells (eliminates >95% of BulkSectionAccess lookups)
++        int cachedSecX = Integer.MIN_VALUE;
++        int cachedSecY = Integer.MIN_VALUE;
++        int cachedSecZ = Integer.MIN_VALUE;
++        LevelChunkSection cachedSec = null;
++        short[] cachedFlat = null;
++        boolean cachedSecAir = true;
++        int cachedIncludedMask = 0;
 +
 +        for (int sphere = 0; sphere < oreSize; ++sphere) {
 +            int b = sphere << 2;
@@ -354,6 +412,13 @@ index 9724af5..f484cdf 100644
 +            int maxY = Math.min(Math.max(Mth.floor(centerY + radius), minY), maxBuildY);
 +            int maxZ = Math.max(Mth.floor(centerZ + radius), minZ);
 +
++            if (hasRegionBounds) {
++                if (minX < writeMinX) minX = writeMinX;
++                if (maxX > writeMaxX) maxX = writeMaxX;
++                if (minZ < writeMinZ) minZ = writeMinZ;
++                if (maxZ > writeMaxZ) maxZ = writeMaxZ;
++                if (minX > maxX || minZ > maxZ) continue;
++            }
 +            if (minY > maxY) continue;
 +            // These values are shared by all rows of the sphere. Keep vanilla's
 +            // double divisions and addition order at the boundary.
@@ -391,10 +456,16 @@ index 9724af5..f484cdf 100644
 +                double dx = (x + 0.5D - centerX) / radius;
 +                double xSq = dx * dx;
 +                if (xSq >= 1.0D) continue;
++                int secX = x >> 4;
++                int lx = x & 15;
 +                for (int y = minY; y <= maxY; ++y) {
 +                    double xySq = xSq + ySquared[y - yOrigin];
 +                    if (xySq >= 1.0D) continue;
++                    int secY = y >> 4;
++                    int ly = y & 15;
++                    int lyShift = ly << 8;
 +                    int row = ((x - xStart) * rowsPerX + y - yStart) * rowWords;
++                    int band = noYBounds ? 0 : bandAt(y);
 +                    for (int word = firstWord; word <= lastWord; ++word) {
 +                        // Skip cells already covered by earlier spheres before
 +                        // testing distance. Visit low bits first to preserve RNG order.
@@ -403,18 +474,36 @@ index 9724af5..f484cdf 100644
 +                        if (word == lastWord) fresh &= lastMask;
 +                        if (fresh == 0L) continue;
 +                        int baseZ = zStart + (word << 6);
-+                        int band = bandAt(y);
 +                        for (; fresh != 0L; fresh &= fresh - 1) {
 +                            int z = baseZ + Long.numberOfTrailingZeros(fresh);
 +                            if (!(xySq + zSquared[z - zOrigin] < 1.0D)) continue;
 +                            visitedBits[row + word] |= Long.lowestOneBit(fresh);
 +                            pos.set(x, y, z);
-+                            if (!level.ensureCanWrite(pos)) continue;
-+                            LevelChunkSection section = access.getSection(pos);
-+                            if (section == null) continue;
-+                            int lx = x & 15, ly = y & 15, lz = z & 15;
-+                            int index = (ly << 8) | (lz << 4) | lx;
-+                            short[] flat = section.getFlatIdsOrNull();
++                            if (!hasRegionBounds && !level.ensureCanWrite(pos)) continue;
++                            int secZ = z >> 4;
++                            LevelChunkSection section;
++                            short[] flat;
++                            if (secX == cachedSecX && secY == cachedSecY && secZ == cachedSecZ) {
++                                if (cachedSecAir) continue;
++                                section = cachedSec;
++                                flat = cachedFlat;
++                            } else {
++                                section = access.getSection(pos);
++                                cachedSecX = secX;
++                                cachedSecY = secY;
++                                cachedSecZ = secZ;
++                                cachedSec = section;
++                                cachedIncludedMask = 0;
++                                if (section == null || (skipAirSections && section.hasOnlyAir())) {
++                                    cachedFlat = null;
++                                    cachedSecAir = true;
++                                    continue;
++                                }
++                                cachedFlat = flat = section.getFlatIdsOrNull();
++                                cachedSecAir = false;
++                            }
++                            int lz = z & 15;
++                            int index = lyShift | (lz << 4) | lx;
 +                            int sid;
 +                            BlockState state;
 +                            if (flat != null) {
@@ -427,11 +516,11 @@ index 9724af5..f484cdf 100644
 +
 +                            int match;
 +                            if (matches != null && sid >= 0) {
-+                                int key = (band << 16) | sid;
++                                int key = noYBounds ? sid : ((band << 16) | sid);
 +                                if (key == lastKey) {
 +                                    match = lastMatch;
 +                                } else {
-+                                    int slot = (sid ^ (band * 73)) & 511;
++                                    int slot = (noYBounds ? sid : (sid ^ (band * 73))) & 511;
 +                                    int entry = matches[slot];
 +                                    if ((entry >>> 8) == key + 1) {
 +                                        match = (entry & 255) - 1;
@@ -441,10 +530,10 @@ index 9724af5..f484cdf 100644
                                      }
 +                                    lastKey = key;
 +                                    lastMatch = match;
-+                                }
+                                 }
 +                            } else {
 +                                match = matchTarget(state, pos, random);
-+                            }
+                             }
 +                            if (match < 0) continue;
 +                            if (discardChanceOnAirExposure > 0.0F &&
 +                                    !checkAirExposureFast(access, section, lx, ly, lz, random, pos, scratch.neighborPos)) {
@@ -452,15 +541,27 @@ index 9724af5..f484cdf 100644
 +                                while (++match < targetStates.size()) {
 +                                    if (canPlaceOreFast(state, access, section, lx, ly, lz, random,
 +                                            targetStates.get(match), pos, scratch.neighborPos)) break;
-                                 }
++                                }
 +                                if (match == targetStates.size()) continue;
 +                            }
 +                            short replacement = replSids[match];
 +                            if (flat != null && replacement >= 0 && solid[sid]) {
-+                                section.setFlatId(flat, index, replacement);
++                                if (match < 32) {
++                                    int bit = 1 << match;
++                                    if ((cachedIncludedMask & bit) == 0) {
++                                        section.includeFlatPaletteId(replacement, flat);
++                                        cachedIncludedMask |= bit;
++                                    }
++                                    flat[index] = replacement;
++                                } else {
++                                    section.setFlatId(flat, index, replacement);
++                                }
 +                            } else {
 +                                section.setBlockState(lx, ly, lz, replStates[match], false);
-                             }
++                                // Non-flat setBlockState could pack or leave flat mode; refresh cache if flat changed.
++                                cachedFlat = section.getFlatIdsOrNull();
++                                cachedIncludedMask = 0;
++                            }
 +                            ++placed;
                          }
                      }
