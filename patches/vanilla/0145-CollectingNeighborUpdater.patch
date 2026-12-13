@@ -1,0 +1,119 @@
+diff --git a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 79c215b..1640094 100644
+--- a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -11,6 +11,8 @@ import net.minecraft.world.flag.FeatureFlags;
+ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.LevelChunk;
++import org.bukkit.event.block.BlockPhysicsEvent;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ 
+@@ -19,8 +21,9 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final Level level;
+     private final int maxChainedNeighborUpdates;
+-    private final ArrayDeque<CollectingNeighborUpdater.NeighborUpdates> stack = new ArrayDeque();
+-    private final List<CollectingNeighborUpdater.NeighborUpdates> addedThisLayer = new ArrayList();
++    private byte redstoneExperiments = -1;
++    private final ArrayDeque<CollectingNeighborUpdater.NeighborUpdates> stack = new ArrayDeque<>();
++    private final List<CollectingNeighborUpdater.NeighborUpdates> addedThisLayer = new ArrayList<>();
+     private int count = 0;
+     private @Nullable Consumer<BlockPos> debugListener;
+ 
+@@ -29,6 +32,15 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         this.maxChainedNeighborUpdates = maxChainedNeighborUpdates;
+     }
+ 
++    private boolean isRedstoneExperiments() {
++        byte cached = this.redstoneExperiments;
++        if (cached < 0) {
++            cached = (byte) (this.level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS) ? 1 : 0);
++            this.redstoneExperiments = cached;
++        }
++        return cached != 0;
++    }
++
+     public void setDebugListener(@Nullable Consumer<BlockPos> debugListener) {
+         this.debugListener = debugListener;
+     }
+@@ -50,7 +62,7 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     @Override
+     public void updateNeighborsAtExceptFromFacing(BlockPos pos, Block block, @Nullable Direction skipDirection, @Nullable Orientation orientation) {
+-        this.addAndRun(pos, new CollectingNeighborUpdater.MultiNeighborUpdate(pos.immutable(), block, orientation, skipDirection));
++        this.addAndRun(pos, new CollectingNeighborUpdater.MultiNeighborUpdate(pos.immutable(), block, orientation, skipDirection, this.isRedstoneExperiments()));
+     }
+ 
+     private void addAndRun(BlockPos pos, CollectingNeighborUpdater.NeighborUpdates update) {
+@@ -139,13 +151,19 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         private final Block sourceBlock;
+         private @Nullable Orientation orientation;
+         private final @Nullable Direction skipDirection;
++        private final boolean redstoneExperiments;
+         private int idx = 0;
++        private int lastChunkX = Integer.MIN_VALUE;
++        private int lastChunkZ = Integer.MIN_VALUE;
++        private @Nullable LevelChunk lastChunk;
++        private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
+ 
+-        public MultiNeighborUpdate(BlockPos sourcePos, Block sourceBlock, @Nullable Orientation orientation, @Nullable Direction skipDirection) {
++        public MultiNeighborUpdate(BlockPos sourcePos, Block sourceBlock, @Nullable Orientation orientation, @Nullable Direction skipDirection, boolean redstoneExperiments) {
+             this.sourcePos = sourcePos;
+             this.sourceBlock = sourceBlock;
+             this.orientation = orientation;
+             this.skipDirection = skipDirection;
++            this.redstoneExperiments = redstoneExperiments;
+             if (NeighborUpdater.UPDATE_ORDER[this.idx] == skipDirection) {
+                 ++this.idx;
+             }
+@@ -155,19 +173,38 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         @Override
+         public boolean runNext(Level level) {
+             Direction direction = NeighborUpdater.UPDATE_ORDER[this.idx++];
+-            BlockPos blockpos = this.sourcePos.relative(direction);
+-            BlockState blockstate = level.getBlockState(blockpos);
+-            Orientation orientation = null;
++            int nx = this.sourcePos.getX() + direction.getStepX();
++            int ny = this.sourcePos.getY() + direction.getStepY();
++            int nz = this.sourcePos.getZ() + direction.getStepZ();
++            int cx = nx >> 4;
++            int cz = nz >> 4;
++            LevelChunk chunk = this.lastChunk;
++            if (cx != this.lastChunkX || cz != this.lastChunkZ) {
++                chunk = level.getChunkSource().getChunkNow(cx, cz);
++                this.lastChunkX = cx;
++                this.lastChunkZ = cz;
++                this.lastChunk = chunk;
++            }
++            this.scratchPos.set(nx, ny, nz);
++            BlockState blockstate = chunk != null ? chunk.getBlockState(this.scratchPos) : level.getBlockState(this.scratchPos);
++            boolean skipNoOp = !blockstate.getBlock().pillowHasNeighborChanged
++                    && (level.populating
++                        || (BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0
++                            && level.getCraftServer().isPrimaryThread()));
++            if (!skipNoOp) {
++                BlockPos blockpos = new BlockPos(nx, ny, nz);
++                Orientation orientation = null;
++
++                if (this.redstoneExperiments) {
++                    if (this.orientation == null) {
++                        this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
++                    }
+ 
+-            if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
+-                if (this.orientation == null) {
+-                    this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
++                    orientation = this.orientation.withFront(direction);
+                 }
+ 
+-                orientation = this.orientation.withFront(direction);
++                NeighborUpdater.executeUpdate(level, blockstate, blockpos, this.sourceBlock, orientation, false);
+             }
+-
+-            NeighborUpdater.executeUpdate(level, blockstate, blockpos, this.sourceBlock, orientation, false);
+             if (this.idx < NeighborUpdater.UPDATE_ORDER.length && NeighborUpdater.UPDATE_ORDER[this.idx] == this.skipDirection) {
+                 ++this.idx;
+             }

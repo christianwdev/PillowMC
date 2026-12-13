@@ -1,0 +1,70 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/BeaconBlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/BeaconBlockEntity.java
+index 8c56ec75a..4a7499d2f 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/BeaconBlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/BeaconBlockEntity.java
+@@ -153,21 +153,22 @@ public class BeaconBlockEntity extends BlockEntity implements MenuProvider, Name
+         int i = pos.getX();
+         int j = pos.getY();
+         int k = pos.getZ();
+-        BlockPos blockpos1;
++        // PillowMC: use MutableBlockPos for beam scan and double-buffer checkingBeamSections
++        BlockPos.MutableBlockPos scanPos = new BlockPos.MutableBlockPos();
+ 
+         if (entity.lastCheckY < j) {
+-            blockpos1 = pos;
+-            entity.checkingBeamSections = Lists.newArrayList();
+-            entity.lastCheckY = pos.getY() - 1;
++            scanPos.set(i, j, k);
++            entity.checkingBeamSections.clear();
++            entity.lastCheckY = j - 1;
+         } else {
+-            blockpos1 = new BlockPos(i, entity.lastCheckY + 1, k);
++            scanPos.set(i, entity.lastCheckY + 1, k);
+         }
+ 
+         BeaconBeamOwner.Section beaconbeamowner_section = entity.checkingBeamSections.isEmpty() ? null : (BeaconBeamOwner.Section) entity.checkingBeamSections.get(entity.checkingBeamSections.size() - 1);
+         int l = level.getHeight(Heightmap.Types.WORLD_SURFACE, i, k);
+ 
+-        for (int i1 = 0; i1 < 10 && blockpos1.getY() <= l; ++i1) {
+-            BlockState blockstate1 = level.getBlockState(blockpos1);
++        for (int i1 = 0; i1 < 10 && scanPos.getY() <= l; ++i1) {
++            BlockState blockstate1 = level.getBlockState(scanPos);
+             Block block = blockstate1.getBlock();
+ 
+             if (block instanceof BeaconBeamBlock beaconbeamblock) {
+@@ -194,7 +195,7 @@ public class BeaconBlockEntity extends BlockEntity implements MenuProvider, Name
+                 beaconbeamowner_section.increaseHeight();
+             }
+ 
+-            blockpos1 = blockpos1.above();
++            scanPos.setY(scanPos.getY() + 1);
+             ++entity.lastCheckY;
+         }
+ 
+@@ -215,7 +216,9 @@ public class BeaconBlockEntity extends BlockEntity implements MenuProvider, Name
+             entity.lastCheckY = level.getMinY() - 1;
+             boolean flag = k1 > 0;
+ 
++            List<BeaconBeamOwner.Section> prevBeamSections = entity.beamSections;
+             entity.beamSections = entity.checkingBeamSections;
++            entity.checkingBeamSections = prevBeamSections;
+             if (!level.isClientSide()) {
+                 boolean flag1 = entity.levels > 0;
+ 
+@@ -235,6 +238,7 @@ public class BeaconBlockEntity extends BlockEntity implements MenuProvider, Name
+ 
+     private static int updateBase(Level level, int x, int y, int z) {
+         int l = 0;
++        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+ 
+         for (int i1 = 1; i1 <= 4; l = i1++) {
+             int j1 = y - i1;
+@@ -247,7 +251,7 @@ public class BeaconBlockEntity extends BlockEntity implements MenuProvider, Name
+ 
+             for (int k1 = x - i1; k1 <= x + i1 && flag; ++k1) {
+                 for (int l1 = z - i1; l1 <= z + i1; ++l1) {
+-                    if (!level.getBlockState(new BlockPos(k1, j1, l1)).is(BlockTags.BEACON_BASE_BLOCKS)) {
++                    if (!level.getBlockState(cursor.set(k1, j1, l1)).is(BlockTags.BEACON_BASE_BLOCKS)) {
+                         flag = false;
+                         break;
+                     }

@@ -1,8 +1,39 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-index a538227a2..326789a4a 100644
+index a538227a2..d053dd90b 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-@@ -803,14 +803,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -104,6 +104,22 @@ public abstract class BlockBehaviour implements FeatureElement {
+     protected final Optional<ResourceKey<LootTable>> drops;
+     protected final String descriptionId;
+ 
++    private static final ClassValue<Boolean> HAS_NEIGHBOR_CHANGED_CACHE = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> cls) {
++            for (Class<?> c = cls; c != null && c != BlockBehaviour.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("neighborChanged", BlockState.class, Level.class, BlockPos.class, Block.class, Orientation.class, boolean.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    public final boolean pillowHasNeighborChanged;
++
+     public BlockBehaviour(BlockBehaviour.Properties properties) {
+         this.hasCollision = properties.hasCollision;
+         this.drops = properties.effectiveDrops();
+@@ -119,6 +135,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+         this.dynamicShape = properties.dynamicShape;
+         this.requiredFeatures = properties.requiredFeatures;
+         this.properties = properties;
++        this.pillowHasNeighborChanged = HAS_NEIGHBOR_CHANGED_CACHE.get(this.getClass());
+     }
+ 
+     public BlockBehaviour.Properties properties() {
+@@ -803,14 +820,9 @@ public abstract class BlockBehaviour implements FeatureElement {
  
      public abstract static class BlockStateBase extends StateHolder<Block, BlockState> implements TypedInstance<Block> {
  
@@ -19,7 +50,7 @@ index a538227a2..326789a4a 100644
          private final boolean useShapeForLightOcclusion;
          private final boolean isAir;
          private final boolean ignitedByLava;
-@@ -839,7 +834,6 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -839,7 +851,6 @@ public abstract class BlockBehaviour implements FeatureElement {
          private boolean isRandomlyTicking;
          private boolean solidRender;
          private VoxelShape occlusionShape;
@@ -27,7 +58,7 @@ index a538227a2..326789a4a 100644
          private boolean propagatesSkylightDown;
          private int lightDampening;
  
-@@ -899,18 +893,6 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -899,18 +910,6 @@ public abstract class BlockBehaviour implements FeatureElement {
              this.legacySolid = this.calculateSolid();
              this.occlusionShape = this.canOcclude ? ((Block) this.owner).getOcclusionShape(this.asState()) : Shapes.empty();
              this.solidRender = Block.isShapeFullBlock(this.occlusionShape);
@@ -46,7 +77,7 @@ index a538227a2..326789a4a 100644
              this.propagatesSkylightDown = ((Block) this.owner).propagatesSkylightDown(this.asState());
              this.lightDampening = ((Block) this.owner).getLightDampening(this.asState());
          }
-@@ -943,7 +925,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -943,7 +942,9 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public VoxelShape getFaceOcclusionShape(Direction direction) {
@@ -57,7 +88,7 @@ index a538227a2..326789a4a 100644
          }
  
          public VoxelShape getOcclusionShape() {
-@@ -1320,7 +1304,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1320,7 +1321,7 @@ public abstract class BlockBehaviour implements FeatureElement {
              private static final int SUPPORT_TYPE_COUNT = SupportType.values().length;
              public final VoxelShape collisionShape;
              public final boolean largeCollisionShape;
@@ -66,7 +97,7 @@ index a538227a2..326789a4a 100644
              public final boolean isCollisionShapeFullBlock;
  
              private Cache(BlockState state) {
-@@ -1333,20 +1317,21 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1333,20 +1334,21 @@ public abstract class BlockBehaviour implements FeatureElement {
                      this.largeCollisionShape = Arrays.stream(Direction.Axis.values()).anyMatch((direction_axis) -> {
                          return this.collisionShape.min(direction_axis) < 0.0D || this.collisionShape.max(direction_axis) > 1.0D;
                      });
