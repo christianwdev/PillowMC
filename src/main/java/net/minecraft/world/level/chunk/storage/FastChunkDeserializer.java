@@ -858,7 +858,7 @@ public final class FastChunkDeserializer {
             }
             StringTag.skipString(input);
 
-            NbtAccounter accounter = NbtAccounter.unlimitedHeap();
+            NbtAccounter accounter = RegionFile.chunkAccounter();
             boolean sawDataVersion = false;
             int dataVersion = Integer.MIN_VALUE;
             int xPos = 0;
@@ -1036,7 +1036,7 @@ public final class FastChunkDeserializer {
             }
 
             return new SerializableChunkData(containerFactory, chunkPos, minSecY, lastUpdate, inhabitedTime, chunkStatus, null, null, UpgradeData.EMPTY, heightmaps, packedTicks, postProcessing, isLightOn, sectionData, entities, blockEntities, structureData, persistentDataContainer, precomputedSky, poiMask);
-        } catch (IOException | IllegalArgumentException | net.minecraft.nbt.NbtException | net.minecraft.nbt.ReportedNbtException | net.minecraft.world.level.chunk.MissingPaletteEntryException e) {
+        } catch (IOException | IllegalArgumentException | net.minecraft.nbt.NbtException | net.minecraft.nbt.ReportedNbtException e) {
             return null;
         }
     }
@@ -1138,7 +1138,7 @@ public final class FastChunkDeserializer {
                 if (fieldType != TAG_LIST) return null;
                 byte elemType = input.readByte();
                 int size = input.readInt();
-                if (size <= 0) return null;
+                if (size <= 0 || size > 4096) return null;
                 if (elemType == TAG_STRING) {
                     if (size > (input.remaining() >>> 1)) return null;
                     if (size == 1) {
@@ -1270,7 +1270,7 @@ public final class FastChunkDeserializer {
                 if (fieldType != TAG_LIST) return null;
                 byte elemType = input.readByte();
                 int size = input.readInt();
-                if (size <= 0 || size > (input.remaining() >>> 1)) return null;
+                if (size <= 0 || size > 64 || size > (input.remaining() >>> 1)) return null;
                 if (elemType == TAG_STRING) {
                     if (size == 1) {
                         Holder<Biome> h = biomeLookup.get(input.readUTF());

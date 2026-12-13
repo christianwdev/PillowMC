@@ -3,6 +3,7 @@ import { delimiter, join } from 'node:path';
 import { at, bin, classes, classpath, nativeArgs, read, requireLine, run, testPath, vector } from './harness.mjs';
 
 const tests = {
+  ChunkIoWorldgenAudit: /CHUNK_IO_WORLDGEN_AUDIT_OK/,
   MobAi: /Verified 4 goal flags, callback mutations, memory expiry and attributes/,
   FlightTickets: /Verified loading tickets/,
   ParallelGeneration: /Verified support and collision shapes for [1-9]\d* states, 1000 claim cycles/,

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java b/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
-index c182c13..756373c 100644
+index c182c13..8aaf740 100644
 --- a/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
 +++ b/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
 @@ -5,7 +5,6 @@ import java.util.ArrayList;
@@ -39,15 +39,57 @@ index c182c13..756373c 100644
          this.pos = pos;
          if (!pos.isValid()) {
              throw new IllegalStateException("Trying to create chunk out of reasonable bounds: " + String.valueOf(pos));
-@@ -68,6 +72,7 @@ public abstract class GenerationChunkHolder {
-     CompletableFuture<ChunkResult<ChunkAccess>> applyStep(ChunkStep step, GeneratingChunkMap chunkMap, StaticCache2D<GenerationChunkHolder> cache) {
-         return this.isStatusDisallowed(step.targetStatus()) ? GenerationChunkHolder.UNLOADED_CHUNK_FUTURE : (this.acquireStatusBump(step.targetStatus()) ? chunkMap.applyStep(this, step, cache).handle((chunkaccess, throwable) -> {
-             if (throwable != null) {
-+                com.mojang.logging.LogUtils.getLogger().error("[PillowMC] Chunk step {} failed at {}", step.targetStatus(), this.pos, throwable);
-                 CrashReport crashreport = CrashReport.forThrowable(throwable, "Exception chunk generation/loading");
+@@ -66,17 +70,40 @@ public abstract class GenerationChunkHolder {
+     }
  
-                 BlockableEventLoop.relayDelayCrash(crashreport);
-@@ -102,7 +107,7 @@ public abstract class GenerationChunkHolder {
+     CompletableFuture<ChunkResult<ChunkAccess>> applyStep(ChunkStep step, GeneratingChunkMap chunkMap, StaticCache2D<GenerationChunkHolder> cache) {
+-        return this.isStatusDisallowed(step.targetStatus()) ? GenerationChunkHolder.UNLOADED_CHUNK_FUTURE : (this.acquireStatusBump(step.targetStatus()) ? chunkMap.applyStep(this, step, cache).handle((chunkaccess, throwable) -> {
+-            if (throwable != null) {
+-                CrashReport crashreport = CrashReport.forThrowable(throwable, "Exception chunk generation/loading");
++        ChunkStatus status = step.targetStatus();
++        if (this.isStatusDisallowed(status)) return UNLOADED_CHUNK_FUTURE;
++        if (!this.acquireStatusBump(status)) return this.getOrCreateFuture(status);
++        try {
++            return chunkMap.applyStep(this, step, cache).<ChunkResult<ChunkAccess>>thenApply(chunk -> {
++                this.completeFuture(status, chunk);
++                return ChunkResult.of(chunk);
++            }).whenComplete((result, failure) -> {
++                if (failure != null) {
++                    this.failStep(status, failure);
++                    BlockableEventLoop.relayDelayCrash(CrashReport.forThrowable(failure, "Exception chunk generation/loading"));
++                }
++            });
++        } catch (Throwable failure) {
++            this.failStep(status, failure);
++            throw failure;
++        }
++    }
+ 
+-                BlockableEventLoop.relayDelayCrash(crashreport);
+-            } else {
+-                this.completeFuture(step.targetStatus(), chunkaccess);
+-            }
++    private void failStep(ChunkStatus status, Throwable failure) {
++        // A neighbouring task may have joined the started step before it threw.
++        // Publish a terminal failure even if there were no waiters yet.
++        int index = status.getIndex();
++        var previous = this.futures.compareAndExchange(index, null, CompletableFuture.failedFuture(failure));
++        if (previous != null) previous.completeExceptionally(failure);
++    }
+ 
+-            return ChunkResult.of(chunkaccess);
+-        }) : this.getOrCreateFuture(step.targetStatus()));
++    void failTask(ChunkGenerationTask failed, Throwable failure) {
++        if (!this.task.compareAndSet(failed, null)) return;
++        ChunkStatus started = this.startedWork.get();
++        for (int i = started == null ? 0 : started.getIndex() + 1; i <= failed.targetStatus.getIndex(); i++) {
++            var pending = this.futures.get(i);
++            if (pending != null && pending.completeExceptionally(failure)) this.futures.compareAndSet(i, pending, null);
++        }
+     }
+ 
+     protected void updateHighestAllowedStatus(ChunkMap scheduler) {
+@@ -102,7 +129,7 @@ public abstract class GenerationChunkHolder {
              CompletableFuture<ChunkResult<ChunkAccess>> completablefuture1 = (CompletableFuture) this.futures.get(i);
  
              Objects.requireNonNull(completablefuture1);
@@ -56,7 +98,7 @@ index c182c13..756373c 100644
  
              if (!(chunkaccess instanceof ProtoChunk)) {
                  throw new IllegalStateException("Trying to replace a ProtoChunk, but found " + String.valueOf(chunkaccess));
-@@ -111,12 +116,13 @@ public abstract class GenerationChunkHolder {
+@@ -111,12 +138,13 @@ public abstract class GenerationChunkHolder {
              if (!this.futures.compareAndSet(i, completablefuture1, completablefuture)) {
                  throw new IllegalStateException("Future changed by other thread while trying to replace it");
              }
@@ -71,7 +113,7 @@ index c182c13..756373c 100644
      }
  
      private void rescheduleChunkTask(ChunkMap scheduler, @Nullable ChunkStatus status) {
-@@ -146,7 +152,7 @@ public abstract class GenerationChunkHolder {
+@@ -146,7 +174,7 @@ public abstract class GenerationChunkHolder {
              while (completablefuture == null) {
                  CompletableFuture<ChunkResult<ChunkAccess>> completablefuture1 = new CompletableFuture();
  
@@ -80,7 +122,7 @@ index c182c13..756373c 100644
                  if (completablefuture == null) {
                      if (this.isStatusDisallowed(status)) {
                          this.failAndClearPendingFuture(i, completablefuture1);
-@@ -176,7 +182,7 @@ public abstract class GenerationChunkHolder {
+@@ -176,7 +204,7 @@ public abstract class GenerationChunkHolder {
      }
  
      private void failAndClearPendingFuture(int index, CompletableFuture<ChunkResult<ChunkAccess>> previous) {
@@ -89,22 +131,24 @@ index c182c13..756373c 100644
              throw new IllegalStateException("Nothing else should replace the future here");
          }
      }
-@@ -189,11 +195,13 @@ public abstract class GenerationChunkHolder {
+@@ -189,11 +217,15 @@ public abstract class GenerationChunkHolder {
              CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.futures.get(i);
  
              if (completablefuture == null) {
 -                if (this.futures.compareAndSet(i, (Object) null, CompletableFuture.completedFuture(chunkresult))) {
 +                if (this.futures.compareAndSet(i, null, CompletableFuture.completedFuture(chunkresult))) {
-+                    this.completedChunks.setRelease(i, chunk);
++                    // Completing a future may synchronously run replaceProtoChunk.
++                    this.completedChunks.compareAndSet(i, null, chunk);
                      return;
                  }
              } else {
                  if (completablefuture.complete(chunkresult)) {
-+                    this.completedChunks.setRelease(i, chunk);
++                    // Completing a future may synchronously run replaceProtoChunk.
++                    this.completedChunks.compareAndSet(i, null, chunk);
                      return;
                  }
  
-@@ -227,6 +235,11 @@ public abstract class GenerationChunkHolder {
+@@ -227,6 +259,11 @@ public abstract class GenerationChunkHolder {
      }
  
      private boolean acquireStatusBump(ChunkStatus status) {
@@ -116,7 +160,7 @@ index c182c13..756373c 100644
          ChunkStatus chunkstatus1 = status == ChunkStatus.EMPTY ? null : status.getParent();
          ChunkStatus chunkstatus2 = (ChunkStatus) this.startedWork.compareAndExchange(chunkstatus1, status);
  
-@@ -249,31 +262,33 @@ public abstract class GenerationChunkHolder {
+@@ -249,31 +286,33 @@ public abstract class GenerationChunkHolder {
  
      protected abstract void addSaveDependency(CompletableFuture<?> sync);
  
@@ -165,7 +209,7 @@ index c182c13..756373c 100644
      }
  
      public @Nullable ChunkAccess getChunkIfPresent(ChunkStatus status) {
-@@ -293,8 +308,12 @@ public abstract class GenerationChunkHolder {
+@@ -293,8 +332,12 @@ public abstract class GenerationChunkHolder {
      }
  
      public @Nullable ChunkStatus getPersistedStatus() {

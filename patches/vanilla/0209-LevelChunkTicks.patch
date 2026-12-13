@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java b/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
-index 3ae16bf..23e187b 100644
+index 3ae16bf..db34aa9 100644
 --- a/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
 +++ b/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
 @@ -1,7 +1,9 @@
@@ -12,7 +12,7 @@ index 3ae16bf..23e187b 100644
  import java.util.Comparator;
  import java.util.Iterator;
  import java.util.List;
-@@ -17,25 +19,135 @@ import org.jspecify.annotations.Nullable;
+@@ -17,25 +19,142 @@ import org.jspecify.annotations.Nullable;
  public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T> {
  
      private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
@@ -83,14 +83,23 @@ index 3ae16bf..23e187b 100644
      public LevelChunkTicks(List<SavedTick<T>> pendingTicks) {
 -        this.tickQueue = new PriorityQueue(ScheduledTick.DRAIN_ORDER);
 -        this.ticksPerPosition = new ObjectOpenCustomHashSet(ScheduledTick.UNIQUE_TICK_HASH);
-         this.pendingTicks = pendingTicks;
- 
-         for (SavedTick<T> savedtick : pendingTicks) {
--            this.ticksPerPosition.add(ScheduledTick.probe(savedtick.type(), savedtick.pos()));
-+            this.addPositionIndex(savedtick.pos(), savedtick.type());
-         }
+-        this.pendingTicks = pendingTicks;
++        // Keep the first scheduled tick for each (position, type), as schedule() does.
++        List<SavedTick<T>> unique = null;
++        int index = 0;
++        for (SavedTick<T> saved : pendingTicks) {
++            if (this.addPositionIndex(saved.pos(), saved.type())) {
++                if (unique != null) unique.add(saved);
++            } else if (unique == null) {
++                unique = new java.util.ArrayList<>(pendingTicks.subList(0, index));
++            }
++            ++index;
++        }
++        this.pendingTicks = unique == null ? pendingTicks : unique;
 +    }
-+
+ 
+-        for (SavedTick<T> savedtick : pendingTicks) {
+-            this.ticksPerPosition.add(ScheduledTick.probe(savedtick.type(), savedtick.pos()));
 +    private boolean addPositionIndex(BlockPos pos, T type) {
 +        if (isPackable(pos)) {
 +            if (this.ticksByPos == null) {
@@ -110,7 +119,7 @@ index 3ae16bf..23e187b 100644
 +            }
 +            this.ticksByPos.put(key, new MultiType(existing, type));
 +            return true;
-+        }
+         }
 +        if (this.overflowTicksPerPosition == null) {
 +            this.overflowTicksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
 +        }
@@ -156,7 +165,7 @@ index 3ae16bf..23e187b 100644
      }
  
      public void setOnTickAdded(@Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded) {
-@@ -43,14 +155,25 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -43,14 +162,25 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
      }
  
      public @Nullable ScheduledTick<T> peek() {
@@ -184,7 +193,7 @@ index 3ae16bf..23e187b 100644
          }
  
          return scheduledtick;
-@@ -58,26 +181,76 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -58,26 +188,76 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
  
      @Override
      public void schedule(ScheduledTick<T> tick) {
@@ -265,7 +274,7 @@ index 3ae16bf..23e187b 100644
          Iterator<ScheduledTick<T>> iterator = this.tickQueue.iterator();
  
          while (iterator.hasNext()) {
-@@ -85,35 +258,53 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -85,35 +265,53 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
  
              if (test.test(scheduledtick)) {
                  iterator.remove();
@@ -328,7 +337,7 @@ index 3ae16bf..23e187b 100644
          }
  
          return list;
-@@ -129,5 +320,6 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -129,5 +327,6 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
          }
  
          this.pendingTicks = null;

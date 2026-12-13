@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 1ddf32a20..2ceddd978 100644
+index 1ddf32a20..af9931471 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -3,7 +3,6 @@ package net.minecraft.server.level;
@@ -42,7 +42,7 @@ index 1ddf32a20..2ceddd978 100644
      public volatile Long2ObjectLinkedOpenHashMap<ChunkHolder> visibleChunkMap;
      private final Long2ObjectLinkedOpenHashMap<ChunkHolder> pendingUnloads;
      private final List<ChunkGenerationTask> pendingGenerationTasks;
-@@ -150,12 +156,108 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -150,12 +156,107 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      private final ChunkStatusUpdateListener chunkStatusListener;
      public final ChunkMap.DistanceManager distanceManager;
      private final PlayerMap playerMap;
@@ -130,8 +130,7 @@ index 1ddf32a20..2ceddd978 100644
 +            }
 +            return null;
 +        } catch (Exception ex) {
-+            ChunkMap.LOGGER.error("Failed to materialize existing chunk {}", pos, ex);
-+            return null;
++            throw new CompletionException(ex);
 +        }
 +    }
 +
@@ -151,7 +150,7 @@ index 1ddf32a20..2ceddd978 100644
      public int serverViewDistance;
      private final WorldGenContext worldGenContext;
  
-@@ -182,7 +284,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -182,7 +283,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
      public ChunkMap(ServerLevel level, LevelStorageSource.LevelStorageAccess levelStorage, DataFixer dataFixer, StructureTemplateManager structureManager, Executor executor, BlockableEventLoop<Runnable> mainThreadExecutor, LightChunkGetter chunkGetter, ChunkGenerator generator, ChunkStatusUpdateListener chunkStatusListener, TicketStorage ticketStorage, int serverViewDistance, boolean syncWrites) {
          super(new RegionStorageInfo(levelStorage.getLevelId(), level.dimension(), "chunk"), levelStorage.getDimensionPath(level.dimension()).resolve("region"), dataFixer, syncWrites, DataFixTypes.CHUNK);
@@ -161,7 +160,7 @@ index 1ddf32a20..2ceddd978 100644
          this.pendingUnloads = new Long2ObjectLinkedOpenHashMap();
          this.pendingGenerationTasks = new ArrayList();
          this.toDrop = new LongOpenHashSet();
-@@ -216,7 +319,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -216,7 +318,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          ConsecutiveExecutor consecutiveexecutor = new ConsecutiveExecutor(executor, "worldgen");
  
          this.chunkStatusListener = chunkStatusListener;
@@ -170,7 +169,7 @@ index 1ddf32a20..2ceddd978 100644
  
          this.worldgenTaskDispatcher = new ChunkTaskDispatcher(consecutiveexecutor, executor);
          this.lightTaskDispatcher = new ChunkTaskDispatcher(consecutiveexecutor1, executor);
-@@ -426,6 +529,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -426,6 +528,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  }
  
                  this.updatingChunkMap.put(node, chunk);
@@ -178,7 +177,7 @@ index 1ddf32a20..2ceddd978 100644
                  this.modified = true;
              }
  
-@@ -503,7 +607,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -503,7 +606,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public boolean hasWork() {
@@ -204,7 +203,7 @@ index 1ddf32a20..2ceddd978 100644
      }
  
      private void processUnloads(BooleanSupplier haveTime) {
-@@ -513,6 +634,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -513,6 +633,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
              if (chunkholder != null) {
                  this.updatingChunkMap.remove(i);
@@ -212,7 +211,7 @@ index 1ddf32a20..2ceddd978 100644
                  this.pendingUnloads.put(i, chunkholder);
                  this.modified = true;
                  this.scheduleUnload(i, chunkholder);
-@@ -536,7 +658,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -536,7 +657,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          int j = 0;
          LongIterator longiterator = this.chunksToEagerlySave.iterator();
  
@@ -221,7 +220,7 @@ index 1ddf32a20..2ceddd978 100644
              long k = longiterator.nextLong();
              ChunkHolder chunkholder = (ChunkHolder) this.visibleChunkMap.get(k);
              ChunkAccess chunkaccess = chunkholder != null ? chunkholder.getLatestChunk() : null;
-@@ -599,24 +721,47 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -599,24 +720,32 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          if (!this.modified) {
              return false;
          } else {
@@ -243,6 +242,9 @@ index 1ddf32a20..2ceddd978 100644
 +            return CompletableFuture.completedFuture(preloaded);
 +        }
  
+-                if (serializablechunkdata == null) {
+-                    ChunkMap.LOGGER.error("Chunk file at {} is missing level data, skipping", pos);
+-                }
 +        // PillowMC: zero-hop fast path when both chunk and POI regions are already known absent in cache/header.
 +        if (this.isDefinitelyAbsent(pos)) {
 +            CompletableFuture<?> poiFuture = this.poiManager.prefetch(pos);
@@ -253,30 +255,73 @@ index 1ddf32a20..2ceddd978 100644
 +                return this.handleChunkLoadFailure(throwable, pos);
 +            }, this.mainThreadExecutor);
 +        }
-+
-+        // PillowMC: single-pass direct streaming NBT parse into SerializableChunkData on parallel IO reader threads,
-+        // falling back seamlessly to upgradeChunkTag + SerializableChunkData.parse for legacy/special/corrupt chunks.
-+        int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
-+        CompletableFuture<Optional<SerializableChunkData>> completablefuture = this.readChunkDirect(pos, this.level, this.level.palettedContainerFactory(), currentVersion).thenApply((optional) -> {
-+            return optional.map((result) -> {
-+                SerializableChunkData serializablechunkdata = result.direct();
-                 if (serializablechunkdata == null) {
--                    ChunkMap.LOGGER.error("Chunk file at {} is missing level data, skipping", pos);
-+                    CompoundTag upgraded = this.upgradeChunkTag(result.fallback(), pos);
-+                    serializablechunkdata = SerializableChunkData.parse(this.level, this.level.palettedContainerFactory(), upgraded);
-+                    if (serializablechunkdata == null) {
-+                        ChunkMap.LOGGER.error("Chunk file at {} is missing level data, skipping", pos);
-+                    }
-                 }
--
-                 return serializablechunkdata;
-             });
+ 
+-                return serializablechunkdata;
+-            });
 -        }, Util.backgroundExecutor().forName("parseChunk"));
-+        });
++        CompletableFuture<Optional<SerializableChunkData>> completablefuture = this.readChunkData(pos);
          CompletableFuture<?> completablefuture1 = this.poiManager.prefetch(pos);
  
          return completablefuture.thenCombine(completablefuture1, (optional, object) -> {
-@@ -680,11 +825,15 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -636,42 +765,22 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }, this.mainThreadExecutor);
+     }
+ 
+-    private ChunkAccess handleChunkLoadFailure(Throwable throwable, ChunkPos pos) {
+-        Throwable throwable1;
+-
+-        if (throwable instanceof CompletionException completionexception) {
+-            throwable1 = completionexception.getCause();
+-        } else {
+-            throwable1 = throwable;
+-        }
+-
+-        Throwable throwable2 = throwable1;
+-
+-        if (throwable2 instanceof ReportedException reportedexception) {
+-            throwable1 = reportedexception.getCause();
+-        } else {
+-            throwable1 = throwable2;
+-        }
+-
+-        Throwable throwable3 = throwable1;
+-        boolean flag = throwable3 instanceof Error;
+-        boolean flag1 = throwable3 instanceof IOException || throwable3 instanceof NbtException;
+-
+-        if (!flag) {
+-            if (!flag1) {
+-                ;
+-            }
+-
+-            this.level.getServer().reportChunkLoadFailure(throwable3, this.storageInfo(), pos);
+-            return this.createEmptyChunk(pos);
+-        } else {
+-            CrashReport crashreport = CrashReport.forThrowable(throwable, "Exception loading chunk");
+-            CrashReportCategory crashreportcategory = crashreport.addCategory("Chunk being loaded");
++    private CompletableFuture<Optional<SerializableChunkData>> readChunkData(ChunkPos pos) {
++        int version = SharedConstants.getCurrentVersion().dataVersion().version();
++        return this.readChunkData(pos, this.level, this.level.palettedContainerFactory(), version, tag -> {
++            CompoundTag upgraded = this.upgradeChunkTag(tag, pos);
++            var parsed = SerializableChunkData.parse(this.level, this.level.palettedContainerFactory(), upgraded);
++            if (parsed == null) throw new CompletionException(new IOException("Missing chunk data at " + pos));
++            return parsed;
++        });
++    }
+ 
+-            crashreportcategory.setDetail("pos", pos);
+-            this.markPositionReplaceable(pos);
+-            throw new ReportedException(crashreport);
+-        }
++    private ChunkAccess handleChunkLoadFailure(Throwable throwable, ChunkPos pos) {
++        Throwable cause = throwable instanceof CompletionException ? throwable.getCause() : throwable;
++        if (cause instanceof ReportedException reported) cause = reported.getCause();
++        this.level.getServer().reportChunkLoadFailure(cause, this.storageInfo(), pos);
++        // Only a confirmed absent record can be regenerated.
++        throw new CompletionException(cause);
+     }
+ 
+     private ChunkAccess createEmptyChunk(ChunkPos pos) {
+@@ -680,11 +789,15 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void markPositionReplaceable(ChunkPos pos) {
@@ -294,7 +339,7 @@ index 1ddf32a20..2ceddd978 100644
      }
  
      @Override
-@@ -712,7 +861,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -712,7 +825,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  ChunkAccess chunkaccess = generationchunkholder1.getChunkIfPresentUnchecked(step.targetStatus().getParent());
  
                  if (chunkaccess == null) {
@@ -303,7 +348,7 @@ index 1ddf32a20..2ceddd978 100644
                  } else {
                      return step.apply(this.worldGenContext, cache, chunkaccess);
                  }
-@@ -741,14 +890,47 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -741,14 +854,53 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void runGenerationTask(ChunkGenerationTask task) {
@@ -340,7 +385,13 @@ index 1ddf32a20..2ceddd978 100644
          ChunkTaskDispatcher chunktaskdispatcher = this.worldgenTaskDispatcher;
          Runnable runnable = () -> {
 -            CompletableFuture<?> completablefuture = task.runUntilWait();
-+            CompletableFuture<?> completablefuture = task.runUntilWait(false);
++            CompletableFuture<?> completablefuture;
++            try {
++                completablefuture = task.runUntilWait(false);
++            } catch (Throwable failure) {
++                ChunkMap.LOGGER.error("[PillowMC] Serial generation failed for {}", task.getCenter().getPos(), failure);
++                return;
++            }
  
              if (completablefuture != null) {
 -                completablefuture.thenRun(() -> {
@@ -354,7 +405,7 @@ index 1ddf32a20..2ceddd978 100644
                  });
              }
          };
-@@ -791,14 +973,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -791,14 +943,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void onChunkReadyToSend(ChunkHolder chunkHolder, LevelChunk chunk) {
@@ -372,7 +423,7 @@ index 1ddf32a20..2ceddd978 100644
          this.level.getChunkSource().onChunkReadyToSend(chunkHolder);
          this.level.debugSynchronizers().registerChunk(chunk);
      }
-@@ -869,15 +1046,16 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -869,33 +1016,49 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      }
                  }
  
@@ -383,8 +434,7 @@ index 1ddf32a20..2ceddd978 100644
 +                    this.synchronize(false).handle((ignored, failure) -> null).join();
 +                }
                  Profiler.get().incrementCounter("chunkSave");
-+                var completablefuture = SerializableChunkData.saveAsync(this.level, chunk, Util.backgroundExecutor());
-                 this.activeChunkWrites.incrementAndGet();
+-                this.activeChunkWrites.incrementAndGet();
 -                SerializableChunkData serializablechunkdata = SerializableChunkData.copyOf(this.level, chunk);
 -
 -                Objects.requireNonNull(serializablechunkdata);
@@ -392,13 +442,44 @@ index 1ddf32a20..2ceddd978 100644
 -
 -                Objects.requireNonNull(completablefuture);
 -                this.write(chunkpos, completablefuture::join).handle((ovoid, throwable) -> {
-+                this.writePrecompressed(chunkpos, completablefuture::join).handle((ovoid, throwable) -> {
-                     if (throwable != null) {
-                         this.level.getServer().reportChunkSaveFailure(throwable, this.storageInfo(), chunkpos);
-                     }
-@@ -895,7 +1073,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+-                    if (throwable != null) {
+-                        this.level.getServer().reportChunkSaveFailure(throwable, this.storageInfo(), chunkpos);
+-                    }
+-
+-                    this.activeChunkWrites.decrementAndGet();
+-                    return null;
+-                });
++                var completablefuture = SerializableChunkData.saveAsync(this.level, chunk, Util.backgroundExecutor());
++                var write = this.writePrecompressed(chunkpos, completablefuture::join);
++                this.trackWrite(chunk, write, this.level.getServer(), this.storageInfo());
+                 this.markPosition(chunkpos, chunkstatus.getChunkType());
+                 return true;
+             } catch (Exception exception) {
++                chunk.markUnsaved();
++                org.spigotmc.PillowCommand.trackPregenWrite(this.level, chunkpos, CompletableFuture.failedFuture(exception));
+                 this.level.getServer().reportChunkSaveFailure(exception, this.storageInfo(), chunkpos);
+                 return false;
+             }
+         }
      }
  
++    private void trackWrite(ChunkAccess chunk, CompletableFuture<Void> write,
++                            net.minecraft.world.level.chunk.storage.ChunkIOErrorReporter reporter, RegionStorageInfo info) {
++        ChunkPos pos = chunk.getPos();
++        this.activeChunkWrites.incrementAndGet();
++        org.spigotmc.PillowCommand.trackPregenWrite(this.level, pos, write);
++        write.whenComplete((ignored, failure) -> {
++            this.activeChunkWrites.decrementAndGet();
++            if (failure != null) {
++                // LevelChunk's unsaved listener mutates the main-thread eager-save set.
++                // Queue even an already failed write so a flush cannot spin retrying it.
++                if (chunk instanceof LevelChunk) this.mainThreadExecutor.schedule(chunk::markUnsaved);
++                else chunk.markUnsaved();
++                reporter.reportChunkSaveFailure(failure, info, pos);
++            }
++        });
++    }
++
      private boolean isExistingChunkFull(ChunkPos pos) {
 -        byte b0 = this.chunkTypeCache.get(pos.pack());
 +        byte b0;
@@ -408,7 +489,21 @@ index 1ddf32a20..2ceddd978 100644
  
          if (b0 != 0) {
              return b0 == 1;
-@@ -920,6 +1101,55 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -909,17 +1072,38 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     return false;
+                 }
+             } catch (Exception exception) {
+-                ChunkMap.LOGGER.error("Failed to read chunk {}", pos, exception);
+-                this.markPositionReplaceable(pos);
+-                return false;
++                throw new CompletionException(exception);
+             }
+ 
+             ChunkType chunktype = SerializableChunkData.getChunkStatusFromTag(compoundtag).getChunkType();
+ 
+-            return this.markPosition(pos, chunktype) == 1;
++            this.markPosition(pos, chunktype);
++            return chunktype == ChunkType.LEVELCHUNK;
          }
      }
  
@@ -425,38 +520,11 @@ index 1ddf32a20..2ceddd978 100644
 +        if (this.isDefinitelyAbsent(pos)) {
 +            return CompletableFuture.completedFuture(ExistingFullChunkResult.ABSENT);
 +        }
-+        int currentVersion = SharedConstants.getCurrentVersion().dataVersion().version();
-+        CompletableFuture<?> poiFuture = this.poiManager.prefetch(pos);
-+        return this.readChunkDirect(pos, this.level, this.level.palettedContainerFactory(), currentVersion)
-+                .thenCombine(poiFuture, (optional, ignored) -> optional)
-+                .handle((optional, throwable) -> {
-+            if (throwable != null) {
-+                ChunkMap.LOGGER.error("Failed to read chunk {}", pos, throwable);
-+                return ExistingFullChunkResult.ABSENT;
-+            }
-+            if (optional == null || optional.isEmpty()) {
-+                this.markPositionReplaceable(pos);
-+                return ExistingFullChunkResult.ABSENT;
-+            }
-+            try {
-+                var result = optional.get();
-+                SerializableChunkData data = result.direct();
-+                if (data == null) {
-+                    CompoundTag upgraded = this.upgradeChunkTag(result.fallback(), pos);
-+                    data = SerializableChunkData.parse(this.level, this.level.palettedContainerFactory(), upgraded);
-+                }
-+                if (data == null) {
-+                    return ExistingFullChunkResult.ABSENT;
-+                }
-+                ChunkType chunktype = data.chunkStatus().getChunkType();
-+                this.markPosition(pos, chunktype);
-+                return chunktype == ChunkType.LEVELCHUNK
-+                        ? ExistingFullChunkResult.fromDisk(data)
-+                        : ExistingFullChunkResult.ABSENT;
-+            } catch (Exception ex) {
-+                ChunkMap.LOGGER.error("Failed to parse chunk {}", pos, ex);
-+                return ExistingFullChunkResult.ABSENT;
-+            }
++        return this.readChunkData(pos).thenCombine(this.poiManager.prefetch(pos), (optional, ignored) -> {
++            if (optional.isEmpty()) return ExistingFullChunkResult.ABSENT;
++            SerializableChunkData data = optional.get();
++            return data.chunkStatus().getChunkType() == ChunkType.LEVELCHUNK
++                    ? ExistingFullChunkResult.fromDisk(data) : ExistingFullChunkResult.ABSENT;
 +        });
 +    }
 +    // PillowMC end
@@ -464,7 +532,7 @@ index 1ddf32a20..2ceddd978 100644
      protected void setServerViewDistance(int newViewDistance) {
          int j = Mth.clamp(newViewDistance, 2, 32);
  
-@@ -939,16 +1169,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -939,16 +1123,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void markChunkPendingToSend(ServerPlayer player, ChunkPos pos) {
@@ -484,7 +552,7 @@ index 1ddf32a20..2ceddd978 100644
      }
  
      private static void dropChunk(ServerPlayer player, ChunkPos pos) {
-@@ -1186,8 +1409,60 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1186,8 +1363,60 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              }
  
              this.applyChunkTrackingView(player, ChunkTrackingView.EMPTY);
@@ -522,7 +590,7 @@ index 1ddf32a20..2ceddd978 100644
 +                    this.trackedPlayersByChunk.remove(chunkKey);
 +                }
 +            }
-         }
++        }
 +    }
 +
 +    private void addPlayerTrackedEntity(ServerPlayerConnection conn, ChunkMap.TrackedEntity tracker) {
@@ -530,7 +598,7 @@ index 1ddf32a20..2ceddd978 100644
 +        if (set == null) {
 +            set = new TrackedList();
 +            this.playerTrackedEntities.put(conn, set);
-+        }
+         }
 +        set.add(tracker);
 +    }
  
@@ -545,7 +613,7 @@ index 1ddf32a20..2ceddd978 100644
      }
  
      private void updatePlayerPos(ServerPlayer player) {
-@@ -1197,17 +1472,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1197,17 +1426,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public void move(ServerPlayer player) {
@@ -568,7 +636,7 @@ index 1ddf32a20..2ceddd978 100644
  
          SectionPos sectionpos = player.getLastSectionPos();
          SectionPos sectionpos1 = SectionPos.of((EntityAccess) player);
-@@ -1274,26 +1544,347 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1274,26 +1498,347 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              }
  
              ChunkTrackingView.difference(chunktrackingview1, next, (chunkpos) -> {
@@ -921,7 +989,7 @@ index 1ddf32a20..2ceddd978 100644
      }
  
      public boolean hasEntityWithId(int id) {
-@@ -1315,20 +1906,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1315,20 +1860,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      ChunkMap.TrackedEntity chunkmap_trackedentity = new ChunkMap.TrackedEntity(entity, i, updateinterval, entitytype.trackDeltas());
  
                      this.entityMap.put(entity.getId(), chunkmap_trackedentity);
@@ -945,7 +1013,7 @@ index 1ddf32a20..2ceddd978 100644
                      }
  
                  }
-@@ -1340,63 +1924,79 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1340,63 +1878,79 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          org.spigotmc.AsyncCatcher.catchOp("entity untrack"); // Spigot
          if (entity instanceof ServerPlayer serverplayer) {
              this.updatePlayerStatus(serverplayer, false);
@@ -1051,7 +1119,7 @@ index 1ddf32a20..2ceddd978 100644
              }
          }
  
-@@ -1436,13 +2036,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1436,13 +1990,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public void forEachEntityTrackedBy(ServerPlayer player, Consumer<Entity> consumer) {
@@ -1083,7 +1151,7 @@ index 1ddf32a20..2ceddd978 100644
              }
          }
  
-@@ -1537,12 +2148,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1537,12 +2102,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          private final Entity entity;
          private final int range;
          private SectionPos lastSectionPos;
@@ -1109,7 +1177,7 @@ index 1ddf32a20..2ceddd978 100644
              this.serverEntity = new ServerEntity(ChunkMap.this.level, entity, updateInterval, trackDelta, this, seenBy); // CraftBukkit
              this.entity = entity;
              this.range = range;
-@@ -1603,6 +2226,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1603,6 +2180,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          public void broadcastRemoved() {
              for (ServerPlayerConnection serverplayerconnection : this.seenBy) {
@@ -1117,7 +1185,7 @@ index 1ddf32a20..2ceddd978 100644
                  this.serverEntity.removePairing(serverplayerconnection.getPlayer());
              }
  
-@@ -1610,43 +2234,143 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1610,43 +2188,143 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          public void removePlayer(ServerPlayer player) {
              org.spigotmc.AsyncCatcher.catchOp("player tracker clear"); // Spigot
@@ -1283,7 +1351,7 @@ index 1ddf32a20..2ceddd978 100644
              }
          }
  
-@@ -1655,6 +2379,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1655,6 +2333,18 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          }
  
          private int getEffectiveRange() {
@@ -1302,7 +1370,7 @@ index 1ddf32a20..2ceddd978 100644
              int i = this.range;
  
              for (Entity entity : this.entity.getIndirectPassengers()) {
-@@ -1675,4 +2411,75 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1675,4 +2365,75 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          }
      }

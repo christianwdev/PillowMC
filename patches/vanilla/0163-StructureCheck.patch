@@ -1,24 +1,21 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java b/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
-index 71dbe98..a36b00b 100644
+index 71dbe98..2c9adc9 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
-@@ -56,7 +56,9 @@ public class StructureCheck {
+@@ -56,7 +56,7 @@ public class StructureCheck {
      private final ChunkGenerator chunkGenerator;
      private final RandomState randomState;
      private final LevelHeightAccessor heightAccessor;
 -    private final Climate.Sampler climateSampler;
-+    // PillowMC: per-thread Climate.Sampler + fine-grained cacheLock so disk I/O & biome checks never serialize on one monitor
-+    private final ThreadLocal<Climate.Sampler> threadClimateSampler;
 +    private final Object cacheLock = new Object();
      private final BiomeSource biomeSource;
      private final long seed;
      private final DataFixer fixerUpper;
-@@ -73,43 +75,73 @@ public class StructureCheck {
+@@ -73,43 +73,72 @@ public class StructureCheck {
          this.randomState = randomState;
          this.heightAccessor = heightAccessor;
          this.biomeSource = biomeSource;
 -        this.climateSampler = randomState.createClimateSampler(SamplerContext.builder().enableCaches().build());
-+        this.threadClimateSampler = ThreadLocal.withInitial(() -> randomState.createClimateSampler(SamplerContext.builder().enableCaches().build()));
          this.seed = seed;
          this.fixerUpper = fixerUpper;
      }
@@ -107,16 +104,30 @@ index 71dbe98..a36b00b 100644
          }
      }
  
-@@ -117,7 +149,7 @@ public class StructureCheck {
+@@ -117,7 +146,6 @@ public class StructureCheck {
          RegistryAccess registryaccess = this.registryAccess;
          ChunkGenerator chunkgenerator = this.chunkGenerator;
          BiomeSource biomesource = this.biomeSource;
 -        Climate.Sampler climate_sampler = this.climateSampler;
-+        Climate.Sampler climate_sampler = this.threadClimateSampler.get();
          RandomState randomstate = this.randomState;
          StructureTemplateManager structuretemplatemanager = this.structureTemplateManager;
          long i = this.seed;
-@@ -142,16 +174,19 @@ public class StructureCheck {
+@@ -125,7 +153,13 @@ public class StructureCheck {
+         HolderSet holderset = structure.biomes();
+ 
+         Objects.requireNonNull(holderset);
+-        return structure.findValidGenerationPoint(new Structure.GenerationContext(registryaccess, chunkgenerator, biomesource, climate_sampler, randomstate, structuretemplatemanager, i, pos, levelheightaccessor, holderset::contains)).isPresent();
++        SamplerContext context = SamplerContext.builder().enableCaches().build();
++        try {
++            Climate.Sampler climate_sampler = randomstate.createClimateSampler(context);
++            return structure.findValidGenerationPoint(new Structure.GenerationContext(registryaccess, chunkgenerator, biomesource, climate_sampler, randomstate, structuretemplatemanager, i, pos, levelheightaccessor, holderset::contains)).isPresent();
++        } finally {
++            context.releaseCachedBuffers();
++        }
+     }
+ 
+     private @Nullable StructureCheckResult tryLoadFromStorage(ChunkPos pos, Structure structure, boolean requireUnreferenced) {
+@@ -142,16 +176,19 @@ public class StructureCheck {
  
          if (tag instanceof CompoundTag compoundtag) {
              int i = NbtUtils.getDataVersion(compoundtag);
@@ -144,7 +155,7 @@ index 71dbe98..a36b00b 100644
              }
  
              Object2IntMap<Structure> object2intmap = this.loadStructures(compoundtag1);
-@@ -159,8 +194,10 @@ public class StructureCheck {
+@@ -159,8 +196,10 @@ public class StructureCheck {
              if (object2intmap == null) {
                  return null;
              } else {
@@ -157,7 +168,7 @@ index 71dbe98..a36b00b 100644
              }
          } else {
              return null;
-@@ -220,38 +257,62 @@ public class StructureCheck {
+@@ -220,38 +259,62 @@ public class StructureCheck {
  
      public void onStructureLoad(ChunkPos pos, Map<Structure, StructureStart> starts) {
          long i = pos.pack();

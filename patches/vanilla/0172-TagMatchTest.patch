@@ -1,13 +1,13 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java
-index 5cacc30..152e33d 100644
+index 5cacc30..6d56e96 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/TagMatchTest.java
-@@ -14,13 +14,48 @@ public class TagMatchTest extends RuleTest {
+@@ -14,13 +14,41 @@ public class TagMatchTest extends RuleTest {
          return tagmatchtest.tag;
      });
      private final TagKey<Block> tag;
-+    private volatile int cachedTagEpoch;
-+    private volatile Block[] cachedBlocks;
++    private record CachedTag(int epoch, Block[] blocks) {}
++    private volatile CachedTag cachedTag;
  
      public TagMatchTest(TagKey<Block> tag) {
          this.tag = tag;
@@ -22,21 +22,14 @@ index 5cacc30..152e33d 100644
      public boolean test(BlockState blockState, BlockPos pos, RandomSource random) {
 +        // PillowMC: small reload-safe Block[] identity scan eliminates ImmutableCollections$SetN.probe in OreFeature
 +        int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
-+        Block[] arr = this.cachedTagEpoch == epoch ? this.cachedBlocks : null;
++        CachedTag snapshot = this.cachedTag;
++        Block[] arr = snapshot != null && snapshot.epoch == epoch ? snapshot.blocks : null;
 +        if (arr == null) {
-+            var opt = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(this.tag);
-+            if (opt.isPresent()) {
-+                var named = opt.get();
-+                int sz = named.size();
-+                if (sz > 0 && sz <= 8) {
-+                    Block[] built = new Block[sz];
-+                    for (int i = 0; i < sz; ++i) {
-+                        built[i] = named.get(i).value();
-+                    }
-+                    this.cachedBlocks = built;
-+                    this.cachedTagEpoch = epoch;
-+                    arr = built;
-+                }
++            var named = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(this.tag).orElse(null);
++            if (named != null && named.size() <= 8) {
++                // Iterate one immutable contents snapshot even when /reload rebinds the tag.
++                arr = named.stream().map(holder -> holder.value()).toArray(Block[]::new);
++                this.cachedTag = new CachedTag(epoch, arr);
 +            }
 +        }
 +        if (arr != null) {
