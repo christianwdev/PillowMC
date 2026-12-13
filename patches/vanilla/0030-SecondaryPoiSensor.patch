@@ -1,0 +1,102 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java b/src/main/java/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
+index c651751..b30e2bd 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
++++ b/src/main/java/net/minecraft/world/entity/ai/sensing/SecondaryPoiSensor.java
+@@ -1,7 +1,7 @@
+ package net.minecraft.world.entity.ai.sensing;
+ 
+ import com.google.common.collect.ImmutableSet;
+-import com.google.common.collect.Lists;
++import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Set;
+ import net.minecraft.core.BlockPos;
+@@ -13,6 +13,9 @@ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+ import net.minecraft.world.entity.npc.villager.Villager;
+ import net.minecraft.world.entity.npc.villager.VillagerProfession;
+ import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
+ 
+ public class SecondaryPoiSensor extends Sensor<Villager> {
+ 
+@@ -23,26 +26,70 @@ public class SecondaryPoiSensor extends Sensor<Villager> {
+     }
+ 
+     protected void doTick(ServerLevel level, Villager body) {
++        ImmutableSet<Block> secondaryPoi = ((VillagerProfession) body.getVillagerData().profession().value()).secondaryPoi();
++        Brain<?> brain = body.getBrain();
++
++        if (secondaryPoi.isEmpty()) {
++            brain.eraseMemory(MemoryModuleType.SECONDARY_JOB_SITE);
++            return;
++        }
++
+         ResourceKey<Level> resourcekey = level.dimension();
+         BlockPos blockpos = body.blockPosition();
+-        List<GlobalPos> list = Lists.newArrayList();
+-        int i = 4;
++        int bx = blockpos.getX();
++        int by = blockpos.getY();
++        int bz = blockpos.getZ();
++        List<GlobalPos> list = null;
++        int minY = level.getMinY();
++        int maxY = level.getMaxY();
++        int minSec = level.getMinSectionY();
++        int lastCx = Integer.MIN_VALUE;
++        int lastCz = Integer.MIN_VALUE;
++        LevelChunk cachedChunk = null;
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+ 
+         for (int j = -4; j <= 4; ++j) {
++            int x = bx + j;
++            int cx = x >> 4;
+             for (int k = -2; k <= 2; ++k) {
++                int y = by + k;
++                int secIdx = (y >> 4) - minSec;
+                 for (int l = -4; l <= 4; ++l) {
+-                    BlockPos blockpos1 = blockpos.offset(j, k, l);
++                    int z = bz + l;
++                    int cz = z >> 4;
++                    Block block;
++                    if (y >= minY && y <= maxY) {
++                        if (cx != lastCx || cz != lastCz) {
++                            lastCx = cx;
++                            lastCz = cz;
++                            cachedChunk = level.getChunkSource().getChunkNow(cx, cz);
++                        }
++                        if (cachedChunk != null) {
++                            LevelChunkSection section = cachedChunk.getSection(secIdx);
++                            if (section.hasOnlyAir()) {
++                                continue;
++                            }
++                            block = section.getBlockState(x & 15, y & 15, z & 15).getBlock();
++                        } else {
++                            mpos.set(x, y, z);
++                            block = level.getBlockState(mpos).getBlock();
++                        }
++                    } else {
++                        mpos.set(x, y, z);
++                        block = level.getBlockState(mpos).getBlock();
++                    }
+ 
+-                    if (((VillagerProfession) body.getVillagerData().profession().value()).secondaryPoi().contains(level.getBlockState(blockpos1).getBlock())) {
+-                        list.add(GlobalPos.of(resourcekey, blockpos1));
++                    if (secondaryPoi.contains(block)) {
++                        if (list == null) {
++                            list = new ArrayList<>(4);
++                        }
++                        list.add(GlobalPos.of(resourcekey, new BlockPos(x, y, z)));
+                     }
+                 }
+             }
+         }
+ 
+-        Brain<?> brain = body.getBrain();
+-
+-        if (!list.isEmpty()) {
++        if (list != null) {
+             brain.setMemory(MemoryModuleType.SECONDARY_JOB_SITE, list);
+         } else {
+             brain.eraseMemory(MemoryModuleType.SECONDARY_JOB_SITE);

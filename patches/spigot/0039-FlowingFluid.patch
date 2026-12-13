@@ -1,0 +1,401 @@
+diff --git a/src/main/java/net/minecraft/world/level/material/FlowingFluid.java b/src/main/java/net/minecraft/world/level/material/FlowingFluid.java
+index acdd15f5a..1fa441ecc 100644
+--- a/src/main/java/net/minecraft/world/level/material/FlowingFluid.java
++++ b/src/main/java/net/minecraft/world/level/material/FlowingFluid.java
+@@ -1,7 +1,7 @@
+ package net.minecraft.world.level.material;
+ 
+ import com.google.common.collect.Maps;
+-import it.unimi.dsi.fastutil.objects.Object2ByteLinkedOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ByteLinkedOpenHashMap;
+ import it.unimi.dsi.fastutil.shorts.Short2BooleanMap;
+ import it.unimi.dsi.fastutil.shorts.Short2BooleanOpenHashMap;
+ import it.unimi.dsi.fastutil.shorts.Short2ObjectMap;
+@@ -13,6 +13,7 @@ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.tags.BlockTags;
++import net.minecraft.util.IdleScratch;
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.level.BlockGetter;
+ import net.minecraft.world.level.Level;
+@@ -27,9 +28,11 @@ import net.minecraft.world.level.block.state.StateDefinition;
+ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+ import net.minecraft.world.level.block.state.properties.BooleanProperty;
+ import net.minecraft.world.level.block.state.properties.IntegerProperty;
++import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.phys.Vec3;
+ import net.minecraft.world.phys.shapes.Shapes;
+ import net.minecraft.world.phys.shapes.VoxelShape;
++import org.jspecify.annotations.Nullable;
+ 
+ // CraftBukkit start
+ import org.bukkit.block.BlockFace;
+@@ -45,15 +48,19 @@ public abstract class FlowingFluid extends Fluid {
+     public static final BooleanProperty FALLING = BlockStateProperties.FALLING;
+     public static final IntegerProperty LEVEL = BlockStateProperties.LEVEL_FLOWING;
+     private static final int CACHE_SIZE = 200;
+-    private static final ThreadLocal<Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey>> OCCLUSION_CACHE = ThreadLocal.withInitial(() -> {
+-        Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey> object2bytelinkedopenhashmap = new Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey>(200) {
++    private static final Direction[] HORIZONTAL_DIRECTIONS = new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST};
++    private static final IdleScratch<Long2ByteLinkedOpenHashMap> OCCLUSION_CACHE = new IdleScratch<>(() -> {
++        Long2ByteLinkedOpenHashMap map = new Long2ByteLinkedOpenHashMap(200) {
++            @Override
+             protected void rehash(int newN) {}
+         };
+-
+-        object2bytelinkedopenhashmap.defaultReturnValue((byte) 127);
+-        return object2bytelinkedopenhashmap;
++        map.defaultReturnValue((byte) 127);
++        return map;
+     });
+     private final Map<FluidState, VoxelShape> shapes = Maps.newIdentityHashMap();
++    private FluidState @Nullable [] cachedFlowingStates;
++    private @Nullable FluidState cachedSourceStill;
++    private @Nullable FluidState cachedSourceFalling;
+ 
+     public FlowingFluid() {}
+ 
+@@ -68,18 +75,19 @@ public abstract class FlowingFluid extends Fluid {
+         double d1 = 0.0D;
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+ 
+-        for (Direction direction : Direction.Plane.HORIZONTAL) {
++        for (Direction direction : HORIZONTAL_DIRECTIONS) {
+             blockpos_mutableblockpos.setWithOffset(pos, direction);
+-            FluidState fluidstate1 = level.getFluidState(blockpos_mutableblockpos);
++            BlockState blockstate1 = level.getBlockState(blockpos_mutableblockpos);
++            FluidState fluidstate1 = blockstate1.getFluidState();
+ 
+             if (this.affectsFlow(fluidstate1)) {
+                 float f = fluidstate1.getOwnHeight();
+                 float f1 = 0.0F;
+ 
+                 if (f == 0.0F) {
+-                    if (!level.getBlockState(blockpos_mutableblockpos).is(BlockTags.BLOCKS_FLUID_FLOW)) {
+-                        BlockPos blockpos1 = blockpos_mutableblockpos.below();
+-                        FluidState fluidstate2 = level.getFluidState(blockpos1);
++                    if (!blockstate1.is(BlockTags.BLOCKS_FLUID_FLOW)) {
++                        blockpos_mutableblockpos.move(Direction.DOWN);
++                        FluidState fluidstate2 = level.getFluidState(blockpos_mutableblockpos);
+ 
+                         if (this.affectsFlow(fluidstate2)) {
+                             f = fluidstate2.getOwnHeight();
+@@ -102,9 +110,14 @@ public abstract class FlowingFluid extends Fluid {
+         Vec3 vec3 = new Vec3(d0, 0.0D, d1);
+ 
+         if ((Boolean) fluidState.getValue(FlowingFluid.FALLING)) {
+-            for (Direction direction1 : Direction.Plane.HORIZONTAL) {
++            for (Direction direction1 : HORIZONTAL_DIRECTIONS) {
+                 blockpos_mutableblockpos.setWithOffset(pos, direction1);
+-                if (this.isSolidFace(level, blockpos_mutableblockpos, direction1) || this.isSolidFace(level, blockpos_mutableblockpos.above(), direction1)) {
++                if (this.isSolidFace(level, blockpos_mutableblockpos, direction1)) {
++                    vec3 = vec3.normalize().add(0.0D, -6.0D, 0.0D);
++                    break;
++                }
++                blockpos_mutableblockpos.move(Direction.UP);
++                if (this.isSolidFace(level, blockpos_mutableblockpos, direction1)) {
+                     vec3 = vec3.normalize().add(0.0D, -6.0D, 0.0D);
+                     break;
+                 }
+@@ -120,7 +133,7 @@ public abstract class FlowingFluid extends Fluid {
+ 
+     protected boolean isSolidFace(BlockGetter level, BlockPos pos, Direction direction) {
+         BlockState blockstate = level.getBlockState(pos);
+-        FluidState fluidstate = level.getFluidState(pos);
++        FluidState fluidstate = blockstate.getFluidState();
+ 
+         return fluidstate.getType().isSame(this) ? false : (direction == Direction.UP ? true : (blockstate.getBlock() instanceof IceBlock ? false : blockstate.isFaceSturdy(level, pos, direction)));
+     }
+@@ -250,35 +263,33 @@ public abstract class FlowingFluid extends Fluid {
+                 } else if (voxelshape1 == Shapes.empty() && voxelshape == Shapes.empty()) {
+                     return true;
+                 } else {
+-                    Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey> object2bytelinkedopenhashmap;
++                    Long2ByteLinkedOpenHashMap occlusionCache;
+ 
+                     if (!sourceState.getBlock().hasDynamicShape() && !targetState.getBlock().hasDynamicShape()) {
+-                        object2bytelinkedopenhashmap = (Object2ByteLinkedOpenHashMap) FlowingFluid.OCCLUSION_CACHE.get();
++                        occlusionCache = FlowingFluid.OCCLUSION_CACHE.get();
+                     } else {
+-                        object2bytelinkedopenhashmap = null;
++                        occlusionCache = null;
+                     }
+ 
+-                    FlowingFluid.BlockStatePairKey flowingfluid_blockstatepairkey;
++                    long cacheKey = 0L;
+ 
+-                    if (object2bytelinkedopenhashmap != null) {
+-                        flowingfluid_blockstatepairkey = new FlowingFluid.BlockStatePairKey(sourceState, targetState, direction);
+-                        byte b0 = object2bytelinkedopenhashmap.getAndMoveToFirst(flowingfluid_blockstatepairkey);
++                    if (occlusionCache != null) {
++                        cacheKey = ((long) Block.getId(sourceState) << 35) | (((long) Block.getId(targetState) & 0xFFFFFFFFL) << 3) | (long) direction.ordinal();
++                        byte b0 = occlusionCache.getAndMoveToFirst(cacheKey);
+ 
+                         if (b0 != 127) {
+                             return b0 != 0;
+                         }
+-                    } else {
+-                        flowingfluid_blockstatepairkey = null;
+                     }
+ 
+                     boolean flag = !Shapes.mergedFaceOccludes(voxelshape1, voxelshape, direction);
+ 
+-                    if (object2bytelinkedopenhashmap != null) {
+-                        if (object2bytelinkedopenhashmap.size() == 200) {
+-                            object2bytelinkedopenhashmap.removeLastByte();
++                    if (occlusionCache != null) {
++                        if (occlusionCache.size() == 200) {
++                            occlusionCache.removeLastByte();
+                         }
+ 
+-                        object2bytelinkedopenhashmap.putAndMoveToFirst(flowingfluid_blockstatepairkey, (byte) (flag ? 1 : 0));
++                        occlusionCache.putAndMoveToFirst(cacheKey, (byte) (flag ? 1 : 0));
+                     }
+ 
+                     return flag;
+@@ -292,13 +303,40 @@ public abstract class FlowingFluid extends Fluid {
+     public abstract Fluid getFlowing();
+ 
+     public FluidState getFlowing(int amount, boolean falling) {
++        if (amount >= 1 && amount <= 8) {
++            FluidState[] cache = this.cachedFlowingStates;
++            if (cache == null) {
++                cache = new FluidState[16];
++                FluidState base = this.getFlowing().defaultFluidState();
++                for (int lvl = 1; lvl <= 8; ++lvl) {
++                    FluidState withLvl = (FluidState) base.setValue(FlowingFluid.LEVEL, lvl);
++                    cache[lvl - 1] = (FluidState) withLvl.setValue(FlowingFluid.FALLING, false);
++                    cache[(lvl - 1) | 8] = (FluidState) withLvl.setValue(FlowingFluid.FALLING, true);
++                }
++                this.cachedFlowingStates = cache;
++            }
++            return cache[(amount - 1) | (falling ? 8 : 0)];
++        }
+         return (FluidState) ((FluidState) this.getFlowing().defaultFluidState().setValue(FlowingFluid.LEVEL, amount)).setValue(FlowingFluid.FALLING, falling);
+     }
+ 
+     public abstract Fluid getSource();
+ 
+     public FluidState getSource(boolean falling) {
+-        return (FluidState) this.getSource().defaultFluidState().setValue(FlowingFluid.FALLING, falling);
++        if (falling) {
++            FluidState s = this.cachedSourceFalling;
++            if (s == null) {
++                s = (FluidState) this.getSource().defaultFluidState().setValue(FlowingFluid.FALLING, true);
++                this.cachedSourceFalling = s;
++            }
++            return s;
++        }
++        FluidState s = this.cachedSourceStill;
++        if (s == null) {
++            s = (FluidState) this.getSource().defaultFluidState().setValue(FlowingFluid.FALLING, false);
++            this.cachedSourceStill = s;
++        }
++        return s;
+     }
+ 
+     protected abstract boolean canConvertToSource(ServerLevel level);
+@@ -321,24 +359,32 @@ public abstract class FlowingFluid extends Fluid {
+     protected abstract void beforeDestroyingBlock(LevelAccessor level, BlockPos pos, BlockState state);
+ 
+     protected int getSlopeDistance(LevelReader level, BlockPos pos, int pass, Direction from, BlockState state, FlowingFluid.SpreadContext context) {
++        return this.getSlopeDistanceBounded(level, pos, pass, this.getSlopeFindDistance(level), from, state, context);
++    }
++
++    private int getSlopeDistanceBounded(LevelReader level, BlockPos pos, int pass, int maxPass, Direction from, BlockState state, FlowingFluid.SpreadContext context) {
+         int j = 1000;
++        Fluid flowing = this.getFlowing();
+ 
+-        for (Direction direction1 : Direction.Plane.HORIZONTAL) {
++        for (Direction direction1 : HORIZONTAL_DIRECTIONS) {
+             if (direction1 != from) {
+                 BlockPos blockpos1 = pos.relative(direction1);
+                 BlockState blockstate1 = context.getBlockState(blockpos1);
+                 FluidState fluidstate = blockstate1.getFluidState();
+ 
+-                if (this.canPassThrough(level, this.getFlowing(), pos, state, direction1, blockpos1, blockstate1, fluidstate)) {
++                if (this.canPassThrough(level, flowing, pos, state, direction1, blockpos1, blockstate1, fluidstate)) {
+                     if (context.isHole(blockpos1)) {
+                         return pass;
+                     }
+ 
+-                    if (pass < this.getSlopeFindDistance(level)) {
+-                        int k = this.getSlopeDistance(level, blockpos1, pass + 1, direction1.getOpposite(), blockstate1, context);
++                    if (pass < maxPass && pass + 1 < j) {
++                        int k = this.getSlopeDistanceBounded(level, blockpos1, pass + 1, Math.min(maxPass, j - 1), direction1.getOpposite(), blockstate1, context);
+ 
+                         if (k < j) {
+                             j = k;
++                            if (j == pass + 1) {
++                                // Cannot beat pass+1 at this depth without a direct hole at pass (checked per neighbor).
++                            }
+                         }
+                     }
+                 }
+@@ -385,8 +431,9 @@ public abstract class FlowingFluid extends Fluid {
+         int i = 1000;
+         Map<Direction, FluidState> map = Maps.newEnumMap(Direction.class);
+         FlowingFluid.SpreadContext flowingfluid_spreadcontext = null;
++        int slopeFindDistance = this.getSlopeFindDistance(level);
+ 
+-        for (Direction direction : Direction.Plane.HORIZONTAL) {
++        for (Direction direction : HORIZONTAL_DIRECTIONS) {
+             BlockPos blockpos1 = pos.relative(direction);
+             BlockState blockstate1 = level.getBlockState(blockpos1);
+             FluidState fluidstate = blockstate1.getFluidState();
+@@ -403,8 +450,11 @@ public abstract class FlowingFluid extends Fluid {
+ 
+                     if (flowingfluid_spreadcontext.isHole(blockpos1)) {
+                         j = 0;
++                    } else if (i == 0) {
++                        continue;
+                     } else {
+-                        j = this.getSlopeDistance(level, blockpos1, 1, direction.getOpposite(), blockstate1, flowingfluid_spreadcontext);
++                        int maxPass = Math.min(i, slopeFindDistance);
++                        j = this.getSlopeDistanceBounded(level, blockpos1, 1, maxPass, direction.getOpposite(), blockstate1, flowingfluid_spreadcontext);
+                     }
+ 
+                     if (j < i) {
+@@ -454,7 +504,7 @@ public abstract class FlowingFluid extends Fluid {
+     @Override
+     public void tick(ServerLevel level, BlockPos pos, BlockState blockState, FluidState fluidState) {
+         if (!fluidState.isSource()) {
+-            FluidState fluidstate1 = this.getNewLiquid(level, pos, level.getBlockState(pos));
++            FluidState fluidstate1 = this.getNewLiquid(level, pos, blockState);
+             int i = this.getSpreadDelay(level, pos, fluidState, fluidstate1);
+ 
+             if (fluidstate1.isEmpty()) {
+@@ -541,43 +591,114 @@ public abstract class FlowingFluid extends Fluid {
+ 
+     protected class SpreadContext {
+ 
++        private static final int RADIUS = 6;
++        private static final int STRIDE = RADIUS * 2 + 1;
+         private final BlockGetter level;
++        private final @Nullable Level cachedLevel;
+         private final BlockPos origin;
+-        private final Short2ObjectMap<BlockState> stateCache;
+-        private final Short2BooleanMap holeCache;
++        private final int originX;
++        private final int originZ;
++        private final BlockState[] flatStates = new BlockState[STRIDE * STRIDE];
++        private final byte[] flatHoles = new byte[STRIDE * STRIDE]; // 0 = unknown, 1 = false, 2 = true
++        private @Nullable Short2ObjectMap<BlockState> stateCache;
++        private @Nullable Short2BooleanMap holeCache;
++        private int lastChunkX = Integer.MIN_VALUE;
++        private int lastChunkZ = Integer.MIN_VALUE;
++        private @Nullable LevelChunk lastChunk;
+ 
+         private SpreadContext(BlockGetter level, BlockPos origin) {
+             Objects.requireNonNull(FlowingFluid.this);
+             super();
+-            this.stateCache = new Short2ObjectOpenHashMap();
+-            this.holeCache = new Short2BooleanOpenHashMap();
+             this.level = level;
++            this.cachedLevel = level instanceof Level lvl ? lvl : null;
+             this.origin = origin;
++            this.originX = origin.getX();
++            this.originZ = origin.getZ();
++        }
++
++        private BlockState readBlockState(BlockPos pos) {
++            if (this.cachedLevel != null) {
++                int cx = pos.getX() >> 4;
++                int cz = pos.getZ() >> 4;
++                LevelChunk chunk = this.lastChunk;
++                if (cx != this.lastChunkX || cz != this.lastChunkZ) {
++                    chunk = this.cachedLevel.getChunkSource().getChunkNow(cx, cz);
++                    this.lastChunkX = cx;
++                    this.lastChunkZ = cz;
++                    this.lastChunk = chunk;
++                }
++                if (chunk != null) {
++                    return chunk.getBlockState(pos);
++                }
++            }
++            return this.level.getBlockState(pos);
+         }
+ 
+         public BlockState getBlockState(BlockPos pos) {
+-            return this.getBlockState(pos, this.getCacheKey(pos));
++            int dx = pos.getX() - this.originX + RADIUS;
++            int dz = pos.getZ() - this.originZ + RADIUS;
++            if ((dx | dz) >= 0 && dx < STRIDE && dz < STRIDE) {
++                int idx = dx * STRIDE + dz;
++                BlockState s = this.flatStates[idx];
++                if (s == null) {
++                    s = this.readBlockState(pos);
++                    this.flatStates[idx] = s;
++                }
++                return s;
++            }
++            return this.getBlockStateFallback(pos, this.getCacheKey(pos));
+         }
+ 
+-        private BlockState getBlockState(BlockPos pos, short key) {
+-            return (BlockState) this.stateCache.computeIfAbsent(key, (short1) -> {
+-                return this.level.getBlockState(pos);
+-            });
++        private BlockState getBlockStateFallback(BlockPos pos, short key) {
++            if (this.stateCache == null) {
++                this.stateCache = new Short2ObjectOpenHashMap<>();
++            }
++            BlockState s = this.stateCache.get(key);
++            if (s == null) {
++                s = this.readBlockState(pos);
++                this.stateCache.put(key, s);
++            }
++            return s;
+         }
+ 
+         public boolean isHole(BlockPos pos) {
+-            return this.holeCache.computeIfAbsent(this.getCacheKey(pos), (short0) -> {
+-                BlockState blockstate = this.getBlockState(pos, short0);
+-                BlockPos blockpos1 = pos.below();
+-                BlockState blockstate1 = this.level.getBlockState(blockpos1);
+-
+-                return FlowingFluid.this.isWaterHole(this.level, pos, blockstate, blockpos1, blockstate1);
+-            });
++            int dx = pos.getX() - this.originX + RADIUS;
++            int dz = pos.getZ() - this.originZ + RADIUS;
++            if ((dx | dz) >= 0 && dx < STRIDE && dz < STRIDE) {
++                int idx = dx * STRIDE + dz;
++                byte h = this.flatHoles[idx];
++                if (h != 0) {
++                    return h == 2;
++                }
++                BlockState blockstate = this.flatStates[idx];
++                if (blockstate == null) {
++                    blockstate = this.readBlockState(pos);
++                    this.flatStates[idx] = blockstate;
++                }
++                BlockPos below = pos.below();
++                BlockState belowState = this.readBlockState(below);
++                boolean isHole = FlowingFluid.this.isWaterHole(this.level, pos, blockstate, below, belowState);
++                this.flatHoles[idx] = (byte) (isHole ? 2 : 1);
++                return isHole;
++            }
++            short key = this.getCacheKey(pos);
++            if (this.holeCache == null) {
++                this.holeCache = new Short2BooleanOpenHashMap();
++            }
++            if (this.holeCache.containsKey(key)) {
++                return this.holeCache.get(key);
++            }
++            BlockState blockstate = this.getBlockStateFallback(pos, key);
++            BlockPos below = pos.below();
++            BlockState belowState = this.readBlockState(below);
++            boolean isHole = FlowingFluid.this.isWaterHole(this.level, pos, blockstate, below, belowState);
++            this.holeCache.put(key, isHole);
++            return isHole;
+         }
+ 
+         private short getCacheKey(BlockPos pos) {
+-            int i = pos.getX() - this.origin.getX();
+-            int j = pos.getZ() - this.origin.getZ();
++            int i = pos.getX() - this.originX;
++            int j = pos.getZ() - this.originZ;
+ 
+             return (short) ((i + 128 & 255) << 8 | j + 128 & 255);
+         }
