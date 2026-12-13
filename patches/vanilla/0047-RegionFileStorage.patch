@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index afd0252..8f1fa1b 100644
+index afd0252..01e57d7 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -2,7 +2,6 @@ package net.minecraft.world.level.chunk.storage;
@@ -39,7 +39,7 @@ index afd0252..8f1fa1b 100644
      private final RegionStorageInfo info;
      private final Path folder;
      private final boolean sync;
-@@ -46,62 +51,79 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -46,122 +51,209 @@ public final class RegionFileStorage implements AutoCloseable {
  
      private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
          long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
@@ -132,25 +132,50 @@ index afd0252..8f1fa1b 100644
      }
  
      public @Nullable CompoundTag read(ChunkPos pos) throws IOException {
-         RegionFile regionfile = this.getRegionFile(pos, false);
+-        RegionFile regionfile = this.getRegionFile(pos, false);
 -
-         if (regionfile == null) {
-             return null;
+-        if (regionfile == null) {
+-            return null;
 -        } else {
 -            try (DataInputStream datainputstream = regionfile.getChunkDataInputStream(pos)) {
 -                if (datainputstream == null) {
 -                    return null;
 -                } else {
 -                    return NbtIo.read((DataInput) datainputstream);
--                }
--            }
++        for (int attempt = 0; attempt < 4; ++attempt) {
++            RegionFile regionfile = this.getRegionFile(pos, false);
++            if (regionfile == null) {
++                return null;
++            }
++            try {
++                return regionfile.readChunkNbt(pos);
++            } catch (IOException e) {
++                if (e != RegionFile.CLOSED_SENTINEL || attempt == 3) {
++                    throw e;
+                 }
+             }
          }
-+        return regionfile.readChunkNbt(pos);
++        return null;
      }
  
      public void scanChunk(ChunkPos pos, StreamTagVisitor scanner) throws IOException {
-@@ -113,55 +135,95 @@ public final class RegionFileStorage implements AutoCloseable {
-                     NbtIo.parse(datainputstream, scanner, NbtAccounter.unlimitedHeap());
+-        RegionFile regionfile = this.getRegionFile(pos, false);
+-
+-        if (regionfile != null) {
+-            try (DataInputStream datainputstream = regionfile.getChunkDataInputStream(pos)) {
+-                if (datainputstream != null) {
+-                    NbtIo.parse(datainputstream, scanner, NbtAccounter.unlimitedHeap());
++        for (int attempt = 0; attempt < 4; ++attempt) {
++            RegionFile regionfile = this.getRegionFile(pos, false);
++            if (regionfile == null) {
++                return;
++            }
++            try {
++                regionfile.scanChunkNbt(pos, scanner);
++                return;
++            } catch (IOException e) {
++                if (e != RegionFile.CLOSED_SENTINEL || attempt == 3) {
++                    throw e;
                  }
              }
 -
@@ -158,19 +183,41 @@ index afd0252..8f1fa1b 100644
      }
  
      public void write(ChunkPos pos, @Nullable CompoundTag value) throws IOException {
+-        if (!SharedConstants.DEBUG_DONT_SAVE_WORLD) {
+-            RegionFile regionfile = this.getOrCreateRegionFile(pos);
 +        this.writePrecompressed(pos, value, null);
 +    }
-+
-+    public void writePrecompressed(ChunkPos pos, @Nullable CompoundTag value, byte @Nullable [] precompressed) throws IOException {
-         if (!SharedConstants.DEBUG_DONT_SAVE_WORLD) {
-             RegionFile regionfile = this.getOrCreateRegionFile(pos);
  
-             if (value == null) {
-                 regionfile.clear(pos);
+-            if (value == null) {
+-                regionfile.clear(pos);
 -            } else {
-+            } else if (precompressed == null || !regionfile.writePrecompressed(pos, precompressed)) {
-                 try (DataOutputStream dataoutputstream = regionfile.getChunkDataOutputStream(pos)) {
-                     NbtIo.write(value, (DataOutput) dataoutputstream);
+-                try (DataOutputStream dataoutputstream = regionfile.getChunkDataOutputStream(pos)) {
+-                    NbtIo.write(value, (DataOutput) dataoutputstream);
++    public void writePrecompressed(ChunkPos pos, @Nullable CompoundTag value, byte @Nullable [] precompressed) throws IOException {
++        if (!SharedConstants.DEBUG_DONT_SAVE_WORLD) {
++            for (int attempt = 0; attempt < 4; ++attempt) {
++                RegionFile regionfile = this.getOrCreateRegionFile(pos);
++                try {
++                    if (precompressed != null) {
++                        if (regionfile.writePrecompressed(pos, precompressed)) {
++                            return;
++                        }
++                        if (value == null) {
++                            value = RegionFile.decompressPrecompressedChunk(precompressed);
++                        }
++                    }
++                    if (value == null) {
++                        regionfile.clear(pos);
++                    } else {
++                        try (DataOutputStream dataoutputstream = regionfile.getChunkDataOutputStream(pos)) {
++                            NbtIo.write(value, (DataOutput) dataoutputstream);
++                        }
++                    }
++                    return;
++                } catch (IOException e) {
++                    if (e != RegionFile.CLOSED_SENTINEL || attempt == 3) {
++                        throw e;
++                    }
                  }
              }
 -
