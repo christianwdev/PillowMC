@@ -813,7 +813,7 @@ index 8ea795818..4aabee815 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +882,732 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +882,773 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -968,20 +968,31 @@ index 8ea795818..4aabee815 100644
 +        private static final int DEFLATE_LEVEL = Integer.getInteger("pillowmc.deflateLevel", Deflater.DEFAULT_COMPRESSION);
 +        private static final int LEVEL = DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
 +                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION;
++        private static final int MAX_RETAINED_SCRATCH = 256 * 1024;
 +        private final @Nullable ChunkDeflater nativeWriter = ChunkDeflater.create(LEVEL);
-+        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate is active).
++        // PillowMC: lazy pure-Java FastDeflater (used by default when libdeflate is absent or declines >128 KiB records).
++        private net.minecraft.util.@Nullable FastDeflater fastWriter;
++        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate/FastDeflater is active).
 +        private @Nullable Deflater deflater;
 +        private byte[] outBuf = new byte[16384];
 +
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
 +            this.nbtOut.reset();
-+            NbtIo.write(tag, (java.io.DataOutput) this.nbtOut);
-+            return this.finishDeflate(versionId);
++            try {
++                NbtIo.write(tag, (java.io.DataOutput) this.nbtOut);
++                return this.finishDeflate(versionId);
++            } finally {
++                this.nbtOut.trimIfOversized(MAX_RETAINED_SCRATCH, 32768);
++            }
 +        }
 +
 +        byte @Nullable [] compressDeflateDirect(SerializableChunkData snapshot, boolean disposable, int versionId) {
 +            this.nbtOut.reset();
-+            return FastChunkDeserializer.tryWriteAndCompressDirect(snapshot, disposable, this.nbtOut, this.fallbackOut, () -> this.finishDeflate(versionId));
++            try {
++                return FastChunkDeserializer.tryWriteAndCompressDirect(snapshot, disposable, this.nbtOut, this.fallbackOut, () -> this.finishDeflate(versionId));
++            } finally {
++                this.nbtOut.trimIfOversized(MAX_RETAINED_SCRATCH, 32768);
++            }
 +        }
 +
 +        private byte[] finishDeflate(int versionId) throws IOException {
@@ -989,6 +1000,26 @@ index 8ea795818..4aabee815 100644
 +            byte[] rawBuf = this.nbtOut.backingArray();
 +
 +            byte[] result = this.nativeWriter == null ? null : this.nativeWriter.compress(rawBuf, rawLen);
++            if (result == null && net.minecraft.util.FastDeflater.isEnabled() && rawLen <= net.minecraft.util.FastDeflater.MAX_INPUT_SIZE) {
++                net.minecraft.util.FastDeflater fw = this.fastWriter;
++                if (fw == null) {
++                    this.fastWriter = fw = new net.minecraft.util.FastDeflater(LEVEL);
++                }
++                int needed = Math.addExact(5, net.minecraft.util.FastDeflater.maxCompressedSize(rawLen));
++                byte[] work;
++                if (needed <= MAX_RETAINED_SCRATCH) {
++                    if (this.outBuf.length < needed) {
++                        this.outBuf = new byte[Math.min(MAX_RETAINED_SCRATCH, Math.max(needed, this.outBuf.length << 1))];
++                    }
++                    work = this.outBuf;
++                } else {
++                    work = new byte[needed];
++                }
++                int written = fw.compressZlib(rawBuf, 0, rawLen, work, 5, work.length - 5);
++                if (written > 0) {
++                    result = Arrays.copyOf(work, 5 + written);
++                }
++            }
 +            if (result == null) result = this.compressJdk(rawBuf, rawLen);
 +            int headerLen = result.length - 4;
 +            result[0] = (byte) (headerLen >>> 24);
@@ -1009,19 +1040,22 @@ index 8ea795818..4aabee815 100644
 +            def.setInput(rawBuf, 0, rawLen);
 +            def.finish();
 +
++            byte[] buf = this.outBuf;
 +            int total = 5;
 +            while (!def.finished()) {
-+                if (total == this.outBuf.length) {
-+                    this.outBuf = Arrays.copyOf(this.outBuf, this.outBuf.length << 1);
++                if (total == buf.length) {
++                    buf = Arrays.copyOf(buf, buf.length << 1);
 +                }
-+                int n = def.deflate(this.outBuf, total, this.outBuf.length - total);
++                int n = def.deflate(buf, total, buf.length - total);
 +                if (n == 0 && !def.finished()) {
 +                    throw new IOException("Incomplete chunk compression");
 +                }
 +                total += n;
 +            }
-+
-+            return Arrays.copyOf(this.outBuf, total);
++            if (buf.length <= MAX_RETAINED_SCRATCH) {
++                this.outBuf = buf;
++            }
++            return Arrays.copyOf(buf, total);
 +        }
 +    }
 +
@@ -1040,6 +1074,13 @@ index 8ea795818..4aabee815 100644
 +
 +        void reset() {
 +            this.count = 0;
++        }
++
++        void trimIfOversized(int maxRetained, int resetCapacity) {
++            this.count = 0;
++            if (this.buf.length > maxRetained) {
++                this.buf = new byte[resetCapacity];
++            }
 +        }
 +
 +        int size() {

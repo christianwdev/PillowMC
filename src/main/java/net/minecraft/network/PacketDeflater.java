@@ -4,13 +4,32 @@ import io.netty.buffer.ByteBuf;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
+import net.minecraft.util.FastDeflater;
+import net.minecraft.util.IdleScratch;
 import net.minecraft.util.NativeDeflater;
 import org.jspecify.annotations.Nullable;
 
 /** One bounded workspace shared by the connections on a Netty event loop. */
 final class PacketDeflater {
     private static final int LIMIT = 128 * 1024;
+    private static final int FAST_LEVEL = Integer.getInteger("pillowmc.packetDeflateLevel", FastDeflater.DEFAULT_LEVEL);
     private static final ThreadLocal<PacketDeflater> LOCAL = ThreadLocal.withInitial(PacketDeflater::create);
+    private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
+
+    private static final class FastScratch {
+        final FastDeflater deflater = new FastDeflater(FAST_LEVEL);
+        final byte[] outBuf = new byte[FastDeflater.maxCompressedSize(LIMIT)];
+        byte @Nullable [] inBuf;
+
+        byte[] inputScratch() {
+            byte[] buf = this.inBuf;
+            if (buf == null) {
+                this.inBuf = buf = new byte[LIMIT];
+            }
+            return buf;
+        }
+    }
+
     private final NativeDeflater compressor;
     private final MemorySegment input;
     private final MemorySegment output;
@@ -41,6 +60,31 @@ final class PacketDeflater {
         long size = writer.compressor.compress(writer.input, length, writer.output);
         if (size == 0) return false;
         out.writeBytes(writer.target.clear().limit((int) size));
+        in.skipBytes(length);
+        return true;
+    }
+
+    /**
+     * Pure-Java whole-buffer outbound zlib encoder. Keeps inbound decompression on JDK Inflater.
+     * Leaves both buffer indexes untouched if returning {@code false} for JDK fallback.
+     */
+    static boolean tryEncodeFast(ByteBuf in, ByteBuf out, int length) {
+        if (length < 0 || length > LIMIT) return false;
+        FastScratch scratch = FAST_LOCAL.get();
+        int written;
+        if (in.hasArray()) {
+            written = scratch.deflater.compressZlib(
+                    in.array(), in.arrayOffset() + in.readerIndex(), length,
+                    scratch.outBuf, 0, scratch.outBuf.length);
+        } else {
+            byte[] inBuf = scratch.inputScratch();
+            in.getBytes(in.readerIndex(), inBuf, 0, length);
+            written = scratch.deflater.compressZlib(
+                    inBuf, 0, length,
+                    scratch.outBuf, 0, scratch.outBuf.length);
+        }
+        if (written <= 0) return false;
+        out.writeBytes(scratch.outBuf, 0, written);
         in.skipBytes(length);
         return true;
     }

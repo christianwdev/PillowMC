@@ -74,7 +74,9 @@ public final class VerifyPacketCompression {
             byte[] bytes = new byte[target.readableBytes()];
             target.getBytes(target.readerIndex(), bytes);
             if (!Arrays.equals(bytes, reference(data, threshold))) {
-                if (exact || data.length < 1024 || data.length > 131072)
+                boolean fastMode = Boolean.getBoolean("pillow.test.fastDeflate");
+                int minAlt = fastMode ? threshold : 1024;
+                if (exact || data.length < minAlt || data.length > 131072)
                     throw new AssertionError("Different compressed bytes for kind=" + kind + " length=" + data.length);
                 different.incrementAndGet();
             }
@@ -114,6 +116,21 @@ public final class VerifyPacketCompression {
             source.release();
         }
         check(encoder, new byte[257], 1, 256, exact);
+        // Also verify fast-path output failure (<= 131072 bytes) leaves scratch clean for immediate reuse
+        byte[] fastData = new byte[4096];
+        random.nextBytes(fastData);
+        ByteBuf fastSrc = input(fastData, 1);
+        ByteBuf fastTarget = Unpooled.buffer(4, 4);
+        try {
+            encoder.encode(null, fastSrc, fastTarget);
+            throw new AssertionError("Fast write exceeded fixed capacity");
+        } catch (IndexOutOfBoundsException expected) {
+            if (fastTarget.writerIndex() != 2) throw new AssertionError("Failed before VarInt write");
+        } finally {
+            fastTarget.release();
+            fastSrc.release();
+        }
+        check(encoder, new byte[4096], 1, 256, exact);
     }
 
     private static int cases(int seed, boolean exact) throws Exception {
@@ -148,6 +165,15 @@ public final class VerifyPacketCompression {
                 }
             }
             if (!Boolean.getBoolean("pillow.test.stock")) failedWrite(encoder, random, exact);
+            // Verify handler removal before lazy JDK Deflater is ever initialized
+            var freshEncoder = new CompressionEncoder(256);
+            var freshChan = new EmbeddedChannel(freshEncoder);
+            try {
+                check(freshEncoder, new byte[2048], 0, 256, exact);
+                freshChan.pipeline().remove(freshEncoder);
+            } finally {
+                freshChan.finishAndReleaseAll();
+            }
             if (!channel.writeOutbound(input(new byte[9000], 1))) throw new AssertionError("Missing outbound");
             ByteBuf message = channel.readOutbound();
             message.release();
@@ -306,7 +332,8 @@ public final class VerifyPacketCompression {
     }
 
     public static void main(String[] args) throws Exception {
-        boolean exact = !Boolean.getBoolean("pillow.test.nativePackets");
+        boolean exact = !Boolean.getBoolean("pillow.test.nativePackets")
+                && !Boolean.getBoolean("pillow.test.fastDeflate");
         if (args.length == 1) {
             profile(Path.of(args[0]), exact);
             return;
