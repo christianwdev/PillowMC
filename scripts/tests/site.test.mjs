@@ -87,7 +87,7 @@ const read = name => JSON.parse(readFileSync('benchmarks/results/' + name + '_ry
 test('Generation confirmation checks every window, area order, build and weighted rate', () => {
   const data = read('generation_pair'), original = read('comparison'), compression = read('compression');
   const check = pair => generationPair(pair, original, compression);
-  assert.equal(check(data).many.pillow.sustained, 2415.24);
+  assert.equal(check(data).many.pillow.sustained, 2597.18);
   for (const change of [
     d => d.builds.pillow = d.builds.calcite,
     d => d.seed = '0',

@@ -63,7 +63,7 @@ We ran these workloads on a dedicated **AMD Ryzen 9 9900X** with 12 cores, 24 ha
 
 Rates are **saved chunks per second** on Minecraft 26.3 with the same seed and no players. The first area follows spawn warmup. Sustained rates combine the next three areas. Timing includes the save flush, and the verifier checked target chunks on disk before shutdown.
 
-PillowMC used optional native compression. Worker counts and square boundaries differed by server. See the [test configuration](benchmarks/README.md), [per-area results](benchmarks/results/comparison_ryzen_9900x.json) and [separate two-server comparison](benchmarks/README.md#two-server-follow-up) (where the merged M1–M21 build reached **2,415.24 c/s** sustained on 24 CPUs vs. Calcite’s `2,340.46 c/s` at `6.94` vs. `7.42 ms/chunk` CPU, and **225.56 c/s** sustained on 1 CPU vs. Calcite’s `226.69 c/s`).
+PillowMC used optional native compression. Worker counts and square boundaries differed by server. See the [test configuration](benchmarks/README.md), [per-area results](benchmarks/results/comparison_ryzen_9900x.json) and [separate two-server comparison](benchmarks/README.md#two-server-follow-up) (where the merged M1–M21 build with native libdeflate reached **252.77 c/s** sustained on 1 CPU vs. Calcite’s `227.87 c/s` and **2,597.18 c/s** sustained on 24 CPUs vs. Calcite’s `2,353.97 c/s`, leading across all 8 areas on both 1 CPU and 24 CPUs).
 
 ### Gameplay, networking and memory
 

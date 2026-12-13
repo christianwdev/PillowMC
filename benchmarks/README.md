@@ -29,12 +29,12 @@ We reran [PillowMC f3682b3](https://github.com/christianwdev/PillowMC/commit/f36
 
 | Logical CPUs | Server | First chunks/s | Sustained chunks/s | All chunks/s | Sustained CPU ms/chunk |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | PillowMC | 180.31 | 225.56 | 212.24 | 4.37 |
-| 1 | Calcite | 227.16 | 226.69 | 226.81 | 4.37 |
-| 24 | PillowMC | 1,948.48 | 2,415.24 | 2,278.77 | 6.94 |
-| 24 | Calcite | 2,314.12 | 2,340.46 | 2,333.82 | 7.42 |
+| 1 | PillowMC | 195.60 | 252.77 | 235.56 | 3.90 |
+| 1 | Calcite | 227.25 | 227.87 | 227.71 | 4.34 |
+| 24 | PillowMC | 2,177.29 | 2,597.18 | 2,477.72 | 6.38 |
+| 24 | Calcite | 2,330.58 | 2,353.97 | 2,348.08 | 7.39 |
 
-On 24 CPUs, PillowMC led by 3.2% in sustained throughput and used 6.5% less CPU time per sustained chunk (6.94 vs 7.42 ms), while Calcite led by 2.4% across all areas due to the first area. On one CPU, sustained throughput was within 0.5% (225.56 vs 226.69 c/s, both 4.37 ms/chunk), with Calcite leading in the first area and overall. The Java compiler accounted for 6.64% of PillowMC's sustained CPU time on one CPU and 1.71% on 24. All reported rates include compilation during the measured interval.
+On one CPU, PillowMC led by 10.9% in sustained throughput and 3.4% across all areas, using 10.1% less CPU time per sustained chunk (3.90 vs 4.34 ms). On 24 CPUs, PillowMC led by 10.3% in sustained throughput and 5.5% across all areas, using 13.7% less CPU time per sustained chunk (6.38 vs 7.39 ms). Calcite led in the first area on both CPU counts while HotSpot compiled. The Java compiler accounted for 6.90% of PillowMC's sustained CPU time on one CPU and 1.85% on 24. All reported rates include compilation during the measured interval.
 
 To reproduce, use the procedure below with only PillowMC and Calcite. Run 24 CPUs first, then one. For each allowance, run PillowMC then Calcite forward, followed by Calcite then PillowMC in reverse. Use CPU 3 for both forward single-CPU runs and CPU 9 for both reverse runs. Keep the same seed, warmup, heaps, radii, worker counts and pre-shutdown verification. Both servers generated eight measured areas per CPU setting.
 
