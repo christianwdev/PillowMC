@@ -830,6 +830,111 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         poiMgr.remove(pA); poiMgr.remove(pB); poiMgr.remove(pC);
     }
 
+    private void craftBukkitSpigotParity() {
+        var level = ((CraftWorld) world).getHandle();
+
+        // 1. CraftChunk.getChunkSnapshot() full parity + mutation isolation (including CAVE_AIR, biomes, light, heightmap)
+        world.getBlockAt(2, 70, 2).setType(Material.DIAMOND_BLOCK, false);
+        world.getBlockAt(3, 70, 2).setType(Material.CAVE_AIR, false);
+        world.getBlockAt(4, 70, 2).setType(Material.CHEST, false);
+        org.bukkit.Chunk bukkitChunk = world.getChunkAt(0, 0);
+        org.bukkit.ChunkSnapshot snap = bukkitChunk.getChunkSnapshot(true, true, true);
+        // Mutate live chunk AFTER snapshot to verify complete deep-copy isolation
+        world.getBlockAt(2, 70, 2).setType(Material.DIRT, false);
+        world.getBlockAt(3, 70, 2).setType(Material.STONE, false);
+        check(snap.getBlockType(2, 70, 2) == Material.DIAMOND_BLOCK, "snapshot diamond isolation");
+        check(snap.contains(Material.DIAMOND_BLOCK.createBlockData()), "snapshot contains diamond");
+        check(snap.getBlockType(3, 70, 2) == Material.CAVE_AIR, "snapshot CAVE_AIR parity");
+        check(snap.getBlockType(4, 70, 2) == Material.CHEST, "snapshot chest parity");
+        // Verify compacted snapshot does NOT falsely report removed blocks as present
+        org.bukkit.ChunkSnapshot snapAfterRemove = bukkitChunk.getChunkSnapshot(false, false, false);
+        check(!snapAfterRemove.contains(Material.DIAMOND_BLOCK.createBlockData()), "snapshot compacted contains removed block");
+        record(snap.getHighestBlockYAt(2, 2));
+        record(snap.getBiome(2, 70, 2).hashCode());
+        record(snap.getBlockSkyLight(2, 71, 2));
+        record(snap.getBlockEmittedLight(2, 71, 2));
+        check(bukkitChunk.getTileEntities().length >= 1, "getTileEntities parity");
+        check(world.getLoadedChunks().length >= 1, "getLoadedChunks parity");
+
+        // 2. CraftEntity lazy PDC identity + getNearbyEntities + getPose + Villager.canBreed + ActivationRange
+        Pig p1 = world.spawn(new Location(world, 2.5, 72.0, 2.5), Pig.class, p -> p.setAI(false));
+        Pig p2 = world.spawn(new Location(world, 3.5, 72.0, 2.5), Pig.class, p -> p.setAI(false));
+        var pdc1 = p1.getPersistentDataContainer();
+        check(pdc1 == p1.getPersistentDataContainer(), "PDC instance identity");
+        var key = new org.bukkit.NamespacedKey(this, "m6_key");
+        pdc1.set(key, org.bukkit.persistence.PersistentDataType.INTEGER, 42);
+        check(Integer.valueOf(42).equals(p1.getPersistentDataContainer().get(key, org.bukkit.persistence.PersistentDataType.INTEGER)), "PDC readback");
+        check(p1.getPose() == org.bukkit.entity.Pose.STANDING, "getPose parity");
+        var near = p1.getNearbyEntities(3.0, 3.0, 3.0);
+        check(near.contains(p2) && !near.contains(p1), "CraftEntity.getNearbyEntities parity");
+        record(near.size());
+
+        Villager v = world.spawn(new Location(world, 2.5, 72.0, 4.5), Villager.class, vil -> vil.setAI(false));
+        var nmsV = (net.minecraft.world.entity.npc.villager.Villager) ((CraftEntity) v).getHandle();
+        check(!nmsV.canBreed(), "empty villager !canBreed");
+        nmsV.getInventory().addItem(new ItemStack(Items.BREAD, 4));
+        check(nmsV.canBreed(), "fed villager canBreed");
+        nmsV.setAge(-100);
+        check(!nmsV.canBreed(), "baby villager !canBreed");
+        record(org.spigotmc.ActivationRange.checkEntityImmunities(nmsV) ? 1 : 0);
+        p1.remove(); p2.remove(); v.remove();
+
+        // 3. CraftScheduler indexed min-heap: FIFO order, O(log N) cancelTask, CraftFuture, concurrent thread-safety
+        var sched = (org.bukkit.craftbukkit.scheduler.CraftScheduler) Bukkit.getScheduler();
+        List<Integer> order = new java.util.ArrayList<>();
+        int[] ids = new int[20];
+        for (int i = 0; i < 20; i++) {
+            final int idx = i;
+            ids[i] = sched.runTaskLater(this, () -> order.add(idx), (idx % 4)).getTaskId();
+        }
+        // Cancel odd tasks before they run
+        for (int i = 1; i < 20; i += 2) {
+            sched.cancelTask(ids[i]);
+        }
+        // Schedule a CraftFuture and cancel another
+        var futDone = sched.callSyncMethod(this, () -> 1337);
+        var futCancel = sched.callSyncMethod(this, () -> 9999);
+        check(futCancel.cancel(false), "CraftFuture cancel");
+        // Concurrent schedule+cancel from 4 worker threads (verifies SpigotTimings thread safety & lock-free queue)
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(4);
+        java.util.concurrent.atomic.AtomicReference<Throwable> asyncErr = new java.util.concurrent.atomic.AtomicReference<>();
+        for (int th = 0; th < 4; th++) {
+            Thread.ofPlatform().start(() -> {
+                try {
+                    for (int j = 0; j < 40; j++) {
+                        var t = sched.runTaskLater(this, () -> {}, 100L);
+                        sched.cancelTask(t.getTaskId());
+                    }
+                } catch (Throwable t) {
+                    asyncErr.compareAndSet(null, t);
+                } finally {
+                    latch.countDown();
+                }
+            });
+        }
+        try {
+            check(latch.await(10, java.util.concurrent.TimeUnit.SECONDS), "concurrent scheduler latch");
+            if (asyncErr.get() != null) throw new AssertionError("concurrent scheduler error", asyncErr.get());
+            for (int t = 0; t < 5; t++) sched.mainThreadHeartbeat();
+            check(futDone.isDone() && futDone.get() == 1337, "CraftFuture result");
+            check(futCancel.isCancelled(), "CraftFuture cancelled");
+        } catch (Exception e) {
+            throw new AssertionError("scheduler parity", e);
+        }
+        check(order.size() == 10, "cancelled odd tasks skipped count=" + order.size());
+        for (int idx : order) {
+            check((idx & 1) == 0, "odd task ran: " + idx);
+            record(idx);
+        }
+        // Cancel long-delay async task after parsePending() and verify it is removed cleanly
+        var asyncLong = sched.runTaskLaterAsynchronously(this, () -> {}, 10000L);
+        sched.mainThreadHeartbeat();
+        check(sched.isQueued(asyncLong.getTaskId()), "async task queued");
+        sched.cancelTask(asyncLong.getTaskId());
+        sched.mainThreadHeartbeat();
+        check(asyncLong.isCancelled() && !sched.isQueued(asyncLong.getTaskId()), "async task cancelled and dequeued");
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
@@ -837,6 +942,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         entityPhysicsParity();
         mobAiAndFluidParity();
         ticksRedstoneExplosionsParity();
+        craftBukkitSpigotParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
