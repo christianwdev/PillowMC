@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index afd0252..01e57d7 100644
+index afd0252..9fc1a6b 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -2,7 +2,6 @@ package net.minecraft.world.level.chunk.storage;
@@ -39,7 +39,7 @@ index afd0252..01e57d7 100644
      private final RegionStorageInfo info;
      private final Path folder;
      private final boolean sync;
-@@ -46,122 +51,209 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -46,122 +51,234 @@ public final class RegionFileStorage implements AutoCloseable {
  
      private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
          long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
@@ -220,8 +220,32 @@ index afd0252..01e57d7 100644
 +                    }
                  }
              }
--
++        }
++    }
+ 
++    /**
++     * PillowMC: write a same-region batch of internal precompressed chunks with a single RegionFile header update.
++     * Returns false if the region file uses a non-DEFLATE format or batch contains external/invalid entries.
++     */
++    boolean writePrecompressedBatch(List<ChunkPos> positions, List<byte[]> payloads) throws IOException {
++        if (SharedConstants.DEBUG_DONT_SAVE_WORLD) {
++            return true;
++        }
++        if (positions.isEmpty() || positions.size() != payloads.size()) {
++            return false;
++        }
++        ChunkPos first = positions.get(0);
++        for (int attempt = 0; attempt < 4; ++attempt) {
++            RegionFile regionfile = this.getOrCreateRegionFile(first);
++            try {
++                return regionfile.writePrecompressedBatch(positions, payloads);
++            } catch (IOException e) {
++                if (e != RegionFile.CLOSED_SENTINEL || attempt == 3) {
++                    throw e;
++                }
++            }
          }
++        return false;
      }
  
      public void close() throws IOException {
@@ -280,7 +304,7 @@ index afd0252..01e57d7 100644
 +            if (files.size() == 1) {
 +                files.getFirst().flush();
 +                return;
-+            }
+             }
 +            int workers = Math.min(files.size(), Math.min(8, Util.maxAllowedExecutorThreads()));
 +
 +            IOException[] errors = new IOException[files.size()];
@@ -297,7 +321,7 @@ index afd0252..01e57d7 100644
 +            ExceptionCollector<IOException> failures = new ExceptionCollector<>();
 +            for (IOException error : errors) {
 +                if (error != null) failures.add(error);
-             }
++            }
 +            failures.throwIfPresent();
 +        } finally {
 +            this.cacheLock.readLock().unlock();

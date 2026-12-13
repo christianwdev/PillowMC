@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..d96f5cf61 100644
+index 8ea795818..5692e3d10 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -62,7 +62,7 @@ index 8ea795818..d96f5cf61 100644
          }
      }
  
-@@ -130,57 +153,276 @@ public class RegionFile implements AutoCloseable {
+@@ -130,57 +153,292 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -87,6 +87,18 @@ index 8ea795818..d96f5cf61 100644
 -            int k = getNumSectors(i);
 -            // Spigot start
 -            if (k == 255) {
++    // PillowMC: loop positional writes until all remaining bytes are written (prevents silent short-write truncation)
++    private static void writeFully(FileChannel channel, ByteBuffer src, long position) throws IOException {
++        long offset = position;
++        while (src.hasRemaining()) {
++            int n = channel.write(src, offset);
++            if (n <= 0) {
++                throw new IOException("Short write to region file at offset " + offset);
++            }
++            offset += n;
++        }
++    }
++
 +    /**
 +     * Fork optimization: concurrent positional read + thread-local Inflater decompression + fast ASCII DataInput.
 +     * Multiple threads can read from the same RegionFile simultaneously under the shared read lock.
@@ -95,7 +107,7 @@ index 8ea795818..d96f5cf61 100644
 +        final ReadScratch scratch = READ_SCRATCH.get();
 +        final byte versionId;
 +        final int compressedLen;
-+        final boolean external;
++        DataInputStream externalStream = null;
 +
 +        this.rwLock.readLock().lock();
 +        try {
@@ -114,10 +126,7 @@ index 8ea795818..d96f5cf61 100644
 -                k = (realLen.getInt(0) + 4) / 4096 + 1;
 +                readFully(this.file, realLen, (long) sector * 4096L);
 +                numSectors = (realLen.getInt(0) + 4) / 4096 + 1;
-             }
--            // Spigot end
--            int l = k * 4096;
--            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
++            }
 +            int byteCount = numSectors * 4096;
 +            byte[] rawBuf = scratch.ensureCompressed(byteCount);
 +            ByteBuffer wrap = ByteBuffer.wrap(rawBuf, 0, byteCount);
@@ -136,10 +145,13 @@ index 8ea795818..d96f5cf61 100644
 +                return null;
 +            }
 +            compressedLen = declaredLen - 1;
-+            external = isExternalStreamChunk(versionId);
-+            if (external) {
++            if (isExternalStreamChunk(versionId)) {
 +                if (compressedLen != 0) {
 +                    RegionFile.LOGGER.warn("Chunk has both internal and external streams");
++                }
++                externalStream = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId));
++                if (externalStream == null) {
++                    return null;
 +                }
 +            } else {
 +                if (compressedLen > bytesRead - 5) {
@@ -151,21 +163,24 @@ index 8ea795818..d96f5cf61 100644
 +                    return null;
 +                }
 +                JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, compressedLen);
-+            }
+             }
+-            // Spigot end
+-            int l = k * 4096;
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
 +        } finally {
 +            this.rwLock.readLock().unlock();
++        }
++
++        if (externalStream != null) {
++            try (DataInputStream dis = externalStream) {
++                return NbtIo.read((DataInput) dis);
++            }
 +        }
  
 -            this.file.read(bytebuffer, (long) (j * 4096));
 -            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
 -            if (bytebuffer.remaining() < 5) {
 -                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
-+        if (external) {
-+            try (DataInputStream dis = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId))) {
-+                return dis == null ? null : NbtIo.read((DataInput) dis);
-+            }
-+        }
-+
 +        // Fast path 1: VERSION_DEFLATE (id == 2, standard Anvil compression)
 +        if (versionId == 2) {
 +            int inflatedLen = scratch.inflate(scratch.compressedBuf, 5, compressedLen);
@@ -194,7 +209,7 @@ index 8ea795818..d96f5cf61 100644
 +        final ReadScratch scratch = READ_SCRATCH.get();
 +        final byte versionId;
 +        final int compressedLen;
-+        final boolean external;
++        DataInputStream externalStream = null;
 +
 +        this.rwLock.readLock().lock();
 +        try {
@@ -230,10 +245,13 @@ index 8ea795818..d96f5cf61 100644
 +                return;
 +            }
 +            compressedLen = declaredLen - 1;
-+            external = isExternalStreamChunk(versionId);
-+            if (external) {
++            if (isExternalStreamChunk(versionId)) {
 +                if (compressedLen != 0) {
 +                    RegionFile.LOGGER.warn("Chunk has both internal and external streams");
++                }
++                externalStream = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId));
++                if (externalStream == null) {
++                    return;
 +                }
 +            } else {
 +                if (compressedLen > bytesRead - 5) {
@@ -250,11 +268,9 @@ index 8ea795818..d96f5cf61 100644
 +            this.rwLock.readLock().unlock();
 +        }
 +
-+        if (external) {
-+            try (DataInputStream dis = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId))) {
-+                if (dis != null) {
-+                    NbtIo.parse(dis, scanner, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
-+                }
++        if (externalStream != null) {
++            try (DataInputStream dis = externalStream) {
++                NbtIo.parse(dis, scanner, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
 +            }
 +            return;
 +        }
@@ -375,7 +391,7 @@ index 8ea795818..d96f5cf61 100644
          }
      }
  
-@@ -250,53 +492,58 @@ public class RegionFile implements AutoCloseable {
+@@ -250,53 +508,58 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean doesChunkExist(ChunkPos pos) {
@@ -471,7 +487,7 @@ index 8ea795818..d96f5cf61 100644
          }
      }
  
-@@ -305,58 +552,85 @@ public class RegionFile implements AutoCloseable {
+@@ -305,58 +568,85 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void flush() throws IOException {
@@ -564,7 +580,7 @@ index 8ea795818..d96f5cf61 100644
 +                regionfile_commitop = this.writeToExternalFile(path, data);
 +                ByteBuffer bytebuffer1 = this.createExternalStub();
 +
-+                this.file.write(bytebuffer1, (long) (k1 * 4096));
++                writeFully(this.file, bytebuffer1, (long) k1 * 4096L);
 +            } else {
 +                k1 = this.usedSectors.allocate(j1);
 +                // PillowMC: an external .mcc file can only exist if the prior slot held a 1-sector external stub (k != 0 && l == 1)
@@ -575,7 +591,7 @@ index 8ea795818..d96f5cf61 100644
 +                } else {
 +                    regionfile_commitop = null;
 +                }
-+                this.file.write(data, (long) (k1 * 4096));
++                writeFully(this.file, data, (long) k1 * 4096L);
 +            }
  
 -        this.offsets.put(i, this.packSectorOffset(k1, j1));
@@ -600,7 +616,25 @@ index 8ea795818..d96f5cf61 100644
      }
  
      private ByteBuffer createExternalStub() {
-@@ -391,7 +665,12 @@ public class RegionFile implements AutoCloseable {
+@@ -373,7 +663,7 @@ public class RegionFile implements AutoCloseable {
+ 
+         try (FileChannel filechannel = FileChannel.open(path1, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+             ((java.nio.Buffer) data).position(5); // CraftBukkit - decompile error
+-            filechannel.write(data);
++            writeFully(filechannel, data, 0L);
+         }
+ 
+         return () -> {
+@@ -383,7 +673,7 @@ public class RegionFile implements AutoCloseable {
+ 
+     private void writeHeader() throws IOException {
+         ((java.nio.Buffer) this.header).position(0); // CraftBukkit - decompile error
+-        this.file.write(this.header, 0L);
++        writeFully(this.file, this.header, 0L);
+     }
+ 
+     private int getOffset(ChunkPos pos) {
+@@ -391,7 +681,12 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean hasChunk(ChunkPos pos) {
@@ -614,7 +648,7 @@ index 8ea795818..d96f5cf61 100644
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,16 +678,24 @@ public class RegionFile implements AutoCloseable {
+@@ -399,16 +694,24 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -644,7 +678,7 @@ index 8ea795818..d96f5cf61 100644
      }
  
      private void padToFullSector() throws IOException {
-@@ -421,7 +708,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +724,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -652,7 +686,7 @@ index 8ea795818..d96f5cf61 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +739,495 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +755,623 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -676,6 +710,118 @@ index 8ea795818..d96f5cf61 100644
 +        JvmProfiler.INSTANCE.onRegionFileWrite(this.info, pos, this.version, payloadLen);
 +        this.write(pos, ByteBuffer.wrap(precompressed));
 +        return true;
++    }
++
++    /**
++     * PillowMC: batch write of internal-only precompressed chunks under a single writeLock and a single writeHeader().
++     * Excludes external (.mcc) transitions and stages all header updates until every payload has been writeFully()'d to
++     * disk. If writeHeader() fails mid-write, restores and re-persists the original header before freeing new sectors,
++     * retaining newly allocated sectors if header restoration also fails so partially persisted offsets are never overwritten.
++     */
++    boolean writePrecompressedBatch(java.util.List<ChunkPos> positions, java.util.List<byte[]> payloads) throws IOException {
++        if (this.version != RegionFileVersion.VERSION_DEFLATE) {
++            return false;
++        }
++        int count = positions.size();
++        if (count == 0 || count != payloads.size()) {
++            return false;
++        }
++        ChunkPos first = positions.get(0);
++        int rx = first.getRegionX();
++        int rz = first.getRegionZ();
++
++        this.rwLock.writeLock().lock();
++        int[] slots = new int[count];
++        int[] oldPacked = new int[count];
++        int[] oldTimestamps = new int[count];
++        int[] newSectors = new int[count];
++        int[] newCounts = new int[count];
++        int allocated = 0;
++        boolean headerStaged = false;
++        boolean committed = false;
++        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
++            // Validate batch invariants & exclude any external (.mcc) transitions before mutating anything
++            for (int idx = 0; idx < count; ++idx) {
++                ChunkPos pos = positions.get(idx);
++                byte[] pre = payloads.get(idx);
++                if (pos == null || pre == null || pos.getRegionX() != rx || pos.getRegionZ() != rz) {
++                    return false;
++                }
++                int sectorsNeeded = sizeToSectors(pre.length);
++                if (sectorsNeeded <= 0 || sectorsNeeded >= 256) {
++                    return false;
++                }
++                int slot = getOffsetIndex(pos);
++                for (int prev = 0; prev < idx; ++prev) {
++                    if (slots[prev] == slot) {
++                        return false;
++                    }
++                }
++                int curPacked = this.offsets.get(slot);
++                // Exclude slots that may hold an external 1-sector .mcc stub so .mcc deletion runs through single-chunk write()
++                if (curPacked != 0 && getNumSectors(curPacked) == 1) {
++                    return false;
++                }
++                slots[idx] = slot;
++                oldPacked[idx] = curPacked;
++                oldTimestamps[idx] = this.timestamps.get(slot);
++                newCounts[idx] = sectorsNeeded;
++            }
++
++            // Phase 1: allocate and writeFully all sector payloads BEFORE mutating header offsets
++            for (int idx = 0; idx < count; ++idx) {
++                byte[] pre = payloads.get(idx);
++                JvmProfiler.INSTANCE.onRegionFileWrite(this.info, positions.get(idx), this.version, pre.length - 4);
++                int sec = this.usedSectors.allocate(newCounts[idx]);
++                newSectors[idx] = sec;
++                allocated = idx + 1;
++                writeFully(this.file, ByteBuffer.wrap(pre), (long) sec * 4096L);
++            }
++
++            // Phase 2: stage header entries and persist with a single writeFully header write
++            int timestamp = getTimestamp();
++            headerStaged = true;
++            for (int idx = 0; idx < count; ++idx) {
++                this.offsets.put(slots[idx], this.packSectorOffset(newSectors[idx], newCounts[idx]));
++                this.timestamps.put(slots[idx], timestamp);
++            }
++            this.writeHeader();
++            committed = true;
++
++            // Phase 3: release superseded sectors only after header publication succeeds
++            for (int idx = 0; idx < count; ++idx) {
++                int oldP = oldPacked[idx];
++                if (oldP != 0) {
++                    this.usedSectors.free(getSectorNumber(oldP), getNumSectors(oldP));
++                }
++            }
++            return true;
++        } finally {
++            if (!committed) {
++                boolean safeToFreeNew = !headerStaged;
++                if (headerStaged) {
++                    for (int idx = 0; idx < count; ++idx) {
++                        this.offsets.put(slots[idx], oldPacked[idx]);
++                        this.timestamps.put(slots[idx], oldTimestamps[idx]);
++                    }
++                    try {
++                        this.writeHeader();
++                        safeToFreeNew = true;
++                    } catch (IOException restoreFailure) {
++                        RegionFile.LOGGER.error("Failed to restore region header after batch write failure in {}; retaining {} newly allocated ranges", this.path, allocated, restoreFailure);
++                    }
++                }
++                if (safeToFreeNew) {
++                    for (int idx = 0; idx < allocated; ++idx) {
++                        this.usedSectors.free(newSectors[idx], newCounts[idx]);
++                    }
++                }
++            }
++            this.rwLock.writeLock().unlock();
++        }
 +    }
 +
 +    private static final class WriteScratch {
@@ -938,7 +1084,9 @@ index 8ea795818..d96f5cf61 100644
 +    private static final class ReadScratch {
 +        byte[] compressedBuf = new byte[32768];
 +        byte[] inflatedBuf = new byte[131072];
-+        final Inflater inflater = new Inflater();
++        // PillowMC: optional libdeflate native decompressor with lazy JDK Inflater fallback
++        private final ChunkDeflater.@Nullable ChunkInflater nativeReader = ChunkDeflater.ChunkInflater.create();
++        private @Nullable Inflater inflater;
 +        final FastByteArrayDataInput dataInput = new FastByteArrayDataInput();
 +
 +        byte[] ensureCompressed(int size) {
@@ -949,8 +1097,22 @@ index 8ea795818..d96f5cf61 100644
 +        }
 +
 +        int inflate(byte[] src, int off, int len) throws IOException {
++            if (this.nativeReader != null) {
++                int nativeLen = this.nativeReader.decompress(src, off, len);
++                if (nativeLen >= 0) {
++                    if (this.inflatedBuf.length < nativeLen) {
++                        this.inflatedBuf = new byte[Math.max(nativeLen, this.inflatedBuf.length << 1)];
++                    }
++                    this.nativeReader.copyOut(this.inflatedBuf, nativeLen);
++                    return nativeLen;
++                }
++            }
 +            Inflater inf = this.inflater;
-+            inf.reset();
++            if (inf == null) {
++                this.inflater = inf = new Inflater();
++            } else {
++                inf.reset();
++            }
 +            inf.setInput(src, off, len);
 +            int total = 0;
 +            try {
