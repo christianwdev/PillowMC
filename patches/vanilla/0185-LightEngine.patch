@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
-index f57d3e9..c7b310a 100644
+index f57d3e9..8f6ef9b 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 @@ -1,6 +1,5 @@
@@ -75,7 +75,7 @@ index f57d3e9..c7b310a 100644
          VoxelShape voxelshape = getOcclusionShape(fromState, direction);
          VoxelShape voxelshape1 = getOcclusionShape(toState, direction.getOpposite());
  
-@@ -87,27 +121,60 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -87,27 +121,63 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      protected @Nullable LightChunk getChunk(int chunkX, int chunkZ) {
          long k = ChunkPos.pack(chunkX, chunkZ);
  
@@ -129,6 +129,9 @@ index f57d3e9..c7b310a 100644
 +        this.cachedSecChunk = null;
 +        this.cachedSecObj = null;
 +        this.cachedSecSingle = null;
++        this.currentFromSecKey = Long.MAX_VALUE;
++        this.currentFromLayer = null;
++        this.currentFromLayerWritable = false;
 +    }
 +
 +    void setCenterPruneBounds(int chunkX, int chunkZ) {
@@ -148,7 +151,7 @@ index f57d3e9..c7b310a 100644
      }
  
      @Override
-@@ -135,42 +202,95 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -135,43 +205,99 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
  
      @Override
      public int runLightUpdates() {
@@ -160,13 +163,20 @@ index f57d3e9..c7b310a 100644
  
 -        while (longiterator.hasNext()) {
 -            this.checkNode(longiterator.nextLong());
--        }
 +    public int runLightWorkOnly() {
-+        if (!this.blockNodesToCheck.isEmpty()) {
-+            LongIterator longiterator = this.blockNodesToCheck.iterator();
++        try {
++            return this.propagateAndReconcile();
++        } finally {
++            this.clearChunkCache();
+         }
++    }
  
 -        this.blockNodesToCheck.clear();
 -        this.blockNodesToCheck.trim(512);
++    private int propagateAndReconcile() {
++        if (!this.blockNodesToCheck.isEmpty()) {
++            LongIterator longiterator = this.blockNodesToCheck.iterator();
++
 +            while (longiterator.hasNext()) {
 +                this.checkNode(longiterator.nextLong());
 +            }
@@ -178,6 +188,7 @@ index f57d3e9..c7b310a 100644
  
 -        i += this.propagateDecreases();
 -        i += this.propagateIncreases();
+-        this.clearChunkCache();
 +        if (!this.decreaseQueue.isEmpty()) {
 +            i += this.propagateDecreases();
 +            this.decreaseQueue.clear();
@@ -186,7 +197,6 @@ index f57d3e9..c7b310a 100644
 +            i += this.propagateIncreases();
 +            this.increaseQueue.clear();
 +        }
-         this.clearChunkCache();
          this.storage.markNewInconsistencies(this);
 -        this.storage.swapSectionMap();
          return i;
@@ -251,13 +261,11 @@ index f57d3e9..c7b310a 100644
 +                }
              }
          }
-+        this.currentFromSecKey = Long.MAX_VALUE;
-+        this.currentFromLayer = null;
-+        this.currentFromLayerWritable = false;
- 
+-
          return i;
      }
-@@ -179,8 +299,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+ 
+@@ -179,8 +305,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
          int i;
  
          for (i = 0; !this.decreaseQueue.isEmpty(); ++i) {
@@ -268,7 +276,7 @@ index f57d3e9..c7b310a 100644
  
              this.propagateDecrease(j, k);
          }
-@@ -189,18 +309,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -189,18 +315,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      }
  
      protected void enqueueDecrease(long fromNode, long decreaseData) {
@@ -294,7 +302,7 @@ index f57d3e9..c7b310a 100644
      }
  
      @Override
-@@ -227,6 +349,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -227,6 +355,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
  
      protected abstract void propagateDecrease(long fromNode, long decreaseData);
  
@@ -346,7 +354,7 @@ index f57d3e9..c7b310a 100644
      public static class QueueEntry {
  
          private static final int FROM_LEVEL_BITS = 4;
-@@ -318,6 +485,10 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -318,6 +491,10 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
              return (entry & 2048L) != 0L;
          }
  

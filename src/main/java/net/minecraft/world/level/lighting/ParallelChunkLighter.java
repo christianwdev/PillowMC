@@ -68,6 +68,10 @@ public final class ParallelChunkLighter {
 
     private static final net.minecraft.util.IdleScratch<WorkState> THREAD_WORK = new net.minecraft.util.IdleScratch<>(WorkState::new);
     // PillowMC: lock-free 4096-entry direct-mapped cache for partial-shape pair occlusion ((fSid<<20)|(tSid<<4)|d)+1 in bits 0..36, result in bit 62
+    // The key and result share a single word. Opaque access prevents tearing
+    // on 32-bit VMs without imposing ordering between independent slots.
+    private static final java.lang.invoke.VarHandle CACHE_WORD =
+            java.lang.invoke.MethodHandles.arrayElementVarHandle(long[].class);
     private static final long[] PAIR_OCCLUDE_CACHE = new long[4096];
 
     public static final class Result {
@@ -118,9 +122,10 @@ public final class ParallelChunkLighter {
      */
     public static @Nullable SelfSourceResult lightChunkSelfSources(
             LevelLightEngine lightEngine, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess centerChunk) {
+        if (centerChunk instanceof LevelChunk || centerChunk instanceof ImposterProtoChunk) return null;
         final int worldSecCount = centerChunk.getSectionsCount();
         final int lightSecCount = worldSecCount + 2;
-        if (lightSecCount > 32 || centerChunk instanceof LevelChunk || centerChunk instanceof ImposterProtoChunk) {
+        if (lightSecCount > 32) {
             return null;
         }
 
@@ -130,14 +135,21 @@ public final class ParallelChunkLighter {
             return EMPTY_SELF_SOURCE;
         }
 
-        final ChunkPos centerPos = centerChunk.getPos();
+        WorkState ws = THREAD_WORK.get();
+        ws.prepare(worldSecCount, lightSecCount);
+        try {
+            return computeSelfSources(ws, chunks, centerChunk, worldSecCount, lightSecCount, hasSky, hasBlock);
+        } finally {
+            ws.release(lightSecCount);
+        }
+    }
+
+    private static @Nullable SelfSourceResult computeSelfSources(WorkState ws, StaticCache2D<GenerationChunkHolder> chunks,
+            ChunkAccess centerChunk, int worldSecCount, int lightSecCount, boolean hasSky, boolean hasBlock) {
+        ChunkPos centerPos = centerChunk.getPos();
         final int cx = centerPos.x();
         final int cz = centerPos.z();
-        final int minSec = centerChunk.getMinSectionY();
-        final int minLightSec = minSec - 1;
-
-        final WorkState ws = THREAD_WORK.get();
-        ws.prepare(worldSecCount, lightSecCount);
+        final int minLightSec = centerChunk.getMinSectionY() - 1;
 
         final ChunkAccess[] grid = ws.chunks;
         final LevelChunkSection[] sections = ws.sections;
@@ -290,7 +302,6 @@ public final class ParallelChunkLighter {
                     blockLayers = Arrays.copyOf(ws.outLayers, blockCount);
                     Arrays.fill(ws.outLayers, 0, blockCount, null);
                 }
-                ws.resetBuffers(lightSecCount);
             }
         }
 
@@ -753,7 +764,16 @@ public final class ParallelChunkLighter {
         return new DataLayer(packed);
     }
 
+    // The diagnostic verifier also calls this path on the server thread.
+    // Generation workers must never traverse mutable live chunks.
+    private static boolean unsafeLiveChunk(ChunkAccess chunk) {
+        if (!(chunk instanceof LevelChunk || chunk instanceof ImposterProtoChunk)) return false;
+        var server = net.minecraft.server.MinecraftServer.getServer();
+        return server == null || !server.isSameThread();
+    }
+
     public static @Nullable Result lightChunk(LevelLightEngine lightEngine, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess centerChunk) {
+        if (unsafeLiveChunk(centerChunk)) return null;
         final int worldSecCount = centerChunk.getSectionsCount();
         final int lightSecCount = worldSecCount + 2;
         if (lightSecCount > 32) {
@@ -767,14 +787,21 @@ public final class ParallelChunkLighter {
             return new Result(null, null, centerChunk.getMinSectionY() - 1);
         }
 
-        final ChunkPos centerPos = centerChunk.getPos();
+        WorkState ws = THREAD_WORK.get();
+        ws.prepare(worldSecCount, lightSecCount);
+        try {
+            return computeFullLight(ws, chunks, centerChunk, worldSecCount, lightSecCount, hasSky, hasBlock);
+        } finally {
+            ws.release(lightSecCount);
+        }
+    }
+
+    private static @Nullable Result computeFullLight(WorkState ws, StaticCache2D<GenerationChunkHolder> chunks,
+            ChunkAccess centerChunk, int worldSecCount, int lightSecCount, boolean hasSky, boolean hasBlock) {
+        ChunkPos centerPos = centerChunk.getPos();
         final int cx = centerPos.x();
         final int cz = centerPos.z();
-        final int minSec = centerChunk.getMinSectionY();
-        final int minLightSec = minSec - 1;
-
-        final WorkState ws = THREAD_WORK.get();
-        ws.prepare(worldSecCount, lightSecCount);
+        final int minLightSec = centerChunk.getMinSectionY() - 1;
 
         // 1. Gather 3x3 chunks and classify every world section
         final ChunkAccess[] grid = ws.chunks;
@@ -798,6 +825,7 @@ public final class ParallelChunkLighter {
                     }
                     GenerationChunkHolder holder = chunks.get(cx + dx, cz + dz);
                     c = holder != null ? holder.getLatestChunk() : null;
+                    if (unsafeLiveChunk(c)) return null;
                 }
                 if (c == null) {
                     return null;
@@ -1372,7 +1400,9 @@ public final class ParallelChunkLighter {
             byte[] buf = ws.getWritableBuf(slot);
             int baseGy = s << 4;
             for (int ly = 15; ly >= 0; --ly) {
-                buf[(ly << 8) | xzOff] = (byte) toLevel;
+                int offset = (ly << 8) | xzOff;
+                if ((buf[offset] & 255) >= toLevel) continue;
+                buf[offset] = (byte) toLevel;
                 if (toLevel > 1 && toLevel > dist) {
                     ws.enqueue(packEntry(nx, nz, baseGy + ly, toLevel, skipOpp, true));
                 }
@@ -1520,17 +1550,13 @@ public final class ParallelChunkLighter {
 
         if (ws.qTail == 0 && !anyCenterSource) {
             // Fast path: zero emissive blocks can reach center chunk (common ~60% of Overworld chunks)
-            ws.resetBuffers(lightSecCount);
             return null;
         }
 
         // 2. Drain BlockLight BFS queue
         drainBlockQueue(ws, worldSecCount, lightSecCount, maxLightHeight);
 
-        // 3. Extract center chunk's block DataLayers and reset work buffers
-        DataLayer[] result = extractCenterLayers(ws, lightSecCount, false);
-        ws.resetBuffers(lightSecCount);
-        return result;
+        return extractCenterLayers(ws, lightSecCount, false);
     }
 
     private static void drainBlockQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
@@ -1790,13 +1816,13 @@ public final class ParallelChunkLighter {
             if (fSid >= 0 && tSid >= 0) {
                 final long entryKey = (((long) fSid << 20) | ((long) tSid << 4) | d) + 1L;
                 final int slot = (int) (((entryKey ^ (entryKey >>> 17)) * 0x9E3779B97F4A7C15L) >>> 52);
-                final long cached = PAIR_OCCLUDE_CACHE[slot];
+                final long cached = (long) CACHE_WORD.getOpaque(PAIR_OCCLUDE_CACHE, slot);
                 if ((cached & 0x3FFFFFFFFFFFFFFFL) == entryKey) {
                     return (cached & (1L << 62)) != 0L;
                 }
                 final BlockState ts = toState != null ? toState : byIdTable[toSid];
                 final boolean occ = shapeOccludes(fromState, ts, DIRECTIONS[d]);
-                PAIR_OCCLUDE_CACHE[slot] = occ ? (entryKey | (1L << 62)) : entryKey;
+                CACHE_WORD.setOpaque(PAIR_OCCLUDE_CACHE, slot, occ ? (entryKey | (1L << 62)) : entryKey);
                 return occ;
             }
         }
@@ -1915,6 +1941,15 @@ public final class ParallelChunkLighter {
             }
             this.dirtySlots[this.dirtyCount++] = slot;
             return buf;
+        }
+
+        void release(int lightSecCount) {
+            this.resetBuffers(lightSecCount);
+            Arrays.fill(this.chunks, null);
+            Arrays.fill(this.sections, null);
+            Arrays.fill(this.secSingle, null);
+            Arrays.fill(this.secFlatIds, null);
+            Arrays.fill(this.outLayers, null);
         }
 
         void resetBuffers(int lightSecCount) {

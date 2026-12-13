@@ -1,25 +1,36 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..5bcc744a0 100644
+index 4545f039c..d8d4103fe 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
-@@ -285,6 +285,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -36,6 +36,7 @@ import java.util.UUID;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.Executor;
+ import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.atomic.AtomicLong;
+ import java.util.concurrent.atomic.AtomicReference;
+ import java.util.concurrent.locks.LockSupport;
+ import java.util.function.BooleanSupplier;
+@@ -285,6 +286,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      private @Nullable GameProfile singleplayerProfile;
      private boolean isDemo;
      private volatile boolean isReady;
-+    // PillowMC: keep scheduling off-thread tasks to Server thread until stopServer() finishes draining chunks & levels (prevents off-thread doRunTask reentrantCount race)
-+    private volatile boolean stoppingTasksDrained;
++    // Low word counts active submitters. The high word changes on every completed
++    // enqueue, including ones that start and finish during the final empty poll.
++    private static final long TASKS_CLOSED = -1L;
++    private final AtomicLong taskSubmissions = new AtomicLong();
++    private volatile Thread stoppingThread;
      private long lastOverloadWarningNanos;
      protected final Services services;
      private final NotificationManager notificationManager;
-@@ -1017,6 +1019,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
-                 }
-             }
+@@ -1007,6 +1013,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
-+        this.stoppingTasksDrained = true;
  
-         this.isSaving = false;
-         // this.savedDataStorage.close(); // CraftBukkit - handled in ServerLevel#close
-@@ -1100,6 +1103,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.saveAllChunks(false, true, false);
++        this.drainStoppingTasks();
+ 
+         for (ServerLevel serverlevel2 : this.getAllLevels()) {
+             if (serverlevel2 != null) {
+@@ -1100,6 +1107,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                          this.lastOverloadWarningNanos = this.nextTickTimeNanos;
                      }
                  }
@@ -28,12 +39,48 @@ index 4545f039c..5bcc744a0 100644
                  // Spigot start
                  if ( tickCount++ % SAMPLE_INTERVAL == 0 )
                  {
-@@ -1987,7 +1992,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1985,9 +1994,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return 29999984;
+     }
  
++    private void drainStoppingTasks() {
++        // managedBlock ignores tick deadlines. Poll the server queue directly so
++        // the empty check never scans the backlog or starts unrelated chunk work.
++        this.managedBlock(() -> {
++            for (;;) {
++                long stamp = this.taskSubmissions.get();
++                if (stamp == TASKS_CLOSED) return true;
++                if (super.pollTask()) continue;
++                if ((int) stamp == 0 && this.taskSubmissions.compareAndSet(stamp, TASKS_CLOSED)) {
++                    this.stoppingThread = Thread.currentThread();
++                    return true;
++                }
++                // A producer may be descheduled between reservation and enqueue.
++                if ((int) stamp != 0) LockSupport.parkNanos(BLOCK_TIME_NANOS);
++            }
++        });
++    }
++
++    @Override
++    public void schedule(TickTask task) {
++        long stamp;
++        do {
++            stamp = this.taskSubmissions.get();
++            if (stamp == TASKS_CLOSED) throw new RejectedExecutionException("Server task queue closed");
++        } while (!this.taskSubmissions.compareAndSet(stamp, stamp + 1));
++        try {
++            super.schedule(task);
++        } finally {
++            this.taskSubmissions.addAndGet((1L << 32) - 1);
++        }
++    }
++
      @Override
      public boolean scheduleExecutables() {
 -        return super.scheduleExecutables() && !this.isStopped();
-+        return super.scheduleExecutables() && !this.stoppingTasksDrained;
++        Thread stopping = this.stoppingThread;
++        if (stopping != null) return Thread.currentThread() != stopping && !this.isSameThread();
++        return !this.isSameThread() || super.scheduleExecutables();
      }
  
      @Override

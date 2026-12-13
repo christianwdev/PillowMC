@@ -1,12 +1,14 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
-index 4d1ff11..2d0e1c0 100644
+index 4d1ff11..ae45daf 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LevelLightEngine.java
-@@ -46,18 +46,38 @@ public class LevelLightEngine implements LightEventListener {
+@@ -46,18 +46,45 @@ public class LevelLightEngine implements LightEventListener {
          return this.skyEngine != null && this.skyEngine.hasLightWork() ? true : this.blockEngine != null && this.blockEngine.hasLightWork();
      }
  
-+    private static final boolean PARALLEL_LIGHT_LAYERS = net.minecraft.util.Util.maxAllowedExecutorThreads() >= 8;
++    // Joining work submitted to our own bounded pool can deadlock all lighting workers.
++    private static final boolean PARALLEL_LIGHT_LAYERS =
++            net.minecraft.util.Util.blockLightExecutor() != net.minecraft.util.Util.backgroundExecutor();
 +
      @Override
      public int runLightUpdates() {
@@ -19,14 +21,19 @@ index 4d1ff11..2d0e1c0 100644
 +            java.util.concurrent.CompletableFuture<Integer> blockFuture = java.util.concurrent.CompletableFuture.supplyAsync(
 +                    this.blockEngine::runLightWorkOnly, net.minecraft.util.Util.blockLightExecutor().forName("blockLight"));
 +            int skyOps;
-+            int blockOps;
 +            try {
 +                skyOps = this.skyEngine.runLightWorkOnly();
-+            } finally {
++            } catch (Throwable skyError) {
 +                // Even a failed sky pass must not leave a worker mutating
 +                // storage when the next batch starts.
-+                blockOps = blockFuture.join();
++                try {
++                    blockFuture.join();
++                } catch (Throwable blockError) {
++                    if (skyError != blockError) skyError.addSuppressed(blockError);
++                }
++                throw skyError;
 +            }
++            int blockOps = blockFuture.join();
 +            this.blockEngine.swapSectionMapOnly();
 +            this.skyEngine.swapSectionMapOnly();
 +            return blockOps + skyOps;
@@ -46,7 +53,7 @@ index 4d1ff11..2d0e1c0 100644
          return i;
      }
  
-@@ -101,6 +121,16 @@ public class LevelLightEngine implements LightEventListener {
+@@ -101,6 +128,16 @@ public class LevelLightEngine implements LightEventListener {
          return (LayerLightEventListener) (layer == LightLayer.BLOCK ? (this.blockEngine == null ? LayerLightEventListener.DummyLightLayerEventListener.INSTANCE : this.blockEngine) : (this.skyEngine == null ? LayerLightEventListener.DummyLightLayerEventListener.INSTANCE : this.skyEngine));
      }
  
@@ -63,7 +70,7 @@ index 4d1ff11..2d0e1c0 100644
      public String getDebugData(LightLayer layer, SectionPos pos) {
          if (layer == LightLayer.BLOCK) {
              if (this.blockEngine != null) {
-@@ -169,4 +199,70 @@ public class LevelLightEngine implements LightEventListener {
+@@ -169,4 +206,70 @@ public class LevelLightEngine implements LightEventListener {
      public int getMaxLightSection() {
          return this.getMinLightSection() + this.getLightSectionCount();
      }
