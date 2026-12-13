@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java b/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
-index 3ae16bf..733c51d 100644
+index 3ae16bf..23e187b 100644
 --- a/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
 +++ b/src/main/java/net/minecraft/world/ticks/LevelChunkTicks.java
 @@ -1,7 +1,9 @@
@@ -12,12 +12,13 @@ index 3ae16bf..733c51d 100644
  import java.util.Comparator;
  import java.util.Iterator;
  import java.util.List;
-@@ -17,25 +19,134 @@ import org.jspecify.annotations.Nullable;
+@@ -17,25 +19,135 @@ import org.jspecify.annotations.Nullable;
  public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T> {
  
      private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
 -    private final Queue<ScheduledTick<T>> tickQueue;
-+    // PillowMC: lazy PriorityQueue + zero-probe-alloc Long2ObjectOpenHashMap index; releases empty structures after drain.
++    // PillowMC: inline singleTick fast path + lazy PriorityQueue + zero-probe-alloc Long2ObjectOpenHashMap index.
++    private @Nullable ScheduledTick<T> singleTick;
 +    private @Nullable Queue<ScheduledTick<T>> tickQueue;
      private @Nullable List<SavedTick<T>> pendingTicks;
 -    private final Set<ScheduledTick<?>> ticksPerPosition;
@@ -87,7 +88,7 @@ index 3ae16bf..733c51d 100644
          for (SavedTick<T> savedtick : pendingTicks) {
 -            this.ticksPerPosition.add(ScheduledTick.probe(savedtick.type(), savedtick.pos()));
 +            this.addPositionIndex(savedtick.pos(), savedtick.type());
-+        }
+         }
 +    }
 +
 +    private boolean addPositionIndex(BlockPos pos, T type) {
@@ -112,10 +113,10 @@ index 3ae16bf..733c51d 100644
 +        }
 +        if (this.overflowTicksPerPosition == null) {
 +            this.overflowTicksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
-         }
++        }
 +        return this.overflowTicksPerPosition.add(ScheduledTick.probe(type, pos));
 +    }
-+
+ 
 +    private void removePositionIndex(ScheduledTick<T> tick) {
 +        BlockPos pos = tick.pos();
 +        T type = tick.type();
@@ -143,11 +144,11 @@ index 3ae16bf..733c51d 100644
 +    }
 +
 +    boolean isEmpty() {
-+        return (this.tickQueue == null || this.tickQueue.isEmpty()) && this.pendingTicks == null;
++        return this.singleTick == null && (this.tickQueue == null || this.tickQueue.isEmpty()) && this.pendingTicks == null;
 +    }
- 
++
 +    void releaseIfEmpty() {
-+        if ((this.tickQueue == null || this.tickQueue.isEmpty()) && this.pendingTicks == null) {
++        if (this.singleTick == null && (this.tickQueue == null || this.tickQueue.isEmpty()) && this.pendingTicks == null) {
 +            this.tickQueue = null;
 +            this.ticksByPos = null;
 +            this.overflowTicksPerPosition = null;
@@ -155,15 +156,23 @@ index 3ae16bf..733c51d 100644
      }
  
      public void setOnTickAdded(@Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded) {
-@@ -43,14 +154,17 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -43,14 +155,25 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
      }
  
      public @Nullable ScheduledTick<T> peek() {
 -        return (ScheduledTick) this.tickQueue.peek();
++        if (this.singleTick != null) {
++            return this.singleTick;
++        }
 +        return this.tickQueue == null ? null : (ScheduledTick) this.tickQueue.peek();
      }
  
      public @Nullable ScheduledTick<T> poll() {
++        ScheduledTick<T> single = this.singleTick;
++        if (single != null) {
++            this.singleTick = null;
++            return single;
++        }
 +        if (this.tickQueue == null) {
 +            return null;
 +        }
@@ -175,11 +184,33 @@ index 3ae16bf..733c51d 100644
          }
  
          return scheduledtick;
-@@ -58,26 +172,43 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -58,26 +181,76 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
  
      @Override
      public void schedule(ScheduledTick<T> tick) {
 -        if (this.ticksPerPosition.add(tick)) {
++        if (this.tickQueue == null && this.ticksByPos == null && this.overflowTicksPerPosition == null && this.pendingTicks == null) {
++            ScheduledTick<T> single = this.singleTick;
++            if (single == null) {
++                this.singleTick = tick;
++                if (this.onTickAdded != null) {
++                    this.onTickAdded.accept(this, tick);
++                }
++                return;
++            }
++            if (single.type() == tick.type() && single.pos().equals(tick.pos())) {
++                return;
++            }
++            // Promote inline singleTick into PriorityQueue + position index
++            this.singleTick = null;
++            this.addPositionIndex(single.pos(), single.type());
++            this.tickQueue = new PriorityQueue<>(4, ScheduledTick.DRAIN_ORDER);
++            this.tickQueue.add(single);
++            if (this.addPositionIndex(tick.pos(), tick.type())) {
++                this.scheduleUnchecked(tick);
++            }
++            return;
++        }
 +        if (this.addPositionIndex(tick.pos(), tick.type())) {
              this.scheduleUnchecked(tick);
          }
@@ -200,6 +231,10 @@ index 3ae16bf..733c51d 100644
      @Override
      public boolean hasScheduledTick(BlockPos pos, T type) {
 -        return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
++        ScheduledTick<T> single = this.singleTick;
++        if (single != null) {
++            return single.type() == type && single.pos().equals(pos);
++        }
 +        if (isPackable(pos)) {
 +            if (this.ticksByPos == null) {
 +                return false;
@@ -217,13 +252,20 @@ index 3ae16bf..733c51d 100644
      }
  
      public void removeIf(Predicate<ScheduledTick<T>> test) {
++        ScheduledTick<T> single = this.singleTick;
++        if (single != null) {
++            if (test.test(single)) {
++                this.singleTick = null;
++            }
++            return;
++        }
 +        if (this.tickQueue == null) {
 +            return;
 +        }
          Iterator<ScheduledTick<T>> iterator = this.tickQueue.iterator();
  
          while (iterator.hasNext()) {
-@@ -85,35 +216,44 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -85,35 +258,53 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
  
              if (test.test(scheduledtick)) {
                  iterator.remove();
@@ -239,18 +281,27 @@ index 3ae16bf..733c51d 100644
  
      public Stream<ScheduledTick<T>> getAll() {
 -        return this.tickQueue.stream();
++        if (this.singleTick != null) {
++            return Stream.of(this.singleTick);
++        }
 +        return this.tickQueue == null ? Stream.empty() : this.tickQueue.stream();
      }
  
      @Override
      public int count() {
 -        return this.tickQueue.size() + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
-+        return (this.tickQueue != null ? this.tickQueue.size() : 0) + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
++        return (this.singleTick != null ? 1 : 0) + (this.tickQueue != null ? this.tickQueue.size() : 0) + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
      }
  
      @Override
      public List<SavedTick<T>> pack(long currentTick) {
 -        List<SavedTick<T>> list = new ArrayList(this.tickQueue.size());
++        ScheduledTick<T> single = this.singleTick;
++        if (single != null && this.pendingTicks == null) {
++            List<SavedTick<T>> one = new ArrayList<>(1);
++            one.add(single.toSavedTick(currentTick));
++            return one;
++        }
 +        int qSize = this.tickQueue != null ? this.tickQueue.size() : 0;
 +        int pSize = this.pendingTicks != null ? this.pendingTicks.size() : 0;
 +        if (qSize == 0 && pSize == 0) {
@@ -277,7 +328,7 @@ index 3ae16bf..733c51d 100644
          }
  
          return list;
-@@ -129,5 +269,6 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+@@ -129,5 +320,6 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
          }
  
          this.pendingTicks = null;

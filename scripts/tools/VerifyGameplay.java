@@ -1464,6 +1464,71 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         p1.remove(); p2.remove(); p3.remove(); c1.remove(); c2.remove();
     }
 
+    private void recipesHoppersWorldBorderLiveParity() {
+        var level = ((CraftWorld) world).getHandle();
+        var rm = level.recipeAccess();
+        // 1. Live RecipeManager.getRecipeFor + CachedCheck (hit, miss, negative cache, dynamic override SPIGOT-4638)
+        var check = net.minecraft.world.item.crafting.RecipeManager.createCheck(net.minecraft.world.item.crafting.RecipeType.SMELTING);
+        var rawIron = new net.minecraft.world.item.crafting.SingleRecipeInput(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.RAW_IRON));
+        var dirt = new net.minecraft.world.item.crafting.SingleRecipeInput(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIRT));
+        var hit1 = check.getRecipeFor(rawIron, level);
+        var hit2 = check.getRecipeFor(rawIron, level);
+        var miss1 = check.getRecipeFor(dirt, level);
+        var miss2 = check.getRecipeFor(dirt, level);
+        check(hit1.isPresent() && hit2.isPresent() && hit1.get().id().equals(hit2.get().id()), "smelt cached hit");
+        check(miss1.isEmpty() && miss2.isEmpty(), "smelt negative cache miss");
+        record(hit1.get().id().identifier().toString().hashCode());
+
+        // Dynamic Bukkit addRecipe + SPIGOT-4638 priority + removeRecipe invalidation
+        var customKey = new org.bukkit.NamespacedKey(this, "pillow_m13_iron_override");
+        Bukkit.addRecipe(new org.bukkit.inventory.FurnaceRecipe(customKey, new org.bukkit.inventory.ItemStack(Material.EMERALD), Material.RAW_IRON, 1.0f, 100));
+        try {
+            var overrideHit = check.getRecipeFor(rawIron, level);
+            check(overrideHit.isPresent(), "override recipe present");
+            var overrideDirect = rm.getRecipeFor(net.minecraft.world.item.crafting.RecipeType.SMELTING, rawIron, level);
+            check(overrideDirect.isPresent() && overrideDirect.get().id().identifier().getPath().equals("pillow_m13_iron_override"),
+                "SPIGOT-4638 last-recipe priority failed: " + overrideDirect);
+            record(overrideDirect.get().id().identifier().toString().hashCode());
+        } finally {
+            Bukkit.removeRecipe(customKey);
+        }
+        var restored = rm.getRecipeFor(net.minecraft.world.item.crafting.RecipeType.SMELTING, rawIron, level);
+        check(restored.isPresent() && restored.get().id().equals(hit1.get().id()), "smelt restored after removeRecipe");
+        record(restored.get().id().identifier().toString().hashCode());
+
+        // 2. ServerLevel.getWorldBorder() cached identity + live resize parity
+        var wb1 = level.getWorldBorder();
+        var wb2 = level.getWorldBorder();
+        check(wb1 == wb2, "WorldBorder identity");
+        double oldSize = wb1.getSize();
+        wb1.setSize(1234.0D);
+        check(level.getWorldBorder().getSize() == 1234.0D, "WorldBorder live size");
+        wb1.setSize(oldSize);
+        record((int) Math.round(level.getWorldBorder().getSize()));
+
+        // 3. Double-chest hopper transfer (54 slots!) + comparator updateNeighbourForOutputSignal
+        world.getBlockAt(44, 64, 30).setType(Material.CHEST, false);
+        world.getBlockAt(45, 64, 30).setType(Material.CHEST, false);
+        var leftChest = (org.bukkit.block.data.type.Chest) world.getBlockAt(44, 64, 30).getBlockData();
+        var rightChest = (org.bukkit.block.data.type.Chest) world.getBlockAt(45, 64, 30).getBlockData();
+        leftChest.setType(org.bukkit.block.data.type.Chest.Type.LEFT);
+        rightChest.setType(org.bukkit.block.data.type.Chest.Type.RIGHT);
+        world.getBlockAt(44, 64, 30).setBlockData(leftChest, false);
+        world.getBlockAt(45, 64, 30).setBlockData(rightChest, false);
+        world.getBlockAt(44, 65, 30).setType(Material.HOPPER, false);
+        var hopperState = (org.bukkit.block.Hopper) world.getBlockAt(44, 65, 30).getState();
+        hopperState.getInventory().setItem(0, new org.bukkit.inventory.ItemStack(Material.DIAMOND, 4));
+        var nmsHopper = (net.minecraft.world.level.block.entity.HopperBlockEntity) level.getBlockEntity(new BlockPos(44, 65, 30));
+        net.minecraft.world.level.block.entity.HopperBlockEntity.pushItemsTick(level, new BlockPos(44, 65, 30), level.getBlockState(new BlockPos(44, 65, 30)), nmsHopper);
+        var chestInv = ((org.bukkit.block.Chest) world.getBlockAt(44, 64, 30).getState()).getInventory();
+        check(chestInv.getSize() == 54 && chestInv.contains(Material.DIAMOND, 1), "double chest 54-slot hopper transfer");
+        record(chestInv.getSize());
+        record(chestInv.first(Material.DIAMOND));
+        world.getBlockAt(44, 65, 30).setType(Material.AIR, false);
+        world.getBlockAt(44, 64, 30).setType(Material.AIR, false);
+        world.getBlockAt(45, 64, 30).setType(Material.AIR, false);
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
@@ -1475,6 +1540,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         structuresAndSerializationParity();
         lightingDecreaseAndTreeParity();
         aiPathPhysicsLiveParity();
+        recipesHoppersWorldBorderLiveParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
