@@ -935,6 +935,161 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(asyncLong.isCancelled() && !sched.isQueued(asyncLong.getTaskId()), "async task cancelled and dequeued");
     }
 
+    private void structuresAndSerializationParity() {
+        var level = ((CraftWorld) world).getHandle();
+
+        // 1. StructureTemplate.Palette compact storage + Bukkit StructureManager + save/load round-trip + BoundingBox clipping + negative/large coords
+        for (int x = 0; x < 4; x++) {
+            for (int y = 0; y < 3; y++) {
+                for (int z = 0; z < 4; z++) {
+                    Material m = (y == 0) ? Material.STONE : (x == 1 && y == 1 && z == 1) ? Material.CHEST : (x == 2 && y == 1 && z == 2) ? Material.CAVE_AIR : Material.OAK_PLANKS;
+                    world.getBlockAt(30 + x, 70 + y, 30 + z).setType(m, false);
+                }
+            }
+        }
+        var chestState = (org.bukkit.block.Chest) world.getBlockAt(31, 71, 31).getState();
+        chestState.getBlockInventory().setItem(0, new org.bukkit.inventory.ItemStack(Material.EMERALD, 7));
+
+        org.bukkit.structure.Structure bukkitStruct = Bukkit.getStructureManager().createStructure();
+        bukkitStruct.fill(new Location(world, 30, 70, 30), new org.bukkit.util.BlockVector(4, 3, 4), false);
+        check(bukkitStruct.getPaletteCount() == 1, "structure palette count");
+        check(bukkitStruct.getPalettes().get(0).getBlockCount() == 48, "structure block count");
+        record(bukkitStruct.getPalettes().get(0).getBlockCount());
+
+        var nmsTemplate = ((org.bukkit.craftbukkit.structure.CraftStructure) bukkitStruct).getHandle();
+        var savedTag = nmsTemplate.save(new net.minecraft.nbt.CompoundTag());
+        var reloaded = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate();
+        reloaded.load(level.holderLookup(net.minecraft.core.registries.Registries.BLOCK), savedTag);
+        check(reloaded.palettes.size() == 1 && reloaded.palettes.get(0).blocks().size() == 48, "reloaded palette size");
+        check(reloaded.palettes.get(0).blocks(net.minecraft.world.level.block.Blocks.CHEST).size() == 1, "palette block filter chest");
+        check(reloaded.palettes.get(0).blocks(net.minecraft.world.level.block.Blocks.DIAMOND_BLOCK).isEmpty(), "palette block filter absent");
+
+        // Place with BoundingBox clipping + rotation + mirror and verify exact block placement
+        var settings = new net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings()
+                .setRotation(net.minecraft.world.level.block.Rotation.CLOCKWISE_90)
+                .setMirror(net.minecraft.world.level.block.Mirror.LEFT_RIGHT)
+                .setBoundingBox(new net.minecraft.world.level.levelgen.structure.BoundingBox(40, 70, 30, 42, 72, 32));
+        reloaded.placeInWorld(level, new BlockPos(40, 70, 30), new BlockPos(40, 70, 30), settings, net.minecraft.util.RandomSource.create(12345L), 2);
+        for (int x = 36; x <= 44; x++) {
+            for (int y = 70; y <= 72; y++) {
+                for (int z = 26; z <= 34; z++) {
+                    record(world.getBlockAt(x, y, z).getType().ordinal());
+                }
+            }
+        }
+
+        // Negative & large coords (>512) fallback test (packedPosLong path)
+        var negBlocks = new net.minecraft.nbt.ListTag();
+        var negEntry = new net.minecraft.nbt.CompoundTag();
+        var negPosList = new net.minecraft.nbt.ListTag();
+        negPosList.add(net.minecraft.nbt.IntTag.valueOf(-700));
+        negPosList.add(net.minecraft.nbt.IntTag.valueOf(600));
+        negPosList.add(net.minecraft.nbt.IntTag.valueOf(-800));
+        negEntry.put("pos", negPosList);
+        negEntry.putInt("state", 0);
+        negBlocks.add(negEntry);
+        var negPal = new net.minecraft.nbt.ListTag();
+        negPal.add(net.minecraft.nbt.NbtUtils.writeBlockState(net.minecraft.world.level.block.Blocks.GOLD_BLOCK.defaultBlockState()));
+        var negTag = new net.minecraft.nbt.CompoundTag();
+        negTag.put("blocks", negBlocks);
+        negTag.put("palette", negPal);
+        var negSize = new net.minecraft.nbt.ListTag();
+        negSize.add(net.minecraft.nbt.IntTag.valueOf(1)); negSize.add(net.minecraft.nbt.IntTag.valueOf(1)); negSize.add(net.minecraft.nbt.IntTag.valueOf(1));
+        negTag.put("size", negSize);
+        var negTemplate = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate();
+        negTemplate.load(level.holderLookup(net.minecraft.core.registries.Registries.BLOCK), negTag);
+        var negInfo = negTemplate.palettes.get(0).blocks().get(0);
+        check(negInfo.pos().equals(new BlockPos(-700, 600, -800)), "negative/large coord palette parity: " + negInfo.pos());
+        check(negInfo.state().is(net.minecraft.world.level.block.Blocks.GOLD_BLOCK), "negative/large coord state parity");
+
+        // 2. JigsawPlacement.addPieces exact piece-list parity across Village, Ancient City, Trial Chambers, Bastion
+        var regAccess = level.registryAccess();
+        var poolReg = regAccess.lookupOrThrow(net.minecraft.core.registries.Registries.TEMPLATE_POOL);
+        var chunkGen = level.getChunkSource().getGenerator();
+        var randomState = level.getChunkSource().randomState();
+        var tplMgr = level.getStructureTemplateManager();
+        String[][] jigsawCases = {
+            {"minecraft:village/plains/town_centers", "6", "128"},
+            {"minecraft:ancient_city/city_center", "7", "116"},
+            {"minecraft:trial_chambers/corridor", "7", "116"},
+            {"minecraft:bastion/starts", "6", "80"}
+        };
+        for (int ci = 0; ci < jigsawCases.length; ci++) {
+            var poolKey = net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.TEMPLATE_POOL,
+                    net.minecraft.resources.Identifier.parse(jigsawCases[ci][0]));
+            var poolOpt = poolReg.get(poolKey);
+            check(poolOpt.isPresent(), "jigsaw pool present: " + jigsawCases[ci][0]);
+            int depth = Integer.parseInt(jigsawCases[ci][1]);
+            int maxDist = Integer.parseInt(jigsawCases[ci][2]);
+            var wgr = new net.minecraft.world.level.levelgen.WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(0L));
+            wgr.setLargeFeatureSeed(987654321L + ci * 1337L, ci * 4, -ci * 3);
+            var genCtx = new net.minecraft.world.level.levelgen.structure.Structure.GenerationContext(
+                    regAccess, chunkGen, chunkGen.getBiomeSource(),
+                    randomState.createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.EMPTY_UNCACHED),
+                    randomState, tplMgr, 987654321L, new net.minecraft.world.level.ChunkPos(ci * 4, -ci * 3), level, b -> true);
+            var stubOpt = net.minecraft.world.level.levelgen.structure.pools.JigsawPlacement.addPieces(
+                    genCtx, poolOpt.get(), java.util.Optional.empty(), depth, new BlockPos(ci * 64, 64, -ci * 48),
+                    ci == 0, java.util.Optional.empty(),
+                    new net.minecraft.world.level.levelgen.structure.structures.JigsawStructure.MaxDistance(maxDist),
+                    net.minecraft.world.level.levelgen.structure.pools.alias.PoolAliasLookup.EMPTY,
+                    net.minecraft.world.level.levelgen.structure.structures.JigsawStructure.DEFAULT_DIMENSION_PADDING,
+                    net.minecraft.world.level.levelgen.structure.structures.JigsawStructure.DEFAULT_LIQUID_SETTINGS);
+            check(stubOpt.isPresent(), "jigsaw stub present: " + jigsawCases[ci][0]);
+            var pieces = stubOpt.get().getPiecesBuilder().build().pieces();
+            check(pieces.size() > 1, "jigsaw generated pieces: " + jigsawCases[ci][0] + " count=" + pieces.size());
+            record(pieces.size());
+            for (var piece : pieces) {
+                var bb = piece.getBoundingBox();
+                record(bb.minX()); record(bb.minY()); record(bb.minZ());
+                record(bb.maxX()); record(bb.maxY()); record(bb.maxZ());
+                if (piece instanceof net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece pp) {
+                    record(pp.getRotation().ordinal());
+                    record(pp.getGroundLevelDelta());
+                    record(pp.getPosition().hashCode());
+                    record(pp.getJunctions().size());
+                }
+            }
+        }
+
+        // 3. CompoundTag binary round-trip, copy, merge, sizeInBytes, equals/hashCode parity
+        var tagA = new net.minecraft.nbt.CompoundTag();
+        tagA.putInt("k1", 100);
+        tagA.putString("k2", "pillow");
+        var nested = new net.minecraft.nbt.CompoundTag();
+        nested.putLong("n1", 0x123456789ABCL);
+        tagA.put("sub", nested);
+        var tagB = tagA.copy();
+        check(tagA.equals(tagB) && tagA.hashCode() == tagB.hashCode(), "CompoundTag copy equals/hashCode");
+        check(tagA.sizeInBytes() == tagB.sizeInBytes(), "CompoundTag sizeInBytes");
+        var mergeSrc = new net.minecraft.nbt.CompoundTag();
+        var mergeSub = new net.minecraft.nbt.CompoundTag();
+        mergeSub.putInt("n2", 77);
+        mergeSrc.put("sub", mergeSub);
+        mergeSrc.putBoolean("flag", true);
+        tagB.merge(mergeSrc);
+        check(tagB.getCompoundOrEmpty("sub").getLongOr("n1", 0L) == 0x123456789ABCL
+                && tagB.getCompoundOrEmpty("sub").getIntOr("n2", 0) == 77
+                && tagB.getBooleanOr("flag", false), "CompoundTag merge parity");
+        try {
+            var baos = new java.io.ByteArrayOutputStream();
+            net.minecraft.nbt.NbtIo.write(tagB, new java.io.DataOutputStream(baos));
+            var decoded = net.minecraft.nbt.NbtIo.read(new java.io.DataInputStream(new java.io.ByteArrayInputStream(baos.toByteArray())));
+            check(tagB.equals(decoded), "CompoundTag NbtIo round-trip");
+            record(decoded.sizeInBytes());
+        } catch (java.io.IOException e) {
+            throw new AssertionError("CompoundTag NbtIo failed", e);
+        }
+
+        // 4. SerializableChunkData.copyOf() bulk light read + repeatable write() parity
+        var nmsChunk = level.getChunk(0, 0);
+        var snapData = net.minecraft.world.level.chunk.storage.SerializableChunkData.copyOf(level, nmsChunk);
+        var w1 = snapData.write();
+        var w2 = snapData.write();
+        check(w1.equals(w2), "SerializableChunkData repeatable write()");
+        record(w1.getListOrEmpty("sections").size());
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
@@ -943,6 +1098,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         mobAiAndFluidParity();
         ticksRedstoneExplosionsParity();
         craftBukkitSpigotParity();
+        structuresAndSerializationParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
