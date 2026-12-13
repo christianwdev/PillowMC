@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java b/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java
-index d52318e..f2c1346 100644
+index d52318e..b42bef7 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/SkyLightEngine.java
 @@ -9,6 +9,7 @@ import net.minecraft.world.level.ChunkPos;
@@ -22,7 +22,7 @@ index d52318e..f2c1346 100644
  
      public SkyLightEngine(LightChunkGetter chunkSource) {
          this(chunkSource, new SkyLightSectionStorage(chunkSource));
-@@ -144,41 +150,182 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+@@ -144,68 +150,211 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
  
      @Override
      protected void propagateIncrease(long fromNode, long increaseData, int fromLevel) {
@@ -119,7 +119,7 @@ index d52318e..f2c1346 100644
 +                final int newLevel;
 +                final boolean toEmpty;
 +                short[] flat;
-+                if (fromSingleState == AIR_STATE || (fromSection != null && fromSection.hasOnlyAir())) {
++                if (fromEmptyShape && (fromSingleState == AIR_STATE || (fromSection != null && fromSection.hasOnlyAir()))) {
 +                    newLevel = maxNewLevel;
 +                    toEmpty = true;
 +                } else if (fromEmptyShape && fromSection != null && (flat = fromSection.getFlatIdsOrNull()) != null) {
@@ -129,7 +129,7 @@ index d52318e..f2c1346 100644
 +                    newLevel = fromLevel - (FlatBlockStateIndex.lightDampTable()[id] & 255);
 +                    if (newLevel <= curLevel) continue;
 +                    toEmpty = FlatBlockStateIndex.emptyShapeTable()[id];
-+                    if (!toEmpty && this.shapeOccludes(AIR_STATE, FlatBlockStateIndex.byIdTable()[id], direction)) continue;
++                    if (!toEmpty && (FlatBlockStateIndex.faceOcclusionMaskTable()[id] & (1 << (direction.getOpposite().ordinal() + 6))) != 0) continue;
 +                } else {
 +                    final BlockState toState = fromSingleState != null ? fromSingleState : this.getStateDirect(fromChunk, fromSection, nx, ny, nz, this.mutablePos);
 +                    final int damp = toState.getLightDampening();
@@ -197,7 +197,7 @@ index d52318e..f2c1346 100644
 +        final BlockState toSingle = toSection != null ? toSection.getSingleBlockState() : null;
 +        final int newLevel;
 +        final boolean toEmpty;
-+        if (toSingle == AIR_STATE || (toSection != null && toSection.hasOnlyAir())) {
++        if (fromEmptyShape && (toSingle == AIR_STATE || (toSection != null && toSection.hasOnlyAir()))) {
 +            newLevel = maxNewLevel;
 +            toEmpty = true;
 +        } else {
@@ -234,7 +234,56 @@ index d52318e..f2c1346 100644
      }
  
      @Override
-@@ -325,6 +472,109 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+     protected void propagateDecrease(long fromNode, long decreaseData) {
+-        int k = this.countEmptySectionsBelowIfAtBorder(fromNode);
+-        int l = LightEngine.QueueEntry.getFromLevel(decreaseData);
+-
+-        for (Direction direction : SkyLightEngine.PROPAGATION_DIRECTIONS) {
+-            if (LightEngine.QueueEntry.shouldPropagateInDirection(decreaseData, direction)) {
+-                long i1 = BlockPos.offset(fromNode, direction);
+-
+-                if (((SkyLightSectionStorage) this.storage).storingLightForSection(SectionPos.blockToSection(i1))) {
+-                    int j1 = ((SkyLightSectionStorage) this.storage).getStoredLevel(i1);
+-
+-                    if (j1 != 0) {
+-                        if (j1 <= l - 1) {
+-                            ((SkyLightSectionStorage) this.storage).setStoredLevel(i1, 0);
+-                            this.enqueueDecrease(i1, LightEngine.QueueEntry.decreaseSkipOneDirection(j1, direction.getOpposite()));
+-                            this.propagateFromEmptySections(i1, direction, j1, false, k);
+-                        } else {
+-                            this.enqueueIncrease(i1, LightEngine.QueueEntry.increaseOnlyOneDirection(j1, false, direction.getOpposite()));
+-                        }
+-                    }
++        // PillowMC: razor-compact (<140B) C2-inlined bit-scanned sky decrease with border-guarded emptyBelow check & single lookup
++        final int emptyBelow = ((BlockPos.getY(fromNode) & 15) == 0
++                && ((BlockPos.getX(fromNode) & 15) == 0 || (BlockPos.getX(fromNode) & 15) == 15
++                || (BlockPos.getZ(fromNode) & 15) == 0 || (BlockPos.getZ(fromNode) & 15) == 15))
++                ? this.countEmptySectionsBelowIfAtBorder(fromNode) : 0;
++        final int threshold = LightEngine.QueueEntry.getFromLevel(decreaseData) - 1;
++        final SkyLightSectionStorage st = this.storage;
++
++        for (int mask = LightEngine.QueueEntry.directions(decreaseData); mask != 0; mask &= mask - 1) {
++            Direction direction = PROPAGATION_DIRECTIONS[Integer.numberOfTrailingZeros(mask)];
++            long i1 = BlockPos.offset(fromNode, direction);
++            DataLayer layer = st.getDataLayer(SectionPos.blockToSection(i1), true);
++            if (layer == null) continue;
++            int j1 = layer.get(BlockPos.getX(i1) & 15, BlockPos.getY(i1) & 15, BlockPos.getZ(i1) & 15);
++            if (j1 == 0) continue;
++            if (j1 <= threshold) {
++                st.setStoredLevel(i1, 0);
++                this.enqueueDecrease(i1, LightEngine.QueueEntry.decreaseSkipOneDirection(j1, direction.getOpposite()));
++                if (emptyBelow != 0) {
++                    this.propagateFromEmptySections(i1, direction, j1, false, emptyBelow);
+                 }
++            } else {
++                this.enqueueIncrease(i1, LightEngine.QueueEntry.increaseOnlyOneDirection(j1, false, direction.getOpposite()));
+             }
+         }
+-
+     }
+ 
+     private int countEmptySectionsBelowIfAtBorder(long blockNode) {
+@@ -325,6 +474,109 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
  
      @Override
      public void propagateLightSources(ChunkPos pos) {
@@ -344,7 +393,7 @@ index d52318e..f2c1346 100644
          long i = SectionPos.getZeroNode(pos.x(), pos.z());
  
          ((SkyLightSectionStorage) this.storage).setLightEnabled(i, true);
-@@ -348,7 +598,18 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+@@ -348,7 +600,18 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
                  boolean flag = false;
  
                  for (int j2 = 0; j2 < 16; ++j2) {
@@ -363,7 +412,7 @@ index d52318e..f2c1346 100644
                          int l2 = chunkskylightsources.getLowestSourceY(k2, j2);
  
                          if (l2 <= i2) {
-@@ -361,7 +622,7 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+@@ -361,7 +624,7 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
                              for (int j4 = i2; j4 >= Math.max(l1, l2); --j4) {
                                  datalayer.set(k2, SectionPos.sectionRelative(j4), j2, 15);
                                  if (j4 == l2 || j4 < i4) {
@@ -372,7 +421,7 @@ index d52318e..f2c1346 100644
  
                                      this.enqueueIncrease(k4, LightEngine.QueueEntry.increaseSkySourceInDirections(j4 == l2, j4 < i3, j4 < j3, j4 < k3, j4 < l3));
                                  }
-@@ -379,6 +640,5 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
+@@ -379,6 +642,5 @@ public final class SkyLightEngine extends LightEngine<SkyLightSectionStorage.Sky
                  }
              }
          }

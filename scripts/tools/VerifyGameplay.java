@@ -1090,6 +1090,129 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         record(w1.getListOrEmpty("sections").size());
     }
 
+    private static void flushLight(net.minecraft.server.level.ThreadedLevelLightEngine lightEngine) {
+        var f = lightEngine.waitForPendingTasks(0, 0);
+        while (!f.isDone()) {
+            lightEngine.tryScheduleUpdate();
+            java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+        }
+        f.join();
+    }
+
+    private void lightingDecreaseAndTreeParity() {
+        var level = ((CraftWorld) world).getHandle();
+        var lightEngine = level.getChunkSource().getLightEngine();
+
+        // 1. Dynamic BlockLight increase + partial-face slab/stair occlusion + mass torch/glowstone decrease across section borders
+        int bx0 = 12, by0 = 60, bz0 = 12;
+        for (int x = bx0; x <= bx0 + 8; x++) {
+            for (int y = by0; y <= by0 + 8; y++) {
+                for (int z = bz0; z <= bz0 + 8; z++) {
+                    boolean wall = (x == bx0 || x == bx0 + 8 || y == by0 || y == by0 + 8 || z == bz0 || z == bz0 + 8);
+                    world.getBlockAt(x, y, z).setType(wall ? Material.STONE : Material.AIR, false);
+                }
+            }
+        }
+        // Add slabs (partial face occlusion) spanning section border x=15..16, y=63..64
+        world.getBlockAt(15, 63, 15).setType(Material.OAK_SLAB, false);
+        world.getBlockAt(16, 64, 15).setType(Material.OAK_SLAB, false);
+        world.getBlockAt(15, 64, 16).setType(Material.GLOWSTONE, false);
+        world.getBlockAt(17, 62, 16).setType(Material.TORCH, false);
+        world.getBlockAt(14, 65, 14).setType(Material.LANTERN, false);
+        world.getBlockAt(18, 66, 18).setType(Material.GLOWSTONE, false);
+        flushLight(lightEngine);
+        for (int x = bx0 + 1; x < bx0 + 8; x++) {
+            for (int y = by0 + 1; y < by0 + 8; y++) {
+                for (int z = bz0 + 1; z < bz0 + 8; z++) {
+                    var bp = new BlockPos(x, y, z);
+                    record(lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.BLOCK).getLightValue(bp));
+                }
+            }
+        }
+        // Mass remove 3 of 4 light sources -> triggers deep BlockLightEngine.propagateDecrease + re-lit boundary from remaining lantern
+        world.getBlockAt(15, 64, 16).setType(Material.AIR, false);
+        world.getBlockAt(17, 62, 16).setType(Material.AIR, false);
+        world.getBlockAt(18, 66, 18).setType(Material.AIR, false);
+        flushLight(lightEngine);
+        for (int x = bx0 + 1; x < bx0 + 8; x++) {
+            for (int y = by0 + 1; y < by0 + 8; y++) {
+                for (int z = bz0 + 1; z < bz0 + 8; z++) {
+                    var bp = new BlockPos(x, y, z);
+                    record(lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.BLOCK).getLightValue(bp));
+                }
+            }
+        }
+        // Remove last lantern -> should drop interior to 0
+        world.getBlockAt(14, 65, 14).setType(Material.AIR, false);
+        flushLight(lightEngine);
+        check(lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.BLOCK).getLightValue(new BlockPos(15, 65, 15)) == 0, "block light cleared to 0");
+
+        // 2. Dynamic SkyLight decrease (roof close across section border x=15..16, y=64..80) + roof open
+        for (int x = 11; x <= 20; x++) {
+            for (int z = 11; z <= 20; z++) {
+                world.getBlockAt(x, 82, z).setType(Material.STONE, false);
+            }
+        }
+        flushLight(lightEngine);
+        for (int x = 12; x <= 19; x++) {
+            for (int y = 70; y <= 81; y += 3) {
+                for (int z = 12; z <= 19; z++) {
+                    record(lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.SKY).getLightValue(new BlockPos(x, y, z)));
+                }
+            }
+        }
+        // Break open a 4x4 skylight hole across x=14..17, z=14..17
+        for (int x = 14; x <= 17; x++) {
+            for (int z = 14; z <= 17; z++) {
+                world.getBlockAt(x, 82, z).setType(Material.AIR, false);
+            }
+        }
+        flushLight(lightEngine);
+        for (int x = 12; x <= 19; x++) {
+            for (int y = 70; y <= 81; y += 3) {
+                for (int z = 12; z <= 19; z++) {
+                    record(lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.SKY).getLightValue(new BlockPos(x, y, z)));
+                }
+            }
+        }
+        // Clean up roof
+        for (int x = 11; x <= 20; x++) {
+            for (int z = 11; z <= 20; z++) {
+                world.getBlockAt(x, 82, z).setType(Material.AIR, false);
+            }
+        }
+        flushLight(lightEngine);
+
+        // 3. TreeFeature.updateLeaves overlapping-canopy parity (2 adjacent oak trees + leaf DISTANCE verification)
+        int tx0 = -48, ty0 = 64, tz0 = -48;
+        for (int x = tx0 - 8; x <= tx0 + 12; x++) {
+            for (int z = tz0 - 8; z <= tz0 + 12; z++) {
+                world.getBlockAt(x, ty0 - 1, z).setType(Material.DIRT, false);
+                for (int y = ty0; y <= ty0 + 14; y++) {
+                    world.getBlockAt(x, y, z).setType(Material.AIR, false);
+                }
+            }
+        }
+        var treeRng = new java.util.Random(777777L);
+        check(world.generateTree(new Location(world, tx0, ty0, tz0), treeRng, org.bukkit.TreeType.TREE), "tree1 placed");
+        check(world.generateTree(new Location(world, tx0 + 3, ty0, tz0 + 2), treeRng, org.bukkit.TreeType.TREE), "tree2 overlapping placed");
+        int leafCount = 0;
+        for (int x = tx0 - 6; x <= tx0 + 10; x++) {
+            for (int y = ty0; y <= ty0 + 12; y++) {
+                for (int z = tz0 - 6; z <= tz0 + 10; z++) {
+                    var st = level.getBlockState(new BlockPos(x, y, z));
+                    if (st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE)) {
+                        leafCount++;
+                        record(st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE));
+                    } else if (!st.isAir()) {
+                        record(net.minecraft.world.level.block.Block.getId(st));
+                    }
+                }
+            }
+        }
+        check(leafCount > 20, "overlapping oak leaves placed: " + leafCount);
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
@@ -1099,6 +1222,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         ticksRedstoneExplosionsParity();
         craftBukkitSpigotParity();
         structuresAndSerializationParity();
+        lightingDecreaseAndTreeParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
