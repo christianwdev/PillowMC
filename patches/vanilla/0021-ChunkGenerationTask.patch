@@ -1,8 +1,19 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java b/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
-index 410a0c4..8c5f6fc 100644
+index 410a0c4..f090e0d 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
-@@ -24,6 +24,12 @@ public class ChunkGenerationTask {
+@@ -3,7 +3,10 @@ package net.minecraft.server.level;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Objects;
++import java.util.concurrent.CancellationException;
+ import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionException;
++import java.util.concurrent.atomic.AtomicInteger;
+ import net.minecraft.util.StaticCache2D;
+ import net.minecraft.util.profiling.Profiler;
+ import net.minecraft.util.profiling.Zone;
+@@ -24,6 +27,12 @@ public class ChunkGenerationTask {
      private final List<CompletableFuture<ChunkResult<ChunkAccess>>> scheduledLayer = new ArrayList();
      private final StaticCache2D<GenerationChunkHolder> cache;
      private boolean needsGeneration;
@@ -15,7 +26,7 @@ index 410a0c4..8c5f6fc 100644
  
      private ChunkGenerationTask(GeneratingChunkMap chunkMap, ChunkStatus targetStatus, ChunkPos pos, StaticCache2D<GenerationChunkHolder> cache) {
          this.chunkMap = chunkMap;
-@@ -42,6 +48,10 @@ public class ChunkGenerationTask {
+@@ -42,6 +51,10 @@ public class ChunkGenerationTask {
      }
  
      public @Nullable CompletableFuture<?> runUntilWait() {
@@ -26,7 +37,7 @@ index 410a0c4..8c5f6fc 100644
          while (true) {
              CompletableFuture<?> completablefuture = this.waitForScheduledLayer();
  
-@@ -54,6 +64,12 @@ public class ChunkGenerationTask {
+@@ -54,6 +67,12 @@ public class ChunkGenerationTask {
                  return null;
              }
  
@@ -39,7 +50,7 @@ index 410a0c4..8c5f6fc 100644
              this.scheduleNextLayer();
          }
      }
-@@ -63,6 +79,9 @@ public class ChunkGenerationTask {
+@@ -63,6 +82,9 @@ public class ChunkGenerationTask {
  
          if (this.scheduledStatus == null) {
              chunkstatus = ChunkStatus.EMPTY;
@@ -49,7 +60,17 @@ index 410a0c4..8c5f6fc 100644
          } else if (!this.needsGeneration && this.scheduledStatus == ChunkStatus.EMPTY && !this.canLoadWithoutGeneration()) {
              this.needsGeneration = true;
              chunkstatus = ChunkStatus.EMPTY;
-@@ -82,7 +101,7 @@ public class ChunkGenerationTask {
+@@ -78,11 +100,17 @@ public class ChunkGenerationTask {
+         this.markedForCancellation = true;
+     }
+ 
++    private boolean claimReleased;
++
+     private void releaseClaim() {
++        if (this.claimReleased) {
++            return;
++        }
++        this.claimReleased = true;
          GenerationChunkHolder generationchunkholder = this.cache.get(this.pos.x(), this.pos.z());
  
          generationchunkholder.removeTask(this);
@@ -58,21 +79,77 @@ index 410a0c4..8c5f6fc 100644
          GeneratingChunkMap generatingchunkmap = this.chunkMap;
  
          Objects.requireNonNull(this.chunkMap);
-@@ -156,7 +175,7 @@ public class ChunkGenerationTask {
+@@ -156,7 +184,13 @@ public class ChunkGenerationTask {
              throw new IllegalStateException("Can't load chunk, but didn't expect to need to generate");
          } else {
              CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = chunkHolder.applyStep(chunkpyramid.getStepTo(status), this.chunkMap, this.cache);
 -            ChunkResult<ChunkAccess> chunkresult = (ChunkResult) completablefuture.getNow((Object) null);
-+            ChunkResult<ChunkAccess> chunkresult = completablefuture.getNow(null);
++            ChunkResult<ChunkAccess> chunkresult;
++            try {
++                chunkresult = completablefuture.getNow(null);
++            } catch (CompletionException | CancellationException ex) {
++                this.markForCancellation();
++                return false;
++            }
  
              if (chunkresult == null) {
                  this.scheduledLayer.add(completablefuture);
-@@ -173,7 +192,7 @@ public class ChunkGenerationTask {
-     private @Nullable CompletableFuture<?> waitForScheduledLayer() {
-         while (!this.scheduledLayer.isEmpty()) {
-             CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.scheduledLayer.getLast();
--            ChunkResult<ChunkAccess> chunkresult = (ChunkResult) completablefuture.getNow((Object) null);
-+            ChunkResult<ChunkAccess> chunkresult = completablefuture.getNow(null);
+@@ -171,20 +205,46 @@ public class ChunkGenerationTask {
+     }
  
-             if (chunkresult == null) {
-                 return completablefuture;
+     private @Nullable CompletableFuture<?> waitForScheduledLayer() {
+-        while (!this.scheduledLayer.isEmpty()) {
+-            CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.scheduledLayer.getLast();
+-            ChunkResult<ChunkAccess> chunkresult = (ChunkResult) completablefuture.getNow((Object) null);
+-
+-            if (chunkresult == null) {
+-                return completablefuture;
+-            }
+-
+-            this.scheduledLayer.removeLast();
+-            if (!chunkresult.isSuccess()) {
++        // PillowMC: compact completed futures in one pass; if >1 remain pending, wait on a single
++        // per-layer countdown barrier instead of re-dispatching the task once per neighbor future.
++        int write = 0;
++        final List<CompletableFuture<ChunkResult<ChunkAccess>>> layer = this.scheduledLayer;
++        final int size = layer.size();
++        for (int i = 0; i < size; ++i) {
++            CompletableFuture<ChunkResult<ChunkAccess>> future = layer.get(i);
++            ChunkResult<ChunkAccess> result;
++            try {
++                result = future.getNow(null);
++            } catch (CompletionException | CancellationException ex) {
+                 this.markForCancellation();
++                continue;
++            }
++            if (result != null) {
++                if (!result.isSuccess()) {
++                    this.markForCancellation();
++                }
++            } else {
++                layer.set(write++, future);
+             }
+         }
+-
+-        return null;
++        if (write < size) {
++            layer.subList(write, size).clear();
++        }
++        if (write == 0) {
++            return null;
++        }
++        if (write == 1) {
++            return layer.get(0);
++        }
++        final CompletableFuture<Void> barrier = new CompletableFuture<>();
++        final AtomicInteger remaining = new AtomicInteger(write);
++        for (int i = 0; i < write; ++i) {
++            layer.get(i).whenComplete((res, ex) -> {
++                if (remaining.decrementAndGet() == 0) {
++                    barrier.complete(null);
++                }
++            });
++        }
++        return barrier;
+     }
+ }

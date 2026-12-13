@@ -2,8 +2,6 @@ package net.minecraft.server.level;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
@@ -17,13 +15,14 @@ import net.minecraft.world.level.chunk.ChunkAccess;
  * Acquires all chunk coordinates in [cx - radius .. cx + radius, cz - radius .. cz + radius]
  * atomically (all-or-nothing) under a brief mutex (~100-300ns) so deadlocks and lost wakeups
  * are impossible and worker threads are never parked waiting on spatial contention.
+ * Uses intrusive singly-linked waiter/ready chains for zero collection allocations under contention.
  */
 public final class ChunkWorldgenLock {
 
     private final ReentrantLock guard = new ReentrantLock();
     // 0 (absent) = unlocked, -1 = exclusive write lock, >0 = shared read lock count
     private final Long2IntOpenHashMap lockState = new Long2IntOpenHashMap(4096);
-    private final Long2ObjectOpenHashMap<ArrayList<PendingTask>> waiters = new Long2ObjectOpenHashMap<>(1024);
+    private final Long2ObjectOpenHashMap<PendingTask> waiters = new Long2ObjectOpenHashMap<>(1024);
 
     public ChunkWorldgenLock() {
         this.lockState.defaultReturnValue(0);
@@ -71,6 +70,24 @@ public final class ChunkWorldgenLock {
     }
 
     private boolean tryAcquireOrParkLocked(PendingTask task) {
+        if (task.radius == 0) {
+            long key = ChunkPos.pack(task.cx, task.cz);
+            int cur = this.lockState.get(key);
+            if (task.write) {
+                if (cur != 0) {
+                    this.parkLocked(key, task);
+                    return false;
+                }
+                this.lockState.put(key, -1);
+            } else {
+                if (cur < 0) {
+                    this.parkLocked(key, task);
+                    return false;
+                }
+                this.lockState.put(key, cur + 1);
+            }
+            return true;
+        }
         final int minX = task.cx - task.radius;
         final int maxX = task.cx + task.radius;
         final int minZ = task.cz - task.radius;
@@ -112,115 +129,166 @@ public final class ChunkWorldgenLock {
     }
 
     private void parkLocked(long conflictKey, PendingTask task) {
-        ArrayList<PendingTask> list = this.waiters.get(conflictKey);
-        if (list == null) {
-            list = new ArrayList<>(4);
-            this.waiters.put(conflictKey, list);
+        task.nextWaiter = this.waiters.put(conflictKey, task);
+    }
+
+    // Reverse a prepended stack chain into FIFO submission order.
+    private static PendingTask reverseChain(PendingTask head) {
+        PendingTask prev = null;
+        while (head != null) {
+            PendingTask next = head.nextWaiter;
+            head.nextWaiter = prev;
+            prev = head;
+            head = next;
         }
-        list.add(task);
+        return prev;
     }
 
     private void releaseAndWake(PendingTask task) {
-        List<PendingTask> ready = null;
+        PendingTask readyHead = null;
+        PendingTask readyTail = null;
         this.guard.lock();
         try {
-            final int minX = task.cx - task.radius;
-            final int maxX = task.cx + task.radius;
-            final int minZ = task.cz - task.radius;
-            final int maxZ = task.cz + task.radius;
-
-            ArrayList<PendingTask> candidates = null;
-
-            for (int x = minX; x <= maxX; ++x) {
-                for (int z = minZ; z <= maxZ; ++z) {
-                    long key = ChunkPos.pack(x, z);
-                    boolean becameFree;
-                    if (task.write) {
+            PendingTask candHead = null;
+            if (task.radius == 0) {
+                long key = ChunkPos.pack(task.cx, task.cz);
+                boolean becameFree;
+                if (task.write) {
+                    this.lockState.remove(key);
+                    becameFree = true;
+                } else {
+                    int cur = this.lockState.get(key) - 1;
+                    if (cur <= 0) {
                         this.lockState.remove(key);
                         becameFree = true;
                     } else {
-                        int cur = this.lockState.get(key) - 1;
-                        if (cur <= 0) {
+                        this.lockState.put(key, cur);
+                        becameFree = false;
+                    }
+                }
+                if (becameFree) {
+                    PendingTask waiting = this.waiters.remove(key);
+                    if (waiting != null) {
+                        candHead = reverseChain(waiting);
+                    }
+                }
+            } else {
+                final int minX = task.cx - task.radius;
+                final int maxX = task.cx + task.radius;
+                final int minZ = task.cz - task.radius;
+                final int maxZ = task.cz + task.radius;
+                PendingTask candTail = null;
+
+                for (int x = minX; x <= maxX; ++x) {
+                    for (int z = minZ; z <= maxZ; ++z) {
+                        long key = ChunkPos.pack(x, z);
+                        boolean becameFree;
+                        if (task.write) {
                             this.lockState.remove(key);
                             becameFree = true;
                         } else {
-                            this.lockState.put(key, cur);
-                            becameFree = false;
-                        }
-                    }
-                    if (becameFree) {
-                        ArrayList<PendingTask> waiting = this.waiters.remove(key);
-                        if (waiting != null && !waiting.isEmpty()) {
-                            if (candidates == null) {
-                                candidates = waiting;
+                            int cur = this.lockState.get(key) - 1;
+                            if (cur <= 0) {
+                                this.lockState.remove(key);
+                                becameFree = true;
                             } else {
-                                candidates.addAll(waiting);
+                                this.lockState.put(key, cur);
+                                becameFree = false;
+                            }
+                        }
+                        if (becameFree) {
+                            PendingTask waiting = this.waiters.remove(key);
+                            if (waiting != null) {
+                                waiting = reverseChain(waiting);
+                                if (candHead == null) {
+                                    candHead = waiting;
+                                    candTail = waiting;
+                                } else {
+                                    candTail.nextWaiter = waiting;
+                                }
+                                while (candTail.nextWaiter != null) {
+                                    candTail = candTail.nextWaiter;
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (candidates != null) {
-                for (int i = 0, len = candidates.size(); i < len; ++i) {
-                    PendingTask candidate = candidates.get(i);
-                    if (this.tryAcquireOrParkLocked(candidate)) {
-                        if (ready == null) {
-                            ready = new ArrayList<>(4);
-                        }
-                        ready.add(candidate);
+            PendingTask cur = candHead;
+            while (cur != null) {
+                PendingTask next = cur.nextWaiter;
+                cur.nextWaiter = null;
+                if (this.tryAcquireOrParkLocked(cur)) {
+                    cur.nextReady = null;
+                    if (readyHead == null) {
+                        readyHead = cur;
+                        readyTail = cur;
+                    } else {
+                        readyTail.nextReady = cur;
+                        readyTail = cur;
                     }
                 }
+                cur = next;
             }
         } finally {
             this.guard.unlock();
         }
 
-        if (ready != null) {
-            for (int i = 0, len = ready.size(); i < len; ++i) {
-                this.dispatch(ready.get(i));
-            }
+        for (PendingTask cur = readyHead; cur != null; ) {
+            PendingTask next = cur.nextReady;
+            cur.nextReady = null;
+            this.dispatch(cur);
+            cur = next;
         }
     }
 
     private void dispatch(PendingTask task) {
-        task.executor.execute(() -> {
-            if (task.syncWork != null) {
-                ChunkAccess result = null;
-                Throwable error = null;
-                try {
-                    result = task.syncWork.get();
-                } catch (Throwable t) {
-                    error = t;
-                } finally {
-                    this.releaseAndWake(task);
-                }
-                if (error != null) {
-                    com.mojang.logging.LogUtils.getLogger().error("[PillowMC] ChunkWorldgenLock sync task failed at ({},{})", task.cx, task.cz, error);
-                    task.future.completeExceptionally(error);
-                } else {
-                    task.future.complete(result);
-                }
-            } else {
-                CompletableFuture<ChunkAccess> inner;
-                try {
-                    inner = task.asyncWork.get();
-                } catch (Throwable t) {
-                    com.mojang.logging.LogUtils.getLogger().error("[PillowMC] ChunkWorldgenLock async task failed at ({},{})", task.cx, task.cz, t);
-                    this.releaseAndWake(task);
-                    task.future.completeExceptionally(t);
-                    return;
-                }
-                inner.whenComplete((res, ex) -> {
-                    this.releaseAndWake(task);
-                    if (ex != null) {
-                        task.future.completeExceptionally(ex);
-                    } else {
-                        task.future.complete(res);
+        try {
+            task.executor.execute(() -> {
+                if (task.syncWork != null) {
+                    ChunkAccess result = null;
+                    Throwable error = null;
+                    try {
+                        result = task.syncWork.get();
+                    } catch (Throwable t) {
+                        error = t;
+                    } finally {
+                        this.releaseAndWake(task);
                     }
-                });
-            }
-        });
+                    if (error != null) {
+                        com.mojang.logging.LogUtils.getLogger().error("[PillowMC] ChunkWorldgenLock sync task failed at ({},{})", task.cx, task.cz, error);
+                        task.future.completeExceptionally(error);
+                    } else {
+                        task.future.complete(result);
+                    }
+                } else {
+                    CompletableFuture<ChunkAccess> inner;
+                    try {
+                        inner = task.asyncWork.get();
+                        if (inner == null) {
+                            throw new NullPointerException("ChunkWorldgenLock async supplier returned null at (" + task.cx + "," + task.cz + ")");
+                        }
+                    } catch (Throwable t) {
+                        com.mojang.logging.LogUtils.getLogger().error("[PillowMC] ChunkWorldgenLock async task failed at ({},{})", task.cx, task.cz, t);
+                        this.releaseAndWake(task);
+                        task.future.completeExceptionally(t);
+                        return;
+                    }
+                    inner.whenComplete((res, ex) -> {
+                        this.releaseAndWake(task);
+                        if (ex != null) {
+                            task.future.completeExceptionally(ex);
+                        } else {
+                            task.future.complete(res);
+                        }
+                    });
+                }
+            });
+        } catch (Throwable reject) {
+            this.releaseAndWake(task);
+            task.future.completeExceptionally(reject);
+        }
     }
 
     private static final class PendingTask {
@@ -232,6 +300,8 @@ public final class ChunkWorldgenLock {
         final Supplier<ChunkAccess> syncWork;
         final Supplier<CompletableFuture<ChunkAccess>> asyncWork;
         final CompletableFuture<ChunkAccess> future;
+        PendingTask nextWaiter;
+        PendingTask nextReady;
 
         PendingTask(int cx, int cz, int radius, boolean write, Executor executor,
                     Supplier<ChunkAccess> syncWork,

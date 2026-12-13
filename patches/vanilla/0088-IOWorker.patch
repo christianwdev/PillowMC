@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index 3f69cb4..a5fdfa8 100644
+index 3f69cb4..f3ac603 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 @@ -10,7 +10,12 @@ import java.util.Map;
@@ -15,10 +15,11 @@ index 3f69cb4..a5fdfa8 100644
  import java.util.function.Function;
  import java.util.function.Supplier;
  import net.minecraft.nbt.CompoundTag;
-@@ -33,10 +38,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -33,10 +38,27 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return null;
      };
      private static final Logger LOGGER = LogUtils.getLogger();
++    private static final CompletableFuture<Optional<CompoundTag>> EMPTY_OPTIONAL_FUTURE = CompletableFuture.completedFuture(Optional.empty());
 +
 +    // Fork optimization: dedicated multi-threaded parallel reader pool shared across chunk/poi/entity IOWorkers
 +    private static final AtomicInteger IO_READER_ID = new AtomicInteger(1);
@@ -42,7 +43,7 @@ index 3f69cb4..a5fdfa8 100644
      private final Long2ObjectLinkedOpenHashMap<CompletableFuture<BitSet>> regionCacheForBlender = new Long2ObjectLinkedOpenHashMap();
      private static final int REGION_CACHE_SIZE = 1024;
  
-@@ -80,12 +101,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -80,12 +102,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          long k = ChunkPos.pack(regionX, regionZ);
  
          synchronized (this.regionCacheForBlender) {
@@ -57,7 +58,7 @@ index 3f69cb4..a5fdfa8 100644
                      this.regionCacheForBlender.removeLast();
                  }
              }
-@@ -94,7 +115,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -94,7 +116,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          }
      }
  
@@ -84,7 +85,7 @@ index 3f69cb4..a5fdfa8 100644
          return CompletableFuture.supplyAsync(() -> {
              ChunkPos chunkpos = ChunkPos.minFromRegion(regionX, regionZ);
              ChunkPos chunkpos1 = ChunkPos.maxFromRegion(regionX, regionZ);
-@@ -119,10 +159,9 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -119,10 +160,9 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
                          bitset.set(k);
                      }
                  }
@@ -96,7 +97,7 @@ index 3f69cb4..a5fdfa8 100644
      }
  
      private boolean isOldChunk(CompoundTag tag) {
-@@ -136,43 +175,67 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -136,43 +176,83 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
      }
  
      public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
@@ -128,27 +129,43 @@ index 3f69cb4..a5fdfa8 100644
 +            this.pendingWrites.put(pos, pending);
 +            return pending;
 +        });
-+        this.pendingWritesView.put(pos, ready);
++        CompletableFuture<PendingStore> previousView = this.pendingWritesView.get(pos);
++        CompletableFuture<PendingStore> view = (previousView == null)
++                ? ready
++                : ready.handle((pending, ex) -> ex == null ? CompletableFuture.completedFuture(pending) : previousView)
++                        .thenCompose(Function.identity());
++        this.pendingWritesView.put(pos, view);
 +        CompletableFuture<Void> written = ready.thenCompose(pending -> pending.result);
-+        written.whenComplete((ignored, error) -> this.pendingWritesView.remove(pos, ready));
++        CompletableFuture<Void> viewDone = (view == ready) ? written : view.thenCompose(pending -> pending.result);
++        viewDone.whenComplete((ignored, error) -> this.pendingWritesView.remove(pos, view));
 +        return written.copy(); // Caller cancellation must not unpublish a pending write.
      }
  
-     public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
+-    public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
 -        return this.<Optional<CompoundTag>>submitThrowingTask(() -> {
 -            IOWorker.PendingStore ioworker_pendingstore = (IOWorker.PendingStore) this.pendingWrites.get(pos);
--
++    public boolean isDefinitelyAbsent(ChunkPos pos) {
++        if (this.shutdownRequested.get()) {
++            return false;
++        }
++        return !this.pendingWritesView.containsKey(pos) && this.storage.isDefinitelyAbsent(pos);
++    }
+ 
 -            if (ioworker_pendingstore != null) {
 -                return Optional.ofNullable(ioworker_pendingstore.copyData());
 -            } else {
 -                try {
 -                    CompoundTag compoundtag = this.storage.read(pos);
++    public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
 +        if (this.shutdownRequested.get()) {
-+            return CompletableFuture.completedFuture(Optional.empty());
++            return EMPTY_OPTIONAL_FUTURE;
 +        }
 +        CompletableFuture<PendingStore> pending = this.pendingWritesView.get(pos);
 +        if (pending != null) {
 +            return pending.thenApplyAsync(write -> Optional.ofNullable(write.copyData()), PARALLEL_READ_POOL);
++        }
++        if (this.storage.isDefinitelyAbsent(pos)) {
++            return EMPTY_OPTIONAL_FUTURE;
 +        }
  
 -                    return Optional.ofNullable(compoundtag);
@@ -188,7 +205,7 @@ index 3f69cb4..a5fdfa8 100644
          }).thenCompose(Function.identity());
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,56 +257,113 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,56 +274,113 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
@@ -331,7 +348,7 @@ index 3f69cb4..a5fdfa8 100644
          }
      }
  
-@@ -253,26 +373,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -253,26 +390,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
@@ -370,7 +387,7 @@ index 3f69cb4..a5fdfa8 100644
          }
      }
  
-@@ -293,26 +412,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -293,26 +429,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          private Priority() {}
      }
  

@@ -19,7 +19,8 @@ const tests = {
   FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
   ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
-  RegionFlush: /Verified 19 region flushes/
+  RegionFlush: /Verified 19 region flushes/,
+  WorldgenScaling: /WORLDGEN_SCALING_OK/
 };
 
 export function verifier(name) {

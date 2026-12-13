@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
-index a473014de..1d212996a 100644
+index a473014de..e7c874fb1 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
 @@ -14,6 +14,7 @@ import net.minecraft.server.level.ThreadedLevelLightEngine;
@@ -86,7 +86,7 @@ index a473014de..1d212996a 100644
      }
  
      public static CompletableFuture<ChunkAccess> generateBiomes(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
-@@ -111,35 +147,66 @@ public class ChunkStatusTasks {
+@@ -111,35 +147,77 @@ public class ChunkStatusTasks {
  
      public static CompletableFuture<ChunkAccess> generateFeatures(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
          ServerLevel serverlevel = context.level();
@@ -148,10 +148,21 @@ index a473014de..1d212996a 100644
 +            return context.lightEngine().lightChunk(chunk, true);
 +        }
 +        ChunkPos pos = chunk.getPos();
-+        // INITIALIZE_LIGHT neighbors have sections but their light sources are not enabled
-+        // until LIGHT. Propagate into the shared storage so later neighbors update both sides.
++        if (useSerialFeatures(context) || Runtime.getRuntime().availableProcessors() <= 1) {
++            return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(
++                    pos.x(), pos.z(), 1, Runnable::run, () -> context.lightEngine().lightChunk(chunk, false));
++        }
++        // PillowMC: compute exact self-source sky & block light in parallel on background workers under 3x3 read lock,
++        // then max-merge only the touched sections into ThreadedLevelLightEngine (100% bit-exact with Vanilla, including unlit borders).
 +        return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(
-+                pos.x(), pos.z(), 1, Runnable::run, () -> context.lightEngine().lightChunk(chunk, false));
++                pos.x(), pos.z(), 1, Util.backgroundExecutor().forName("light"), () -> {
++                    net.minecraft.world.level.lighting.ParallelChunkLighter.SelfSourceResult precomputed =
++                            net.minecraft.world.level.lighting.ParallelChunkLighter.lightChunkSelfSources(context.lightEngine(), chunks, chunk);
++                    if (precomputed != null) {
++                        return context.lightEngine().installPrecomputedSelfSources(chunk, precomputed);
++                    }
++                    return context.lightEngine().lightChunk(chunk, false);
++                });
      }
  
      public static CompletableFuture<ChunkAccess> generateSpawn(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
@@ -167,7 +178,19 @@ index a473014de..1d212996a 100644
          }
  
          return CompletableFuture.completedFuture(chunk);
-@@ -157,6 +224,8 @@ public class ChunkStatusTasks {
+@@ -149,7 +227,10 @@ public class ChunkStatusTasks {
+         ChunkPos chunkpos = chunk.getPos();
+         GenerationChunkHolder generationchunkholder = chunks.get(chunkpos.x(), chunkpos.z());
+ 
+-        return CompletableFuture.supplyAsync(() -> {
++        // PillowMC: coordinate FULL promotion with worldgenLock(r=0) so no concurrent parallel LIGHT reader
++        // can observe a promoted live LevelChunk sharing sections/skyLightSources while it is still computing.
++        return context.level().getChunkSource().chunkMap.worldgenLock.runWithWriteLock(
++                chunkpos.x(), chunkpos.z(), 0, context.mainThreadExecutor(), () -> {
+             ProtoChunk protochunk = (ProtoChunk) chunk;
+             ServerLevel serverlevel = context.level();
+             LevelChunk levelchunk;
+@@ -157,6 +238,8 @@ public class ChunkStatusTasks {
              if (protochunk instanceof ImposterProtoChunk imposterprotochunk) {
                  levelchunk = imposterprotochunk.getWrapped();
              } else {
@@ -176,3 +199,12 @@ index a473014de..1d212996a 100644
                  levelchunk = new LevelChunk(serverlevel, protochunk, (levelchunk1) -> {
                      try (ProblemReporter.ScopedCollector problemreporter_scopedcollector = new ProblemReporter.ScopedCollector(chunk.problemPath(), ChunkStatusTasks.LOGGER)) {
                          postLoadProtoChunk(serverlevel, TagValueInput.create(problemreporter_scopedcollector, serverlevel.registryAccess(), protochunk.getEntities()));
+@@ -174,7 +257,7 @@ public class ChunkStatusTasks {
+             levelchunk.registerTickContainerInLevel(serverlevel);
+             levelchunk.setUnsavedListener(context.unsavedListener());
+             return levelchunk;
+-        }, context.mainThreadExecutor());
++        });
+     }
+ 
+     private static void postLoadProtoChunk(ServerLevel level, ValueInput.ValueInputList entities) {
