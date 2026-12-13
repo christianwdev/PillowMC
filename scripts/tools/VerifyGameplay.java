@@ -4,23 +4,43 @@ import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.List;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EntitySelector;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.InsideBlockEffectApplier.StepBasedCollector;
 import net.minecraft.world.entity.InsideBlockEffectType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.level.BlockCollisions;
+import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.Bukkit;
+import org.bukkit.Difficulty;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.AnaloguePowerable;
+import org.bukkit.craftbukkit.entity.CraftEntity;
+import org.bukkit.craftbukkit.entity.CraftLivingEntity;
 import org.bukkit.craftbukkit.entity.CraftPig;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Boat;
+import org.bukkit.entity.EntityType;
+import org.bukkit.entity.ExperienceOrb;
+import org.bukkit.entity.Item;
 import org.bukkit.entity.Pig;
+import org.bukkit.entity.Shulker;
+import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
@@ -280,10 +300,125 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         record(calls.toString().hashCode());
     }
 
+    private void entityPhysicsParity() {
+        var level = ((CraftWorld) world).getHandle();
+        Difficulty prevDiff = world.getDifficulty();
+        world.setDifficulty(Difficulty.NORMAL);
+        world.setStorm(false);
+
+        // 1. EntityEquipment direct array + conservative bitmask + shrunk-to-zero parity
+        EntityEquipment eq = new EntityEquipment();
+        check(eq.isEmpty(), "new equipment empty");
+        ItemStack stick = new ItemStack(Items.STICK, 3);
+        check(eq.set(EquipmentSlot.MAINHAND, stick).isEmpty(), "prev empty");
+        check(!eq.isEmpty() && eq.get(EquipmentSlot.MAINHAND) == stick, "set/get identity");
+        EntityEquipment copy = new EntityEquipment();
+        copy.setAll(eq);
+        check(!copy.isEmpty() && copy.get(EquipmentSlot.MAINHAND) == stick, "setAll parity");
+        stick.setCount(0);
+        check(eq.isEmpty(), "shrunk stack reports empty");
+        copy.clear();
+        check(copy.isEmpty(), "cleared equipment empty");
+
+        // 2. LivingEntity equipment changes, EnchantmentHelper, Allay, potion effects, frost, onPos/isInWall
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                world.getBlockAt(dx, 63, 14 + dz).setType(Material.STONE, false);
+                world.getBlockAt(dx, 64, 14 + dz).setType(Material.AIR, false);
+                world.getBlockAt(dx, 65, 14 + dz).setType(Material.AIR, false);
+                world.getBlockAt(dx, 68, 14 + dz).setType(Material.STONE, false);
+            }
+        }
+        Zombie z = world.spawn(new Location(world, 0.5, 64.0, 14.5), Zombie.class, mob -> {
+            mob.setAdult();
+            mob.setAI(false);
+            mob.getEquipment().clear();
+        });
+        org.bukkit.entity.Allay allay = world.spawn(new Location(world, 1.5, 65.0, 14.5), org.bukkit.entity.Allay.class, mob -> mob.setAI(false));
+        LivingEntity nmsZ = ((CraftLivingEntity) z).getHandle();
+        var generic = level.damageSources().generic();
+        record((int) Math.round(nmsZ.getAttributeValue(Attributes.ARMOR) * 100));
+        record((int) Math.round(EnchantmentHelper.getDamageProtection(level, nmsZ, generic) * 100));
+        check(!nmsZ.hasEffect(MobEffects.SPEED) && nmsZ.getEffect(MobEffects.SPEED) == null, "empty effects");
+        check(nmsZ.getTicksFrozen() == 0, "unfrozen ticks");
+        check(!nmsZ.getAttributes().hasModifier(Attributes.MOVEMENT_SPEED, net.minecraft.resources.Identifier.withDefaultNamespace("powder_snow")), "no frost modifier");
+
+        var chest = new org.bukkit.inventory.ItemStack(Material.DIAMOND_CHESTPLATE);
+        chest.addUnsafeEnchantment(Enchantment.PROTECTION, 4);
+        z.getEquipment().setChestplate(chest);
+        z.getEquipment().setItemInMainHand(new org.bukkit.inventory.ItemStack(Material.DIAMOND_SWORD));
+        allay.getEquipment().setItemInMainHand(new org.bukkit.inventory.ItemStack(Material.COOKIE));
+        nmsZ.detectEquipmentUpdatesPublic();
+        ((CraftLivingEntity) allay).getHandle().detectEquipmentUpdatesPublic();
+        record((int) Math.round(nmsZ.getAttributeValue(Attributes.ARMOR) * 100));
+        record((int) Math.round(nmsZ.getAttributeValue(Attributes.ATTACK_DAMAGE) * 100));
+        record((int) Math.round(EnchantmentHelper.getDamageProtection(level, nmsZ, generic) * 100));
+        nmsZ.addEffect(new MobEffectInstance(MobEffects.SPEED, 10, 1));
+        check(nmsZ.hasEffect(MobEffects.SPEED) && nmsZ.getEffect(MobEffects.SPEED).getAmplifier() == 1, "active effect");
+        z.getEquipment().clear();
+        allay.getEquipment().clear();
+        nmsZ.detectEquipmentUpdatesPublic();
+        ((CraftLivingEntity) allay).getHandle().detectEquipmentUpdatesPublic();
+        record((int) Math.round(nmsZ.getAttributeValue(Attributes.ARMOR) * 100));
+        record((int) Math.round(EnchantmentHelper.getDamageProtection(level, nmsZ, generic) * 100));
+
+        // 3. Entity collisions (Boat + Shulker) & EntityTypeTest cache parity
+        Shulker shulker = world.spawn(new Location(world, -14.5, 64.0, 14.5), Shulker.class, s -> s.setAI(false));
+        Boat boat = (Boat) world.spawnEntity(new Location(world, -13.5, 64.0, 14.5), EntityType.OAK_BOAT);
+        Pig probe = world.spawn(new Location(world, -14.0, 64.0, 14.5), Pig.class, p -> p.setAI(false));
+        Entity nmsProbe = ((CraftEntity) probe).getHandle();
+        AABB colBox = new AABB(-16, 63, 13, -12, 66, 16);
+        record(level.getEntityCollisions(nmsProbe, colBox).size());
+        record(level.getEntityCollisions(null, colBox).size());
+        EntityTypeTest<Entity, net.minecraft.world.entity.animal.pig.Pig> pigTest = EntityTypeTest.forClass(net.minecraft.world.entity.animal.pig.Pig.class);
+        EntityTypeTest<Entity, net.minecraft.world.entity.animal.pig.Pig> exactPig = EntityTypeTest.forExactClass(net.minecraft.world.entity.animal.pig.Pig.class);
+        check(pigTest.tryCast(nmsProbe) == nmsProbe && exactPig.tryCast(nmsProbe) == nmsProbe, "EntityTypeTest match");
+        check(pigTest.tryCast(((CraftEntity) shulker).getHandle()) == null, "EntityTypeTest reject");
+
+        // 4. Entity.isInWall + getOnPos fence vs stone + oldPosition
+        world.getBlockAt(-10, 64, 14).setType(Material.STONE, false);
+        world.getBlockAt(-10, 65, 14).setType(Material.STONE, false);
+        Pig walled = world.spawn(new Location(world, -9.5, 64.0, 14.5), Pig.class, p -> p.setAI(false));
+        check(((CraftEntity) walled).getHandle().isInWall(), "walled pig isInWall");
+        check(!nmsProbe.isInWall(), "open pig !isInWall");
+        record(nmsProbe.getBlockPosBelowThatAffectsMyMovement().getY());
+
+        // 5. ItemEntity & ExperienceOrb merge parity (tick 4x synchronously via tick())
+        Location dropLoc = new Location(world, -10.5, 65.0, 10.5);
+        world.getBlockAt(-11, 64, 10).setType(Material.STONE, false);
+        Item i1 = world.dropItem(dropLoc, new org.bukkit.inventory.ItemStack(Material.COBBLESTONE, 20));
+        Item i2 = world.dropItem(dropLoc, new org.bukkit.inventory.ItemStack(Material.COBBLESTONE, 20));
+        Item i3 = world.dropItem(dropLoc, new org.bukkit.inventory.ItemStack(Material.DIAMOND, 5));
+        i1.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
+        i2.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
+        i3.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
+        for (int t = 0; t < 4; t++) {
+            ((CraftEntity) i1).getHandle().tick();
+            ((CraftEntity) i2).getHandle().tick();
+            ((CraftEntity) i3).getHandle().tick();
+        }
+        int cobbleTotal = (i1.isValid() ? i1.getItemStack().getAmount() : 0) + (i2.isValid() ? i2.getItemStack().getAmount() : 0);
+        check(cobbleTotal == 40 && i3.isValid() && i3.getItemStack().getAmount() == 5, "item merge parity");
+        record(cobbleTotal);
+
+        ExperienceOrb o1 = world.spawn(dropLoc, ExperienceOrb.class, o -> o.setExperience(10));
+        ExperienceOrb o2 = world.spawn(dropLoc, ExperienceOrb.class, o -> o.setExperience(10));
+        ((CraftEntity) o1).getHandle().tick();
+        ((CraftEntity) o2).getHandle().tick();
+        int xpTotal = (o1.isValid() ? o1.getExperience() : 0) + (o2.isValid() ? o2.getExperience() : 0);
+        check(xpTotal == 20, "xp orb merge parity");
+        record(xpTotal);
+
+        z.remove(); allay.remove(); shulker.remove(); boat.remove(); probe.remove(); walled.remove();
+        i1.remove(); i2.remove(); i3.remove(); o1.remove(); o2.remove();
+        world.setDifficulty(prevDiff);
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
         blockEffects();
+        entityPhysicsParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
