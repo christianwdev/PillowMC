@@ -1,8 +1,52 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Mob.java b/src/main/java/net/minecraft/world/entity/Mob.java
-index 6dbbb0d70..417142c36 100644
+index 6dbbb0d70..47b97d26d 100644
 --- a/src/main/java/net/minecraft/world/entity/Mob.java
 +++ b/src/main/java/net/minecraft/world/entity/Mob.java
-@@ -588,7 +588,7 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+@@ -155,7 +155,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     private DropChances dropChances;
+     private boolean canPickUpLoot;
+     public boolean persistenceRequired;
+-    private final Map<PathType, Float> pathfindingMalus;
++    private static final int PATH_TYPE_COUNT = PathType.values().length;
++    private float @Nullable [] pathfindingMalus;
++    private long pathfindingMalusMask;
+     public Optional<ResourceKey<LootTable>> lootTable;
+     public long lootTableSeed;
+     private Leashable.@Nullable LeashData leashData;
+@@ -169,7 +171,6 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         this.dropChances = DropChances.DEFAULT;
+         this.canPickUpLoot = false;
+         this.persistenceRequired = false;
+-        this.pathfindingMalus = Maps.newEnumMap(PathType.class);
+         this.lootTable = Optional.empty();
+         this.homePosition = BlockPos.ZERO;
+         this.homeRadius = -1;
+@@ -217,13 +218,20 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             mob = this;
+         }
+ 
+-        Float ofloat = (Float) mob.pathfindingMalus.get(pathType);
+-
+-        return ofloat == null ? pathType.getMalus() : ofloat;
++        int ord = pathType.ordinal();
++        if (mob.pathfindingMalus != null && (mob.pathfindingMalusMask & (1L << ord)) != 0L) {
++            return mob.pathfindingMalus[ord];
++        }
++        return pathType.getMalus();
+     }
+ 
+     public void setPathfindingMalus(PathType pathType, float cost) {
+-        this.pathfindingMalus.put(pathType, cost);
++        if (this.pathfindingMalus == null) {
++            this.pathfindingMalus = new float[PATH_TYPE_COUNT];
++        }
++        int ord = pathType.ordinal();
++        this.pathfindingMalus[ord] = cost;
++        this.pathfindingMalusMask |= 1L << ord;
+     }
+ 
+     public void onPathfindingStart() {}
+@@ -588,7 +596,7 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
              if (this.canPickUpLoot() && this.isAlive() && !this.dead && (Boolean) serverlevel.getGameRules().get(GameRules.MOB_GRIEFING)) {
                  Vec3i vec3i = this.getPickupReach();
  
@@ -11,7 +55,7 @@ index 6dbbb0d70..417142c36 100644
                      if (!itementity.isRemoved() && !itementity.getItem().isEmpty() && !itementity.hasPickUpDelay() && this.wantsToPickUp(serverlevel, itementity.getItem())) {
                          this.pickUpItem(serverlevel, itementity);
                      }
-@@ -622,11 +622,13 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+@@ -622,11 +630,13 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
      private boolean isSunBurnTick() {
          if (!this.level().isClientSide() && (Boolean) this.level().environmentAttributes().getValue(EnvironmentAttributes.MONSTERS_BURN, this.position())) {
              float f = this.getLightLevelDependentMagicValue();

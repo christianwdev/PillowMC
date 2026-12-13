@@ -4,6 +4,7 @@ import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.util.List;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
@@ -13,7 +14,22 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.InsideBlockEffectApplier.StepBasedCollector;
 import net.minecraft.world.entity.InsideBlockEffectType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.behavior.BehaviorUtils;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities;
+import net.minecraft.world.entity.ai.sensing.NearestItemSensor;
+import net.minecraft.world.entity.ai.sensing.NearestLivingEntitySensor;
+import net.minecraft.world.entity.ai.sensing.SecondaryPoiSensor;
+import net.minecraft.world.entity.ai.sensing.VillagerHostilesSensor;
+import net.minecraft.world.entity.ai.util.LandRandomPos;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.level.pathfinder.PathType;
+import org.bukkit.entity.Dolphin;
+import org.bukkit.entity.Villager;
+import org.bukkit.event.block.BlockFromToEvent;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
@@ -414,11 +430,157 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         world.setDifficulty(prevDiff);
     }
 
+    private void mobAiAndFluidParity() {
+        var level = ((CraftWorld) world).getHandle();
+        Difficulty prevDiff = world.getDifficulty();
+        world.setDifficulty(Difficulty.NORMAL);
+
+        // 1. Villager SecondaryPoiSensor (non-farmer empty fast path vs farmer farmland scan)
+        for (int dx = -4; dx <= 4; dx++) {
+            for (int dz = -4; dz <= 4; dz++) {
+                world.getBlockAt(10 + dx, 63, -10 + dz).setType(Material.STONE, false);
+                world.getBlockAt(10 + dx, 64, -10 + dz).setType(Material.AIR, false);
+                world.getBlockAt(10 + dx, 65, -10 + dz).setType(Material.AIR, false);
+            }
+        }
+        world.getBlockAt(12, 63, -10).setType(Material.FARMLAND, false);
+        world.getBlockAt(8, 63, -11).setType(Material.FARMLAND, false);
+        Villager librarian = world.spawn(new Location(world, 10.5, 64.0, -10.5), Villager.class, v -> {
+            v.setAI(false);
+            v.setProfession(Villager.Profession.LIBRARIAN);
+        });
+        Villager farmer = world.spawn(new Location(world, 10.5, 64.0, -10.5), Villager.class, v -> {
+            v.setAI(false);
+            v.setProfession(Villager.Profession.FARMER);
+        });
+        var nmsLib = (net.minecraft.world.entity.npc.villager.Villager) ((CraftEntity) librarian).getHandle();
+        var nmsFarm = (net.minecraft.world.entity.npc.villager.Villager) ((CraftEntity) farmer).getHandle();
+        var secSensorLib = new SecondaryPoiSensor();
+        var secSensorFarm = new SecondaryPoiSensor();
+        for (int t = 0; t < 45; t++) {
+            secSensorLib.tick(level, nmsLib);
+            secSensorFarm.tick(level, nmsFarm);
+        }
+        check(nmsLib.getBrain().getMemory(MemoryModuleType.SECONDARY_JOB_SITE).isEmpty(), "librarian secondaryPoi");
+        var farmSites = nmsFarm.getBrain().getMemory(MemoryModuleType.SECONDARY_JOB_SITE).orElse(List.of());
+        check(farmSites.size() == 2, "farmer secondaryPoi count=" + farmSites.size());
+        for (var gp : farmSites) {
+            record(gp.pos().getX()); record(gp.pos().getY()); record(gp.pos().getZ());
+        }
+
+        // 2. NearestLivingEntitySensor, NearestVisibleLivingEntities, VillagerHostilesSensor, NearestItemSensor
+        Zombie hostile = world.spawn(new Location(world, 14.5, 64.0, -10.5), Zombie.class, z -> {
+            z.setAdult(); z.setAI(false); z.getEquipment().clear();
+        });
+        Item bread = world.dropItem(new Location(world, 12.5, 64.2, -10.5), new org.bukkit.inventory.ItemStack(Material.BREAD, 2));
+        bread.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
+        var livingSensor = new NearestLivingEntitySensor<LivingEntity>();
+        var hostileSensor = new VillagerHostilesSensor();
+        var itemSensor = new NearestItemSensor();
+        for (int t = 0; t < 21; t++) {
+            livingSensor.tick(level, nmsFarm);
+            hostileSensor.tick(level, nmsFarm);
+            itemSensor.tick(level, nmsFarm);
+        }
+        var vis = nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES).orElse(NearestVisibleLivingEntities.empty());
+        record(vis.nearbyEntities().size());
+        check(nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_HOSTILE).isPresent(), "hostile detected");
+        check(nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM).isPresent(), "wanted bread detected");
+
+        // 3. LookControl, SmoothSwimmingLookControl, MoveControl, Mob.pathfindingMalus, LandRandomPos, BehaviorUtils
+        Dolphin dolphin = world.spawn(new Location(world, 10.5, 65.0, -14.5), Dolphin.class, d -> d.setAI(false));
+        Mob nmsDolphin = (Mob) ((CraftEntity) dolphin).getHandle();
+        nmsFarm.getLookControl().setLookAt(14.5, 65.5, -10.5);
+        nmsDolphin.getLookControl().setLookAt(14.5, 65.5, -10.5);
+        nmsFarm.getMoveControl().setWantedPosition(12.5, 64.0, -10.5, 0.5D);
+        for (int t = 0; t < 5; t++) {
+            nmsFarm.getLookControl().tick();
+            nmsDolphin.getLookControl().tick();
+            nmsFarm.getMoveControl().tick();
+        }
+        record(Float.floatToIntBits(nmsFarm.yHeadRot));
+        record(Float.floatToIntBits(nmsFarm.getXRot()));
+        record(Float.floatToIntBits(nmsDolphin.yHeadRot));
+        record(Float.floatToIntBits(nmsDolphin.getXRot()));
+
+        nmsFarm.setPathfindingMalus(PathType.WATER, 4.5F);
+        check(nmsFarm.getPathfindingMalus(PathType.WATER) == 4.5F, "malus set/get");
+        check(nmsFarm.getPathfindingMalus(PathType.WALKABLE) == PathType.WALKABLE.getMalus(), "malus default");
+
+        // Seeded LandRandomPos exact parity
+        var pig = world.spawn(new Location(world, 10.5, 64.0, -10.5), Pig.class, p -> p.setAI(false));
+        PathfinderMob nmsPig = (PathfinderMob) ((CraftEntity) pig).getHandle();
+        nmsPig.getRandom().setSeed(0xCAFEBABEL);
+        for (int i = 0; i < 8; i++) {
+            Vec3 p = LandRandomPos.getPos(nmsPig, 6, 3);
+            if (p != null) {
+                record((int) Math.floor(p.x)); record((int) Math.floor(p.y)); record((int) Math.floor(p.z));
+            } else {
+                record(-9999);
+            }
+            Vec3 away = LandRandomPos.getPosAway(nmsPig, 6, 3, new Vec3(14.5, 64.0, -10.5));
+            if (away != null) {
+                record((int) Math.floor(away.x)); record((int) Math.floor(away.y)); record((int) Math.floor(away.z));
+            } else {
+                record(-8888);
+            }
+        }
+        SectionPos closest = BehaviorUtils.findSectionClosestToVillage(level, SectionPos.of(new BlockPos(10, 64, -10)), 2);
+        record(closest.x()); record(closest.y()); record(closest.z());
+
+        // 4. FlowingFluid DFS branch-and-bound + SpreadContext + OCCLUSION_CACHE + BlockFromToEvent order
+        int fx = -20, fy = 70, fz = -10;
+        for (int dx = -6; dx <= 6; dx++) {
+            for (int dz = -6; dz <= 6; dz++) {
+                world.getBlockAt(fx + dx, fy - 2, fz + dz).setType(Material.STONE, false);
+                world.getBlockAt(fx + dx, fy - 1, fz + dz).setType(Material.STONE, false);
+                world.getBlockAt(fx + dx, fy, fz + dz).setType(Material.AIR, false);
+                world.getBlockAt(fx + dx, fy + 1, fz + dz).setType(Material.AIR, false);
+            }
+        }
+        // Carve two holes at different distances (dist 2 east, dist 3 west) + an oak stair wall
+        world.getBlockAt(fx + 2, fy - 1, fz).setType(Material.AIR, false);
+        world.getBlockAt(fx - 3, fy - 1, fz).setType(Material.AIR, false);
+        world.getBlockAt(fx, fy, fz + 1).setType(Material.OAK_STAIRS, false);
+        List<String> flowEvents = new java.util.ArrayList<>();
+        Listener flowListener = new Listener() {
+            @EventHandler public void onFromTo(BlockFromToEvent e) {
+                flowEvents.add(e.getBlock().getX() + "," + e.getBlock().getY() + "," + e.getBlock().getZ() + "->" + e.getFace().name());
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(flowListener, this);
+        try {
+            BlockPos src = new BlockPos(fx, fy, fz);
+            world.getBlockAt(fx, fy, fz).setType(Material.WATER, false);
+            var st = level.getBlockState(src);
+            Fluids.WATER.tick(level, src, st, st.getFluidState());
+            // Also tick the newly spread east block
+            BlockPos east = src.east();
+            var eastSt = level.getBlockState(east);
+            if (!eastSt.getFluidState().isEmpty()) {
+                eastSt.getFluidState().tick(level, east, eastSt);
+            }
+            // Test getFlow vector on flowing water
+            Vec3 flowVec = eastSt.getFluidState().getFlow(level, east);
+            record((int) Math.round(flowVec.x * 1000));
+            record((int) Math.round(flowVec.y * 1000));
+            record((int) Math.round(flowVec.z * 1000));
+            check(!flowEvents.isEmpty(), "expected BlockFromToEvent");
+            for (String ev : flowEvents) record(ev.hashCode());
+        } finally {
+            HandlerList.unregisterAll(flowListener);
+        }
+
+        librarian.remove(); farmer.remove(); hostile.remove(); bread.remove(); dolphin.remove(); pig.remove();
+        world.setDifficulty(prevDiff);
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
         blockEffects();
         entityPhysicsParity();
+        mobAiAndFluidParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
