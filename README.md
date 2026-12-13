@@ -67,6 +67,8 @@ PillowMC used optional native compression. Worker counts and square boundaries d
 
 ### Gameplay, networking and memory
 
+Run the [player capacity benchmark](benchmarks/capacity/README.md) to test mixed survival activity and heavy plugin traffic on your own hardware. It checks connected players, world generation, farms, combat and redstone together.
+
 | Workload | PillowMC | Stock Spigot |
 | --- | ---: | ---: |
 | [Player tracking](benchmarks/tracking/README.md#forty-eight-connected-clients) · 48 clients and 1,024 armor stands | 5.59 ms/tick | 9.17 ms/tick |

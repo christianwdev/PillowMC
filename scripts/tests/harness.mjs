@@ -29,11 +29,11 @@ export function setup() {
 
 // Only remove disposable data from this invocation. Keep the diagnostics and
 // never descend into links or a failed case. Test JARs may live outside the repo.
-export function prune(cwd) {
+export function prune(cwd, extraDirectories = []) {
   if (process.env.PILLOW_KEEP_TEST_DATA === '1') return;
   const base = realpathSync(scratch) + sep;
   const bulky = new Set(['bundler','META-INF','world','world_nether','world_the_end',
-    'compat_hybrid','compat_custom','light_complex','light_vanilla','rt_parity']);
+    'compat_hybrid','compat_custom','light_complex','light_vanilla','rt_parity', ...extraDirectories]);
   function visit(path) {
     assert.ok(realpathSync(path).startsWith(base), 'Unexpected test path ' + path);
     for (const entry of readdirSync(path, {withFileTypes:true})) {

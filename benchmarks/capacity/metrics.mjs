@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+
+export const limits = {tps:19.8, p95ms:50, min100tps:19};
+export const plugins = ['WorldEdit','WorldGuard','GriefPrevention','Multiverse-Core','PlaceholderAPI','LuckPerms','CoreProtect'];
+
+export function checkShutdown(output) {
+  // A plugin can request a save during startup. Only the final shutdown counts.
+  const completed = output.lastIndexOf('CAPACITY_OK ');
+  const stopped = output.lastIndexOf('Stopping server');
+  assert.ok(completed >= 0 && stopped > completed, 'Missing shutdown after measurement');
+  assert.match(output.slice(stopped), /Saving chunks for level .*minecraft:overworld/);
+}
+
+export function workload(smoke, players) {
+  assert.ok(Number.isInteger(players) && players >= 4 && players <= 256 && players % 4 === 0,
+    'Use groups of four players, 4 through 256');
+  return {players, warmup:smoke ? 100 : 300, ticks:smoke ? 100 : 1200};
+}
+
+export function validateWork({players, ticks, warmup, profile}, work, moves, clients) {
+  assert.ok(['mixed','heavy'].includes(profile));
+  const groups = players / 4;
+  const heavy = profile === 'heavy';
+  const jobs = groups * ticks / (heavy ? 5 : 100);
+  for (const [key, value] of Object.entries({players, ticks, hits:groups*ticks/20, pulses:groups*ticks/20,
+    queries:players*ticks/(heavy ? 1 : 20), edits:jobs*64, logs:jobs*2})) {
+    assert.equal(work[key], value, 'Unexpected ' + key + ' count, got ' + work[key] + ' expected ' + value);
+  }
+  for (const key of ['transferred','generated','bytes']) assert.ok(Number.isSafeInteger(work[key]) && work[key] > 0, key);
+  assert.ok(work.transferred >= groups * Math.floor(ticks / 10), 'Farm throughput fell below 80% of nominal');
+  assert.equal(moves.length, players);
+  assert.equal(clients.length, players);
+  for (let i = 0; i < players; i++) {
+    const client = clients[i];
+    assert.equal(client.sent, ticks + warmup, 'Missing input pulse for player ' + i);
+    assert.ok(Number.isInteger(moves[i]) && moves[i] >= ticks * 0.9, 'Insufficient movement for player ' + i);
+    assert.ok([client.chunks, client.batches, client.streamed].every(Number.isSafeInteger));
+    assert.ok(client.chunks >= client.batches && client.batches > 0 && client.streamed >= 0 && client.streamed <= client.chunks,
+      'Inconsistent chunk traffic for player ' + i);
+    if (i % 4 === 0) assert.ok(client.streamed > 0, 'No exploration packets for player ' + i);
+  }
+}
+
+export function summarize(rows, ticks) {
+  assert.equal(rows.length, ticks);
+  assert.ok(ticks >= 100 && ticks % 100 === 0);
+  let elapsed = 0, window = 0, worst = 0;
+  const times = rows.map((row, i) => {
+    assert.equal(row.length, 2);
+    for (const value of row) assert.ok(Number.isSafeInteger(value) && value > 0, 'Invalid tick ' + i);
+    elapsed += row[1];
+    window += row[1];
+    if (i >= 100) window -= rows[i - 100][1];
+    if (i >= 99) worst = Math.max(worst, window);
+    return row[0] / 1e6;
+  }).sort((a,b) => a-b);
+  const pct = p => times[Math.ceil(ticks * p) - 1];
+  const tps = Math.min(20, ticks * 1e9 / elapsed);
+  const min100tps = Math.min(20, 100 * 1e9 / worst);
+  const p95ms = pct(0.95);
+  return {elapsedNs:elapsed, tps, min100tps, p50ms:pct(0.5), p95ms, p99ms:pct(0.99), maxMs:times.at(-1),
+    over50ms:times.filter(x => x > 50).length,
+    pass:tps >= limits.tps && p95ms <= limits.p95ms && min100tps >= limits.min100tps};
+}
+
+// Never extrapolate beyond tested steps or skip a failed rung.
+export function capacity(levels, trials, repeats) {
+  assert.ok(repeats >= 3 && levels.length > 0);
+  assert.equal(trials.length, levels.length * repeats);
+  let sustainedThrough = null, firstMiss = null;
+  for (const players of levels) {
+    const batch = trials.filter(t => t.players === players);
+    assert.deepEqual(batch.map(t => t.round).sort((a,b) => a-b), Array.from({length:repeats}, (_,i) => i+1));
+    for (const t of batch) {
+      assert.equal(t.ticks, 1200);
+      assert.equal(t.warmup, 300);
+      assert.equal(typeof t.metrics.pass, 'boolean');
+    }
+    if (!batch.every(t => t.metrics.pass)) firstMiss ??= players;
+    if (!firstMiss) sustainedThrough = players;
+  }
+  return {sustainedThrough, firstMiss};
+}
