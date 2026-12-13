@@ -31,12 +31,12 @@ export function validate(areas, sources, tests, tools) {
 
 export function audit(cases) {
   const sources = [];
-  for (const kind of ['vanilla','spigot']) {
+  for (const kind of ['vanilla','spigot','api']) {
     const patches = files(at('patches', kind)).filter(f => f.endsWith('.patch'));
     const paths = patches.map(file => {
       const headers = [...read(file).matchAll(/^\+\+\+ b\/(?:src\/main\/java\/)?([^\r\n]+)$/gm)];
       assert.equal(headers.length, 1, 'Expected one destination in ' + file);
-      return headers[0][1];
+      return kind === 'api' ? 'api/' + headers[0][1] : headers[0][1];
     });
     if (kind === 'vanilla') {
       const manifest = read(at('patches/vanilla/manifest.txt')).trim().split(/\r?\n/);

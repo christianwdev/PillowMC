@@ -1,0 +1,208 @@
+diff --git a/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java b/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java
+index 29a8efdf..f68dcff4 100644
+--- a/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java
++++ b/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java
+@@ -5,8 +5,14 @@ import java.io.File;
+ import java.io.FileNotFoundException;
+ import java.io.IOException;
+ import java.io.InputStream;
++import java.lang.invoke.CallSite;
++import java.lang.invoke.LambdaMetafactory;
++import java.lang.invoke.MethodHandle;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.MethodType;
+ import java.lang.reflect.InvocationTargetException;
+ import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
+ import java.util.Arrays;
+ import java.util.Collection;
+ import java.util.HashMap;
+@@ -14,7 +20,9 @@ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.function.BiConsumer;
+ import java.util.jar.JarEntry;
+ import java.util.jar.JarFile;
+ import java.util.logging.Level;
+@@ -56,6 +64,147 @@ public final class JavaPluginLoader implements PluginLoader {
+     private final LibraryLoader libraryLoader;
+     public static final CustomTimingsHandler pluginParentTimer = new CustomTimingsHandler("** Plugins"); // Spigot
+ 
++    // PillowMC start - LambdaMetafactory direct EventExecutor invokers (ClassValue-cached, zero reflection)
++    private static final Object INVOKER_FALLBACK = new Object();
++    private static final ClassValue<ConcurrentHashMap<Method, Object>> DIRECT_INVOKER_CACHE =
++            new ClassValue<ConcurrentHashMap<Method, Object>>() {
++                @Override
++                protected ConcurrentHashMap<Method, Object> computeValue(Class<?> type) {
++                    return new ConcurrentHashMap<Method, Object>(4);
++                }
++            };
++
++    @SuppressWarnings("unchecked")
++    @Nullable
++    private static BiConsumer<Object, Object> getOrCreateDirectInvoker(@NotNull Method method, @NotNull Class<? extends Event> eventClass) {
++        if (Modifier.isStatic(method.getModifiers()) || method.getReturnType() != void.class) {
++            return null;
++        }
++        Class<?> declaringClass = method.getDeclaringClass();
++        ConcurrentHashMap<Method, Object> cache = DIRECT_INVOKER_CACHE.get(declaringClass);
++        Object cached = cache.get(method);
++        if (cached != null) {
++            return cached == INVOKER_FALLBACK ? null : (BiConsumer<Object, Object>) cached;
++        }
++        Object created = compileDirectInvoker(declaringClass, method, eventClass);
++        Object prev = cache.putIfAbsent(method, created);
++        Object res = prev != null ? prev : created;
++        return res == INVOKER_FALLBACK ? null : (BiConsumer<Object, Object>) res;
++    }
++
++    @SuppressWarnings("unchecked")
++    private static Object compileDirectInvoker(@NotNull Class<?> declaringClass, @NotNull Method method, @NotNull Class<? extends Event> eventClass) {
++        try {
++            ClassLoader cl = declaringClass.getClassLoader();
++            MethodHandles.Lookup baseLookup;
++            if (cl instanceof PluginClassLoader) {
++                baseLookup = ((PluginClassLoader) cl).getPillowModuleLookup();
++                if (baseLookup == null) {
++                    return INVOKER_FALLBACK;
++                }
++            } else if (cl == JavaPluginLoader.class.getClassLoader()) {
++                baseLookup = MethodHandles.lookup();
++            } else {
++                return INVOKER_FALLBACK;
++            }
++            MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(declaringClass, baseLookup);
++            MethodHandle target = lookup.unreflect(method);
++            CallSite site = LambdaMetafactory.metafactory(
++                    lookup,
++                    "accept",
++                    MethodType.methodType(BiConsumer.class),
++                    MethodType.methodType(void.class, Object.class, Object.class),
++                    target,
++                    MethodType.methodType(void.class, declaringClass, eventClass)
++            );
++            BiConsumer<Object, Object> consumer = (BiConsumer<Object, Object>) site.getTarget().invokeExact();
++            return consumer;
++        } catch (Throwable ignored) {
++            return INVOKER_FALLBACK;
++        }
++    }
++
++    private static final class DirectEventExecutor implements EventExecutor {
++        private final Class<? extends Event> eventClass;
++        private final Class<?> declaringClass;
++        private final CustomTimingsHandler timings;
++        private final BiConsumer<Object, Object> directInvoker;
++        private final Server server;
++
++        DirectEventExecutor(Class<? extends Event> eventClass, Class<?> declaringClass, CustomTimingsHandler timings, BiConsumer<Object, Object> directInvoker, Server server) {
++            this.eventClass = eventClass;
++            this.declaringClass = declaringClass;
++            this.timings = timings;
++            this.directInvoker = directInvoker;
++            this.server = server;
++        }
++
++        @Override
++        public void execute(@NotNull Listener listener, @NotNull Event event) throws EventException {
++            try {
++                Class<? extends Event> actualClass = event.getClass();
++                if (actualClass != eventClass && !eventClass.isAssignableFrom(actualClass)) {
++                    return;
++                }
++                if (listener == null) {
++                    throw new NullPointerException();
++                }
++                if (!declaringClass.isInstance(listener)) {
++                    throw new IllegalArgumentException("object is not an instance of declaring class");
++                }
++                // Spigot start
++                if (server.getPluginManager().useTimings() && !event.isAsynchronous()) {
++                    timings.startTiming();
++                    directInvoker.accept(listener, event);
++                    timings.stopTiming();
++                } else {
++                    directInvoker.accept(listener, event);
++                }
++                // Spigot end
++            } catch (Throwable t) {
++                throw new EventException(t);
++            }
++        }
++    }
++
++    private static final class ReflectiveEventExecutor implements EventExecutor {
++        private final Class<? extends Event> eventClass;
++        private final CustomTimingsHandler timings;
++        private final Method method;
++        private final Server server;
++
++        ReflectiveEventExecutor(Class<? extends Event> eventClass, CustomTimingsHandler timings, Method method, Server server) {
++            this.eventClass = eventClass;
++            this.timings = timings;
++            this.method = method;
++            this.server = server;
++        }
++
++        @Override
++        public void execute(@NotNull Listener listener, @NotNull Event event) throws EventException {
++            try {
++                Class<? extends Event> actualClass = event.getClass();
++                if (actualClass != eventClass && !eventClass.isAssignableFrom(actualClass)) {
++                    return;
++                }
++                // Spigot start
++                if (server.getPluginManager().useTimings() && !event.isAsynchronous()) {
++                    timings.startTiming();
++                    method.invoke(listener, event);
++                    timings.stopTiming();
++                } else {
++                    method.invoke(listener, event);
++                }
++                // Spigot end
++            } catch (InvocationTargetException ex) {
++                throw new EventException(ex.getCause());
++            } catch (Throwable t) {
++                throw new EventException(t);
++            }
++        }
++    }
++    // PillowMC end
++
+     /**
+      * This class was not meant to be constructed explicitly
+      *
+@@ -293,26 +442,10 @@ public final class JavaPluginLoader implements PluginLoader {
+             }
+ 
+             final CustomTimingsHandler timings = new CustomTimingsHandler("Plugin: " + plugin.getDescription().getFullName() + " Event: " + listener.getClass().getName() + "::" + method.getName() + "(" + eventClass.getSimpleName() + ")", pluginParentTimer); // Spigot
+-            EventExecutor executor = new EventExecutor() {
+-                @Override
+-                public void execute(@NotNull Listener listener, @NotNull Event event) throws EventException {
+-                    try {
+-                        if (!eventClass.isAssignableFrom(event.getClass())) {
+-                            return;
+-                        }
+-                        // Spigot start
+-                        boolean isAsync = event.isAsynchronous();
+-                        if (!isAsync) timings.startTiming();
+-                        method.invoke(listener, event);
+-                        if (!isAsync) timings.stopTiming();
+-                        // Spigot end
+-                    } catch (InvocationTargetException ex) {
+-                        throw new EventException(ex.getCause());
+-                    } catch (Throwable t) {
+-                        throw new EventException(t);
+-                    }
+-                }
+-            };
++            final BiConsumer<Object, Object> directInvoker = getOrCreateDirectInvoker(method, eventClass);
++            EventExecutor executor = (directInvoker != null)
++                    ? new DirectEventExecutor(eventClass, method.getDeclaringClass(), timings, directInvoker, server)
++                    : new ReflectiveEventExecutor(eventClass, timings, method, server);
+             if (false) { // Spigot - RL handles useTimings check now
+                 eventSet.add(new TimedRegisteredListener(listener, executor, eh.priority(), plugin, eh.ignoreCancelled()));
+             } else {
