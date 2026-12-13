@@ -356,31 +356,33 @@ public final class FastDeflater {
         this.bitCount = 0;
         this.overflow = false;
 
-        if (this.level == 0 || inLen < 16) {
-            emitStoredRange(in, inOff, inLen, true);
-        } else {
-            compressDeflateBlocks(in, inOff, inLen);
-        }
+        try {
+            if (this.level == 0 || inLen < 16) {
+                emitStoredRange(in, inOff, inLen, true);
+            } else {
+                compressDeflateBlocks(in, inOff, inLen);
+            }
 
-        flushFinalBits();
-        if (this.overflow) {
+            flushFinalBits();
+            if (this.overflow) {
+                return -1;
+            }
+
+            // Adler-32 checksum (HotSpot SIMD intrinsic)
+            Adler32 adler = this.adler32;
+            adler.reset();
+            adler.update(in, inOff, inLen);
+            int checksum = (int) adler.getValue();
+
+            int p = this.outPos;
+            out[p] = (byte) (checksum >>> 24);
+            out[p + 1] = (byte) (checksum >>> 16);
+            out[p + 2] = (byte) (checksum >>> 8);
+            out[p + 3] = (byte) checksum;
+            return (p + 4) - outOff;
+        } finally {
             this.outBuf = null;
-            return -1;
         }
-
-        // Adler-32 checksum (HotSpot SIMD intrinsic)
-        Adler32 adler = this.adler32;
-        adler.reset();
-        adler.update(in, inOff, inLen);
-        int checksum = (int) adler.getValue();
-
-        int p = this.outPos;
-        out[p] = (byte) (checksum >>> 24);
-        out[p + 1] = (byte) (checksum >>> 16);
-        out[p + 2] = (byte) (checksum >>> 8);
-        out[p + 3] = (byte) checksum;
-        this.outBuf = null;
-        return (p + 4) - outOff;
     }
 
     /**
@@ -584,14 +586,14 @@ public final class FastDeflater {
                         bestLen = lazyLen;
                         bestDist = lazyDist;
                         int endPos = pos + bestLen;
-                        insertSkipped(in, inOff, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, h3, prevTab, cfgHash3);
+                        insertSkipped(in, inOff, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
                         emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
                         pos = endPos;
                         continue;
                     }
                     // Lazy match rejected; nextPos was already inserted, insert remaining skipped positions
                     int endPos = pos + bestLen;
-                    insertSkipped(in, inOff, epoch, pos + 2, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, h3, prevTab, cfgHash3);
+                    insertSkipped(in, inOff, epoch, pos + 2, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
                     emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
                     pos = endPos;
                     continue;
@@ -599,7 +601,7 @@ public final class FastDeflater {
 
                 // Greedy match accepted
                 int endPos = pos + bestLen;
-                insertSkipped(in, inOff, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, h3, prevTab, cfgHash3);
+                insertSkipped(in, inOff, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
                 emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
                 pos = endPos;
             }
@@ -620,7 +622,7 @@ public final class FastDeflater {
             byte[] in, int inOff, int epoch,
             int fromPos, int endPos, int safeMatchEnd,
             int matchLen, int maxInsertLen,
-            int[] h4, int[] h3, short[] prevTab, boolean useHash3) {
+            int[] h4, short[] prevTab) {
         if (maxInsertLen <= 0) return;
         int stop = Math.min(endPos, safeMatchEnd + 1);
         if (fromPos >= stop) return;
@@ -683,13 +685,9 @@ public final class FastDeflater {
         int[] dFreq = this.distFreq;
         llFreq[256] = 1; // EOB
 
-        // 1. Stored block bit cost (exact, including byte-alignment padding)
+        // 1. Stored block bit cost (exact, including byte-alignment padding; blockLen <= BLOCK_SIZE == 65535)
         int padBits = (-(this.bitCount + 3)) & 7;
         long storedBits = 3L + padBits + 32L + ((long) blockLen << 3);
-        if (blockLen > 65535) {
-            int extraBlocks = (blockLen - 1) / 65535;
-            storedBits += extraBlocks * 40L;
-        }
 
         // 2. Fixed Huffman block bit cost
         long fixedBits = 3L + computeBlockBodyBits(llFreq, dFreq, FIXED_LITLEN_LEN, FIXED_DIST_LEN);
@@ -736,7 +734,7 @@ public final class FastDeflater {
             byte[] extras = this.precodeExtra;
             byte[] pLens = this.precodeLens;
             int[] pCodes = this.precodeCodes;
-            for (int i = 0; i < rleCount; i++) {
+            for (int i = 0; i < rleCount && !this.overflow; i++) {
                 int sym = items[i] & 0xFF;
                 putBits(pCodes[sym], pLens[sym]);
                 if (sym == 16) {
@@ -747,6 +745,7 @@ public final class FastDeflater {
                     putBits(extras[i] & 0xFF, 7);
                 }
             }
+            if (this.overflow) return;
             emitTokens(toks, tokCount, this.litLenCodes, this.litLenLens, this.distCodes, this.distLens);
         }
     }
