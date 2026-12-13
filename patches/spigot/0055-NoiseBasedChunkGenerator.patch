@@ -1,8 +1,27 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..c8950a885 100644
+index 29f5faf05..da0dc94ba 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-@@ -225,8 +225,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -222,55 +222,92 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         }
+     }
+ 
++    // PillowMC: IdleScratch-pooled CarvingMask & atomically published reload-safe UNCARVABLE block-tag LUT
++    private static final net.minecraft.util.IdleScratch<CarvingMask> CARVING_MASK_SCRATCH =
++            new net.minecraft.util.IdleScratch<>(() -> new CarvingMask(-63, 319));
++    private record UncarvableCache(int epoch, byte[] table) {}
++    private static volatile UncarvableCache uncarvableCache = new UncarvableCache(-1, new byte[65536]);
++
++    private static byte[] getUncarvableCache() {
++        int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++        UncarvableCache cur = uncarvableCache;
++        if (cur.epoch != epoch) {
++            cur = new UncarvableCache(epoch, new byte[65536]);
++            uncarvableCache = cur;
++        }
++        return cur.table;
++    }
++
      private void generateCarvers(ChunkAccess chunk, Blender blender, NoiseChunk noiseChunk, RandomState randomState, BiomeManager biomeManager, @Nullable WorldGenRegion carverBiomeRegion, MaterialRule materialRule) {
          if (!SharedConstants.DEBUG_DISABLE_CARVERS && !SharedConstants.debugVoidTerrain(chunk.getPos())) {
              BiomeResolver biomeresolver = this.biomeSource.createUncachedResolver(randomState);
@@ -15,33 +34,179 @@ index 29f5faf05..c8950a885 100644
              ChunkPos chunkpos = chunk.getPos();
              WorldGenerationContext worldgenerationcontext = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration());
              int j = chunk.isUpgrading() ? 0 : 7;
-@@ -254,9 +256,22 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
-                     for (Holder<WorldCarver> holder : iterable) {
-                         WorldCarver worldcarver = holder.value();
++            int minMaskY = worldgenerationcontext.getMinGenY() + 1;
+             int k = worldgenerationcontext.getMinGenY() + worldgenerationcontext.getGenDepth() - 1 - j;
+-            CarvingMask carvingmask = new CarvingMask(worldgenerationcontext.getMinGenY() + 1, k);
+-
+-            for (int l = -8; l <= 8; ++l) {
+-                for (int i1 = -8; i1 <= 8; ++i1) {
+-                    ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
+-                    BiomeGenerationSettings biomegenerationsettings;
+-
+-                    if (carverBiomeRegion != null) {
+-                        ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
++            CarvingMask carvingmask = CARVING_MASK_SCRATCH.get();
++            carvingmask.reset(minMaskY, k);
++
++            try {
++                for (int l = -8; l <= 8; ++l) {
++                    for (int i1 = -8; i1 <= 8; ++i1) {
++                        ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
++                        BiomeGenerationSettings biomegenerationsettings;
++
++                        if (carverBiomeRegion != null) {
++                            ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
++
++                            biomegenerationsettings = chunkaccess1.carverBiome(() -> {
++                                return this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
++                            });
++                        } else {
++                            biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
++                        }
+ 
+-                        biomegenerationsettings = chunkaccess1.carverBiome(() -> {
+-                            return this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
+-                        });
+-                    } else {
+-                        biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
+-                    }
++                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
++                        int j1 = 0;
+ 
+-                    Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
+-                    int j1 = 0;
++                        for (Holder<WorldCarver> holder : iterable) {
++                            WorldCarver worldcarver = holder.value();
+ 
+-                    for (Holder<WorldCarver> holder : iterable) {
+-                        WorldCarver worldcarver = holder.value();
++                            // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
++                            // for this carver index in all 17 x 17 source chunks.
++                            long seed = randomState.seed() + j1;
++                            int index = j1 * 2;
++                            if (j1 == prepared) {
++                                if (index == multipliers.length) {
++                                    multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
++                                }
++                                carverRandom.setSeed(seed);
++                                multipliers[index] = carverRandom.nextLong();
++                                multipliers[index + 1] = carverRandom.nextLong();
++                                ++prepared;
++                            }
++                            carverRandom.setSeed(chunkpos1.x() * multipliers[index] ^ chunkpos1.z() * multipliers[index + 1] ^ seed);
++                            if (worldcarver.isStartChunk(carverRandom)) {
++                                worldcarver.carve(worldgenerationcontext, carverRandom, chunk.getPos(), chunkpos1, carvingmask);
++                            }
  
 -                        worldgenrandom.setLargeFeatureSeed(randomState.seed() + (long) j1, chunkpos1.x(), chunkpos1.z());
 -                        if (worldcarver.isStartChunk(worldgenrandom)) {
 -                            worldcarver.carve(worldgenerationcontext, worldgenrandom, chunk.getPos(), chunkpos1, carvingmask);
-+                        // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
-+                        // for this carver index in all 17 x 17 source chunks.
-+                        long seed = randomState.seed() + j1;
-+                        int index = j1 * 2;
-+                        if (j1 == prepared) {
-+                            if (index == multipliers.length) {
-+                                multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
-+                            }
-+                            carverRandom.setSeed(seed);
-+                            multipliers[index] = carverRandom.nextLong();
-+                            multipliers[index + 1] = carverRandom.nextLong();
-+                            ++prepared;
-+                        }
-+                        carverRandom.setSeed(chunkpos1.x() * multipliers[index] ^ chunkpos1.z() * multipliers[index + 1] ^ seed);
-+                        if (worldcarver.isStartChunk(carverRandom)) {
-+                            worldcarver.carve(worldgenerationcontext, carverRandom, chunk.getPos(), chunkpos1, carvingmask);
++                            ++j1;
                          }
+-
+-                        ++j1;
+                     }
+                 }
+-            }
  
-                         ++j1;
-@@ -404,23 +419,196 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+-            if (!carvingmask.isEmpty()) {
+-                try (Zone zone = Profiler.get().zone("applyCarvingMask")) {
+-                    BiomeManager biomemanager1 = biomeManager.withDifferentSource(biomeresolver);
++                if (!carvingmask.isEmpty()) {
++                    try (Zone zone = Profiler.get().zone("applyCarvingMask")) {
++                        BiomeManager biomemanager1 = biomeManager.withDifferentSource(biomeresolver);
+ 
+-                    Objects.requireNonNull(biomemanager1);
+-                    this.applyCarvingMask(chunk, carvingmask, randomState, materialRule, worldgenerationcontext, noiseChunk, biomemanager1::getBiome, blender.getCarvingFilter());
++                        Objects.requireNonNull(biomemanager1);
++                        this.applyCarvingMask(chunk, carvingmask, randomState, materialRule, worldgenerationcontext, noiseChunk, biomemanager1::getBiome, blender.getCarvingFilter());
++                    }
+                 }
++            } finally {
++                carvingmask.reset(minMaskY, k);
+             }
+ 
+         }
+@@ -281,18 +318,59 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+         BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
+         Aquifer aquifer = noiseChunk.aquifer();
++        LevelChunkSection[] sections = chunk.getSections();
++        int minSecY = chunk.getMinSectionY();
++        int secCount = sections.length;
++        byte[] uncarvable = getUncarvableCache();
++        BlockState[] byId = net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable();
+ 
+         mask.visit((i, j, k, l) -> {
+             boolean flag = false;
+             int i1 = chunkpos.getBlockX(i);
+             int j1 = chunkpos.getBlockZ(j);
++            int colOffset = (j << 4) | i;
++            int lastSecIdx = -1;
++            LevelChunkSection curSec = null;
+ 
+             for (int k1 = l; k1 >= k; --k1) {
+                 if (filter == null || filter.test(i, k1, j)) {
+-                    blockpos_mutableblockpos.set(i1, k1, j1);
+-                    BlockState blockstate = chunk.getBlockState(blockpos_mutableblockpos);
++                    int secIdx = (k1 >> 4) - minSecY;
++                    if (secIdx != lastSecIdx) {
++                        lastSecIdx = secIdx;
++                        curSec = (secIdx >= 0 && secIdx < secCount) ? sections[secIdx] : null;
++                    }
++                    short[] curFlat = curSec != null ? curSec.getFlatIdsOrNull() : null;
++                    BlockState blockstate;
++                    boolean isUncarvable;
++                    if (curFlat != null) {
++                        int sid = curFlat[((k1 & 15) << 8) | colOffset] & 0xFFFF;
++                        byte u = uncarvable[sid];
++                        blockstate = byId[sid];
++                        if (u == 0) {
++                            u = blockstate.is(BlockTags.UNCARVABLE) ? (byte) 2 : (byte) 1;
++                            uncarvable[sid] = u;
++                        }
++                        isUncarvable = (u == 2);
++                    } else if (curSec != null) {
++                        blockstate = curSec.hasOnlyAir() ? NoiseBasedChunkGenerator.AIR : curSec.getBlockState(i, k1 & 15, j);
++                        int sid = blockstate.pillowStateId;
++                        if (sid >= 0) {
++                            byte u = uncarvable[sid];
++                            if (u == 0) {
++                                u = blockstate.is(BlockTags.UNCARVABLE) ? (byte) 2 : (byte) 1;
++                                uncarvable[sid] = u;
++                            }
++                            isUncarvable = (u == 2);
++                        } else {
++                            isUncarvable = blockstate.is(BlockTags.UNCARVABLE);
++                        }
++                    } else {
++                        blockpos_mutableblockpos.set(i1, k1, j1);
++                        blockstate = chunk.getBlockState(blockpos_mutableblockpos);
++                        isUncarvable = blockstate.is(BlockTags.UNCARVABLE);
++                    }
+ 
+-                    if (!blockstate.is(BlockTags.UNCARVABLE)) {
++                    if (!isUncarvable) {
+                         if (blockstate.is(Blocks.GRASS_BLOCK) || blockstate.is(Blocks.MYCELIUM)) {
+                             flag = true;
+                         }
+@@ -300,13 +378,14 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                         BlockState blockstate1 = aquifer.computeSubstance(i1, k1, j1, 0.0D);
+ 
+                         if (blockstate1 != null) {
++                            blockpos_mutableblockpos.set(i1, k1, j1);
+                             chunk.setBlockState(blockpos_mutableblockpos, blockstate1);
+                             if (aquifer.shouldScheduleFluidUpdate() && !blockstate1.getFluidState().isEmpty()) {
+                                 chunk.markPosForPostProcessing(blockpos_mutableblockpos);
+                             }
+ 
+                             if (flag) {
+-                                blockpos_mutableblockpos1.setWithOffset(blockpos_mutableblockpos, Direction.DOWN);
++                                blockpos_mutableblockpos1.set(i1, k1 - 1, j1);
+                                 if (chunk.getBlockState(blockpos_mutableblockpos1).is(Blocks.DIRT)) {
+                                     randomState.surfaceSystem().topMaterial(materialRule, randomState, context, biomeGetter, chunk, noiseChunk.cachingSamplers(), blockpos_mutableblockpos1, !blockstate1.getFluidState().isEmpty()).ifPresent((blockstate2) -> {
+                                         chunk.setBlockState(blockpos_mutableblockpos1, blockstate2);
+@@ -404,23 +483,196 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer aquifer = noiseChunk.aquifer();
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          DensityVolume densityvolume = noiseChunk.volume();
@@ -153,9 +318,7 @@ index 29f5faf05..c8950a885 100644
 +                            continue;
 +                        }
 +                    }
- 
--        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
++
 +                    for (int i = 0; i < 16; ++i) {
 +                        int j = minBlockZ + i;
 +                        int rowBase = i << 4;
@@ -222,7 +385,9 @@ index 29f5faf05..c8950a885 100644
 +                }
 +                return;
 +            }
-+
+ 
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
 +            // Fallback path for debug modes or non-standard volumes
 +            for (int i = 0; i < sizeZ; ++i) {
                  int j = densityvolume.blockZ(i);
@@ -245,7 +410,7 @@ index 29f5faf05..c8950a885 100644
                          }
  
                          blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
-@@ -437,7 +625,295 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -437,7 +689,295 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                  }
              }
          }
@@ -379,7 +544,7 @@ index 29f5faf05..c8950a885 100644
 +        section.finishFastAirFill(nonEmpty, fluid, tickBlock, tickFluid);
 +        return true;
 +    }
-+
+ 
 +    // PillowMC: direct primitive short[4096] fill for mixed ProtoChunk sections (zero GC barriers, zero bit-packing!)
 +    private static boolean doFillMixedSectionFlat(
 +            ChunkAccess chunk,
@@ -497,7 +662,7 @@ index 29f5faf05..c8950a885 100644
 +        section.finishFastFlatFill(nonEmpty, fluid, tickBlock, tickFluid, hasEmissive);
 +        return true;
 +    }
- 
++
 +    private static byte updateHeightmapsFast(Heightmap oceanFloor, Heightmap worldSurface, int x, int wy, int z, BlockState state, byte mask) {
 +        if ((mask & 1) == 0 && oceanFloor.update(x, wy, z, state)) {
 +            mask |= 1;

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
-index f57d3e9..477db4e 100644
+index f57d3e9..c7b310a 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LightEngine.java
 @@ -1,6 +1,5 @@
@@ -52,7 +52,30 @@ index f57d3e9..477db4e 100644
  
      protected LightEngine(LightChunkGetter chunkSource, S storage) {
          this.chunkSource = chunkSource;
-@@ -87,27 +105,60 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -78,6 +96,22 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+     }
+ 
+     protected boolean shapeOccludes(BlockState fromState, BlockState toState, Direction direction) {
++        // PillowMC: O(1) bitmask fast path via FlatBlockStateIndex.faceOcclusionMaskTable()
++        int fromId = fromState.pillowStateId;
++        int toId = toState.pillowStateId;
++        if (fromId >= 0 && toId >= 0) {
++            short[] masks = net.minecraft.world.level.chunk.FlatBlockStateIndex.faceOcclusionMaskTable();
++            int d = direction.ordinal();
++            int opp = direction.getOpposite().ordinal();
++            int fm = masks[fromId];
++            int tm = masks[toId];
++            if (((fm & (1 << (d + 6))) != 0) || ((tm & (1 << (opp + 6))) != 0)) {
++                return true;
++            }
++            if (((fm & (1 << d)) == 0) || ((tm & (1 << opp)) == 0)) {
++                return false;
++            }
++        }
+         VoxelShape voxelshape = getOcclusionShape(fromState, direction);
+         VoxelShape voxelshape1 = getOcclusionShape(toState, direction.getOpposite());
+ 
+@@ -87,27 +121,60 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      protected @Nullable LightChunk getChunk(int chunkX, int chunkZ) {
          long k = ChunkPos.pack(chunkX, chunkZ);
  
@@ -125,7 +148,7 @@ index f57d3e9..477db4e 100644
      }
  
      @Override
-@@ -135,42 +186,95 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -135,42 +202,95 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
  
      @Override
      public int runLightUpdates() {
@@ -234,7 +257,7 @@ index f57d3e9..477db4e 100644
  
          return i;
      }
-@@ -179,8 +283,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -179,8 +299,8 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
          int i;
  
          for (i = 0; !this.decreaseQueue.isEmpty(); ++i) {
@@ -245,7 +268,7 @@ index f57d3e9..477db4e 100644
  
              this.propagateDecrease(j, k);
          }
-@@ -189,18 +293,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -189,18 +309,20 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
      }
  
      protected void enqueueDecrease(long fromNode, long decreaseData) {
@@ -271,7 +294,7 @@ index f57d3e9..477db4e 100644
      }
  
      @Override
-@@ -227,6 +333,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -227,6 +349,51 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
  
      protected abstract void propagateDecrease(long fromNode, long decreaseData);
  
@@ -323,7 +346,7 @@ index f57d3e9..477db4e 100644
      public static class QueueEntry {
  
          private static final int FROM_LEVEL_BITS = 4;
-@@ -318,6 +469,10 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
+@@ -318,6 +485,10 @@ public abstract class LightEngine<M extends DataLayerStorageMap<M>, S extends La
              return (entry & 2048L) != 0L;
          }
  
