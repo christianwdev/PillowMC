@@ -1,0 +1,83 @@
+diff --git a/src/main/java/net/minecraft/world/level/material/FluidState.java b/src/main/java/net/minecraft/world/level/material/FluidState.java
+index b0979d2..8f771bc 100644
+--- a/src/main/java/net/minecraft/world/level/material/FluidState.java
++++ b/src/main/java/net/minecraft/world/level/material/FluidState.java
+@@ -26,9 +26,32 @@ public final class FluidState extends StateHolder<Fluid, FluidState> implements
+     public static final Codec<FluidState> CODEC = codec(BuiltInRegistries.FLUID.byNameCodec(), Fluid::defaultFluidState, Fluid::getStateDefinition).stable();
+     public static final int AMOUNT_MAX = 9;
+     public static final int AMOUNT_FULL = 8;
++    // PillowMC: cache immutable FluidState properties as direct fields for built-in fluids (safe for custom Fluid subclasses)
++    private final boolean vanillaCached;
++    private final boolean isEmpty;
++    private final boolean isRandomlyTicking;
++    private final boolean isSource;
++    private final int amount;
++    private final float ownHeight;
+ 
+     public FluidState(Fluid owner, Property<?>[] propertyKeys, Comparable<?>[] propertyValues) {
+         super(owner, propertyKeys, propertyValues);
++        Class<?> cls = owner.getClass();
++        boolean builtIn = cls == EmptyFluid.class || cls == WaterFluid.Source.class || cls == WaterFluid.Flowing.class || cls == LavaFluid.Source.class || cls == LavaFluid.Flowing.class;
++        this.vanillaCached = builtIn;
++        if (builtIn) {
++            this.isEmpty = owner.isEmpty();
++            this.isRandomlyTicking = owner.isRandomlyTicking();
++            this.isSource = owner.isSource(this);
++            this.amount = owner.getAmount(this);
++            this.ownHeight = owner.getOwnHeight(this);
++        } else {
++            this.isEmpty = false;
++            this.isRandomlyTicking = false;
++            this.isSource = false;
++            this.amount = 0;
++            this.ownHeight = 0.0F;
++        }
+     }
+ 
+     public Fluid getType() {
+@@ -36,15 +59,15 @@ public final class FluidState extends StateHolder<Fluid, FluidState> implements
+     }
+ 
+     public boolean isSource() {
+-        return this.getType().isSource(this);
++        return this.vanillaCached ? this.isSource : this.getType().isSource(this);
+     }
+ 
+     public boolean isSourceOfType(Fluid fluidType) {
+-        return this.owner == fluidType && ((Fluid) this.owner).isSource(this);
++        return this.owner == fluidType && this.isSource();
+     }
+ 
+     public boolean isEmpty() {
+-        return this.getType().isEmpty();
++        return this.vanillaCached ? this.isEmpty : this.getType().isEmpty();
+     }
+ 
+     public float getHeight(BlockGetter level, BlockPos pos) {
+@@ -64,7 +87,7 @@ public final class FluidState extends StateHolder<Fluid, FluidState> implements
+     }
+ 
+     public float getOwnHeight() {
+-        return this.getType().getOwnHeight(this);
++        return this.vanillaCached ? this.ownHeight : this.getType().getOwnHeight(this);
+     }
+ 
+     public boolean isFull() {
+@@ -72,7 +95,7 @@ public final class FluidState extends StateHolder<Fluid, FluidState> implements
+     }
+ 
+     public int getAmount() {
+-        return this.getType().getAmount(this);
++        return this.vanillaCached ? this.amount : this.getType().getAmount(this);
+     }
+ 
+     public boolean shouldRenderBackwardUpFace(BlockGetter level, BlockPos above) {
+@@ -99,7 +122,7 @@ public final class FluidState extends StateHolder<Fluid, FluidState> implements
+     }
+ 
+     public boolean isRandomlyTicking() {
+-        return this.getType().isRandomlyTicking();
++        return this.vanillaCached ? this.isRandomlyTicking : this.getType().isRandomlyTicking();
+     }
+ 
+     public void randomTick(ServerLevel level, BlockPos pos, RandomSource random) {

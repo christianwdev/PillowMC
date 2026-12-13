@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
-index 79c215b..1640094 100644
+index 79c215b..9ba4412 100644
 --- a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
 +++ b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
 @@ -11,6 +11,8 @@ import net.minecraft.world.flag.FeatureFlags;
@@ -76,40 +76,42 @@ index 79c215b..1640094 100644
 -            BlockPos blockpos = this.sourcePos.relative(direction);
 -            BlockState blockstate = level.getBlockState(blockpos);
 -            Orientation orientation = null;
+-
+-            if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
+-                if (this.orientation == null) {
+-                    this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
 +            int nx = this.sourcePos.getX() + direction.getStepX();
 +            int ny = this.sourcePos.getY() + direction.getStepY();
 +            int nz = this.sourcePos.getZ() + direction.getStepZ();
-+            int cx = nx >> 4;
-+            int cz = nz >> 4;
-+            LevelChunk chunk = this.lastChunk;
-+            if (cx != this.lastChunkX || cz != this.lastChunkZ) {
-+                chunk = level.getChunkSource().getChunkNow(cx, cz);
-+                this.lastChunkX = cx;
-+                this.lastChunkZ = cz;
-+                this.lastChunk = chunk;
-+            }
 +            this.scratchPos.set(nx, ny, nz);
-+            BlockState blockstate = chunk != null ? chunk.getBlockState(this.scratchPos) : level.getBlockState(this.scratchPos);
++            BlockState blockstate;
++            if (!level.captureTreeGeneration && !level.isOutsideBuildHeight(ny) && Level.isInSpawnableBounds(this.scratchPos)) {
++                int cx = nx >> 4;
++                int cz = nz >> 4;
++                LevelChunk chunk = this.lastChunk;
++                if (cx != this.lastChunkX || cz != this.lastChunkZ) {
++                    chunk = level.getChunkSource().getChunkNow(cx, cz);
++                    this.lastChunkX = cx;
++                    this.lastChunkZ = cz;
++                    this.lastChunk = chunk;
+                 }
+-
+-                orientation = this.orientation.withFront(direction);
++                blockstate = chunk != null ? chunk.getBlockState(this.scratchPos) : level.getBlockState(this.scratchPos);
++            } else {
++                blockstate = level.getBlockState(this.scratchPos);
++            }
++            if (this.redstoneExperiments && this.orientation == null) {
++                this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
++            }
 +            boolean skipNoOp = !blockstate.getBlock().pillowHasNeighborChanged
 +                    && (level.populating
 +                        || (BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0
 +                            && level.getCraftServer().isPrimaryThread()));
 +            if (!skipNoOp) {
 +                BlockPos blockpos = new BlockPos(nx, ny, nz);
-+                Orientation orientation = null;
++                Orientation orientation = this.redstoneExperiments ? this.orientation.withFront(direction) : null;
 +
-+                if (this.redstoneExperiments) {
-+                    if (this.orientation == null) {
-+                        this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
-+                    }
- 
--            if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
--                if (this.orientation == null) {
--                    this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
-+                    orientation = this.orientation.withFront(direction);
-                 }
- 
--                orientation = this.orientation.withFront(direction);
 +                NeighborUpdater.executeUpdate(level, blockstate, blockpos, this.sourceBlock, orientation, false);
              }
 -

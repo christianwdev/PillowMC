@@ -933,6 +933,33 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         sched.cancelTask(asyncLong.getTaskId());
         sched.mainThreadHeartbeat();
         check(asyncLong.isCancelled() && !sched.isQueued(asyncLong.getTaskId()), "async task cancelled and dequeued");
+
+        // 4. Live-server ItemStack.OPTIONAL_STREAM_CODEC (empty-patch fast path vs patched) + bound datapack Holder.Reference.is(TagKey)
+        var regBuf = new net.minecraft.network.RegistryFriendlyByteBuf(io.netty.buffer.Unpooled.buffer(), level.registryAccess());
+        try {
+            ItemStack emptyPatch = new ItemStack(Items.DIAMOND, 17);
+            ItemStack patched = new ItemStack(Items.DIAMOND_SWORD, 1);
+            patched.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("PillowBlade"));
+            patched.set(net.minecraft.core.component.DataComponents.DAMAGE, 42);
+            ItemStack.OPTIONAL_STREAM_CODEC.encode(regBuf, ItemStack.EMPTY);
+            ItemStack.OPTIONAL_STREAM_CODEC.encode(regBuf, emptyPatch);
+            ItemStack.OPTIONAL_STREAM_CODEC.encode(regBuf, patched);
+            ItemStack decEmpty = ItemStack.OPTIONAL_STREAM_CODEC.decode(regBuf);
+            ItemStack decPlain = ItemStack.OPTIONAL_STREAM_CODEC.decode(regBuf);
+            ItemStack decPatched = ItemStack.OPTIONAL_STREAM_CODEC.decode(regBuf);
+            check(decEmpty.isEmpty(), "decoded empty ItemStack");
+            check(ItemStack.isSameItemSameComponents(emptyPatch, decPlain) && decPlain.getCount() == 17, "decoded empty-patch ItemStack parity");
+            check(ItemStack.isSameItemSameComponents(patched, decPatched) && decPatched.getDamageValue() == 42, "decoded patched ItemStack parity");
+            check(ItemStack.isSameItemSameComponents(emptyPatch, emptyPatch), "identity isSameItemSameComponents");
+            record(decPlain.getCount() + decPatched.getDamageValue());
+        } finally {
+            regBuf.release();
+        }
+        var nonInternedLogs = new net.minecraft.tags.TagKey<>(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.withDefaultNamespace("logs"));
+        check(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().is(net.minecraft.tags.BlockTags.LOGS), "bound datapack OAK_LOG is LOGS");
+        check(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().is(nonInternedLogs), "bound datapack non-interned TagKey");
+        check(!net.minecraft.world.level.block.Blocks.STONE.builtInRegistryHolder().is(net.minecraft.tags.BlockTags.LOGS), "bound datapack STONE !LOGS");
+        record(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().tags().count() > 0 ? 1 : 0);
     }
 
     private void structuresAndSerializationParity() {

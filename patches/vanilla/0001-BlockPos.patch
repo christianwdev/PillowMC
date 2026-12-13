@@ -1,0 +1,136 @@
+diff --git a/src/main/java/net/minecraft/core/BlockPos.java b/src/main/java/net/minecraft/core/BlockPos.java
+index ad06edb..73dc35e 100644
+--- a/src/main/java/net/minecraft/core/BlockPos.java
++++ b/src/main/java/net/minecraft/core/BlockPos.java
+@@ -47,15 +47,16 @@ public class BlockPos extends Vec3i {
+         }
+     };
+     public static final BlockPos ZERO = new BlockPos(0, 0, 0);
+-    public static final int PACKED_HORIZONTAL_LENGTH = 1 + Mth.log2(Mth.smallestEncompassingPowerOfTwo(30000000));
+-    public static final int PACKED_Y_LENGTH = 64 - 2 * BlockPos.PACKED_HORIZONTAL_LENGTH;
+-    private static final long PACKED_X_MASK = (1L << BlockPos.PACKED_HORIZONTAL_LENGTH) - 1L;
+-    private static final long PACKED_Y_MASK = (1L << BlockPos.PACKED_Y_LENGTH) - 1L;
+-    private static final long PACKED_Z_MASK = (1L << BlockPos.PACKED_HORIZONTAL_LENGTH) - 1L;
++    // PillowMC: compile-time packing constants (identical to 1 + log2(smallestEncompassingPowerOfTwo(30000000)) = 26)
++    public static final int PACKED_HORIZONTAL_LENGTH = 26;
++    public static final int PACKED_Y_LENGTH = 12;
++    private static final long PACKED_X_MASK = 0x3FFFFFFL;
++    private static final long PACKED_Y_MASK = 0xFFFL;
++    private static final long PACKED_Z_MASK = 0x3FFFFFFL;
+     private static final int Y_OFFSET = 0;
+-    private static final int Z_OFFSET = BlockPos.PACKED_Y_LENGTH;
+-    private static final int X_OFFSET = BlockPos.PACKED_Y_LENGTH + BlockPos.PACKED_HORIZONTAL_LENGTH;
+-    public static final int MAX_HORIZONTAL_COORDINATE = (1 << BlockPos.PACKED_HORIZONTAL_LENGTH) / 2 - 1;
++    private static final int Z_OFFSET = 12;
++    private static final int X_OFFSET = 38;
++    public static final int MAX_HORIZONTAL_COORDINATE = (1 << 26) / 2 - 1;
+ 
+     public BlockPos(int x, int y, int z) {
+         super(x, y, z);
+@@ -140,62 +141,62 @@ public class BlockPos extends Vec3i {
+ 
+     @Override
+     public BlockPos above() {
+-        return this.relative(Direction.UP);
++        return new BlockPos(this.getX(), this.getY() + 1, this.getZ());
+     }
+ 
+     @Override
+     public BlockPos above(int steps) {
+-        return this.relative(Direction.UP, steps);
++        return steps == 0 ? this.immutable() : new BlockPos(this.getX(), this.getY() + steps, this.getZ());
+     }
+ 
+     @Override
+     public BlockPos below() {
+-        return this.relative(Direction.DOWN);
++        return new BlockPos(this.getX(), this.getY() - 1, this.getZ());
+     }
+ 
+     @Override
+     public BlockPos below(int steps) {
+-        return this.relative(Direction.DOWN, steps);
++        return steps == 0 ? this.immutable() : new BlockPos(this.getX(), this.getY() - steps, this.getZ());
+     }
+ 
+     @Override
+     public BlockPos north() {
+-        return this.relative(Direction.NORTH);
++        return new BlockPos(this.getX(), this.getY(), this.getZ() - 1);
+     }
+ 
+     @Override
+     public BlockPos north(int steps) {
+-        return this.relative(Direction.NORTH, steps);
++        return steps == 0 ? this.immutable() : new BlockPos(this.getX(), this.getY(), this.getZ() - steps);
+     }
+ 
+     @Override
+     public BlockPos south() {
+-        return this.relative(Direction.SOUTH);
++        return new BlockPos(this.getX(), this.getY(), this.getZ() + 1);
+     }
+ 
+     @Override
+     public BlockPos south(int steps) {
+-        return this.relative(Direction.SOUTH, steps);
++        return steps == 0 ? this.immutable() : new BlockPos(this.getX(), this.getY(), this.getZ() + steps);
+     }
+ 
+     @Override
+     public BlockPos west() {
+-        return this.relative(Direction.WEST);
++        return new BlockPos(this.getX() - 1, this.getY(), this.getZ());
+     }
+ 
+     @Override
+     public BlockPos west(int steps) {
+-        return this.relative(Direction.WEST, steps);
++        return steps == 0 ? this.immutable() : new BlockPos(this.getX() - steps, this.getY(), this.getZ());
+     }
+ 
+     @Override
+     public BlockPos east() {
+-        return this.relative(Direction.EAST);
++        return new BlockPos(this.getX() + 1, this.getY(), this.getZ());
+     }
+ 
+     @Override
+     public BlockPos east(int steps) {
+-        return this.relative(Direction.EAST, steps);
++        return steps == 0 ? this.immutable() : new BlockPos(this.getX() + steps, this.getY(), this.getZ());
+     }
+ 
+     @Override
+@@ -487,14 +488,15 @@ public class BlockPos extends Vec3i {
+     }
+ 
+     public static int breadthFirstTraversal(BlockPos startPos, int maxDepth, int maxCount, BiConsumer<BlockPos, Consumer<BlockPos>> neighbourProvider, Function<BlockPos, BlockPos.TraversalNodeStatus> nodeProcessor) {
+-        Queue<InnerNode> queue = new ArrayDeque();
++        record InnerNode(BlockPos pos, int depth) {}
++        Queue<InnerNode> queue = new ArrayDeque<>();
+         LongSet longset = new LongOpenHashSet();
+ 
+         queue.add(new InnerNode(startPos, 0));
+         int k = 0;
+ 
+-        while (!((Queue) queue).isEmpty()) {
+-            InnerNode innernode = (InnerNode) queue.poll();
++        while (!queue.isEmpty()) {
++            InnerNode innernode = queue.poll();
+             BlockPos blockpos1 = innernode.pos;
+             int l = innernode.depth;
+             long i1 = blockpos1.asLong();
+@@ -513,11 +515,7 @@ public class BlockPos extends Vec3i {
+                     }
+ 
+                     if (l < maxDepth) {
+-                        neighbourProvider.accept(blockpos1, (Consumer) (blockpos2) -> {
+-                            record InnerNode(BlockPos pos, int depth) {
+-
+-                            }
+-
++                        neighbourProvider.accept(blockpos1, (blockpos2) -> {
+                             queue.add(new InnerNode(blockpos2, l + 1));
+                         });
+                     }

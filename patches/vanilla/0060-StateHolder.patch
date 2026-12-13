@@ -1,22 +1,24 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/StateHolder.java b/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
-index 800a9e8..d1b849e 100644
+index 800a9e8..fe29855 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
-@@ -21,7 +21,12 @@ public abstract class StateHolder<O, S> {
+@@ -21,7 +21,14 @@ public abstract class StateHolder<O, S> {
      protected final O owner;
      private final Property<?>[] propertyKeys;
      private final Comparable<?>[] propertyValues;
 -    private S[][] neighbors;
 +    private Transitions<S> transitions;
 +    private int stateIndex;
++    // PillowMC: precomputed property internal indices eliminate polymorphic getInternalIndex(current) on every setValue
++    private int @Nullable [] valueIndices;
 +
 +    // One table for the whole definition. The last property changes fastest in
 +    // Lists.cartesianProduct, so replacing one digit is a single stride step.
-+    static record Transitions<S>(S[] states, int[] strides) {}
++    static record Transitions<S>(S[] states, int[] strides, int[] counts) {}
  
      protected StateHolder(O owner, Property<?>[] propertyKeys, Comparable<?>[] propertyValues) {
          assert propertyKeys.length == propertyValues.length;
-@@ -32,7 +37,7 @@ public abstract class StateHolder<O, S> {
+@@ -32,7 +39,7 @@ public abstract class StateHolder<O, S> {
      }
  
      public <T extends Comparable<T>> S cycle(Property<T> property) {
@@ -25,21 +27,34 @@ index 800a9e8..d1b849e 100644
      }
  
      protected static <T> T findNextInCollection(List<T> values, T current) {
-@@ -132,16 +137,23 @@ public abstract class StateHolder<O, S> {
+@@ -83,7 +90,8 @@ public abstract class StateHolder<O, S> {
+     private <T extends Comparable<T>> @Nullable T getNullableValue(Property<T> property) {
+         int i = this.valueIndex(property);
+ 
+-        return (T) (i == -1 ? null : (Comparable) property.getValueClass().cast(this.propertyValues[i]));
++        // PillowMC: propertyValues[i] is guaranteed drawn from propertyKeys[i].getPossibleValues(), avoiding reflective Class.cast()
++        return i == -1 ? null : (T) this.propertyValues[i];
+     }
+ 
+     public <T extends Comparable<T>> T getValue(Property<T> property) {
+@@ -132,16 +140,27 @@ public abstract class StateHolder<O, S> {
  
              throw new IllegalArgumentException("Cannot set property " + s + " to " + String.valueOf(value) + " on " + String.valueOf(this.owner) + ", it is not an allowed value");
          } else {
 -            return (S) this.neighbors[propertyIndex][j];
 +            // IntegerProperty subtracts its minimum. A malformed value can wrap
 +            // to a positive index, then wrap again when scaled by the stride.
-+            int count = property.getPossibleValues().size();
++            Transitions<S> trans = this.transitions;
++            int count = trans.counts[propertyIndex];
 +            if (j >= count) {
 +                throw new ArrayIndexOutOfBoundsException("Index " + j + " out of bounds for length " + count);
 +            }
-+            T current = (T) this.propertyValues[propertyIndex];
-+            if (current == value) return (S) this;
-+            int delta = j - property.getInternalIndex(current);
-+            return this.transitions.states[this.stateIndex + delta * this.transitions.strides[propertyIndex]];
++            int currentIdx = this.valueIndices[propertyIndex];
++            int delta = j - currentIdx;
++            if (delta == 0) {
++                return (S) this;
++            }
++            return trans.states[this.stateIndex + delta * trans.strides[propertyIndex]];
          }
      }
  
@@ -49,14 +64,15 @@ index 800a9e8..d1b849e 100644
 -        } else {
 -            this.neighbors = neighbors;
 -        }
-+    void initializeTransitions(Transitions<S> table, int index) {
++    void initializeTransitions(Transitions<S> table, int index, int[] valueIndices) {
 +        if (this.transitions != null) throw new IllegalStateException();
 +        this.transitions = table;
 +        this.stateIndex = index;
++        this.valueIndices = valueIndices;
      }
  
      public boolean isSingletonState() {
-@@ -157,7 +169,7 @@ public abstract class StateHolder<O, S> {
+@@ -157,7 +176,7 @@ public abstract class StateHolder<O, S> {
      }
  
      private static <T extends Comparable<T>> Property.Value<T> createValue(Property<T> propertyKey, Comparable<?> propertyValue) {
@@ -65,7 +81,7 @@ index 800a9e8..d1b849e 100644
      }
  
      protected static <O, S extends StateHolder<O, S>> Codec<S> codec(Codec<O> ownerCodec, Function<O, S> defaultState, Function<O, StateDefinition<O, S>> stateDefinition) {
-@@ -165,10 +177,10 @@ public abstract class StateHolder<O, S> {
+@@ -165,10 +184,10 @@ public abstract class StateHolder<O, S> {
              return stateholder.owner;
          }, (object) -> {
              StateDefinition<O, S> statedefinition = (StateDefinition) stateDefinition.apply(object);

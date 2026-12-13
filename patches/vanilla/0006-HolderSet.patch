@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/core/HolderSet.java b/src/main/java/net/minecraft/core/HolderSet.java
+index e4aa5ab..769d8ac 100644
+--- a/src/main/java/net/minecraft/core/HolderSet.java
++++ b/src/main/java/net/minecraft/core/HolderSet.java
+@@ -47,8 +47,9 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+         };
+     }
+ 
++    @SuppressWarnings("unchecked")
+     static <T> HolderSet<T> empty() {
+-        return HolderSet.Direct.EMPTY;
++        return (HolderSet<T>) HolderSet.Direct.EMPTY;
+     }
+ 
+     @SafeVarargs
+@@ -113,7 +114,8 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+ 
+         private static final HolderSet.Direct<?> EMPTY = new HolderSet.Direct(List.of());
+         private final List<Holder<T>> contents;
+-        private @Nullable Set<Holder<T>> contentsSet;
++        // PillowMC: volatile safe publication + small-list linear scan without Set allocation
++        private volatile @Nullable Set<Holder<T>> contentsSet;
+ 
+         private Direct(List<Holder<T>> contents) {
+             this.contents = contents;
+@@ -141,11 +143,24 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+ 
+         @Override
+         public boolean contains(Holder<T> value) {
+-            if (this.contentsSet == null) {
+-                this.contentsSet = Set.copyOf(this.contents);
++            List<Holder<T>> list = this.contents;
++            int size = list.size();
++            if (size <= 4) {
++                for (int i = 0; i < size; ++i) {
++                    Holder<T> h = list.get(i);
++                    if (h == value || h.equals(value)) {
++                        return true;
++                    }
++                }
++                return false;
++            }
++            Set<Holder<T>> set = this.contentsSet;
++            if (set == null) {
++                set = Set.copyOf(list);
++                this.contentsSet = set;
+             }
+ 
+-            return this.contentsSet.contains(value);
++            return set.contains(value);
+         }
+ 
+         public String toString() {

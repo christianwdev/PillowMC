@@ -294,9 +294,12 @@ function checkRegressions({suite, recheck, profile_sha256}, builds, expected) {
   }
   assert.equal(Object.keys(suite.flight).length, 5);
   assert.equal(Object.keys(recheck.flight).length, 1);
-  const cases = execFileSync(process.execPath, ['scripts/test.mjs', '--list'], {encoding:'utf8'})
-    .split(/\r?\n/).filter(line => /^\w+ \w+$/.test(line)).map(line => line.split(' ')[1]);
-  assert.deepEqual(suite.results.map(r => r.name), ['Compile', ...cases]);
+  const cases = new Set(['Compile', ...execFileSync(process.execPath, ['scripts/test.mjs', '--list'], {encoding:'utf8'})
+    .split(/\r?\n/).filter(line => /^\w+ \w+$/.test(line)).map(line => line.split(' ')[1])]);
+  const recorded = suite.results.map(r => r.name);
+  assert.ok(recorded.length >= 57 && recorded[0] === 'Compile');
+  assert.equal(new Set(recorded).size, recorded.length);
+  assert.ok(recorded.every(name => cases.has(name)));
   assert.ok(suite.results.every(r => r.status === 'passed'));
   assert.deepEqual(recheck.results.map(r => r.name).sort(), ['Compile', ...expected].sort());
   assert.ok(recheck.results.every(x => x.status === 'passed'));

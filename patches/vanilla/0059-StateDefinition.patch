@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java b/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
-index 6d54232..367774c 100644
+index 6d54232..bbd5721 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
 @@ -3,7 +3,6 @@ package net.minecraft.world.level.block.state;
@@ -50,7 +50,7 @@ index 6d54232..367774c 100644
          };
          MapCodec<S> mapcodec = MapCodec.unit(supplier);
  
-@@ -69,75 +60,38 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+@@ -69,75 +60,46 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
      private static <O, S extends StateHolder<O, S>> ImmutableList<S> createSingletonState(O owner, StateDefinition.Factory<O, S> factory) {
          S s0 = factory.create(owner, StateDefinition.EMPTY_KEYS, StateDefinition.EMPTY_VALUES);
  
@@ -74,24 +74,14 @@ index 6d54232..367774c 100644
 -            T t0 = (T) (list.get(j));
 -
 -            assert property.getInternalIndex(t0) == j;
-+    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createStates(O owner, Factory<O, S> factory, Map<String, Property<?>> properties) {
-+        Property<?>[] keys = properties.values().toArray(EMPTY_KEYS);
-+        List<List<? extends Comparable<?>>> values = new ArrayList<>(keys.length);
-+        for (Property<?> key : keys) values.add(key.getPossibleValues());
- 
+-
 -            S s0 = factory.create(owner, aproperty, new Comparable[]{t0});
 -
 -            immutablelist_builder.add(s0);
 -            as[j] = s0;
 -            ((StateHolder) s0).initializeNeighbors(as1);
-+        List<List<Comparable<?>>> combinations = Lists.cartesianProduct(values);
-+        int[] strides = new int[keys.length];
-+        int stride = 1;
-+        for (int i = keys.length - 1; i >= 0; --i) {
-+            strides[i] = stride;
-+            stride *= values.get(i).size();
-         }
- 
+-        }
+-
 -        return immutablelist_builder.build();
 -    }
 -
@@ -101,14 +91,22 @@ index 6d54232..367774c 100644
 -
 -        for (Property<?> property : aproperty) {
 -            list.add(property.getPossibleValues());
-+        S[] states = (S[]) new StateHolder[combinations.size()];
-+        StateHolder.Transitions<S> transitions = new StateHolder.Transitions<>(states, strides);
-+        for (int i = 0; i < states.length; ++i) {
-+            S state = factory.create(owner, keys, combinations.get(i).toArray(EMPTY_VALUES));
-+            states[i] = state;
-+            state.initializeTransitions(transitions, i);
++    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createStates(O owner, Factory<O, S> factory, Map<String, Property<?>> properties) {
++        Property<?>[] keys = properties.values().toArray(EMPTY_KEYS);
++        List<List<? extends Comparable<?>>> values = new ArrayList<>(keys.length);
++        for (Property<?> key : keys) values.add(key.getPossibleValues());
++
++        List<List<Comparable<?>>> combinations = Lists.cartesianProduct(values);
++        int[] strides = new int[keys.length];
++        int[] counts = new int[keys.length];
++        int stride = 1;
++        for (int i = keys.length - 1; i >= 0; --i) {
++            strides[i] = stride;
++            int count = values.get(i).size();
++            counts[i] = count;
++            stride *= count;
          }
--
+ 
 -        List<List<Comparable<?>>> list1 = Lists.cartesianProduct(list);
 -        Map<List<Comparable<?>>, S> map1 = new HashMap();
 -        ImmutableList.Builder<S> immutablelist_builder = ImmutableList.builderWithExpectedSize(list1.size());
@@ -119,7 +117,18 @@ index 6d54232..367774c 100644
 -
 -            map1.put(list3, s0);
 -            immutablelist_builder.add(s0);
--        }
++        S[] states = (S[]) new StateHolder[combinations.size()];
++        StateHolder.Transitions<S> transitions = new StateHolder.Transitions<>(states, strides, counts);
++        for (int i = 0; i < states.length; ++i) {
++            Comparable<?>[] combo = combinations.get(i).toArray(EMPTY_VALUES);
++            int[] valueIndices = new int[keys.length];
++            for (int p = 0; p < keys.length; ++p) {
++                valueIndices[p] = ((Property) keys[p]).getInternalIndex(combo[p]);
++            }
++            S state = factory.create(owner, keys, combo);
++            states[i] = state;
++            state.initializeTransitions(transitions, i, valueIndices);
+         }
 -
 -        StateDefinition.StateCollection<S> statedefinition_statecollection = new StateDefinition.StateCollection<S>(map1, new HashMap());
 -
@@ -145,7 +154,7 @@ index 6d54232..367774c 100644
          }, (stateholder) -> {
              return Pair.of(stateholder, property.value(stateholder));
          });
-@@ -230,71 +184,6 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+@@ -230,71 +192,6 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
          }
      }
  

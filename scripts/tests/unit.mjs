@@ -52,6 +52,7 @@ export function units(add) {
     ['StateTransitions', /TRANSITIONS_OK \d+ \d+ \d+ [0-9a-f]{64}/],
     ['Geometry', /GEOMETRY_OK \d+ [0-9a-f]{64}/],
     ['TickQueues', /TICK_QUEUES_OK [1-9]\d* [0-9a-f]{64}/],
+    ['CoreStructures', /CORE_STRUCTURES_OK [0-9a-f]{64}/],
   ]) {
     add('parity', name, async cwd => {
       const stock = await verify(join(cwd, 'stock'), name, pattern, [], [], [classes, classpath('stock')].join(delimiter));
