@@ -1,23 +1,34 @@
 diff --git a/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java b/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java
-index 4429a467e..60c33f08b 100644
+index 4429a467e..872c47ed2 100644
 --- a/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java
 +++ b/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java
-@@ -33,17 +33,30 @@ public class EntityFluidInteraction {
+@@ -33,17 +33,40 @@ public class EntityFluidInteraction {
  
      private final List<EntityFluidInteraction.Tracker> fluidTrackers = new ArrayList();
      private final Reference2ObjectMap<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> currentAccumulators = new Reference2ObjectArrayMap();
-+    // PillowMC: avoid values() view + iterator allocation on every entity tick
+-
++    // PillowMC: avoid values()/iterator/MutableBlockPos/Vec3 allocations on every entity tick
++    private final TagKey<Fluid>[] accumulatorTagsArray;
 +    private final EntityFluidInteraction.CurrentAccumulator[] accumulatorsArray;
++    private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
++    private final BlockPos.MutableBlockPos flowScratchPos = new BlockPos.MutableBlockPos();
++    private final double[] flowOut = new double[3];
++    private boolean scratchInUse;
 +    private boolean hasActiveCurrent;
- 
++
++    @SuppressWarnings("unchecked")
      public EntityFluidInteraction(Set<TagKey<Fluid>> fluidsWithCurrent) {
-+        this.accumulatorsArray = new EntityFluidInteraction.CurrentAccumulator[fluidsWithCurrent.size()];
++        int size = fluidsWithCurrent.size();
++        this.accumulatorTagsArray = (TagKey<Fluid>[]) new TagKey<?>[size];
++        this.accumulatorsArray = new EntityFluidInteraction.CurrentAccumulator[size];
 +        int idx = 0;
          for (TagKey<Fluid> tagkey : fluidsWithCurrent) {
 -            this.currentAccumulators.put(tagkey, new EntityFluidInteraction.CurrentAccumulator());
 +            EntityFluidInteraction.CurrentAccumulator acc = new EntityFluidInteraction.CurrentAccumulator();
 +            this.currentAccumulators.put(tagkey, acc);
-+            this.accumulatorsArray[idx++] = acc;
++            this.accumulatorTagsArray[idx] = tagkey;
++            this.accumulatorsArray[idx] = acc;
++            ++idx;
          }
 -
      }
@@ -37,15 +48,128 @@ index 4429a467e..60c33f08b 100644
          AABB aabb = entity.getFluidInteractionBox();
  
          if (aabb == null) {
-@@ -108,6 +121,7 @@ public class EntityFluidInteraction {
-                                         }
+@@ -66,18 +89,59 @@ public class EntityFluidInteraction {
+                 Holder<Fluid> holder = null;
+                 EntityFluidInteraction.Tracker entityfluidinteraction_tracker = null;
+                 EntityFluidInteraction.CurrentAccumulator entityfluidinteraction_currentaccumulator = null;
+-                BlockGetter blockgetter = entity.level();
+-                BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+-
++                Level level = entity.level();
++                final boolean pooledScratch = !this.scratchInUse;
++                final BlockPos.MutableBlockPos blockpos_mutableblockpos;
++                final BlockPos.MutableBlockPos flowScratch;
++                final double[] flowOutBuf;
++                if (pooledScratch) {
++                    this.scratchInUse = true;
++                    blockpos_mutableblockpos = this.scratchPos;
++                    flowScratch = this.flowScratchPos;
++                    flowOutBuf = this.flowOut;
++                } else {
++                    blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
++                    flowScratch = new BlockPos.MutableBlockPos();
++                    flowOutBuf = new double[3];
++                }
++                int cachedCx = Integer.MIN_VALUE;
++                int cachedCz = Integer.MIN_VALUE;
++                @Nullable ChunkAccess cachedChunk = null;
++                LevelChunkSection @Nullable [] cachedSections = null;
++                int cachedSecIdx = Integer.MIN_VALUE;
++                @Nullable LevelChunkSection cachedSec = null;
++
++                try {
+                 for (int i2 = i; i2 <= l; ++i2) {
++                    int cx = i2 >> 4;
+                     for (int j2 = j; j2 <= i1; ++j2) {
+                         for (int k2 = k; k2 <= j1; ++k2) {
+-                            blockpos_mutableblockpos.set(i2, j2, k2);
+-                            FluidState fluidstate = blockgetter.getFluidState(blockpos_mutableblockpos);
++                            int cz = k2 >> 4;
++                            if (cx != cachedCx || cz != cachedCz) {
++                                cachedCx = cx;
++                                cachedCz = cz;
++                                cachedChunk = level.getChunk(cx, cz, ChunkStatus.FULL, false);
++                                cachedSections = cachedChunk != null ? cachedChunk.getSections() : null;
++                                cachedSecIdx = Integer.MIN_VALUE;
++                                cachedSec = null;
++                            }
++                            if (cachedChunk == null) {
++                                continue;
++                            }
++                            int secIdx = cachedChunk.getSectionIndex(j2);
++                            if (secIdx != cachedSecIdx) {
++                                cachedSecIdx = secIdx;
++                                cachedSec = (secIdx >= 0 && secIdx < cachedSections.length) ? cachedSections[secIdx] : null;
++                            }
++                            if (cachedSec == null || !cachedSec.hasFluid()) {
++                                continue;
++                            }
++                            FluidState fluidstate = cachedSec.getFluidState(i2 & 15, j2 & 15, k2 & 15);
  
-                                         entityfluidinteraction_currentaccumulator.accumulate(vec3);
+                             if (!fluidstate.isEmpty()) {
+-                                double d2 = (double) blockpos_mutableblockpos.getY();
+-                                double d3 = d2 + (double) fluidstate.getHeight(blockgetter, blockpos_mutableblockpos);
++                                blockpos_mutableblockpos.set(i2, j2, k2);
++                                double d2 = (double) j2;
++                                double d3 = d2 + (double) fluidstate.getHeight(level, blockpos_mutableblockpos);
+ 
+                                 if (d3 >= aabb.minY) {
+                                     Holder<Fluid> holder1 = fluidstate.typeHolder();
+@@ -91,7 +155,7 @@ public class EntityFluidInteraction {
+                                     }
+ 
+                                     if (i2 == k1 && k2 == l1 && d1 >= d2) {
+-                                        double d4 = d2 + (double) fluidstate.getHeightForCamera(blockgetter, blockpos_mutableblockpos);
++                                        double d4 = d2 + (double) fluidstate.getHeightForCamera(level, blockpos_mutableblockpos);
+ 
+                                         if (d1 <= d4) {
+                                             entityfluidinteraction_tracker.eyesInside = true;
+@@ -100,14 +164,26 @@ public class EntityFluidInteraction {
+ 
+                                     entityfluidinteraction_tracker.height = Math.max(d3 - d0, entityfluidinteraction_tracker.height);
+                                     if (entityfluidinteraction_currentaccumulator != null) {
+-                                        Vec3 vec3 = fluidstate.getFlow(blockgetter, blockpos_mutableblockpos);
+-
++                                        Fluid fluidType = fluidstate.getType();
+                                         entityfluidinteraction_currentaccumulator.height = Math.max(entityfluidinteraction_tracker.height, entityfluidinteraction_currentaccumulator.height);
+-                                        if (entityfluidinteraction_currentaccumulator.height < 0.4D) {
+-                                            vec3 = vec3.scale(entityfluidinteraction_currentaccumulator.height);
++                                        double accHeight = entityfluidinteraction_currentaccumulator.height;
++                                        if (fluidType instanceof net.minecraft.world.level.material.FlowingFluid flowing && !net.minecraft.world.level.material.FlowingFluid.overridesGetFlow(flowing)) {
++                                            flowing.computeFlow(level, i2, j2, k2, fluidstate, flowScratch, flowOutBuf);
++                                            double fx = flowOutBuf[0], fy = flowOutBuf[1], fz = flowOutBuf[2];
++                                            if (accHeight < 0.4D) {
++                                                fx *= accHeight;
++                                                fy *= accHeight;
++                                                fz *= accHeight;
++                                            }
++                                            entityfluidinteraction_currentaccumulator.accumulate(fx, fy, fz);
++                                        } else {
++                                            Vec3 vec3 = fluidstate.getFlow(level, blockpos_mutableblockpos);
++                                            if (accHeight < 0.4D) {
++                                                vec3 = vec3.scale(accHeight);
++                                            }
++                                            entityfluidinteraction_currentaccumulator.accumulate(vec3.x, vec3.y, vec3.z);
+                                         }
+-
+-                                        entityfluidinteraction_currentaccumulator.accumulate(vec3);
 +                                        this.hasActiveCurrent = true;
                                      }
                                      // CraftBukkit start - store last lava contact location
                                      if (holder1.is(FluidTags.LAVA)) {
-@@ -158,7 +172,8 @@ public class EntityFluidInteraction {
+@@ -119,6 +195,11 @@ public class EntityFluidInteraction {
+                         }
+                     }
+                 }
++                } finally {
++                    if (pooledScratch) {
++                        this.scratchInUse = false;
++                    }
++                }
+ 
+                 return holder != null;
+             }
+@@ -158,7 +239,8 @@ public class EntityFluidInteraction {
      }
  
      private EntityFluidInteraction.Tracker getOrCreateTrackerFor(Holder<Fluid> fluidType) {
@@ -55,7 +179,28 @@ index 4429a467e..60c33f08b 100644
              if (entityfluidinteraction_tracker.fluidType.equals(fluidType)) {
                  return entityfluidinteraction_tracker;
              }
-@@ -194,9 +209,14 @@ public class EntityFluidInteraction {
+@@ -171,16 +253,12 @@ public class EntityFluidInteraction {
+     }
+ 
+     private EntityFluidInteraction.@Nullable CurrentAccumulator getCurrentAccumulatorFor(Holder<Fluid> fluid) {
+-        ObjectIterator objectiterator = Reference2ObjectMaps.fastIterable(this.currentAccumulators).iterator();
+-
+-        while (objectiterator.hasNext()) {
+-            Reference2ObjectMap.Entry<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> reference2objectmap_entry = (Entry) objectiterator.next();
+-
+-            if (fluid.is((TagKey) reference2objectmap_entry.getKey())) {
+-                return (EntityFluidInteraction.CurrentAccumulator) reference2objectmap_entry.getValue();
++        TagKey<Fluid>[] tags = this.accumulatorTagsArray;
++        for (int i = 0, n = tags.length; i < n; ++i) {
++            if (fluid.is(tags[i])) {
++                return this.accumulatorsArray[i];
+             }
+         }
+-
+         return null;
+     }
+ 
+@@ -194,9 +272,14 @@ public class EntityFluidInteraction {
      }
  
      public double getFluidHeight(TagKey<Fluid> fluid) {
@@ -71,7 +216,7 @@ index 4429a467e..60c33f08b 100644
              if (entityfluidinteraction_tracker.height > d0 && entityfluidinteraction_tracker.fluidType.is(fluid)) {
                  d0 = entityfluidinteraction_tracker.height;
              }
-@@ -210,7 +230,12 @@ public class EntityFluidInteraction {
+@@ -210,7 +293,12 @@ public class EntityFluidInteraction {
      }
  
      public boolean isEyeInFluid(TagKey<Fluid> fluid) {
@@ -85,3 +230,103 @@ index 4429a467e..60c33f08b 100644
              if (entityfluidinteraction_tracker.eyesInside && entityfluidinteraction_tracker.fluidType.is(fluid)) {
                  return true;
              }
+@@ -243,44 +331,76 @@ public class EntityFluidInteraction {
+     private static class CurrentAccumulator {
+ 
+         private double height;
+-        private Vec3 accumulatedCurrent;
++        private double accX;
++        private double accY;
++        private double accZ;
+         private int currentCount;
+ 
+-        private CurrentAccumulator() {
+-            this.accumulatedCurrent = Vec3.ZERO;
+-        }
++        private CurrentAccumulator() {}
+ 
+         public void reset() {
+             this.height = 0.0D;
+-            this.accumulatedCurrent = Vec3.ZERO;
++            this.accX = 0.0D;
++            this.accY = 0.0D;
++            this.accZ = 0.0D;
+             this.currentCount = 0;
+         }
+ 
+-        public void accumulate(Vec3 flow) {
+-            this.accumulatedCurrent = this.accumulatedCurrent.add(flow);
++        public void accumulate(double fx, double fy, double fz) {
++            this.accX += fx;
++            this.accY += fy;
++            this.accZ += fz;
+             ++this.currentCount;
+         }
+ 
+         public void applyTo(Entity entity, double scale) {
+-            if (this.currentCount != 0 && this.accumulatedCurrent.lengthSqr() >= (double) 1.0E-5F) {
+-                Vec3 vec3;
+-
+-                if (!(entity instanceof Player)) {
+-                    vec3 = this.accumulatedCurrent.normalize();
+-                } else {
+-                    vec3 = this.accumulatedCurrent.scale(1.0D / (double) this.currentCount);
+-                }
+-
+-                Vec3 vec31 = entity.getDeltaMovement();
++            if (this.currentCount != 0) {
++                double lenSqr = this.accX * this.accX + this.accY * this.accY + this.accZ * this.accZ;
++                if (lenSqr >= (double) 1.0E-5F) {
++                    double vx;
++                    double vy;
++                    double vz;
++
++                    if (!(entity instanceof Player)) {
++                        double len = Math.sqrt(lenSqr);
++                        if (len < (double) 1.0E-5F) {
++                            vx = 0.0D;
++                            vy = 0.0D;
++                            vz = 0.0D;
++                        } else {
++                            vx = this.accX / len;
++                            vy = this.accY / len;
++                            vz = this.accZ / len;
++                        }
++                    } else {
++                        double inv = 1.0D / (double) this.currentCount;
++                        vx = this.accX * inv;
++                        vy = this.accY * inv;
++                        vz = this.accZ * inv;
++                    }
+ 
+-                vec3 = vec3.scale(scale);
+-                double d1 = 0.003D;
++                    Vec3 vec31 = entity.getDeltaMovement();
++                    vx *= scale;
++                    vy *= scale;
++                    vz *= scale;
++
++                    if (Math.abs(vec31.x) < 0.003D && Math.abs(vec31.z) < 0.003D) {
++                        double vLen = Math.sqrt(vx * vx + vy * vy + vz * vz);
++                        if (vLen < 0.0045000000000000005D) {
++                            if (vLen < (double) 1.0E-5F) {
++                                vx = 0.0D;
++                                vy = 0.0D;
++                                vz = 0.0D;
++                            } else {
++                                vx = (vx / vLen) * 0.0045000000000000005D;
++                                vy = (vy / vLen) * 0.0045000000000000005D;
++                                vz = (vz / vLen) * 0.0045000000000000005D;
++                            }
++                        }
++                    }
+ 
+-                if (Math.abs(vec31.x) < 0.003D && Math.abs(vec31.z) < 0.003D && vec3.length() < 0.0045000000000000005D) {
+-                    vec3 = vec3.normalize().scale(0.0045000000000000005D);
++                    entity.addDeltaMovement(new Vec3(vx, vy, vz));
+                 }
+-
+-                entity.addDeltaMovement(vec3);
+             }
+         }
+     }

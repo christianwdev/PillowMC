@@ -1,8 +1,91 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/EntitySection.java b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
-index b28825e..e8709f8 100644
+index b28825e..fe3e908 100644
 --- a/src/main/java/net/minecraft/world/level/entity/EntitySection.java
 +++ b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
-@@ -30,7 +30,10 @@ public class EntitySection<T extends EntityAccess> {
+@@ -15,22 +15,91 @@ public class EntitySection<T extends EntityAccess> {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final ClassInstanceMultiMap<T> storage;
+     private Visibility chunkStatus;
++    // PillowMC: per-section index of hard-collidable entities (Boat/Shulker/HappyGhast/custom overrides of canBeCollidedWith)
++    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> hardCollidables;
++    private @org.jspecify.annotations.Nullable EntitySectionStorage<T> owner;
+ 
+     public EntitySection(Class<T> entityClass, Visibility chunkStatus) {
+         this.chunkStatus = chunkStatus;
+         this.storage = new ClassInstanceMultiMap<T>(entityClass);
+     }
+ 
++    void setOwner(EntitySectionStorage<T> owner) {
++        this.owner = owner;
++    }
++
++    void clearOwner() {
++        this.owner = null;
++    }
++
++    private static boolean isHardCollidable(EntityAccess entity) {
++        return entity instanceof net.minecraft.world.entity.Entity e && net.minecraft.world.entity.Entity.overridesCanBeCollidedWith(e);
++    }
++
++    public boolean hasHardCollidable() {
++        return this.hardCollidables != null && !this.hardCollidables.isEmpty();
++    }
++
++    public int hardCollidableCount() {
++        return this.hardCollidables == null ? 0 : this.hardCollidables.size();
++    }
++
+     public void add(T entity) {
+-        this.storage.add(entity);
++        boolean hard = isHardCollidable(entity);
++        if (this.storage.add(entity) && hard) {
++            if (this.hardCollidables == null) {
++                this.hardCollidables = new java.util.ArrayList<>(2);
++            }
++            this.hardCollidables.add(entity);
++            if (this.owner != null) {
++                this.owner.onHardCollidableDelta(1);
++            }
++        }
+     }
+ 
+     public boolean remove(T entity) {
+-        return this.storage.remove(entity);
++        boolean removed = this.storage.remove(entity);
++        if (removed && this.hardCollidables != null && isHardCollidable(entity)) {
++            if (this.hardCollidables.remove(entity)) {
++                if (this.hardCollidables.isEmpty()) {
++                    this.hardCollidables = null;
++                }
++                if (this.owner != null) {
++                    this.owner.onHardCollidableDelta(-1);
++                }
++            }
++        }
++        return removed;
++    }
++
++    public void forEachEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                output.accept(t0);
++            }
++        }
++    }
++
++    public void forEachHardCollidableEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.ArrayList<T> list = this.hardCollidables;
++        if (list == null) {
++            return;
++        }
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            T t0 = list.get(i);
++            if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                output.accept(t0);
++            }
++        }
      }
  
      public Continuation getEntities(AABB bb, AbortableIterationConsumer<T> entities) {
@@ -14,7 +97,7 @@ index b28825e..e8709f8 100644
              if (t0.getBoundingBox().intersects(bb) && entities.accept(t0).shouldAbort()) {
                  return Continuation.ABORT;
              }
-@@ -40,12 +43,13 @@ public class EntitySection<T extends EntityAccess> {
+@@ -40,12 +109,13 @@ public class EntitySection<T extends EntityAccess> {
      }
  
      public <U extends T> Continuation getEntities(EntityTypeTest<T, U> type, AABB bb, AbortableIterationConsumer<? super U> consumer) {
