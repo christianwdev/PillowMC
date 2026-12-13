@@ -162,7 +162,29 @@ public class PillowCommand extends Command {
         }
     }
 
+    public static void cancelPregenOnUnload(ServerLevel level) {
+        PregenJob job = ACTIVE_JOB.get();
+        if (job != null && job.level == level) {
+            job.cancelled = true;
+            job.releaseTickets();
+        }
+    }
+
+    public static void trackPregenWrite(ServerLevel level, ChunkPos pos, CompletableFuture<?> write) {
+        PregenJob job = ACTIVE_JOB.get();
+        if (job != null && job.level == level && pos.x() >= job.minCx && pos.x() <= job.maxCx
+                && pos.z() >= job.minCz && pos.z() <= job.maxCz) {
+            job.writes.add(write);
+            write.whenComplete((ignored, failure) -> {
+                if (failure != null) job.writeFailure.compareAndSet(null, failure);
+                job.writes.remove(write);
+            });
+        }
+    }
+
     public static final class PregenJob {
+        private final java.util.Set<CompletableFuture<?>> writes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final AtomicReference<Throwable> writeFailure = new AtomicReference<>();
         private static final int TILE_SIZE = 13;
         // Private, non-persistent FULL tickets. Do not simulate remote chunks or touch /forceload tickets.
         private static final TicketType PREGEN = new TicketType(TicketType.NO_TIMEOUT,
@@ -256,12 +278,16 @@ public class PillowCommand extends Command {
         private void releaseTickets() {
             if (finished) return;
             ServerChunkCache cache = level.getChunkSource();
-            for (Tile tile : inFlightTiles) {
-                tile.setTickets(cache, false);
+            try {
+                if (cache != null && !cache.isClosed()) {
+                    for (Tile tile : inFlightTiles) tile.setTickets(cache, false);
+                }
+            } finally {
+                inFlightTiles.clear();
+                writes.clear();
+                finished = true;
+                ACTIVE_JOB.compareAndSet(this, null);
             }
-            inFlightTiles.clear();
-            finished = true;
-            ACTIVE_JOB.compareAndSet(this, null);
         }
 
         private void fail(Throwable error) {
@@ -277,6 +303,14 @@ public class PillowCommand extends Command {
             if (cancelled || finished) return;
             ServerChunkCache cache = level.getChunkSource();
             try {
+                if (cache == null || cache.isClosed() || level.getServer().getLevel(level.dimension()) != level) {
+                    cancelPregenOnUnload(level);
+                    return;
+                }
+                if (writeFailure.get() != null) {
+                    fail(writeFailure.get());
+                    return;
+                }
                 int firstNew = inFlightTiles.size();
                 while (inFlightTiles.size() < maxInFlight && nextTile < totalTiles) {
                     Tile tile = tileAt(nextTile++);
@@ -333,6 +367,12 @@ public class PillowCommand extends Command {
 
         private void finishAndFlush() {
             level.getChunkSource().save(true);
+            // IOWorker.synchronize only observes writes still queued at flush time.
+            CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new)).join();
+            if (writeFailure.get() != null) {
+                fail(writeFailure.get());
+                return;
+            }
             if (cancelled) return;
             this.finalWallSec = (System.nanoTime() - this.startNs) / 1e9;
             this.finished = true;

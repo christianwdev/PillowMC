@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-index e37904285..947f30439 100644
+index e37904285..80370c331 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 @@ -93,6 +93,63 @@ public abstract class ChunkGenerator {
@@ -120,8 +120,9 @@ index e37904285..947f30439 100644
                  }
 -
 -            });
+-            set.retainAll(this.biomeSource.possibleBiomes());
 +            }
-             set.retainAll(this.biomeSource.possibleBiomes());
++            boolean removedBiomes = set.retainAll(this.biomeSource.possibleBiomes());
 +            BiomeGenerationSettings[] chunkBiomeSettings = new BiomeGenerationSettings[set.size()];
 +            int bgsIdx = 0;
 +            for (Holder<Biome> bHolder : set) {
@@ -246,25 +247,17 @@ index e37904285..947f30439 100644
                          for (int k1 = 0; k1 < j1; ++k1) {
                              int l1 = aint[k1];
                              PlacedFeature placedfeature = (PlacedFeature) featuresorter_stepfeaturedata1.features().get(l1);
-@@ -418,7 +538,16 @@ public abstract class ChunkGenerator {
+@@ -418,7 +538,8 @@ public abstract class ChunkGenerator {
  
                              try {
                                  level.setCurrentlyGenerating(supplier1);
 -                                featureplacer.placeWithBiomeCheck(placedfeature, worldgenrandom, blockpos);
-+                                boolean allBiomesHave = true;
-+                                if (chunkBiomeSettings.length > 1) {
-+                                    for (int bi = 0; bi < chunkBiomeSettings.length; ++bi) {
-+                                        if (!chunkBiomeSettings[bi].hasFeature(placedfeature)) {
-+                                            allBiomesHave = false;
-+                                            break;
-+                                        }
-+                                    }
-+                                }
++                                boolean allBiomesHave = allBiomesHaveFeature(removedBiomes, chunkBiomeSettings, placedfeature);
 +                                featureplacer.placeWithBiomeCheck(placedfeature, worldgenrandom, blockpos, allBiomesHave, cx0, cz0);
                              } catch (Exception exception1) {
                                  CrashReport crashreport1 = CrashReport.forThrowable(exception1, "Feature placement");
                                  CrashReportCategory crashreportcategory1 = crashreport1.addCategory("Feature");
-@@ -457,17 +586,21 @@ public abstract class ChunkGenerator {
+@@ -457,17 +578,21 @@ public abstract class ChunkGenerator {
  
          org.bukkit.World world = worldgenlevel.getMinecraftWorld().getWorld();
          // only call when a populator is present (prevents unnecessary entity conversion)
@@ -296,7 +289,7 @@ index e37904285..947f30439 100644
          }
      }
      // CraftBukkit end
-@@ -498,26 +631,28 @@ public abstract class ChunkGenerator {
+@@ -498,26 +623,28 @@ public abstract class ChunkGenerator {
      public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(Level level, StructureManager structureManager, MobCategory mobCategory, BlockPos pos) {
          Map<Structure, LongSet> map = structureManager.getAllStructuresAt(pos);
  
@@ -344,7 +337,7 @@ index e37904285..947f30439 100644
                  }
              }
          }
-@@ -529,62 +664,79 @@ public abstract class ChunkGenerator {
+@@ -529,65 +656,90 @@ public abstract class ChunkGenerator {
          if (!SharedConstants.DEBUG_DISABLE_STRUCTURES) {
              ChunkPos chunkpos = centerChunk.getPos();
              RandomState randomstate = state.randomState();
@@ -464,7 +457,18 @@ index e37904285..947f30439 100644
          }
      }
  
-@@ -599,11 +751,14 @@ public abstract class ChunkGenerator {
++    private static boolean allBiomesHaveFeature(boolean removedBiomes, BiomeGenerationSettings[] settings, PlacedFeature feature) {
++        // A biome filtered out of the feature union can still be sampled by BiomeFilter.
++        if (removedBiomes || settings.length == 0) return false;
++        if (settings.length == 1) return true; // sole source of this feature
++        for (var biome : settings) if (!biome.hasFeature(feature)) return false;
++        return true;
++    }
++
+     private boolean tryGenerateStructure(StructureSet.StructureSelectionEntry selected, StructureManager structureManager, RegistryAccess registryAccess, RandomState randomState, StructureTemplateManager structureTemplateManager, long seed, ChunkAccess centerChunk, ChunkPos sourceChunkPos, ResourceKey<Level> level, Climate.Sampler climateSampler) {
+         Structure structure = (Structure) selected.structure().value();
+         int j = fetchReferences(structureManager, centerChunk, structure);
+@@ -599,11 +751,16 @@ public abstract class ChunkGenerator {
  
          if (structurestart.isValid()) {
              // CraftBukkit start
@@ -473,8 +477,10 @@ index e37904285..947f30439 100644
 -            org.bukkit.Bukkit.getPluginManager().callEvent(event);
 -            if (event.isCancelled()) {
 -                return true;
-+            // PillowMC: skip event allocation when no listeners exist, and guard against CraftServer.isPrimaryThread() returning true during shutdown
-+            if (org.bukkit.event.world.AsyncStructureSpawnEvent.getHandlerList().getRegisteredListeners().length > 0 && !org.bukkit.Bukkit.isPrimaryThread()) {
++            // Keep CraftBukkit dispatch and cancellation semantics whenever listeners are registered.
++            if (org.bukkit.event.world.AsyncStructureSpawnEvent.getHandlerList().getRegisteredListeners().length > 0
++                    && !structureManager.level.getMinecraftWorld().getServer().hasStopped()
++                    && !org.spigotmc.RestartCommand.restarting) {
 +                BoundingBox box = structurestart.getBoundingBox();
 +                org.bukkit.event.world.AsyncStructureSpawnEvent event = new org.bukkit.event.world.AsyncStructureSpawnEvent(structureManager.level.getMinecraftWorld().getWorld(), org.bukkit.craftbukkit.generator.structure.CraftStructure.minecraftToBukkit(structure), new org.bukkit.util.BoundingBox(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ()), sourceChunkPos.x(), sourceChunkPos.z());
 +                org.bukkit.Bukkit.getPluginManager().callEvent(event);
@@ -484,7 +490,7 @@ index e37904285..947f30439 100644
              }
              // CraftBukkit end
              structureManager.setStartForStructure(structure, structurestart, centerChunk);
-@@ -630,9 +785,13 @@ public abstract class ChunkGenerator {
+@@ -630,9 +787,13 @@ public abstract class ChunkGenerator {
  
          for (int j1 = j - 8; j1 <= j + 8; ++j1) {
              for (int k1 = k - 8; k1 <= k + 8; ++k1) {
