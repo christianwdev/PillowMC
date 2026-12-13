@@ -1,10 +1,80 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {capacity, checkShutdown, limits, plugins, stackPlugins, summarize, workload, validateCircuits, validateWork} from './metrics.mjs';
+import {capacity, checkShutdown, limits, plugins, sampleMix, stackPlugins, summarize, workload, validateCircuits, validateWork} from './metrics.mjs';
+import {loadSwarm,reviewSwarm,scoreSwarm} from './swarm-report.mjs';
 import {review} from './report.mjs';
 
 const sample = (length = 1200) => Array.from({length}, () => [12e6, 50e6]);
+
+test('Workload concentration requires multiple substantial categories and enough samples', () => {
+  const counts = {redstone:400,hoppers:300,entities:200,edits:100};
+  assert.equal(sampleMix(counts).distributed,true);
+  assert.equal(sampleMix({...counts,redstone:401}).distributed,false);
+  assert.equal(sampleMix({...counts,redstone:399}).distributed,false);
+  assert.equal(sampleMix({...counts,edits:1,other:99}).distributed,false);
+  for (const bad of [{},{redstone:-1},{redstone:1.5},{unknown:10}]) assert.throws(()=>sampleMix(bad));
+});
+
+test('The measured 41-plugin profile is distributed and cannot count as a capacity run', () => {
+  const file = new URL('../results/capacity_full_balanced_profile_i5_12600k.json', import.meta.url);
+  const report = JSON.parse(readFileSync(file,'utf8'));
+  assert.deepEqual(review(report),{});
+  const mix = sampleMix(report.trials[0].samples);
+  assert.equal(mix.distributed,true);
+  assert.equal(mix.substantial,5);
+  assert.throws(()=>review({...report,sampled:false}));
+  assert.throws(()=>review({...report,mode:'capacity'}));
+});
+
+test('All balanced starts replay with full-stack activity and per-station throughput', () => {
+  const file = new URL('../results/capacity_full_balanced_i5_12600k.json', import.meta.url);
+  const report = JSON.parse(readFileSync(file,'utf8'));
+  assert.deepEqual(review(report),{'pillow/balanced':{sustainedThrough:null,firstMiss:40}});
+  assert.ok(report.trials.every(t=>t.work.hoppers===5130 && t.work.scans===48000 && t.work.payments===2400));
+  report.trials[2].work.transferred=5130*120-1;
+  assert.throws(()=>review(report),/throughput/);
+});
+
+test('Balanced gameplay verifies work independently of the stress circuit setting', () => {
+  const config = {...workload('smoke',4),profile:'balanced'};
+  const work = {players:4,ticks:100,hits:5,pulses:5,bytes:1,generated:10,transferred:5130,
+    queries:400,edits:51200,logs:200,edges:200,pigs:128,scans:400,hoppers:513};
+  const moves = [99,100,100,98];
+  const clients = moves.map(()=>({sent:200,chunks:400,batches:20,streamed:50}));
+  validateWork(config,work,moves,clients);
+  for (const key of ['queries','edits','logs','edges','pigs','scans','hoppers','transferred'])
+    assert.throws(()=>validateWork(config,{...work,[key]:work[key]-1},moves,clients));
+  assert.throws(()=>validateWork({...config,circuits:2},work,moves,clients));
+});
+
+test('Shared bot test rejects missing views, movement, broadcasts and client overload', () => {
+  const t = {clients:[{viewMs:500,joinMs:50,initial:473,uniqueView:473,chunks:533,batches:25,
+    spawn:[0,-60,0],centers:[[0,0],[2,0]],deliveries:{'walk-0-1-end':10}}],
+    times:Array.from({length:10},(_,i)=>[i*20,i*1000]),schedule:Array.from({length:200},(_,i)=>i*50)};
+  const metrics = scoreSwarm(t,1,200);
+  assert.equal(metrics.tps,20);
+  const report = {complete:true,players:1,view:10,smoke:true,rounds:1,steps:200,engines:['calcite'],
+    builds:{calcite:'a'.repeat(64)},trials:[{...t,metrics,round:1,engine:'calcite'}]};
+  reviewSwarm(report);
+  assert.throws(()=>reviewSwarm({...report,complete:false}));
+  for (const mutate of [s=>s.clients[0].uniqueView--,s=>s.clients[0].deliveries={},
+    s=>s.clients[0].centers.pop(),s=>s.schedule.pop(),s=>s.times[1][0]++,s=>s.clients[0].chunks=473,
+    s=>s.schedule=s.schedule.map(n=>n+55)]) {
+    const d=structuredClone(t);
+    mutate(d);
+    assert.throws(()=>scoreSwarm(d,1,200));
+  }
+});
+
+test('All six 100-client walks replay from the recorded endpoints and chat receipts', () => {
+  const report=loadSwarm(new URL('../results/capacity_swarm_100_i5_12600k.json.gz',import.meta.url));
+  assert.deepEqual(report.engines,['calcite','pillow']);
+  assert.equal(report.trials.length,6);
+  assert.ok(report.trials.every(t=>t.metrics.delivered===30000));
+  report.trials.reverse();
+  assert.throws(()=>reviewSwarm(report));
+});
 
 test('An early world save cannot substitute for shutdown or cause a false rejection', () => {
   const save = "Saving chunks for level 'ServerLevel[world]'/minecraft:overworld\n";

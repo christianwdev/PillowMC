@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {capacity, limits, stackPlugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
+import {capacity, limits, sampleMix, stackPlugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
 
 // Treat a saved result as untrusted input. Recompute the score from every tick and cross-check the matrix.
 export function review(report) {
@@ -24,7 +24,11 @@ export function review(report) {
     assert.ok(list.length > 0 && new Set(list).size === list.length);
   }
   assert.ok(servers.every(s => s === 'stock' || s === 'pillow'));
-  assert.ok(profiles.every(p => ['mixed','heavy','stress'].includes(p)));
+  assert.ok(profiles.every(p => ['mixed','heavy','stress','balanced'].includes(p)));
+  if (report.sampled) {
+    assert.equal(mode,'calibration');
+    assert.match(report.classifier,/^[0-9a-f]{64}$/);
+  }
   validateCircuits(profiles, report.circuits);
   assert.deepEqual(Object.keys(builds).sort(), [...servers].sort());
   assert.equal(new Set(Object.values(builds)).size, servers.length);
@@ -54,6 +58,8 @@ export function review(report) {
           }
         }
         validateWork(t,t.work,t.moves,t.traffic);
+        if (report.sampled) sampleMix(t.samples);
+        else assert.equal(t.samples,undefined);
         if (t.hostCpu !== undefined) {
           const {cores,elapsedMs,idleMs} = t.hostCpu;
           assert.ok(Number.isSafeInteger(cores) && cores > 0 && Number.isFinite(elapsedMs) && elapsedMs > 0);
@@ -78,7 +84,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const scores = review(data);
   console.log('Plugin stack', data.stack ?? 'core', '('+stackPlugins(data.stack).length+' plugins)');
   console.table(data.trials.map(t => ({
-    server:t.engine, profile:t.profile, players:t.players, circuits:t.circuits ?? 0, round:t.round, TPS:t.metrics.tps.toFixed(2),
+    server:t.engine, profile:t.profile, players:t.players, circuits:t.profile==='balanced'?2:t.circuits ?? 0, round:t.round, TPS:t.metrics.tps.toFixed(2),
     slowest100:t.metrics.min100tps.toFixed(2), p50:t.metrics.p50ms.toFixed(2),
     p95:t.metrics.p95ms.toFixed(2), p99:t.metrics.p99ms.toFixed(2), over50:t.metrics.over50ms,
     MiBPerTick:(t.work.bytes/t.ticks/1048576).toFixed(2), generated:t.work.generated,
@@ -97,6 +103,16 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     paymentPairs:t.work.payments, xpAwards:t.work.skillXp, questChecks:t.work.questChecks,
     tabUpdates:t.work.tabUpdates, holograms:t.work.holograms, menus:t.work.menus
   })));
+  if (data.profiles.includes('balanced')) console.table(data.trials.filter(t=>t.profile==='balanced').map(t=>({
+    server:t.engine, players:t.players, round:t.round, hoppers:t.work.hoppers, transferred:t.work.transferred,
+    itemsPerSecond:(t.work.transferred*1e9/t.metrics.elapsedNs).toFixed(1),
+    pigs:t.work.pigs, scans:t.work.scans, edits:t.work.edits, edges:t.work.edges
+  })));
+  if (data.sampled) console.table(data.trials.map(t=>{
+    const {total,shares,distributed}=sampleMix(t.samples);
+    return {server:t.engine,profile:t.profile,players:t.players,total,distributed,
+      ...Object.fromEntries(Object.entries(shares).map(([k,v])=>[k,(v*100).toFixed(1)+'%']))};
+  }));
   if (data.mode !== 'capacity') console.log(data.mode + ' only. No capacity estimate.');
   else console.table(scores);
 }

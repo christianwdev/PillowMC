@@ -14,7 +14,7 @@ const {values:args} = parseArgs({options:{
   cache:{type:'string', default:at('.tools/cache')}, fetch:{type:'boolean'}, smoke:{type:'boolean'},
   players:{type:'string'}, servers:{type:'string', default:'stock,pillow'},
   profiles:{type:'string', default:'mixed,heavy'}, circuits:{type:'string'}, calibrate:{type:'boolean'},
-  stack:{type:'string', default:'core'}, 'early-login':{type:'boolean'}
+  stack:{type:'string', default:'core'}, 'early-login':{type:'boolean'}, sample:{type:'boolean'}
 }});
 function choices(input, allowed) {
   const values = input.split(',');
@@ -22,12 +22,13 @@ function choices(input, allowed) {
   return values;
 }
 const servers = choices(args.servers, ['stock','pillow']);
-const profiles = choices(args.profiles, ['mixed','heavy','stress']);
+const profiles = choices(args.profiles, ['mixed','heavy','stress','balanced']);
 const circuits = args.circuits !== undefined ? Number(args.circuits) : profiles.includes('stress') ? 38 : undefined;
 validateCircuits(profiles, circuits);
 assert.ok(!(args.smoke && args.calibrate), 'Choose either smoke or calibration');
 const mode = args.smoke ? 'smoke' : args.calibrate ? 'calibration' : 'capacity';
-const levels = (args.players ?? (args.smoke ? '4' : profiles.includes('stress') ? '16' : '8,16,32,48,64')).split(',').map(Number);
+assert.ok(!args.sample || args.calibrate, 'Use --sample only with --calibrate');
+const levels = (args.players ?? (args.smoke ? '4' : profiles.includes('balanced') ? '40' : profiles.includes('stress') ? '16' : '8,16,32,48,64')).split(',').map(Number);
 levels.forEach((n,i) => {
   workload(mode, n);
   assert.ok(!i || n > levels[i-1], 'Use increasing, unique player counts');
@@ -174,10 +175,10 @@ async function measure(trial) {
   const port = await loopbackPort();
   const clients = [], state = {done:false};
   let login, wait, start, end;
-  const output = await server(cwd, {jar:jars[engine], seconds:(trial.circuits ? 540 : 240)+players+(full ? 420 : 0),
-    flags:['-Duser.home='+cwd, '-Dcapacity.full='+full, '-Dcapacity.settle='+settle,
+  const output = await server(cwd, {jar:jars[engine], seconds:(trial.circuits || profile === 'balanced' ? 540 : 240)+players+(full ? 420 : 0),
+    flags:['-Duser.home='+cwd, '-Dcapacity.full='+full, '-Dcapacity.settle='+settle, '-Dcapacity.sample='+!!args.sample,
     '-Dcapacity.players='+players,'-Dcapacity.warmup='+warmup,'-Dcapacity.ticks='+ticks,'-Dcapacity.heavy='+(profile!=='mixed'),
-    '-Dcapacity.circuits='+(trial.circuits ?? 0)],
+    '-Dcapacity.balanced='+(profile === 'balanced'), '-Dcapacity.circuits='+(profile === 'balanced' ? 2 : trial.circuits ?? 0)],
     properties:{'server-port':port, 'network-compression-threshold':256, 'max-players':players,
       'gamemode':'survival', difficulty:'normal', 'spawn-protection':0, ...(full ? {'pause-when-empty-seconds':-1} : {})},
     line(text, command, fail) {
@@ -230,6 +231,12 @@ async function measure(trial) {
   validateWork(trial, work, moves, traffic);
   const rows = read(join(cwd,'ticks.tsv')).trim().split(/\r?\n/).map(r => r.split('\t').map(Number));
   const metrics = summarize(rows, ticks);
+  let samples;
+  if (args.sample) {
+    const raw = await run(cwd, bin('java'), [join(folder,'TickSamples.java'), 'measurement.jfr'], {log:'samples.log'});
+    samples = JSON.parse(raw.match(/^\{.*\}$/m)[0]);
+    console.log('Main-thread samples', samples);
+  }
   console.log(engine, profile, players, 'round', round, metrics.tps.toFixed(2), 'TPS', metrics.p95ms.toFixed(2), 'p95 ms');
   const deps = {};
   for (const tree of ['libraries','plugins/LuckPerms/libs', ...(full ? ['plugins/ajLeaderboards/libs',
@@ -253,12 +260,14 @@ async function measure(trial) {
   prune(cwd, ['libraries','plugins']);
   assert.ok(start && end && start.cores === end.cores);
   const hostCpu = {cores:start.cores, elapsedMs:end.time-start.time, idleMs:end.idle-start.idle};
-  return {...trial, versions, hooks, work, hostCpu, moves, traffic, rows, metrics};
+  return {...trial, versions, hooks, work, hostCpu, moves, traffic, rows, metrics, samples};
 }
 
 const builds = Object.fromEntries(servers.map(k => [k,hash(jars[k])]));
 assert.equal(new Set(Object.values(builds)).size, servers.length, 'Identical server JARs');
 const report = {schema:1, mode, levels, repeats, profiles, circuits, servers, builds, stack:args.stack, settle,
+  sampled:!!args.sample,
+  ...(args.sample ? {classifier:hash(join(folder,'TickSamples.java'))} : {}),
   ...(full ? {fullPins:hash(fullLock), fullProbe:hash(join(folder,'FullWork.java'))} : {}),
   stockApi:hash(stock), pins:hash(lock), probe:hash(join(folder,'CapacityProbe.java')), limits,
   started:new Date().toISOString(), runner:hash(join(folder,'run.mjs')), scoring:hash(join(folder,'metrics.mjs')),

@@ -67,7 +67,7 @@ PillowMC used optional native compression. Worker counts and square boundaries d
 
 ### Gameplay, networking and memory
 
-Run the [player capacity benchmark](benchmarks/capacity/README.md) with seven core plugins or the [41-plugin server configuration](benchmarks/capacity/README.md#full-server-with-41-plugins). Both exercise connected players, world generation, farms, combat and redstone. The larger stack adds economy transactions, skill progression, quest queries, menus and live displays.
+The [balanced survival benchmark](benchmarks/capacity/README.md#balanced-survival-workload) combines 40 connected players, 41 plugins, world generation, farms, combat and redstone. A separate [100-client comparison with Calcite](benchmarks/capacity/README.md#shared-workload-with-calcite) measures initial chunk delivery, walking and chat without plugins.
 
 | Workload | PillowMC | Stock Spigot |
 | --- | ---: | ---: |

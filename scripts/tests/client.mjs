@@ -3,8 +3,8 @@ import net from 'node:net';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { once } from 'node:events';
 
-// Minecraft Java 26.3, protocol 777. Packet IDs come from GameProtocols and
-// ConfigurationProtocols. The loopback fixture supports negotiated zlib compression.
+// Default to 26.3 (777). The swarm also negotiates 26.4 (778) with Calcite.
+// Callers handle version-specific play IDs. Both use negotiated zlib compression.
 export function varint(n) {
   const bytes = [];
   do {
@@ -36,8 +36,9 @@ export async function loopbackPort() {
   return port;
 }
 
-export function connectClient({port, name, index, radius, threshold = -1, fail, done, play}) {
-  let state = 'login', compression = -1, buffer = Buffer.alloc(0);
+export function connectClient({port, name, index, radius, threshold = -1, protocol = 777, fail, done, play}) {
+  assert.ok(protocol === 777 || protocol === 778);
+  let state = 'login', compression = -1, offered = -1, buffer = Buffer.alloc(0);
   function send(id, ...payload) {
     let body = Buffer.concat([varint(id), ...payload]);
     if (compression >= 0) body = body.length < compression
@@ -49,17 +50,23 @@ export function connectClient({port, name, index, radius, threshold = -1, fail, 
   function packet(id, p, compressed) {
     if (state === 'login') {
       if (id === 3) {
-        assert.equal(compression, -1, 'Repeated Set Compression');
+        assert.equal(offered, -1, 'Repeated Set Compression');
         const [value, end] = decode(p);
         assert.equal(end, p.length);
         assert.ok(value >= 0);
         assert.equal(value, threshold);
-        compression = value;
+        offered = value;
+        if (protocol === 777) compression = value;
         return;
       }
-      assert.equal(compression, threshold, 'Missing compression negotiation');
+      assert.equal(offered, threshold, 'Missing compression negotiation');
       assert.equal(id, 2, 'Login failed ' + p.toString().slice(0,100));
       send(3);
+      // 26.4 applies connection options after the uncompressed login acknowledgement.
+      if (protocol === 778) {
+        assert.equal(p.at(-1) & 2, threshold < 0 ? 0 : 2, 'Unexpected compression flag');
+        compression = offered;
+      }
       state = 'config';
       send(0, utf('en_us'), Buffer.from([radius,0,1,127,1,0,1,0]));
     } else if (state === 'config') {
@@ -73,7 +80,7 @@ export function connectClient({port, name, index, radius, threshold = -1, fail, 
   }
 
   const socket = net.connect(port, '127.0.0.1', () => {
-    send(0, varint(777), utf('localhost'), Buffer.from([port >> 8,port & 255,2]));
+    send(0, varint(protocol), utf('localhost'), Buffer.from([port >> 8,port & 255,2]));
     send(0, utf(name), Buffer.alloc(16,index + 1));
   });
   socket.on('error', fail);

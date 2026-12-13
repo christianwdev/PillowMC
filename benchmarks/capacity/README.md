@@ -4,6 +4,30 @@ How many connected players can this host sustain near 20 TPS while it generates 
 
 Use the [tracking benchmark](../tracking/README.md) for a narrower measurement of visibility and entity queries. This suite measures several systems together.
 
+## Shared workload with Calcite
+
+We ran [Calcite 26.4 nightly c769615](https://github.com/ellipog/calcite/releases/tag/nightly-2026-12-13) and PillowMC 26.3 `6b93351` on the same Windows desktop with an Intel Core i5-12600K. The driver uses both servers' native protocol versions. [Calcite's plugin API](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/README.md) differs from Bukkit, so both servers ran without plugins. This comparison covers joining, walking, streaming chunks and chat. It cannot compare Bukkit performance.
+
+Medians of three fresh starts per engine, with the order reversed in round two. View and chat percentiles are computed within each run before taking the median. Lower latency is better.
+
+| 100 clients | Observed TPS | Initial view p50 | Initial view p95 | Chat delivery p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Calcite | 19.99 | 552 ms | 574 ms | 15.67 ms |
+| PillowMC | 20.00 | 1,115 ms | 1,965 ms | 32.31 ms |
+
+The [shared driver](swarm.mjs) adapts [Calcite's bot scenario](https://github.com/ellipog/calcite/blob/c76961596a20f630b7c7fc1cf8b5c1f56717d3b4/bench/README.md#bot-benchmark). Both engines start fresh flat worlds with the same seed, four terrain layers, peaceful difficulty, view and simulation distances of ten and a compression threshold of 256 bytes. The driver requests a new connection every 50 ms and acknowledges batches at 25 chunks per tick. Actual time to initiate the last connection ranged from 5.24 to 5.57 seconds. Initial view latency runs from starting a connection until the end of the batch containing the 473rd unique chunk.
+
+Two seconds after the last view fills, all clients start 600 paced moves at 0.21585 blocks per 50 ms, spreading out at golden-angle intervals from their assigned spawns. Each sends three uniquely tagged chat messages. Every client must receive every message, stream more chunks and reach the expected final chunk as reported by the server. Each run verified 30,000 deliveries. Unsolicited position corrections invalidate a run.
+
+The driver estimates TPS from the first client's game-time broadcasts during the walk. Their arrival times include network and client scheduling jitter. Differences of hundredths of a tick per second are below the useful precision of this test. The driver shares the desktop with each server. Chat times include dispatch, transport and client decoding. Randomized spawn offsets and implementation differences vary total chunk traffic. This is a client experience test and gives no server CPU, MSPT or maximum capacity estimate.
+
+Use the same EULA and test-account precautions as below. Set `PILLOW_JAR` and point `--calcite` at an extracted executable with its runtime libraries. Calcite fetches vanilla data on first use. The tested Windows x64 archive had SHA-256 `a1e85fc0eb5bf738894875505dbc0c91ffc11f6f539db6cb326675ac407fbba8`. The [compressed raw observations](../results/capacity_swarm_100_i5_12600k.json.gz) include the executable hashes and per-client receipts.
+
+```sh
+node benchmarks/capacity/swarm.mjs --calcite=/path/to/calcite --players=100
+node benchmarks/capacity/swarm-report.mjs benchmarks/results/capacity_swarm_100_i5_12600k.json.gz
+```
+
 ## Quick start
 
 Use Node.js 22, JDK 25, the stock Spigot bootstrap JAR and a [built PillowMC JAR](../../README.md#build-from-source). The runner creates disposable offline servers bound to 127.0.0.1 and writes their EULA files. Run only if you accept the [Minecraft EULA](https://www.minecraft.net/eula). Use a separate account and keep other workloads off the benchmark host.
@@ -19,6 +43,51 @@ node benchmarks/capacity/run.mjs --fetch --smoke --players=8
 PowerShell accepts the same Node commands. Set `$env:SPIGOT_JAR` and `$env:PILLOW_JAR` or use the repository's default build paths. Set `PILLOW_TEST_JDK` to the JDK root to override discovery. The test plugin always compiles against stock, including for a PillowMC-only run.
 
 `--fetch` downloads missing releases from the [core plugin lock](../plugins/plugins.lock.json) into `.tools/cache`. The full stack also uses the [additional plugin lock](full.lock.json) and the `full` subdirectory of that cache. Alternatively supply `--cache=/path/to/verified/cache`. The runner verifies every plugin's SHA-512 before compilation. Some plugins fetch runtime libraries on the first start or check for updates. The suite copies original library JARs between trials and checks their SHA-256 hashes. It creates fresh plugin data, mappings, databases and worlds every time. These are third-party programs. Use a disposable test account and review the plugin licenses and network requirements before running them.
+
+## Balanced survival workload
+
+Use `--profiles=balanced --stack=full` to look for improvements across multiple systems. The older `stress` workload intentionally switches many redstone lines. In a 300-tick diagnostic at 16 players and 24 lines per station, 4,334 of 4,936 sampled server-thread stacks included Bukkit block changes. The new profile keeps plugin transactions independent of circuit count and spreads hopper activation across eight warmup ticks.
+
+```sh
+node benchmarks/capacity/run.mjs --fetch --profiles=balanced --stack=full --players=40 --servers=pillow --calibrate --sample
+node benchmarks/capacity/run.mjs --profiles=balanced --stack=full --players=40 --servers=pillow
+node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_balanced_profile_i5_12600k.json
+node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_balanced_i5_12600k.json
+```
+
+At 40 connected clients there are ten stations. Each group has one explorer, three walkers, an attack target and an additional short redstone pulse every 20 ticks. The probe holds the three station chunks per group with Bukkit plugin tickets before setup, leaving the exploration route beyond the stations unticketed. At each station it also runs the following work.
+
+* Four pens of 32 AI pigs each. A Bukkit nearby-entity query checks each pen every tick. All 1,280 pigs must survive with AI enabled.
+* Two decks of 256 loaded hoppers each, plus the original barrel-fed hopper. Each deck hopper must transfer at least 80% of nominal throughput during measurement. The standard Spigot block entity tick budget stays enabled.
+* Two independent twelve-block lines switch every tick. Their endpoints must reflect each change. `--circuits` only tunes the separate stress profile.
+* WorldEdit alternates a 16 × 16 × 2 volume between stone and andesite each tick. Each station submits two CoreProtect requests. Each player runs one group of five plugin queries per tick, with full-stack activity on its own schedule.
+
+### Baseline with 40 players and 41 plugins
+
+PillowMC `6b93351` sustained **9.40 TPS** across [three unprofiled starts](../results/capacity_full_balanced_i5_12600k.json) on the shared Windows desktop with the i5-12600K and Temurin 25.0.5.1. Across all 3,600 measured ticks, mean tick duration was 96.01 ms and p95 was 128.71 ms. Main-thread allocation averaged 86.24 MiB per tick. Every tick exceeded 50 ms. This is a deliberately overloaded test, not a player limit.
+
+| Start | TPS | Slowest 100 ticks (TPS) | p95 (ms) | Hopper transfers | Items per second |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.18 | 8.85 | 131.38 | 748,143 | 5,723 |
+| 2 | 9.28 | 9.09 | 130.76 | 719,000 | 5,558 |
+| 3 | 9.75 | 9.43 | 121.02 | 768,363 | 6,245 |
+
+Each trial verified 48,000 nearby-entity scans, 24,000 circuit transitions, 6,144,000 edited blocks, 24,000 audit submissions, 600 damaging hits and 1,560 newly generated chunks. Each also completed 2,400 payment pairs, skill awards, quest checks and TAB updates, plus 600 hologram updates and 480 menu checks. The fixed tick budget can affect hopper throughput. Compare completed transfers alongside TPS.
+
+### Where the main thread spends time
+
+The [40-player profile](../results/capacity_full_balanced_profile_i5_12600k.json) used one 300-tick measurement after 300 warmup ticks. Java Flight Recorder sampled execution every 4 ms. The [classifier](TickSamples.java) assigns each server-thread sample to one category. A listener triggered by a hopper transfer counts toward hopper work. Direct plugin calls therefore capture only part of plugin cost. The percentages exclude worker threads, waiting and native execution that JFR did not sample.
+
+| Work | Samples | Share |
+| --- | ---: | ---: |
+| Hoppers | 1,411 | 28.0% |
+| Redstone | 1,209 | 24.0% |
+| Chunks and networking | 969 | 19.2% |
+| Entities | 572 | 11.4% |
+| WorldEdit and audit work | 525 | 10.4% |
+| Scheduler, direct plugin calls, scans and other | 350 | 7.0% |
+
+The reader marks the workload as distributed when at least 1,000 samples cover four or more named categories at 10% or more each, and no category exceeds 40%. This heuristic flags concentration for review. It does not change the workload, score or TPS thresholds. Hardware, plugins and optimizations can shift these shares. The runner retains `measurement.jfr` in the trial directory. Sampling is restricted to calibration and cannot establish capacity.
 
 ## Full server with 41 plugins
 
@@ -95,7 +164,7 @@ node benchmarks/capacity/report.mjs .tools/tests/run-XXXXXX/results.json
 
 The first command uses the defaults. It runs 60 fresh server JVMs in sequence. Allow at least 75 minutes for warmup and measurement alone, plus startup, login and shutdown. The second command is a smaller independent sweep. Replace the example result path with the directory printed by the runner.
 
-* `--servers=stock,pillow` and `--profiles=mixed,heavy` are the defaults. The optional `stress` profile defaults to 16 players when selected. The runner reverses server order in round two of three. It never runs competing trials simultaneously.
+* `--servers=stock,pillow` and `--profiles=mixed,heavy` are the defaults. The optional `stress` profile defaults to 16 players and `balanced` to 40. The runner reverses server order in round two of three. It never runs competing trials simultaneously.
 * `--players` accepts strictly increasing multiples of four, from 4 through 256. Choose smaller increments around the first missed target. Every tested count runs even if an earlier one misses.
 * `--smoke` uses one fresh JVM per combination and defaults to four players. After 100 warmup ticks it records 100 ticks to verify the workload. Smoke runs never establish capacity.
 * The standard server uses a 384 MiB initial heap, 3 GiB maximum heap, compact headers, the Vector API, view and simulation distances of six, and a 256-byte packet compression threshold. The [Linux profiles](../memory/README.md) can be selected using `PILLOW_TEST_PROFILE`. Keep the same profile and CPU budget on both servers.
@@ -106,7 +175,7 @@ The first command uses the defaults. It runs 60 fresh server JVMs in sequence. A
 All trials use the same normal Overworld seed and survival mode. Logins are paced at 250 ms intervals. The loopback clients acknowledge teleports, negotiate compression, process chunk batches, answer keepalives and send movement packets in time with server ticks. Each group of four shares a station high above terrain. Once every client is connected and positioned, groups work concurrently.
 
 * One player flies east at 0.8 blocks per tick to stream fresh terrain. The other three walk short lanes. Explorers share a frontier, so their chunk demand overlaps. Each client must receive chunks, send every scheduled input and register movement on at least 90% of measured ticks. Each explorer must receive more chunks in the measurement window. The world must generate new chunks.
-* Each pen holds six pigs with normal AI in mixed and heavy runs, or 48 in stress runs. A hopper transfers cobblestone between barrels. The probe checks each station's inventory increase and verifies that the farm animals survive.
+* Each station has six pigs with normal AI in mixed and heavy runs, 48 in stress or 128 in balanced. A hopper transfers cobblestone between barrels. The probe checks each station's inventory increase and verifies that the farm animals survive.
 * Every 20 ticks a player attacks a stationary husk through Bukkit's player attack API. The probe counts uncancelled damage events. A ten-block redstone line must power up and turn off on the same schedule.
 * The probe drives combat, edits and plugin calls on the server thread. Movement comes from the protocol clients. This scripted mix does not model navigation choices, WAN latency, natural player combat or the full range of production plugin configurations.
 

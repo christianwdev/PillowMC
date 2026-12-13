@@ -15,6 +15,8 @@ import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import jdk.jfr.Recording;
 import java.util.Arrays;
 import java.util.UUID;
 import me.clip.placeholderapi.PlaceholderAPI;
@@ -44,6 +46,7 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.mvplugins.multiverse.core.MultiverseCoreApi;
 
@@ -54,6 +57,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     private final int ticks = Integer.getInteger("capacity.ticks");
     private final boolean heavy = Boolean.getBoolean("capacity.heavy");
     private final int circuits = Integer.getInteger("capacity.circuits", 0);
+    private final boolean balanced = Boolean.getBoolean("capacity.balanced");
     private final Player[] players = new Player[count];
     private final int[] moves = new int[count];
     private final Station[] stations = new Station[count / 4];
@@ -68,7 +72,9 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     private ExtraWork extra;
     private int pending, step = -1, startTick, hits, pulses, edits, logs, queries, generated;
     private long last, allocated, edges, threadCpu, processCpu;
+    private int scans;
     private boolean measuring;
+    private Recording recording;
 
     private static void check(boolean ok, String why) {
         if (!ok) throw new AssertionError(why);
@@ -83,7 +89,15 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             try {
                 if (step < 0) {
                     for (Player player : Bukkit.getOnlinePlayers()) player.sendExperienceChange(0.5F, 7);
-                    if (Bukkit.getOnlinePlayers().size() != count || ++pending < 40) return;
+                    if (Bukkit.getOnlinePlayers().size() != count) return;
+                    if (++pending == 1 && balanced) {
+                        // Some stations start outside the spawn view. Load them before spawning
+                        // persistent fixtures, without depending on the first teleport's tickets.
+                        World level = Bukkit.getWorld("world");
+                        for (int g = 0; g < stations.length; g++) for (int x = -2; x <= 0; x++)
+                            check(level.addPluginChunkTicket(x,g,this), "station ticket");
+                    }
+                    if (pending < 40) return;
                     setup();
                     step = 0;
                 } else if (++pending <= 80) {
@@ -106,6 +120,10 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     }
 
     private void setup() throws Exception {
+        if (Boolean.getBoolean("capacity.sample")) {
+            recording = new Recording();
+            recording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(4)).withStackTrace();
+        }
         world = Bukkit.getWorld("world");
         check(world != null && world.getSeed() == 114862964781274189L, "wrong world");
         check(memory.isThreadAllocatedMemoryEnabled(), "allocation counter disabled");
@@ -182,7 +200,11 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         final int base, z;
         final Husk target;
         final Container output;
-        final Pig[] pigs = new Pig[circuits > 0 ? 48 : 6];
+        final Pig[] pigs = new Pig[balanced ? 128 : circuits > 0 ? 48 : 6];
+        final Inventory[] bins = new Inventory[balanced ? 512 : 0];
+        final Inventory[] feeds = new Inventory[bins.length];
+        final int[] initial = new int[bins.length];
+        final Location[] pens = new Location[4];
         final Block[] inputs = new Block[circuits], ends = new Block[circuits];
         int previous;
         boolean stone;
@@ -207,9 +229,12 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             for (int x = -5; x <= 0; x++) for (int j = 9; j <= 14; j++)
                 if (x == -5 || x == 0 || j == 9 || j == 14)
                     world.getBlockAt(x, 260, z + j).setType(Material.OAK_FENCE, true);
-            int width = circuits > 0 ? 4 : 3;
-            for (int i = 0; i < pigs.length; i++)
-                pigs[i] = world.spawn(new Location(world, -3.5 + i % width, 260, z + 10.5 + i / width % 4), Pig.class);
+            if (balanced) setupFarm();
+            else {
+                int width = circuits > 0 ? 4 : 3;
+                for (int i = 0; i < pigs.length; i++)
+                    pigs[i] = world.spawn(new Location(world, -3.5 + i % width, 260, z + 10.5 + i / width % 4), Pig.class);
+            }
             world.getBlockAt(3, 260, z + 11).setType(Material.BARREL);
             world.getBlockAt(3, 261, z + 11).setType(Material.HOPPER);
             world.getBlockAt(3, 262, z + 11).setType(Material.BARREL);
@@ -230,13 +255,57 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             }
         }
 
-        int items() {
-            return Arrays.stream(output.getInventory().getContents()).filter(s -> s != null).mapToInt(ItemStack::getAmount).sum();
+        private void setupFarm() {
+            // Four separate pens, within simulation range of the walking clients.
+            for (int pen = 0; pen < 4; pen++) {
+                int x = -8 + (pen % 2) * 8, row = z + (pen / 2) * 8;
+                pens[pen] = new Location(world,x+4,250,row+4);
+                for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) {
+                    world.getBlockAt(x+i,249,row+j).setType(Material.STONE, false);
+                    if (i == 0 || j == 0 || i == 7 || j == 7)
+                        world.getBlockAt(x+i,250,row+j).setType(Material.OAK_FENCE, false);
+                }
+                for (int i = 0; i < 32; i++)
+                    pigs[pen*32+i] = world.spawn(new Location(world,x+1.5+i%6,250,row+1.5+i/6), Pig.class);
+            }
+            for (int i = 0; i < bins.length; i++) {
+                int x = i%16-8, y = 234 + 4*(i/256), row = z + i/16%16;
+                Block bin = world.getBlockAt(x,y,row), hopper = world.getBlockAt(x,y+1,row);
+                bin.setType(Material.BARREL, false);
+                hopper.setType(Material.HOPPER, false);
+                bins[i] = ((Container) bin.getState()).getInventory();
+                feeds[i] = ((Container) hopper.getState()).getInventory();
+            }
+        }
+
+        void scan() {
+            // Prime one eighth of the feeders per warmup tick, spreading transfers over the cooldown.
+            if (step < 8) for (int i = step; i < feeds.length; i += 8) {
+                for (int slot = 0; slot < feeds[i].getSize(); slot++)
+                    feeds[i].setItem(slot, new ItemStack(Material.STONE,64));
+            }
+            for (Location pen : pens) {
+                check(!world.getNearbyEntities(pen, 4, 3, 4, e -> e instanceof Pig).isEmpty(), "empty pen");
+                if (measuring) scans++;
+            }
+        }
+
+        int items(boolean finish) {
+            int count = Arrays.stream(output.getInventory().getContents()).filter(s -> s != null).mapToInt(ItemStack::getAmount).sum();
+            for (int i = 0; i < bins.length; i++) {
+                int amount = 0;
+                for (var item : bins[i].getContents()) if (item != null) amount += item.getAmount();
+                if (!finish) initial[i] = amount;
+                else check(amount - initial[i] >= ticks/10, "idle feeder");
+                count += amount;
+            }
+            return count;
         }
 
         void run() throws Exception {
+            if (balanced) scan();
             if (step % 20 == 0) {
-                check(target.isValid(), "combat target");
+                check(target.isValid(), "combat target at station " + base/4 + " tick " + step);
                 target.setHealth(20);
                 target.teleport(new Location(world, 0.5, 260, z + 5));
                 players[base + 1].attack(target);
@@ -248,28 +317,39 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
                 check(end.getBlockPower() == 0, "wire stuck");
                 if (measuring) pulses++;
             }
+            switchLines();
+            if (step % (circuits > 0 ? 1 : heavy ? 5 : 100) == 0) edit();
+        }
+
+        void switchLines() {
             for (int i = 0; i < circuits; i++) {
                 boolean on = (step + i) % 2 == 0;
                 inputs[i].setType(on ? Material.REDSTONE_BLOCK : Material.AIR, true);
                 check((ends[i].getBlockPower() > 0) == on, "circuit failed to switch");
-                query(players[base + (i + step) % 4], step + i);
+                if (!balanced) query(players[base + (i + step) % 4], step + i);
                 if (measuring) edges++;
             }
-            if (step % (circuits > 0 ? 1 : heavy ? 5 : 100) != 0) return;
+        }
+
+        void edit() throws Exception {
             var adapter = BukkitAdapter.adapt(world);
-            var area = new CuboidRegion(adapter, BlockVector3.at(-4, 265, z), BlockVector3.at(3, 265, z + 7));
+            var area = balanced ? new CuboidRegion(adapter, BlockVector3.at(-8, 290, z), BlockVector3.at(7, 291, z + 15))
+                    : new CuboidRegion(adapter, BlockVector3.at(-4, 265, z), BlockVector3.at(3, 265, z + 7));
+            int volume = balanced ? 512 : 64;
             stone = !stone;
+            var type = stone ? BlockTypes.STONE : balanced ? BlockTypes.ANDESITE : BlockTypes.GLASS;
             try (var edit = WorldEdit.getInstance().newEditSession(adapter)) {
-                check(edit.setBlocks(area, (stone ? BlockTypes.STONE : BlockTypes.GLASS).getDefaultState()) == 64, "edit count");
+                check(edit.setBlocks(area, type.getDefaultState()) == volume, "edit count");
             }
-            check(world.getBlockAt(3, 265, z + 7).getType() == (stone ? Material.STONE : Material.GLASS), "edit result");
+            check(world.getBlockAt(3, balanced ? 290 : 265, z + 7).getType() ==
+                    (stone ? Material.STONE : balanced ? Material.ANDESITE : Material.GLASS), "edit result");
             var block = world.getBlockAt(5, 262, z + 10);
             var api = audit.getAPI();
             String name = players[base + 2].getName();
             block.setType(Material.GOLD_BLOCK, false);
             check(api.logPlacement(name, block.getState()) && api.logRemoval(name, block.getState()), "audit queue");
             block.setType(Material.AIR, false);
-            if (measuring) { edits += 64; logs += 2; }
+            if (measuring) { edits += volume; logs += 2; }
         }
     }
 
@@ -279,7 +359,8 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         int tick = server.getTickCount();
         long now = System.nanoTime();
         if (sample == 0) {
-            for (Station station : stations) station.previous = station.items();
+            if (recording != null) recording.start();
+            for (Station station : stations) station.previous = station.items(false);
             startTick = tick;
             measuring = true;
             getLogger().info("CAPACITY_MEASURING");
@@ -313,9 +394,14 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     }
 
     private void finish(long bytes) throws Exception {
+        if (recording != null) {
+            recording.stop();
+            recording.dump(Path.of("measurement.jfr"));
+            recording.close();
+        }
         int transferred = 0;
         for (Station station : stations) {
-            int delta = station.items() - station.previous;
+            int delta = station.items(true) - station.previous;
             check(delta > 0, "idle hopper");
             transferred += delta;
             for (Pig pig : station.pigs) check(pig.isValid() && pig.hasAI(), "lost farm mob");
@@ -335,6 +421,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
                 + " generated=" + generated + " bytes=" + bytes
                 + " threadCpuNs=" + threadCpu + " processCpuNs=" + processCpu
                 + " edges=" + edges + " pigs=" + (stations.length * stations[0].pigs.length)
+                + (balanced ? " scans=" + scans + " hoppers=" + (stations.length * (1 + stations[0].bins.length)) : "")
                 + (extra == null ? "" : extra.counters()));
     }
 }

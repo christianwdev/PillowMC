@@ -33,30 +33,47 @@ export function validateCircuits(profiles, circuits) {
   } else assert.equal(circuits, undefined, 'Circuits require the stress profile');
 }
 
+// A concentration warning is diagnostic. Faster future builds can shift the
+// distribution without changing the fixed workload or its acceptance criteria.
+export function sampleMix(samples) {
+  const groups = ['chunksAndNetwork','edits','entities','hoppers','other','pluginCalls','redstone','scans','scheduler'];
+  const entries = Object.entries(samples);
+  assert.ok(entries.every(([key,n]) => groups.includes(key) && Number.isSafeInteger(n) && n>0));
+  const total = entries.reduce((sum,[,n])=>sum+n,0);
+  assert.ok(total>0,'Empty profile');
+  const shares = Object.fromEntries(entries.map(([k,n])=>[k,n/total]));
+  const largest = Math.max(...Object.values(shares));
+  const substantial = entries.filter(([k])=>k!=='other' && shares[k]>=.1).length;
+  return {total,shares,largest,substantial,distributed:total>=1000 && largest<=.4 && substantial>=4};
+}
+
 export function validateWork({players, ticks, warmup, profile, circuits, stack}, work, moves, clients) {
-  assert.ok(['mixed','heavy','stress'].includes(profile));
+  assert.ok(['mixed','heavy','stress','balanced'].includes(profile));
   validateCircuits([profile], circuits);
   const groups = players / 4;
   const heavy = profile !== 'mixed';
-  const jobs = groups * ticks / (circuits ? 1 : heavy ? 5 : 100);
-  const edges = groups * ticks * (circuits ?? 0);
+  const balanced = profile === 'balanced';
+  const jobs = groups * ticks / (circuits || balanced ? 1 : heavy ? 5 : 100);
+  const edges = groups * ticks * (balanced ? 2 : circuits ?? 0);
+  assert.equal(work.scans, balanced ? players*ticks : undefined, 'Farm scans');
+  assert.equal(work.hoppers, balanced ? groups*513 : undefined, 'Hopper count');
   const full = stack === 'full';
   const actions = players*ticks/20;
   for (const [key, value] of Object.entries({payments:actions, skillXp:actions, questChecks:actions,
     tabUpdates:actions, holograms:groups*ticks/20, menus:players*ticks/100})) {
     assert.equal(work[key], full ? value : undefined, 'Unexpected '+key+' count');
   }
-  if (circuits || work.edges !== undefined) assert.equal(work.edges, edges, 'Circuit transitions');
-  if (circuits || work.pigs !== undefined) assert.equal(work.pigs, groups * (circuits ? 48 : 6), 'Farm mobs');
+  if (balanced || circuits || work.edges !== undefined) assert.equal(work.edges, edges, 'Circuit transitions');
+  if (balanced || circuits || work.pigs !== undefined) assert.equal(work.pigs, groups * (balanced ? 128 : circuits ? 48 : 6), 'Farm mobs');
   for (const [key, value] of Object.entries({players, ticks, hits:groups*ticks/20, pulses:groups*ticks/20,
-    queries:players*ticks/(heavy ? 1 : 20) + edges, edits:jobs*64, logs:jobs*2})) {
+    queries:players*ticks/(heavy ? 1 : 20) + (balanced ? 0 : edges), edits:jobs*(balanced ? 512 : 64), logs:jobs*2})) {
     assert.equal(work[key], value, 'Unexpected ' + key + ' count, got ' + work[key] + ' expected ' + value);
   }
   for (const key of ['transferred','generated','bytes']) assert.ok(Number.isSafeInteger(work[key]) && work[key] > 0, key);
   if (work.threadCpuNs !== undefined || work.processCpuNs !== undefined) {
     for (const key of ['threadCpuNs','processCpuNs']) assert.ok(Number.isSafeInteger(work[key]) && work[key] > 0, key);
   }
-  assert.ok(work.transferred >= groups * Math.floor(ticks / 10), 'Farm throughput fell below 80% of nominal');
+  assert.ok(work.transferred >= (work.hoppers ?? groups) * Math.floor(ticks / 10), 'Farm throughput fell below 80% of nominal');
   assert.equal(moves.length, players);
   assert.equal(clients.length, players);
   for (let i = 0; i < players; i++) {
