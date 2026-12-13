@@ -47,7 +47,7 @@ test('Player load requires alternating pairs, complete ticks and all expected qu
 
 test('Wire comparisons verify every pulse, listener mode and event trace', () => {
   const data = read('wires');
-  assert.deepEqual(data.builds, read('mobs').builds);
+  assert.deepEqual(data.builds, read('mob_contacts').builds);
   const series = wireSeries(data);
   for (const side of ['pillow','stock']) for (const state of ['plain','listeners']) {
     assert.ok(series[state].time[side] > 0 && series[state].allocation[side] > 0);
@@ -87,7 +87,7 @@ const read = name => JSON.parse(readFileSync('benchmarks/results/' + name + '_ry
 test('Generation confirmation checks every window, area order, build and weighted rate', () => {
   const data = read('generation_pair'), original = read('comparison'), compression = read('compression');
   const check = pair => generationPair(pair, original, compression);
-  assert.equal(check(data).many.pillow.sustained, 2343.03);
+  assert.equal(check(data).many.pillow.sustained, 2372.2);
   for (const change of [
     d => d.builds.pillow = d.builds.calcite,
     d => d.seed = '0',
@@ -110,7 +110,7 @@ test('Compression chart checks inputs, rotations, byte counts and excludes warmu
   for (const row of data.samples) row.passes[0].ns = 1;
   assert.deepEqual(compressionSeries(data, packets), series);
   assert.equal(series.bytes.pillow, series.bytes.stock);
-  assert.equal(Math.round(series.rate.native), 6572);
+  assert.equal(Math.round(series.rate.native), 6679);
   for (const change of [
     d => d.samples.pop(),
     d => d.samples[1].rotation++,

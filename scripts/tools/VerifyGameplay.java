@@ -1091,17 +1091,31 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
     }
 
     private static void flushLight(net.minecraft.server.level.ThreadedLevelLightEngine lightEngine) {
-        var f = lightEngine.waitForPendingTasks(0, 0);
-        while (!f.isDone()) {
-            lightEngine.tryScheduleUpdate();
-            java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+        for (int pass = 0; pass < 64; pass++) {
+            var f = java.util.concurrent.CompletableFuture.allOf(
+                    lightEngine.waitForPendingTasks(0, 0),
+                    lightEngine.waitForPendingTasks(1, 0),
+                    lightEngine.waitForPendingTasks(0, 1),
+                    lightEngine.waitForPendingTasks(1, 1)
+            );
+            while (!f.isDone()) {
+                lightEngine.tryScheduleUpdate();
+                java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+            }
+            f.join();
+            if (!lightEngine.hasLightWork()) break;
         }
-        f.join();
     }
 
     private void lightingDecreaseAndTreeParity() {
         var level = ((CraftWorld) world).getHandle();
         var lightEngine = level.getChunkSource().getLightEngine();
+        for (int cx = 0; cx <= 1; cx++) {
+            for (int cz = 0; cz <= 1; cz++) {
+                world.getChunkAt(cx, cz);
+            }
+        }
+        flushLight(lightEngine);
 
         // 1. Dynamic BlockLight increase + partial-face slab/stair occlusion + mass torch/glowstone decrease across section borders
         int bx0 = 12, by0 = 60, bz0 = 12;
