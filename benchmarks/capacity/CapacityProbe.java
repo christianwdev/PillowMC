@@ -10,6 +10,7 @@ import com.sk89q.worldguard.protection.flags.Flags;
 import com.sk89q.worldguard.protection.flags.StateFlag.State;
 import com.sk89q.worldguard.protection.managers.RegionManager;
 import com.sk89q.worldguard.protection.regions.ProtectedCuboidRegion;
+import com.sun.management.OperatingSystemMXBean;
 import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
@@ -30,6 +31,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.block.Container;
 import org.bukkit.entity.Husk;
 import org.bukkit.entity.Pig;
@@ -50,18 +52,20 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     private final int warmup = Integer.getInteger("capacity.warmup");
     private final int ticks = Integer.getInteger("capacity.ticks");
     private final boolean heavy = Boolean.getBoolean("capacity.heavy");
+    private final int circuits = Integer.getInteger("capacity.circuits", 0);
     private final Player[] players = new Player[count];
     private final int[] moves = new int[count];
     private final Station[] stations = new Station[count / 4];
     private final long[] durations = new long[ticks], intervals = new long[ticks];
     private final ThreadMXBean memory = ManagementFactory.getPlatformMXBean(ThreadMXBean.class);
+    private final OperatingSystemMXBean os = ManagementFactory.getPlatformMXBean(OperatingSystemMXBean.class);
     private final UUID owner = UUID.fromString("ce76671d-9952-4395-a99a-638c2f44c320");
     private World world;
     private RegionManager regions;
     private GriefPrevention claims;
     private CoreProtect audit;
     private int pending, step = -1, startTick, hits, pulses, edits, logs, queries, generated;
-    private long last, allocated;
+    private long last, allocated, edges, threadCpu, processCpu;
     private boolean measuring;
 
     private static void check(boolean ok, String why) {
@@ -94,6 +98,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         world = Bukkit.getWorld("world");
         check(world != null && world.getSeed() == 114862964781274189L, "wrong world");
         check(memory.isThreadAllocatedMemoryEnabled(), "allocation counter disabled");
+        check(memory.isThreadCpuTimeEnabled() && os.getProcessCpuTime() >= 0, "CPU counters disabled");
         for (String name : getDescription().getDepend()) {
             var plugin = Bukkit.getPluginManager().getPlugin(name);
             check(plugin != null && plugin.isEnabled(), name);
@@ -158,7 +163,8 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         final int base, z;
         final Husk target;
         final Container output;
-        final Pig[] pigs = new Pig[6];
+        final Pig[] pigs = new Pig[circuits > 0 ? 48 : 6];
+        final Block[] inputs = new Block[circuits], ends = new Block[circuits];
         int previous;
         boolean stone;
 
@@ -182,8 +188,9 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             for (int x = -5; x <= 0; x++) for (int j = 9; j <= 14; j++)
                 if (x == -5 || x == 0 || j == 9 || j == 14)
                     world.getBlockAt(x, 260, z + j).setType(Material.OAK_FENCE, true);
+            int width = circuits > 0 ? 4 : 3;
             for (int i = 0; i < pigs.length; i++)
-                pigs[i] = world.spawn(new Location(world, -3.5 + i % 3, 260, z + 10.5 + i / 3), Pig.class);
+                pigs[i] = world.spawn(new Location(world, -3.5 + i % width, 260, z + 10.5 + i / width % 4), Pig.class);
             world.getBlockAt(3, 260, z + 11).setType(Material.BARREL);
             world.getBlockAt(3, 261, z + 11).setType(Material.HOPPER);
             world.getBlockAt(3, 262, z + 11).setType(Material.BARREL);
@@ -191,6 +198,17 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             var input = ((Container) world.getBlockAt(3, 262, z + 11).getState()).getInventory();
             for (int slot = 0; slot < input.getSize(); slot++) input.setItem(slot, new ItemStack(Material.COBBLESTONE, 64));
             for (int x = -4; x <= 5; x++) world.getBlockAt(x, 260, z + 8).setType(Material.REDSTONE_WIRE);
+            // Leave one empty row between lines and one air layer between decks.
+            for (int i = 0; i < circuits; i++) {
+                int y = 260 + 3 * (i / 8), row = z + 2 * (i % 8);
+                for (int x = -24; x <= -12; x++) {
+                    world.getBlockAt(x, y - 1, row).setType(Material.STONE, false);
+                    if (x > -24) world.getBlockAt(x, y, row).setType(Material.REDSTONE_WIRE);
+                }
+                inputs[i] = world.getBlockAt(-24, y, row);
+                ends[i] = world.getBlockAt(-12, y, row);
+                if (i % 2 == 1) inputs[i].setType(Material.REDSTONE_BLOCK);
+            }
         }
 
         int items() {
@@ -211,7 +229,14 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
                 check(end.getBlockPower() == 0, "wire stuck");
                 if (measuring) pulses++;
             }
-            if (step % (heavy ? 5 : 100) != 0) return;
+            for (int i = 0; i < circuits; i++) {
+                boolean on = (step + i) % 2 == 0;
+                inputs[i].setType(on ? Material.REDSTONE_BLOCK : Material.AIR, true);
+                check((ends[i].getBlockPower() > 0) == on, "circuit failed to switch");
+                query(players[base + (i + step) % 4], step + i);
+                if (measuring) edges++;
+            }
+            if (step % (circuits > 0 ? 1 : heavy ? 5 : 100) != 0) return;
             var adapter = BukkitAdapter.adapt(world);
             var area = new CuboidRegion(adapter, BlockVector3.at(-4, 265, z), BlockVector3.at(3, 265, z + 7));
             stone = !stone;
@@ -238,6 +263,9 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             for (Station station : stations) station.previous = station.items();
             startTick = tick;
             measuring = true;
+            getLogger().info("CAPACITY_MEASURING");
+            processCpu = os.getProcessCpuTime();
+            threadCpu = memory.getCurrentThreadCpuTime();
             allocated = memory.getCurrentThreadAllocatedBytes();
         } else if (sample > 0) {
             check(tick == startTick + sample, "missing tick");
@@ -246,6 +274,8 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             intervals[sample - 1] = now - last;
             if (sample == ticks) {
                 measuring = false;
+                threadCpu = memory.getCurrentThreadCpuTime() - threadCpu;
+                processCpu = os.getProcessCpuTime() - processCpu;
                 finish(memory.getCurrentThreadAllocatedBytes() - allocated);
                 return true;
             }
@@ -282,6 +312,8 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         Files.writeString(Path.of("moves.txt"), Arrays.toString(moves));
         getLogger().info("CAPACITY_OK players=" + count + " ticks=" + ticks + " hits=" + hits + " pulses=" + pulses
                 + " transferred=" + transferred + " queries=" + queries + " edits=" + edits + " logs=" + logs
-                + " generated=" + generated + " bytes=" + bytes);
+                + " generated=" + generated + " bytes=" + bytes
+                + " threadCpuNs=" + threadCpu + " processCpuNs=" + processCpu
+                + " edges=" + edges + " pigs=" + (stations.length * stations[0].pigs.length));
     }
 }

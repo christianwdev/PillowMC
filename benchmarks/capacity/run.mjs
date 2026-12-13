@@ -8,12 +8,12 @@ import {at, bin, candidate, classpath, dir, hash, prune, read, requireLine, run,
   serverProfile, setup, stock} from '../../scripts/tests/harness.mjs';
 import {connectClient, decode, loopbackPort, varint} from '../../scripts/tests/client.mjs';
 import {flightClock} from '../../scripts/tests/flight.mjs';
-import {capacity, checkShutdown, limits, plugins, summarize, validateWork, workload} from './metrics.mjs';
+import {capacity, checkShutdown, limits, plugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
 
 const {values:args} = parseArgs({options:{
   cache:{type:'string', default:at('.tools/cache')}, fetch:{type:'boolean'}, smoke:{type:'boolean'},
   players:{type:'string'}, servers:{type:'string', default:'stock,pillow'},
-  profiles:{type:'string', default:'mixed,heavy'}
+  profiles:{type:'string', default:'mixed,heavy'}, circuits:{type:'string'}, calibrate:{type:'boolean'}
 }});
 function choices(input, allowed) {
   const values = input.split(',');
@@ -21,14 +21,18 @@ function choices(input, allowed) {
   return values;
 }
 const servers = choices(args.servers, ['stock','pillow']);
-const profiles = choices(args.profiles, ['mixed','heavy']);
-const levels = (args.players ?? (args.smoke ? '4' : '8,16,32,48,64')).split(',').map(Number);
+const profiles = choices(args.profiles, ['mixed','heavy','stress']);
+const circuits = args.circuits !== undefined ? Number(args.circuits) : profiles.includes('stress') ? 38 : undefined;
+validateCircuits(profiles, circuits);
+assert.ok(!(args.smoke && args.calibrate), 'Choose either smoke or calibration');
+const mode = args.smoke ? 'smoke' : args.calibrate ? 'calibration' : 'capacity';
+const levels = (args.players ?? (args.smoke ? '4' : profiles.includes('stress') ? '16' : '8,16,32,48,64')).split(',').map(Number);
 levels.forEach((n,i) => {
-  workload(args.smoke, n);
+  workload(mode, n);
   assert.ok(!i || n > levels[i-1], 'Use increasing, unique player counts');
 });
 const jars = {stock, pillow:candidate};
-const repeats = args.smoke ? 1 : 3;
+const repeats = mode === 'capacity' ? 3 : 1;
 const folder = at('benchmarks/capacity');
 const lock = at('benchmarks/plugins/plugins.lock.json');
 const pins = JSON.parse(read(lock));
@@ -126,6 +130,13 @@ function client(port, index, trial, state, fail) {
   return {socket, stats};
 }
 
+// Sample on the two measurement log messages. This includes other processes
+// and all visible logical CPUs, even if the JVM has a narrower CPU affinity.
+function hostSample() {
+  const cores = cpus();
+  return {time:performance.now(), idle:cores.reduce((sum,c) => sum + c.times.idle, 0), cores:cores.length};
+}
+
 async function measure(trial) {
   const {players, warmup, ticks, profile, engine, round} = trial;
   const cwd = dir(join(scratch, [engine,profile,players,round].join('-')));
@@ -144,9 +155,10 @@ async function measure(trial) {
     'GriefPrevention:\n  MaxPlayersPerIpAddress: '+players+'\n  Claims:\n    Mode:\n      world: Survival\n');
   const port = await loopbackPort();
   const clients = [], state = {done:false};
-  let login, wait;
-  const output = await server(cwd, {jar:jars[engine], seconds:240+players, flags:['-Duser.home='+cwd,
-    '-Dcapacity.players='+players,'-Dcapacity.warmup='+warmup,'-Dcapacity.ticks='+ticks,'-Dcapacity.heavy='+(profile==='heavy')],
+  let login, wait, start, end;
+  const output = await server(cwd, {jar:jars[engine], seconds:(trial.circuits ? 540 : 240)+players, flags:['-Duser.home='+cwd,
+    '-Dcapacity.players='+players,'-Dcapacity.warmup='+warmup,'-Dcapacity.ticks='+ticks,'-Dcapacity.heavy='+(profile!=='mixed'),
+    '-Dcapacity.circuits='+(trial.circuits ?? 0)],
     properties:{'server-port':port, 'network-compression-threshold':256, 'max-players':players,
       'gamemode':'survival', difficulty:'normal', 'spawn-protection':0},
     line(text, command, fail) {
@@ -158,14 +170,16 @@ async function measure(trial) {
           } catch (err) { clearInterval(login); fail(err); }
         }, 250);
       }
+      if (text.includes('CAPACITY_MEASURING')) start = hostSample();
       if (text.includes('CAPACITY_OK ')) {
-        const end = Date.now() + 5000;
+        end = hostSample();
+        const deadline = Date.now() + 5000;
         wait = setInterval(() => {
           if (clients.length === players && clients.every(c => c.stats.sent === ticks + warmup)) {
             clearInterval(wait);
             state.done = true;
             command('stop');
-          } else if (Date.now() > end) {
+          } else if (Date.now() > deadline) {
             clearInterval(wait);
             fail(new Error('Client pulse backlog'));
           }
@@ -209,12 +223,14 @@ async function measure(trial) {
   assert.deepEqual(deps, report.dependencies, 'Plugin dependencies changed between servers');
   assert.equal(hash(jars[engine]), builds[engine], 'Server JAR changed during suite');
   prune(cwd, ['libraries','plugins']);
-  return {...trial, versions, work, moves, traffic, rows, metrics};
+  assert.ok(start && end && start.cores === end.cores);
+  const hostCpu = {cores:start.cores, elapsedMs:end.time-start.time, idleMs:end.idle-start.idle};
+  return {...trial, versions, work, hostCpu, moves, traffic, rows, metrics};
 }
 
 const builds = Object.fromEntries(servers.map(k => [k,hash(jars[k])]));
 assert.equal(new Set(Object.values(builds)).size, servers.length, 'Identical server JARs');
-const report = {schema:1, mode:args.smoke ? 'smoke' : 'capacity', levels, repeats, profiles, servers, builds,
+const report = {schema:1, mode, levels, repeats, profiles, circuits, servers, builds,
   stockApi:hash(stock), pins:hash(lock), probe:hash(join(folder,'CapacityProbe.java')), limits,
   started:new Date().toISOString(), runner:hash(join(folder,'run.mjs')), scoring:hash(join(folder,'metrics.mjs')),
   host:{cpu:cpus()[0].model, logical:availableParallelism(), os:platform(), release:release(), node:process.version,
@@ -225,19 +241,20 @@ for (const players of levels) for (let round=1; round<=repeats; round++) {
   const order = round%2 ? servers : [...servers].reverse();
   for (const profile of profiles) for (const engine of order) {
     console.log('RUN', {players, round, profile, engine});
-    const trial = await measure({...workload(args.smoke,players), engine, profile, round});
+    const trial = await measure({...workload(mode,players), engine, profile, round,
+      circuits:profile === 'stress' ? circuits : undefined});
     assert.deepEqual(trial.versions, report.trials[0]?.versions ?? trial.versions);
     report.trials.push(trial);
     save();
   }
 }
-if (!args.smoke) {
+if (mode === 'capacity') {
   report.capacity = {};
   for (const engine of servers) for (const profile of profiles) {
     const trials = report.trials.filter(t => t.engine === engine && t.profile === profile);
     report.capacity[engine+'/'+profile] = capacity(levels, trials, repeats);
   }
   console.log(report.capacity);
-} else console.log('Smoke only. No capacity estimate.');
+} else console.log(mode + ' only. No capacity estimate.');
 report.complete = true;
 save();

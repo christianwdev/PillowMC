@@ -11,22 +11,37 @@ export function checkShutdown(output) {
   assert.match(output.slice(stopped), /Saving chunks for level .*minecraft:overworld/);
 }
 
-export function workload(smoke, players) {
+export function workload(mode, players) {
+  assert.ok(['smoke','calibration','capacity'].includes(mode), 'Unknown trial mode');
   assert.ok(Number.isInteger(players) && players >= 4 && players <= 256 && players % 4 === 0,
     'Use groups of four players, 4 through 256');
-  return {players, warmup:smoke ? 100 : 300, ticks:smoke ? 100 : 1200};
+  if (mode === 'smoke') return {players, warmup:100, ticks:100};
+  return {players, warmup:300, ticks:mode === 'calibration' ? 300 : 1200};
 }
 
-export function validateWork({players, ticks, warmup, profile}, work, moves, clients) {
-  assert.ok(['mixed','heavy'].includes(profile));
+export function validateCircuits(profiles, circuits) {
+  if (profiles.includes('stress')) {
+    assert.ok(Number.isInteger(circuits) && circuits >= 1 && circuits <= 160, 'Use 1 to 160 circuits per station');
+  } else assert.equal(circuits, undefined, 'Circuits require the stress profile');
+}
+
+export function validateWork({players, ticks, warmup, profile, circuits}, work, moves, clients) {
+  assert.ok(['mixed','heavy','stress'].includes(profile));
+  validateCircuits([profile], circuits);
   const groups = players / 4;
-  const heavy = profile === 'heavy';
-  const jobs = groups * ticks / (heavy ? 5 : 100);
+  const heavy = profile !== 'mixed';
+  const jobs = groups * ticks / (circuits ? 1 : heavy ? 5 : 100);
+  const edges = groups * ticks * (circuits ?? 0);
+  if (circuits || work.edges !== undefined) assert.equal(work.edges, edges, 'Circuit transitions');
+  if (circuits || work.pigs !== undefined) assert.equal(work.pigs, groups * (circuits ? 48 : 6), 'Farm mobs');
   for (const [key, value] of Object.entries({players, ticks, hits:groups*ticks/20, pulses:groups*ticks/20,
-    queries:players*ticks/(heavy ? 1 : 20), edits:jobs*64, logs:jobs*2})) {
+    queries:players*ticks/(heavy ? 1 : 20) + edges, edits:jobs*64, logs:jobs*2})) {
     assert.equal(work[key], value, 'Unexpected ' + key + ' count, got ' + work[key] + ' expected ' + value);
   }
   for (const key of ['transferred','generated','bytes']) assert.ok(Number.isSafeInteger(work[key]) && work[key] > 0, key);
+  if (work.threadCpuNs !== undefined || work.processCpuNs !== undefined) {
+    for (const key of ['threadCpuNs','processCpuNs']) assert.ok(Number.isSafeInteger(work[key]) && work[key] > 0, key);
+  }
   assert.ok(work.transferred >= groups * Math.floor(ticks / 10), 'Farm throughput fell below 80% of nominal');
   assert.equal(moves.length, players);
   assert.equal(clients.length, players);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {capacity, checkShutdown, limits, plugins, summarize, workload, validateWork} from './metrics.mjs';
+import {capacity, checkShutdown, limits, plugins, summarize, workload, validateCircuits, validateWork} from './metrics.mjs';
 import {review} from './report.mjs';
 
 const sample = (length = 1200) => Array.from({length}, () => [12e6, 50e6]);
@@ -49,7 +50,7 @@ test('Nearest ranks, over-budget ticks and invalid samples', () => {
 test('Incomplete, duplicate or smoke runs cannot establish capacity', () => {
   const levels = [4,8,16];
   const trials = levels.flatMap(players => [1,2,3].map(round =>
-    ({...workload(false, players), round, metrics:{pass:players !== 8 || round !== 2}})));
+    ({...workload('capacity', players), round, metrics:{pass:players !== 8 || round !== 2}})));
   assert.deepEqual(capacity(levels,trials,3), {sustainedThrough:4, firstMiss:8});
   assert.throws(() => capacity(levels,trials.slice(1),3));
   assert.throws(() => capacity(levels,[trials[1],...trials.slice(1)],3));
@@ -62,9 +63,9 @@ test('Incomplete, duplicate or smoke runs cannot establish capacity', () => {
 });
 
 test('Every player and all scheduled plugin operations must be accounted for', () => {
-  for (const n of [-4,0,2,5,260,NaN]) assert.throws(() => workload(false, n));
+  for (const n of [-4,0,2,5,260,NaN]) assert.throws(() => workload('capacity', n));
   for (const profile of ['mixed','heavy']) {
-    const config = {...workload(true,4), profile};
+    const config = {...workload('smoke',4), profile};
     const work = {players:4, ticks:100, hits:5, pulses:5, bytes:1, generated:20, transferred:12,
       ...(profile === 'heavy' ? {queries:400, edits:1280, logs:40} : {queries:20, edits:64, logs:2})};
     const moves = [99,100,100,98];
@@ -81,6 +82,59 @@ test('Every player and all scheduled plugin operations must be accounted for', (
   }
 });
 
+test('Stress intensity stays within build height and is opt-in', () => {
+  for (const n of [undefined,0,-1,1.1,161,Infinity,'8']) assert.throws(() => validateCircuits(['stress'],n));
+  for (const n of [1,17,160]) validateCircuits(['heavy','stress'],n);
+  assert.throws(() => validateCircuits(['mixed','heavy'],1));
+});
+
+test('The recorded stress baseline replays as three valid overloaded trials', () => {
+  const file = new URL('../results/capacity_stress_i5_12600k.json', import.meta.url);
+  const report = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(review(report), {'pillow/stress':{sustainedThrough:null,firstMiss:16}});
+  assert.equal(report.circuits, 38);
+  assert.ok(report.trials.every(t => !t.metrics.pass && t.work.edges === 182400));
+  report.trials[1].circuits--;
+  assert.throws(() => review(report), /Circuit count changed/);
+});
+
+test('Stress requires every edge, plugin operation and farm mob even at 10 TPS', () => {
+  const trial = {...workload('smoke',4), profile:'stress', circuits:17};
+  const work = {players:4, ticks:100, hits:5, pulses:5, bytes:1, generated:20, transferred:12,
+    pigs:48, edges:1700, queries:2100, edits:6400, logs:200};
+  const moves = [99,100,100,98];
+  const traffic = moves.map(() => ({sent:200, chunks:400, batches:20, streamed:50}));
+  validateWork(trial, work, moves, traffic);
+  for (const key of ['edges','pigs','queries','edits','logs']) {
+    for (const value of [undefined,work[key]-1,work[key]+1])
+      assert.throws(() => validateWork(trial, {...work,[key]:value}, moves, traffic));
+  }
+  const metrics = summarize(Array.from({length:100}, () => [99e6,100e6]),100);
+  assert.deepEqual([metrics.tps,metrics.over50ms,metrics.pass],[10,100,false]);
+});
+
+test('Calibration uses the full warmup and rejects changed loads or a capacity claim', () => {
+  const rows = sample(300);
+  const trial = {players:4, warmup:300, ticks:300, round:1, engine:'pillow', profile:'stress', circuits:1,
+    hostCpu:{cores:16,elapsedMs:15000,idleMs:100000},
+    rows, metrics:summarize(rows,300), versions:Object.fromEntries(plugins.map(name => [name,'1'])),
+    work:{players:4, ticks:300, hits:15, pulses:15, bytes:100, generated:20, transferred:37,
+      pigs:48, edges:300, queries:1500, edits:19200, logs:600, threadCpuNs:3e9, processCpuNs:8e9},
+    moves:[300,300,300,300], traffic:Array.from({length:4}, () => ({sent:600, chunks:200, batches:20, streamed:100}))};
+  const report = {schema:1, complete:true, mode:'calibration', repeats:1, servers:['pillow'], levels:[4],
+    profiles:['stress'], circuits:1, builds:{pillow:'a'.repeat(64)}, stockApi:'b'.repeat(64),
+    pins:'c'.repeat(64), probe:'d'.repeat(64), limits, trials:[trial]};
+  assert.deepEqual(review(report), {});
+  for (const patch of [{circuits:2},{circuits:undefined},{mode:'capacity'},{mode:'smoke'},
+    {mode:'unknown'},{capacity:{}},{trials:[{...trial,warmup:100}]}]) {
+    assert.throws(() => review({...report,...patch}));
+  }
+  for (const patch of [{hostCpu:{...trial.hostCpu,cores:0}},{hostCpu:{...trial.hostCpu,idleMs:-1}},
+    {work:{...trial.work,threadCpuNs:0}},{work:{...trial.work,processCpuNs:undefined}}]) {
+    assert.throws(() => review({...report,trials:[{...trial,...patch}]}));
+  }
+});
+
 test('Replay recomputes raw scores and rejects partial or mislabeled reports', () => {
   const builds = {stock:'a'.repeat(64), pillow:'b'.repeat(64)};
   const report = {
@@ -92,7 +146,7 @@ test('Replay recomputes raw scores and rejects partial or mislabeled reports', (
     for (const engine of round === 2 ? ['pillow','stock'] : ['stock','pillow']) {
       const rows = sample();
       report.trials.push({
-        ...workload(false,4), round, engine, profile:'heavy', rows, metrics:summarize(rows,1200),
+        ...workload('capacity',4), round, engine, profile:'heavy', rows, metrics:summarize(rows,1200),
         versions:Object.fromEntries(plugins.map(name => [name,'1'])),
         work:{players:4, ticks:1200, hits:60, pulses:60, bytes:100, generated:200, transferred:150,
           queries:4800, edits:15360, logs:480},
