@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/Brain.java b/src/main/java/net/minecraft/world/entity/ai/Brain.java
-index 4729d49..2aafc6b 100644
+index 4729d49..5a13ad9 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/Brain.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/Brain.java
 @@ -10,6 +10,8 @@ import com.mojang.datafixers.util.Pair;
@@ -11,7 +11,7 @@ index 4729d49..2aafc6b 100644
  import java.util.Collection;
  import java.util.List;
  import java.util.Map;
-@@ -38,16 +40,21 @@ import org.jspecify.annotations.Nullable;
+@@ -38,16 +40,24 @@ import org.jspecify.annotations.Nullable;
  public class Brain<E extends LivingEntity> {
  
      private static final int SCHEDULE_UPDATE_DELAY = 20;
@@ -30,26 +30,70 @@ index 4729d49..2aafc6b 100644
 +    private final Set<Activity> activeActivities = new ReferenceOpenHashSet<>();
      private Activity defaultActivity;
      private long lastScheduleUpdate;
-+    // PillowMC: flat lazy caches eliminate 3-level TreeMap/HashMap/LinkedHashSet & ObjectArrayList churn on every Brain.tick()
-+    private MemorySlot<?> @Nullable [] memorySlotsCache;
++    // PillowMC: O(1) dense array lookup by MemoryModuleType.pillowId (capped at 256 to prevent sparse custom-type amplification)
++    private static final int MAX_DIRECT_MEMORY_ID = 256;
++    private static final MemorySlot<?>[] EMPTY_SLOTS = new MemorySlot<?>[0];
++    private MemorySlot<?>[] memoryById = EMPTY_SLOTS;
++    private @Nullable ObjectArrayList<MemorySlot<?>> expiringSlots;
 +    private Sensor<? super E> @Nullable [] sensorsCache;
 +    private BehaviorControl<? super E> @Nullable [] allBehaviorsCache;
 +    private BehaviorControl<? super E> @Nullable [] activeBehaviorsCache;
  
      public static <E extends LivingEntity> Brain.Provider<E> provider(Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
          return new Brain.Provider<E>(ImmutableList.of(), sensorTypes, (livingentity) -> {
-@@ -98,7 +105,9 @@ public class Brain<E extends LivingEntity> {
+@@ -98,7 +108,21 @@ public class Brain<E extends LivingEntity> {
      }
  
      private void registerMemory(MemoryModuleType<?> memoryType) {
 -        this.memories.putIfAbsent(memoryType, MemorySlot.create());
-+        if (this.memories.putIfAbsent(memoryType, MemorySlot.create()) == null) {
-+            this.memorySlotsCache = null;
++        int id = memoryType.pillowId;
++        if (id >= 0 && id < MAX_DIRECT_MEMORY_ID) {
++            if (id < this.memoryById.length && this.memoryById[id] != null) {
++                return;
++            }
++            MemorySlot<?> slot = MemorySlot.create();
++            this.memories.put(memoryType, slot);
++            if (id >= this.memoryById.length) {
++                int newLen = Math.min(MAX_DIRECT_MEMORY_ID, Math.max(id + 1, Math.max(16, this.memoryById.length << 1)));
++                this.memoryById = java.util.Arrays.copyOf(this.memoryById, newLen);
++            }
++            this.memoryById[id] = slot;
++        } else {
++            this.memories.putIfAbsent(memoryType, MemorySlot.create());
 +        }
      }
  
      public Brain() {
-@@ -178,7 +187,7 @@ public class Brain<E extends LivingEntity> {
+@@ -138,8 +162,14 @@ public class Brain<E extends LivingEntity> {
+         return new Brain.Packed(memorymap_builder.build());
+     }
+ 
++    @SuppressWarnings("unchecked")
+     private <T> @Nullable MemorySlot<T> getMemorySlotIfPresent(MemoryModuleType<T> memoryType) {
+-        return (MemorySlot) this.memories.get(memoryType);
++        int id = memoryType.pillowId;
++        if (id >= 0 && id < MAX_DIRECT_MEMORY_ID) {
++            MemorySlot<?>[] byId = this.memoryById;
++            return id < byId.length ? (MemorySlot<T>) byId[id] : null;
++        }
++        return (MemorySlot<T>) this.memories.get(memoryType);
+     }
+ 
+     private <T> MemorySlot<T> getMemorySlot(MemoryModuleType<T> memoryType) {
+@@ -158,6 +188,12 @@ public class Brain<E extends LivingEntity> {
+ 
+     public void clearMemories() {
+         this.memories.values().forEach(MemorySlot::clear);
++        if (this.expiringSlots != null) {
++            for (int i = 0, n = this.expiringSlots.size(); i < n; ++i) {
++                this.expiringSlots.get(i).pillowInExpiringList = false;
++            }
++            this.expiringSlots.clear();
++        }
+     }
+ 
+     public <U> void eraseMemory(MemoryModuleType<U> type) {
+@@ -178,7 +214,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      public <U> void setMemory(MemoryModuleType<U> type, Optional<? extends U> optionalValue) {
@@ -58,7 +102,34 @@ index 4729d49..2aafc6b 100644
      }
  
      private <U> void setMemoryInternal(MemoryMap.Value<U> value) {
-@@ -227,13 +236,13 @@ public class Brain<E extends LivingEntity> {
+@@ -192,6 +228,16 @@ public class Brain<E extends LivingEntity> {
+ 
+     }
+ 
++    private void trackExpiringSlot(MemorySlot<?> slot) {
++        if (!slot.pillowInExpiringList) {
++            slot.pillowInExpiringList = true;
++            if (this.expiringSlots == null) {
++                this.expiringSlots = new ObjectArrayList<>(4);
++            }
++            this.expiringSlots.add(slot);
++        }
++    }
++
+     private <U> void setMemoryInternal(MemoryModuleType<U> type, U value, long tileToLive) {
+         MemorySlot<U> memoryslot = this.<U>getMemorySlotIfPresent(type);
+ 
+@@ -204,6 +250,9 @@ public class Brain<E extends LivingEntity> {
+                 memoryslot.clear();
+             } else {
+                 memoryslot.set(value, tileToLive);
++                if (memoryslot.canExpire()) {
++                    this.trackExpiringSlot(memoryslot);
++                }
+             }
+         }
+ 
+@@ -227,13 +276,13 @@ public class Brain<E extends LivingEntity> {
      }
  
      public <U> Optional<U> getMemory(MemoryModuleType<U> type) {
@@ -74,7 +145,7 @@ index 4729d49..2aafc6b 100644
      }
  
      public <U> long getTimeUntilExpiry(MemoryModuleType<U> type) {
-@@ -247,7 +256,7 @@ public class Brain<E extends LivingEntity> {
+@@ -247,7 +296,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      private static <U> void callVisitor(Brain.Visitor visitor, MemoryModuleType<U> memoryModuleType, MemorySlot<?> slot) {
@@ -83,7 +154,7 @@ index 4729d49..2aafc6b 100644
      }
  
      public <U> boolean isMemoryValue(MemoryModuleType<U> memoryType, U value) {
-@@ -325,6 +334,7 @@ public class Brain<E extends LivingEntity> {
+@@ -325,6 +374,7 @@ public class Brain<E extends LivingEntity> {
              this.activeActivities.clear();
              this.activeActivities.addAll(this.coreActivities);
              this.activeActivities.add(activity);
@@ -91,7 +162,7 @@ index 4729d49..2aafc6b 100644
          }
      }
  
-@@ -391,12 +401,16 @@ public class Brain<E extends LivingEntity> {
+@@ -391,12 +441,16 @@ public class Brain<E extends LivingEntity> {
                  return Sets.newLinkedHashSet();
              })).add(behaviorcontrol);
          }
@@ -108,7 +179,7 @@ index 4729d49..2aafc6b 100644
      }
  
      public boolean isActive(Activity activity) {
-@@ -410,59 +424,103 @@ public class Brain<E extends LivingEntity> {
+@@ -410,59 +464,111 @@ public class Brain<E extends LivingEntity> {
          this.tickEachRunningBehavior(level, body);
      }
  
@@ -129,13 +200,21 @@ index 4729d49..2aafc6b 100644
  
      private void forgetOutdatedMemories() {
 -        this.memories.values().forEach(MemorySlot::tick);
-+        MemorySlot<?>[] arr = this.memorySlotsCache;
-+        if (arr == null) {
-+            arr = this.memories.values().toArray(new MemorySlot[0]);
-+            this.memorySlotsCache = arr;
++        ObjectArrayList<MemorySlot<?>> list = this.expiringSlots;
++        if (list == null || list.isEmpty()) {
++            return;
 +        }
-+        for (int i = 0, n = arr.length; i < n; ++i) {
-+            arr[i].tick();
++        for (int i = list.size() - 1; i >= 0; --i) {
++            MemorySlot<?> slot = list.get(i);
++            slot.tick();
++            if (!slot.hasValue() || !slot.canExpire()) {
++                slot.pillowInExpiringList = false;
++                int last = list.size() - 1;
++                if (i != last) {
++                    list.set(i, list.get(last));
++                }
++                list.remove(last);
++            }
 +        }
      }
  
