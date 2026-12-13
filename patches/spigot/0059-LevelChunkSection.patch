@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6971ac60d..c588b9512 100644
+index 6971ac60d..5107f8ab0 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -12,14 +12,218 @@ import net.minecraft.world.level.material.FluidState;
+@@ -12,14 +12,242 @@ import net.minecraft.world.level.material.FluidState;
  public class LevelChunkSection {
  
      public static final int BIOME_CONTAINER_BITS = 2;
@@ -35,6 +35,10 @@ index 6971ac60d..c588b9512 100644
 +    private boolean allowFlatStaging;
 +    private boolean flatHasEmissive;
 +    private volatile short @org.jspecify.annotations.Nullable [] cachedEmissiveOffsets;
++    // PillowMC: cached palette-level WalkNodeEvaluator neighbor-hazard check (0 = unknown, 1 = hazard-free, 2 = maybe-has-hazard)
++    private byte cachedPathHazardState;
++    private int cachedPathHazardEpoch;
++    private int cachedPathHazardStatesVer;
 +
 +    // All direct writers must record the state before overwriting the cell.
 +    public void setFlatId(short[] cells, int index, short stateId) {
@@ -85,6 +89,26 @@ index 6971ac60d..c588b9512 100644
 +
 +    public short @org.jspecify.annotations.Nullable [] getFlatIdsOrNull() {
 +        return this.flatIds;
++    }
++
++    public boolean maybeHasPathHazard() {
++        if (this.hasOnlyAir()) {
++            return false;
++        }
++        if (this.flatIds != null) {
++            return true;
++        }
++        int epoch = FlatBlockStateIndex.tagEpoch();
++        int statesVer = this.states.pillowModVersion;
++        byte st = this.cachedPathHazardState;
++        if (st != 0 && this.cachedPathHazardEpoch == epoch && this.cachedPathHazardStatesVer == statesVer) {
++            return st == 2;
++        }
++        boolean has = this.states.maybeHas(net.minecraft.world.level.pathfinder.WalkNodeEvaluator.NEIGHBOR_HAZARD_PREDICATE);
++        this.cachedPathHazardEpoch = epoch;
++        this.cachedPathHazardStatesVer = statesVer;
++        this.cachedPathHazardState = has ? (byte) 2 : (byte) 1;
++        return has;
 +    }
 +
 +    public boolean maybeHasEmissive() {
@@ -221,7 +245,7 @@ index 6971ac60d..c588b9512 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -40,11 +244,56 @@ public class LevelChunkSection {
+@@ -40,11 +268,57 @@ public class LevelChunkSection {
      }
  
      public BlockState getBlockState(int sectionX, int sectionY, int sectionZ) {
@@ -248,6 +272,7 @@ index 6971ac60d..c588b9512 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
++        this.cachedPathHazardState = 0;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -279,13 +304,14 @@ index 6971ac60d..c588b9512 100644
      }
  
      public void acquire() {
-@@ -60,12 +309,58 @@ public class LevelChunkSection {
+@@ -60,12 +334,59 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
++        this.cachedPathHazardState = 0;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            BlockState single = this.states.getSingleValue();
@@ -342,7 +368,7 @@ index 6971ac60d..c588b9512 100644
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +398,122 @@ public class LevelChunkSection {
+@@ -103,6 +424,126 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -351,6 +377,7 @@ index 6971ac60d..c588b9512 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
++        this.cachedPathHazardState = 0;
 +        int id = FlatBlockStateIndex.idOf(state);
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging && id >= 0) flat = this.materializeFlatIfDifferent(state);
@@ -391,6 +418,7 @@ index 6971ac60d..c588b9512 100644
 +    }
 +
 +    public void finishFastAirFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid) {
++        this.cachedPathHazardState = 0;
 +        this.nonEmptyBlockCount = (short) nonEmpty;
 +        this.fluidCount = (short) fluid;
 +        this.tickingBlockCount = (short) tickingBlock;
@@ -402,6 +430,7 @@ index 6971ac60d..c588b9512 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
++        this.cachedPathHazardState = 0;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -427,6 +456,7 @@ index 6971ac60d..c588b9512 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
++        this.cachedPathHazardState = 0;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -465,17 +495,18 @@ index 6971ac60d..c588b9512 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,6 +535,9 @@ public class LevelChunkSection {
+@@ -124,6 +565,10 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
++        this.cachedPathHazardState = 0;
 +        if (this.flatIds != null) {
 +            this.packFlatStates(false);
 +        }
          class InnerBlockCounter implements PalettedContainer.CountConsumer<BlockState> {
  
              public int nonEmptyBlockCount;
-@@ -166,6 +580,9 @@ public class LevelChunkSection {
+@@ -166,6 +611,9 @@ public class LevelChunkSection {
      }
  
      public PalettedContainer<BlockState> getStates() {
@@ -485,13 +516,14 @@ index 6971ac60d..c588b9512 100644
          return this.states;
      }
  
-@@ -174,6 +591,14 @@ public class LevelChunkSection {
+@@ -174,6 +622,15 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
++        this.cachedPathHazardState = 0;
 +        if (this.flatIds != null) {
 +            this.flatIds = null;
 +            this.flatPalette = null;
@@ -500,7 +532,7 @@ index 6971ac60d..c588b9512 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -191,6 +616,9 @@ public class LevelChunkSection {
+@@ -191,6 +648,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -510,7 +542,7 @@ index 6971ac60d..c588b9512 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -198,10 +626,28 @@ public class LevelChunkSection {
+@@ -198,10 +658,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {
@@ -539,7 +571,7 @@ index 6971ac60d..c588b9512 100644
          return this.states.maybeHas(predicate);
      }
  
-@@ -217,7 +663,6 @@ public class LevelChunkSection {
+@@ -217,7 +695,6 @@ public class LevelChunkSection {
  
      public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
          PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();

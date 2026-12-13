@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java b/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java
-index 74d6b93..3ddd988 100644
+index 74d6b93..b3b7a7a 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/village/poi/PoiManager.java
 @@ -63,7 +63,14 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
@@ -18,7 +18,7 @@ index 74d6b93..3ddd988 100644
      }
  
      public boolean existsAtPosition(ResourceKey<PoiType> poiType, BlockPos blockPos) {
-@@ -72,84 +79,307 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+@@ -72,84 +79,391 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
          });
      }
  
@@ -165,6 +165,117 @@ index 74d6b93..3ddd988 100644
 +        return res.stream();
 +    }
 +
++    // PillowMC: Concentric Chebyshev-ring early-pruning top-K POI query with exact Vanilla row-major tie-breaking.
++    // Used by AcquirePoi when retry map is empty (pure always-true BlockPos filter).
++    public java.util.List<Pair<Holder<PoiType>, BlockPos>> findClosestNWithType(
++            Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy, int limit) {
++        if (limit <= 0 || radius < 0) {
++            return java.util.List.of();
++        }
++        int j = Math.floorDiv(radius, 16) + 1;
++        if (j >= (1 << 19) || !this.supportsSectionMask()) {
++            return this.findAllClosestFirstWithType(predicate, (pos) -> true, center, radius, occupancy).limit(limit).toList();
++        }
++        final int centerCx = SectionPos.blockToSectionCoord(center.getX());
++        final int centerCz = SectionPos.blockToSectionCoord(center.getZ());
++        final int minCx = centerCx - j;
++        final int minCz = centerCz - j;
++        // Preserve Vanilla's chunk unpack + onSectionLoad side effects across the search square before pruning outer rings.
++        this.ensureSquareUnpacked(minCx, centerCx + j, minCz, centerCz + j);
++        final int centerX = center.getX();
++        final int centerZ = center.getZ();
++        final long rSqLong = (long) radius * (long) radius;
++        final double rSq = (double) rSqLong;
++        final double[] topDist = new double[limit];
++        final long[] topOrder = new long[limit];
++        final PoiRecord[] topRecs = new PoiRecord[limit];
++        final int[] countBox = new int[1];
++        final long[] chunkBaseOrder = new long[1];
++        final int[] seqBox = new int[1];
++
++        java.util.function.Consumer<PoiRecord> consumer = (rec) -> {
++            BlockPos p = rec.getPos();
++            if (Math.abs(p.getX() - centerX) <= radius && Math.abs(p.getZ() - centerZ) <= radius) {
++                double d = p.distSqr(center);
++                if (d <= rSq) {
++                    long order = chunkBaseOrder[0] | (long) (seqBox[0]++);
++                    int count = countBox[0];
++                    if (count == limit) {
++                        double worstD = topDist[limit - 1];
++                        if (d > worstD || (d == worstD && order >= topOrder[limit - 1])) {
++                            return;
++                        }
++                    }
++                    int pos = count < limit ? count : limit - 1;
++                    while (pos > 0 && (d < topDist[pos - 1] || (d == topDist[pos - 1] && order < topOrder[pos - 1]))) {
++                        topDist[pos] = topDist[pos - 1];
++                        topOrder[pos] = topOrder[pos - 1];
++                        topRecs[pos] = topRecs[pos - 1];
++                        --pos;
++                    }
++                    topDist[pos] = d;
++                    topOrder[pos] = order;
++                    topRecs[pos] = rec;
++                    if (count < limit) {
++                        countBox[0] = count + 1;
++                    }
++                }
++            }
++        };
++
++        for (int ring = 0; ring <= j; ++ring) {
++            if (ring > 0 && countBox[0] == limit) {
++                long minRingEdge = (long) ((ring - 1) * 16 + 1);
++                if ((double) (minRingEdge * minRingEdge) > topDist[limit - 1]) {
++                    break;
++                }
++            }
++            if (ring == 0) {
++                chunkBaseOrder[0] = ((long) (centerCz - minCz) << 40) | ((long) (centerCx - minCx) << 20);
++                seqBox[0] = 0;
++                this.collectInChunk(predicate, centerCx, centerCz, occupancy, consumer);
++                continue;
++            }
++            int rxMin = centerCx - ring;
++            int rxMax = centerCx + ring;
++            int rzMin = centerCz - ring;
++            int rzMax = centerCz + ring;
++            // Top & bottom edges of the Chebyshev ring
++            for (int cx = rxMin; cx <= rxMax; ++cx) {
++                this.visitRingChunk(predicate, cx, rzMin, minCx, minCz, centerX, centerZ, rSqLong, limit, countBox, topDist, chunkBaseOrder, seqBox, occupancy, consumer);
++                this.visitRingChunk(predicate, cx, rzMax, minCx, minCz, centerX, centerZ, rSqLong, limit, countBox, topDist, chunkBaseOrder, seqBox, occupancy, consumer);
++            }
++            // Left & right edges (excluding corners already visited)
++            for (int cz = rzMin + 1; cz <= rzMax - 1; ++cz) {
++                this.visitRingChunk(predicate, rxMin, cz, minCx, minCz, centerX, centerZ, rSqLong, limit, countBox, topDist, chunkBaseOrder, seqBox, occupancy, consumer);
++                this.visitRingChunk(predicate, rxMax, cz, minCx, minCz, centerX, centerZ, rSqLong, limit, countBox, topDist, chunkBaseOrder, seqBox, occupancy, consumer);
++            }
++        }
++
++        int found = countBox[0];
++        if (found == 0) {
++            return java.util.List.of();
++        }
++        java.util.ArrayList<Pair<Holder<PoiType>, BlockPos>> out = new java.util.ArrayList<>(found);
++        for (int i = 0; i < found; ++i) {
++            out.add(Pair.of(topRecs[i].getPoiType(), topRecs[i].getPos()));
++        }
++        return out;
++    }
++
++    private void visitRingChunk(
++            Predicate<Holder<PoiType>> predicate, int cx, int cz, int minCx, int minCz,
++            int centerX, int centerZ, long rSqLong, int limit, int[] countBox, double[] topDist,
++            long[] chunkBaseOrder, int[] seqBox, PoiManager.Occupancy occupancy, java.util.function.Consumer<PoiRecord> consumer) {
++        long minD2 = minChunkDistSq2D(cx, cz, centerX, centerZ);
++        if (minD2 > rSqLong || (countBox[0] == limit && (double) minD2 > topDist[limit - 1])) {
++            return;
++        }
++        chunkBaseOrder[0] = ((long) (cz - minCz) << 40) | ((long) (cx - minCx) << 20);
++        seqBox[0] = 0;
++        this.collectInChunk(predicate, cx, cz, occupancy, consumer);
++    }
++
 +    private static long minChunkDistSq2D(int cx, int cz, int centerX, int centerZ) {
 +        int minX = cx << 4;
 +        int dx = centerX < minX ? minX - centerX : (centerX > minX + 15 ? centerX - (minX + 15) : 0);
@@ -250,35 +361,8 @@ index 74d6b93..3ddd988 100644
 -        return this.getInRange(predicate, center, radius, occupancy).map(PoiRecord::getPos).min(Comparator.comparingDouble((blockpos1) -> {
 -            return blockpos1.distSqr(center);
 -        }));
-+        final BlockPos[] best = new BlockPos[1];
-+        final double[] bestDist = new double[]{Double.POSITIVE_INFINITY};
-+        int j = Math.floorDiv(radius, 16) + 1;
-+        int centerCx = SectionPos.blockToSectionCoord(center.getX());
-+        int centerCz = SectionPos.blockToSectionCoord(center.getZ());
-+        int centerX = center.getX();
-+        int centerZ = center.getZ();
-+        long rSqLong = (long) radius * (long) radius;
-+        double rSq = (double) rSqLong;
-+        java.util.function.Consumer<PoiRecord> consumer = (rec) -> {
-+            BlockPos p = rec.getPos();
-+            if (Math.abs(p.getX() - centerX) <= radius && Math.abs(p.getZ() - centerZ) <= radius) {
-+                double d = p.distSqr(center);
-+                if (d <= rSq && d < bestDist[0]) {
-+                    bestDist[0] = d;
-+                    best[0] = p;
-+                }
-+            }
-+        };
-+        for (int cz = centerCz - j; cz <= centerCz + j; ++cz) {
-+            for (int cx = centerCx - j; cx <= centerCx + j; ++cx) {
-+                long minD2 = minChunkDistSq2D(cx, cz, centerX, centerZ);
-+                if (minD2 > rSqLong || (double) minD2 >= bestDist[0]) {
-+                    continue;
-+                }
-+                this.collectInChunk(predicate, cx, cz, occupancy, consumer);
-+            }
-+        }
-+        return Optional.ofNullable(best[0]);
++        java.util.List<Pair<Holder<PoiType>, BlockPos>> best = this.findClosestNWithType(predicate, center, radius, occupancy, 1);
++        return best.isEmpty() ? Optional.empty() : Optional.of(best.get(0).getSecond());
      }
  
      public Optional<Pair<Holder<PoiType>, BlockPos>> findClosestWithType(Predicate<Holder<PoiType>> predicate, BlockPos center, int radius, PoiManager.Occupancy occupancy) {
@@ -369,7 +453,7 @@ index 74d6b93..3ddd988 100644
      }
  
      public Optional<BlockPos> getRandom(Predicate<Holder<PoiType>> predicate, Predicate<BlockPos> filter, PoiManager.Occupancy occupancy, BlockPos center, int radius, RandomSource random) {
-@@ -182,9 +412,9 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+@@ -182,9 +496,9 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
  
      @VisibleForDebug
      public @Nullable DebugPoiInfo getDebugPoiInfo(BlockPos pos) {
@@ -381,7 +465,7 @@ index 74d6b93..3ddd988 100644
      }
  
      public int sectionsToVillage(SectionPos sectionPos) {
-@@ -192,14 +422,44 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+@@ -192,14 +506,44 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
          return this.distanceTracker.getLevel(sectionPos.asLong());
      }
  
@@ -431,7 +515,7 @@ index 74d6b93..3ddd988 100644
      }
  
      @Override
-@@ -253,17 +513,31 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
+@@ -253,17 +597,31 @@ public class PoiManager extends SectionStorage<PoiSection, PoiSection.Packed> {
      }
  
      public void ensureLoadedAndValid(LevelReader reader, BlockPos center, int radius) {

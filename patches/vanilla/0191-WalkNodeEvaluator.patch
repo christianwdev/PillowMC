@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
-index dff5816..4d99d2e 100644
+index dff5816..38d7268 100644
 --- a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
 +++ b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
 @@ -2,8 +2,7 @@ package net.minecraft.world.level.pathfinder;
@@ -217,13 +217,31 @@ index dff5816..4d99d2e 100644
          PathType pathtype = context.getPathTypeFromState(i, j, k);
  
          if (pathtype == PathType.OPEN && j >= context.level().getMinY() + 1) {
-@@ -516,8 +584,43 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -487,6 +555,11 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     public static PathType checkNeighbourBlocks(PathfindingContext context, int x, int y, int z, PathType blockPathType) {
++        // PillowMC: O(1) section-palette skip eliminates 24 neighbor lookups when surrounding section(s) contain no hazards
++        BlockGetter lvl = context.level();
++        if (context.getClass() == PathfindingContext.class && lvl.getClass() == PathNavigationRegion.class && ((PathNavigationRegion) lvl).is3x3x3HazardFree(x, y, z)) {
++            return blockPathType;
++        }
+         for (int l = -1; l <= 1; ++l) {
+             for (int i1 = -1; i1 <= 1; ++i1) {
+                 for (int j1 = -1; j1 <= 1; ++j1) {
+@@ -516,8 +589,49 @@ public class WalkNodeEvaluator extends NodeEvaluator {
          return blockPathType;
      }
  
 +    // PillowMC: single immutable epoch+table holder eliminates volatile reload race and 18 tag/fluid checks per block
 +    private record PathTypeTable(int epoch, PathType[] table) {}
 +    private static volatile @Nullable PathTypeTable SID_PATH_TYPE;
++
++    // PillowMC: palette predicate matching every PathType that can alter WalkNodeEvaluator.checkNeighbourBlocks()
++    public static final java.util.function.Predicate<BlockState> NEIGHBOR_HAZARD_PREDICATE = (state) -> {
++        PathType pt = getPathTypeFromBlockState(state);
++        return pt == PathType.DAMAGING || pt == PathType.FIRE || pt == PathType.LAVA || pt == PathType.WATER || pt == PathType.DAMAGE_CAUTIOUS;
++    };
 +
      protected static PathType getPathTypeFromState(BlockGetter level, BlockPos pos) {
 -        BlockState blockstate = level.getBlockState(pos);
@@ -262,7 +280,7 @@ index dff5816..4d99d2e 100644
          Block block = blockstate.getBlock();
  
          if (blockstate.isAir()) {
-@@ -533,7 +636,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -533,7 +647,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
                  } else if (!blockstate.is(Blocks.WITHER_ROSE) && !blockstate.is(BlockTags.SPELEOTHEMS)) {
                      FluidState fluidstate = blockstate.getFluidState();
  
@@ -271,7 +289,7 @@ index dff5816..4d99d2e 100644
                          return PathType.LAVA;
                      } else if (isBurningBlock(blockstate)) {
                          return PathType.FIRE;
-@@ -542,7 +645,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -542,7 +656,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
  
                          return (Boolean) blockstate.getValue(DoorBlock.OPEN) ? PathType.DOOR_OPEN : (doorblock.type().canOpenByHand() ? PathType.DOOR_WOOD_CLOSED : PathType.DOOR_IRON_CLOSED);
                      } else {
