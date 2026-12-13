@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
-index aa42acc6e..5c2cf01f7 100644
+index aa42acc6e..70479b1b2 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -42,6 +42,7 @@ import net.minecraft.world.level.block.LiquidBlock;
@@ -10,7 +10,7 @@ index aa42acc6e..5c2cf01f7 100644
  import net.minecraft.world.level.block.state.BlockState;
  import net.minecraft.world.level.chunk.status.ChunkStatus;
  import net.minecraft.world.level.gameevent.EuclideanGameEventListenerRegistry;
-@@ -90,7 +91,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -90,27 +91,32 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      public final ServerLevel level; // CraftBukkit - type
      private @Nullable Supplier<FullChunkStatus> fullStatus;
      private LevelChunk.@Nullable PostLoadProcessor postLoad;
@@ -19,7 +19,21 @@ index aa42acc6e..5c2cf01f7 100644
      private final LevelChunkTicks<Block> blockTicks;
      private final LevelChunkTicks<Fluid> fluidTicks;
      private LevelChunk.UnsavedListener unsavedListener;
-@@ -105,7 +106,8 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+ 
++    private static final Heightmap.Types[] FULL_HEIGHTMAPS = ChunkStatus.FULL.heightmapsAfter().toArray(new Heightmap.Types[0]);
++
+     public LevelChunk(Level level, ChunkPos pos) {
+         this(level, pos, UpgradeData.EMPTY, new LevelChunkTicks(), new LevelChunkTicks(), 0L, (LevelChunkSection[]) null, (LevelChunk.PostLoadProcessor) null, (BlendingData) null);
+     }
+ 
+     public LevelChunk(Level level, ChunkPos pos, UpgradeData upgradeData, LevelChunkTicks<Block> blockTicks, LevelChunkTicks<Fluid> fluidTicks, long inhabitedTime, LevelChunkSection @Nullable [] sections, LevelChunk.@Nullable PostLoadProcessor postLoad, @Nullable BlendingData blendingData) {
+-        super(pos, upgradeData, level, level.palettedContainerFactory(), inhabitedTime, sections, blendingData);
++        this(level, pos, upgradeData, blockTicks, fluidTicks, inhabitedTime, sections, postLoad, blendingData, false);
++    }
++
++    private LevelChunk(Level level, ChunkPos pos, UpgradeData upgradeData, LevelChunkTicks<Block> blockTicks, LevelChunkTicks<Fluid> fluidTicks, long inhabitedTime, LevelChunkSection @Nullable [] sections, LevelChunk.@Nullable PostLoadProcessor postLoad, @Nullable BlendingData blendingData, boolean fromProtoChunk) {
++        super(pos, upgradeData, level, level.palettedContainerFactory(), inhabitedTime, sections, blendingData, fromProtoChunk);
+         this.tickersInLevel = Maps.newHashMap();
          this.unsavedListener = (chunkpos1) -> {
          };
          this.level = (ServerLevel) level; // CraftBukkit - type
@@ -27,9 +41,42 @@ index aa42acc6e..5c2cf01f7 100644
 +        // PillowMC: allocate gameEventListenerRegistrySections lazily (most chunks have 0 sculk/allay/warden listeners).
 +        this.gameEventListenerRegistrySections = null;
  
-         for (Heightmap.Types heightmap_types : Heightmap.Types.values()) {
-             if (ChunkStatus.FULL.heightmapsAfter().contains(heightmap_types)) {
-@@ -196,14 +198,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+-        for (Heightmap.Types heightmap_types : Heightmap.Types.values()) {
+-            if (ChunkStatus.FULL.heightmapsAfter().contains(heightmap_types)) {
+-                this.heightmaps.put(heightmap_types, new Heightmap(this, heightmap_types));
+-            }
++        for (Heightmap.Types heightmap_types : FULL_HEIGHTMAPS) {
++            this.heightmaps.put(heightmap_types, new Heightmap(this, heightmap_types));
+         }
+ 
+         this.postLoad = postLoad;
+@@ -124,7 +130,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+     // CraftBukkit end
+ 
+     public LevelChunk(ServerLevel level, ProtoChunk protoChunk, LevelChunk.@Nullable PostLoadProcessor postLoad) {
+-        this(level, protoChunk.getPos(), protoChunk.getUpgradeData(), protoChunk.unpackBlockTicks(), protoChunk.unpackFluidTicks(), protoChunk.getInhabitedTime(), protoChunk.getSections(), postLoad, protoChunk.getBlendingData());
++        this(level, protoChunk.getPos(), protoChunk.getUpgradeData(), protoChunk.unpackBlockTicks(), protoChunk.unpackFluidTicks(), protoChunk.getInhabitedTime(), protoChunk.getSections(), postLoad, protoChunk.getBlendingData(), true);
++        // PillowMC: transfer skyLightSources & PDC immediately before setAllStarts()/markUnsaved() checks persistentDataContainer.dirty()
++        this.skyLightSources = protoChunk.skyLightSources;
++        this.persistentDataContainer = protoChunk.persistentDataContainer; // SPIGOT-6814: copy PDC to account for 1.17 to 1.18 chunk upgrading.
+         if (!Collections.disjoint(protoChunk.pendingBlockEntities.keySet(), protoChunk.blockEntities.keySet())) {
+             LevelChunk.LOGGER.error("Chunk at {} contains duplicated block entities", protoChunk.getPos());
+         }
+@@ -148,13 +157,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+             }
+         }
+ 
+-        this.skyLightSources = protoChunk.skyLightSources;
+         this.setLightCorrect(protoChunk.isLightCorrect());
+         this.markUnsaved();
+         this.needsDecoration = true; // CraftBukkit
+-        // CraftBukkit start
+-        this.persistentDataContainer = protoChunk.persistentDataContainer; // SPIGOT-6814: copy PDC to account for 1.17 to 1.18 chunk upgrading.
+-        // CraftBukkit end
+     }
+ 
+     public void setUnsavedListener(LevelChunk.UnsavedListener unsavedListener) {
+@@ -196,14 +201,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          Level level = this.level;
  
          if (level instanceof ServerLevel serverlevel) {
@@ -78,7 +125,7 @@ index aa42acc6e..5c2cf01f7 100644
      @Override
      public BlockState getBlockState(BlockPos pos) {
          int i = pos.getX();
-@@ -451,6 +484,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -451,6 +487,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          return this.loaded || this.level.isClientSide();
      }
  
@@ -97,7 +144,7 @@ index aa42acc6e..5c2cf01f7 100644
      private boolean isTicking(BlockPos pos) {
          if (!this.level.getWorldBorder().isWithinBounds(pos)) {
              return false;
-@@ -559,16 +604,29 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -559,16 +607,29 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
              if (gameeventlistener != null) {
                  int i = SectionPos.blockToSectionCoord(blockEntity.getBlockPos().getY());
@@ -130,7 +177,7 @@ index aa42acc6e..5c2cf01f7 100644
      }
  
      private void removeBlockEntityTicker(BlockPos pos) {
-@@ -964,13 +1022,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -964,13 +1025,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      private static class RebindableTickingBlockEntityWrapper implements TickingBlockEntity {
  
          private TickingBlockEntity ticker;
@@ -150,7 +197,7 @@ index aa42acc6e..5c2cf01f7 100644
          }
  
          @Override
-@@ -980,12 +1043,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -980,12 +1046,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
          @Override
          public boolean isRemoved() {

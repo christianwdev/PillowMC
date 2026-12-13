@@ -57,6 +57,7 @@ export function units(add) {
     ['MultiplayerScaling', /MULTIPLAYER_SCALING_OK [0-9a-f]{64}/],
     ['AiPathPhysics', /AI_PATH_PHYSICS_OK [0-9a-f]{64}/],
     ['RecipesHoppersTicks', /RECIPES_HOPPERS_TICKS_OK [0-9a-f]{64}/],
+    ['NetworkCraftBukkit', /NETWORK_CRAFTBUKKIT_OK [0-9a-f]{64}/],
   ]) {
     add('parity', name, async cwd => {
       const stock = await verify(join(cwd, 'stock'), name, pattern, [], [], [classes, classpath('stock')].join(delimiter));

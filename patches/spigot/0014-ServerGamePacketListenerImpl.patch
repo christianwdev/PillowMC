@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/src/main/java/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-index 112801434..794d6affe 100644
+index 112801434..d164a2183 100644
 --- a/src/main/java/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 +++ b/src/main/java/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 @@ -658,8 +658,7 @@ public class ServerGamePacketListenerImpl extends ServerCommonPacketListenerImpl
@@ -119,7 +119,62 @@ index 112801434..794d6affe 100644
                      }
                  }
                  // CraftBukkit end
-@@ -1548,11 +1579,7 @@ public class ServerGamePacketListenerImpl extends ServerCommonPacketListenerImpl
+@@ -730,9 +761,51 @@ public class ServerGamePacketListenerImpl extends ServerCommonPacketListenerImpl
+     }
+ 
+     private boolean noBlocksAround(Entity entity) {
+-        AABB aabb = entity.getBoundingBox().inflate(0.0625D).expandTowards(0.0D, -0.55D, 0.0D);
+-
+-        return entity.level().findBlocksIn(aabb).filterState(BlockBehaviour.BlockStateBase::isAir).allMatched();
++        // PillowMC: zero-allocation section-based air scan matching AABB.inflate(0.0625).expandTowards(0, -0.55, 0) + findBlocksIn
++        AABB bb = entity.getBoundingBox();
++        int minX = Mth.floor(bb.minX - 0.0625D);
++        int minY = Mth.floor((bb.minY - 0.0625D) - 0.55D);
++        int minZ = Mth.floor(bb.minZ - 0.0625D);
++        int maxX = Mth.floor(bb.maxX + 0.0625D);
++        int maxY = Mth.floor(bb.maxY + 0.0625D);
++        int maxZ = Mth.floor(bb.maxZ + 0.0625D);
++        Level level = entity.level();
++        int minSecY = Math.max(level.getMinSectionY(), minY >> 4);
++        int maxSecY = Math.min(level.getMaxSectionY(), maxY >> 4);
++        if (minSecY > maxSecY) {
++            return true;
++        }
++        int minSecX = minX >> 4;
++        int maxSecX = maxX >> 4;
++        int minSecZ = minZ >> 4;
++        int maxSecZ = maxZ >> 4;
++        for (int cx = minSecX; cx <= maxSecX; ++cx) {
++            int bx0 = Math.max(cx << 4, minX) & 15;
++            int bx1 = Math.min((cx << 4) | 15, maxX) & 15;
++            for (int cz = minSecZ; cz <= maxSecZ; ++cz) {
++                net.minecraft.world.level.chunk.ChunkAccess chunk = level.getChunk(cx, cz);
++                int bz0 = Math.max(cz << 4, minZ) & 15;
++                int bz1 = Math.min((cz << 4) | 15, maxZ) & 15;
++                for (int sy = minSecY; sy <= maxSecY; ++sy) {
++                    net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(sy));
++                    if (section.hasOnlyAir()) {
++                        continue;
++                    }
++                    int by0 = Math.max(sy << 4, minY) & 15;
++                    int by1 = Math.min((sy << 4) | 15, maxY) & 15;
++                    for (int y = by0; y <= by1; ++y) {
++                        for (int z = bz0; z <= bz1; ++z) {
++                            for (int x = bx0; x <= bx1; ++x) {
++                                if (!section.getBlockState(x, y, z).isAir()) {
++                                    return false;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        return true;
+     }
+ 
+     @Override
+@@ -1548,11 +1621,7 @@ public class ServerGamePacketListenerImpl extends ServerCommonPacketListenerImpl
                  }
  
                  if (this.player.noPhysics || this.player.isSleeping() || (!flag5 || !serverlevel.noCollision(this.player, aabb)) && !this.isEntityCollidingWithAnythingNew(serverlevel, this.player, aabb, d3, d4, d5)) {
@@ -132,7 +187,7 @@ index 112801434..794d6affe 100644
                      if (!this.hasMoved) {
                          this.lastPosX = prevX;
                          this.lastPosY = prevY;
-@@ -1561,56 +1588,78 @@ public class ServerGamePacketListenerImpl extends ServerCommonPacketListenerImpl
+@@ -1561,56 +1630,78 @@ public class ServerGamePacketListenerImpl extends ServerCommonPacketListenerImpl
                          this.lastPitch = prevPitch;
                          this.hasMoved = true;
                      }
