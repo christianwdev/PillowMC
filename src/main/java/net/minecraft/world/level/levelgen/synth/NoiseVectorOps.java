@@ -7,6 +7,10 @@ package net.minecraft.world.level.levelgen.synth;
 public final class NoiseVectorOps {
 
     public interface Kernel {
+        default int vectorLanes() {
+            return 1;
+        }
+
         void trilinearLerpAdd(
                 float[] raw, int colBase, int sizeY,
                 float[] av0, float[] av1, float[] av2, float[] av3,
@@ -21,6 +25,9 @@ public final class NoiseVectorOps {
     private static final Kernel KERNEL = initKernel();
     // Historical name retained for callers. The JVM selects the actual SIMD width.
     public static final boolean AVX2_ACTIVE = !(KERNEL instanceof ScalarKernel);
+    public static final int VECTOR_LANES = KERNEL.vectorLanes();
+    public static final boolean WIDE_SIMD = AVX2_ACTIVE && VECTOR_LANES >= 8;
+    public static final int MIN_RUN = (AVX2_ACTIVE && VECTOR_LANES <= 4) ? 4 : 8;
 
     private static Kernel initKernel() {
         try {
@@ -59,14 +66,14 @@ public final class NoiseVectorOps {
             for (int i = 0; i < sizeY; ++i) {
                 float ys = ySmooth[i];
                 float a0 = av0[i];
-                float a2 = av2[i];
-                float a4 = av4[i];
-                float a6 = av6[i];
                 float x0 = a0 + fx * (av1[i] - a0);
+                float a2 = av2[i];
                 float x1 = a2 + fx * (av3[i] - a2);
-                float x2 = a4 + fx * (av5[i] - a4);
-                float x3 = a6 + fx * (av7[i] - a6);
                 float y0 = x0 + ys * (x1 - x0);
+                float a4 = av4[i];
+                float x2 = a4 + fx * (av5[i] - a4);
+                float a6 = av6[i];
+                float x3 = a6 + fx * (av7[i] - a6);
                 float y1 = x2 + ys * (x3 - x2);
                 raw[colBase + i] += amplitude * (y0 + fz * (y1 - y0));
             }

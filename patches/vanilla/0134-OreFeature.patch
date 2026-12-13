@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index 9724af5..9bfe54f 100644
+index 9724af5..53f4cfa 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -1,17 +1,15 @@
@@ -222,7 +222,7 @@ index 9724af5..9bfe54f 100644
                              }
                          }
                      }
-@@ -108,67 +227,305 @@ public class OreFeature extends AbstractOreFeature {
+@@ -108,67 +227,336 @@ public class OreFeature extends AbstractOreFeature {
          }
  
          try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
@@ -474,12 +474,18 @@ index 9724af5..9bfe54f 100644
 +                        if (word == lastWord) fresh &= lastMask;
 +                        if (fresh == 0L) continue;
 +                        int baseZ = zStart + (word << 6);
++                        long newlyVisited = 0L;
 +                        for (; fresh != 0L; fresh &= fresh - 1) {
++                            long bit = Long.lowestOneBit(fresh);
 +                            int z = baseZ + Long.numberOfTrailingZeros(fresh);
 +                            if (!(xySq + zSquared[z - zOrigin] < 1.0D)) continue;
-+                            visitedBits[row + word] |= Long.lowestOneBit(fresh);
-+                            pos.set(x, y, z);
-+                            if (!hasRegionBounds && !level.ensureCanWrite(pos)) continue;
++                            newlyVisited |= bit;
++                            boolean posReady = false;
++                            if (!hasRegionBounds) {
++                                pos.set(x, y, z);
++                                posReady = true;
++                                if (!level.ensureCanWrite(pos)) continue;
++                            }
 +                            int secZ = z >> 4;
 +                            LevelChunkSection section;
 +                            short[] flat;
@@ -488,6 +494,10 @@ index 9724af5..9bfe54f 100644
 +                                section = cachedSec;
 +                                flat = cachedFlat;
 +                            } else {
++                                if (!posReady) {
++                                    pos.set(x, y, z);
++                                    posReady = true;
++                                }
 +                                section = access.getSection(pos);
 +                                cachedSecX = secX;
 +                                cachedSecY = secY;
@@ -505,10 +515,9 @@ index 9724af5..9bfe54f 100644
 +                            int lz = z & 15;
 +                            int index = lyShift | (lz << 4) | lx;
 +                            int sid;
-+                            BlockState state;
++                            BlockState state = null;
 +                            if (flat != null) {
 +                                sid = flat[index] & 0xFFFF;
-+                                state = byId[sid];
 +                            } else {
 +                                state = section.getBlockState(lx, ly, lz);
 +                                sid = state.pillowStateId;
@@ -525,44 +534,46 @@ index 9724af5..9bfe54f 100644
 +                                    if ((entry >>> 8) == key + 1) {
 +                                        match = (entry & 255) - 1;
 +                                    } else {
++                                        if (state == null) state = byId[sid];
++                                        if (!posReady) { pos.set(x, y, z); posReady = true; }
 +                                        match = matchTarget(state, pos, random);
 +                                        if (match < 255) matches[slot] = ((key + 1) << 8) | (match + 1);
-                                     }
++                                    }
 +                                    lastKey = key;
 +                                    lastMatch = match;
-                                 }
-+                            } else {
-+                                match = matchTarget(state, pos, random);
-                             }
-+                            if (match < 0) continue;
-+                            if (discardChanceOnAirExposure > 0.0F &&
-+                                    !checkAirExposureFast(access, section, lx, ly, lz, random, pos, scratch.neighborPos)) {
-+                                // Rejection of one matching rule does not reject subsequent targets.
-+                                while (++match < targetStates.size()) {
-+                                    if (canPlaceOreFast(state, access, section, lx, ly, lz, random,
-+                                            targetStates.get(match), pos, scratch.neighborPos)) break;
 +                                }
-+                                if (match == targetStates.size()) continue;
++                            } else {
++                                if (state == null) state = byId[sid];
++                                if (!posReady) { pos.set(x, y, z); posReady = true; }
++                                match = matchTarget(state, pos, random);
++                            }
++                            if (match < 0) continue;
++                            if (discardChanceOnAirExposure > 0.0F) {
++                                if (!posReady) { pos.set(x, y, z); posReady = true; }
++                                if (state == null) state = byId[sid];
++                                match = resolveAirExposureMatch(match, state, access, section, lx, ly, lz, random, pos, scratch.neighborPos);
++                                if (match < 0) continue;
 +                            }
 +                            short replacement = replSids[match];
 +                            if (flat != null && replacement >= 0 && solid[sid]) {
 +                                if (match < 32) {
-+                                    int bit = 1 << match;
-+                                    if ((cachedIncludedMask & bit) == 0) {
++                                    int mbit = 1 << match;
++                                    if ((cachedIncludedMask & mbit) == 0) {
 +                                        section.includeFlatPaletteId(replacement, flat);
-+                                        cachedIncludedMask |= bit;
-+                                    }
++                                        cachedIncludedMask |= mbit;
+                                     }
 +                                    flat[index] = replacement;
 +                                } else {
 +                                    section.setFlatId(flat, index, replacement);
-+                                }
+                                 }
 +                            } else {
-+                                section.setBlockState(lx, ly, lz, replStates[match], false);
-+                                // Non-flat setBlockState could pack or leave flat mode; refresh cache if flat changed.
-+                                cachedFlat = section.getFlatIdsOrNull();
++                                cachedFlat = placeOreFallback(section, lx, ly, lz, replStates[match]);
 +                                cachedIncludedMask = 0;
-+                            }
+                             }
 +                            ++placed;
++                        }
++                        if (newlyVisited != 0L) {
++                            visitedBits[row + word] |= newlyVisited;
                          }
                      }
                  }
@@ -572,6 +583,26 @@ index 9724af5..9bfe54f 100644
 +    }
  
 -        return j1 > 0;
++    private int resolveAirExposureMatch(int match, BlockState state, BulkSectionAccess access, LevelChunkSection section,
++            int lx, int ly, int lz, RandomSource random, BlockPos.MutableBlockPos pos, BlockPos.MutableBlockPos neighborPos) {
++        if (checkAirExposureFast(access, section, lx, ly, lz, random, pos, neighborPos)) {
++            return match;
++        }
++        // Rejection of one matching rule does not reject subsequent targets.
++        while (++match < targetStates.size()) {
++            if (canPlaceOreFast(state, access, section, lx, ly, lz, random,
++                    targetStates.get(match), pos, neighborPos)) {
++                return match;
++            }
++        }
++        return -1;
++    }
++
++    private static short @org.jspecify.annotations.Nullable [] placeOreFallback(LevelChunkSection section, int lx, int ly, int lz, BlockState state) {
++        section.setBlockState(lx, ly, lz, state, false);
++        return section.getFlatIdsOrNull();
++    }
++
 +    private int matchTarget(BlockState state, BlockPos pos, RandomSource random) {
 +        for (int t = 0; t < targetStates.size(); ++t) {
 +            if (targetStates.get(t).target().test(state, pos, random)) {

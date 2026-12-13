@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java b/src/main/java/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java
-index b7baea9..388e6cd 100644
+index b7baea9..46e6807 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/rule/ConditionRule.java
-@@ -20,10 +20,142 @@ public record ConditionRule(MaterialCondition ifTrue, MaterialRule thenRun) impl
+@@ -20,10 +20,156 @@ public record ConditionRule(MaterialCondition ifTrue, MaterialRule thenRun) impl
      @Override
      public RuleEvaluator compile(MaterialRuleContext context) {
          ConditionEvaluator conditionevaluator = this.ifTrue.compile(context);
@@ -33,6 +33,7 @@ index b7baea9..388e6cd 100644
 +        private final int maxY;
 +        private final net.minecraft.world.level.levelgen.PositionalRandomFactory randomFactory;
 +        private final net.minecraft.world.level.block.state.BlockState state;
++        private final double @org.jspecify.annotations.Nullable [] probs;
 +
 +        GradientBlockEvaluator(int trueY, int falseY, net.minecraft.world.level.levelgen.PositionalRandomFactory randomFactory, net.minecraft.world.level.block.state.BlockState state) {
 +            this.trueY = trueY;
@@ -40,6 +41,16 @@ index b7baea9..388e6cd 100644
 +            this.maxY = Math.max(trueY, falseY - 1);
 +            this.randomFactory = randomFactory;
 +            this.state = state;
++            int span = falseY - trueY;
++            if (span > 1 && span <= 64) {
++                double[] table = new double[span];
++                for (int i = 1; i < span; ++i) {
++                    table[i] = net.minecraft.util.Mth.map((double) (trueY + i), (double) trueY, (double) falseY, 1.0D, 0.0D);
++                }
++                this.probs = table;
++            } else {
++                this.probs = null;
++            }
 +        }
 +
 +        @Override
@@ -50,7 +61,10 @@ index b7baea9..388e6cd 100644
 +            if (blockY >= this.falseY) {
 +                return null;
 +            }
-+            double d0 = net.minecraft.util.Mth.map((double) blockY, (double) this.trueY, (double) this.falseY, 1.0D, 0.0D);
++            double[] table = this.probs;
++            double d0 = table != null
++                    ? table[blockY - this.trueY]
++                    : net.minecraft.util.Mth.map((double) blockY, (double) this.trueY, (double) this.falseY, 1.0D, 0.0D);
 +            return (double) this.randomFactory.nextFloatAt(blockX, blockY, blockZ) < d0 ? this.state : null;
 +        }
 +

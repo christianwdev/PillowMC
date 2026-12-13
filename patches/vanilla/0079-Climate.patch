@@ -1,14 +1,16 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index cf4ff2c..7771a2b 100644
+index cf4ff2c..6ca1265 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
-@@ -53,11 +53,382 @@ public class Climate {
+@@ -53,11 +53,618 @@ public class Climate {
      protected static final class RTree<T> {
  
          private static final int CHILDREN_PER_NODE = 19;
 +        private static final class SearchState {
 +            int lastLeaf = -1;
 +            long bestDist;
++            int bestNode;
++            boolean tied;
 +            final int[] stackStart = new int[64];
 +            final int[] stackEnd = new int[64];
 +        }
@@ -25,7 +27,7 @@ index cf4ff2c..7771a2b 100644
 +        private final Object[] flatLeaves;
 +        private final long globalMinDepth;
 +        private final long globalMaxDepth;
-+        private record DepthGroups(int first, int second, int[] exceptions) {}
++        private record DepthGroups(int first, int second, int[] exceptions, int[] excLo, int[] excHi) {}
 +        private final @Nullable DepthGroups depthGroups;
 +        private final ThreadLocal<int[]> flatLastLeaf = ThreadLocal.withInitial(() -> new int[]{-1});
  
@@ -59,6 +61,7 @@ index cf4ff2c..7771a2b 100644
 +            long minD4 = Long.MAX_VALUE;
 +            long maxD4 = Long.MIN_VALUE;
 +            boolean fitsInt = true;
++            boolean safePrepared = true;
 +            for (int idx = 0; idx < nodeCount; ++idx) {
 +                Climate.RTree.Node<T> n = queue.get(idx);
 +                int base = idx * 12;
@@ -71,6 +74,12 @@ index cf4ff2c..7771a2b 100644
 +                    if (lo < -1_000_000_000L || hi > 1_000_000_000L) {
 +                        fitsInt = false;
 +                    }
++                    if (lo < -PREPARED_SAFE_BOUND || hi > PREPARED_SAFE_BOUND) {
++                        safePrepared = false;
++                    }
++                }
++                if (ps[6].min() < -PREPARED_SAFE_BOUND || ps[6].max() > PREPARED_SAFE_BOUND) {
++                    safePrepared = false;
 +                }
 +                long offD = ps[6].distance(0L);
 +                this.flatOffsetSq[idx] = offD * offD;
@@ -113,8 +122,14 @@ index cf4ff2c..7771a2b 100644
 +            }
 +            this.globalMinDepth = minD4;
 +            this.globalMaxDepth = maxD4;
-+            this.depthGroups = findDepthGroups();
++            this.depthGroups = safePrepared ? findDepthGroups() : null;
 +        }
++
++        // Provable zero-overflow bound for prepared 5D+depth search:
++        // every tree bound (dims 0..6) and target coordinate (dims 0..5) in [-5e8, +5e8] guarantees
++        // each 1D distance <= 1e9 (fits signed int, d^2 <= 1e18), offset <= 5e8 (offSq <= 2.5e17),
++        // and total 7D sum <= 6.25e18 < Long.MAX_VALUE (9.22e18).
++        private static final long PREPARED_SAFE_BOUND = 500_000_000L;
 +
 +        // Most Overworld entries use two point depths. Discover these from
 +        // the loaded tree and fall back for more complicated custom biome sets.
@@ -140,7 +155,228 @@ index cf4ff2c..7771a2b 100644
 +                if (count == leaves.length) return null;
 +                leaves[count++] = node;
 +            }
-+            return new DepthGroups(depths[0], depths[1], Arrays.copyOf(leaves, count));
++            int[] exc = Arrays.copyOf(leaves, count);
++            int[] excLo = new int[count];
++            int[] excHi = new int[count];
++            for (int e = 0; e < count; ++e) {
++                int b = exc[e] * 12;
++                excLo[e] = this.flatBoundsInt[b];
++                excHi[e] = this.flatBoundsInt[b + 1];
++            }
++            return new DepthGroups(depths[0], depths[1], exc, excLo, excHi);
++        }
++
++        public boolean hasColumnDepthGroups() {
++            return this.depthGroups != null && this.flatBoundsInt != null;
++        }
++
++        public int depthGroupExceptionCount() {
++            return this.depthGroups != null ? this.depthGroups.exceptions.length : 0;
++        }
++
++        public void prepareColumn5D(
++                int col, long t0, long t1, long t2, long t3, long t5,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] prevGroupHints) {
++            DepthGroups groups = this.depthGroups;
++            final int[] bi = this.flatBoundsInt;
++            if (groups == null || bi == null
++                    || t0 < -PREPARED_SAFE_BOUND || t0 > PREPARED_SAFE_BOUND
++                    || t1 < -PREPARED_SAFE_BOUND || t1 > PREPARED_SAFE_BOUND
++                    || t2 < -PREPARED_SAFE_BOUND || t2 > PREPARED_SAFE_BOUND
++                    || t3 < -PREPARED_SAFE_BOUND || t3 > PREPARED_SAFE_BOUND
++                    || t5 < -PREPARED_SAFE_BOUND || t5 > PREPARED_SAFE_BOUND) {
++                g0Node[col] = -2;
++                return;
++            }
++            final int i0 = (int) t0, i1 = (int) t1, i2 = (int) t2, i3 = (int) t3, i5 = (int) t5;
++            SearchState st = SEARCH_STATE.get();
++
++            this.searchGroup5D(groups.first, i0, i1, i2, i3, i5, prevGroupHints[0], st);
++            g0Node[col] = st.bestNode;
++            g0D5[col] = st.bestDist;
++            g0Tied[col] = st.tied;
++            if (st.bestNode >= 0) prevGroupHints[0] = st.bestNode;
++
++            this.searchGroup5D(groups.second, i0, i1, i2, i3, i5, prevGroupHints[1], st);
++            g1Node[col] = st.bestNode;
++            g1D5[col] = st.bestDist;
++            g1Tied[col] = st.tied;
++            if (st.bestNode >= 0) prevGroupHints[1] = st.bestNode;
++
++            final int[] exc = groups.exceptions;
++            final int excLen = exc.length;
++            final int excBase = col * excLen;
++            final long[] offSq = this.flatOffsetSq;
++            for (int e = 0; e < excLen; ++e) {
++                excD5[excBase + e] = nodeDist5DInt(bi, offSq, exc[e], i0, i1, i2, i3, i5);
++            }
++        }
++
++        @SuppressWarnings("unchecked")
++        public @Nullable T lookupPreparedColumn(
++                int col, long t4,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] sharedHint) {
++            final int n0 = g0Node[col];
++            final int n1 = g1Node[col];
++            if (n0 < 0 || n1 < 0 || t4 < -PREPARED_SAFE_BOUND || t4 > PREPARED_SAFE_BOUND) {
++                return null;
++            }
++            final DepthGroups groups = this.depthGroups;
++            final long dd0 = t4 - groups.first;
++            final long d0 = g0D5[col] + dd0 * dd0;
++            final long dd1 = t4 - groups.second;
++            final long d1 = g1D5[col] + dd1 * dd1;
++
++            long bestD;
++            int bestNode;
++            boolean bestTied;
++            if (d0 < d1) {
++                bestD = d0;
++                bestNode = n0;
++                bestTied = g0Tied[col];
++            } else if (d1 < d0) {
++                bestD = d1;
++                bestNode = n1;
++                bestTied = g1Tied[col];
++            } else {
++                bestD = d0;
++                bestNode = n0;
++                bestTied = true;
++            }
++
++            final int[] exc = groups.exceptions;
++            final int excLen = exc.length;
++            if (excLen > 0) {
++                final int[] excLo = groups.excLo;
++                final int[] excHi = groups.excHi;
++                final int excBase = col * excLen;
++                for (int e = 0; e < excLen; ++e) {
++                    long dd = Math.max(Math.max(t4 - excHi[e], excLo[e] - t4), 0L);
++                    long de = excD5[excBase + e] + dd * dd;
++                    if (de < bestD) {
++                        bestD = de;
++                        bestNode = exc[e];
++                        bestTied = false;
++                    } else if (de == bestD) {
++                        bestTied = true;
++                    }
++                }
++            }
++            if (bestTied) {
++                return null;
++            }
++            sharedHint[0] = bestNode;
++            return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
++        }
++
++        private static long nodeDist5DInt(int[] bounds, long[] offsetSq, int idx, int i0, int i1, int i2, int i3, int i5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(i0 - bounds[b + 3], bounds[b + 2] - i0), 0); sum += d * d;
++            d = Math.max(Math.max(i1 - bounds[b + 5], bounds[b + 4] - i1), 0); sum += d * d;
++            d = Math.max(Math.max(i2 - bounds[b + 7], bounds[b + 6] - i2), 0); sum += d * d;
++            d = Math.max(Math.max(i3 - bounds[b + 9], bounds[b + 8] - i3), 0); sum += d * d;
++            d = Math.max(Math.max(i5 - bounds[b + 11], bounds[b + 10] - i5), 0); sum += d * d;
++            return sum;
++        }
++
++        private void searchGroup5D(int targetDepth, int i0, int i1, int i2, int i3, int i5, int hintNode, SearchState st) {
++            final int[] bounds = this.flatBoundsInt;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            final int[] childEnd = this.flatChildEnd;
++
++            int bestNode = -1;
++            long bestDist = Long.MAX_VALUE;
++            boolean tied = false;
++            if (hintNode >= 0 && childStart[hintNode] < 0) {
++                int hb = hintNode * 12;
++                if (bounds[hb] == targetDepth && bounds[hb + 1] == targetDepth) {
++                    bestNode = hintNode;
++                    bestDist = nodeDist5DInt(bounds, offSq, hintNode, i0, i1, i2, i3, i5);
++                }
++            }
++
++            int start = childStart[0];
++            if (start < 0) {
++                if (bounds[0] == targetDepth && bounds[1] == targetDepth) {
++                    st.bestNode = 0;
++                    st.bestDist = nodeDist5DInt(bounds, offSq, 0, i0, i1, i2, i3, i5);
++                    st.tied = false;
++                } else {
++                    st.bestNode = -1;
++                    st.bestDist = Long.MAX_VALUE;
++                    st.tied = true;
++                }
++                return;
++            }
++
++            final int[] stackStart = st.stackStart;
++            final int[] stackEnd = st.stackEnd;
++            int sp = 0;
++            int cur = start;
++            int end = childEnd[0];
++
++            while (true) {
++                while (cur < end) {
++                    int c = cur++;
++                    int b = c * 12;
++                    if (targetDepth < bounds[b] || targetDepth > bounds[b + 1]) continue;
++                    int cs = childStart[c];
++                    if (cs < 0) {
++                        if (bounds[b] != targetDepth || bounds[b + 1] != targetDepth || c == bestNode) continue;
++                    }
++                    long sum = offSq[c];
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    int d = Math.max(Math.max(i0 - bounds[b + 3], bounds[b + 2] - i0), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i1 - bounds[b + 5], bounds[b + 4] - i1), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i2 - bounds[b + 7], bounds[b + 6] - i2), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i3 - bounds[b + 9], bounds[b + 8] - i3), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++                    d = Math.max(Math.max(i5 - bounds[b + 11], bounds[b + 10] - i5), 0);
++                    sum += (long) d * d;
++                    if (tied ? sum >= bestDist : sum > bestDist) continue;
++
++                    if (cs < 0) {
++                        if (sum < bestDist) {
++                            bestDist = sum;
++                            bestNode = c;
++                            tied = false;
++                        } else {
++                            tied = true;
++                        }
++                    } else {
++                        if (cur < end) {
++                            stackStart[sp] = cur;
++                            stackEnd[sp] = end;
++                            ++sp;
++                        }
++                        cur = cs;
++                        end = childEnd[c];
++                    }
++                }
++                if (sp == 0) {
++                    break;
++                }
++                --sp;
++                cur = stackStart[sp];
++                end = stackEnd[sp];
++            }
++            st.bestNode = bestNode;
++            st.bestDist = bestDist;
++            st.tied = tied;
 +        }
 +
 +        public long getGlobalMinDepth() {
@@ -386,7 +622,7 @@ index cf4ff2c..7771a2b 100644
          }
  
          public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
-@@ -185,7 +556,7 @@ public class Climate {
+@@ -185,7 +792,7 @@ public class Climate {
                  List<Climate.Parameter> list1 = Lists.newArrayList();
  
                  for (int j = 0; j < 7; ++j) {
@@ -395,7 +631,7 @@ index cf4ff2c..7771a2b 100644
                  }
  
                  for (Climate.RTree.Node<T> climate_rtree_node : children) {
-@@ -290,7 +661,7 @@ public class Climate {
+@@ -290,7 +897,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -404,7 +640,7 @@ index cf4ff2c..7771a2b 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -338,7 +709,31 @@ public class Climate {
+@@ -338,7 +945,55 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {
@@ -430,6 +666,30 @@ index cf4ff2c..7771a2b 100644
 +
 +        public boolean isLeafAtGlobalMinDepth(int nodeIdx) {
 +            return this.index.isLeafAtGlobalMinDepth(nodeIdx);
++        }
++
++        public boolean hasColumnDepthGroups() {
++            return this.index.hasColumnDepthGroups();
++        }
++
++        public int depthGroupExceptionCount() {
++            return this.index.depthGroupExceptionCount();
++        }
++
++        public void prepareColumn5D(
++                int col, long t0, long t1, long t2, long t3, long t5,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] prevGroupHints) {
++            this.index.prepareColumn5D(col, t0, t1, t2, t3, t5, g0Node, g0D5, g0Tied, g1Node, g1D5, g1Tied, excD5, prevGroupHints);
++        }
++
++        public @Nullable T lookupPreparedColumn(
++                int col, long t4,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied,
++                long[] excD5, int[] sharedHint) {
++            return this.index.lookupPreparedColumn(col, t4, g0Node, g0D5, g0Tied, g1Node, g1D5, g1Tied, excD5, sharedHint);
 +        }
 +
 +        public boolean isLeafAtGlobalMaxDepth(int nodeIdx) {

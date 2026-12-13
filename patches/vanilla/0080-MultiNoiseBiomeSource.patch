@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
-index f59a1cd..496ee86 100644
+index f59a1cd..a0ba54a 100644
 --- a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
 +++ b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
 @@ -26,6 +26,7 @@ public class MultiNoiseBiomeSource extends BiomeSource {
@@ -32,7 +32,7 @@ index f59a1cd..496ee86 100644
      }
  
      @Override
-@@ -65,31 +71,401 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+@@ -65,31 +71,446 @@ public class MultiNoiseBiomeSource extends BiomeSource {
  
      @Override
      public BiomeResolver createResolver(Climate.Sampler sampler) {
@@ -67,10 +67,18 @@ index f59a1cd..496ee86 100644
 +        @SuppressWarnings("unchecked")
 +        Holder<Biome>[] lockMaxB = new Holder[16];
 +        int[] lockMaxNode = new int[16];
++        int[] g0Node = new int[16];
++        long[] g0D5 = new long[16];
++        boolean[] g0Tied = new boolean[16];
++        int[] g1Node = new int[16];
++        long[] g1D5 = new long[16];
++        boolean[] g1Tied = new boolean[16];
++        long[] excD5 = new long[128];
++        final int[] prevGroupHints = new int[]{-1, -1};
 +        final int[] sharedHint = new int[]{-1};
 +
 +        @SuppressWarnings("unchecked")
-+        void ensure(int colCount) {
++        void ensure(int colCount, int excLen) {
 +            if (this.t0.length < colCount) {
 +                this.t0 = new long[colCount];
 +                this.t1 = new long[colCount];
@@ -83,9 +91,22 @@ index f59a1cd..496ee86 100644
 +                this.lockMaxD = new long[colCount];
 +                this.lockMaxB = new Holder[colCount];
 +                this.lockMaxNode = new int[colCount];
++                this.g0Node = new int[colCount];
++                this.g0D5 = new long[colCount];
++                this.g0Tied = new boolean[colCount];
++                this.g1Node = new int[colCount];
++                this.g1D5 = new long[colCount];
++                this.g1Tied = new boolean[colCount];
++            }
++            int neededExc = colCount * excLen;
++            if (this.excD5.length < neededExc) {
++                this.excD5 = new long[neededExc];
 +            }
 +            java.util.Arrays.fill(this.lockMinB, 0, colCount, null);
 +            java.util.Arrays.fill(this.lockMaxB, 0, colCount, null);
++            java.util.Arrays.fill(this.g0Node, 0, colCount, -1);
++            this.prevGroupHints[0] = -1;
++            this.prevGroupHints[1] = -1;
 +            this.sharedHint[0] = -1;
 +        }
 +
@@ -150,7 +171,9 @@ index f59a1cd..496ee86 100644
 +            } else {
 +                sc = new ColumnScratch();
 +            }
-+            sc.ensure(colCount);
++            final boolean useDepthGroups = !depth2D && params.hasColumnDepthGroups();
++            final int excLen = useDepthGroups ? params.depthGroupExceptionCount() : 0;
++            sc.ensure(colCount, excLen);
 +            final long[] t0Arr = sc.t0;
 +            final long[] t1Arr = sc.t1;
 +            final long[] t2Arr = sc.t2;
@@ -174,6 +197,14 @@ index f59a1cd..496ee86 100644
 +            final long[] colLockMaxD = sc.lockMaxD;
 +            final Holder<Biome>[] colLockMaxB = sc.lockMaxB;
 +            final int[] colLockMaxNode = sc.lockMaxNode;
++            final int[] g0Node = sc.g0Node;
++            final long[] g0D5 = sc.g0D5;
++            final boolean[] g0Tied = sc.g0Tied;
++            final int[] g1Node = sc.g1Node;
++            final long[] g1D5 = sc.g1D5;
++            final boolean[] g1Tied = sc.g1Tied;
++            final long[] excD5 = sc.excD5;
++            final int[] prevGroupHints = sc.prevGroupHints;
 +            final int[] sharedHint = sc.sharedHint;
 +
 +            return new BiomeSource.ScopedBiomeResolver() {
@@ -181,24 +212,38 @@ index f59a1cd..496ee86 100644
 +                public Holder<Biome> getNoiseBiome(int k1, int l1, int i2) {
 +                    int col = (k1 - minQuartX) + (i2 - minQuartZ) * quartSizeX;
 +                    long t4 = Climate.quantizeCoord(depth2D ? b4[col] : b4[(l1 - minQuartY) + col * quartSizeY]);
-+                    Holder<Biome> lb = colLockMinB[col];
-+                    if (lb != null && sharedHint[0] == colLockMinNode[col] && t4 <= colLockMinD[col]) {
-+                        return lb;
-+                    }
-+                    Holder<Biome> hb = colLockMaxB[col];
-+                    if (hb != null && sharedHint[0] == colLockMaxNode[col] && t4 >= colLockMaxD[col]) {
-+                        return hb;
++                    if (useDepthGroups) {
++                        if (g0Node[col] == -1) {
++                            params.prepareColumn5D(col, t0Arr[col], t1Arr[col], t2Arr[col], t3Arr[col], t5Arr[col],
++                                    g0Node, g0D5, g0Tied, g1Node, g1D5, g1Tied, excD5, prevGroupHints);
++                        }
++                        Holder<Biome> fast = params.lookupPreparedColumn(col, t4,
++                                g0Node, g0D5, g0Tied, g1Node, g1D5, g1Tied, excD5, sharedHint);
++                        if (fast != null) {
++                            return fast;
++                        }
++                    } else {
++                        Holder<Biome> lb = colLockMinB[col];
++                        if (lb != null && sharedHint[0] == colLockMinNode[col] && t4 <= colLockMinD[col]) {
++                            return lb;
++                        }
++                        Holder<Biome> hb = colLockMaxB[col];
++                        if (hb != null && sharedHint[0] == colLockMaxNode[col] && t4 >= colLockMaxD[col]) {
++                            return hb;
++                        }
 +                    }
 +                    Holder<Biome> res = params.findValueRawWithHint(t0Arr[col], t1Arr[col], t2Arr[col], t3Arr[col], t4, t5Arr[col], sharedHint);
-+                    int found = sharedHint[0];
-+                    if (t4 <= globalMinD && params.isLeafAtGlobalMinDepth(found)) {
-+                        colLockMinD[col] = t4;
-+                        colLockMinB[col] = res;
-+                        colLockMinNode[col] = found;
-+                    } else if (t4 >= globalMaxD && params.isLeafAtGlobalMaxDepth(found)) {
-+                        colLockMaxD[col] = t4;
-+                        colLockMaxB[col] = res;
-+                        colLockMaxNode[col] = found;
++                    if (!useDepthGroups) {
++                        int found = sharedHint[0];
++                        if (t4 <= globalMinD && params.isLeafAtGlobalMinDepth(found)) {
++                            colLockMinD[col] = t4;
++                            colLockMinB[col] = res;
++                            colLockMinNode[col] = found;
++                        } else if (t4 >= globalMaxD && params.isLeafAtGlobalMaxDepth(found)) {
++                            colLockMaxD[col] = t4;
++                            colLockMaxB[col] = res;
++                            colLockMaxNode[col] = found;
++                        }
 +                    }
 +                    return res;
 +                }

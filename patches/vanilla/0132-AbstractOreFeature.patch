@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
-index 0096019..8fe7337 100644
+index 0096019..418903e 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/AbstractOreFeature.java
 @@ -12,9 +12,11 @@ import net.minecraft.core.Direction;
@@ -14,7 +14,7 @@ index 0096019..8fe7337 100644
      protected final List<BlockReplacement> targetStates;
      protected final int size;
      protected final float discardChanceOnAirExposure;
-@@ -50,6 +52,49 @@ public abstract class AbstractOreFeature implements Feature {
+@@ -50,6 +52,78 @@ public abstract class AbstractOreFeature implements Feature {
          return !targetState.target().test(state, orePos, random) ? false : (shouldSkipAirCheck(random, this.discardChanceOnAirExposure) ? true : !isAdjacentToAir(blockGetter, orePos));
      }
  
@@ -30,8 +30,9 @@ index 0096019..8fe7337 100644
 +        if (shouldSkipAirCheck(random, this.discardChanceOnAirExposure)) {
 +            return true;
 +        }
++        final boolean allNonAir = section.isAllNonAir();
 +        if (lx > 0 && lx < 15 && ly > 0 && ly < 15 && lz > 0 && lz < 15) {
-+            if (section.isAllNonAir()) {
++            if (allNonAir) {
 +                return true;
 +            }
 +            short[] flat = section.getFlatIdsOrNull();
@@ -52,19 +53,47 @@ index 0096019..8fe7337 100644
 +                    && !section.getBlockState(lx - 1, ly, lz).isAir()
 +                    && !section.getBlockState(lx + 1, ly, lz).isAir();
 +        }
-+        for (Direction direction : DIRECTIONS) {
-+            neighborScratch.setWithOffset(orePos, direction);
-+            if (sectionAccess.getBlockState(neighborScratch).isAir()) {
-+                return false;
++        // Section boundary: check in-section faces directly first (zero BulkSectionAccess lookups for 3-5 of the 6 faces!)
++        if (!allNonAir) {
++            short[] flat = section.getFlatIdsOrNull();
++            if (flat != null) {
++                boolean[] air = net.minecraft.world.level.chunk.FlatBlockStateIndex.airTable();
++                int idx = (ly << 8) | (lz << 4) | lx;
++                if ((ly > 0 && air[flat[idx - 256] & 0xFFFF])
++                        || (ly < 15 && air[flat[idx + 256] & 0xFFFF])
++                        || (lz > 0 && air[flat[idx - 16] & 0xFFFF])
++                        || (lz < 15 && air[flat[idx + 16] & 0xFFFF])
++                        || (lx > 0 && air[flat[idx - 1] & 0xFFFF])
++                        || (lx < 15 && air[flat[idx + 1] & 0xFFFF])) {
++                    return false;
++                }
++            } else {
++                if ((ly > 0 && section.getBlockState(lx, ly - 1, lz).isAir())
++                        || (ly < 15 && section.getBlockState(lx, ly + 1, lz).isAir())
++                        || (lz > 0 && section.getBlockState(lx, ly, lz - 1).isAir())
++                        || (lz < 15 && section.getBlockState(lx, ly, lz + 1).isAir())
++                        || (lx > 0 && section.getBlockState(lx - 1, ly, lz).isAir())
++                        || (lx < 15 && section.getBlockState(lx + 1, ly, lz).isAir())) {
++                    return false;
++                }
 +            }
 +        }
++        final int ox = orePos.getX();
++        final int oy = orePos.getY();
++        final int oz = orePos.getZ();
++        if (ly == 0 && sectionAccess.getBlockState(neighborScratch.set(ox, oy - 1, oz)).isAir()) return false;
++        if (ly == 15 && sectionAccess.getBlockState(neighborScratch.set(ox, oy + 1, oz)).isAir()) return false;
++        if (lz == 0 && sectionAccess.getBlockState(neighborScratch.set(ox, oy, oz - 1)).isAir()) return false;
++        if (lz == 15 && sectionAccess.getBlockState(neighborScratch.set(ox, oy, oz + 1)).isAir()) return false;
++        if (lx == 0 && sectionAccess.getBlockState(neighborScratch.set(ox - 1, oy, oz)).isAir()) return false;
++        if (lx == 15 && sectionAccess.getBlockState(neighborScratch.set(ox + 1, oy, oz)).isAir()) return false;
 +        return true;
 +    }
 +
      public static boolean isAdjacentToAir(Function<BlockPos, BlockState> blockGetter, BlockPos pos) {
          return checkNeighbors(blockGetter, pos, BlockBehaviour.BlockStateBase::isAir);
      }
-@@ -57,7 +102,7 @@ public abstract class AbstractOreFeature implements Feature {
+@@ -57,7 +131,7 @@ public abstract class AbstractOreFeature implements Feature {
      public static boolean checkNeighbors(Function<BlockPos, BlockState> blockGetter, BlockPos pos, Predicate<BlockState> predicate) {
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
  

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java b/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java
-index 449c552..dd58769 100644
+index 449c552..59b71a4 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/Aquifer.java
 @@ -6,7 +6,6 @@ import it.unimi.dsi.fastutil.longs.Long2IntMap;
@@ -190,7 +190,7 @@ index 449c552..dd58769 100644
                      }
                  }
  
-@@ -184,140 +268,287 @@ public interface Aquifer {
+@@ -184,140 +268,299 @@ public interface Aquifer {
                  if (blockY > this.skipSamplingAboveY) {
                      this.shouldScheduleFluidUpdate = false;
                      return aquifer_fluidstatus.at(blockY);
@@ -280,14 +280,21 @@ index 449c552..dd58769 100644
 +
 +                    // These 12 local cells fit within two grid steps on each axis.
 +                    // Rank by distance, then by descending index (vanilla replaces on ties).
-+                    int[] ranks = this.cellRanks;
-+                    for (int c = 0; c < 12; ++c) {
-+                        int dy = cLocY[c] - blockY;
-+                        ranks[c] = ((cHoriz[c] + dy * dy) << 4) | (15 - c);
++                    // Keep the 2-way reduction in registers so the common diff01 >= 25 path avoids writing/reading cellRanks[].
++                    int a = Integer.MAX_VALUE, b = Integer.MAX_VALUE;
++                    int x = Integer.MAX_VALUE, y = Integer.MAX_VALUE;
++                    for (int c = 0; c < 12; c += 2) {
++                        int dy0 = cLocY[c] - blockY;
++                        int even = ((cHoriz[c] + dy0 * dy0) << 4) | (15 - c);
++                        b = Math.min(b, Math.max(a, even));
++                        a = Math.min(a, even);
++                        int dy1 = cLocY[c + 1] - blockY;
++                        int odd = ((cHoriz[c + 1] + dy1 * dy1) << 4) | (14 - c);
++                        y = Math.min(y, Math.max(x, odd));
++                        x = Math.min(x, odd);
 +                    }
-+                    long pair = nearestPair(ranks);
-+                    int first = (int) (pair >>> 32);
-+                    int second = (int) pair;
++                    int first = Math.min(a, x);
++                    int second = Math.min(Math.max(a, x), Math.min(b, y));
 +                    int k1 = first >>> 4;
 +                    int l1 = second >>> 4;
 +                    int bestC0 = 15 - (first & 15);
@@ -320,6 +327,11 @@ index 449c552..dd58769 100644
 -                        MutableDouble mutabledouble = new MutableDouble(Double.NaN);
 -                        Aquifer.FluidStatus aquifer_fluidstatus3 = this.getAquiferStatus(l2);
 -                        double d2 = d1 * this.calculatePressure(blockX, blockY, blockZ, mutabledouble, aquifer_fluidstatus1, aquifer_fluidstatus3);
++                    }
++                    int[] ranks = this.cellRanks;
++                    for (int c = 0; c < 12; ++c) {
++                        int dy = cLocY[c] - blockY;
++                        ranks[c] = ((cHoriz[c] + dy * dy) << 4) | (15 - c);
 +                    }
 +                    ranks[bestC0] = ranks[bestC1] = Integer.MAX_VALUE;
 +                    return this.computeBarrierSlow(blockX, blockY, blockZ, density, k1, l1, l2, diff01, aquifer_fluidstatus1, blockstate, blockstate1, cIdx, ranks);
@@ -584,7 +596,7 @@ index 449c552..dd58769 100644
          }
  
          @Override
-@@ -326,16 +557,14 @@ public interface Aquifer {
+@@ -326,16 +569,14 @@ public interface Aquifer {
          }
  
          private static double similarity(int distanceSqr1, int distanceSqr2) {
@@ -603,7 +615,7 @@ index 449c552..dd58769 100644
                  int l = Math.abs(statusClosest1.fluidLevel - statusClosest2.fluidLevel);
  
                  if (l == 0) {
-@@ -344,12 +573,6 @@ public interface Aquifer {
+@@ -344,12 +585,6 @@ public interface Aquifer {
                      double d0 = 0.5D * (double) (statusClosest1.fluidLevel + statusClosest2.fluidLevel);
                      double d1 = (double) blockY + 0.5D - d0;
                      double d2 = (double) l / 2.0D;
@@ -616,7 +628,7 @@ index 449c552..dd58769 100644
                      double d9 = d2 - Math.abs(d1);
                      double d10;
  
-@@ -371,16 +594,15 @@ public interface Aquifer {
+@@ -371,16 +606,15 @@ public interface Aquifer {
                          }
                      }
  
@@ -635,7 +647,7 @@ index 449c552..dd58769 100644
                              d14 = d16;
                          } else {
                              d14 = d15;
-@@ -426,8 +648,7 @@ public interface Aquifer {
+@@ -426,8 +660,7 @@ public interface Aquifer {
              if (aquifer_fluidstatus != null) {
                  return aquifer_fluidstatus;
              } else {
@@ -645,7 +657,7 @@ index 449c552..dd58769 100644
  
                  this.aquiferCache[index] = aquifer_fluidstatus1;
                  return aquifer_fluidstatus1;
-@@ -489,7 +710,6 @@ public interface Aquifer {
+@@ -489,7 +722,6 @@ public interface Aquifer {
                  d1 = -1.0D;
              } else {
                  int i1 = this.adjustSurfaceLevel(lowestSurfaceLevel) - y;
@@ -653,7 +665,7 @@ index 449c552..dd58769 100644
                  double d2 = surfaceAtCenterIsUnderGlobalFluidLevel ? Mth.clampedMap((double) i1, 0.0D, 64.0D, 1.0D, 0.0D) : 0.0D;
                  double d3 = Mth.clamp((double) this.fluidLevelFloodednessNoise.sampleValue(x, y, z), -1.0D, 1.0D);
                  double d4 = Mth.map(d2, 1.0D, 0.0D, -0.3D, 0.8D);
-@@ -513,13 +733,10 @@ public interface Aquifer {
+@@ -513,13 +745,10 @@ public interface Aquifer {
          }
  
          private int computeRandomizedFluidSurfaceLevel(int x, int y, int z, int lowestSurfaceLevel) {
@@ -667,7 +679,7 @@ index 449c552..dd58769 100644
              double d0 = (double) (this.fluidLevelSpreadNoise.sampleValue(k1, l1, i2) * 10.0F);
              int l2 = Mth.quantize(d0, 3);
              int i3 = j2 + l2;
-@@ -531,8 +748,6 @@ public interface Aquifer {
+@@ -531,8 +760,6 @@ public interface Aquifer {
              BlockState blockstate = globalFluid.fluidType;
  
              if (fluidSurfaceLevel <= -10 && fluidSurfaceLevel != DimensionType.WAY_BELOW_MIN_Y && globalFluid.fluidType != Blocks.LAVA.defaultBlockState()) {

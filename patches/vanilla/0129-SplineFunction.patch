@@ -1,12 +1,13 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
-index 8556fdd..d4a164a 100644
+index 8556fdd..6f86249 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
-@@ -90,27 +90,57 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+@@ -90,27 +90,76 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
  
          private final BoundedFloatFunction<SplineFunction.SplineInput> sampler;
          private final int coordinateCount;
 +        private final boolean yInvariant;
++        private final DensitySampler[] coordSamplers;
  
          public Sampler(DensityFunction.CompileContext context, CubicSpline<SplineFunction.Coordinate> spline) {
              Map<DensityFunction, SplineFunction.SamplerCoordinate> map = new HashMap();
@@ -25,18 +26,36 @@ index 8556fdd..d4a164a 100644
              }));
              this.coordinateCount = map.size();
 +            this.yInvariant = allYInv[0];
++            DensitySampler[] arr = new DensitySampler[this.coordinateCount];
++            for (SplineFunction.SamplerCoordinate sc : map.values()) {
++                arr[sc.index()] = sc.sampler();
++            }
++            this.coordSamplers = arr;
 +        }
 +
 +        @Override
 +        public boolean isYInvariant() {
 +            return this.yInvariant;
++        }
++
++        @Override
++        public boolean isYInvariant(SamplerContext context) {
++            if (this.yInvariant) {
++                return true;
++            }
++            for (DensitySampler cs : this.coordSamplers) {
++                if (!cs.isYInvariant(context)) {
++                    return false;
++                }
++            }
++            return true;
          }
  
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
 +            final int sizeY = volume.sizeY();
 +            // PillowMC: 2D splines (offset, factor, jaggedness) depend only on (X, Z) — evaluate once per column instead of sizeY times!
-+            if (this.yInvariant && sizeY > 1) {
++            if (sizeY > 1 && this.isYInvariant(context)) {
 +                final int columns = volume.sizeX() * volume.sizeZ();
 +                DensityVolume vol2d = new DensityVolume(volume.sizeX(), 1, volume.sizeZ(), volume.minBlockX(), volume.minBlockY(), volume.minBlockZ(), volume.stepBlockX(), 1, volume.stepBlockZ());
 +                final float[] out = outputBuffer.rawValues();

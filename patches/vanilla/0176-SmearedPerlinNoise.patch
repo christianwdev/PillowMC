@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
-index a449b0d..0518f3d 100644
+index a449b0d..91cf5fb 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
-@@ -57,93 +57,532 @@ public class SmearedPerlinNoise extends PerlinNoise {
+@@ -57,93 +57,536 @@ public class SmearedPerlinNoise extends PerlinNoise {
  
      @Override
      public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
@@ -114,7 +114,7 @@ index a449b0d..0518f3d 100644
 +                    float f19m1 = f19 - 1.0F;
 +                    float f20 = xSmooth[l];
 +
-+                    if (NoiseVectorOps.AVX2_ACTIVE) {
++                    if (NoiseVectorOps.WIDE_SIMD) {
 +                        for (int i2 = 0; i2 < sizeY; ++i2) {
 +                            int j2m = runYFloor[i2];
 +                            float y = yFudged[i2];
@@ -144,18 +144,18 @@ index a449b0d..0518f3d 100644
 +                            int idx1 = p[k1 + j2m] + kz;
 +                            int idx3 = p[k1 + j2m + 1] + kz;
 +                            float a0 = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
-+                            float a4 = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
 +                            float a1 = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
-+                            float a5 = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * y;
-+                            float a2 = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * ym1;
-+                            float a6 = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * ym1;
-+                            float a3 = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * ym1;
-+                            float a7 = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * ym1;
 +                            float x0 = a0 + f20 * (a1 - a0);
++                            float a2 = (pgx[idx2] * f19 + pgz[idx2] * f17) + pgy[idx2] * ym1;
++                            float a3 = (pgx[idx3] * f19m1 + pgz[idx3] * f17) + pgy[idx3] * ym1;
 +                            float x1 = a2 + f20 * (a3 - a2);
-+                            float x2 = a4 + f20 * (a5 - a4);
-+                            float x3 = a6 + f20 * (a7 - a6);
 +                            float y0 = x0 + ys * (x1 - x0);
++                            float a4 = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
++                            float a5 = (pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1) + pgy[idx1 + 1] * y;
++                            float x2 = a4 + f20 * (a5 - a4);
++                            float a6 = (pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1) + pgy[idx2 + 1] * ym1;
++                            float a7 = (pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1) + pgy[idx3 + 1] * ym1;
++                            float x3 = a6 + f20 * (a7 - a6);
 +                            float y1 = x2 + ys * (x3 - x2);
 +                            raw[colBase + i2] += amplitude * (y0 + f18 * (y1 - y0));
 +                        }
@@ -265,14 +265,14 @@ index a449b0d..0518f3d 100644
 +                    float f16 = pgy[idx3 + 1];
 +
 +                    int end = runEnd[r];
-+                    if (NoiseVectorOps.AVX2_ACTIVE && end - runStart >= 8) {
++                    if (NoiseVectorOps.AVX2_ACTIVE && end - runStart >= NoiseVectorOps.MIN_RUN) {
 +                        int limit = runStart + Avx2NoiseVectorKernel.preferredPrefix(end - runStart);
 +                        if (limit > runStart) {
 +                            Avx2NoiseVectorKernel.addRun(raw, colBase, runStart, limit, yFudged, ySmooth, f20, f18, amplitude,
 +                                    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
 +                            runStart = limit;
 +                        }
-+                        if (end - runStart >= 8) {
++                        if (NoiseVectorOps.WIDE_SIMD && end - runStart >= 8) {
 +                            limit = runStart + ((end - runStart) & ~7);
 +                            Avx2NoiseVectorKernel.addRun8(raw, colBase, runStart, limit, yFudged, ySmooth, f20, f18, amplitude,
 +                                    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
@@ -358,9 +358,11 @@ index a449b0d..0518f3d 100644
 +            yFudged[i2] = (float) (d6 - this.computeFudgeY(d4, d6));
 +        }
 +
-+        // PillowMC: an 8-point run can only share one unmasked lattice cell when |stepBY * yScale| <= 0.15;
-+        // within that bound, yFloor changes by at most 2 across 7 steps so (yFloor & 255) cannot wrap mod 256.
-+        final boolean canHaveSimdRun = NoiseVectorOps.AVX2_ACTIVE && Math.abs((double) stepBY * yScale) <= 0.15D;
++        // PillowMC: a MIN_RUN-point run can only share one unmasked lattice cell when (MIN_RUN-1) * |stepBY * yScale| <= 1.05;
++        // within that bound, yFloor changes by at most 2 across (MIN_RUN-1) steps so (yFloor & 255) cannot wrap mod 256.
++        final int minRun = NoiseVectorOps.MIN_RUN;
++        final boolean canHaveSimdRun = NoiseVectorOps.AVX2_ACTIVE
++                && Math.abs((double) stepBY * yScale) <= (NoiseVectorOps.WIDE_SIMD ? 0.15D : 0.35D);
 +
 +        int colIdx = 0;
 +        int colBase = 0;
@@ -420,8 +422,8 @@ index a449b0d..0518f3d 100644
 +                        f16 = pgy[idx3 + 1];
 +                    }
 +                    // PillowMC: detect contiguous active runs within the same Y lattice cell and dispatch to SIMD Vector API!
-+                    if (canHaveSimdRun && a + 8 <= activeCnt && colActiveY[colBase + a + 7] == i2 + 7 && yFloorArr[i2 + 7] == j2m) {
-+                        int runEndA = a + 8;
++                    if (canHaveSimdRun && a + minRun <= activeCnt && colActiveY[colBase + a + minRun - 1] == i2 + minRun - 1 && yFloorArr[i2 + minRun - 1] == j2m) {
++                        int runEndA = a + minRun;
 +                        while (runEndA < activeCnt && colActiveY[colBase + runEndA] == i2 + (runEndA - a) && yFloorArr[i2 + (runEndA - a)] == j2m) {
 +                            ++runEndA;
 +                        }
@@ -433,11 +435,13 @@ index a449b0d..0518f3d 100644
 +                                    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
 +                            runStartY = limit;
 +                        }
-+                        int limit8 = runStartY + ((runEndY - runStartY) & ~7);
-+                        if (limit8 > runStartY) {
-+                            Avx2NoiseVectorKernel.addRun8(raw, colBase, runStartY, limit8, yFudged, ySmooth, f20, f18, amplitude,
-+                                    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
-+                            runStartY = limit8;
++                        if (NoiseVectorOps.WIDE_SIMD) {
++                            int limit8 = runStartY + ((runEndY - runStartY) & ~7);
++                            if (limit8 > runStartY) {
++                                Avx2NoiseVectorKernel.addRun8(raw, colBase, runStartY, limit8, yFudged, ySmooth, f20, f18, amplitude,
++                                        f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
++                                runStartY = limit8;
++                            }
 +                        }
 +                        for (int yIdx = runStartY; yIdx < runEndY; ++yIdx) {
 +                            float y = yFudged[yIdx];

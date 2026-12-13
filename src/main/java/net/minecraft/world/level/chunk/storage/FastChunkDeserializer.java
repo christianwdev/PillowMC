@@ -488,45 +488,15 @@ public final class FastChunkDeserializer {
         Strategy<BlockState> bsStrategy = factory.blockStatesStrategy();
         Strategy<Holder<Biome>> biomeStrategy = factory.biomeStrategy();
 
-        // Pre-pack and validate all sections so we can atomically roll back disposable snapshots on any failure
+        // Pre-pack and validate all sections inside the rollback boundary so any failure atomically restores disposable snapshots
         PalettedContainer.FastPacked<BlockState>[] bsPacked = new PalettedContainer.FastPacked[secCount];
         PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked = new PalettedContainer.FastPacked[secCount];
-        int nonEmptySections = 0;
-
-        for (int i = 0; i < secCount; ++i) {
-            SerializableChunkData.SectionData sd = sections.get(i);
-            LevelChunkSection sec = sd.chunkSection();
-            if (sec != null) {
-                if (!(sec.getBiomes() instanceof PalettedContainer<Holder<Biome>> biomePc)) {
-                    restoreTaken(sections, bsPacked, bsStrategy, i, disposable);
-                    return null;
-                }
-                PalettedContainer<BlockState> states = sec.getStates();
-                PalettedContainer.FastPacked<BlockState> packedBs = disposable ? states.takePackedSnapshot(bsStrategy) : states.packFast(bsStrategy);
-                bsPacked[i] = packedBs;
-                List<BlockState> bsEntries = packedBs.paletteEntries();
-                for (int j = 0, m = bsEntries.size(); j < m; ++j) {
-                    if (getOrCreateBlockStateWire(bsEntries.get(j)) == null) {
-                        restoreTaken(sections, bsPacked, bsStrategy, i + 1, disposable);
-                        return null;
-                    }
-                }
-                PalettedContainer.FastPacked<Holder<Biome>> packedBiomes = biomePc.packFast(biomeStrategy);
-                biomePacked[i] = packedBiomes;
-                List<Holder<Biome>> biomeEntries = packedBiomes.paletteEntries();
-                for (int j = 0, m = biomeEntries.size(); j < m; ++j) {
-                    if (getOrCreateBiomeUtf(biomeEntries.get(j)) == null) {
-                        restoreTaken(sections, bsPacked, bsStrategy, i + 1, disposable);
-                        return null;
-                    }
-                }
-                ++nonEmptySections;
-            } else if (sd.blockLight() != null || sd.skyLight() != null) {
-                ++nonEmptySections;
-            }
-        }
 
         try {
+            int nonEmptySections = prePackAndValidateSections(sections, bsStrategy, biomeStrategy, bsPacked, biomePacked, disposable);
+            if (nonEmptySections < 0) {
+                return null;
+            }
             // Root unnamed CompoundTag header (matches NbtIo.writeUnnamedTag)
             out.writeByte(TAG_COMPOUND);
             out.writeShort(0);
@@ -567,53 +537,7 @@ public final class FastChunkDeserializer {
                         out.write(KEY_STATUS);
                         out.writeUTF(statusKey.toString());
                     }
-                    case 7 -> {
-                        out.write(KEY_SECTIONS);
-                        if (nonEmptySections == 0) {
-                            out.writeByte(TAG_END);
-                            out.writeInt(0);
-                        } else {
-                            out.writeByte(TAG_COMPOUND);
-                            out.writeInt(nonEmptySections);
-                            for (int i = 0; i < secCount; ++i) {
-                                SerializableChunkData.SectionData sd = sections.get(i);
-                                LevelChunkSection sec = sd.chunkSection();
-                                DataLayer blockLight = sd.blockLight();
-                                DataLayer skyLight = sd.skyLight();
-                                int secMask = (sec != null ? 4 : 0) | (blockLight != null ? 2 : 0) | (skyLight != null ? 1 : 0);
-                                if (secMask == 0) {
-                                    continue;
-                                }
-                                for (int sf : SECTION_WRITE_ORDERS[secMask]) {
-                                    switch (sf) {
-                                        case 0 -> {
-                                            out.write(KEY_BLOCK_STATES);
-                                            writeBlockStatesContainerDirect(out, bsPacked[i]);
-                                            out.writeByte(TAG_END);
-                                        }
-                                        case 1 -> {
-                                            out.write(KEY_BIOMES);
-                                            writeBiomesContainerDirect(out, biomePacked[i]);
-                                            out.writeByte(TAG_END);
-                                        }
-                                        case 2 -> {
-                                            out.write(KEY_BLOCK_LIGHT);
-                                            out.writeByteArrayPayload(blockLight.getData());
-                                        }
-                                        case 3 -> {
-                                            out.write(KEY_SKY_LIGHT);
-                                            out.writeByteArrayPayload(skyLight.getData());
-                                        }
-                                        case 4 -> {
-                                            out.write(KEY_Y);
-                                            out.writeByte((byte) sd.y());
-                                        }
-                                    }
-                                }
-                                out.writeByte(TAG_END); // end section compound
-                            }
-                        }
-                    }
+                    case 7 -> writeSectionsListDirect(out, sections, bsPacked, biomePacked, nonEmptySections);
                     case 8 -> {
                         out.write(KEY_IS_LIGHT_ON);
                         out.writeByte(1);
@@ -622,45 +546,8 @@ public final class FastChunkDeserializer {
                     case 10 -> writeCompoundListDirect(out, fallbackOut, KEY_ENTITIES, snapshot.entities());
                     case 11 -> writeTickListDirect(out, KEY_BLOCK_TICKS, blockTicks, BuiltInRegistries.BLOCK);
                     case 12 -> writeTickListDirect(out, KEY_FLUID_TICKS, fluidTicks, BuiltInRegistries.FLUID);
-                    case 13 -> {
-                        ShortList[] postProc = snapshot.postProcessingSections();
-                        out.write(KEY_POST_PROCESSING);
-                        if (postProc.length == 0) {
-                            out.writeByte(TAG_END);
-                            out.writeInt(0);
-                        } else {
-                            out.writeByte(TAG_LIST);
-                            out.writeInt(postProc.length);
-                            for (ShortList sl : postProc) {
-                                if (sl == null || sl.isEmpty()) {
-                                    out.writeByte(TAG_END);
-                                    out.writeInt(0);
-                                } else {
-                                    int n = sl.size();
-                                    out.writeByte(TAG_SHORT);
-                                    out.writeInt(n);
-                                    for (int k = 0; k < n; ++k) {
-                                        out.writeShort(sl.getShort(k));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    case 14 -> {
-                        out.write(KEY_HEIGHTMAPS);
-                        Map<Heightmap.Types, long[]> hms = snapshot.heightmaps();
-                        if (!hms.isEmpty()) {
-                            int hmMask = 0;
-                            for (Heightmap.Types ht : hms.keySet()) {
-                                hmMask |= (1 << ht.ordinal());
-                            }
-                            for (Heightmap.Types ht : HEIGHTMAP_WRITE_ORDERS[hmMask]) {
-                                out.write(HEIGHTMAP_KEY_HEADERS[ht.ordinal()]);
-                                out.writeLongArrayPayload(hms.get(ht));
-                            }
-                        }
-                        out.writeByte(TAG_END);
-                    }
+                    case 13 -> writePostProcessingDirect(out, snapshot.postProcessingSections());
+                    case 14 -> writeHeightmapsDirect(out, snapshot.heightmaps());
                     case 15 -> {
                         out.write(KEY_STRUCTURES);
                         snapshot.structureData().write(fallbackOut);
@@ -679,6 +566,142 @@ public final class FastChunkDeserializer {
             restoreTaken(sections, bsPacked, bsStrategy, secCount, disposable);
             return null;
         }
+    }
+
+    private static int prePackAndValidateSections(
+            List<SerializableChunkData.SectionData> sections,
+            Strategy<BlockState> bsStrategy,
+            Strategy<Holder<Biome>> biomeStrategy,
+            PalettedContainer.FastPacked<BlockState>[] bsPacked,
+            PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked,
+            boolean disposable) {
+        int secCount = sections.size();
+        int nonEmptySections = 0;
+        for (int i = 0; i < secCount; ++i) {
+            SerializableChunkData.SectionData sd = sections.get(i);
+            LevelChunkSection sec = sd.chunkSection();
+            if (sec != null) {
+                if (!(sec.getBiomes() instanceof PalettedContainer<Holder<Biome>> biomePc)) {
+                    restoreTaken(sections, bsPacked, bsStrategy, i, disposable);
+                    return -1;
+                }
+                PalettedContainer<BlockState> states = sec.getStates();
+                PalettedContainer.FastPacked<BlockState> packedBs = disposable ? states.takePackedSnapshot(bsStrategy) : states.packFast(bsStrategy);
+                bsPacked[i] = packedBs;
+                List<BlockState> bsEntries = packedBs.paletteEntries();
+                for (int j = 0, m = bsEntries.size(); j < m; ++j) {
+                    if (getOrCreateBlockStateWire(bsEntries.get(j)) == null) {
+                        restoreTaken(sections, bsPacked, bsStrategy, i + 1, disposable);
+                        return -1;
+                    }
+                }
+                PalettedContainer.FastPacked<Holder<Biome>> packedBiomes = biomePc.packFast(biomeStrategy);
+                biomePacked[i] = packedBiomes;
+                List<Holder<Biome>> biomeEntries = packedBiomes.paletteEntries();
+                for (int j = 0, m = biomeEntries.size(); j < m; ++j) {
+                    if (getOrCreateBiomeUtf(biomeEntries.get(j)) == null) {
+                        restoreTaken(sections, bsPacked, bsStrategy, i + 1, disposable);
+                        return -1;
+                    }
+                }
+                ++nonEmptySections;
+            } else if (sd.blockLight() != null || sd.skyLight() != null) {
+                ++nonEmptySections;
+            }
+        }
+        return nonEmptySections;
+    }
+
+    private static void writeSectionsListDirect(
+            RegionFile.FastByteArrayDataOutput out,
+            List<SerializableChunkData.SectionData> sections,
+            PalettedContainer.FastPacked<BlockState>[] bsPacked,
+            PalettedContainer.FastPacked<Holder<Biome>>[] biomePacked,
+            int nonEmptySections) {
+        out.write(KEY_SECTIONS);
+        if (nonEmptySections == 0) {
+            out.writeByte(TAG_END);
+            out.writeInt(0);
+            return;
+        }
+        out.writeByte(TAG_COMPOUND);
+        out.writeInt(nonEmptySections);
+        for (int i = 0, secCount = sections.size(); i < secCount; ++i) {
+            SerializableChunkData.SectionData sd = sections.get(i);
+            LevelChunkSection sec = sd.chunkSection();
+            DataLayer blockLight = sd.blockLight();
+            DataLayer skyLight = sd.skyLight();
+            int secMask = (sec != null ? 4 : 0) | (blockLight != null ? 2 : 0) | (skyLight != null ? 1 : 0);
+            if (secMask == 0) {
+                continue;
+            }
+            for (int sf : SECTION_WRITE_ORDERS[secMask]) {
+                switch (sf) {
+                    case 0 -> {
+                        out.write(KEY_BLOCK_STATES);
+                        writeBlockStatesContainerDirect(out, bsPacked[i]);
+                        out.writeByte(TAG_END);
+                    }
+                    case 1 -> {
+                        out.write(KEY_BIOMES);
+                        writeBiomesContainerDirect(out, biomePacked[i]);
+                        out.writeByte(TAG_END);
+                    }
+                    case 2 -> {
+                        out.write(KEY_BLOCK_LIGHT);
+                        out.writeByteArrayPayload(blockLight.getData());
+                    }
+                    case 3 -> {
+                        out.write(KEY_SKY_LIGHT);
+                        out.writeByteArrayPayload(skyLight.getData());
+                    }
+                    case 4 -> {
+                        out.write(KEY_Y);
+                        out.writeByte((byte) sd.y());
+                    }
+                }
+            }
+            out.writeByte(TAG_END); // end section compound
+        }
+    }
+
+    private static void writePostProcessingDirect(RegionFile.FastByteArrayDataOutput out, ShortList[] postProc) {
+        out.write(KEY_POST_PROCESSING);
+        if (postProc.length == 0) {
+            out.writeByte(TAG_END);
+            out.writeInt(0);
+            return;
+        }
+        out.writeByte(TAG_LIST);
+        out.writeInt(postProc.length);
+        for (ShortList sl : postProc) {
+            if (sl == null || sl.isEmpty()) {
+                out.writeByte(TAG_END);
+                out.writeInt(0);
+            } else {
+                int n = sl.size();
+                out.writeByte(TAG_SHORT);
+                out.writeInt(n);
+                for (int k = 0; k < n; ++k) {
+                    out.writeShort(sl.getShort(k));
+                }
+            }
+        }
+    }
+
+    private static void writeHeightmapsDirect(RegionFile.FastByteArrayDataOutput out, Map<Heightmap.Types, long[]> hms) {
+        out.write(KEY_HEIGHTMAPS);
+        if (!hms.isEmpty()) {
+            int hmMask = 0;
+            for (Heightmap.Types ht : hms.keySet()) {
+                hmMask |= (1 << ht.ordinal());
+            }
+            for (Heightmap.Types ht : HEIGHTMAP_WRITE_ORDERS[hmMask]) {
+                out.write(HEIGHTMAP_KEY_HEADERS[ht.ordinal()]);
+                out.writeLongArrayPayload(hms.get(ht));
+            }
+        }
+        out.writeByte(TAG_END);
     }
 
     private static void writeBlockStatesContainerDirect(RegionFile.FastByteArrayDataOutput out, PalettedContainer.FastPacked<BlockState> pbs) {

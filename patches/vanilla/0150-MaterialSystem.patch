@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
-index 041f31b..ff94548 100644
+index 041f31b..baa9685 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 @@ -31,8 +31,26 @@ import net.minecraft.world.level.levelgen.WorldGenerationContext;
@@ -29,7 +29,7 @@ index 041f31b..ff94548 100644
  import net.minecraft.world.level.levelgen.synth.Noise;
  import org.jspecify.annotations.Nullable;
  
-@@ -79,8 +97,45 @@ public class MaterialSystem {
+@@ -79,8 +97,54 @@ public class MaterialSystem {
          this.icebergSurfaceNoise = randomState.getOrCreateNoise(Noises.ICEBERG_SURFACE);
      }
  
@@ -38,6 +38,7 @@ index 041f31b..ff94548 100644
 +        final int[] preSurfDepth = new int[256];
 +        final int[] preMinSurf = new int[256];
 +        boolean[] preFilledSections = new boolean[32];
++        short[] constSubSidByY = new short[128];
 +        final BlockPos.MutableBlockPos pos1 = new BlockPos.MutableBlockPos();
 +        final BlockPos.MutableBlockPos pos2 = new BlockPos.MutableBlockPos();
 +
@@ -47,6 +48,14 @@ index 041f31b..ff94548 100644
 +            }
 +            Arrays.fill(this.preFilledSections, 0, secCount, false);
 +            return this.preFilledSections;
++        }
++
++        short[] ensureConstSubSidByY(int span) {
++            if (this.constSubSidByY.length < span) {
++                this.constSubSidByY = new short[span];
++            }
++            Arrays.fill(this.constSubSidByY, 0, span, (short) -1);
++            return this.constSubSidByY;
 +        }
 +    }
 +
@@ -76,7 +85,7 @@ index 041f31b..ff94548 100644
          final ChunkPos chunkpos = protoChunk.getPos();
          int i = chunkpos.getMinBlockX();
          int j = chunkpos.getMinBlockZ();
-@@ -119,77 +174,476 @@ public class MaterialSystem {
+@@ -119,77 +183,547 @@ public class MaterialSystem {
          DensitySamplerSet densitysamplerset = noiseChunk.cachingSamplers();
  
          Objects.requireNonNull(biomeManager);
@@ -106,17 +115,15 @@ index 041f31b..ff94548 100644
 +            final int[] preSurfDepth = canSkipDeadBand ? surfScratch.preSurfDepth : null;
 +            final int[] preMinSurf = canSkipDeadBand ? surfScratch.preMinSurf : null;
 +            final boolean[] preFilledSections = canSkipDeadBand ? surfScratch.ensureFilledSections(secCount) : null;
++            final int worldMinY = protoChunk.getMinY();
++            final int subYSpan = (canSkipDeadBand && maxSubSurfY >= worldMinY) ? Math.min(l, maxSubSurfY) - worldMinY + 1 : 0;
++            final short[] constSubSidByY = subYSpan > 0 ? surfScratch.ensureConstSubSidByY(subYSpan) : null;
 +
 +            if (canSkipDeadBand) {
-+                this.prefillConstantSubSurfaceSections(sections, minSecY, secCount, k, l, maxSubSurfY, subSurfEval,
-+                        materialrulecontext, worldSurfaceWg, oceanFloorWg, i, j, preSurfDepth, preMinSurf, preFilledSections);
++                this.prefillConstantSubSurfaceSections(sections, minSecY, secCount, k, l, worldMinY, maxSubSurfY, subSurfEval,
++                        materialrulecontext, worldSurfaceWg, oceanFloorWg, i, j, preSurfDepth, preMinSurf, preFilledSections, constSubSidByY, subYSpan);
 +            }
- 
--        for (int k1 = 0; k1 < 16; ++k1) {
--            for (int l1 = 0; l1 < 16; ++l1) {
--                int i2 = i + k1;
--                int j2 = j + l1;
--                int k2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
++
 +            for (int k1 = 0; k1 < 16; ++k1) {
 +                int colRow = k1 << 4;
 +                for (int l1 = 0; l1 < 16; ++l1) {
@@ -133,15 +140,17 @@ index 041f31b..ff94548 100644
 +                        }
 +                    }
  
--                blockpos_mutableblockpos.setX(i2).setZ(j2);
--                Holder<Biome> holder = biomeManager.getBiome(blockpos_mutableblockpos1.set(i2, k2, j2));
+-        for (int k1 = 0; k1 < 16; ++k1) {
+-            for (int l1 = 0; l1 < 16; ++l1) {
+-                int i2 = i + k1;
+-                int j2 = j + l1;
+-                int k2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
 +                    int l2 = hasBadlands ? worldSurfaceWg.getFirstAvailable(k1, l1) + 1 : k2;
 +                    int i3 = worldSurfaceWg.getFirstAvailable(Math.min(k1 + 1, 15), l1) - worldSurfaceWg.getFirstAvailable(Math.max(k1 - 1, 0), l1);
 +                    int j3 = worldSurfaceWg.getFirstAvailable(k1, Math.min(l1 + 1, 15)) - worldSurfaceWg.getFirstAvailable(k1, Math.max(l1 - 1, 0));
  
--                if (holder.is(Biomes.ERODED_BADLANDS)) {
--                    this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
--                }
+-                blockpos_mutableblockpos.setX(i2).setZ(j2);
+-                Holder<Biome> holder = biomeManager.getBiome(blockpos_mutableblockpos1.set(i2, k2, j2));
 +                    final int colMinSurfY;
 +                    if (canSkipDeadBand) {
 +                        int colIdx = colRow | l1;
@@ -167,36 +176,37 @@ index 041f31b..ff94548 100644
 +                    if (canSkipDeadBand) {
 +                        int subStart = Math.min(l2, Math.min(colMinSurfY - 1, maxSubSurfY));
 +                        if (subStart >= j4) {
-+                            this.buildSubSurfaceBand(protoChunk, sections, minSecY, secCount, preFilledSections, k, l,
++                            this.buildSubSurfaceBand(protoChunk, sections, minSecY, secCount, preFilledSections, constSubSidByY, subYSpan, k, l,
 +                                    worldSurfaceWg, oceanFloorWg, blockpos_mutableblockpos,
 +                                    materialrulecontext, subSurfEval, k1, l1, i2, j2, subStart, j4);
 +                        }
 +                    }
  
--                int l2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
--                int i3 = getSurfaceGradientX(protoChunk, k1, l1);
--                int j3 = getSurfaceGradientZ(protoChunk, k1, l1);
+-                if (holder.is(Biomes.ERODED_BADLANDS)) {
+-                    this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
 +                    if (hasFrozenOcean && (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN))) {
 +                        this.frozenOceanExtension(materialrulecontext.getMinSurfaceLevel(), holder.value(), blockcolumn, blockpos_mutableblockpos1, i2, j2, k2);
 +                    }
-+                }
+                 }
 +            }
 +        }
+ 
+-                int l2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
+-                int i3 = getSurfaceGradientX(protoChunk, k1, l1);
+-                int j3 = getSurfaceGradientZ(protoChunk, k1, l1);
++    }
  
 -                materialrulecontext.updateXZ(i2, j2, i3, j3);
 -                int k3 = 0;
 -                int l3 = Integer.MIN_VALUE;
 -                int i4 = Integer.MAX_VALUE;
 -                int j4 = protoChunk.getMinY();
-+    }
- 
--                for (int k4 = l2; k4 >= j4; --k4) {
--                    BlockState blockstate = blockcolumn.getBlock(k4);
 +    private void prefillConstantSubSurfaceSections(
 +            net.minecraft.world.level.chunk.LevelChunkSection[] sections, int minSecY, int secCount, int minBuildY, int maxBuildY,
-+            int maxSubSurfY, RuleEvaluator subSurfEval, MaterialRuleContext materialrulecontext,
++            int worldMinY, int maxSubSurfY, RuleEvaluator subSurfEval, MaterialRuleContext materialrulecontext,
 +            Heightmap worldSurfaceWg, Heightmap oceanFloorWg, int chunkMinX, int chunkMinZ,
-+            int[] preSurfDepth, int[] preMinSurf, boolean[] preFilledSections) {
++            int[] preSurfDepth, int[] preMinSurf, boolean[] preFilledSections,
++            short @org.jspecify.annotations.Nullable [] constSubSidByY, int subYSpan) {
 +        int minChunkSurfY = materialrulecontext.precomputeColumnMinSurfaces(chunkMinX, chunkMinZ, preSurfDepth, preMinSurf);
 +        int minWorldSurf = Integer.MAX_VALUE;
 +        int minOceanFloor = Integer.MAX_VALUE;
@@ -210,10 +220,34 @@ index 041f31b..ff94548 100644
 +        }
 +        final BlockState[] byIdTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable();
 +        final boolean[] plainSolidTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
++        final int safeGlobalTopY = Math.min(maxBuildY, Math.min(maxSubSurfY, Math.min(minChunkSurfY - 1, Math.min(minWorldSurf - 2, minOceanFloor - 2))));
++
++        // Precompute per-Y constant plain-solid subsurface state IDs once for this chunk so buildSubSurfaceBand
++        // bypasses subSurfEval.tryApply() while preserving exact Vanilla column-order palette insertion.
++        if (constSubSidByY != null && subYSpan > 0) {
++            for (int dy = subYSpan - 1; dy >= 0; --dy) {
++                int y = worldMinY + dy;
++                if (y >= minBuildY && y <= maxBuildY) {
++                    BlockState cs = subSurfEval.constantStateForYRange(y, y);
++                    if (cs != null) {
++                        int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(cs);
++                        if (sid > 0 && plainSolidTable[sid]) {
++                            constSubSidByY[dy] = (short) sid;
++                        }
++                    }
++                }
++            }
++        }
+ 
+-                for (int k4 = l2; k4 >= j4; --k4) {
+-                    BlockState blockstate = blockcolumn.getBlock(k4);
 +        for (int sIdx = 0; sIdx < secCount; ++sIdx) {
 +            int secBot = (minSecY + sIdx) << 4;
 +            int secTop = secBot + 15;
-+            if (secBot >= minBuildY && secTop <= maxBuildY && secTop <= maxSubSurfY && secTop < minChunkSurfY && secTop < minWorldSurf - 1 && secTop < minOceanFloor - 1) {
++            if (secBot > maxSubSurfY) {
++                break;
++            }
++            if (secBot >= minBuildY && secTop <= safeGlobalTopY) {
 +                net.minecraft.world.level.chunk.LevelChunkSection sec = sections[sIdx];
 +                if (sec.hasOnlyAir()) {
 +                    preFilledSections[sIdx] = true;
@@ -230,37 +264,43 @@ index 041f31b..ff94548 100644
 +                            preFilledSections[sIdx] = true;
 +                        }
 +                    }
-+                } else {
-+                    short[] flat = sec.getFlatIdsOrNull();
-+                    if (flat != null) {
-+                        BlockState constState = subSurfEval.constantStateForYRange(secBot, secTop);
-+                        if (constState != null) {
-+                            int constSidInt = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(constState);
-+                            if (constSidInt > 0 && plainSolidTable[constSidInt]) {
-+                                short constSid = (short) constSidInt;
-+                                boolean allHandled = true;
-+                                for (int idx = 0; idx < 4096; ++idx) {
-+                                    int sid = flat[idx] & 0xFFFF;
-+                                    if (sid == 0 || sid == constSidInt) {
-+                                        continue;
++                    continue;
++                }
++                short[] flat = sec.getFlatIdsOrNull();
++                if (flat != null) {
++                    BlockState constState = subSurfEval.constantStateForYRange(secBot, secTop);
++                    if (constState != null) {
++                        int constSidInt = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(constState);
++                        if (constSidInt > 0 && plainSolidTable[constSidInt]) {
++                            short constSid = (short) constSidInt;
++                            boolean included = false;
++                            boolean allHandled = true;
++                            for (int idx = 0; idx < 4096; ++idx) {
++                                int sid = flat[idx] & 0xFFFF;
++                                if (sid == 0 || sid == constSidInt) {
++                                    continue;
++                                }
++                                if (plainSolidTable[sid]) {
++                                    if (!included) {
++                                        sec.includeFlatPaletteId(constSid, flat);
++                                        included = true;
 +                                    }
-+                                    if (plainSolidTable[sid]) {
-+                                        sec.setFlatId(flat, idx, constSid);
-+                                    } else {
-+                                        BlockState bs = byIdTable[sid];
-+                                        if (!bs.isAir() && bs.getFluidState().isEmpty()) {
-+                                            sec.setBlockState(idx & 15, idx >>> 8, (idx >>> 4) & 15, constState, false);
-+                                            flat = sec.getFlatIdsOrNull();
-+                                            if (flat == null) {
-+                                                allHandled = false;
-+                                                break;
-+                                            }
++                                    flat[idx] = constSid;
++                                } else {
++                                    BlockState bs = byIdTable[sid];
++                                    if (!bs.isAir() && bs.getFluidState().isEmpty()) {
++                                        sec.setBlockState(idx & 15, idx >>> 8, (idx >>> 4) & 15, constState, false);
++                                        flat = sec.getFlatIdsOrNull();
++                                        if (flat == null) {
++                                            allHandled = false;
++                                            break;
 +                                        }
++                                        included = false;
 +                                    }
 +                                }
-+                                if (allHandled) {
-+                                    preFilledSections[sIdx] = true;
-+                                }
++                            }
++                            if (allHandled) {
++                                preFilledSections[sIdx] = true;
 +                            }
 +                        }
 +                    }
@@ -289,6 +329,7 @@ index 041f31b..ff94548 100644
 +        final boolean[] plainSolidTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
 +        BlockState lastReplState = null;
 +        short lastReplPlainSid = -1;
++        short lastIncludedSid = -1;
 +        ctx.attachSurfaceColumn(sections, minSecY, secCount, lx, lz, worldMinY);
 +
 +        for (int k4 = yTop; k4 >= yStop; --k4) {
@@ -303,6 +344,7 @@ index 041f31b..ff94548 100644
 +                    cachedSec = sections[sIdx];
 +                    cachedFlat = cachedSec.getFlatIdsOrNull();
 +                    cachedSingleState = cachedFlat == null ? cachedSec.getSingleBlockState() : null;
++                    lastIncludedSid = -1;
 +                }
 +                if (cachedSec.hasOnlyAir()) {
 +                    k3 = 0;
@@ -394,7 +436,11 @@ index 041f31b..ff94548 100644
 +                                    }
 +                                    if (rSid >= 0) {
 +                                        if (rSid != curSid) {
-+                                            cachedSec.setFlatId(cachedFlat, flatIdx, rSid);
++                                            if (rSid != lastIncludedSid) {
++                                                cachedSec.includeFlatPaletteId(rSid, cachedFlat);
++                                                lastIncludedSid = rSid;
++                                            }
++                                            cachedFlat[flatIdx] = rSid;
 +                                            if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, blockstate2)) {
 +                                                colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
 +                                            }
@@ -408,6 +454,7 @@ index 041f31b..ff94548 100644
 +                                        cachedSec.setBlockState(lx, k4 & 15, lz, blockstate2, false);
 +                                        cachedSingleState = null;
 +                                        cachedFlat = cachedSec.getFlatIdsOrNull();
++                                        lastIncludedSid = -1;
 +                                        if (blockstate2.isAir()) {
 +                                            worldSurfaceWg.update(lx, k4, lz, blockstate2);
 +                                        }
@@ -444,7 +491,11 @@ index 041f31b..ff94548 100644
 +                            }
 +                            if (rSid >= 0) {
 +                                if (rSid != curSid) {
-+                                    cachedSec.setFlatId(cachedFlat, flatIdx, rSid);
++                                    if (rSid != lastIncludedSid) {
++                                        cachedSec.includeFlatPaletteId(rSid, cachedFlat);
++                                        lastIncludedSid = rSid;
++                                    }
++                                    cachedFlat[flatIdx] = rSid;
 +                                    if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, blockstate2)) {
 +                                        colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
 +                                    }
@@ -462,6 +513,7 @@ index 041f31b..ff94548 100644
 +                                }
 +                                cachedSingleState = null;
 +                                cachedFlat = cachedSec.getFlatIdsOrNull();
++                                lastIncludedSid = -1;
 +                                if (blockstate2.isAir()) {
 +                                    worldSurfaceWg.update(lx, k4, lz, blockstate2);
 +                                }
@@ -483,7 +535,9 @@ index 041f31b..ff94548 100644
  
 +    private void buildSubSurfaceBand(
 +            ChunkAccess protoChunk, net.minecraft.world.level.chunk.LevelChunkSection[] sections,
-+            int minSecY, int secCount, boolean[] preFilledSections, int minBuildY, int maxBuildY,
++            int minSecY, int secCount, boolean[] preFilledSections,
++            short @org.jspecify.annotations.Nullable [] constSubSidByY, int subYSpan,
++            int minBuildY, int maxBuildY,
 +            Heightmap worldSurfaceWg, Heightmap oceanFloorWg, BlockPos.MutableBlockPos mpos,
 +            MaterialRuleContext ctx, RuleEvaluator subSurfEval,
 +            int lx, int lz, int wx, int wz, int yStart, int worldMinY) {
@@ -497,6 +551,7 @@ index 041f31b..ff94548 100644
 +        final boolean[] plainSolidTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
 +        BlockState lastReplState = null;
 +        short lastReplPlainSid = -1;
++        short lastIncludedSid = -1;
 +
 +        for (int k4 = yStart; k4 >= worldMinY; --k4) {
 +            int sIdx = (k4 >> 4) - minSecY;
@@ -510,11 +565,13 @@ index 041f31b..ff94548 100644
 +                }
 +                continue;
 +            }
++            int dy = k4 - worldMinY;
 +            if (sIdx != cachedSecIdx) {
 +                cachedSecIdx = sIdx;
 +                cachedSec = sections[sIdx];
 +                cachedFlat = cachedSec.getFlatIdsOrNull();
 +                cachedSingleState = cachedFlat == null ? cachedSec.getSingleBlockState() : null;
++                lastIncludedSid = -1;
 +            }
 +            if (cachedSec.hasOnlyAir()) {
 +                int secBottom = (sIdx + minSecY) << 4;
@@ -530,6 +587,22 @@ index 041f31b..ff94548 100644
 +                    continue;
 +                }
 +                boolean isPlain = plainSolidTable[sid];
++                if (isPlain && constSubSidByY != null && dy >= 0 && dy < subYSpan) {
++                    short cSid = constSubSidByY[dy];
++                    if (cSid >= 0) {
++                        if (cSid != sid) {
++                            if (cSid != lastIncludedSid) {
++                                cachedSec.includeFlatPaletteId(cSid, cachedFlat);
++                                lastIncludedSid = cSid;
++                            }
++                            cachedFlat[flatIdx] = cSid;
++                            if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, byIdTable[cSid & 0xFFFF])) {
++                                colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
++                            }
++                        }
++                        continue;
++                    }
++                }
 +                BlockState bs = isPlain ? null : byIdTable[sid];
 +                if ((isPlain || (!bs.isAir() && bs.getFluidState().isEmpty())) && k4 >= minBuildY && k4 <= maxBuildY) {
 +                    ctx.updateYLazy(0, Integer.MIN_VALUE, k4);
@@ -547,7 +620,11 @@ index 041f31b..ff94548 100644
 +                            }
 +                            if (rSid >= 0) {
 +                                if (rSid != sid) {
-+                                    cachedSec.setFlatId(cachedFlat, flatIdx, rSid);
++                                    if (rSid != lastIncludedSid) {
++                                        cachedSec.includeFlatPaletteId(rSid, cachedFlat);
++                                        lastIncludedSid = rSid;
++                                    }
++                                    cachedFlat[flatIdx] = rSid;
 +                                    if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, repl)) {
 +                                        colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
 +                                    }
@@ -559,6 +636,7 @@ index 041f31b..ff94548 100644
 +                        if (repl != bs) {
 +                            cachedSec.setBlockState(lx, k4 & 15, lz, repl, false);
 +                            cachedFlat = cachedSec.getFlatIdsOrNull();
++                            lastIncludedSid = -1;
 +                            if (repl.isAir()) {
 +                                worldSurfaceWg.update(lx, k4, lz, repl);
 +                            }
@@ -586,6 +664,7 @@ index 041f31b..ff94548 100644
 +                        }
 +                        cachedSingleState = null;
 +                        cachedFlat = cachedSec.getFlatIdsOrNull();
++                        lastIncludedSid = -1;
 +                        if (repl.isAir()) {
 +                            worldSurfaceWg.update(lx, k4, lz, repl);
 +                        }
@@ -602,7 +681,7 @@ index 041f31b..ff94548 100644
      }
  
      private static int getSurfaceGradientX(ChunkAccess protoChunk, int x, int z) {
-@@ -203,7 +657,17 @@ public class MaterialSystem {
+@@ -203,7 +737,17 @@ public class MaterialSystem {
      protected int getSurfaceDepth(int blockX, int blockZ) {
          double d0 = (double) this.surfaceNoise.get((double) blockX, 0.0D, (double) blockZ);
  
@@ -621,7 +700,7 @@ index 041f31b..ff94548 100644
      }
  
      protected double getSurfaceSecondary(int blockX, int blockZ) {
-@@ -218,12 +682,66 @@ public class MaterialSystem {
+@@ -218,12 +762,66 @@ public class MaterialSystem {
          return this.seaLevel;
      }
  
@@ -689,7 +768,7 @@ index 041f31b..ff94548 100644
          int i = pos.getX();
          int j = pos.getY();
          int k = pos.getZ();
-@@ -232,7 +750,7 @@ public class MaterialSystem {
+@@ -232,7 +830,7 @@ public class MaterialSystem {
  
          materialrulecontext.updateXZ(i, k, l, i1);
          materialrulecontext.updateY(1, 1, underFluid ? j + 1 : Integer.MIN_VALUE, j);
