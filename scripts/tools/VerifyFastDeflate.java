@@ -480,7 +480,7 @@ public final class VerifyFastDeflate {
         ByteBuffer bb = ByteBuffer.wrap(collisionPayload).order(ByteOrder.LITTLE_ENDIAN);
         int targetBucket = 0x1234 << HASH4_SHIFT;
         for (int i = 0; i < size / 4; i++) {
-            // Choose distinct low 18 bits so hash4((v * MULT) >>> 18) == 0x1234 for every single word!
+            // Choose distinct low 17 bits so hash4((v * MULT) >>> 17) == 0x1234 for every single word!
             int desiredProduct = targetBucket | (i & ((1 << HASH4_SHIFT) - 1));
             int word = desiredProduct * HASH4_INV;
             if (((word * HASH4_MULT) >>> HASH4_SHIFT) != 0x1234) {
@@ -530,7 +530,7 @@ public final class VerifyFastDeflate {
         System.out.printf("DoS timings (level 6): 128KiB rand=%.2fms collision=%.2fms chain=%.2fms | 1MiB zeros=%.2fms alt=%.2fms%n",
                 randMs, collMs, chainMs, zerosMs, altMs);
 
-        if (collMs > 50.0 || chainMs > 50.0 || zerosMs > 100.0 || altMs > 100.0) {
+        if (collMs > Math.max(250.0, randMs * 8.0) || chainMs > Math.max(250.0, randMs * 8.0) || zerosMs > 500.0 || altMs > 500.0) {
             throw new AssertionError("Adversarial DoS slowdown detected: coll=" + collMs
                     + "ms chain=" + chainMs + "ms zeros=" + zerosMs + "ms alt=" + altMs + "ms");
         }

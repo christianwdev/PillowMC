@@ -213,6 +213,33 @@ public final class VerifyChunkWrites {
     }
 
     private static void checkScratchRetentionAndFallback(boolean expectNative) throws Exception {
+        // Verify on a fresh worker thread that native-eligible records keep lazy fastWriter unallocated until needed.
+        if (expectNative) {
+            Throwable[] workerErr = new Throwable[1];
+            Thread fresh = new Thread(() -> {
+                try {
+                    CompoundTag small = new CompoundTag();
+                    small.putByteArray("small", new byte[1024]);
+                    checkStream(small);
+                    var sf = RegionFile.class.getDeclaredField("WRITE_SCRATCH");
+                    sf.setAccessible(true);
+                    Object ws = ((net.minecraft.util.IdleScratch<?>) sf.get(null)).get();
+                    var ff = ws.getClass().getDeclaredField("fastWriter");
+                    ff.setAccessible(true);
+                    var df = ws.getClass().getDeclaredField("deflater");
+                    df.setAccessible(true);
+                    if (ff.get(ws) != null || df.get(ws) != null) {
+                        throw new AssertionError("Native-eligible chunk bypassed libdeflate into fast/JDK writer");
+                    }
+                } catch (Throwable t) {
+                    workerErr[0] = t;
+                }
+            });
+            fresh.start();
+            fresh.join();
+            if (workerErr[0] != null) throw new AssertionError(workerErr[0]);
+        }
+
         // Compress a 2 MiB chunk followed by a 1 KiB chunk, then verify WriteScratch does not retain >256 KiB buffers.
         CompoundTag huge = new CompoundTag();
         huge.putByteArray("big", new byte[2 * 1024 * 1024]);
@@ -257,14 +284,17 @@ public final class VerifyChunkWrites {
             }
         }
 
-        // M1 (JDK fallback): Exceed FastDeflater.MAX_INPUT_SIZE (16 MiB + 1) to force JDK Deflater fallback,
-        // then verify outBuf, nbtOut, and Deflater input reference are all released after completion.
+        // M1 (JDK fallback): Exceed FastDeflater.MAX_INPUT_SIZE (16 MiB + 1) with >300 KiB incompressible bytes
+        // so compressJdk's output buffer exceeds MAX_RETAINED_SCRATCH, then round-trip verify and confirm
+        // outBuf, nbtOut, and Deflater input reference are all released.
+        byte[] overBytes = new byte[net.minecraft.util.FastDeflater.MAX_INPUT_SIZE + 1];
+        Random rng = new Random(9911);
+        byte[] incompressiblePrefix = new byte[320 * 1024];
+        rng.nextBytes(incompressiblePrefix);
+        System.arraycopy(incompressiblePrefix, 0, overBytes, 0, incompressiblePrefix.length);
         CompoundTag overFast = new CompoundTag();
-        overFast.putByteArray("huge", new byte[net.minecraft.util.FastDeflater.MAX_INPUT_SIZE + 1]);
-        byte[] overRec = RegionFile.tryCompressChunk(overFast);
-        if (overRec == null || overRec.length <= 5 || overRec[4] != 2) {
-            throw new AssertionError("Failed to compress >16 MiB chunk via JDK fallback");
-        }
+        overFast.putByteArray("huge", overBytes);
+        checkStream(overFast);
         checkStream(small);
         if (((byte[]) outBufField.get(ws)).length > 256 * 1024) {
             throw new AssertionError("WriteScratch retained oversized outBuf after JDK fallback");

@@ -199,7 +199,7 @@ public final class VerifyPacketCompression {
                 inputs.add(Unpooled.directBuffer(n).writeBytes(bytes));
             }
             if (file.read() != -1) throw new AssertionError("Unexpected extra data");
-            if (!exact && different.get() == 0) throw new AssertionError("No native output observed");
+            if (!exact && different.get() == 0) throw new AssertionError("No non-JDK compressed output observed");
             var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
             for (int pass = -1; pass < 5; pass++) {
                 long total = 0, allocated = bean.getCurrentThreadAllocatedBytes(), cpu = bean.getCurrentThreadCpuTime();
@@ -347,7 +347,7 @@ public final class VerifyPacketCompression {
                 results.add(pool.submit(() -> cases(seed, exact)));
             }
             for (var result : results) total += result.get();
-            if (!exact && different.get() == 0) throw new AssertionError("No native output observed");
+            if (!exact && different.get() == 0) throw new AssertionError("No non-JDK compressed output observed");
             System.out.println("Verified " + total + " compression cases, limit and pipeline removal, exact=" + exact);
         }
     }
