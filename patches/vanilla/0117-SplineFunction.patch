@@ -1,33 +1,35 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
-index 8556fdd..45ebe65 100644
+index 8556fdd..d4a164a 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
-@@ -27,7 +27,8 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
- 
-     @Override
-     public DensitySampler compileSampler(DensityFunction.CompileContext context) {
--        return new SplineFunction.Sampler(context, this.spline);
-+        boolean yInvariant = (this.domainAxes() & DensityFunction.AXIS_Y) == 0;
-+        return new SplineFunction.Sampler(context, this.spline, yInvariant);
-     }
- 
-     @Override
-@@ -90,8 +91,9 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+@@ -90,27 +90,57 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
  
          private final BoundedFloatFunction<SplineFunction.SplineInput> sampler;
          private final int coordinateCount;
 +        private final boolean yInvariant;
  
--        public Sampler(DensityFunction.CompileContext context, CubicSpline<SplineFunction.Coordinate> spline) {
-+        public Sampler(DensityFunction.CompileContext context, CubicSpline<SplineFunction.Coordinate> spline, boolean yInvariant) {
+         public Sampler(DensityFunction.CompileContext context, CubicSpline<SplineFunction.Coordinate> spline) {
              Map<DensityFunction, SplineFunction.SamplerCoordinate> map = new HashMap();
++            boolean[] allYInv = { true };
  
              this.sampler = CubicSpline.asSampler(spline.mapCoordinates((splinefunction_coordinate) -> {
-@@ -103,14 +105,34 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+                 return (SplineFunction.SamplerCoordinate) map.computeIfAbsent(splinefunction_coordinate.function(), (densityfunction) -> {
+                     int i = map.size();
+                     DensitySampler densitysampler = densityfunction.compileSampler(context);
++                    if (!densitysampler.isYInvariant()) {
++                        allYInv[0] = false;
++                    }
+ 
+                     return new SplineFunction.SamplerCoordinate(densitysampler, i, densityfunction.range());
                  });
              }));
              this.coordinateCount = map.size();
-+            this.yInvariant = yInvariant;
++            this.yInvariant = allYInv[0];
++        }
++
++        @Override
++        public boolean isYInvariant() {
++            return this.yInvariant;
          }
  
          @Override

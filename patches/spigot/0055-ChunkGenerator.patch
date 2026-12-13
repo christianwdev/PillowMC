@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-index e37904285..ed58d9a23 100644
+index e37904285..947f30439 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 @@ -93,6 +93,63 @@ public abstract class ChunkGenerator {
@@ -66,9 +66,15 @@ index e37904285..ed58d9a23 100644
  
      public ChunkGenerator(BiomeSource biomeSource) {
          this(biomeSource, (holder) -> {
-@@ -141,9 +198,9 @@ public abstract class ChunkGenerator {
+@@ -137,14 +194,16 @@ public abstract class ChunkGenerator {
+ 
+     private void doCreateBiomes(Blender blender, RandomState randomState, ChunkAccess protoChunk) {
+         DensityBufferPool densitybufferpool = randomState.acquireDensityBufferPool();
++        SamplerContext samplerContext = SamplerContext.builder().enableCaches().useBufferArena(densitybufferpool).build();
+ 
          try {
-             Climate.Sampler climate_sampler = randomState.createClimateSampler(SamplerContext.builder().enableCaches().useBufferArena(densitybufferpool).build());
+-            Climate.Sampler climate_sampler = randomState.createClimateSampler(SamplerContext.builder().enableCaches().useBufferArena(densitybufferpool).build());
++            Climate.Sampler climate_sampler = randomState.createClimateSampler(samplerContext);
              ChunkPos chunkpos = protoChunk.getPos();
 -            BiomeResolver biomeresolver = this.biomeSource.createResolverForChunk(climate_sampler, QuartPos.fromBlock(chunkpos.getMinBlockX()), QuartPos.fromBlock(protoChunk.getMinY()), QuartPos.fromBlock(chunkpos.getMinBlockZ()), QuartPos.fromBlock(16), QuartPos.fromBlock(protoChunk.getHeight()), QuartPos.fromBlock(16));
 -
@@ -77,9 +83,11 @@ index e37904285..ed58d9a23 100644
 +                protoChunk.fillBiomesFromNoise(this.decorateBiomeResolver(blender, protoChunk, biomeresolver));
 +            }
          } finally {
++            samplerContext.releaseCachedBuffers();
              randomState.releaseDensityBufferPool(densitybufferpool);
          }
-@@ -324,38 +381,55 @@ public abstract class ChunkGenerator {
+ 
+@@ -324,38 +383,55 @@ public abstract class ChunkGenerator {
              SectionPos sectionpos = SectionPos.of(chunkpos, level.getMinSectionY());
              BlockPos blockpos = sectionpos.origin();
              Registry<Structure> registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
@@ -148,7 +156,7 @@ index e37904285..ed58d9a23 100644
                              worldgenrandom.setFeatureSeed(i, i1, l);
                              Supplier<String> supplier = () -> {
                                  Optional optional = registry.getResourceKey(structure).map(Object::toString);
-@@ -383,27 +457,71 @@ public abstract class ChunkGenerator {
+@@ -383,27 +459,71 @@ public abstract class ChunkGenerator {
                      }
  
                      if (l < j) {
@@ -215,7 +223,7 @@ index e37904285..ed58d9a23 100644
 +                                    aint[outPos++] = 64 + Long.numberOfTrailingZeros(hi);
 +                                    hi &= hi - 1L;
 +                                }
-+                            }
+                             }
 +                        } else {
 +                            IntSet intset = new IntArraySet();
 +                            for (int bi = 0; bi < biomeStepArrays.length; ++bi) {
@@ -223,7 +231,7 @@ index e37904285..ed58d9a23 100644
 +                                for (int fi = 0; fi < ba.length; ++fi) {
 +                                    intset.add(ba[fi]);
 +                                }
-                             }
++                            }
 +                            j1 = intset.size();
 +                            aint = intset.toIntArray();
 +                            Arrays.sort(aint);
@@ -238,7 +246,7 @@ index e37904285..ed58d9a23 100644
                          for (int k1 = 0; k1 < j1; ++k1) {
                              int l1 = aint[k1];
                              PlacedFeature placedfeature = (PlacedFeature) featuresorter_stepfeaturedata1.features().get(l1);
-@@ -418,7 +536,16 @@ public abstract class ChunkGenerator {
+@@ -418,7 +538,16 @@ public abstract class ChunkGenerator {
  
                              try {
                                  level.setCurrentlyGenerating(supplier1);
@@ -256,7 +264,7 @@ index e37904285..ed58d9a23 100644
                              } catch (Exception exception1) {
                                  CrashReport crashreport1 = CrashReport.forThrowable(exception1, "Feature placement");
                                  CrashReportCategory crashreportcategory1 = crashreport1.addCategory("Feature");
-@@ -457,17 +584,21 @@ public abstract class ChunkGenerator {
+@@ -457,17 +586,21 @@ public abstract class ChunkGenerator {
  
          org.bukkit.World world = worldgenlevel.getMinecraftWorld().getWorld();
          // only call when a populator is present (prevents unnecessary entity conversion)
@@ -288,7 +296,7 @@ index e37904285..ed58d9a23 100644
          }
      }
      // CraftBukkit end
-@@ -498,26 +629,28 @@ public abstract class ChunkGenerator {
+@@ -498,26 +631,28 @@ public abstract class ChunkGenerator {
      public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(Level level, StructureManager structureManager, MobCategory mobCategory, BlockPos pos) {
          Map<Structure, LongSet> map = structureManager.getAllStructuresAt(pos);
  
@@ -336,7 +344,127 @@ index e37904285..ed58d9a23 100644
                  }
              }
          }
-@@ -599,11 +732,14 @@ public abstract class ChunkGenerator {
+@@ -529,62 +664,79 @@ public abstract class ChunkGenerator {
+         if (!SharedConstants.DEBUG_DISABLE_STRUCTURES) {
+             ChunkPos chunkpos = centerChunk.getPos();
+             RandomState randomstate = state.randomState();
+-            Climate.Sampler climate_sampler = randomstate.createClimateSampler(SamplerContext.builder().enableCaches().build());
++            // PillowMC: lazily create SamplerContext + Climate.Sampler only when at least one structure set hits this chunk (~5% of chunks),
++            // and release cached buffers in finally so zero DensityBuffers leak.
++            SamplerContext lazyCtx = null;
++            Climate.Sampler lazySampler = null;
++            List<Holder<StructureSet>> sets = state.possibleStructureSets();
++            try {
++                for (int si = 0, sCount = sets.size(); si < sCount; ++si) {
++                    Holder<StructureSet> holder = sets.get(si);
++                    StructurePlacement structureplacement = ((StructureSet) holder.value()).placement();
++                    List<StructureSet.StructureSelectionEntry> list = ((StructureSet) holder.value()).structures();
++
++                    boolean alreadyValid = false;
++                    for (int li = 0, lCount = list.size(); li < lCount; ++li) {
++                        StructureStart structurestart = structureManager.getStartForStructure((Structure) list.get(li).structure().value(), centerChunk);
++                        if (structurestart != null && structurestart.isValid()) {
++                            alreadyValid = true;
++                            break;
++                        }
++                    }
++                    if (alreadyValid) {
++                        continue;
++                    }
+ 
+-            state.possibleStructureSets().forEach((holder) -> {
+-                StructurePlacement structureplacement = ((StructureSet) holder.value()).placement();
+-                List<StructureSet.StructureSelectionEntry> list = ((StructureSet) holder.value()).structures();
++                    if (structureplacement.isStructureChunk(state, chunkpos.x(), chunkpos.z())) {
++                        if (lazySampler == null) {
++                            lazyCtx = SamplerContext.builder().enableCaches().build();
++                            lazySampler = randomstate.createClimateSampler(lazyCtx);
++                        }
++                        if (list.size() == 1) {
++                            this.tryGenerateStructure((StructureSet.StructureSelectionEntry) list.get(0), structureManager, registryAccess, randomstate, structureTemplateManager, state.getLevelSeed(), centerChunk, chunkpos, level, lazySampler);
++                        } else {
++                            ArrayList<StructureSet.StructureSelectionEntry> arraylist = new ArrayList(list.size());
+ 
+-                for (StructureSet.StructureSelectionEntry structureset_structureselectionentry : list) {
+-                    StructureStart structurestart = structureManager.getStartForStructure((Structure) structureset_structureselectionentry.structure().value(), centerChunk);
++                            arraylist.addAll(list);
++                            WorldgenRandom worldgenrandom = new WorldgenRandom(new LegacyRandomSource(0L));
+ 
+-                    if (structurestart != null && structurestart.isValid()) {
+-                        return;
+-                    }
+-                }
++                            worldgenrandom.setLargeFeatureSeed(state.getLevelSeed(), chunkpos.x(), chunkpos.z());
++                            int i = 0;
+ 
+-                if (structureplacement.isStructureChunk(state, chunkpos.x(), chunkpos.z())) {
+-                    if (list.size() == 1) {
+-                        this.tryGenerateStructure((StructureSet.StructureSelectionEntry) list.get(0), structureManager, registryAccess, randomstate, structureTemplateManager, state.getLevelSeed(), centerChunk, chunkpos, level, climate_sampler);
+-                    } else {
+-                        ArrayList<StructureSet.StructureSelectionEntry> arraylist = new ArrayList(list.size());
++                            for (StructureSet.StructureSelectionEntry structureset_structureselectionentry1 : arraylist) {
++                                i += structureset_structureselectionentry1.weight();
++                            }
+ 
+-                        arraylist.addAll(list);
+-                        WorldgenRandom worldgenrandom = new WorldgenRandom(new LegacyRandomSource(0L));
++                            while (!arraylist.isEmpty()) {
++                                int j = worldgenrandom.nextInt(i);
++                                int k = 0;
+ 
+-                        worldgenrandom.setLargeFeatureSeed(state.getLevelSeed(), chunkpos.x(), chunkpos.z());
+-                        int i = 0;
++                                for (StructureSet.StructureSelectionEntry structureset_structureselectionentry2 : arraylist) {
++                                    j -= structureset_structureselectionentry2.weight();
++                                    if (j < 0) {
++                                        break;
++                                    }
+ 
+-                        for (StructureSet.StructureSelectionEntry structureset_structureselectionentry1 : arraylist) {
+-                            i += structureset_structureselectionentry1.weight();
+-                        }
++                                    ++k;
++                                }
+ 
+-                        while (!arraylist.isEmpty()) {
+-                            int j = worldgenrandom.nextInt(i);
+-                            int k = 0;
++                                StructureSet.StructureSelectionEntry structureset_structureselectionentry3 = (StructureSet.StructureSelectionEntry) arraylist.get(k);
+ 
+-                            for (StructureSet.StructureSelectionEntry structureset_structureselectionentry2 : arraylist) {
+-                                j -= structureset_structureselectionentry2.weight();
+-                                if (j < 0) {
++                                if (this.tryGenerateStructure(structureset_structureselectionentry3, structureManager, registryAccess, randomstate, structureTemplateManager, state.getLevelSeed(), centerChunk, chunkpos, level, lazySampler)) {
+                                     break;
+                                 }
+ 
+-                                ++k;
++                                arraylist.remove(k);
++                                i -= structureset_structureselectionentry3.weight();
+                             }
+-
+-                            StructureSet.StructureSelectionEntry structureset_structureselectionentry3 = (StructureSet.StructureSelectionEntry) arraylist.get(k);
+-
+-                            if (this.tryGenerateStructure(structureset_structureselectionentry3, structureManager, registryAccess, randomstate, structureTemplateManager, state.getLevelSeed(), centerChunk, chunkpos, level, climate_sampler)) {
+-                                return;
+-                            }
+-
+-                            arraylist.remove(k);
+-                            i -= structureset_structureselectionentry3.weight();
+                         }
+-
+                     }
+                 }
+-            });
++            } finally {
++                if (lazyCtx != null) {
++                    lazyCtx.releaseCachedBuffers();
++                }
++            }
+         }
+     }
+ 
+@@ -599,11 +751,14 @@ public abstract class ChunkGenerator {
  
          if (structurestart.isValid()) {
              // CraftBukkit start
@@ -356,3 +484,18 @@ index e37904285..ed58d9a23 100644
              }
              // CraftBukkit end
              structureManager.setStartForStructure(structure, structurestart, centerChunk);
+@@ -630,9 +785,13 @@ public abstract class ChunkGenerator {
+ 
+         for (int j1 = j - 8; j1 <= j + 8; ++j1) {
+             for (int k1 = k - 8; k1 <= k + 8; ++k1) {
++                ChunkAccess neighbor = level.getChunk(j1, k1);
++                if (!neighbor.hasStructureStarts()) {
++                    continue;
++                }
+                 long l1 = ChunkPos.pack(j1, k1);
+ 
+-                for (StructureStart structurestart : level.getChunk(j1, k1).getAllStarts().values()) {
++                for (StructureStart structurestart : neighbor.getAllStarts().values()) {
+                     try {
+                         if (structurestart.isValid() && structurestart.getBoundingBox().intersects(l, i1, l + 15, i1 + 15)) {
+                             structureManager.addReferenceForStructure(structurestart.getStructure(), l1, centerChunk);
