@@ -1,0 +1,49 @@
+diff --git a/src/main/java/net/minecraft/world/level/gameevent/vibrations/VibrationSystem.java b/src/main/java/net/minecraft/world/level/gameevent/vibrations/VibrationSystem.java
+index 4fae70dcf..4cae0de93 100644
+--- a/src/main/java/net/minecraft/world/level/gameevent/vibrations/VibrationSystem.java
++++ b/src/main/java/net/minecraft/world/level/gameevent/vibrations/VibrationSystem.java
+@@ -209,11 +209,15 @@ public interface VibrationSystem {
+ 
+                     // CraftBukkit start
+                     boolean defaultCancel = !vibrationsystem_user.canReceiveVibration(level, BlockPos.containing(sourcePosition), event, context);
+-                    Entity sourceEntity = context.sourceEntity();
+-                    BlockReceiveGameEvent bukkitEvent = new BlockReceiveGameEvent(CraftGameEvent.minecraftToBukkit(event.value()), CraftBlock.at(level, BlockPos.containing(vec31)), (sourceEntity == null) ? null : sourceEntity.getBukkitEntity());
+-                    bukkitEvent.setCancelled(defaultCancel);
+-                    level.getCraftServer().getPluginManager().callEvent(bukkitEvent);
+-                    if (bukkitEvent.isCancelled()) {
++                    boolean cancelled = defaultCancel;
++                    if (BlockReceiveGameEvent.getHandlerList().getRegisteredListeners().length > 0) {
++                        Entity sourceEntity = context.sourceEntity();
++                        BlockReceiveGameEvent bukkitEvent = new BlockReceiveGameEvent(CraftGameEvent.minecraftToBukkit(event.value()), CraftBlock.at(level, BlockPos.containing(vec31)), (sourceEntity == null) ? null : sourceEntity.getBukkitEntity());
++                        bukkitEvent.setCancelled(defaultCancel);
++                        level.getCraftServer().getPluginManager().callEvent(bukkitEvent);
++                        cancelled = bukkitEvent.isCancelled();
++                    }
++                    if (cancelled) {
+                         // CraftBukkit end
+                         return false;
+                     } else if (isOccluded(level, sourcePosition, vec31)) {
+@@ -240,16 +244,19 @@ public interface VibrationSystem {
+             return (float) Math.sqrt(origin.distSqr(dest));
+         }
+ 
++        private static final Direction[] DIRECTIONS = Direction.values();
++        private static final java.util.function.Predicate<net.minecraft.world.level.block.state.BlockState> OCCLUDES_VIBRATION = (blockstate) -> {
++            return blockstate.is(BlockTags.OCCLUDES_VIBRATION_SIGNALS);
++        };
++
+         private static boolean isOccluded(Level level, Vec3 origin, Vec3 dest) {
+             Vec3 vec32 = new Vec3((double) Mth.floor(origin.x) + 0.5D, (double) Mth.floor(origin.y) + 0.5D, (double) Mth.floor(origin.z) + 0.5D);
+             Vec3 vec33 = new Vec3((double) Mth.floor(dest.x) + 0.5D, (double) Mth.floor(dest.y) + 0.5D, (double) Mth.floor(dest.z) + 0.5D);
+ 
+-            for (Direction direction : Direction.values()) {
++            for (Direction direction : DIRECTIONS) {
+                 Vec3 vec34 = vec32.relative(direction, (double) 1.0E-5F);
+ 
+-                if (level.isBlockInLine(new ClipBlockStateContext(vec34, vec33, (blockstate) -> {
+-                    return blockstate.is(BlockTags.OCCLUDES_VIBRATION_SIGNALS);
+-                })).getType() != HitResult.Type.BLOCK) {
++                if (level.isBlockInLine(new ClipBlockStateContext(vec34, vec33, OCCLUDES_VIBRATION)).getType() != HitResult.Type.BLOCK) {
+                     return false;
+                 }
+             }

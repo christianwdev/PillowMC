@@ -1,0 +1,111 @@
+diff --git a/src/main/java/net/minecraft/world/level/PotentialCalculator.java b/src/main/java/net/minecraft/world/level/PotentialCalculator.java
+index 3a043f5..7e8481c 100644
+--- a/src/main/java/net/minecraft/world/level/PotentialCalculator.java
++++ b/src/main/java/net/minecraft/world/level/PotentialCalculator.java
+@@ -1,20 +1,51 @@
+ package net.minecraft.world.level;
+ 
+-import com.google.common.collect.Lists;
+-import java.util.List;
++import java.util.Arrays;
+ import net.minecraft.core.BlockPos;
+ 
+ public class PotentialCalculator {
+ 
+-    private final List<PotentialCalculator.PointCharge> charges = Lists.newArrayList();
++    // PillowMC: flat parallel primitive arrays for immutable BlockPos (plus lazy mutableRefs fallback for MutableBlockPos parity)
++    private int[] xs;
++    private int[] ys;
++    private int[] zs;
++    private BlockPos[] mutableRefs;
++    private double[] charges;
++    private int size;
+ 
+     public PotentialCalculator() {}
+ 
+     public void addCharge(BlockPos pos, double charge) {
+         if (charge != 0.0D) {
+-            this.charges.add(new PotentialCalculator.PointCharge(pos, charge));
++            int idx = this.size;
++            if (this.xs == null) {
++                this.xs = new int[8];
++                this.ys = new int[8];
++                this.zs = new int[8];
++                this.charges = new double[8];
++            } else if (idx == this.xs.length) {
++                int newCap = idx << 1;
++                this.xs = Arrays.copyOf(this.xs, newCap);
++                this.ys = Arrays.copyOf(this.ys, newCap);
++                this.zs = Arrays.copyOf(this.zs, newCap);
++                this.charges = Arrays.copyOf(this.charges, newCap);
++                if (this.mutableRefs != null) {
++                    this.mutableRefs = Arrays.copyOf(this.mutableRefs, newCap);
++                }
++            }
++            if (pos.getClass() == BlockPos.class) {
++                this.xs[idx] = pos.getX();
++                this.ys[idx] = pos.getY();
++                this.zs[idx] = pos.getZ();
++            } else {
++                if (this.mutableRefs == null) {
++                    this.mutableRefs = new BlockPos[this.xs.length];
++                }
++                this.mutableRefs[idx] = pos;
++            }
++            this.charges[idx] = charge;
++            this.size = idx + 1;
+         }
+-
+     }
+ 
+     public double getPotentialEnergyChange(BlockPos pos, double charge) {
+@@ -22,29 +53,30 @@ public class PotentialCalculator {
+             return 0.0D;
+         } else {
+             double d1 = 0.0D;
++            int px = pos.getX();
++            int py = pos.getY();
++            int pz = pos.getZ();
++            int[] lx = this.xs;
++            int[] ly = this.ys;
++            int[] lz = this.zs;
++            BlockPos[] mrefs = this.mutableRefs;
++            double[] lc = this.charges;
+ 
+-            for (PotentialCalculator.PointCharge potentialcalculator_pointcharge : this.charges) {
+-                d1 += potentialcalculator_pointcharge.getPotentialChange(pos);
++            for (int i = 0, len = this.size; i < len; ++i) {
++                double d0;
++                BlockPos mp = mrefs != null ? mrefs[i] : null;
++                if (mp != null) {
++                    d0 = mp.distSqr(pos);
++                } else {
++                    double dx = (double) lx[i] - (double) px;
++                    double dy = (double) ly[i] - (double) py;
++                    double dz = (double) lz[i] - (double) pz;
++                    d0 = dx * dx + dy * dy + dz * dz;
++                }
++                d1 += d0 == 0.0D ? Double.POSITIVE_INFINITY : lc[i] / Math.sqrt(d0);
+             }
+ 
+             return d1 * charge;
+         }
+     }
+-
+-    private static class PointCharge {
+-
+-        private final BlockPos pos;
+-        private final double charge;
+-
+-        public PointCharge(BlockPos pos, double charge) {
+-            this.pos = pos;
+-            this.charge = charge;
+-        }
+-
+-        public double getPotentialChange(BlockPos pos) {
+-            double d0 = this.pos.distSqr(pos);
+-
+-            return d0 == 0.0D ? Double.POSITIVE_INFINITY : this.charge / Math.sqrt(d0);
+-        }
+-    }
+ }

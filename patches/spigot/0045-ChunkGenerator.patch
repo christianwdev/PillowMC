@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-index e37904285..84b9393a4 100644
+index e37904285..4b1fcbe1e 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 @@ -93,6 +93,19 @@ public abstract class ChunkGenerator {
@@ -141,7 +141,55 @@ index e37904285..84b9393a4 100644
          }
      }
      // CraftBukkit end
-@@ -599,11 +630,14 @@ public abstract class ChunkGenerator {
+@@ -498,26 +529,28 @@ public abstract class ChunkGenerator {
+     public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(Level level, StructureManager structureManager, MobCategory mobCategory, BlockPos pos) {
+         Map<Structure, LongSet> map = structureManager.getAllStructuresAt(pos);
+ 
+-        for (Map.Entry<Structure, LongSet> map_entry : map.entrySet()) {
+-            Structure structure = (Structure) map_entry.getKey();
+-            StructureSpawnOverride structurespawnoverride = (StructureSpawnOverride) structure.spawnOverrides().get(mobCategory);
+-
+-            if (structurespawnoverride != null) {
+-                MutableBoolean mutableboolean = new MutableBoolean(false);
+-                Predicate<StructureStart> predicate = structurespawnoverride.boundingBox() == StructureSpawnOverride.BoundingBoxType.PIECE ? (structurestart) -> {
+-                    return structureManager.structureHasPieceAt(pos, structurestart);
+-                } : (structurestart) -> {
+-                    return structurestart.getBoundingBox().isInside(pos);
+-                };
+-
+-                structureManager.fillStartsForStructure(structure, (LongSet) map_entry.getValue(), (structurestart) -> {
+-                    if (mutableboolean.isFalse() && predicate.test(structurestart)) {
+-                        mutableboolean.setTrue();
++        if (!map.isEmpty()) {
++            for (Map.Entry<Structure, LongSet> map_entry : map.entrySet()) {
++                Structure structure = (Structure) map_entry.getKey();
++                StructureSpawnOverride structurespawnoverride = (StructureSpawnOverride) structure.spawnOverrides().get(mobCategory);
++
++                if (structurespawnoverride != null) {
++                    LongSet refs = (LongSet) map_entry.getValue();
++                    if (!refs.isEmpty()) {
++                        boolean byPiece = structurespawnoverride.boundingBox() == StructureSpawnOverride.BoundingBoxType.PIECE;
++                        boolean matched = false;
++                        it.unimi.dsi.fastutil.longs.LongIterator it = refs.iterator();
++                        while (it.hasNext()) {
++                            long packed = it.nextLong();
++                            StructureStart start = structureManager.getStartForStructure(structure, structureManager.level.getChunk(net.minecraft.world.level.ChunkPos.getX(packed), net.minecraft.world.level.ChunkPos.getZ(packed), ChunkStatus.STRUCTURE_STARTS));
++                            if (!matched && start != null && start.isValid() && (byPiece ? structureManager.structureHasPieceAt(pos, start) : start.getBoundingBox().isInside(pos))) {
++                                matched = true;
++                            }
++                        }
++                        if (matched) {
++                            return structurespawnoverride.spawns();
++                        }
+                     }
+-
+-                });
+-                if (mutableboolean.isTrue()) {
+-                    return structurespawnoverride.spawns();
+                 }
+             }
+         }
+@@ -599,11 +632,14 @@ public abstract class ChunkGenerator {
  
          if (structurestart.isValid()) {
              // CraftBukkit start

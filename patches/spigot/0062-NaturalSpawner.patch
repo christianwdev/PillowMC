@@ -1,0 +1,99 @@
+diff --git a/src/main/java/net/minecraft/world/level/NaturalSpawner.java b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
+index 1e079a08a..88c04b569 100644
+--- a/src/main/java/net/minecraft/world/level/NaturalSpawner.java
++++ b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
+@@ -26,6 +26,7 @@ import net.minecraft.util.profiling.Profiler;
+ import net.minecraft.util.profiling.ProfilerFiller;
+ import net.minecraft.util.random.WeightedList;
+ import net.minecraft.world.attribute.EnvironmentAttributeReader;
++import net.minecraft.world.attribute.EnvironmentAttributeSystem;
+ import net.minecraft.world.attribute.EnvironmentAttributes;
+ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.entity.EntitySpawnReason;
+@@ -79,7 +80,9 @@ public final class NaturalSpawner {
+     public static NaturalSpawner.SpawnState createState(int spawnableChunkCount, ServerLevel level, NaturalSpawner.ChunkGetter chunkGetter, LocalMobCapCalculator localMobCapCalculator) {
+         Iterable<Entity> iterable = level.getAllEntities();
+         PotentialCalculator potentialcalculator = new PotentialCalculator();
+-        Object2IntOpenHashMap<MobCategory> object2intopenhashmap = new Object2IntOpenHashMap();
++        Object2IntOpenHashMap<MobCategory> object2intopenhashmap = new Object2IntOpenHashMap(MobCategory.values().length);
++        EnvironmentAttributeReader envReader = level.environmentAttributes();
++        EnvironmentAttributeSystem eas = envReader instanceof EnvironmentAttributeSystem sys ? sys : null;
+ 
+         for (Entity entity : iterable) {
+             if (entity instanceof Mob mob) {
+@@ -94,7 +97,25 @@ public final class NaturalSpawner {
+                 BlockPos blockpos = entity.blockPosition();
+ 
+                 chunkGetter.query(ChunkPos.pack(blockpos), (levelchunk) -> {
+-                    MobSpawnSettings mobspawnsettings = (MobSpawnSettings) level.environmentAttributes().getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, blockpos);
++                    MobSpawnSettings mobspawnsettings = null;
++                    if (eas != null && eas.isPureBiomeNaturalMobSpawns()) {
++                        int k1 = (blockpos.getX() - 2) >> 2;
++                        int l1 = (blockpos.getY() - 2) >> 2;
++                        int i2 = (blockpos.getZ() - 2) >> 2;
++                        if ((k1 & 3) != 3 && (l1 & 3) != 3 && (i2 & 3) != 3) {
++                            int secIdx = (l1 >> 2) - levelchunk.getMinSectionY();
++                            net.minecraft.world.level.chunk.LevelChunkSection[] secs = levelchunk.getSections();
++                            if (secIdx >= 0 && secIdx < secs.length) {
++                                Holder<Biome> single = secs[secIdx].getSingleBiome();
++                                if (single != null) {
++                                    mobspawnsettings = eas.getNaturalMobSpawnsForBiome(single.value());
++                                }
++                            }
++                        }
++                    }
++                    if (mobspawnsettings == null) {
++                        mobspawnsettings = (MobSpawnSettings) envReader.getValue(EnvironmentAttributes.NATURAL_MOB_SPAWNS, blockpos);
++                    }
+                     MobSpawnSettings.MobSpawnCost mobspawnsettings_mobspawncost = mobspawnsettings.getMobSpawnCost(entity.getType());
+ 
+                     if (mobspawnsettings_mobspawncost != null) {
+@@ -150,11 +171,7 @@ public final class NaturalSpawner {
+ 
+         for (MobCategory mobcategory : spawningCategories) {
+             if (state.canSpawnForCategoryLocal(mobcategory, chunk.getPos())) {
+-                Objects.requireNonNull(state);
+-                NaturalSpawner.SpawnPredicate naturalspawner_spawnpredicate = state::canSpawn;
+-
+-                Objects.requireNonNull(state);
+-                spawnCategoryForChunk(mobcategory, level, chunk, naturalspawner_spawnpredicate, state::afterSpawn);
++                spawnCategoryForChunk(mobcategory, level, chunk, state.cachedCanSpawn, state.cachedAfterSpawn);
+             }
+         }
+ 
+@@ -262,13 +279,20 @@ public final class NaturalSpawner {
+         } else {
+             LevelData.RespawnData leveldata_respawndata = level.getRespawnData();
+ 
+-            if (leveldata_respawndata.dimension() == level.dimension() && leveldata_respawndata.pos().closerToCenterThan(new Vec3((double) pos.getX() + 0.5D, (double) pos.getY(), (double) pos.getZ() + 0.5D), 24.0D)) {
+-                return false;
+-            } else {
+-                ChunkPos chunkpos = ChunkPos.containing(pos);
+-
+-                return Objects.equals(chunkpos, chunk.getPos()) || level.canSpawnEntitiesInChunk(chunkpos);
++            if (leveldata_respawndata.dimension() == level.dimension()) {
++                BlockPos respawnPos = leveldata_respawndata.pos();
++                double dx = (double) pos.getX() - (double) respawnPos.getX();
++                double dy = (double) pos.getY() - ((double) respawnPos.getY() + 0.5D);
++                double dz = (double) pos.getZ() - (double) respawnPos.getZ();
++                if (dx * dx + dy * dy + dz * dz < 576.0D) {
++                    return false;
++                }
++            }
++            ChunkPos curChunkPos = chunk.getPos();
++            if ((pos.getX() >> 4) == curChunkPos.x() && (pos.getZ() >> 4) == curChunkPos.z()) {
++                return true;
+             }
++            return level.canSpawnEntitiesInChunk(ChunkPos.containing(pos));
+         }
+     }
+ 
+@@ -440,6 +464,8 @@ public final class NaturalSpawner {
+         private @Nullable BlockPos lastCheckedPos;
+         private @Nullable EntityType<?> lastCheckedType;
+         private double lastCharge;
++        private final NaturalSpawner.SpawnPredicate cachedCanSpawn = this::canSpawn;
++        private final NaturalSpawner.AfterSpawnCallback cachedAfterSpawn = this::afterSpawn;
+ 
+         private SpawnState(int spawnableChunkCount, Object2IntOpenHashMap<MobCategory> mobCategoryCounts, PotentialCalculator spawnPotential, LocalMobCapCalculator localMobCapCalculator) {
+             this.spawnableChunkCount = spawnableChunkCount;
