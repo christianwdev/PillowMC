@@ -1,0 +1,136 @@
+diff --git a/src/main/java/net/minecraft/network/CipherBase.java b/src/main/java/net/minecraft/network/CipherBase.java
+index 7abca23..66e5fc8 100644
+--- a/src/main/java/net/minecraft/network/CipherBase.java
++++ b/src/main/java/net/minecraft/network/CipherBase.java
+@@ -4,46 +4,105 @@ import io.netty.buffer.ByteBuf;
+ import io.netty.channel.ChannelHandlerContext;
+ import javax.crypto.Cipher;
+ import javax.crypto.ShortBufferException;
++import net.minecraft.util.IdleScratch;
+ 
+ public class CipherBase {
+ 
++    private static final int CHUNK_SIZE = 8192;
++    private static final IdleScratch<byte[]> SCRATCH_IN = new IdleScratch<>(() -> new byte[CHUNK_SIZE]);
++    private static final IdleScratch<byte[]> SCRATCH_OUT = new IdleScratch<>(() -> new byte[CHUNK_SIZE + 32]);
+     private final Cipher cipher;
+-    private byte[] heapIn = new byte[0];
+-    private byte[] heapOut = new byte[0];
+ 
+     protected CipherBase(Cipher cipher) {
+         this.cipher = cipher;
+     }
+ 
+-    private byte[] bufToByte(ByteBuf in) {
+-        int i = in.readableBytes();
+-
+-        if (this.heapIn.length < i) {
+-            this.heapIn = new byte[i];
+-        }
+-
+-        in.readBytes(this.heapIn, 0, i);
+-        return this.heapIn;
+-    }
+-
++    // PillowMC: 8 KiB IdleScratch chunking eliminates permanent per-connection heapIn/heapOut arrays
++    // AND avoids CipherSpi.bufferCrypt temporary byte[] allocations on direct ByteBufs.
+     protected ByteBuf decipher(ChannelHandlerContext ctx, ByteBuf in) throws ShortBufferException {
+-        int i = in.readableBytes();
+-        byte[] abyte = this.bufToByte(in);
+-        ByteBuf bytebuf1 = ctx.alloc().heapBuffer(this.cipher.getOutputSize(i));
++        int readable = in.readableBytes();
++        int outSize = this.cipher.getOutputSize(readable);
++        ByteBuf out = ctx.alloc().heapBuffer(outSize);
+ 
+-        bytebuf1.writerIndex(this.cipher.update(abyte, 0, i, bytebuf1.array(), bytebuf1.arrayOffset()));
+-        return bytebuf1;
++        try {
++            if (readable > 0) {
++                byte[] dst = out.array();
++                int dstOff = out.arrayOffset();
++                if (in.hasArray()) {
++                    int written = this.cipher.update(in.array(), in.arrayOffset() + in.readerIndex(), readable, dst, dstOff);
++                    in.readerIndex(in.readerIndex() + readable);
++                    out.writerIndex(written);
++                } else {
++                    byte[] tmp = SCRATCH_IN.get();
++                    int remaining = readable;
++                    int written = 0;
++                    while (remaining > 0) {
++                        int step = Math.min(remaining, CHUNK_SIZE);
++                        in.readBytes(tmp, 0, step);
++                        written += this.cipher.update(tmp, 0, step, dst, dstOff + written);
++                        remaining -= step;
++                    }
++                    out.writerIndex(written);
++                }
++            }
++            return out;
++        } catch (Throwable t) {
++            out.release();
++            throw t;
++        }
+     }
+ 
+     protected void encipher(ByteBuf in, ByteBuf out) throws ShortBufferException {
+-        int i = in.readableBytes();
+-        byte[] abyte = this.bufToByte(in);
+-        int j = this.cipher.getOutputSize(i);
+-
+-        if (this.heapOut.length < j) {
+-            this.heapOut = new byte[j];
++        int readable = in.readableBytes();
++        if (readable == 0) {
++            return;
++        }
++        int outSize = this.cipher.getOutputSize(readable);
++        out.ensureWritable(outSize);
++        if (in.hasArray() && out.hasArray()) {
++            int written = this.cipher.update(in.array(), in.arrayOffset() + in.readerIndex(), readable, out.array(), out.arrayOffset() + out.writerIndex());
++            in.readerIndex(in.readerIndex() + readable);
++            out.writerIndex(out.writerIndex() + written);
++            return;
++        }
++        if (out.hasArray()) {
++            byte[] tmpIn = SCRATCH_IN.get();
++            byte[] dst = out.array();
++            int dstBase = out.arrayOffset() + out.writerIndex();
++            int remaining = readable;
++            int written = 0;
++            while (remaining > 0) {
++                int step = Math.min(remaining, CHUNK_SIZE);
++                in.readBytes(tmpIn, 0, step);
++                written += this.cipher.update(tmpIn, 0, step, dst, dstBase + written);
++                remaining -= step;
++            }
++            out.writerIndex(out.writerIndex() + written);
++            return;
++        }
++        byte[] tmpOut = SCRATCH_OUT.get();
++        if (in.hasArray()) {
++            byte[] src = in.array();
++            int srcOff = in.arrayOffset() + in.readerIndex();
++            int remaining = readable;
++            while (remaining > 0) {
++                int step = Math.min(remaining, CHUNK_SIZE);
++                int n = this.cipher.update(src, srcOff, step, tmpOut, 0);
++                out.writeBytes(tmpOut, 0, n);
++                srcOff += step;
++                remaining -= step;
++            }
++            in.readerIndex(in.readerIndex() + readable);
++            return;
++        }
++        byte[] tmpIn = SCRATCH_IN.get();
++        int remaining = readable;
++        while (remaining > 0) {
++            int step = Math.min(remaining, CHUNK_SIZE);
++            in.readBytes(tmpIn, 0, step);
++            int n = this.cipher.update(tmpIn, 0, step, tmpOut, 0);
++            out.writeBytes(tmpOut, 0, n);
++            remaining -= step;
+         }
+-
+-        out.writeBytes(this.heapOut, 0, this.cipher.update(abyte, 0, i, this.heapOut));
+     }
+ }

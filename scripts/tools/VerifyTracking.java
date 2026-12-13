@@ -177,11 +177,32 @@ public final class VerifyTracking extends JavaPlugin {
         } else if (tick == 30) {
             verify(true);
             passengers();
+            // Verify ChunkMap.getPlayers(ChunkPos, false/true), SynchedEntityData/ServerEntity lazy trackedDataValues, and PlayerList vanish privacy
+            var targetChunk = new net.minecraft.world.level.ChunkPos(0, 0);
+            var chunkPlayers = map.getPlayers(targetChunk, false);
+            for (ServerPlayer sp : players) {
+                if (!chunkPlayers.contains(sp)) throw new AssertionError("getPlayers missing " + sp.getScoreboardName());
+            }
+            target.setCustomName("PillowMetaCheck");
+            target.setCustomNameVisible(true);
+            var nmsTarget = ((CraftEntity) target).getHandle();
+            var dirty = nmsTarget.getEntityData().packDirty();
+            if (dirty == null || dirty.isEmpty()) throw new AssertionError("expected dirty entity data");
+            if (nmsTarget.getEntityData().packDirty() != null) throw new AssertionError("expected clean after packDirty");
             viewer.hideEntity(this, target);
             verify(false);
         } else if (tick == 32) {
             viewer.showEntity(this, target);
             verify(true);
+            if (!"PillowMetaCheck".equals(target.getCustomName())) throw new AssertionError("lost custom name after re-pair");
+            if (players.size() >= 2) {
+                Player other = players.get(1).getBukkitEntity();
+                viewer.hidePlayer(this, other);
+                if (viewer.canSee(other)) throw new AssertionError("vanished player visible");
+                MinecraftServer.getServer().getPlayerList().tick();
+                viewer.showPlayer(this, other);
+                if (!viewer.canSee(other)) throw new AssertionError("unvanished player hidden");
+            }
         } else if (tick == 34) {
             viewer.teleport(home.clone().add(-128, 0, 0));
             verify(false);

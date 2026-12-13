@@ -1,0 +1,88 @@
+diff --git a/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java b/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java
+index 7861052..4eeda9e 100644
+--- a/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java
++++ b/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java
+@@ -1,28 +1,72 @@
+ package net.minecraft.network;
+ 
+ import io.netty.buffer.ByteBuf;
++import io.netty.buffer.CompositeByteBuf;
+ import io.netty.channel.ChannelHandler.Sharable;
+ import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelOutboundHandlerAdapter;
++import io.netty.channel.ChannelPromise;
+ import io.netty.handler.codec.EncoderException;
+-import io.netty.handler.codec.MessageToByteEncoder;
+ 
+ @Sharable
+-public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf> {
++public class Varint21LengthFieldPrepender extends ChannelOutboundHandlerAdapter {
+ 
+     public static final int MAX_VARINT21_BYTES = 3;
++    private static final int INLINE_COPY_THRESHOLD = 64;
+ 
+     public Varint21LengthFieldPrepender() {}
+ 
+-    protected void encode(ChannelHandlerContext ctx, ByteBuf msg, ByteBuf out) {
+-        int i = msg.readableBytes();
+-        int j = VarInt.getByteSize(i);
++    @Override
++    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
++        if (!(msg instanceof ByteBuf buf)) {
++            ctx.write(msg, promise);
++            return;
++        }
++        int len = buf.readableBytes();
++        int headerLen = VarInt.getByteSize(len);
++
++        if (headerLen > MAX_VARINT21_BYTES) {
++            buf.release();
++            throw new EncoderException("Packet too large: size " + len + " is over 8");
++        }
++
++        // PillowMC: small packets inline into 1 buffer; larger payloads frame zero-copy as a single atomic CompositeByteBuf
++        if (len <= INLINE_COPY_THRESHOLD) {
++            ByteBuf framed = null;
++            try {
++                framed = ctx.alloc().ioBuffer(headerLen + len, headerLen + len);
++                VarInt.write(framed, len);
++                framed.writeBytes(buf, buf.readerIndex(), len);
++            } catch (Throwable t) {
++                if (framed != null) {
++                    framed.release();
++                }
++                throw t;
++            } finally {
++                buf.release();
++            }
++            ctx.write(framed, promise);
++            return;
++        }
+ 
+-        if (j > 3) {
+-            throw new EncoderException("Packet too large: size " + i + " is over 8");
+-        } else {
+-            out.ensureWritable(j + i);
+-            VarInt.write(out, i);
+-            out.writeBytes(msg, msg.readerIndex(), i);
++        ByteBuf header = null;
++        CompositeByteBuf composite = null;
++        try {
++            header = ctx.alloc().ioBuffer(headerLen, headerLen);
++            VarInt.write(header, len);
++            composite = ctx.alloc().compositeBuffer(2);
++            composite.addComponents(true, header, buf);
++        } catch (Throwable t) {
++            if (composite != null) {
++                composite.release();
++            } else {
++                if (header != null) {
++                    header.release();
++                }
++                buf.release();
++            }
++            throw t;
+         }
++        ctx.write(composite, promise);
+     }
+ }

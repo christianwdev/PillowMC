@@ -3,6 +3,12 @@ package net.minecraft.network;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.CorruptedFrameException;
+import io.netty.handler.codec.EncoderException;
+import io.netty.util.ResourceLeakDetector;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.lang.management.ManagementFactory;
@@ -190,12 +196,122 @@ public final class VerifyPacketCompression {
         }
     }
 
+    private static void verifyNettyPipeline(boolean exact) throws Exception {
+        ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
+        byte[] keyBytes = new byte[16];
+        for (int i = 0; i < 16; i++) keyBytes[i] = (byte) (0x3A + i * 7);
+        SecretKeySpec key = new SecretKeySpec(keyBytes, "AES");
+        IvParameterSpec iv = new IvParameterSpec(keyBytes);
+
+        Cipher enc = Cipher.getInstance("AES/CFB8/NoPadding");
+        enc.init(Cipher.ENCRYPT_MODE, key, iv);
+        Cipher dec = Cipher.getInstance("AES/CFB8/NoPadding");
+        dec.init(Cipher.DECRYPT_MODE, key, iv);
+        Cipher oracleEnc = Cipher.getInstance("AES/CFB8/NoPadding");
+        oracleEnc.init(Cipher.ENCRYPT_MODE, key, iv);
+
+        EmbeddedChannel tx = new EmbeddedChannel(
+                new CipherEncoder(enc),
+                new Varint21LengthFieldPrepender(),
+                new CompressionEncoder(256));
+        EmbeddedChannel rx = new EmbeddedChannel(
+                new CipherDecoder(dec),
+                new Varint21FrameDecoder(null),
+                new CompressionDecoder(256, true));
+        try {
+            Random rnd = new Random(0x5E771E5L);
+            int[] lengths = {0, 1, 15, 63, 64, 65, 127, 255, 256, 257, 1024, 16384};
+            for (int len : lengths) {
+                byte[] payload = new byte[len];
+                rnd.nextBytes(payload);
+                for (int kind = 0; kind < 5; kind++) {
+                    ByteBuf in = input(payload, kind);
+                    if (!tx.writeOutbound(in)) throw new AssertionError("Missing tx outbound len=" + len);
+                    // Drain all outbound ByteBuf chunks (supports multi-buf zero-copy framing)
+                    var wire = new ByteArrayOutputStream();
+                    ByteBuf chunk;
+                    while ((chunk = tx.readOutbound()) != null) {
+                        byte[] tmp = new byte[chunk.readableBytes()];
+                        chunk.readBytes(tmp);
+                        wire.writeBytes(tmp);
+                        chunk.release();
+                    }
+                    byte[] actualWire = wire.toByteArray();
+                    if (exact) {
+                        byte[] compressed = reference(payload, 256);
+                        var framed = new ByteArrayOutputStream();
+                        int fl = compressed.length;
+                        while (fl >= 128) { framed.write(fl | 128); fl >>>= 7; }
+                        framed.write(fl);
+                        framed.writeBytes(compressed);
+                        byte[] expectedWire = oracleEnc.update(framed.toByteArray());
+                        if (!Arrays.equals(actualWire, expectedWire)) {
+                            throw new AssertionError("Encrypted+framed wire mismatch len=" + len + " kind=" + kind);
+                        }
+                    }
+                    // Feed wire bytes into rx (fragmented for small payloads to test Varint21FrameDecoder partial reads)
+                    if (actualWire.length <= 80) {
+                        for (byte b : actualWire) {
+                            rx.writeInbound(Unpooled.wrappedBuffer(new byte[]{b}));
+                        }
+                    } else {
+                        int split = actualWire.length / 3;
+                        rx.writeInbound(Unpooled.wrappedBuffer(actualWire, 0, split));
+                        rx.writeInbound(Unpooled.wrappedBuffer(actualWire, split, actualWire.length - split));
+                    }
+                    ByteBuf decoded = rx.readInbound();
+                    if (decoded == null) throw new AssertionError("Missing rx decoded len=" + len);
+                    try {
+                        byte[] got = new byte[decoded.readableBytes()];
+                        decoded.readBytes(got);
+                        if (!Arrays.equals(got, payload)) {
+                            throw new AssertionError("Round-trip payload mismatch len=" + len + " kind=" + kind);
+                        }
+                    } finally {
+                        decoded.release();
+                    }
+                }
+            }
+            // Error paths: zero-length frame & >21-bit header
+            EmbeddedChannel badRx = new EmbeddedChannel(new Varint21FrameDecoder(null));
+            try {
+                try {
+                    badRx.writeInbound(Unpooled.wrappedBuffer(new byte[]{0}));
+                    throw new AssertionError("Accepted 0-length frame");
+                } catch (CorruptedFrameException expected) {}
+                try {
+                    badRx.writeInbound(Unpooled.wrappedBuffer(new byte[]{(byte) 0x80, (byte) 0x80, (byte) 0x80, 0x01}));
+                    throw new AssertionError("Accepted >21-bit frame header");
+                } catch (CorruptedFrameException expected) {}
+            } finally {
+                badRx.finishAndReleaseAll();
+            }
+            // Oversized outbound payload rejected cleanly without leak
+            EmbeddedChannel badTx = new EmbeddedChannel(new Varint21LengthFieldPrepender());
+            try {
+                ByteBuf huge = Unpooled.buffer(2097152).writeZero(2097152);
+                try {
+                    badTx.writeOutbound(huge);
+                    throw new AssertionError("Accepted oversized frame");
+                } catch (EncoderException expected) {
+                    if (huge.refCnt() != 0) throw new AssertionError("Leaked oversized frame ByteBuf");
+                }
+            } finally {
+                badTx.finishAndReleaseAll();
+            }
+        } finally {
+            tx.finishAndReleaseAll();
+            rx.finishAndReleaseAll();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         boolean exact = !Boolean.getBoolean("pillow.test.nativePackets");
         if (args.length == 1) {
             profile(Path.of(args[0]), exact);
             return;
         }
+        verifyNettyPipeline(exact);
         try (var pool = Executors.newFixedThreadPool(4)) {
             int total = 0;
             var results = new ArrayList<java.util.concurrent.Future<Integer>>();

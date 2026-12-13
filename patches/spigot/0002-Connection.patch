@@ -1,0 +1,272 @@
+diff --git a/src/main/java/net/minecraft/network/Connection.java b/src/main/java/net/minecraft/network/Connection.java
+index d27c588db..8ccd338aa 100644
+--- a/src/main/java/net/minecraft/network/Connection.java
++++ b/src/main/java/net/minecraft/network/Connection.java
+@@ -28,6 +28,7 @@ import java.nio.channels.ClosedChannelException;
+ import java.util.Objects;
+ import java.util.Queue;
+ import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.function.Consumer;
+ import javax.crypto.Cipher;
+ import net.minecraft.SharedConstants;
+@@ -73,6 +74,16 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     private final PacketFlow receiving;
+     private volatile boolean sendLoginDisconnect = true;
+     private final Queue<Consumer<Connection>> pendingActions = Queues.newConcurrentLinkedQueue();
++    // PillowMC: batched single-Runnable eventLoop drain eliminates per-packet lambda allocation & Netty selector wakeups
++    private static final QueuedPacket FLUSH_SENTINEL = new QueuedPacket(null, null, true);
++    private static final QueuedPacket CLOSE_SENTINEL = new QueuedPacket(null, null, true);
++    private final Queue<QueuedPacket> outboundQueue = Queues.newConcurrentLinkedQueue();
++    private final AtomicBoolean drainScheduled = new AtomicBoolean(false);
++    private final AtomicBoolean pendingFlush = new AtomicBoolean(false);
++    private final Runnable drainTask = this::drainOutboundQueue;
++    private boolean eventLoopUnflushed; // event-loop-only unflushed write tracker
++    private boolean drainingOutbound; // event-loop-only reentrancy guard
++    private boolean awaitingListenerBarrier; // event-loop-only barrier while an async listener (e.g. setupCompression) is pending
+     public Channel channel;
+     public SocketAddress address;
+     // Spigot Start
+@@ -261,6 +272,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+             boolean flag = protocol.id() == ConnectionProtocol.LOGIN;
+ 
++            this.drainOutboundBeforePipelineChange();
+             syncAfterConfigurationChange(this.channel.writeAndFlush(unconfiguredpipelinehandler_outboundconfigurationtask.andThen((channelhandlercontext) -> {
+                 this.sendLoginDisconnect = flag;
+             })));
+@@ -332,14 +344,144 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+ 
+     }
+ 
++    private static final class QueuedPacket {
++        final @Nullable Packet<?> packet;
++        final @Nullable ChannelFutureListener listener;
++        final boolean flush;
++
++        QueuedPacket(@Nullable Packet<?> packet, @Nullable ChannelFutureListener listener, boolean flush) {
++            this.packet = packet;
++            this.listener = listener;
++            this.flush = flush;
++        }
++    }
++
++    private void drainOutboundQueue() {
++        if (this.drainingOutbound || this.awaitingListenerBarrier) {
++            return;
++        }
++        this.drainingOutbound = true;
++        boolean shouldFlush = false;
++        boolean shouldClose = false;
++        try {
++            for (;;) {
++                QueuedPacket qp;
++                while ((qp = this.outboundQueue.poll()) != null) {
++                    if (qp == FLUSH_SENTINEL) {
++                        shouldFlush = true;
++                        continue;
++                    }
++                    if (qp == CLOSE_SENTINEL) {
++                        shouldClose = true;
++                        break;
++                    }
++                    if (qp.listener != null) {
++                        ChannelFuture future = qp.flush ? this.channel.writeAndFlush(qp.packet) : this.channel.write(qp.packet);
++                        if (qp.flush) {
++                            this.eventLoopUnflushed = false;
++                            shouldFlush = false;
++                        } else {
++                            this.eventLoopUnflushed = true;
++                        }
++                        future.addListener(qp.listener);
++                        if (qp.flush && !future.isDone()) {
++                            // Ordered barrier for flushed listener callbacks (e.g. setupCompression / disconnect):
++                            // writeAndFlush has already flushed the socket, so future will complete without deadlock.
++                            this.awaitingListenerBarrier = true;
++                            future.addListener((f) -> {
++                                this.awaitingListenerBarrier = false;
++                                this.drainOutboundQueue();
++                            });
++                            return;
++                        }
++                    } else if (qp.flush) {
++                        this.channel.writeAndFlush(qp.packet, this.channel.voidPromise());
++                        this.eventLoopUnflushed = false;
++                        shouldFlush = false;
++                    } else {
++                        this.channel.write(qp.packet, this.channel.voidPromise());
++                        this.eventLoopUnflushed = true;
++                    }
++                }
++                if (shouldFlush || (shouldClose && this.eventLoopUnflushed)) {
++                    this.channel.flush();
++                    this.eventLoopUnflushed = false;
++                    shouldFlush = false;
++                }
++                if (shouldClose) {
++                    this.pendingFlush.set(false);
++                    this.drainScheduled.set(false);
++                    this.channel.close();
++                    return;
++                }
++                if (!this.eventLoopUnflushed) {
++                    this.pendingFlush.set(false);
++                }
++                this.drainScheduled.set(false);
++                if (this.outboundQueue.isEmpty() || !this.drainScheduled.compareAndSet(false, true)) {
++                    break;
++                }
++            }
++        } finally {
++            this.drainingOutbound = false;
++            if (shouldFlush) {
++                this.channel.flush();
++                this.eventLoopUnflushed = false;
++            }
++        }
++    }
++
++    private void scheduleDrain() {
++        if (this.drainScheduled.compareAndSet(false, true)) {
++            try {
++                this.channel.eventLoop().execute(this.drainTask);
++            } catch (RejectedExecutionException rejected) {
++                this.drainScheduled.set(false);
++                throw rejected;
++            }
++        }
++    }
++
++    private void drainOutboundBeforePipelineChange() {
++        if (this.channel == null) {
++            return;
++        }
++        if (this.channel.eventLoop().inEventLoop()) {
++            // Never drain packets queued AFTER the packet whose listener is currently mutating the pipeline.
++            if (!this.drainingOutbound && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
++                this.drainOutboundQueue();
++            }
++        } else if ((this.drainScheduled.get() || !this.outboundQueue.isEmpty()) && this.channel.isRegistered() && this.channel.isOpen()) {
++            this.channel.eventLoop().submit(this.drainTask).syncUninterruptibly();
++        }
++    }
++
+     private void sendPacket(Packet<?> packet, @Nullable ChannelFutureListener listener, boolean flush) {
+         ++this.sentPackets;
+         if (this.channel.eventLoop().inEventLoop()) {
++            if (!this.drainingOutbound && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
++                this.drainOutboundQueue();
++            }
++            if (this.awaitingListenerBarrier) {
++                this.outboundQueue.add(new QueuedPacket(packet, listener, flush));
++                if (!flush) {
++                    this.pendingFlush.set(true);
++                }
++                return;
++            }
++            if (!flush) {
++                this.eventLoopUnflushed = true;
++                this.pendingFlush.set(true);
++            } else {
++                this.eventLoopUnflushed = false;
++            }
+             this.doSendPacket(packet, listener, flush);
+         } else {
+-            this.channel.eventLoop().execute(() -> {
+-                this.doSendPacket(packet, listener, flush);
+-            });
++            this.outboundQueue.add(new QueuedPacket(packet, listener, flush));
++            if (!flush) {
++                this.pendingFlush.set(true);
++            }
++            this.scheduleDrain();
+         }
+ 
+     }
+@@ -367,18 +509,31 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private void flush() {
++        if (!this.pendingFlush.get() && this.outboundQueue.isEmpty()) {
++            return;
++        }
+         if (this.channel.eventLoop().inEventLoop()) {
+-            this.channel.flush();
+-        } else {
+-            this.channel.eventLoop().execute(() -> {
++            if (!this.drainingOutbound && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
++                this.drainOutboundQueue();
++            }
++            if (!this.awaitingListenerBarrier) {
+                 this.channel.flush();
+-            });
++                this.eventLoopUnflushed = false;
++                if (this.outboundQueue.isEmpty()) {
++                    this.pendingFlush.set(false);
++                }
++            } else {
++                this.outboundQueue.add(FLUSH_SENTINEL);
++            }
++        } else {
++            this.outboundQueue.add(FLUSH_SENTINEL);
++            this.scheduleDrain();
+         }
+ 
+     }
+ 
+     private void flushQueue() {
+-        if (this.channel != null && this.channel.isOpen()) {
++        if (this.channel != null && this.channel.isOpen() && !this.pendingActions.isEmpty()) {
+             synchronized (this.pendingActions) {
+                 Consumer<Connection> consumer;
+ 
+@@ -402,8 +557,8 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+             this.handleDisconnection();
+         }
+ 
+-        if (this.channel != null) {
+-            this.channel.flush();
++        if (this.channel != null && (this.pendingFlush.get() || !this.outboundQueue.isEmpty())) {
++            this.flush();
+         }
+ 
+         if (this.tickCount++ % 20 == 0) {
+@@ -444,8 +599,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+ 
+         if (this.isConnected()) {
+-            this.channel.close(); // We can't wait as this may be called from an event loop.
+             this.disconnectionDetails = details;
++            if (this.channel.eventLoop().inEventLoop()) {
++                if (!this.drainingOutbound && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
++                    this.drainOutboundQueue();
++                }
++                this.channel.close(); // We can't wait as this may be called from an event loop.
++            } else if (!this.outboundQueue.isEmpty() || this.drainScheduled.get()) {
++                // Serialize close behind any queued disconnect reason packet
++                this.outboundQueue.add(CLOSE_SENTINEL);
++                this.scheduleDrain();
++            } else {
++                this.channel.close();
++            }
+         }
+ 
+     }
+@@ -562,6 +728,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     public void setEncryptionKey(Cipher decryptCipher, Cipher encryptCipher) {
++        this.drainOutboundBeforePipelineChange();
+         this.channel.pipeline().addBefore("splitter", "decrypt", new CipherDecoder(decryptCipher));
+         this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encryptCipher));
+     }
+@@ -590,6 +757,9 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     public void setupCompression(int threshold, boolean validateDecompressed) {
++        if (this.channel != null && !this.channel.eventLoop().inEventLoop()) {
++            this.drainOutboundBeforePipelineChange();
++        }
+         if (threshold >= 0) {
+             ChannelHandler channelhandler = this.channel.pipeline().get("decompress");
+ 

@@ -1,0 +1,88 @@
+diff --git a/src/main/java/net/minecraft/network/Varint21FrameDecoder.java b/src/main/java/net/minecraft/network/Varint21FrameDecoder.java
+index ea18d20..57b7d2e 100644
+--- a/src/main/java/net/minecraft/network/Varint21FrameDecoder.java
++++ b/src/main/java/net/minecraft/network/Varint21FrameDecoder.java
+@@ -1,7 +1,6 @@
+ package net.minecraft.network;
+ 
+ import io.netty.buffer.ByteBuf;
+-import io.netty.buffer.Unpooled;
+ import io.netty.channel.ChannelHandlerContext;
+ import io.netty.handler.codec.ByteToMessageDecoder;
+ import io.netty.handler.codec.CorruptedFrameException;
+@@ -11,53 +10,45 @@ import org.jspecify.annotations.Nullable;
+ public class Varint21FrameDecoder extends ByteToMessageDecoder {
+ 
+     private static final int MAX_VARINT21_BYTES = 3;
+-    private final ByteBuf helperBuf = Unpooled.directBuffer(3);
+     private final @Nullable BandwidthDebugMonitor monitor;
+ 
+     public Varint21FrameDecoder(@Nullable BandwidthDebugMonitor monitor) {
+         this.monitor = monitor;
+     }
+ 
+-    protected void handlerRemoved0(ChannelHandlerContext ctx) {
+-        this.helperBuf.release();
+-    }
++    // PillowMC: stack-local VarInt21 decode (no per-connection off-heap helperBuf) + zero-copy readRetainedSlice
++    protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
++        in.markReaderIndex();
++        int length = 0;
++        int shift = 0;
++        boolean complete = false;
+ 
+-    private static boolean copyVarint(ByteBuf in, ByteBuf out) {
+-        for (int i = 0; i < 3; ++i) {
++        for (int idx = 0; idx < MAX_VARINT21_BYTES; ++idx) {
+             if (!in.isReadable()) {
+-                return false;
++                in.resetReaderIndex();
++                return;
+             }
+-
+             byte b0 = in.readByte();
+-
+-            out.writeByte(b0);
++            length |= (b0 & 127) << shift;
+             if (!VarInt.hasContinuationBit(b0)) {
+-                return true;
++                complete = true;
++                break;
+             }
++            shift += 7;
+         }
+ 
+-        throw new CorruptedFrameException("length wider than 21-bit");
+-    }
+-
+-    protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
+-        in.markReaderIndex();
+-        this.helperBuf.clear();
+-        if (!copyVarint(in, this.helperBuf)) {
++        if (!complete) {
++            throw new CorruptedFrameException("length wider than 21-bit");
++        } else if (length == 0) {
++            throw new CorruptedFrameException("Frame length cannot be zero");
++        } else if (in.readableBytes() < length) {
+             in.resetReaderIndex();
+         } else {
+-            int i = VarInt.read(this.helperBuf);
+-
+-            if (i == 0) {
+-                throw new CorruptedFrameException("Frame length cannot be zero");
+-            } else if (in.readableBytes() < i) {
+-                in.resetReaderIndex();
+-            } else {
+-                if (this.monitor != null) {
+-                    this.monitor.onReceive(i + VarInt.getByteSize(i));
+-                }
+-
+-                out.add(in.readBytes(i));
++            if (this.monitor != null) {
++                this.monitor.onReceive(length + VarInt.getByteSize(length));
+             }
++
++            out.add(in.readRetainedSlice(length));
+         }
+     }
+ }
