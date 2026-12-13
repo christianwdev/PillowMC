@@ -1,0 +1,87 @@
+diff --git a/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java b/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java
+index 4429a467e..60c33f08b 100644
+--- a/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/src/main/java/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -33,17 +33,30 @@ public class EntityFluidInteraction {
+ 
+     private final List<EntityFluidInteraction.Tracker> fluidTrackers = new ArrayList();
+     private final Reference2ObjectMap<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> currentAccumulators = new Reference2ObjectArrayMap();
++    // PillowMC: avoid values() view + iterator allocation on every entity tick
++    private final EntityFluidInteraction.CurrentAccumulator[] accumulatorsArray;
++    private boolean hasActiveCurrent;
+ 
+     public EntityFluidInteraction(Set<TagKey<Fluid>> fluidsWithCurrent) {
++        this.accumulatorsArray = new EntityFluidInteraction.CurrentAccumulator[fluidsWithCurrent.size()];
++        int idx = 0;
+         for (TagKey<Fluid> tagkey : fluidsWithCurrent) {
+-            this.currentAccumulators.put(tagkey, new EntityFluidInteraction.CurrentAccumulator());
++            EntityFluidInteraction.CurrentAccumulator acc = new EntityFluidInteraction.CurrentAccumulator();
++            this.currentAccumulators.put(tagkey, acc);
++            this.accumulatorsArray[idx++] = acc;
+         }
+-
+     }
+ 
+     public boolean update(Entity entity, boolean ignoreCurrent) {
+-        this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
+-        this.currentAccumulators.values().forEach(EntityFluidInteraction.CurrentAccumulator::reset);
++        if (!this.fluidTrackers.isEmpty()) {
++            this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
++        }
++        if (this.hasActiveCurrent) {
++            for (int a = 0, n = this.accumulatorsArray.length; a < n; ++a) {
++                this.accumulatorsArray[a].reset();
++            }
++            this.hasActiveCurrent = false;
++        }
+         AABB aabb = entity.getFluidInteractionBox();
+ 
+         if (aabb == null) {
+@@ -108,6 +121,7 @@ public class EntityFluidInteraction {
+                                         }
+ 
+                                         entityfluidinteraction_currentaccumulator.accumulate(vec3);
++                                        this.hasActiveCurrent = true;
+                                     }
+                                     // CraftBukkit start - store last lava contact location
+                                     if (holder1.is(FluidTags.LAVA)) {
+@@ -158,7 +172,8 @@ public class EntityFluidInteraction {
+     }
+ 
+     private EntityFluidInteraction.Tracker getOrCreateTrackerFor(Holder<Fluid> fluidType) {
+-        for (EntityFluidInteraction.Tracker entityfluidinteraction_tracker : this.fluidTrackers) {
++        for (int i = 0, n = this.fluidTrackers.size(); i < n; ++i) {
++            EntityFluidInteraction.Tracker entityfluidinteraction_tracker = this.fluidTrackers.get(i);
+             if (entityfluidinteraction_tracker.fluidType.equals(fluidType)) {
+                 return entityfluidinteraction_tracker;
+             }
+@@ -194,9 +209,14 @@ public class EntityFluidInteraction {
+     }
+ 
+     public double getFluidHeight(TagKey<Fluid> fluid) {
++        int n = this.fluidTrackers.size();
++        if (n == 0) {
++            return 0.0D;
++        }
+         double d0 = 0.0D;
+ 
+-        for (EntityFluidInteraction.Tracker entityfluidinteraction_tracker : this.fluidTrackers) {
++        for (int i = 0; i < n; ++i) {
++            EntityFluidInteraction.Tracker entityfluidinteraction_tracker = this.fluidTrackers.get(i);
+             if (entityfluidinteraction_tracker.height > d0 && entityfluidinteraction_tracker.fluidType.is(fluid)) {
+                 d0 = entityfluidinteraction_tracker.height;
+             }
+@@ -210,7 +230,12 @@ public class EntityFluidInteraction {
+     }
+ 
+     public boolean isEyeInFluid(TagKey<Fluid> fluid) {
+-        for (EntityFluidInteraction.Tracker entityfluidinteraction_tracker : this.fluidTrackers) {
++        int n = this.fluidTrackers.size();
++        if (n == 0) {
++            return false;
++        }
++        for (int i = 0; i < n; ++i) {
++            EntityFluidInteraction.Tracker entityfluidinteraction_tracker = this.fluidTrackers.get(i);
+             if (entityfluidinteraction_tracker.eyesInside && entityfluidinteraction_tracker.fluidType.is(fluid)) {
+                 return true;
+             }

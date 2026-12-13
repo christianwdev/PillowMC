@@ -1,0 +1,62 @@
+diff --git a/src/main/java/net/minecraft/world/level/CollisionGetter.java b/src/main/java/net/minecraft/world/level/CollisionGetter.java
+index d4ce0f6..7b2bb44 100644
+--- a/src/main/java/net/minecraft/world/level/CollisionGetter.java
++++ b/src/main/java/net/minecraft/world/level/CollisionGetter.java
+@@ -61,13 +61,10 @@ public interface CollisionGetter extends BlockGetter {
+     }
+ 
+     default boolean noBlockCollision(@Nullable Entity entity, AABB aabb, boolean alwaysCollideWithFluids) {
+-        for (VoxelShape voxelshape : alwaysCollideWithFluids ? this.getBlockAndLiquidCollisions(entity, aabb) : this.getBlockCollisions(entity, aabb)) {
+-            if (!voxelshape.isEmpty()) {
+-                return false;
+-            }
+-        }
+-
+-        return true;
++        CollisionContext context = alwaysCollideWithFluids
++                ? (entity == null ? CollisionContext.emptyWithFluidCollisions() : CollisionContext.of(entity, true))
++                : (entity == null ? CollisionContext.empty() : CollisionContext.of(entity));
++        return !BlockCollisions.hasBlockCollision(this, context, aabb, false);
+     }
+ 
+     default boolean noEntityCollision(@Nullable Entity entity, AABB aabb) {
+@@ -138,37 +135,11 @@ public interface CollisionGetter extends BlockGetter {
+     }
+ 
+     default boolean collidesWithSuffocatingBlock(@Nullable Entity source, AABB box) {
+-        BlockCollisions<VoxelShape> blockcollisions = new BlockCollisions<VoxelShape>(this, source, box, true, (blockpos_mutableblockpos, voxelshape) -> {
+-            return voxelshape;
+-        });
+-
+-        while (blockcollisions.hasNext()) {
+-            if (!((VoxelShape) blockcollisions.next()).isEmpty()) {
+-                return true;
+-            }
+-        }
+-
+-        return false;
++        return BlockCollisions.hasBlockCollision(this, source == null ? CollisionContext.empty() : CollisionContext.of(source), box, true);
+     }
+ 
+     default Optional<BlockPos> findSupportingBlock(Entity source, AABB box) {
+-        BlockPos blockpos = null;
+-        double d0 = Double.MAX_VALUE;
+-        BlockCollisions<BlockPos> blockcollisions = new BlockCollisions<BlockPos>(this, source, box, false, (blockpos_mutableblockpos, voxelshape) -> {
+-            return blockpos_mutableblockpos;
+-        });
+-
+-        while (blockcollisions.hasNext()) {
+-            BlockPos blockpos1 = (BlockPos) blockcollisions.next();
+-            double d1 = blockpos1.distToCenterSqr(source.position());
+-
+-            if (d1 < d0 || d1 == d0 && (blockpos == null || blockpos.compareTo((Vec3i) blockpos1) < 0)) {
+-                blockpos = blockpos1.immutable();
+-                d0 = d1;
+-            }
+-        }
+-
+-        return Optional.ofNullable(blockpos);
++        return BlockCollisions.findSupportingBlock(this, source, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, null);
+     }
+ 
+     default Optional<Vec3> findFreePosition(@Nullable Entity source, VoxelShape allowedCenters, Vec3 preferredCenter, double sizeX, double sizeY, double sizeZ) {

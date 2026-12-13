@@ -1,0 +1,554 @@
+diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
+index d25ba80cc..608d39444 100644
+--- a/src/main/java/net/minecraft/world/entity/Entity.java
++++ b/src/main/java/net/minecraft/world/entity/Entity.java
+@@ -415,7 +415,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         this.inBlockState = null;
+         this.movementThisTick = new ArrayDeque(100);
+         this.finalMovementsThisTick = new ObjectArrayList();
+-        this.visitedBlocks = new LongOpenHashSet();
++        // PillowMC: most entities touch only a few non-air blocks. Grow on demand.
++        this.visitedBlocks = new LongOpenHashSet(2);
+         this.insideEffectCollector = new InsideBlockEffectApplier.StepBasedCollector();
+         this.customData = CustomData.EMPTY;
+         this.type = type;
+@@ -938,14 +939,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     protected void checkSupportingBlock(boolean onGround, @Nullable Vec3 movement) {
+         if (onGround) {
+             AABB aabb = this.getBoundingBox();
+-            AABB aabb1 = new AABB(aabb.minX, aabb.minY - 1.0E-6D, aabb.minZ, aabb.maxX, aabb.minY, aabb.maxZ);
+-            Optional<BlockPos> optional = this.level.findSupportingBlock(this, aabb1);
++            double bMinY = aabb.minY - 1.0E-6D;
++            Optional<BlockPos> optional = net.minecraft.world.level.BlockCollisions.findSupportingBlock(
++                    this.level, this, aabb.minX, bMinY, aabb.minZ, aabb.maxX, aabb.minY, aabb.maxZ, this.mainSupportingBlockPos);
+ 
+             if (!optional.isPresent() && !this.onGroundNoBlocks) {
+                 if (movement != null) {
+-                    AABB aabb2 = aabb1.move(-movement.x, 0.0D, -movement.z);
+-
+-                    optional = this.level.findSupportingBlock(this, aabb2);
++                    optional = net.minecraft.world.level.BlockCollisions.findSupportingBlock(
++                            this.level, this,
++                            aabb.minX - movement.x, bMinY, aabb.minZ - movement.z,
++                            aabb.maxX - movement.x, aabb.minY, aabb.maxZ - movement.z,
++                            this.mainSupportingBlockPos);
+                     this.mainSupportingBlockPos = optional;
+                 }
+             } else {
+@@ -1365,7 +1369,11 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             } else {
+                 BlockState blockstate = this.level().getBlockState(blockpos);
+ 
+-                return ((double) offset > 0.5D || !blockstate.is(BlockTags.FENCES)) && !blockstate.is(BlockTags.WALLS) && !(blockstate.getBlock() instanceof FenceGateBlock) ? blockpos.atY(Mth.floor(this.position.y - (double) offset)) : blockpos;
++                if (((double) offset > 0.5D || !blockstate.is(BlockTags.FENCES)) && !blockstate.is(BlockTags.WALLS) && !(blockstate.getBlock() instanceof FenceGateBlock)) {
++                    int targetY = Mth.floor(this.position.y - (double) offset);
++                    return targetY == blockpos.getY() ? blockpos : blockpos.atY(targetY);
++                }
++                return blockpos;
+             }
+         } else {
+             int i = Mth.floor(this.position.x);
+@@ -1442,7 +1450,7 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+     private Vec3 collide(Vec3 movement) {
+         AABB aabb = this.getBoundingBox();
+-        List<VoxelShape> list = this.level().getEntityCollisions(this, aabb.expandTowards(movement).expandTowards(0.0D, (double) this.maxUpStep(), 0.0D));
++        List<VoxelShape> list = this.level().getEntityCollisions(this, aabb.expandTowards(movement));
+         Vec3 vec31 = movement.lengthSqr() == 0.0D ? movement : collideBoundingBox(this, movement, aabb, this.level(), list);
+         boolean flag = movement.x != vec31.x;
+         boolean flag1 = movement.y != vec31.y;
+@@ -1457,18 +1465,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+                 aabb2 = aabb2.expandTowards(0.0D, (double) -1.0E-5F, 0.0D);
+             }
+ 
+-            List<VoxelShape> list1 = collectCollidersIgnoringWorldBorder(this, this.level, list, aabb2);
+-            float f = (float) vec31.y;
+-            float[] afloat = collectCandidateStepUpHeights(aabb1, list1, this.maxUpStep(), f);
+-
+-            for (float f1 : afloat) {
+-                Vec3 vec32 = collideWithShapes(new Vec3(movement.x, (double) f1, movement.z), aabb1, list1);
+-
+-                if (vec32.horizontalDistanceSqr() > vec31.horizontalDistanceSqr()) {
+-                    double d0 = aabb.minY - aabb1.minY;
+-
+-                    return vec32.subtract(0.0D, d0, 0.0D);
+-                }
++            List<VoxelShape> stepEntityColliders = this.level().getEntityCollisions(this, aabb2);
++            Vec3 stepped = net.minecraft.world.level.BlockCollisions.collideStepUp(this.level, this, movement, vec31, aabb, aabb1, aabb2, stepEntityColliders, this.maxUpStep());
++            if (stepped != null) {
++                return stepped;
+             }
+         }
+ 
+@@ -1480,10 +1480,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+         for (VoxelShape voxelshape : colliders) {
+             DoubleList doublelist = voxelshape.getCoords(Direction.Axis.Y);
+-            DoubleListIterator doublelistiterator = doublelist.iterator();
+ 
+-            while (doublelistiterator.hasNext()) {
+-                double d0 = (Double) doublelistiterator.next();
++            for (int ci = 0, cn = doublelist.size(); ci < cn; ++ci) {
++                double d0 = doublelist.getDouble(ci);
+                 float f2 = (float) (d0 - boundingBox.minY);
+ 
+                 if (f2 >= 0.0F && f2 != stepHeightToSkip) {
+@@ -1502,16 +1501,15 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         return afloat;
+     }
+ 
+-    public static Vec3 collideBoundingBox(Entity source, Vec3 movement, AABB boundingBox, Level level, List<VoxelShape> entityColliders) {
+-        List<VoxelShape> list1 = collectCollidersIgnoringWorldBorder(source, level, entityColliders, boundingBox.expandTowards(movement));
+-
+-        return collideWithShapes(movement, boundingBox, list1);
++    public static Vec3 collideBoundingBox(@Nullable Entity source, Vec3 movement, AABB boundingBox, Level level, List<VoxelShape> entityColliders) {
++        return net.minecraft.world.level.BlockCollisions.collideBoundingBox(
++                level, source, source == null ? CollisionContext.empty() : CollisionContext.of(source),
++                movement, boundingBox, entityColliders, true);
+     }
+ 
+     public static Vec3 collideBoundingBox(CollisionContext source, Vec3 movement, AABB boundingBox, Level level, List<VoxelShape> entityColliders) {
+-        List<VoxelShape> list1 = collectCollidersIgnoringWorldBorder(source, level, entityColliders, boundingBox.expandTowards(movement));
+-
+-        return collideWithShapes(movement, boundingBox, list1);
++        return net.minecraft.world.level.BlockCollisions.collideBoundingBox(
++                level, null, source, movement, boundingBox, entityColliders, false);
+     }
+ 
+     public static List<VoxelShape> collectAllColliders(@Nullable Entity source, Level level, AABB boundingBox) {
+@@ -1553,21 +1551,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         if (shapes.isEmpty()) {
+             return movement;
+         } else {
+-            Vec3 vec31 = Vec3.ZERO;
+-            UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder(movement).iterator();
+-
+-            while (unmodifiableiterator.hasNext()) {
+-                Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
++            // Apply each axis to the original box plus the previously resolved components.
++            double x = 0.0D, y = 0.0D, z = 0.0D;
++            List<Direction.Axis> axes = Direction.axisStepOrder(movement);
++            for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
++                Direction.Axis direction_axis = axes.get(axisIndex);
+                 double d0 = movement.get(direction_axis);
+ 
+                 if (d0 != 0.0D) {
+-                    double d1 = Shapes.collide(direction_axis, boundingBox.move(vec31), shapes, d0);
+-
+-                    vec31 = vec31.with(direction_axis, d1);
++                    AABB box = x == 0.0D && y == 0.0D && z == 0.0D ? boundingBox : boundingBox.move(x, y, z);
++                    double resolved = Shapes.collide(direction_axis, box, shapes, d0);
++                    switch (direction_axis) {
++                        case X -> x = resolved;
++                        case Y -> y = resolved;
++                        case Z -> z = resolved;
++                    }
+                 }
+             }
+ 
+-            return vec31;
++            return new Vec3(x, y, z);
+         }
+     }
+ 
+@@ -1601,122 +1603,262 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+     // CraftBukkit end
+ 
+-    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+-        if (this.isAffectedByBlocks()) {
+-            LongSet longset = this.visitedBlocks;
++    // PillowMC: idle-swept re-entrant visitor for zero-allocation Entity.checkInsideBlocks()
++    private static final net.minecraft.util.IdleScratch<InsideBlockWalk> INSIDE_BLOCK_WALK = new net.minecraft.util.IdleScratch<>(InsideBlockWalk::new);
++    private static final ClassValue<Boolean> USES_DEFAULT_MAKE_BBOX = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("makeBoundingBox", Vec3.class);
++                    return Boolean.FALSE;
++                } catch (NoSuchMethodException ignored) {
++                }
++            }
++            return Boolean.TRUE;
++        }
++    };
+ 
+-            for (Entity.Movement entity_movement : movements) {
+-                Vec3 vec3 = entity_movement.from;
+-                Vec3 vec31 = entity_movement.to().subtract(entity_movement.from());
+-                int i = 16;
++    private static final class InsideBlockWalk implements BlockGetter.BlockStepVisitor {
++        boolean inUse;
++        Entity entity;
++        InsideBlockEffectApplier.StepBasedCollector effectCollector;
++        LongSet visitedBlocks;
++        int maxMovementIterations;
++        boolean longMove;
++        boolean debug;
++        double fromX, fromY, fromZ, toX, toY, toZ;
++        double minX, minY, minZ, maxX, maxY, maxZ;
++        @Nullable Vec3 fromVec;
++        @Nullable Vec3 toVec;
++        @Nullable AABB targetBox;
++        int lastStep;
++        @Nullable Level cachedLevel;
++        long cachedChunkKey = ChunkPos.INVALID_CHUNK_POS;
++        net.minecraft.world.level.chunk.@Nullable LevelChunk cachedChunk;
++        net.minecraft.world.level.chunk.@Nullable LevelChunkSection cachedSec;
++        int cachedSecIdx = Integer.MIN_VALUE;
+ 
+-                if (entity_movement.axisDependentOriginalMovement().isPresent() && vec31.lengthSqr() > 0.0D) {
+-                    UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder((Vec3) entity_movement.axisDependentOriginalMovement().get()).iterator();
++        @Override
++        public boolean visit(BlockPos blockpos, int j) {
++            Entity self = this.entity;
++            if (!self.isAlive()) {
++                return false;
++            } else if (j >= this.maxMovementIterations) {
++                return false;
++            }
++            this.lastStep = j;
++            Level curLevel = self.level();
++            BlockState blockstate;
++            int y = blockpos.getY();
++            if (curLevel.isOutsideBuildHeight(y)) {
++                blockstate = Blocks.VOID_AIR.defaultBlockState();
++            } else {
++                int x = blockpos.getX();
++                int z = blockpos.getZ();
++                long ckey = ChunkPos.pack(x >> 4, z >> 4);
++                if (this.cachedLevel != curLevel || this.cachedChunkKey != ckey) {
++                    this.cachedLevel = curLevel;
++                    this.cachedChunkKey = ckey;
++                    this.cachedChunk = curLevel.getChunk(x >> 4, z >> 4);
++                    this.cachedSec = null;
++                    this.cachedSecIdx = Integer.MIN_VALUE;
++                }
++                net.minecraft.world.level.chunk.LevelChunk lc = this.cachedChunk;
++                int secIdx = lc.getSectionIndex(y);
++                if (secIdx != this.cachedSecIdx) {
++                    this.cachedSecIdx = secIdx;
++                    net.minecraft.world.level.chunk.LevelChunkSection[] secs = lc.getSections();
++                    this.cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
++                }
++                if (this.cachedSec == null || this.cachedSec.hasOnlyAir()) {
++                    blockstate = Blocks.AIR.defaultBlockState();
++                } else {
++                    blockstate = this.cachedSec.getBlockState(x & 15, y & 15, z & 15);
++                }
++            }
+ 
+-                    while (unmodifiableiterator.hasNext()) {
+-                        Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
+-                        double d0 = vec31.get(direction_axis);
++            if (blockstate.isAir()) {
++                if (this.debug) {
++                    self.debugBlockIntersection((ServerLevel) curLevel, blockpos.immutable(), false, false);
++                }
++                return true;
++            }
+ 
+-                        if (d0 != 0.0D) {
+-                            Vec3 vec32 = vec3.relative(direction_axis.getPositive(), d0);
++            VoxelShape voxelshape = blockstate.getEntityInsideCollisionShape(curLevel, blockpos, self);
++            boolean flag3;
++            if (voxelshape == Shapes.block()) {
++                flag3 = true;
++            } else {
++                if (this.fromVec == null) {
++                    this.fromVec = new Vec3(this.fromX, this.fromY, this.fromZ);
++                    this.toVec = new Vec3(this.toX, this.toY, this.toZ);
++                }
++                flag3 = self.collidedWithShapeMovingFrom(this.fromVec, this.toVec, voxelshape.move(new Vec3(blockpos)).toAabbs());
++            }
++            FluidState fluidState = blockstate.getFluidState();
++            boolean flag4 = false;
++            if (!fluidState.isEmpty()) {
++                if (this.fromVec == null) {
++                    this.fromVec = new Vec3(this.fromX, this.fromY, this.fromZ);
++                    this.toVec = new Vec3(this.toX, this.toY, this.toZ);
++                }
++                flag4 = self.collidedWithFluid(fluidState, blockpos, this.fromVec, this.toVec);
++            }
+ 
+-                            i -= this.checkInsideBlocks(vec3, vec32, effectCollector, longset, i);
+-                            vec3 = vec32;
++            if ((flag3 || flag4) && this.visitedBlocks.add(blockpos.asLong())) {
++                // Invalidate chunk cache across callbacks in case entityInside modifies blocks or changes dimensions.
++                this.cachedLevel = null;
++                if (flag3) {
++                    try {
++                        if (this.targetBox == null) {
++                            this.targetBox = new AABB(this.minX, this.minY, this.minZ, this.maxX, this.maxY, this.maxZ);
+                         }
++                        boolean flag5 = this.longMove || this.targetBox.intersects(blockpos);
++
++                        this.effectCollector.advanceStep(j);
++                        blockstate.entityInside(curLevel, blockpos, self, this.effectCollector, flag5);
++                        self.onInsideBlock(blockstate);
++                    } catch (Throwable throwable) {
++                        CrashReport crashreport = CrashReport.forThrowable(throwable, "Colliding entity with block");
++                        CrashReportCategory crashreportcategory = crashreport.addCategory("Block being collided with");
++
++                        CrashReportCategory.populateBlockDetails(crashreportcategory, self.level(), blockpos, blockstate);
++                        CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
++
++                        self.fillCrashReportCategory(crashreportcategory1);
++                        throw new ReportedException(crashreport);
+                     }
+-                } else {
+-                    i -= this.checkInsideBlocks(entity_movement.from(), entity_movement.to(), effectCollector, longset, 16);
+                 }
+ 
+-                if (i <= 0) {
+-                    this.checkInsideBlocks(entity_movement.to(), entity_movement.to(), effectCollector, longset, 1);
++                if (flag4) {
++                    this.effectCollector.advanceStep(j);
++                    fluidState.entityInside(self.level(), blockpos, self, this.effectCollector);
+                 }
+-            }
+-
+-            longset.clear();
+-        }
+-    }
+-
+-    private int checkInsideBlocks(Vec3 from, Vec3 to, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
+-        AABB aabb;
+-        boolean flag;
+-        boolean flag1;
+-        label16:
+-        {
+-            aabb = this.makeBoundingBox(to).deflate((double) 1.0E-5F);
+-            flag = from.distanceToSqr(to) > Mth.square(0.9999900000002526D);
+-            Level level = this.level;
+ 
+-            if (level instanceof ServerLevel serverlevel) {
+-                if (serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
+-                    flag1 = true;
+-                    break label16;
++                if (this.debug) {
++                    self.debugBlockIntersection((ServerLevel) self.level(), blockpos.immutable(), flag3, flag4);
+                 }
+             }
++            return true;
++        }
+ 
+-            flag1 = false;
++        void reset() {
++            this.entity = null;
++            this.effectCollector = null;
++            this.visitedBlocks = null;
++            this.fromVec = null;
++            this.toVec = null;
++            this.targetBox = null;
++            this.cachedLevel = null;
++            this.cachedChunk = null;
++            this.cachedSec = null;
++            this.cachedChunkKey = ChunkPos.INVALID_CHUNK_POS;
++            this.cachedSecIdx = Integer.MIN_VALUE;
++            this.inUse = false;
+         }
++    }
+ 
+-        boolean flag2 = flag1;
+-        AtomicInteger atomicinteger = new AtomicInteger();
++    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
++        if (this.isAffectedByBlocks()) {
++            LongSet longset = this.visitedBlocks;
+ 
+-        BlockGetter.forEachBlockIntersectedBetween(from, to, aabb, (blockpos, j) -> {
+-            if (!this.isAlive()) {
+-                return false;
+-            } else if (j >= maxMovementIterations) {
+-                return false;
+-            } else {
+-                atomicinteger.set(j);
+-                BlockState blockstate = this.level().getBlockState(blockpos);
++            for (int m = 0, mn = movements.size(); m < mn; ++m) {
++                Entity.Movement entity_movement = movements.get(m);
++                Vec3 fromPos = entity_movement.from;
++                Vec3 toPos = entity_movement.to;
++                double curX = fromPos.x, curY = fromPos.y, curZ = fromPos.z;
++                double dx = toPos.x - curX, dy = toPos.y - curY, dz = toPos.z - curZ;
++                int i = 16;
+ 
+-                if (blockstate.isAir()) {
+-                    if (flag2) {
+-                        this.debugBlockIntersection((ServerLevel) this.level(), blockpos.immutable(), false, false);
++                if (entity_movement.axisDependentOriginalMovement().isPresent() && (dx * dx + dy * dy + dz * dz) > 0.0D) {
++                    List<Direction.Axis> axes = Direction.axisStepOrder((Vec3) entity_movement.axisDependentOriginalMovement().get());
++                    for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
++                        Direction.Axis direction_axis = axes.get(axisIndex);
++                        double step = direction_axis == Direction.Axis.X ? dx : (direction_axis == Direction.Axis.Y ? dy : dz);
++
++                        if (step != 0.0D) {
++                            double nextX = direction_axis == Direction.Axis.X ? curX + step : curX;
++                            double nextY = direction_axis == Direction.Axis.Y ? curY + step : curY;
++                            double nextZ = direction_axis == Direction.Axis.Z ? curZ + step : curZ;
++
++                            i -= this.checkInsideBlocks(curX, curY, curZ, nextX, nextY, nextZ, effectCollector, longset, i);
++                            curX = nextX;
++                            curY = nextY;
++                            curZ = nextZ;
++                        }
+                     }
+-
+-                    return true;
+                 } else {
+-                    VoxelShape voxelshape = blockstate.getEntityInsideCollisionShape(this.level(), blockpos, this);
+-                    boolean flag3 = voxelshape == Shapes.block() || this.collidedWithShapeMovingFrom(from, to, voxelshape.move(new Vec3(blockpos)).toAabbs());
+-                    boolean flag4 = this.collidedWithFluid(blockstate.getFluidState(), blockpos, from, to);
+-
+-                    if ((flag3 || flag4) && visitedBlocks.add(blockpos.asLong())) {
+-                        if (flag3) {
+-                            try {
+-                                boolean flag5 = flag || aabb.intersects(blockpos);
+-
+-                                effectCollector.advanceStep(j);
+-                                blockstate.entityInside(this.level(), blockpos, this, effectCollector, flag5);
+-                                this.onInsideBlock(blockstate);
+-                            } catch (Throwable throwable) {
+-                                CrashReport crashreport = CrashReport.forThrowable(throwable, "Colliding entity with block");
+-                                CrashReportCategory crashreportcategory = crashreport.addCategory("Block being collided with");
+-
+-                                CrashReportCategory.populateBlockDetails(crashreportcategory, this.level(), blockpos, blockstate);
+-                                CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
+-
+-                                this.fillCrashReportCategory(crashreportcategory1);
+-                                throw new ReportedException(crashreport);
+-                            }
+-                        }
++                    i -= this.checkInsideBlocks(curX, curY, curZ, toPos.x, toPos.y, toPos.z, effectCollector, longset, 16);
++                }
+ 
+-                        if (flag4) {
+-                            effectCollector.advanceStep(j);
+-                            blockstate.getFluidState().entityInside(this.level(), blockpos, this, effectCollector);
+-                        }
++                if (i <= 0) {
++                    this.checkInsideBlocks(toPos.x, toPos.y, toPos.z, toPos.x, toPos.y, toPos.z, effectCollector, longset, 1);
++                }
++            }
+ 
+-                        if (flag2) {
+-                            this.debugBlockIntersection((ServerLevel) this.level(), blockpos.immutable(), flag3, flag4);
+-                        }
++            longset.clear();
++        }
++    }
+ 
+-                        return true;
+-                    } else {
+-                        return true;
+-                    }
+-                }
++    private int checkInsideBlocks(double fromX, double fromY, double fromZ, double toX, double toY, double toZ, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
++        final double minX, minY, minZ, maxX, maxY, maxZ;
++        final @Nullable AABB prebuiltTargetBox;
++        if (USES_DEFAULT_MAKE_BBOX.get(this.getClass())) {
++            // Exact same IEEE-754 bounds as this.makeBoundingBox(to).deflate(1.0E-5F)
++            double halfW = (double) (this.dimensions.width() / 2.0F);
++            double eps = (double) (-1.0E-5F);
++            minX = (toX - halfW) - eps;
++            minY = toY - eps;
++            minZ = (toZ - halfW) - eps;
++            maxX = (toX + halfW) + eps;
++            maxY = (toY + (double) this.dimensions.height()) + eps;
++            maxZ = (toZ + halfW) + eps;
++            prebuiltTargetBox = null;
++        } else {
++            prebuiltTargetBox = this.makeBoundingBox(new Vec3(toX, toY, toZ)).deflate((double) 1.0E-5F);
++            minX = prebuiltTargetBox.minX;
++            minY = prebuiltTargetBox.minY;
++            minZ = prebuiltTargetBox.minZ;
++            maxX = prebuiltTargetBox.maxX;
++            maxY = prebuiltTargetBox.maxY;
++            maxZ = prebuiltTargetBox.maxZ;
++        }
++
++        double ddx = fromX - toX, ddy = fromY - toY, ddz = fromZ - toZ;
++        boolean longMove = (ddx * ddx + ddy * ddy + ddz * ddz) > Mth.square(0.9999900000002526D);
++        boolean debug = this.level instanceof ServerLevel serverlevel
++                && serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
++
++        InsideBlockWalk walk = INSIDE_BLOCK_WALK.get();
++        boolean pooled = !walk.inUse;
++        if (pooled) {
++            walk.inUse = true;
++        } else {
++            walk = new InsideBlockWalk();
++        }
++        walk.entity = this;
++        walk.effectCollector = effectCollector;
++        walk.visitedBlocks = visitedBlocks;
++        walk.maxMovementIterations = maxMovementIterations;
++        walk.longMove = longMove;
++        walk.debug = debug;
++        walk.fromX = fromX; walk.fromY = fromY; walk.fromZ = fromZ;
++        walk.toX = toX; walk.toY = toY; walk.toZ = toZ;
++        walk.minX = minX; walk.minY = minY; walk.minZ = minZ;
++        walk.maxX = maxX; walk.maxY = maxY; walk.maxZ = maxZ;
++        walk.fromVec = null;
++        walk.toVec = null;
++        walk.targetBox = prebuiltTargetBox;
++        walk.lastStep = 0;
++        try {
++            BlockGetter.forEachBlockIntersectedBetween(fromX, fromY, fromZ, toX, toY, toZ, minX, minY, minZ, maxX, maxY, maxZ, walk);
++            return walk.lastStep + 1;
++        } finally {
++            if (pooled) {
++                walk.reset();
+             }
+-        });
+-        return atomicinteger.get() + 1;
++        }
+     }
+ 
+     private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
+@@ -2798,11 +2940,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             float f = this.dimensions.width() * 0.8F;
+             AABB aabb = AABB.ofSize(this.getEyePosition(), (double) f, 1.0E-6D, (double) f);
+ 
+-            return BlockPos.betweenClosedStream(aabb).anyMatch((blockpos) -> {
+-                BlockState blockstate = this.level().getBlockState(blockpos);
+-
+-                return !blockstate.isAir() && blockstate.isSuffocating(this.level(), blockpos) && Shapes.joinIsNotEmpty(blockstate.getCollisionShape(this.level(), blockpos).move((Vec3i) blockpos), Shapes.create(aabb), BooleanOp.AND);
+-            });
++            // Same inclusive, X-first scan as betweenClosedStream without a stream per living entity.
++            int minX = Mth.floor(aabb.minX), minY = Mth.floor(aabb.minY), minZ = Mth.floor(aabb.minZ);
++            int width = Mth.floor(aabb.maxX) - minX + 1;
++            int height = Mth.floor(aabb.maxY) - minY + 1;
++            int depth = Mth.floor(aabb.maxZ) - minZ + 1;
++            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++            for (int z = 0; z < depth; ++z) {
++                for (int y = 0; y < height; ++y) {
++                    for (int x = 0; x < width; ++x) {
++                        pos.set(minX + x, minY + y, minZ + z);
++                        BlockState state = this.level().getBlockState(pos);
++                        if (!state.isAir() && state.isSuffocating(this.level(), pos)
++                                && Shapes.joinIsNotEmpty(state.getCollisionShape(this.level(), pos).move(pos), Shapes.create(aabb), BooleanOp.AND)) {
++                            return true;
++                        }
++                    }
++                }
++            }
++            return false;
+         }
+     }
+ 
+@@ -3513,7 +3669,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+     public void setAirSupply(int supply) {
+         // CraftBukkit start
+-        EntityAirChangeEvent event = new EntityAirChangeEvent(this.getBukkitEntity(), supply);
++        org.bukkit.entity.Entity wrapper = this.getBukkitEntity();
++        if (this.valid && wrapper.getServer().isPrimaryThread()
++                && EntityAirChangeEvent.getHandlerList().getRegisteredListeners().length == 0) {
++            this.entityData.set(Entity.DATA_AIR_SUPPLY_ID, supply);
++            return;
++        }
++        EntityAirChangeEvent event = new EntityAirChangeEvent(wrapper, supply);
+         // Suppress during worldgen
+         if (this.valid) {
+             event.getEntity().getServer().getPluginManager().callEvent(event);

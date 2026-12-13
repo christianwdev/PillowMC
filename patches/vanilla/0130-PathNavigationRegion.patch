@@ -1,0 +1,199 @@
+diff --git a/src/main/java/net/minecraft/world/level/PathNavigationRegion.java b/src/main/java/net/minecraft/world/level/PathNavigationRegion.java
+index 601e602..013ee21 100644
+--- a/src/main/java/net/minecraft/world/level/PathNavigationRegion.java
++++ b/src/main/java/net/minecraft/world/level/PathNavigationRegion.java
+@@ -17,6 +17,8 @@ import net.minecraft.world.level.border.WorldBorder;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.chunk.ChunkSource;
+ import net.minecraft.world.level.chunk.EmptyLevelChunk;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.material.FluidState;
+ import net.minecraft.world.level.material.Fluids;
+ import net.minecraft.world.phys.AABB;
+@@ -31,9 +33,22 @@ public class PathNavigationRegion implements CollisionGetter {
+     protected boolean allEmpty;
+     protected final Level level;
+     private final Supplier<Holder<Biome>> plains;
++    // PillowMC: cached chunk/section lookup + avoid EmptyLevelChunk allocations on unloaded/out-of-bounds path probes.
++    private final int minY;
++    private final int maxY;
++    private final int sizeX;
++    private final int sizeZ;
++    private int cachedChunkX = Integer.MIN_VALUE;
++    private int cachedChunkZ;
++    private @Nullable ChunkAccess cachedChunk;
++    private @Nullable LevelChunk cachedLevelChunk;
++    private int cachedSecIdx = Integer.MIN_VALUE;
++    private @Nullable LevelChunkSection cachedSection;
+ 
+     public PathNavigationRegion(Level level, BlockPos start, BlockPos end) {
+         this.level = level;
++        this.minY = level.getMinY();
++        this.maxY = level.getMaxY();
+         this.plains = Suppliers.memoize(() -> {
+             return level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
+         });
+@@ -42,28 +57,41 @@ public class PathNavigationRegion implements CollisionGetter {
+         int i = SectionPos.blockToSectionCoord(end.getX());
+         int j = SectionPos.blockToSectionCoord(end.getZ());
+ 
+-        this.chunks = new ChunkAccess[i - this.centerX + 1][j - this.centerZ + 1];
++        this.sizeX = i - this.centerX + 1;
++        this.sizeZ = j - this.centerZ + 1;
++        this.chunks = new ChunkAccess[this.sizeX][this.sizeZ];
+         ChunkSource chunksource = level.getChunkSource();
+ 
+         this.allEmpty = true;
++        int startY = start.getY();
++        int endY = end.getY();
+ 
+         for (int k = this.centerX; k <= i; ++k) {
++            ChunkAccess[] col = this.chunks[k - this.centerX];
+             for (int l = this.centerZ; l <= j; ++l) {
+-                this.chunks[k - this.centerX][l - this.centerZ] = chunksource.getChunkNow(k, l);
+-            }
+-        }
+-
+-        for (int i1 = SectionPos.blockToSectionCoord(start.getX()); i1 <= SectionPos.blockToSectionCoord(end.getX()); ++i1) {
+-            for (int j1 = SectionPos.blockToSectionCoord(start.getZ()); j1 <= SectionPos.blockToSectionCoord(end.getZ()); ++j1) {
+-                ChunkAccess chunkaccess = this.chunks[i1 - this.centerX][j1 - this.centerZ];
+-
+-                if (chunkaccess != null && !chunkaccess.isYSpaceEmpty(start.getY(), end.getY())) {
++                ChunkAccess chunkaccess = chunksource.getChunkNow(k, l);
++                col[l - this.centerZ] = chunkaccess;
++                if (this.allEmpty && chunkaccess != null && !chunkaccess.isYSpaceEmpty(startY, endY)) {
+                     this.allEmpty = false;
+-                    return;
+                 }
+             }
+         }
++    }
+ 
++    private @Nullable ChunkAccess getChunkOrNull(int chunkX, int chunkZ) {
++        if (chunkX == this.cachedChunkX && chunkZ == this.cachedChunkZ) {
++            return this.cachedChunk;
++        }
++        int k = chunkX - this.centerX;
++        int l = chunkZ - this.centerZ;
++        ChunkAccess chunkaccess = (k >= 0 && k < this.sizeX && l >= 0 && l < this.sizeZ) ? this.chunks[k][l] : null;
++        this.cachedChunkX = chunkX;
++        this.cachedChunkZ = chunkZ;
++        this.cachedChunk = chunkaccess;
++        this.cachedLevelChunk = (chunkaccess instanceof LevelChunk lc) ? lc : null;
++        this.cachedSecIdx = Integer.MIN_VALUE;
++        this.cachedSection = null;
++        return chunkaccess;
+     }
+ 
+     private ChunkAccess getChunk(BlockPos pos) {
+@@ -71,16 +99,8 @@ public class PathNavigationRegion implements CollisionGetter {
+     }
+ 
+     private ChunkAccess getChunk(int chunkX, int chunkZ) {
+-        int k = chunkX - this.centerX;
+-        int l = chunkZ - this.centerZ;
+-
+-        if (k >= 0 && k < this.chunks.length && l >= 0 && l < this.chunks[k].length) {
+-            ChunkAccess chunkaccess = this.chunks[k][l];
+-
+-            return (ChunkAccess) (chunkaccess != null ? chunkaccess : new EmptyLevelChunk(this.level, new ChunkPos(chunkX, chunkZ), (Holder) this.plains.get()));
+-        } else {
+-            return new EmptyLevelChunk(this.level, new ChunkPos(chunkX, chunkZ), (Holder) this.plains.get());
+-        }
++        ChunkAccess chunkaccess = this.getChunkOrNull(chunkX, chunkZ);
++        return chunkaccess != null ? chunkaccess : new EmptyLevelChunk(this.level, new ChunkPos(chunkX, chunkZ), (Holder) this.plains.get());
+     }
+ 
+     @Override
+@@ -89,8 +109,8 @@ public class PathNavigationRegion implements CollisionGetter {
+     }
+ 
+     @Override
+-    public BlockGetter getChunkForCollisions(int chunkX, int chunkZ) {
+-        return this.getChunk(chunkX, chunkZ);
++    public @Nullable BlockGetter getChunkForCollisions(int chunkX, int chunkZ) {
++        return this.getChunkOrNull(chunkX, chunkZ);
+     }
+ 
+     @Override
+@@ -100,31 +120,67 @@ public class PathNavigationRegion implements CollisionGetter {
+ 
+     @Override
+     public @Nullable BlockEntity getBlockEntity(BlockPos pos) {
+-        ChunkAccess chunkaccess = this.getChunk(pos);
++        ChunkAccess chunkaccess = this.getChunkOrNull(pos.getX() >> 4, pos.getZ() >> 4);
+ 
+-        return chunkaccess.getBlockEntity(pos);
++        return chunkaccess == null ? null : chunkaccess.getBlockEntity(pos);
+     }
+ 
+     @Override
+     public BlockState getBlockState(BlockPos pos) {
+-        if (this.isOutsideBuildHeight(pos)) {
++        int y = pos.getY();
++        if (y < this.minY || y > this.maxY) {
+             return Blocks.AIR.defaultBlockState();
+-        } else {
+-            ChunkAccess chunkaccess = this.getChunk(pos);
+-
+-            return chunkaccess.getBlockState(pos);
+         }
++        int x = pos.getX();
++        int z = pos.getZ();
++        ChunkAccess chunkaccess = this.getChunkOrNull(x >> 4, z >> 4);
++        if (chunkaccess == null) {
++            return Blocks.AIR.defaultBlockState();
++        }
++        LevelChunk lc = this.cachedLevelChunk;
++        if (lc != null) {
++            int secIdx = lc.getSectionIndex(y);
++            if (secIdx != this.cachedSecIdx) {
++                this.cachedSecIdx = secIdx;
++                LevelChunkSection[] secs = lc.getSections();
++                this.cachedSection = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
++            }
++            LevelChunkSection sec = this.cachedSection;
++            if (sec == null || sec.hasOnlyAir()) {
++                return Blocks.AIR.defaultBlockState();
++            }
++            return sec.getBlockState(x & 15, y & 15, z & 15);
++        }
++        return chunkaccess.getBlockState(pos);
+     }
+ 
+     @Override
+     public FluidState getFluidState(BlockPos pos) {
+-        if (this.isOutsideBuildHeight(pos)) {
++        int y = pos.getY();
++        if (y < this.minY || y > this.maxY) {
+             return Fluids.EMPTY.defaultFluidState();
+-        } else {
+-            ChunkAccess chunkaccess = this.getChunk(pos);
+-
+-            return chunkaccess.getFluidState(pos);
+         }
++        int x = pos.getX();
++        int z = pos.getZ();
++        ChunkAccess chunkaccess = this.getChunkOrNull(x >> 4, z >> 4);
++        if (chunkaccess == null) {
++            return Fluids.EMPTY.defaultFluidState();
++        }
++        LevelChunk lc = this.cachedLevelChunk;
++        if (lc != null) {
++            int secIdx = lc.getSectionIndex(y);
++            if (secIdx != this.cachedSecIdx) {
++                this.cachedSecIdx = secIdx;
++                LevelChunkSection[] secs = lc.getSections();
++                this.cachedSection = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
++            }
++            LevelChunkSection sec = this.cachedSection;
++            if (sec == null || sec.hasOnlyAir()) {
++                return Fluids.EMPTY.defaultFluidState();
++            }
++            return sec.getFluidState(x & 15, y & 15, z & 15);
++        }
++        return chunkaccess.getFluidState(pos);
+     }
+ 
+     @Override

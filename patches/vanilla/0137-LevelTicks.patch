@@ -1,0 +1,250 @@
+diff --git a/src/main/java/net/minecraft/world/ticks/LevelTicks.java b/src/main/java/net/minecraft/world/ticks/LevelTicks.java
+index b37c1ce..8389492 100644
+--- a/src/main/java/net/minecraft/world/ticks/LevelTicks.java
++++ b/src/main/java/net/minecraft/world/ticks/LevelTicks.java
+@@ -10,6 +10,7 @@ import it.unimi.dsi.fastutil.objects.ObjectIterator;
+ import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.Comparator;
+ import java.util.List;
+ import java.util.LongSummaryStatistics;
+@@ -44,8 +45,54 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     private final Queue<ScheduledTick<T>> toRunThisTick;
+     private final List<ScheduledTick<T>> alreadyRunThisTick;
+     private final Set<ScheduledTick<?>> toRunThisTickSet;
++    // PillowMC: zero-probe-alloc position->type index for willTickThisTick() and post-tick empty container release
++    private final Long2ObjectOpenHashMap<Object> toRunByPos = new Long2ObjectOpenHashMap<>();
++    private final ArrayList<LevelChunkTicks<T>> drainedContainers = new ArrayList<>();
+     private final BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> chunkScheduleUpdater;
+ 
++    private static final class MultiType {
++        Object[] types;
++        int size;
++
++        MultiType(Object first, Object second) {
++            this.types = new Object[]{first, second};
++            this.size = 2;
++        }
++
++        boolean contains(Object type) {
++            for (int i = 0; i < this.size; ++i) {
++                if (this.types[i] == type) return true;
++            }
++            return false;
++        }
++
++        void add(Object type) {
++            if (this.contains(type)) return;
++            if (this.size == this.types.length) {
++                this.types = Arrays.copyOf(this.types, this.size << 1);
++            }
++            this.types[this.size++] = type;
++        }
++
++        void remove(Object type) {
++            for (int i = 0; i < this.size; ++i) {
++                if (this.types[i] == type) {
++                    int last = --this.size;
++                    this.types[i] = this.types[last];
++                    this.types[last] = null;
++                    return;
++                }
++            }
++        }
++    }
++
++    private static boolean isPackable(BlockPos pos) {
++        int x = pos.getX();
++        int y = pos.getY();
++        int z = pos.getZ();
++        return x >= -33554432 && x <= 33554431 && z >= -33554432 && z <= 33554431 && y >= -2048 && y <= 2047;
++    }
++
+     public LevelTicks(LongPredicate tickCheck) {
+         this.containersToTick = new PriorityQueue(LevelTicks.CONTAINER_DRAIN_ORDER);
+         this.toRunThisTick = new ArrayDeque();
+@@ -97,6 +144,10 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     }
+ 
+     public void tick(long currentTick, int maxTicksToProcess, BiConsumer<BlockPos, T> output) {
++        // PillowMC: skip entire tick pipeline when no chunk container has scheduled ticks.
++        if (this.nextTickForContainer.isEmpty()) {
++            return;
++        }
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("collect");
+@@ -147,6 +198,31 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     }
+ 
+     private void drainContainers(long currentTick, int maxTicksToProcess) {
++        // PillowMC: single-container fast path avoids redundant PriorityQueue re-insertion and comparator calls.
++        if (this.containersToTick.size() == 1 && this.canScheduleMoreTicks(maxTicksToProcess)) {
++            LevelChunkTicks<T> single = (LevelChunkTicks) this.containersToTick.poll();
++            if (single != null) {
++                while (this.canScheduleMoreTicks(maxTicksToProcess)) {
++                    ScheduledTick<T> next = single.peek();
++                    if (next == null || next.triggerTick() > currentTick) {
++                        if (next != null) {
++                            this.updateContainerScheduling(next);
++                        } else {
++                            this.drainedContainers.add(single);
++                        }
++                        return;
++                    }
++                    this.scheduleForThisTick(single.poll());
++                }
++                ScheduledTick<T> rem = single.peek();
++                if (rem != null) {
++                    this.updateContainerScheduling(rem);
++                } else {
++                    this.drainedContainers.add(single);
++                }
++            }
++            return;
++        }
+         LevelChunkTicks<T> levelchunkticks;
+ 
+         while (this.canScheduleMoreTicks(maxTicksToProcess) && (levelchunkticks = (LevelChunkTicks) this.containersToTick.poll()) != null) {
+@@ -162,6 +238,8 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+                 } else {
+                     this.updateContainerScheduling(scheduledtick1);
+                 }
++            } else {
++                this.drainedContainers.add(levelchunkticks);
+             }
+         }
+ 
+@@ -209,6 +287,9 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         while (!this.toRunThisTick.isEmpty()) {
+             ScheduledTick<T> scheduledtick = (ScheduledTick) this.toRunThisTick.poll();
+ 
++            if (!this.toRunByPos.isEmpty()) {
++                this.removeToRunByPos(scheduledtick);
++            }
+             if (!this.toRunThisTickSet.isEmpty()) {
+                 this.toRunThisTickSet.remove(scheduledtick);
+             }
+@@ -223,7 +304,22 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         this.toRunThisTick.clear();
+         this.containersToTick.clear();
+         this.alreadyRunThisTick.clear();
+-        this.toRunThisTickSet.clear();
++        if (!this.toRunByPos.isEmpty()) {
++            this.toRunByPos.clear();
++        }
++        if (!this.toRunThisTickSet.isEmpty()) {
++            this.toRunThisTickSet.clear();
++        }
++        int drained = this.drainedContainers.size();
++        if (drained > 0) {
++            for (int i = 0; i < drained; ++i) {
++                LevelChunkTicks<T> container = this.drainedContainers.get(i);
++                if (container.isEmpty()) {
++                    container.releaseIfEmpty();
++                }
++            }
++            this.drainedContainers.clear();
++        }
+     }
+ 
+     @Override
+@@ -236,14 +332,62 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     @Override
+     public boolean willTickThisTick(BlockPos pos, T type) {
+         this.calculateTickSetIfNeeded();
+-        return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
++        if (isPackable(pos)) {
++            if (this.toRunByPos.isEmpty()) {
++                return false;
++            }
++            Object existing = this.toRunByPos.get(pos.asLong());
++            if (existing == null) {
++                return false;
++            }
++            if (existing == type) {
++                return true;
++            }
++            return existing instanceof MultiType multi && multi.contains(type);
++        }
++        return !this.toRunThisTickSet.isEmpty() && this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
+     }
+ 
+     private void calculateTickSetIfNeeded() {
+-        if (this.toRunThisTickSet.isEmpty() && !this.toRunThisTick.isEmpty()) {
+-            this.toRunThisTickSet.addAll(this.toRunThisTick);
++        if (this.toRunByPos.isEmpty() && this.toRunThisTickSet.isEmpty() && !this.toRunThisTick.isEmpty()) {
++            for (ScheduledTick<T> tick : this.toRunThisTick) {
++                BlockPos pos = tick.pos();
++                if (isPackable(pos)) {
++                    long key = pos.asLong();
++                    Object existing = this.toRunByPos.get(key);
++                    if (existing == null) {
++                        this.toRunByPos.put(key, tick.type());
++                    } else if (existing != tick.type()) {
++                        if (existing instanceof MultiType multi) {
++                            multi.add(tick.type());
++                        } else {
++                            this.toRunByPos.put(key, new MultiType(existing, tick.type()));
++                        }
++                    }
++                } else {
++                    this.toRunThisTickSet.add(tick);
++                }
++            }
+         }
++    }
+ 
++    private void removeToRunByPos(ScheduledTick<T> tick) {
++        BlockPos pos = tick.pos();
++        if (!isPackable(pos)) {
++            return;
++        }
++        long key = pos.asLong();
++        Object existing = this.toRunByPos.get(key);
++        if (existing == tick.type()) {
++            this.toRunByPos.remove(key);
++        } else if (existing instanceof MultiType multi) {
++            multi.remove(tick.type());
++            if (multi.size == 1) {
++                this.toRunByPos.put(key, multi.types[0]);
++            } else if (multi.size == 0) {
++                this.toRunByPos.remove(key);
++            }
++        }
+     }
+ 
+     private void forContainersInArea(BoundingBox bb, LevelTicks.PosAndContainerConsumer<T> ouput) {
+@@ -287,6 +431,12 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         });
+         this.alreadyRunThisTick.removeIf(predicate);
+         this.toRunThisTick.removeIf(predicate);
++        if (!this.toRunByPos.isEmpty()) {
++            this.toRunByPos.clear();
++        }
++        if (!this.toRunThisTickSet.isEmpty()) {
++            this.toRunThisTickSet.clear();
++        }
+     }
+ 
+     public void copyArea(BoundingBox area, Vec3i offset) {
+@@ -298,7 +448,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         Predicate<ScheduledTick<T>> predicate = (scheduledtick) -> {
+             return area.isInside(scheduledtick.pos());
+         };
+-        Stream stream = source.alreadyRunThisTick.stream().filter(predicate);
++        Stream<ScheduledTick<T>> stream = source.alreadyRunThisTick.stream().filter(predicate);
+ 
+         Objects.requireNonNull(list);
+         stream.forEach(list::add);
+@@ -306,7 +456,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         Objects.requireNonNull(list);
+         stream.forEach(list::add);
+         source.forContainersInArea(area, (i, levelchunkticks) -> {
+-            Stream stream1 = levelchunkticks.getAll().filter(predicate);
++            Stream<ScheduledTick<T>> stream1 = levelchunkticks.getAll().filter(predicate);
+ 
+             Objects.requireNonNull(list);
+             stream1.forEach(list::add);
