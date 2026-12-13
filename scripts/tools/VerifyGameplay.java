@@ -1529,6 +1529,80 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         world.getBlockAt(45, 64, 30).setType(Material.AIR, false);
     }
 
+    private void networkCraftBukkitLiveParity() {
+        net.minecraft.server.level.ServerLevel level = ((CraftWorld) world).getHandle();
+
+        // 1. CraftItemStack.isSimilar (plain, matching patched, mismatched patched, Bukkit vs CraftItemStack)
+        org.bukkit.inventory.ItemStack plain1 = org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftCopy(new org.bukkit.inventory.ItemStack(Material.DIAMOND_SWORD, 1));
+        org.bukkit.inventory.ItemStack plain2 = org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftCopy(new org.bukkit.inventory.ItemStack(Material.DIAMOND_SWORD, 1));
+        check(plain1.isSimilar(plain2), "plain CraftItemStack isSimilar");
+        var meta1 = plain1.getItemMeta();
+        meta1.setDisplayName("PillowBlade");
+        meta1.addEnchant(org.bukkit.enchantments.Enchantment.SHARPNESS, 5, true);
+        plain1.setItemMeta(meta1);
+        check(!plain1.isSimilar(plain2) && !plain2.isSimilar(plain1), "patched vs plain !isSimilar");
+        plain2.setItemMeta(meta1);
+        check(plain1.isSimilar(plain2) && plain2.isSimilar(plain1), "matching patched CraftItemStack isSimilar");
+        org.bukkit.inventory.ItemStack bukkitCopy = new org.bukkit.inventory.ItemStack(Material.DIAMOND_SWORD, 1);
+        bukkitCopy.setItemMeta(meta1);
+        check(plain1.isSimilar(bukkitCopy) && bukkitCopy.isSimilar(plain1), "CraftItemStack vs Bukkit ItemStack isSimilar");
+        record(plain1.isSimilar(plain2) ? 1 : 0);
+
+        // 2. CraftInventory zero-alloc Material/ItemStack operations (Custom GUI + Chest + Crafting)
+        org.bukkit.inventory.Inventory gui = Bukkit.createInventory(null, 54, "M14Parity");
+        check(gui.isEmpty() && gui.firstEmpty() == 0 && !gui.contains(Material.DIAMOND), "empty gui");
+        check(!gui.contains(Material.AIR) && gui.first(Material.AIR) == -1, "gui AIR checks");
+        gui.setItem(3, new org.bukkit.inventory.ItemStack(Material.IRON_INGOT, 10));
+        gui.setItem(7, new org.bukkit.inventory.ItemStack(Material.IRON_INGOT, 20));
+        gui.setItem(12, plain1);
+        check(gui.contains(Material.IRON_INGOT), "gui contains IRON_INGOT");
+        check(gui.contains(Material.IRON_INGOT, 30) && !gui.contains(Material.IRON_INGOT, 31), "gui contains amount");
+        check(gui.first(Material.IRON_INGOT) == 3 && gui.firstEmpty() == 0, "gui first & firstEmpty");
+        check(gui.first(plain2) == 12, "gui first(ItemStack) matching patched");
+        var addLeft = gui.addItem(new org.bukkit.inventory.ItemStack(Material.IRON_INGOT, 60));
+        check(addLeft.isEmpty() && gui.getItem(3).getAmount() == 64 && gui.getItem(7).getAmount() == 26, "gui addItem partial merge");
+        var remLeft = gui.removeItem(new org.bukkit.inventory.ItemStack(Material.IRON_INGOT, 70));
+        check(remLeft.isEmpty() && gui.getItem(3) == null && gui.getItem(7).getAmount() == 20, "gui removeItem");
+        gui.remove(Material.IRON_INGOT);
+        check(!gui.contains(Material.IRON_INGOT), "gui remove(Material)");
+        record(gui.firstEmpty());
+        record(gui.first(plain2));
+
+        // 3. CraftRegistry reverse lookup parity (Biome, Sound, Enchantment, Attribute, PotionEffectType)
+        for (int i = 0; i < 4; i++) {
+            var b = org.bukkit.craftbukkit.block.CraftBiome.minecraftHolderToBukkit(level.getBiome(new BlockPos(0, 64, 0)));
+            var s = org.bukkit.craftbukkit.CraftSound.minecraftToBukkit(net.minecraft.sounds.SoundEvents.EXPERIENCE_ORB_PICKUP);
+            var a = org.bukkit.craftbukkit.attribute.CraftAttribute.minecraftHolderToBukkit(net.minecraft.world.entity.ai.attributes.Attributes.MAX_HEALTH);
+            var e = org.bukkit.craftbukkit.potion.CraftPotionEffectType.minecraftHolderToBukkit(net.minecraft.world.effect.MobEffects.SPEED);
+            check(b != null && s != null && a != null && e != null, "CraftRegistry reverse lookup");
+            record(b.getKey().hashCode() ^ s.getKey().hashCode() ^ a.getKey().hashCode() ^ e.getKey().hashCode());
+        }
+
+        // 4. CraftBlock.setType fast path + non-block Material exception + CraftBlockData.fromData
+        Block tb = world.getBlockAt(48, 64, 30);
+        tb.setType(Material.OAK_STAIRS, false);
+        check(tb.getType() == Material.OAK_STAIRS && tb.getBlockData() instanceof org.bukkit.block.data.type.Stairs, "setType + fromData");
+        String nonBlockEx = "none";
+        try {
+            tb.setType(Material.DIAMOND, false);
+        } catch (RuntimeException ex) {
+            nonBlockEx = ex.getClass().getName();
+        }
+        check(!nonBlockEx.equals("none"), "setType non-block throws");
+        tb.setType(Material.AIR, false);
+        record(nonBlockEx.hashCode());
+
+        // 5. ServerLevel.sendParticles (0 players -> 0 sent) + SpigotTimings ClassValue populates public map
+        int sent = level.sendParticles(net.minecraft.core.particles.ParticleTypes.FLAME, 0.5, 65.5, 0.5, 5, 0.1, 0.1, 0.1, 0.01);
+        check(sent == 0, "sendParticles with 0 players");
+        Pig tp = world.spawn(new Location(world, 48.5, 65.0, 30.5), Pig.class, p -> p.setAI(false));
+        var nmsPig = ((CraftEntity) tp).getHandle();
+        var pigTiming = org.bukkit.craftbukkit.SpigotTimings.getEntityTimings(nmsPig);
+        check(pigTiming != null && org.bukkit.craftbukkit.SpigotTimings.entityTypeTimingMap.get(nmsPig.getClass().getName()) == pigTiming, "SpigotTimings map parity");
+        tp.remove();
+        record(sent);
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
@@ -1541,6 +1615,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         lightingDecreaseAndTreeParity();
         aiPathPhysicsLiveParity();
         recipesHoppersWorldBorderLiveParity();
+        networkCraftBukkitLiveParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);
