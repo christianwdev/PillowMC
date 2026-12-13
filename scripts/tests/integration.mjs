@@ -179,6 +179,7 @@ export function integration(add) {
     assert.equal(hashes[1], hashes[0], 'AiFluidsTickLoop AI/fluid/tickloop output differs from stock');
   });
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
+  add('server', 'PaperApi', cwd => plugin(cwd, 'PaperApi', /PAPER_API_OK /));
   add('parity', 'StockActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /, stock));
   add('parity', 'ChunkWrappers', async cwd => {
     const marker = /WRAPPERS_OK both modes and independent biomes/;

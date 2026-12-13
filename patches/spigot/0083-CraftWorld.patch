@@ -1,8 +1,16 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 24b42220e..acdd97517 100644
+index 24b42220e..ffffaf1b1 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-@@ -156,6 +156,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -20,6 +20,7 @@ import java.util.Objects;
+ import java.util.Random;
+ import java.util.Set;
+ import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.ExecutionException;
+ import java.util.function.Consumer;
+ import java.util.function.Predicate;
+@@ -156,6 +157,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      private static final CraftPersistentDataTypeRegistry DATA_TYPE_REGISTRY = new CraftPersistentDataTypeRegistry();
  
      private final ServerLevel world;
@@ -10,7 +18,40 @@ index 24b42220e..acdd97517 100644
      private WorldBorder worldBorder;
      private Environment environment;
      private final CraftServer server = (CraftServer) Bukkit.getServer();
-@@ -255,7 +256,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -238,6 +240,32 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         return getChunkAt(block.getX() >> 4, block.getZ() >> 4);
+     }
+ 
++    // PillowMC start - Paper Tier 1 API compatibility
++    @Override
++    public CompletableFuture<Chunk> getChunkAtAsync(int x, int z, boolean gen, boolean urgent) {
++        return world.getChunkSource().getChunkAtAsync(x, z, gen, urgent).thenApply(chunk -> chunk != null ? new CraftChunk(chunk) : null);
++    }
++
++    @Override
++    public void getChunkAtAsync(int x, int z, boolean gen, boolean urgent, Consumer<Chunk> cb) {
++        Preconditions.checkArgument(cb != null, "Callback cannot be null");
++        CompletableFuture<Chunk> future = getChunkAtAsync(x, z, gen, urgent);
++        net.minecraft.server.MinecraftServer mcServer = world.getServer();
++        if (future.isDone() && !future.isCompletedExceptionally() && mcServer.isSameThread()) {
++            cb.accept(future.getNow(null));
++            return;
++        }
++        if (!mcServer.isStopped()) {
++            future.thenAcceptAsync(chunk -> {
++                if (mcServer.isSameThread()) {
++                    cb.accept(chunk);
++                }
++            }, mcServer::executeIfPossible);
++        }
++        // When the server has already stopped and the caller is off-thread, never invoke cb off the primary thread.
++    }
++    // PillowMC end
++
+     @Override
+     public boolean isChunkLoaded(int x, int z) {
+         return world.getChunkSource().isChunkLoaded(x, z);
+@@ -255,7 +283,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      @Override
      public Chunk[] getLoadedChunks() {
          Long2ObjectLinkedOpenHashMap<ChunkHolder> chunks = world.getChunkSource().chunkMap.visibleChunkMap;
@@ -26,7 +67,7 @@ index 24b42220e..acdd97517 100644
      }
  
      @Override
-@@ -371,10 +379,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -371,10 +406,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
              return Collections.emptySet();
          }
  
@@ -45,7 +86,7 @@ index 24b42220e..acdd97517 100644
      }
  
      @Override
-@@ -911,17 +923,47 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -911,17 +950,47 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          Preconditions.checkArgument(boundingBox != null, "BoundingBox cannot be null");
  
          AABB bb = new AABB(boundingBox.getMinX(), boundingBox.getMinY(), boundingBox.getMinZ(), boundingBox.getMaxX(), boundingBox.getMaxY(), boundingBox.getMaxZ());
@@ -101,7 +142,7 @@ index 24b42220e..acdd97517 100644
      }
  
      @Override
-@@ -1218,13 +1260,23 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -1218,13 +1287,23 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          int distance;
          radius *= radius;
  

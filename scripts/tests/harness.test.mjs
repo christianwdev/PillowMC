@@ -52,7 +52,7 @@ test('Connected client memory rejects incomplete or inconsistent snapshots', () 
 });
 
 test('Git parses every checked-out patch including empty context lines', () => {
-  for (const kind of ['spigot', 'vanilla']) {
+  for (const kind of ['spigot', 'vanilla', 'api']) {
     const patches = files(at('patches', kind)).filter(f => f.endsWith('.patch'));
     assert.ok(patches.length > 0);
     const result = execFileSync('git', ['apply', '--numstat', '--', ...patches], {

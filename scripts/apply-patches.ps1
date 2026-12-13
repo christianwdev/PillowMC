@@ -7,10 +7,14 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $bt = (Resolve-Path $BuildToolsDir).Path
 $spigotSrv = "$bt\Spigot\Spigot-Server"
+$spigotApi = "$bt\Spigot\Spigot-API"
 $decompile = (Get-ChildItem "$bt\work" -Directory -Filter "decompile-*" | Select-Object -First 1).FullName
 
 if (-not (Test-Path $spigotSrv)) {
     throw "Spigot-Server not found at $spigotSrv. Run BuildTools --rev latest --compile SPIGOT first."
+}
+if (-not (Test-Path $spigotApi)) {
+    throw "Spigot-API not found at $spigotApi. Run BuildTools --rev latest --compile SPIGOT first."
 }
 if (-not $decompile) {
     throw "Decompiled vanilla sources not found under $bt\work\decompile-*"
@@ -48,6 +52,23 @@ foreach ($p in $allPatches) {
     }
 }
 
+# 2b. Apply Spigot-API unified patches (required by Spigot-Server)
+$apiPatchDir = "$repoRoot\patches\api"
+if (-not (Test-Path $apiPatchDir)) {
+    throw "Required API patch directory not found: $apiPatchDir"
+}
+$apiPatches = @(Get-ChildItem "$apiPatchDir\*.patch" | Sort-Object Name)
+if ($apiPatches.Count -eq 0) {
+    throw "No API patches found in $apiPatchDir"
+}
+foreach ($p in $apiPatches) {
+    Write-Host "Applying API $($p.Name)..."
+    git -C $spigotApi apply --ignore-whitespace --whitespace=nowarn $p.FullName
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply API patch: $($p.FullName)"
+    }
+}
+
 # 3. Copy all original PillowMC sources from src/main/java/
 $origSrcRoot = "$repoRoot\src\main\java"
 if (Test-Path $origSrcRoot) {
@@ -61,7 +82,7 @@ if (Test-Path $origSrcRoot) {
     }
 }
 
-Write-Host "All PillowMC patches applied cleanly! ($($allPatches.Count) patches)"
+Write-Host "All PillowMC patches applied cleanly! ($($allPatches.Count) server patches, $($apiPatches.Count) api patches)"
 
 if (-not $SkipBuild) {
     $localJdk = Get-ChildItem "$repoRoot\.tools\jdk25" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -71,6 +92,11 @@ if (-not $SkipBuild) {
     }
     $mvn = (Get-ChildItem "$bt\apache-maven-*\bin\mvn.cmd" | Select-Object -First 1).FullName
     if (-not $mvn) { $mvn = "mvn" }
+    if ($apiPatches.Count -gt 0) {
+        Write-Host "Installing patched Spigot-API..."
+        & $mvn -f "$spigotApi\pom.xml" install -DskipTests -T 1C
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
     Write-Host "Building PillowMC server jar..."
     & $mvn -f "$spigotSrv\pom.xml" package -DskipTests -T 1C
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

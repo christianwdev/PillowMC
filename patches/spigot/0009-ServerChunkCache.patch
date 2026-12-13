@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-index 803f9a1a2..e2e751c4c 100644
+index 803f9a1a2..72305066d 100644
 --- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 +++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-@@ -69,6 +69,13 @@ public class ServerChunkCache extends ChunkSource {
+@@ -69,8 +69,54 @@ public class ServerChunkCache extends ChunkSource {
      private final long[] lastChunkPos = new long[4];
      private final @Nullable ChunkStatus[] lastChunkStatus = new ChunkStatus[4];
      private final @Nullable ChunkAccess[] lastChunk = new ChunkAccess[4];
@@ -15,8 +15,49 @@ index 803f9a1a2..e2e751c4c 100644
 +    private final @Nullable LevelChunk[] fastFullChunks = new LevelChunk[FAST_CACHE_SIZE];
      private final List<LevelChunk> spawningChunks = new ObjectArrayList();
      private final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceOpenHashSet();
++    // PillowMC start - coalesced async chunk loading with full lifecycle tracking (World.getChunkAtAsync)
++    private static final class AsyncLoadEntry {
++        final long key;
++        final ChunkPos pos;
++        final CompletableFuture<@Nullable LevelChunk> future = new CompletableFuture<>();
++        final java.util.concurrent.atomic.AtomicBoolean ticketReleased = new java.util.concurrent.atomic.AtomicBoolean(false);
++        boolean urgent;
++        @Nullable ChunkAccess preloadedChunk;
++        @Nullable Ticket ticket;
++        @Nullable ChunkHolder holder;
++
++        AsyncLoadEntry(long key, ChunkPos pos, boolean urgent, @Nullable ChunkAccess preloadedChunk) {
++            this.key = key;
++            this.pos = pos;
++            this.urgent = urgent;
++            this.preloadedChunk = preloadedChunk;
++        }
++
++        void releaseResources(TicketStorage ticketStorage, ChunkMap chunkMap) {
++            ChunkAccess preloaded = this.preloadedChunk;
++            if (preloaded != null) {
++                chunkMap.clearPreloadedFullChunk(this.key, preloaded);
++                this.preloadedChunk = null;
++            }
++            if (this.urgent) {
++                chunkMap.setUrgentAsync(this.pos, this.holder, false);
++                this.urgent = false;
++            }
++            Ticket t = this.ticket;
++            if (t != null && this.ticketReleased.compareAndSet(false, true)) {
++                ticketStorage.removeTicket(this.key, t);
++            }
++        }
++    }
++
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<AsyncLoadEntry> inFlightAsyncLoads = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++    private final Set<CompletableFuture<@Nullable LevelChunk>> pendingAsyncFutures = java.util.concurrent.ConcurrentHashMap.newKeySet();
++    private volatile boolean closed;
++    // PillowMC end
      @VisibleForDebug
-@@ -115,6 +122,11 @@ public class ServerChunkCache extends ChunkSource {
+     private NaturalSpawner.@Nullable SpawnState lastSpawnState;
+ 
+@@ -115,6 +161,11 @@ public class ServerChunkCache extends ChunkSource {
      }
  
      private void storeInCache(long pos, @Nullable ChunkAccess chunk, ChunkStatus status) {
@@ -28,7 +69,7 @@ index 803f9a1a2..e2e751c4c 100644
          for (int j = 3; j > 0; --j) {
              this.lastChunkPos[j] = this.lastChunkPos[j - 1];
              this.lastChunkStatus[j] = this.lastChunkStatus[j - 1];
-@@ -148,6 +160,27 @@ public class ServerChunkCache extends ChunkSource {
+@@ -148,6 +199,27 @@ public class ServerChunkCache extends ChunkSource {
                  }
              }
  
@@ -56,7 +97,7 @@ index 803f9a1a2..e2e751c4c 100644
              profilerfiller.incrementCounter("getChunkCacheMiss");
              level.timings.syncChunkLoadTimer.startTiming(); // Spigot
              CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = this.getChunkFutureMainThread(x, z, targetStatus, loadOrGenerate);
-@@ -179,17 +212,18 @@ public class ServerChunkCache extends ChunkSource {
+@@ -179,17 +251,18 @@ public class ServerChunkCache extends ChunkSource {
              for (int l = 0; l < 4; ++l) {
                  if (k == this.lastChunkPos[l] && this.lastChunkStatus[l] == ChunkStatus.FULL) {
                      ChunkAccess chunkaccess = this.lastChunk[l];
@@ -84,7 +125,7 @@ index 803f9a1a2..e2e751c4c 100644
                  }
              }
  
-@@ -200,13 +234,11 @@ public class ServerChunkCache extends ChunkSource {
+@@ -200,13 +273,11 @@ public class ServerChunkCache extends ChunkSource {
              } else {
                  ChunkAccess chunkaccess1 = chunkholder.getChunkIfPresent(ChunkStatus.FULL);
  
@@ -103,7 +144,7 @@ index 803f9a1a2..e2e751c4c 100644
                  }
  
                  return null;
-@@ -218,6 +250,8 @@ public class ServerChunkCache extends ChunkSource {
+@@ -218,6 +289,8 @@ public class ServerChunkCache extends ChunkSource {
          Arrays.fill(this.lastChunkPos, ChunkPos.INVALID_CHUNK_POS);
          Arrays.fill(this.lastChunkStatus, (Object) null);
          Arrays.fill(this.lastChunk, (Object) null);
@@ -112,7 +153,324 @@ index 803f9a1a2..e2e751c4c 100644
      }
  
      public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFuture(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
-@@ -697,6 +731,23 @@ public class ServerChunkCache extends ChunkSource {
+@@ -241,6 +314,293 @@ public class ServerChunkCache extends ChunkSource {
+         return completablefuture;
+     }
+ 
++    // PillowMC start - Paper Tier 1 World.getChunkAtAsync implementation
++    public boolean isClosed() {
++        return this.closed;
++    }
++
++    public void executeOnMainThread(Runnable task) {
++        this.mainThreadProcessor.executeIfPossible(task);
++    }
++
++    private CompletableFuture<@Nullable LevelChunk> trackPendingFuture() {
++        CompletableFuture<@Nullable LevelChunk> out = new CompletableFuture<>();
++        this.pendingAsyncFutures.add(out);
++        if (this.closed || this.level.getServer().isStopped()) {
++            this.pendingAsyncFutures.remove(out);
++            out.complete(null);
++            return out;
++        }
++        out.whenComplete((r, e) -> this.pendingAsyncFutures.remove(out));
++        return out;
++    }
++
++    public CompletableFuture<@Nullable LevelChunk> getChunkAtAsync(int x, int z, boolean gen, boolean urgent) {
++        if (this.closed || this.level.getServer().isStopped()) {
++            return CompletableFuture.completedFuture(null);
++        }
++        if (Thread.currentThread() == this.mainThread) {
++            return this.getChunkAtAsyncMainThread(x, z, gen, urgent);
++        }
++        CompletableFuture<@Nullable LevelChunk> out = this.trackPendingFuture();
++        if (out.isDone()) {
++            return out;
++        }
++        this.mainThreadProcessor.execute(() -> {
++            if (out.isDone()) {
++                return;
++            }
++            if (this.closed || this.level.getServer().isStopped()) {
++                out.complete(null);
++                return;
++            }
++            try {
++                this.getChunkAtAsyncMainThread(x, z, gen, urgent).whenComplete((chunk, err) -> {
++                    if (err != null) {
++                        out.completeExceptionally(err);
++                    } else {
++                        out.complete(chunk);
++                    }
++                });
++            } catch (Throwable t) {
++                out.completeExceptionally(t);
++            }
++        });
++        return out;
++    }
++
++    private @Nullable LevelChunk getReadyLoadedChunkMainThread(int x, int z, long k) {
++        ChunkHolder holder = this.getVisibleChunkIfPresent(k);
++        if (holder == null || !ChunkLevel.fullStatus(holder.getTicketLevel()).isOrAfter(FullChunkStatus.FULL)) {
++            return null;
++        }
++        LevelChunk loaded = holder.getFullChunkNow();
++        if (loaded == null) {
++            return null;
++        }
++        CompletableFuture<ChunkResult<LevelChunk>> fullFuture = holder.getFullChunkFuture();
++        if (!fullFuture.isDone() || fullFuture.isCompletedExceptionally()) {
++            return null;
++        }
++        this.chunkMap.callbackExecutor.run();
++        // Revalidate holder identity, ticket level, and readiness after draining callbacks (a callback may unload this chunk).
++        ChunkHolder rechecked = this.getVisibleChunkIfPresent(k);
++        if (rechecked != holder || !ChunkLevel.fullStatus(rechecked.getTicketLevel()).isOrAfter(FullChunkStatus.FULL)) {
++            return null;
++        }
++        CompletableFuture<ChunkResult<LevelChunk>> recheckedFuture = rechecked.getFullChunkFuture();
++        if (!recheckedFuture.isDone() || recheckedFuture.isCompletedExceptionally()) {
++            return null;
++        }
++        return rechecked.getFullChunkNow();
++    }
++
++    private CompletableFuture<@Nullable LevelChunk> joinExistingAsyncLoadMainThread(AsyncLoadEntry existing, boolean urgent) {
++        if (urgent && !existing.urgent) {
++            existing.urgent = true;
++            this.chunkMap.setUrgentAsync(existing.pos, existing.holder, true);
++        }
++        return existing.future.copy();
++    }
++
++    private CompletableFuture<@Nullable LevelChunk> getChunkAtAsyncMainThread(int x, int z, boolean gen, boolean urgent) {
++        if (this.closed || this.level.getServer().isStopped()) {
++            return CompletableFuture.completedFuture(null);
++        }
++        long k = ChunkPos.pack(x, z);
++        AsyncLoadEntry existing = this.inFlightAsyncLoads.get(k);
++        if (existing != null) {
++            return this.joinExistingAsyncLoadMainThread(existing, urgent);
++        }
++        LevelChunk loaded;
++        try {
++            loaded = this.getReadyLoadedChunkMainThread(x, z, k);
++        } catch (Throwable t) {
++            return CompletableFuture.failedFuture(t);
++        }
++        if (loaded != null) {
++            return CompletableFuture.completedFuture(loaded);
++        }
++        if (!gen) {
++            ChunkPos pos = new ChunkPos(x, z);
++            CompletableFuture<ChunkMap.ExistingFullChunkResult> existingFuture = this.chunkMap.loadExistingFullChunkDataAsync(pos);
++            if (existingFuture.isDone()) {
++                ChunkMap.ExistingFullChunkResult res = existingFuture.isCompletedExceptionally()
++                        ? ChunkMap.ExistingFullChunkResult.ABSENT
++                        : existingFuture.getNow(ChunkMap.ExistingFullChunkResult.ABSENT);
++                return this.scheduleExistingFullLoadMainThread(x, z, urgent, res);
++            }
++            CompletableFuture<@Nullable LevelChunk> out = this.trackPendingFuture();
++            if (out.isDone()) {
++                return out;
++            }
++            existingFuture.whenCompleteAsync((res, err) -> {
++                if (out.isDone()) {
++                    return;
++                }
++                if (this.closed || this.level.getServer().isStopped()) {
++                    out.complete(null);
++                    return;
++                }
++                try {
++                    if (err != null || res == null || !res.exists) {
++                        LevelChunk now = this.getReadyLoadedChunkMainThread(x, z, k);
++                        out.complete(now);
++                        return;
++                    }
++                    this.scheduleExistingFullLoadMainThread(x, z, urgent, res).whenComplete((chunk, loadErr) -> {
++                        if (loadErr != null) {
++                            out.completeExceptionally(loadErr);
++                        } else {
++                            out.complete(chunk);
++                        }
++                    });
++                } catch (Throwable t) {
++                    out.completeExceptionally(t);
++                }
++            }, this.mainThreadProcessor);
++            return out;
++        }
++        return this.scheduleAsyncFullLoadMainThread(x, z, urgent, null);
++    }
++
++    private CompletableFuture<@Nullable LevelChunk> scheduleExistingFullLoadMainThread(int x, int z, boolean urgent, ChunkMap.@Nullable ExistingFullChunkResult res) {
++        if (res == null || !res.exists || this.closed || this.level.getServer().isStopped()) {
++            return CompletableFuture.completedFuture(null);
++        }
++        long k = ChunkPos.pack(x, z);
++        AsyncLoadEntry existing = this.inFlightAsyncLoads.get(k);
++        if (existing != null) {
++            return this.joinExistingAsyncLoadMainThread(existing, urgent);
++        }
++        LevelChunk loaded;
++        try {
++            loaded = this.getReadyLoadedChunkMainThread(x, z, k);
++        } catch (Throwable t) {
++            return CompletableFuture.failedFuture(t);
++        }
++        if (loaded != null) {
++            return CompletableFuture.completedFuture(loaded);
++        }
++        ChunkAccess materialized = null;
++        if (res.data != null) {
++            materialized = this.chunkMap.materializePreloadedFullChunk(new ChunkPos(x, z), res.data);
++            if (materialized == null) {
++                return CompletableFuture.completedFuture(null);
++            }
++        }
++        return this.scheduleAsyncFullLoadMainThread(x, z, urgent, materialized);
++    }
++
++    private CompletableFuture<@Nullable LevelChunk> scheduleAsyncFullLoadMainThread(int x, int z, boolean urgent, @Nullable ChunkAccess preloadedChunk) {
++        if (this.closed || this.level.getServer().isStopped()) {
++            return CompletableFuture.completedFuture(null);
++        }
++        long k = ChunkPos.pack(x, z);
++        AsyncLoadEntry existing = this.inFlightAsyncLoads.get(k);
++        if (existing != null) {
++            return this.joinExistingAsyncLoadMainThread(existing, urgent);
++        }
++        LevelChunk loaded;
++        try {
++            loaded = this.getReadyLoadedChunkMainThread(x, z, k);
++        } catch (Throwable t) {
++            return CompletableFuture.failedFuture(t);
++        }
++        if (loaded != null) {
++            return CompletableFuture.completedFuture(loaded);
++        }
++        ChunkPos pos = new ChunkPos(x, z);
++        AsyncLoadEntry entry = new AsyncLoadEntry(k, pos, urgent, preloadedChunk);
++        this.inFlightAsyncLoads.put(k, entry);
++        this.startAsyncFullLoadMainThread(x, z, entry);
++        return entry.future.copy();
++    }
++
++    private void startAsyncFullLoadMainThread(int x, int z, AsyncLoadEntry entry) {
++        long k = entry.key;
++        try {
++            if (entry.future.isDone()) {
++                this.inFlightAsyncLoads.remove(k, entry);
++                entry.releaseResources(this.ticketStorage, this.chunkMap);
++                return;
++            }
++            if (this.closed || this.level.getServer().isStopped()) {
++                this.inFlightAsyncLoads.remove(k, entry);
++                entry.releaseResources(this.ticketStorage, this.chunkMap);
++                entry.future.complete(null);
++                return;
++            }
++            LevelChunk loaded = this.getReadyLoadedChunkMainThread(x, z, k);
++            if (loaded != null) {
++                this.inFlightAsyncLoads.remove(k, entry);
++                entry.releaseResources(this.ticketStorage, this.chunkMap);
++                entry.future.complete(loaded);
++                return;
++            }
++            ChunkHolder existingHolder = this.getVisibleChunkIfPresent(k);
++            if (existingHolder != null) {
++                FullChunkStatus oldChunkState = ChunkLevel.fullStatus(existingHolder.oldTicketLevel);
++                FullChunkStatus currentChunkState = ChunkLevel.fullStatus(existingHolder.getTicketLevel());
++                if (oldChunkState.isOrAfter(FullChunkStatus.FULL) && !currentChunkState.isOrAfter(FullChunkStatus.FULL)) {
++                    this.mainThreadProcessor.execute(() -> this.startAsyncFullLoadMainThread(x, z, entry));
++                    return;
++                }
++            }
++            if (entry.preloadedChunk != null) {
++                this.chunkMap.putPreloadedFullChunk(k, entry.preloadedChunk);
++            }
++            Ticket ticket = Ticket.of(TicketType.ASYNC_LOAD, FULL_CHUNK_TICKET_LEVEL, new Object());
++            if (this.ticketStorage.addTicket(k, ticket)) {
++                entry.ticket = ticket;
++            }
++            if (entry.urgent) {
++                this.chunkMap.setUrgentAsync(entry.pos, existingHolder, true);
++            }
++            this.runDistanceManagerUpdates();
++            ChunkHolder holder = this.getVisibleChunkIfPresent(k);
++            entry.holder = holder;
++            if (holder == null || this.chunkAbsent(holder, FULL_CHUNK_TICKET_LEVEL)) {
++                this.inFlightAsyncLoads.remove(k, entry);
++                entry.releaseResources(this.ticketStorage, this.chunkMap);
++                entry.future.complete(null);
++                return;
++            }
++            if (entry.urgent) {
++                this.chunkMap.setUrgentAsync(entry.pos, holder, true);
++            }
++            CompletableFuture<ChunkResult<LevelChunk>> fullFuture = holder.getFullChunkFuture();
++            fullFuture.whenCompleteAsync((result, err) -> {
++                try {
++                    this.inFlightAsyncLoads.remove(k, entry);
++                    if (err != null) {
++                        entry.future.completeExceptionally(err);
++                        return;
++                    }
++                    LevelChunk levelChunk = result != null ? result.orElse(null) : null;
++                    if (levelChunk == null) {
++                        entry.releaseResources(this.ticketStorage, this.chunkMap);
++                        entry.future.complete(null);
++                        return;
++                    }
++                    if (!this.closed) {
++                        this.chunkMap.callbackExecutor.run();
++                    }
++                    entry.future.complete(levelChunk);
++                } catch (Throwable callbackErr) {
++                    entry.future.completeExceptionally(callbackErr);
++                } finally {
++                    entry.releaseResources(this.ticketStorage, this.chunkMap);
++                }
++            }, this.mainThreadProcessor);
++        } catch (Throwable t) {
++            this.inFlightAsyncLoads.remove(k, entry);
++            entry.releaseResources(this.ticketStorage, this.chunkMap);
++            entry.future.completeExceptionally(t);
++        }
++    }
++    // PillowMC end
++
+     private CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureMainThread(int x, int z, ChunkStatus targetStatus, boolean loadOrGenerate) {
+         ChunkPos chunkpos = new ChunkPos(x, z);
+         long k = chunkpos.pack();
+@@ -337,6 +697,22 @@ public class ServerChunkCache extends ChunkSource {
+     }
+ 
+     public void close(boolean save) throws IOException {
++        this.closed = true;
++        if (!this.inFlightAsyncLoads.isEmpty()) {
++            java.util.ArrayList<AsyncLoadEntry> entries = new java.util.ArrayList<>(this.inFlightAsyncLoads.values());
++            this.inFlightAsyncLoads.clear();
++            for (AsyncLoadEntry entry : entries) {
++                entry.releaseResources(this.ticketStorage, this.chunkMap);
++                entry.future.complete(null);
++            }
++        }
++        if (!this.pendingAsyncFutures.isEmpty()) {
++            java.util.ArrayList<CompletableFuture<@Nullable LevelChunk>> pending = new java.util.ArrayList<>(this.pendingAsyncFutures);
++            this.pendingAsyncFutures.clear();
++            for (CompletableFuture<@Nullable LevelChunk> future : pending) {
++                future.complete(null);
++            }
++        }
+         if (save) {
+             this.save(true);
+         }
+@@ -697,6 +1073,23 @@ public class ServerChunkCache extends ChunkSource {
              super.doRunTask(task);
          }
  

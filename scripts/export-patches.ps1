@@ -6,27 +6,40 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $bt = (Resolve-Path $BuildToolsDir).Path
 $spigotSrv = "$bt\Spigot\Spigot-Server"
+$spigotApi = "$bt\Spigot\Spigot-API"
 $decompile = (Get-ChildItem "$bt\work" -Directory -Filter "decompile-*" | Select-Object -First 1).FullName
 
 if (-not (Test-Path $spigotSrv)) { throw "Spigot-Server not found at $spigotSrv" }
+if (-not (Test-Path $spigotApi)) { throw "Spigot-API not found at $spigotApi" }
 if (-not $decompile) { throw "Decompile directory not found under $bt\work\decompile-*" }
+
+# Validate stock-base tags before deleting any existing patches
+git -C $spigotSrv rev-parse --verify --quiet "refs/tags/stock-base^{commit}" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Spigot-Server is missing required 'refs/tags/stock-base' git tag" }
+git -C $spigotApi rev-parse --verify --quiet "refs/tags/stock-base^{commit}" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Spigot-API is missing required 'refs/tags/stock-base' git tag" }
 
 $spigotPatchDir = "$repoRoot\patches\spigot"
 $vanillaPatchDir = "$repoRoot\patches\vanilla"
-New-Item -ItemType Directory -Force -Path $spigotPatchDir, $vanillaPatchDir | Out-Null
+$apiPatchDir = "$repoRoot\patches\api"
+New-Item -ItemType Directory -Force -Path $spigotPatchDir, $vanillaPatchDir, $apiPatchDir | Out-Null
 
 # Clean previous patches
 Get-ChildItem $spigotPatchDir -Filter "*.patch" | Remove-Item -Force
 Get-ChildItem $vanillaPatchDir -Filter "*.patch" | Remove-Item -Force
+Get-ChildItem $apiPatchDir -Filter "*.patch" | Remove-Item -Force
 
 # 1. Export Spigot-tracked modified files (diff vs stock-base, including pom.xml)
-$modifiedSpigot = @(git -C $spigotSrv diff --name-only stock-base | Where-Object { $_ -like "src/main/java/*" -or $_ -eq "pom.xml" } | Sort-Object)
+$modifiedSpigotRaw = @(git -C $spigotSrv diff --name-only refs/tags/stock-base)
+if ($LASTEXITCODE -ne 0) { throw "git diff --name-only failed for Spigot-Server" }
+$modifiedSpigot = @($modifiedSpigotRaw | Where-Object { $_ -like "src/main/java/*" -or $_ -eq "pom.xml" } | Sort-Object)
 $idx = 1
 foreach ($rel in $modifiedSpigot) {
     $cls = [IO.Path]::GetFileNameWithoutExtension($rel)
     $patchName = "{0:D4}-{1}.patch" -f $idx, $cls
     $patchPath = Join-Path $spigotPatchDir $patchName
-    $diffLines = git -C $spigotSrv diff --binary stock-base -- $rel
+    $diffLines = git -C $spigotSrv diff --binary refs/tags/stock-base -- $rel
+    if ($LASTEXITCODE -ne 0) { throw "git diff failed for Spigot-Server file $rel" }
     [IO.File]::WriteAllText($patchPath, (($diffLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
     Write-Host "Exported spigot patch: $patchName ($rel)"
     $idx++
@@ -85,7 +98,23 @@ foreach ($rel in $untracked) {
     }
 }
 
+# 3. Export Spigot-API tracked modified files (diff vs stock-base)
+$modifiedApiRaw = @(git -C $spigotApi diff --name-only refs/tags/stock-base)
+if ($LASTEXITCODE -ne 0) { throw "git diff --name-only failed for Spigot-API" }
+$modifiedApi = @($modifiedApiRaw | Where-Object { $_ -like "src/main/java/*" -or $_ -eq "pom.xml" } | Sort-Object)
+$aIdx = 1
+foreach ($rel in $modifiedApi) {
+    $cls = [IO.Path]::GetFileNameWithoutExtension($rel)
+    $patchName = "{0:D4}-{1}.patch" -f $aIdx, $cls
+    $patchPath = Join-Path $apiPatchDir $patchName
+    $diffLines = git -C $spigotApi diff --binary refs/tags/stock-base -- $rel
+    if ($LASTEXITCODE -ne 0) { throw "git diff failed for Spigot-API file $rel" }
+    [IO.File]::WriteAllText($patchPath, (($diffLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+    Write-Host "Exported api patch: $patchName ($rel)"
+    $aIdx++
+}
+
 $manifestPath = Join-Path $vanillaPatchDir "manifest.txt"
 [IO.File]::WriteAllText($manifestPath, (($vanillaManifest -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 Write-Host ""
-Write-Host "Export complete: $($idx - 1) spigot patches, $($vIdx - 1) vanilla patches, manifest written to patches/vanilla/manifest.txt."
+Write-Host "Export complete: $($idx - 1) spigot patches, $($vIdx - 1) vanilla patches, $($aIdx - 1) api patches, manifest written to patches/vanilla/manifest.txt."
