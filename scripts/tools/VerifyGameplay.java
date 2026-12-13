@@ -64,6 +64,9 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.entity.EntityAirChangeEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scoreboard.Team;
 
@@ -575,12 +578,265 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         world.setDifficulty(prevDiff);
     }
 
+    private void ticksRedstoneExplosionsParity() {
+        var level = ((CraftWorld) world).getHandle();
+
+        // 1. ServerExplosion parity: without listener, with block-filtering listener, with cancel listener
+        int ex = -24, ey = 72, ez = 10;
+        for (int pass = 0; pass < 3; pass++) {
+            for (int dx = -4; dx <= 4; dx++) {
+                for (int dy = -2; dy <= 3; dy++) {
+                    for (int dz = -4; dz <= 4; dz++) {
+                        Material m = Material.AIR;
+                        if (dy == -2) m = Material.OBSIDIAN;
+                        else if (dy == -1) m = Material.STONE;
+                        else if (Math.abs(dx) == 2 && dy >= 0 && dy <= 1 && Math.abs(dz) <= 2) {
+                            m = ((dx + dz) & 1) == 0 ? Material.DIRT : Material.GLASS;
+                        } else if (dx == 0 && dy == 0 && dz == 2) {
+                            m = Material.WATER;
+                        }
+                        world.getBlockAt(ex + dx, ey + dy, ez + dz).setType(m, false);
+                    }
+                }
+            }
+            var tnt = world.spawn(new Location(world, ex + 0.5, ey + 0.5, ez + 0.5), org.bukkit.entity.TNTPrimed.class);
+            var nmsTnt = ((CraftEntity) tnt).getHandle();
+            int[] explodeEvents = new int[1];
+            final int currentPass = pass;
+            Listener expListener = new Listener() {
+                @EventHandler public void onExplode(EntityExplodeEvent e) {
+                    explodeEvents[0]++;
+                    record(e.blockList().size());
+                    if (currentPass == 1) {
+                        e.blockList().removeIf(b -> b.getType() == Material.GLASS);
+                    } else if (currentPass == 2) {
+                        e.setCancelled(true);
+                    }
+                }
+            };
+            if (pass > 0) Bukkit.getPluginManager().registerEvents(expListener, this);
+            try {
+                level.getRandom().setSeed(0xE010D3L + pass);
+                var explosion = new net.minecraft.world.level.ServerExplosion(
+                        level, nmsTnt, null, null, new Vec3(ex + 0.5, ey + 0.5, ez + 0.5),
+                        3.5F, false, net.minecraft.world.level.Explosion.BlockInteraction.DESTROY_WITH_DECAY);
+                explosion.explode();
+            } finally {
+                if (pass > 0) HandlerList.unregisterAll(expListener);
+                tnt.remove();
+            }
+            int remaining = 0;
+            for (int dx = -4; dx <= 4; dx++) {
+                for (int dy = -1; dy <= 2; dy++) {
+                    for (int dz = -4; dz <= 4; dz++) {
+                        Material m = world.getBlockAt(ex + dx, ey + dy, ez + dz).getType();
+                        if (m != Material.AIR) remaining++;
+                        record(m.ordinal());
+                    }
+                }
+            }
+            if (pass == 0) check(remaining < 90, "explosion destroyed blocks");
+            if (pass == 1) check(explodeEvents[0] == 1, "explosion filter listener fired");
+            if (pass == 2) check(explodeEvents[0] == 1 && remaining > 90, "explosion cancel preserved blocks");
+            // Remove dropped items from explosion
+            for (var ent : world.getNearbyEntities(new Location(world, ex, ey, ez), 8, 8, 8)) {
+                if (ent instanceof Item) ent.remove();
+            }
+        }
+
+        // 2. Redstone: Comparator (chest + subtract), RedstoneTorch burnout, Piston, Repeater/Observer
+        int rx = 4, ry = 70, rz = 4;
+        for (int dx = -2; dx <= 8; dx++) {
+            for (int dz = -2; dz <= 4; dz++) {
+                world.getBlockAt(rx + dx, ry - 1, rz + dz).setType(Material.STONE, false);
+                world.getBlockAt(rx + dx, ry, rz + dz).setType(Material.AIR, false);
+                world.getBlockAt(rx + dx, ry + 1, rz + dz).setType(Material.AIR, false);
+            }
+        }
+        Block chestBlk = world.getBlockAt(rx, ry, rz);
+        chestBlk.setType(Material.CHEST, false);
+        ((org.bukkit.block.Chest) chestBlk.getState()).getBlockInventory().setItem(0, new org.bukkit.inventory.ItemStack(Material.STONE, 64));
+        Block compBlk = world.getBlockAt(rx + 1, ry, rz);
+        compBlk.setType(Material.COMPARATOR, false);
+        var compData = (org.bukkit.block.data.type.Comparator) compBlk.getBlockData();
+        compData.setFacing(org.bukkit.block.BlockFace.WEST);
+        compBlk.setBlockData(compData, true);
+        BlockPos compPos = new BlockPos(rx + 1, ry, rz);
+        level.getBlockState(compPos).tick(level, compPos, level.getRandom());
+        record(((org.bukkit.block.data.type.Comparator) compBlk.getBlockData()).isPowered() ? 1 : 0);
+        check(((org.bukkit.block.data.type.Comparator) compBlk.getBlockData()).isPowered(), "comparator powered by chest");
+
+        // Redstone torch burnout (9 rapid toggles within 60 ticks)
+        Block support = world.getBlockAt(rx + 4, ry, rz);
+        support.setType(Material.STONE, false);
+        Block torchBlk = world.getBlockAt(rx + 4, ry + 1, rz);
+        torchBlk.setType(Material.REDSTONE_TORCH, false);
+        BlockPos torchPos = new BlockPos(rx + 4, ry + 1, rz);
+        Block leverBlock = world.getBlockAt(rx + 5, ry, rz);
+        for (int i = 0; i < 10; i++) {
+            leverBlock.setType((i & 1) == 0 ? Material.REDSTONE_BLOCK : Material.AIR, false);
+            var st = level.getBlockState(torchPos);
+            st.tick(level, torchPos, level.getRandom());
+            record(((org.bukkit.block.data.Lightable) torchBlk.getBlockData()).isLit() ? 1 : 0);
+        }
+
+        // Piston neighbor signal check
+        Block pistonBlk = world.getBlockAt(rx + 7, ry, rz);
+        pistonBlk.setType(Material.PISTON, false);
+        world.getBlockAt(rx + 7, ry, rz + 1).setType(Material.REDSTONE_BLOCK, true);
+        record(((org.bukkit.block.data.type.Piston) pistonBlk.getBlockData()).isExtended() ? 1 : 0);
+
+        // 3. Double chest ChestBlock.getContainer (open vs blocked above half)
+        Block c1 = world.getBlockAt(rx, ry, rz + 2);
+        Block c2 = world.getBlockAt(rx + 1, ry, rz + 2);
+        c1.setType(Material.CHEST, false);
+        c2.setType(Material.CHEST, false);
+        var cd1 = (org.bukkit.block.data.type.Chest) c1.getBlockData();
+        var cd2 = (org.bukkit.block.data.type.Chest) c2.getBlockData();
+        cd1.setFacing(org.bukkit.block.BlockFace.NORTH); cd1.setType(org.bukkit.block.data.type.Chest.Type.LEFT);
+        cd2.setFacing(org.bukkit.block.BlockFace.NORTH); cd2.setType(org.bukkit.block.data.type.Chest.Type.RIGHT);
+        c1.setBlockData(cd1, false); c2.setBlockData(cd2, false);
+        BlockPos c1Pos = new BlockPos(rx, ry, rz + 2);
+        var chestBlock = (net.minecraft.world.level.block.ChestBlock) net.minecraft.world.level.block.Blocks.CHEST;
+        var openCont = net.minecraft.world.level.block.ChestBlock.getContainer(chestBlock, level.getBlockState(c1Pos), level, c1Pos, false);
+        check(openCont != null && openCont.getContainerSize() == 54, "double chest open container");
+        world.getBlockAt(rx + 1, ry + 1, rz + 2).setType(Material.STONE, false);
+        var blockedCont = net.minecraft.world.level.block.ChestBlock.getContainer(chestBlock, level.getBlockState(c1Pos), level, c1Pos, false);
+        check(blockedCont == null, "double chest blocked by stone above other half");
+        var ignoredBlock = net.minecraft.world.level.block.ChestBlock.getContainer(chestBlock, level.getBlockState(c1Pos), level, c1Pos, true);
+        check(ignoredBlock != null && ignoredBlock.getContainerSize() == 54, "double chest ignoreBlocked");
+        world.getBlockAt(rx + 1, ry + 1, rz + 2).setType(Material.AIR, false);
+
+        // 4. Hopper pull & item pickup without/with listeners (allow + cancel)
+        Block srcChest = world.getBlockAt(rx, ry + 1, rz + 2);
+        srcChest.setType(Material.BARREL, false);
+        ((org.bukkit.block.Barrel) srcChest.getState()).getInventory().setItem(0, new org.bukkit.inventory.ItemStack(Material.IRON_INGOT, 5));
+        Block hopBlk = world.getBlockAt(rx, ry, rz + 2);
+        hopBlk.setType(Material.HOPPER, false);
+        var hopBe = (net.minecraft.world.level.block.entity.HopperBlockEntity) level.getBlockEntity(new BlockPos(rx, ry, rz + 2));
+        check(net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(level, hopBe), "hopper pull no listener");
+        check(hopBe.getItem(0).getCount() == 1, "hopper pulled 1 ingot");
+        int[] moveCount = new int[1];
+        Listener hopListener = new Listener() {
+            @EventHandler public void onMove(InventoryMoveItemEvent e) {
+                moveCount[0]++;
+                e.setCancelled(true);
+            }
+            @EventHandler public void onPickup(InventoryPickupItemEvent e) {
+                moveCount[0] += 10;
+                e.setCancelled(true);
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(hopListener, this);
+        try {
+            check(!net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(level, hopBe), "hopper pull cancelled");
+            check(moveCount[0] == 1 && hopBe.getItem(0).getCount() == 1, "hopper move listener fired and cancelled");
+            srcChest.setType(Material.AIR, false);
+            Item dropped = world.dropItem(new Location(world, rx + 0.5, ry + 1.1, rz + 2.5), new org.bukkit.inventory.ItemStack(Material.GOLD_INGOT, 1));
+            dropped.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
+            check(!net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(level, hopBe), "hopper pickup cancelled");
+            check(moveCount[0] == 11 && dropped.isValid(), "hopper pickup listener fired and cancelled");
+            HandlerList.unregisterAll(hopListener);
+            check(net.minecraft.world.level.block.entity.HopperBlockEntity.suckInItems(level, hopBe), "hopper pickup no listener");
+            check(!dropped.isValid(), "hopper picked up gold ingot");
+            record(hopBe.getItem(1).getCount());
+        } finally {
+            HandlerList.unregisterAll(hopListener);
+        }
+
+        // 5. Random block ticks: Grass spread, Crops, Leaves distance, Fire
+        int bx = -6, by = 70, bz = 12;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                world.getBlockAt(bx + dx, by, bz + dz).setType(Material.DIRT, false);
+                world.getBlockAt(bx + dx, by + 1, bz + dz).setType(Material.AIR, false);
+            }
+        }
+        world.getBlockAt(bx, by, bz).setType(Material.GRASS_BLOCK, false);
+        var grassPos = new BlockPos(bx, by, bz);
+        var seeded = net.minecraft.util.RandomSource.create(0x6BA55L);
+        for (int i = 0; i < 6; i++) {
+            level.getBlockState(grassPos).randomTick(level, grassPos, seeded);
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                record(world.getBlockAt(bx + dx, by, bz + dz).getType().ordinal());
+            }
+        }
+        // Leaves distance update
+        world.getBlockAt(bx + 3, by, bz).setType(Material.OAK_LOG, false);
+        for (int i = 1; i <= 4; i++) {
+            world.getBlockAt(bx + 3 + i, by, bz).setType(Material.OAK_LEAVES, false);
+        }
+        for (int i = 1; i <= 4; i++) {
+            BlockPos lp = new BlockPos(bx + 3 + i, by, bz);
+            level.getBlockState(lp).tick(level, lp, level.getRandom());
+            record(((org.bukkit.block.data.type.Leaves) world.getBlockAt(bx + 3 + i, by, bz).getBlockData()).getDistance());
+        }
+
+        // 6. BrewingStand & Beacon BlockEntity parity
+        Block brewBlk = world.getBlockAt(rx + 2, ry, rz + 2);
+        brewBlk.setType(Material.BREWING_STAND, false);
+        BlockPos brewPos = new BlockPos(rx + 2, ry, rz + 2);
+        var brewBe = (net.minecraft.world.level.block.entity.BrewingStandBlockEntity) level.getBlockEntity(brewPos);
+        net.minecraft.world.level.block.entity.BrewingStandBlockEntity.serverTick(level, brewPos, level.getBlockState(brewPos), brewBe);
+        brewBe.setItem(0, new ItemStack(Items.POTION, 1));
+        net.minecraft.world.level.block.entity.BrewingStandBlockEntity.serverTick(level, brewPos, level.getBlockState(brewPos), brewBe);
+        var bsData = (org.bukkit.block.data.type.BrewingStand) brewBlk.getBlockData();
+        check(bsData.hasBottle(0) && !bsData.hasBottle(1) && !bsData.hasBottle(2), "brewing stand HAS_BOTTLE mask");
+        record(bsData.getBottles().size());
+
+        // Beacon 3x3 iron base + beam check
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                world.getBlockAt(rx + 5 + dx, ry - 1, rz + 3 + dz).setType(Material.IRON_BLOCK, false);
+                world.getBlockAt(rx + 5 + dx, ry, rz + 3 + dz).setType(Material.AIR, false);
+                world.getBlockAt(rx + 5 + dx, ry + 1, rz + 3 + dz).setType(Material.AIR, false);
+            }
+        }
+        Block beaconBlk = world.getBlockAt(rx + 5, ry, rz + 3);
+        beaconBlk.setType(Material.BEACON, false);
+        world.getBlockAt(rx + 5, ry + 1, rz + 3).setType(Material.RED_STAINED_GLASS, false);
+        BlockPos beaconPos = new BlockPos(rx + 5, ry, rz + 3);
+        var beaconBe = (net.minecraft.world.level.block.entity.BeaconBlockEntity) level.getBlockEntity(beaconPos);
+        for (int t = 0; t < 4; t++) {
+            net.minecraft.world.level.block.entity.BeaconBlockEntity.tick(level, beaconPos, level.getBlockState(beaconPos), beaconBe);
+        }
+        record(beaconBe.getBeamSections().size());
+
+        // 7. PoiManager find / take / findClosest / findClosestWithType parity
+        var poiMgr = level.getPoiManager();
+        var poiType = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.POINT_OF_INTEREST_TYPE)
+                .getOrThrow(net.minecraft.world.entity.ai.village.poi.PoiTypes.ARMORER);
+        BlockPos pA = new BlockPos(-10, 72, -10);
+        BlockPos pB = new BlockPos(-6, 72, -10);
+        BlockPos pC = new BlockPos(-26, 72, -10);
+        poiMgr.add(pA, poiType);
+        poiMgr.add(pB, poiType);
+        poiMgr.add(pC, poiType);
+        BlockPos origin = new BlockPos(-8, 72, -10);
+        var foundFirst = poiMgr.find(h -> h.equals(poiType), p -> true, origin, 32, net.minecraft.world.entity.ai.village.poi.PoiManager.Occupancy.ANY);
+        check(foundFirst.isPresent(), "poi find");
+        record(foundFirst.get().getX());
+        var closest = poiMgr.findClosest(h -> h.equals(poiType), new BlockPos(-7, 72, -10), 32, net.minecraft.world.entity.ai.village.poi.PoiManager.Occupancy.ANY);
+        check(closest.isPresent() && closest.get().equals(pB), "poi findClosest " + closest);
+        var closestTie = poiMgr.findClosest(h -> h.equals(poiType), origin, 32, net.minecraft.world.entity.ai.village.poi.PoiManager.Occupancy.ANY);
+        check(closestTie.isPresent(), "poi findClosest tie");
+        record(closestTie.get().getX());
+        var taken = poiMgr.take(h -> h.equals(poiType), (h, p) -> p.equals(pB), origin, 32);
+        check(taken.isPresent() && taken.get().equals(pB), "poi take");
+        var takenAgain = poiMgr.take(h -> h.equals(poiType), (h, p) -> p.equals(pB), origin, 32);
+        check(takenAgain.isEmpty(), "poi take exhausted ticket");
+        poiMgr.remove(pA); poiMgr.remove(pB); poiMgr.remove(pC);
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
         blockEffects();
         entityPhysicsParity();
         mobAiAndFluidParity();
+        ticksRedstoneExplosionsParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);

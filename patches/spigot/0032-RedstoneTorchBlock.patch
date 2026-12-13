@@ -1,0 +1,172 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/RedstoneTorchBlock.java b/src/main/java/net/minecraft/world/level/block/RedstoneTorchBlock.java
+index 9eca899ea..5c034c596 100644
+--- a/src/main/java/net/minecraft/world/level/block/RedstoneTorchBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/RedstoneTorchBlock.java
+@@ -1,7 +1,6 @@
+ package net.minecraft.world.level.block;
+ 
+-import com.google.common.collect.Lists;
+-import java.util.List;
++import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+ import java.util.Map;
+ import java.util.WeakHashMap;
+ import net.minecraft.core.BlockPos;
+@@ -20,12 +19,13 @@ import net.minecraft.world.level.redstone.ExperimentalRedstoneUtils;
+ import net.minecraft.world.level.redstone.Orientation;
+ import org.jspecify.annotations.Nullable;
+ 
+-import org.bukkit.event.block.BlockRedstoneEvent; // CraftBukkit
++import org.bukkit.craftbukkit.event.CraftEventFactory; // CraftBukkit
+ 
+ public class RedstoneTorchBlock extends BaseTorchBlock {
+ 
+     public static final BooleanProperty LIT = BlockStateProperties.LIT;
+-    private static final Map<BlockGetter, List<RedstoneTorchBlock.Toggle>> RECENT_TOGGLES = new WeakHashMap();
++    private static final Map<BlockGetter, ToggleTracker> RECENT_TOGGLES = new WeakHashMap<>();
++    private static final Direction[] DIRECTIONS = Direction.values();
+     public static final int RECENT_TOGGLE_TIMER = 60;
+     public static final int MAX_RECENT_TOGGLES = 8;
+     public static final int RESTART_DELAY = 160;
+@@ -44,7 +44,7 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+     private void notifyNeighbors(Level level, BlockPos pos, BlockState state) {
+         Orientation orientation = this.randomOrientation(level, state);
+ 
+-        for (Direction direction : Direction.values()) {
++        for (Direction direction : DIRECTIONS) {
+             level.updateNeighborsAt(pos.relative(direction), this, ExperimentalRedstoneUtils.withFront(orientation, direction));
+         }
+ 
+@@ -65,28 +65,17 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+     @Override
+     protected void tick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+         boolean flag = this.hasNeighborSignal(level, pos, state);
+-        List<RedstoneTorchBlock.Toggle> list = (List) RedstoneTorchBlock.RECENT_TOGGLES.get(level);
++        ToggleTracker tracker = RedstoneTorchBlock.RECENT_TOGGLES.get(level);
+ 
+-        while (list != null && !list.isEmpty() && level.getGameTime() - ((RedstoneTorchBlock.Toggle) list.get(0)).when > 60L) {
+-            list.remove(0);
++        if (tracker != null) {
++            tracker.expireBefore(level.getGameTime() - 60L);
+         }
+ 
+-        // CraftBukkit start
+-        org.bukkit.plugin.PluginManager manager = level.getCraftServer().getPluginManager();
+-        org.bukkit.block.Block block = level.getWorld().getBlockAt(pos.getX(), pos.getY(), pos.getZ());
+-        int oldCurrent = ((Boolean) state.getValue(RedstoneTorchBlock.LIT)).booleanValue() ? 15 : 0;
+-
+-        BlockRedstoneEvent event = new BlockRedstoneEvent(block, oldCurrent, oldCurrent);
+-        // CraftBukkit end
+         if ((Boolean) state.getValue(RedstoneTorchBlock.LIT)) {
+             if (flag) {
+                 // CraftBukkit start
+-                if (oldCurrent != 0) {
+-                    event.setNewCurrent(0);
+-                    manager.callEvent(event);
+-                    if (event.getNewCurrent() != 0) {
+-                        return;
+-                    }
++                if (CraftEventFactory.callRedstoneChangeInt(level, pos, 15, 0) != 0) {
++                    return;
+                 }
+                 // CraftBukkit end
+                 level.setBlockAndUpdate(pos, (BlockState) state.setValue(RedstoneTorchBlock.LIT, false));
+@@ -97,12 +86,8 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+             }
+         } else if (!flag && !isToggledTooFrequently(level, pos, false)) {
+             // CraftBukkit start
+-            if (oldCurrent != 15) {
+-                event.setNewCurrent(15);
+-                manager.callEvent(event);
+-                if (event.getNewCurrent() != 15) {
+-                    return;
+-                }
++            if (CraftEventFactory.callRedstoneChangeInt(level, pos, 0, 15) != 15) {
++                return;
+             }
+             // CraftBukkit end
+             level.setBlockAndUpdate(pos, (BlockState) state.setValue(RedstoneTorchBlock.LIT, true));
+@@ -155,26 +140,71 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+     }
+ 
+     private static boolean isToggledTooFrequently(Level level, BlockPos pos, boolean add) {
+-        List<RedstoneTorchBlock.Toggle> list = (List) RedstoneTorchBlock.RECENT_TOGGLES.computeIfAbsent(level, (blockgetter) -> {
+-            return Lists.newArrayList();
+-        });
++        ToggleTracker tracker = RedstoneTorchBlock.RECENT_TOGGLES.get(level);
+ 
+-        if (add) {
+-            list.add(new RedstoneTorchBlock.Toggle(pos.immutable(), level.getGameTime()));
++        if (tracker == null) {
++            if (!add) {
++                return false;
++            }
++            tracker = new ToggleTracker();
++            RedstoneTorchBlock.RECENT_TOGGLES.put(level, tracker);
+         }
+ 
+-        int i = 0;
+-
+-        for (RedstoneTorchBlock.Toggle redstonetorchblock_toggle : list) {
+-            if (redstonetorchblock_toggle.pos.equals(pos)) {
+-                ++i;
+-                if (i >= 8) {
+-                    return true;
++        long packed = pos.asLong();
++        if (add) {
++            return tracker.addAndCheck(packed, level.getGameTime()) >= 8;
++        }
++        return tracker.count(packed) >= 8;
++    }
++
++    private static final class ToggleTracker {
++        private long[] positions = new long[32];
++        private long[] times = new long[32];
++        private int head;
++        private int size;
++        private final Long2IntOpenHashMap counts = new Long2IntOpenHashMap(16);
++
++        void expireBefore(long minKeepTime) {
++            int cap = this.positions.length;
++            while (this.size > 0 && this.times[this.head] < minKeepTime) {
++                long p = this.positions[this.head];
++                this.head = (this.head + 1) & (cap - 1);
++                --this.size;
++                int c = this.counts.get(p) - 1;
++                if (c <= 0) {
++                    this.counts.remove(p);
++                } else {
++                    this.counts.put(p, c);
+                 }
+             }
+         }
+ 
+-        return false;
++        int addAndCheck(long packedPos, long gameTime) {
++            int cap = this.positions.length;
++            if (this.size == cap) {
++                int newCap = cap << 1;
++                long[] newPos = new long[newCap];
++                long[] newTimes = new long[newCap];
++                int tailCount = cap - this.head;
++                System.arraycopy(this.positions, this.head, newPos, 0, tailCount);
++                System.arraycopy(this.positions, 0, newPos, tailCount, this.head);
++                System.arraycopy(this.times, this.head, newTimes, 0, tailCount);
++                System.arraycopy(this.times, 0, newTimes, tailCount, this.head);
++                this.positions = newPos;
++                this.times = newTimes;
++                this.head = 0;
++                cap = newCap;
++            }
++            int tail = (this.head + this.size) & (cap - 1);
++            this.positions[tail] = packedPos;
++            this.times[tail] = gameTime;
++            ++this.size;
++            return this.counts.addTo(packedPos, 1) + 1;
++        }
++
++        int count(long packedPos) {
++            return this.counts.get(packedPos);
++        }
+     }
+ 
+     protected @Nullable Orientation randomOrientation(Level level, BlockState state) {
