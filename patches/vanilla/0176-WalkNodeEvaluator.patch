@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
-index dff5816..07012b8 100644
+index dff5816..4d99d2e 100644
 --- a/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
 +++ b/src/main/java/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
 @@ -2,8 +2,7 @@ package net.minecraft.world.level.pathfinder;
@@ -89,7 +89,7 @@ index dff5816..07012b8 100644
          double d1 = this.getFloorLevel(blockpos_mutableblockpos.set(x, y, z));
  
          if (d1 - nodeHeight > this.getMobJumpHeight()) {
-@@ -348,32 +367,74 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -348,32 +367,78 @@ public class WalkNodeEvaluator extends NodeEvaluator {
      }
  
      private boolean hasCollisions(AABB aabb) {
@@ -131,11 +131,15 @@ index dff5816..07012b8 100644
 +        final int eh = this.entityHeight;
 +        final int ed = this.entityDepth;
 +        PathType firstType = null;
++        PathType originRawType = null;
 +
 +        for (int l = 0; l < ew; ++l) {
 +            for (int i1 = 0; i1 < eh; ++i1) {
 +                for (int j1 = 0; j1 < ed; ++j1) {
 +                    PathType pathtype = this.getPathType(context, l + x, i1 + y, j1 + z);
++                    if (l == 0 && i1 == 0 && j1 == 0) {
++                        originRawType = pathtype;
++                    }
 +
 +                    if (pathtype == PathType.DOOR_WOOD_CLOSED && canOpen) {
 +                        pathtype = PathType.WALKABLE_DOOR;
@@ -146,16 +150,16 @@ index dff5816..07012b8 100644
 +                    if (pathtype == PathType.RAIL && this.getPathType(context, mobPos.getX(), mobPos.getY(), mobPos.getZ()) != PathType.RAIL && this.getPathType(context, mobPos.getX(), mobPos.getY() - 1, mobPos.getZ()) != PathType.RAIL) {
 +                        pathtype = PathType.UNPASSABLE_RAIL;
 +                    }
- 
--        if (set.size() == 1) {
--            return (PathType) set.iterator().next();
--        } else if (set.contains(PathType.FENCE)) {
++
 +                    firstType = pathtype;
 +                    mask |= (1L << pathtype.ordinal());
 +                }
 +            }
 +        }
-+
+ 
+-        if (set.size() == 1) {
+-            return (PathType) set.iterator().next();
+-        } else if (set.contains(PathType.FENCE)) {
 +        if (Long.bitCount(mask) == 1) {
 +            return firstType;
 +        } else if ((mask & (1L << PathType.FENCE.ordinal())) != 0L) {
@@ -176,16 +180,19 @@ index dff5816..07012b8 100644
                  float f1 = mob.getPathfindingMalus(pathtype1);
  
                  if (f1 < 0.0F) {
-@@ -387,7 +448,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -386,8 +451,9 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+                 }
              }
  
-             PathType pathtype2 = this.getPathType(context, x, y, z);
+-            PathType pathtype2 = this.getPathType(context, x, y, z);
 -            boolean flag = this.entityWidth > 1;
++            // Reuse (x, y, z) already computed on (0,0,0) instead of repeating the 24-neighbor scan
++            PathType pathtype2 = originRawType != null ? originRawType : this.getPathType(context, x, y, z);
 +            boolean flag = ew > 1;
  
              if (flag) {
                  boolean flag1 = mob.getPathfindingMalus(pathtype2) < f;
-@@ -435,17 +496,19 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -435,17 +501,19 @@ public class WalkNodeEvaluator extends NodeEvaluator {
  
      @Override
      public PathType getPathType(PathfindingContext context, int x, int y, int z) {
@@ -210,32 +217,42 @@ index dff5816..07012b8 100644
          PathType pathtype = context.getPathTypeFromState(i, j, k);
  
          if (pathtype == PathType.OPEN && j >= context.level().getMinY() + 1) {
-@@ -516,8 +579,34 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -516,8 +584,43 @@ public class WalkNodeEvaluator extends NodeEvaluator {
          return blockPathType;
      }
  
-+    // PillowMC: tag-epoch-guarded O(1) BlockState -> PathType cache eliminates 18 tag/instanceof/fluid checks in PathTypeCache.compute
-+    private static volatile PathType @Nullable [] SID_PATH_TYPE;
-+    private static volatile int SID_PATH_TYPE_EPOCH = -1;
++    // PillowMC: single immutable epoch+table holder eliminates volatile reload race and 18 tag/fluid checks per block
++    private record PathTypeTable(int epoch, PathType[] table) {}
++    private static volatile @Nullable PathTypeTable SID_PATH_TYPE;
 +
      protected static PathType getPathTypeFromState(BlockGetter level, BlockPos pos) {
-         BlockState blockstate = level.getBlockState(pos);
+-        BlockState blockstate = level.getBlockState(pos);
++        return getPathTypeFromBlockState(level.getBlockState(pos));
++    }
++
++    static PathType getPathTypeFromState(BlockGetter level, int x, int y, int z, BlockPos.MutableBlockPos scratch) {
++        BlockState blockstate = (level.getClass() == PathNavigationRegion.class)
++                ? ((PathNavigationRegion) level).getBlockState(x, y, z)
++                : level.getBlockState(scratch.set(x, y, z));
++        return getPathTypeFromBlockState(blockstate);
++    }
++
++    private static PathType getPathTypeFromBlockState(BlockState blockstate) {
 +        int sid = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(blockstate);
 +        if (sid >= 0) {
 +            int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
-+            PathType[] cache = SID_PATH_TYPE;
-+            if (cache == null || SID_PATH_TYPE_EPOCH != epoch || sid >= cache.length) {
++            PathTypeTable holder = SID_PATH_TYPE;
++            if (holder == null || holder.epoch != epoch || sid >= holder.table.length) {
 +                int len = Math.max(sid + 1, net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable().length);
-+                cache = new PathType[len];
-+                SID_PATH_TYPE = cache;
-+                SID_PATH_TYPE_EPOCH = epoch;
++                holder = new PathTypeTable(epoch, new PathType[len]);
++                SID_PATH_TYPE = holder;
 +            }
-+            PathType cached = cache[sid];
++            PathType cached = holder.table[sid];
 +            if (cached != null) {
 +                return cached;
 +            }
 +            PathType computed = computePathTypeFromState(blockstate);
-+            cache[sid] = computed;
++            holder.table[sid] = computed;
 +            return computed;
 +        }
 +        return computePathTypeFromState(blockstate);
@@ -245,7 +262,7 @@ index dff5816..07012b8 100644
          Block block = blockstate.getBlock();
  
          if (blockstate.isAir()) {
-@@ -533,7 +622,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -533,7 +636,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
                  } else if (!blockstate.is(Blocks.WITHER_ROSE) && !blockstate.is(BlockTags.SPELEOTHEMS)) {
                      FluidState fluidstate = blockstate.getFluidState();
  
@@ -254,7 +271,7 @@ index dff5816..07012b8 100644
                          return PathType.LAVA;
                      } else if (isBurningBlock(blockstate)) {
                          return PathType.FIRE;
-@@ -542,7 +631,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+@@ -542,7 +645,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
  
                          return (Boolean) blockstate.getValue(DoorBlock.OPEN) ? PathType.DOOR_OPEN : (doorblock.type().canOpenByHand() ? PathType.DOOR_WOOD_CLOSED : PathType.DOOR_IRON_CLOSED);
                      } else {

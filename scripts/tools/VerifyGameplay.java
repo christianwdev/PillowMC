@@ -1342,6 +1342,128 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(leafCount > 20, "overlapping oak leaves placed: " + leafCount);
     }
 
+    private void aiPathPhysicsLiveParity() {
+        var level = ((CraftWorld) world).getHandle();
+        // 1. Stuck arrow in full stone & multi-box oak stairs (tests VoxelShape.containsMoved)
+        world.getBlockAt(30, 64, 30).setType(Material.STONE, false);
+        world.getBlockAt(32, 64, 30).setType(Material.OAK_STAIRS, false);
+        org.bukkit.entity.Arrow arrowStone = world.spawn(new Location(world, 30.5, 64.5, 30.5), org.bukkit.entity.Arrow.class);
+        org.bukkit.entity.Arrow arrowStair = world.spawn(new Location(world, 32.5, 64.2, 30.5), org.bukkit.entity.Arrow.class);
+        var nmsArrowStone = (net.minecraft.world.entity.projectile.arrow.AbstractArrow) ((CraftEntity) arrowStone).getHandle();
+        var nmsArrowStair = (net.minecraft.world.entity.projectile.arrow.AbstractArrow) ((CraftEntity) arrowStair).getHandle();
+        nmsArrowStone.tick();
+        nmsArrowStair.tick();
+        check(nmsArrowStone.isInGround(), "arrow in stone should be inGround");
+        check(nmsArrowStair.isInGround(), "arrow in stair bottom half should be inGround");
+        record(nmsArrowStone.isInGround() ? 1 : 0);
+        record(nmsArrowStair.isInGround() ? 1 : 0);
+
+        // 2. Boat ground friction on stone vs blue ice (tests AbstractBoat.getGroundFriction)
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                world.getBlockAt(36 + dx, 63, 30 + dz).setType(Material.BLUE_ICE, false);
+                world.getBlockAt(36 + dx, 64, 30 + dz).setType(Material.AIR, false);
+            }
+        }
+        Boat iceBoat = (Boat) world.spawnEntity(new Location(world, 36.5, 64.0, 30.5), EntityType.OAK_BOAT);
+        var nmsIceBoat = (net.minecraft.world.entity.vehicle.boat.AbstractBoat) ((CraftEntity) iceBoat).getHandle();
+        record(Float.floatToRawIntBits(nmsIceBoat.getGroundFriction()));
+
+        // 3. Villager gossip add/decay + VillagerReputationChangeEvent + Sensing 4-target overflow
+        Villager v = world.spawn(new Location(world, 36.5, 64.0, 34.5), Villager.class, vil -> vil.setAI(false));
+        var nmsVil = (net.minecraft.world.entity.npc.villager.Villager) ((CraftEntity) v).getHandle();
+        java.util.UUID fakePlayer = new java.util.UUID(42L, 99L);
+        int[] repEvents = new int[]{0};
+        Listener repListener = new Listener() {
+            @EventHandler
+            public void onRep(org.bukkit.event.entity.VillagerReputationChangeEvent e) {
+                repEvents[0]++;
+            }
+        };
+        Bukkit.getPluginManager().registerEvents(repListener, this);
+        try {
+            nmsVil.getGossips().add(fakePlayer, net.minecraft.world.entity.ai.gossip.GossipType.MAJOR_POSITIVE, 20);
+            nmsVil.getGossips().add(fakePlayer, net.minecraft.world.entity.ai.gossip.GossipType.MINOR_POSITIVE, 10);
+            record(nmsVil.getGossips().getReputation(fakePlayer, t -> true));
+            nmsVil.getGossips().decay();
+            record(nmsVil.getGossips().getReputation(fakePlayer, t -> true));
+            check(repEvents[0] >= 3, "VillagerReputationChangeEvent fired=" + repEvents[0]);
+            record(repEvents[0]);
+        } finally {
+            HandlerList.unregisterAll(repListener);
+        }
+
+        // 4. Sensing 2-slot + overflow cache & LivingEntity.getVisibilityPercent
+        Pig p1 = world.spawn(new Location(world, 36.5, 64.0, 36.5), Pig.class, p -> p.setAI(false));
+        Pig p2 = world.spawn(new Location(world, 37.5, 64.0, 36.5), Pig.class, p -> p.setAI(false));
+        Pig p3 = world.spawn(new Location(world, 38.5, 64.0, 36.5), Pig.class, p -> p.setAI(false));
+        var sensing = nmsVil.getSensing();
+        sensing.tick();
+        for (Pig tp : new Pig[]{p1, p2, p3}) {
+            var nmsTp = ((CraftEntity) tp).getHandle();
+            boolean first = sensing.hasLineOfSight(nmsTp);
+            boolean second = sensing.hasLineOfSight(nmsTp);
+            check(first == second, "sensing cache mismatch");
+            record(first ? 1 : 0);
+        }
+        record((int) Math.round(nmsVil.getVisibilityPercent(level, ((CraftEntity) p1).getHandle()) * 1000));
+
+        // 5. GateBehavior doStop/exitErasedMemories + BehaviorBuilder pure-memory vs TriggerWrapper side-effect parity on live Villager
+        nmsVil.getBrain().setMemory(MemoryModuleType.HEARD_BELL_TIME, 123L);
+        var exitGate = new net.minecraft.world.entity.ai.behavior.GateBehavior<net.minecraft.world.entity.LivingEntity>(
+            java.util.Map.of(MemoryModuleType.HEARD_BELL_TIME, net.minecraft.world.entity.ai.memory.MemoryStatus.VALUE_PRESENT),
+            java.util.Set.of(MemoryModuleType.HEARD_BELL_TIME),
+            net.minecraft.world.entity.ai.behavior.GateBehavior.OrderPolicy.ORDERED,
+            net.minecraft.world.entity.ai.behavior.GateBehavior.RunningPolicy.RUN_ONE,
+            java.util.List.of()
+        );
+        check(exitGate.tryStart(level, nmsVil, 10L), "exitGate tryStart");
+        exitGate.tickOrStop(level, nmsVil, 11L);
+        check(exitGate.getStatus() == net.minecraft.world.entity.ai.behavior.Behavior.Status.STOPPED, "exitGate stopped");
+        check(!nmsVil.getBrain().hasMemoryValue(MemoryModuleType.HEARD_BELL_TIME), "exitGate erased memory");
+        int[] sideEffectHits = new int[]{0};
+        var sideShot = net.minecraft.world.entity.ai.behavior.declarative.BehaviorBuilder.<net.minecraft.world.entity.LivingEntity>create(inst ->
+            inst.group(
+                inst.ifTriggered((lvl, b, ts) -> { sideEffectHits[0]++; return true; }),
+                inst.present(MemoryModuleType.HEARD_BELL_TIME)
+            ).apply(inst, (u, p) -> (lvl, b, ts) -> true)
+        );
+        check(!sideShot.trigger(level, nmsVil, 12L) && sideEffectHits[0] == 1, "BehaviorBuilder TriggerWrapper side effect");
+        var pureShot = net.minecraft.world.entity.ai.behavior.declarative.BehaviorBuilder.<net.minecraft.world.entity.LivingEntity>create(inst ->
+            inst.group(
+                inst.present(MemoryModuleType.HEARD_BELL_TIME),
+                inst.absent(MemoryModuleType.GOLEM_DETECTED_RECENTLY)
+            ).apply(inst, (p, a) -> (lvl, b, ts) -> true)
+        );
+        check(!pureShot.trigger(level, nmsVil, 12L), "BehaviorBuilder pureShot absent");
+        nmsVil.getBrain().setMemory(MemoryModuleType.HEARD_BELL_TIME, 456L);
+        check(pureShot.trigger(level, nmsVil, 13L), "BehaviorBuilder pureShot present");
+        record(sideEffectHits[0]);
+
+        // 6. Minecart VehicleEntityCollisionEvent listener parity
+        int[] cartEvents = new int[]{0};
+        Listener cartListener = new Listener() {
+            @EventHandler
+            public void onCart(org.bukkit.event.vehicle.VehicleEntityCollisionEvent e) {
+                cartEvents[0]++;
+                e.setCancelled(true);
+            }
+        };
+        org.bukkit.entity.Minecart c1 = world.spawn(new Location(world, 36.5, 64.0, 38.5), org.bukkit.entity.Minecart.class);
+        org.bukkit.entity.Minecart c2 = world.spawn(new Location(world, 36.6, 64.0, 38.5), org.bukkit.entity.Minecart.class);
+        Bukkit.getPluginManager().registerEvents(cartListener, this);
+        try {
+            ((CraftEntity) c1).getHandle().tick();
+            check(cartEvents[0] > 0, "VehicleEntityCollisionEvent did not fire");
+            record(1);
+        } finally {
+            HandlerList.unregisterAll(cartListener);
+        }
+
+        arrowStone.remove(); arrowStair.remove(); iceBoat.remove(); v.remove();
+        p1.remove(); p2.remove(); p3.remove(); c1.remove(); c2.remove();
+    }
+
     private void runChecks() {
         heightmaps();
         blockContacts();
@@ -1352,6 +1474,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         craftBukkitSpigotParity();
         structuresAndSerializationParity();
         lightingDecreaseAndTreeParity();
+        aiPathPhysicsLiveParity();
         Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
         Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
         collision(a, b);

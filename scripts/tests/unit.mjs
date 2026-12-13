@@ -55,6 +55,7 @@ export function units(add) {
     ['CoreStructures', /CORE_STRUCTURES_OK [0-9a-f]{64}/],
     ['SpawningAndEvents', /SPAWNING_EVENTS_OK [0-9a-f]{64}/],
     ['MultiplayerScaling', /MULTIPLAYER_SCALING_OK [0-9a-f]{64}/],
+    ['AiPathPhysics', /AI_PATH_PHYSICS_OK [0-9a-f]{64}/],
   ]) {
     add('parity', name, async cwd => {
       const stock = await verify(join(cwd, 'stock'), name, pattern, [], [], [classes, classpath('stock')].join(delimiter));
