@@ -69,4 +69,43 @@ final class ChunkDeflater {
         MemorySegment.copy(best, JAVA_BYTE, 0, result, HEADER, (int) size);
         return result;
     }
+
+    /** Optional libdeflate zlib reader. One workspace per region decompression thread. */
+    static final class ChunkInflater {
+        private static final int IN_LIMIT = 64 * 1024;
+        private static final int OUT_LIMIT = 256 * 1024;
+
+        static @Nullable ChunkInflater create() {
+            if (!NativeDeflater.available()) return null;
+            Arena arena = Arena.ofAuto();
+            NativeDeflater.Inflater handle = NativeDeflater.Inflater.create(arena);
+            if (handle == null) return null;
+            return new ChunkInflater(arena, handle);
+        }
+
+        private final NativeDeflater.Inflater decompressor;
+        private final MemorySegment input;
+        private final MemorySegment output;
+        private final MemorySegment actualOutSize;
+
+        private ChunkInflater(Arena arena, NativeDeflater.Inflater handle) {
+            this.decompressor = handle;
+            this.input = arena.allocate(IN_LIMIT);
+            this.output = arena.allocate(OUT_LIMIT);
+            this.actualOutSize = arena.allocate(8L, 8L);
+        }
+
+        /** Decompresses into off-heap output; returns inflated byte length or -1 for JDK Inflater fallback. */
+        int decompress(byte[] src, int off, int len) {
+            if (len < 0 || len > IN_LIMIT) return -1;
+            MemorySegment.copy(src, off, input, JAVA_BYTE, 0, len);
+            long size = decompressor.decompress(input, len, output, actualOutSize);
+            if (size < 0L || size > OUT_LIMIT) return -1;
+            return (int) size;
+        }
+
+        void copyOut(byte[] dst, int len) {
+            MemorySegment.copy(output, JAVA_BYTE, 0, dst, 0, len);
+        }
+    }
 }

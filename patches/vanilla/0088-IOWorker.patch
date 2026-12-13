@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index 3f69cb4..507299b 100644
+index 3f69cb4..a5fdfa8 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 @@ -10,7 +10,12 @@ import java.util.Map;
@@ -188,7 +188,7 @@ index 3f69cb4..507299b 100644
          }).thenCompose(Function.identity());
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,55 +257,55 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,56 +257,113 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
@@ -261,16 +261,77 @@ index 3f69cb4..507299b 100644
 +        return this.submitThrowingTask(task::get);
      }
  
++    private static final int REGION_BATCH_LIMIT = 32;
++
      private void storePendingChunk() {
-         Map.Entry<ChunkPos, IOWorker.PendingStore> map_entry = this.pendingWrites.pollFirstEntry();
+-        Map.Entry<ChunkPos, IOWorker.PendingStore> map_entry = this.pendingWrites.pollFirstEntry();
++        Map.Entry<ChunkPos, IOWorker.PendingStore> first = this.pendingWrites.pollFirstEntry();
++        if (first == null) {
++            return;
++        }
++        ChunkPos firstPos = first.getKey();
++        IOWorker.PendingStore firstWrite = first.getValue();
++        // PillowMC: coalesce consecutive same-region precompressed writes into one single-header RegionFile batch
++        if (firstWrite.precompressed != null && !this.pendingWrites.isEmpty()) {
++            int rx = firstPos.getRegionX();
++            int rz = firstPos.getRegionZ();
++            java.util.ArrayList<ChunkPos> batchPos = null;
++            java.util.ArrayList<byte[]> batchPayloads = null;
++            java.util.ArrayList<IOWorker.PendingStore> batchWrites = null;
++            java.util.Iterator<Map.Entry<ChunkPos, IOWorker.PendingStore>> it = this.pendingWrites.entrySet().iterator();
++            while (it.hasNext() && (batchPos == null || batchPos.size() < REGION_BATCH_LIMIT)) {
++                Map.Entry<ChunkPos, IOWorker.PendingStore> next = it.next();
++                ChunkPos np = next.getKey();
++                IOWorker.PendingStore nw = next.getValue();
++                if (nw.precompressed == null || np.getRegionX() != rx || np.getRegionZ() != rz) {
++                    break;
++                }
++                if (batchPos == null) {
++                    batchPos = new java.util.ArrayList<>(8);
++                    batchPayloads = new java.util.ArrayList<>(8);
++                    batchWrites = new java.util.ArrayList<>(8);
++                    batchPos.add(firstPos);
++                    batchPayloads.add(firstWrite.precompressed);
++                    batchWrites.add(firstWrite);
++                }
++                batchPos.add(np);
++                batchPayloads.add(nw.precompressed);
++                batchWrites.add(nw);
++                it.remove();
++            }
++            if (batchPos != null) {
++                this.runStoreBatch(batchPos, batchPayloads, batchWrites);
++                this.tellStorePending();
++                return;
++            }
++        }
++        this.runStore(firstPos, firstWrite);
++        this.tellStorePending();
++    }
  
-         if (map_entry != null) {
+-        if (map_entry != null) {
 -            this.runStore((ChunkPos) map_entry.getKey(), (IOWorker.PendingStore) map_entry.getValue());
-+            this.runStore(map_entry.getKey(), map_entry.getValue());
-             this.tellStorePending();
+-            this.tellStorePending();
++    private void runStoreBatch(java.util.List<ChunkPos> positions, java.util.List<byte[]> payloads, java.util.List<IOWorker.PendingStore> writes) {
++        try {
++            if (this.storage.writePrecompressedBatch(positions, payloads)) {
++                for (int i = 0, n = writes.size(); i < n; ++i) {
++                    writes.get(i).result.complete(null);
++                }
++                return;
++            }
++        } catch (Exception exception) {
++            // Batch write is all-or-nothing (no header published on failure); fall back to independent per-chunk saves
++            // so one failing chunk never discards unrelated chunks in the same batch.
++            IOWorker.LOGGER.warn("Batched chunk save failed in region [{}, {}], retrying {} chunks individually",
++                    positions.get(0).getRegionX(), positions.get(0).getRegionZ(), writes.size(), exception);
++        }
++        for (int i = 0, n = writes.size(); i < n; ++i) {
++            this.runStore(positions.get(i), writes.get(i));
          }
      }
-@@ -253,26 +316,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+ 
+@@ -253,26 +373,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
@@ -309,7 +370,7 @@ index 3f69cb4..507299b 100644
          }
      }
  
-@@ -293,26 +355,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -293,26 +412,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          private Priority() {}
      }
  
