@@ -1,0 +1,81 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/LeveledPriorityQueue.java b/src/main/java/net/minecraft/world/level/lighting/LeveledPriorityQueue.java
+index 54134fa..f909aee 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/LeveledPriorityQueue.java
++++ b/src/main/java/net/minecraft/world/level/lighting/LeveledPriorityQueue.java
+@@ -8,9 +8,13 @@ public class LeveledPriorityQueue {
+     private final int levelCount;
+     private final LongLinkedOpenHashSet[] queues;
+     private int firstQueuedLevel;
++    // PillowMC: 64-bit non-empty level bitmask for O(1) TZCNT next-level lookup when levelCount <= 64
++    private final boolean useBitmask;
++    private long nonEmptyMask;
+ 
+     public LeveledPriorityQueue(int levelCount, final int minSize) {
+         this.levelCount = levelCount;
++        this.useBitmask = levelCount <= 64;
+         this.queues = new LongLinkedOpenHashSet[levelCount];
+ 
+         for (int k = 0; k < levelCount; ++k) {
+@@ -32,11 +36,18 @@ public class LeveledPriorityQueue {
+     }
+ 
+     public long removeFirstLong() {
+-        LongLinkedOpenHashSet longlinkedopenhashset = this.queues[this.firstQueuedLevel];
++        int lvl = this.firstQueuedLevel;
++        LongLinkedOpenHashSet longlinkedopenhashset = this.queues[lvl];
+         long i = longlinkedopenhashset.removeFirstLong();
+ 
+         if (longlinkedopenhashset.isEmpty()) {
+-            this.checkFirstQueuedLevel(this.levelCount);
++            if (this.useBitmask) {
++                this.nonEmptyMask &= ~(1L << lvl);
++                long m = this.nonEmptyMask;
++                this.firstQueuedLevel = m == 0L ? this.levelCount : Long.numberOfTrailingZeros(m);
++            } else {
++                this.checkFirstQueuedLevel(this.levelCount);
++            }
+         }
+ 
+         return i;
+@@ -50,14 +61,22 @@ public class LeveledPriorityQueue {
+         LongLinkedOpenHashSet longlinkedopenhashset = this.queues[key];
+ 
+         longlinkedopenhashset.remove(node);
+-        if (longlinkedopenhashset.isEmpty() && this.firstQueuedLevel == key) {
+-            this.checkFirstQueuedLevel(upperBound);
++        if (longlinkedopenhashset.isEmpty()) {
++            if (this.useBitmask) {
++                this.nonEmptyMask &= ~(1L << key);
++            }
++            if (this.firstQueuedLevel == key) {
++                this.checkFirstQueuedLevel(upperBound);
++            }
+         }
+ 
+     }
+ 
+     public void enqueue(long node, int key) {
+         this.queues[key].add(node);
++        if (this.useBitmask) {
++            this.nonEmptyMask |= 1L << key;
++        }
+         if (this.firstQueuedLevel > key) {
+             this.firstQueuedLevel = key;
+         }
+@@ -65,6 +84,16 @@ public class LeveledPriorityQueue {
+     }
+ 
+     private void checkFirstQueuedLevel(int upperBound) {
++        if (this.useBitmask) {
++            long m = this.nonEmptyMask;
++            if (m == 0L) {
++                this.firstQueuedLevel = upperBound;
++            } else {
++                int next = Long.numberOfTrailingZeros(m);
++                this.firstQueuedLevel = next < upperBound ? next : upperBound;
++            }
++            return;
++        }
+         int j = this.firstQueuedLevel;
+ 
+         this.firstQueuedLevel = upperBound;
