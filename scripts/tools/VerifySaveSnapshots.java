@@ -14,6 +14,7 @@ import java.util.zip.InflaterInputStream;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.world.level.chunk.storage.IOWorker;
+import net.minecraft.world.level.chunk.storage.RegionFile;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -61,9 +62,11 @@ public final class VerifySaveSnapshots extends JavaPlugin {
             tasks.forEach(worker::execute);
             for (int i = 0; i < pending.size(); i++) {
                 var saved = pending.get(i).get(15, TimeUnit.SECONDS);
-                if (!Arrays.equals(expected.get(i), encode(saved.tag()))) throw new AssertionError("Changed snapshot " + i);
                 byte[] data = saved.compressed();
                 if (data == null || data.length < 6 || data[4] != 2) throw new AssertionError("Missing zlib record");
+                if (saved.tag() != null) throw new AssertionError("Precompressed snapshot retained raw CompoundTag " + i);
+                CompoundTag inflated = RegionFile.decompressPrecompressedChunk(data);
+                if (inflated == null || !Arrays.equals(expected.get(i), encode(inflated))) throw new AssertionError("Changed snapshot " + i);
                 try (var in = new InflaterInputStream(new ByteArrayInputStream(data, 5, data.length - 5))) {
                     if (!Arrays.equals(expected.get(i), in.readAllBytes())) throw new AssertionError("Changed bytes " + i);
                 }

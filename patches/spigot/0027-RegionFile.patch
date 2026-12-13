@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..c62ae8d6d 100644
+index 8ea795818..d96f5cf61 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -33,20 +33,28 @@ index 8ea795818..c62ae8d6d 100644
  import net.minecraft.resources.Identifier;
  import net.minecraft.util.Util;
  import net.minecraft.util.profiling.jfr.JvmProfiler;
-@@ -39,6 +49,12 @@ public class RegionFile implements AutoCloseable {
+@@ -39,6 +49,20 @@ public class RegionFile implements AutoCloseable {
      private static final int EXTERNAL_STREAM_FLAG = 128;
      private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
      private static final int CHUNK_NOT_PRESENT = 0;
 +
 +    // Fork optimization: thread-local reusable buffers + Inflater/Deflater for zero-allocation parallel compression/decompression
-+    private static final net.minecraft.util.IdleScratch<ReadScratch> READ_SCRATCH = new net.minecraft.util.IdleScratch<>(ReadScratch::new);
-+    private static final net.minecraft.util.IdleScratch<WriteScratch> WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(WriteScratch::new);
++    // PillowMC: use 30-second idle epoch to avoid churning native Inflater/Deflater/ChunkDeflater handles between sporadic saves.
++    private static final net.minecraft.util.IdleScratch<ReadScratch> READ_SCRATCH = new net.minecraft.util.IdleScratch<>(ReadScratch::new, 6);
++    private static final net.minecraft.util.IdleScratch<WriteScratch> WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(WriteScratch::new, 6);
++    static final IOException CLOSED_SENTINEL = new IOException("RegionFile closed") {
++        @Override
++        public Throwable fillInStackTrace() {
++            return this;
++        }
++    };
 +
 +    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
++    private volatile boolean closed;
      private final RegionStorageInfo info;
      private final Path path;
      private final FileChannel file;
-@@ -115,7 +131,6 @@ public class RegionFile implements AutoCloseable {
+@@ -115,7 +139,6 @@ public class RegionFile implements AutoCloseable {
                      }
                  }
              }
@@ -54,7 +62,7 @@ index 8ea795818..c62ae8d6d 100644
          }
      }
  
-@@ -130,57 +145,162 @@ public class RegionFile implements AutoCloseable {
+@@ -130,57 +153,276 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -91,6 +99,9 @@ index 8ea795818..c62ae8d6d 100644
 +
 +        this.rwLock.readLock().lock();
 +        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
 +            int offset = this.getOffset(pos);
 +            if (offset == 0) {
 +                return null;
@@ -103,7 +114,10 @@ index 8ea795818..c62ae8d6d 100644
 -                k = (realLen.getInt(0) + 4) / 4096 + 1;
 +                readFully(this.file, realLen, (long) sector * 4096L);
 +                numSectors = (realLen.getInt(0) + 4) / 4096 + 1;
-+            }
+             }
+-            // Spigot end
+-            int l = k * 4096;
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
 +            int byteCount = numSectors * 4096;
 +            byte[] rawBuf = scratch.ensureCompressed(byteCount);
 +            ByteBuffer wrap = ByteBuffer.wrap(rawBuf, 0, byteCount);
@@ -120,10 +134,7 @@ index 8ea795818..c62ae8d6d 100644
 +            if (declaredLen == 0) {
 +                RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
 +                return null;
-             }
--            // Spigot end
--            int l = k * 4096;
--            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
++            }
 +            compressedLen = declaredLen - 1;
 +            external = isExternalStreamChunk(versionId);
 +            if (external) {
@@ -144,17 +155,17 @@ index 8ea795818..c62ae8d6d 100644
 +        } finally {
 +            this.rwLock.readLock().unlock();
 +        }
-+
-+        if (external) {
-+            try (DataInputStream dis = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId))) {
-+                return dis == null ? null : NbtIo.read((DataInput) dis);
-+            }
-+        }
  
 -            this.file.read(bytebuffer, (long) (j * 4096));
 -            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
 -            if (bytebuffer.remaining() < 5) {
 -                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
++        if (external) {
++            try (DataInputStream dis = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId))) {
++                return dis == null ? null : NbtIo.read((DataInput) dis);
++            }
++        }
++
 +        // Fast path 1: VERSION_DEFLATE (id == 2, standard Anvil compression)
 +        if (versionId == 2) {
 +            int inflatedLen = scratch.inflate(scratch.compressedBuf, 5, compressedLen);
@@ -176,9 +187,120 @@ index 8ea795818..c62ae8d6d 100644
 +        }
 +    }
 +
++    /**
++     * PillowMC: fast ReadScratch-backed NBT streaming scan for RegionFileStorage.scanChunk().
++     */
++    public void scanChunkNbt(ChunkPos pos, net.minecraft.nbt.StreamTagVisitor scanner) throws IOException {
++        final ReadScratch scratch = READ_SCRATCH.get();
++        final byte versionId;
++        final int compressedLen;
++        final boolean external;
++
++        this.rwLock.readLock().lock();
++        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
++            int offset = this.getOffset(pos);
++            if (offset == 0) {
++                return;
++            }
++            int sector = getSectorNumber(offset);
++            int numSectors = getNumSectors(offset);
++            if (numSectors == 255) {
++                ByteBuffer realLen = ByteBuffer.allocate(4);
++                readFully(this.file, realLen, (long) sector * 4096L);
++                numSectors = (realLen.getInt(0) + 4) / 4096 + 1;
++            }
++            int byteCount = numSectors * 4096;
++            byte[] rawBuf = scratch.ensureCompressed(byteCount);
++            ByteBuffer wrap = ByteBuffer.wrap(rawBuf, 0, byteCount);
++            int bytesRead = readFully(this.file, wrap, (long) sector * 4096L);
++            if (bytesRead < 5) {
++                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, byteCount, bytesRead});
++                return;
++            }
++            int declaredLen = ((rawBuf[0] & 0xFF) << 24)
++                    | ((rawBuf[1] & 0xFF) << 16)
++                    | ((rawBuf[2] & 0xFF) << 8)
++                    | (rawBuf[3] & 0xFF);
++            versionId = rawBuf[4];
++            if (declaredLen == 0) {
++                RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
++                return;
++            }
++            compressedLen = declaredLen - 1;
++            external = isExternalStreamChunk(versionId);
++            if (external) {
++                if (compressedLen != 0) {
++                    RegionFile.LOGGER.warn("Chunk has both internal and external streams");
++                }
++            } else {
++                if (compressedLen > bytesRead - 5) {
++                    RegionFile.LOGGER.error("Chunk {} stream is truncated: expected {} but read {}", new Object[]{pos, compressedLen, bytesRead - 5});
++                    return;
++                }
++                if (compressedLen < 0) {
++                    RegionFile.LOGGER.error("Declared size {} of chunk {} is negative", declaredLen, pos);
++                    return;
++                }
++                JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, compressedLen);
++            }
++        } finally {
++            this.rwLock.readLock().unlock();
++        }
++
++        if (external) {
++            try (DataInputStream dis = this.createExternalChunkInputStream(pos, getExternalChunkVersion(versionId))) {
++                if (dis != null) {
++                    NbtIo.parse(dis, scanner, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
++                }
++            }
++            return;
++        }
++
++        if (versionId == 2) {
++            int inflatedLen = scratch.inflate(scratch.compressedBuf, 5, compressedLen);
++            FastByteArrayDataInput input = scratch.dataInput;
++            input.reset(scratch.inflatedBuf, 0, inflatedLen);
++            NbtIo.parse(input, scanner, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
++            return;
++        }
++
++        if (versionId == 3) {
++            FastByteArrayDataInput input = scratch.dataInput;
++            input.reset(scratch.compressedBuf, 5, compressedLen);
++            NbtIo.parse(input, scanner, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
++            return;
++        }
++
++        try (DataInputStream dis = this.createChunkInputStream(pos, versionId, new ByteArrayInputStream(scratch.compressedBuf, 5, compressedLen))) {
++            if (dis != null) {
++                NbtIo.parse(dis, scanner, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
++            }
++        }
++    }
++
++    /**
++     * PillowMC: inflate a precompressed chunk record (4-byte len + 1-byte version + deflate payload) back into CompoundTag.
++     */
++    public static @Nullable CompoundTag decompressPrecompressedChunk(byte[] precompressed) throws IOException {
++        if (precompressed.length < 5) {
++            throw new IOException("Truncated precompressed chunk buffer: " + precompressed.length);
++        }
++        ReadScratch scratch = READ_SCRATCH.get();
++        int inflatedLen = scratch.inflate(precompressed, 5, precompressed.length - 5);
++        FastByteArrayDataInput input = scratch.dataInput;
++        input.reset(scratch.inflatedBuf, 0, inflatedLen);
++        return NbtIo.read((DataInput) input);
++    }
++
 +    public @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
 +        this.rwLock.readLock().lock();
 +        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
 +            int i = this.getOffset(pos);
 +
 +            if (i == 0) {
@@ -253,7 +375,7 @@ index 8ea795818..c62ae8d6d 100644
          }
      }
  
-@@ -250,53 +370,58 @@ public class RegionFile implements AutoCloseable {
+@@ -250,53 +492,58 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean doesChunkExist(ChunkPos pos) {
@@ -349,7 +471,7 @@ index 8ea795818..c62ae8d6d 100644
          }
      }
  
-@@ -305,58 +430,79 @@ public class RegionFile implements AutoCloseable {
+@@ -305,58 +552,85 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void flush() throws IOException {
@@ -367,6 +489,9 @@ index 8ea795818..c62ae8d6d 100644
 -        int j = this.offsets.get(i);
 +        this.rwLock.writeLock().lock();
 +        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
 +            int i = getOffsetIndex(pos);
 +            int j = this.offsets.get(i);
  
@@ -418,6 +543,9 @@ index 8ea795818..c62ae8d6d 100644
 +    protected void write(ChunkPos pos, ByteBuffer data) throws IOException {
 +        this.rwLock.writeLock().lock();
 +        try {
++            if (this.closed) {
++                throw CLOSED_SENTINEL;
++            }
 +            int i = getOffsetIndex(pos);
 +            int j = this.offsets.get(i);
 +            int k = getSectorNumber(j);
@@ -472,7 +600,7 @@ index 8ea795818..c62ae8d6d 100644
      }
  
      private ByteBuffer createExternalStub() {
-@@ -391,7 +537,12 @@ public class RegionFile implements AutoCloseable {
+@@ -391,7 +665,12 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean hasChunk(ChunkPos pos) {
@@ -486,7 +614,7 @@ index 8ea795818..c62ae8d6d 100644
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,16 +550,20 @@ public class RegionFile implements AutoCloseable {
+@@ -399,16 +678,24 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -494,6 +622,10 @@ index 8ea795818..c62ae8d6d 100644
          try {
 -            this.padToFullSector();
 -        } finally {
++            if (this.closed) {
++                return;
++            }
++            this.closed = true;
              try {
 -                this.file.force(true);
 +                this.padToFullSector();
@@ -512,7 +644,7 @@ index 8ea795818..c62ae8d6d 100644
      }
  
      private void padToFullSector() throws IOException {
-@@ -421,7 +576,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +708,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -520,7 +652,7 @@ index 8ea795818..c62ae8d6d 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +607,490 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +739,495 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -552,7 +684,8 @@ index 8ea795818..c62ae8d6d 100644
 +        private static final int LEVEL = DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
 +                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION;
 +        private final @Nullable ChunkDeflater nativeWriter = ChunkDeflater.create(LEVEL);
-+        private final Deflater deflater = new Deflater(LEVEL);
++        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate is active).
++        private @Nullable Deflater deflater;
 +        private byte[] outBuf = new byte[16384];
 +
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
@@ -574,7 +707,11 @@ index 8ea795818..c62ae8d6d 100644
 +
 +        private byte[] compressJdk(byte[] rawBuf, int rawLen) throws IOException {
 +            Deflater def = this.deflater;
-+            def.reset();
++            if (def == null) {
++                this.deflater = def = new Deflater(LEVEL);
++            } else {
++                def.reset();
++            }
 +            def.setInput(rawBuf, 0, rawLen);
 +            def.finish();
 +

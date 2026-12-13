@@ -1,5 +1,7 @@
 package net.minecraft.world.level.chunk.storage;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -39,11 +41,14 @@ final class FastChunkDeserializer {
 
     private static volatile @Nullable Map<String, Block> BLOCK_BY_NAME;
     private static volatile @Nullable Map<String, ChunkStatus> STATUS_BY_NAME;
-    private static final ConcurrentHashMap<IdMap<Holder<Biome>>, Map<String, Holder<Biome>>> BIOME_CACHE = new ConcurrentHashMap<>();
-    // PillowMC: cached NBT palette tags per BlockState and Biome for zero-DFU Anvil chunk saving
+    // PillowMC: reload-safe single-entry biome lookup cache avoids pinning old registries across reloads
+    private record BiomeLookupCache(IdMap<Holder<Biome>> idMap, Map<String, Holder<Biome>> lookup) {}
+    private static volatile @Nullable BiomeLookupCache LAST_BIOME_CACHE;
+    // PillowMC: JMM-safe acquire/release NBT palette tag cache per BlockState and immutable Identifier->StringTag biome cache
     private static final Tag[] BLOCK_STATE_TAG_CACHE = new Tag[65536];
+    private static final VarHandle TAG_CACHE_HANDLE = MethodHandles.arrayElementVarHandle(Tag[].class);
     private static final ConcurrentHashMap<BlockState, Tag> BLOCK_STATE_TAG_OVERFLOW = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Holder<Biome>, StringTag> BIOME_TAG_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Identifier, StringTag> BIOME_TAG_CACHE = new ConcurrentHashMap<>();
 
     private FastChunkDeserializer() {}
 
@@ -97,17 +102,20 @@ final class FastChunkDeserializer {
 
     private static Map<String, Holder<Biome>> getBiomeLookup(Strategy<Holder<Biome>> strategy) {
         IdMap<Holder<Biome>> globalMap = strategy.globalMap();
-        return BIOME_CACHE.computeIfAbsent(globalMap, (idMap) -> {
-            Map<String, Holder<Biome>> built = new HashMap<>(128);
-            for (Holder<Biome> holder : idMap) {
-                String name = holder.getRegisteredName();
-                built.put(name, holder);
-                if (name.startsWith("minecraft:")) {
-                    built.put(name.substring(10), holder);
-                }
+        BiomeLookupCache cached = LAST_BIOME_CACHE;
+        if (cached != null && cached.idMap == globalMap) {
+            return cached.lookup;
+        }
+        Map<String, Holder<Biome>> built = new HashMap<>(128);
+        for (Holder<Biome> holder : globalMap) {
+            String name = holder.getRegisteredName();
+            built.put(name, holder);
+            if (name.startsWith("minecraft:")) {
+                built.put(name.substring(10), holder);
             }
-            return built;
-        });
+        }
+        LAST_BIOME_CACHE = new BiomeLookupCache(globalMap, built);
+        return built;
     }
 
     static @Nullable ChunkStatus parseStatus(String raw) {
@@ -232,7 +240,9 @@ final class FastChunkDeserializer {
 
     private static @Nullable Tag getOrCreateBlockStateTag(BlockState state) {
         int id = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(state);
-        Tag cached = (id >= 0 && id < BLOCK_STATE_TAG_CACHE.length) ? BLOCK_STATE_TAG_CACHE[id] : BLOCK_STATE_TAG_OVERFLOW.get(state);
+        Tag cached = (id >= 0 && id < BLOCK_STATE_TAG_CACHE.length)
+                ? (Tag) TAG_CACHE_HANDLE.getAcquire(BLOCK_STATE_TAG_CACHE, id)
+                : BLOCK_STATE_TAG_OVERFLOW.get(state);
         if (cached != null) {
             return cached instanceof CompoundTag ct ? ct.copy() : cached;
         }
@@ -257,7 +267,7 @@ final class FastChunkDeserializer {
             built = ct;
         }
         if (id >= 0 && id < BLOCK_STATE_TAG_CACHE.length) {
-            BLOCK_STATE_TAG_CACHE[id] = built;
+            TAG_CACHE_HANDLE.setRelease(BLOCK_STATE_TAG_CACHE, id, built);
         } else {
             BLOCK_STATE_TAG_OVERFLOW.put(state, built);
         }
@@ -294,13 +304,15 @@ final class FastChunkDeserializer {
         ListTag paletteTag = new ListTag(new ArrayList<>(size));
         for (int i = 0; i < size; ++i) {
             Holder<Biome> holder = entries.get(i);
-            StringTag tag = BIOME_TAG_CACHE.get(holder);
+            Optional<net.minecraft.resources.ResourceKey<Biome>> keyOpt = holder.unwrapKey();
+            if (keyOpt.isEmpty()) {
+                return null;
+            }
+            Identifier id = keyOpt.get().identifier();
+            StringTag tag = BIOME_TAG_CACHE.get(id);
             if (tag == null) {
-                if (holder.unwrapKey().isEmpty()) {
-                    return null;
-                }
-                tag = StringTag.valueOf(holder.getRegisteredName());
-                BIOME_TAG_CACHE.put(holder, tag);
+                tag = StringTag.valueOf(id.toString());
+                BIOME_TAG_CACHE.put(id, tag);
             }
             paletteTag.add(tag);
         }

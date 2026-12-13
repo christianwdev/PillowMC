@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
-index 1ec8e8d1f..792ec9607 100644
+index 1ec8e8d1f..bc0002436 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 @@ -16,6 +16,8 @@ import java.util.Map;
@@ -320,7 +320,7 @@ index 1ec8e8d1f..792ec9607 100644
              CompoundTag compoundtag1 = packStructureData(StructurePieceSerializationContext.fromLevel(level), chunkpos, chunk.getAllStarts(), chunk.getAllReferences());
  
              // CraftBukkit start - store chunk persistent data in nbt
-@@ -370,7 +461,20 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -370,7 +461,22 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
          }
      }
  
@@ -329,7 +329,9 @@ index 1ec8e8d1f..792ec9607 100644
 +        SerializableChunkData snapshot = copyOf(level, chunk);
 +        return CompletableFuture.supplyAsync(() -> {
 +            CompoundTag tag = snapshot.write(true);
-+            return new IOWorker.PrecompressedChunk(tag, RegionFile.tryCompressChunk(tag));
++            byte[] compressed = RegionFile.tryCompressChunk(tag);
++            // PillowMC: drop the heavy CompoundTag graph once precompressed bytes succeed; PendingStore inflates on rare reload-before-flush.
++            return new IOWorker.PrecompressedChunk(compressed != null ? null : tag, compressed);
 +        }, executor);
 +    }
 +
@@ -341,7 +343,7 @@ index 1ec8e8d1f..792ec9607 100644
          CompoundTag compoundtag = NbtUtils.addCurrentDataVersion(new CompoundTag());
  
          compoundtag.putInt("xPos", this.chunkPos.x());
-@@ -385,17 +489,41 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -385,17 +491,41 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              compoundtag.put("UpgradeData", this.upgradeData.write());
          }
  
@@ -388,7 +390,7 @@ index 1ec8e8d1f..792ec9607 100644
              }
  
              if (serializablechunkdata_sectiondata.blockLight != null) {
-@@ -446,8 +574,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -446,8 +576,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
      }
  
      private static void saveTicks(CompoundTag levelData, ChunkAccess.PackedTicks ticksForSerialization) {

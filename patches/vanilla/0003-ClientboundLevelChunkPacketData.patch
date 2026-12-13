@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
-index 14e7216..665c674 100644
+index 14e7216..1d89cf6 100644
 --- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 +++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 @@ -1,14 +1,12 @@
@@ -56,7 +56,7 @@ index 14e7216..665c674 100644
      }
  
      private ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] buffer, List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData) {
-@@ -63,28 +67,40 @@ public class ClientboundLevelChunkPacketData {
+@@ -63,28 +67,44 @@ public class ClientboundLevelChunkPacketData {
          this.blockEntitiesData = blockEntitiesData;
      }
  
@@ -66,15 +66,19 @@ index 14e7216..665c674 100644
 -        for (LevelChunkSection levelchunksection : chunk.getSections()) {
 -            i += levelchunksection.getSerializedSize();
 +    // Packet construction normally runs on the server thread. Bound the idle buffer
-+    // per thread and lend it exclusively, including if a custom section re-enters us.
-+    private static final ThreadLocal<FriendlyByteBuf> SECTION_BUFFER = new ThreadLocal<>();
++    // per thread, lend it exclusively on re-entrancy, and release via IdleScratch when idle.
++    private static final class SectionBufSlot {
++        @Nullable FriendlyByteBuf buf;
++    }
++    private static final net.minecraft.util.IdleScratch<SectionBufSlot> SECTION_BUFFER = new net.minecraft.util.IdleScratch<>(SectionBufSlot::new);
 +
 +    private static byte[] encodeSections(LevelChunk chunk) {
-+        FriendlyByteBuf scratch = SECTION_BUFFER.get();
++        SectionBufSlot slot = SECTION_BUFFER.get();
++        FriendlyByteBuf scratch = slot.buf;
 +        if (scratch == null) {
 +            scratch = new FriendlyByteBuf(Unpooled.buffer(32768));
 +        } else {
-+            SECTION_BUFFER.set(null);
++            slot.buf = null;
 +            scratch.clear();
 +        }
 +        try {
@@ -83,8 +87,8 @@ index 14e7216..665c674 100644
 +            scratch.readBytes(bytes);
 +            return bytes;
 +        } finally {
-+            if (scratch.capacity() <= 65536 && SECTION_BUFFER.get() == null) {
-+                SECTION_BUFFER.set(scratch);
++            if (scratch.capacity() <= 65536 && slot.buf == null) {
++                slot.buf = scratch;
 +            } else {
 +                scratch.release();
 +            }
@@ -113,7 +117,7 @@ index 14e7216..665c674 100644
          if (buffer.writerIndex() != buffer.capacity()) {
              int i = buffer.capacity();
  
-@@ -102,9 +118,8 @@ public class ClientboundLevelChunkPacketData {
+@@ -102,9 +122,8 @@ public class ClientboundLevelChunkPacketData {
              int j1 = l + SectionPos.sectionRelative(clientboundlevelchunkpacketdata_blockentityinfo.packedXZ);
  
              blockpos_mutableblockpos.set(i1, clientboundlevelchunkpacketdata_blockentityinfo.y, j1);
