@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 
 export const limits = {tps:19.8, p95ms:50, min100tps:19};
 export const plugins = ['WorldEdit','WorldGuard','GriefPrevention','Multiverse-Core','PlaceholderAPI','LuckPerms','CoreProtect'];
+
+export function stackPlugins(stack = 'core') {
+  if (stack === 'core') return plugins;
+  assert.equal(stack, 'full', 'Choose --stack=core or --stack=full');
+  const extra = JSON.parse(readFileSync(new URL('./full.lock.json',import.meta.url),'utf8'));
+  return [...plugins,...Object.keys(extra)];
+}
 
 export function checkShutdown(output) {
   // A plugin can request a save during startup. Only the final shutdown counts.
@@ -25,13 +33,19 @@ export function validateCircuits(profiles, circuits) {
   } else assert.equal(circuits, undefined, 'Circuits require the stress profile');
 }
 
-export function validateWork({players, ticks, warmup, profile, circuits}, work, moves, clients) {
+export function validateWork({players, ticks, warmup, profile, circuits, stack}, work, moves, clients) {
   assert.ok(['mixed','heavy','stress'].includes(profile));
   validateCircuits([profile], circuits);
   const groups = players / 4;
   const heavy = profile !== 'mixed';
   const jobs = groups * ticks / (circuits ? 1 : heavy ? 5 : 100);
   const edges = groups * ticks * (circuits ?? 0);
+  const full = stack === 'full';
+  const actions = players*ticks/20;
+  for (const [key, value] of Object.entries({payments:actions, skillXp:actions, questChecks:actions,
+    tabUpdates:actions, holograms:groups*ticks/20, menus:players*ticks/100})) {
+    assert.equal(work[key], full ? value : undefined, 'Unexpected '+key+' count');
+  }
   if (circuits || work.edges !== undefined) assert.equal(work.edges, edges, 'Circuit transitions');
   if (circuits || work.pigs !== undefined) assert.equal(work.pigs, groups * (circuits ? 48 : 6), 'Farm mobs');
   for (const [key, value] of Object.entries({players, ticks, hits:groups*ticks/20, pulses:groups*ticks/20,

@@ -8,12 +8,13 @@ import {at, bin, candidate, classpath, dir, hash, prune, read, requireLine, run,
   serverProfile, setup, stock} from '../../scripts/tests/harness.mjs';
 import {connectClient, decode, loopbackPort, varint} from '../../scripts/tests/client.mjs';
 import {flightClock} from '../../scripts/tests/flight.mjs';
-import {capacity, checkShutdown, limits, plugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
+import {capacity, checkShutdown, limits, stackPlugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
 
 const {values:args} = parseArgs({options:{
   cache:{type:'string', default:at('.tools/cache')}, fetch:{type:'boolean'}, smoke:{type:'boolean'},
   players:{type:'string'}, servers:{type:'string', default:'stock,pillow'},
-  profiles:{type:'string', default:'mixed,heavy'}, circuits:{type:'string'}, calibrate:{type:'boolean'}
+  profiles:{type:'string', default:'mixed,heavy'}, circuits:{type:'string'}, calibrate:{type:'boolean'},
+  stack:{type:'string', default:'core'}, 'early-login':{type:'boolean'}
 }});
 function choices(input, allowed) {
   const values = input.split(',');
@@ -34,6 +35,12 @@ levels.forEach((n,i) => {
 const jars = {stock, pillow:candidate};
 const repeats = mode === 'capacity' ? 3 : 1;
 const folder = at('benchmarks/capacity');
+const full = args.stack === 'full';
+assert.ok(full || !args['early-login'], 'The core stack already starts logins at server ready');
+const settle = full && !args['early-login'] ? 100 : 0;
+const plugins = stackPlugins(args.stack);
+const fullLock = join(folder,'full.lock.json');
+const extra = full ? JSON.parse(read(fullLock)) : {};
 const lock = at('benchmarks/plugins/plugins.lock.json');
 const pins = JSON.parse(read(lock));
 setup();
@@ -44,14 +51,15 @@ async function compile() {
   const libs = [];
   for (const name of plugins) {
     const key = name.toLowerCase();
-    const pin = pins[key];
-    const path = join(cache, key + '.jar');
+    const pin = extra[name] ?? pins[key];
+    const path = extra[name] ? join(cache,'full',pin.slug + '.jar') : join(cache,key + '.jar');
     if (!existsSync(path) && args.fetch) {
       const response = await fetch(pin.url, {signal:AbortSignal.timeout(90000)});
       assert.ok(response.ok, 'Download failed for ' + name);
       const bytes = Buffer.from(await response.arrayBuffer());
       assert.equal(createHash('sha512').update(bytes).digest('hex'), pin.sha512);
-      writeFileSync(join(dir(cache), key + '.jar'), bytes, {flag:'wx'});
+      dir(dirname(path));
+      writeFileSync(path, bytes, {flag:'wx'});
     }
     assert.ok(existsSync(path), 'Missing ' + path + '. Use --fetch or --cache.');
     const bytes = readFileSync(path);
@@ -68,8 +76,9 @@ async function compile() {
   const classes = dir(join(scratch, 'classes'));
   await run(join(scratch, 'stock'), bin('jar'), ['xf', stock, 'META-INF/versions', 'META-INF/libraries']);
   await run(scratch, bin('javac'), ['-proc:none','-encoding','UTF-8','-cp',[classpath('stock'), ...libs].join(delimiter),
-    '-d', classes, join(folder, 'CapacityProbe.java')]);
-  copyFileSync(join(folder,'plugin.yml'), join(classes,'plugin.yml'));
+    '-d', classes, join(folder, 'CapacityProbe.java'), ...(full ? [join(folder,'FullWork.java')] : [])]);
+  const descriptor = read(join(folder,'plugin.yml')).replace(/^depend: .*$/m, 'depend: ['+plugins.join(', ')+']');
+  writeFileSync(join(classes,'plugin.yml'), descriptor);
   await run(scratch, bin('jar'), ['cf', join(scratch,'plugins','capacity.jar'), '-C', classes, '.']);
   prune(join(scratch,'stock'));
   return java.trim();
@@ -152,17 +161,27 @@ async function measure(trial) {
     copyFileSync(join(scratch,'plugins',file), join(target,file));
   }
   writeFileSync(join(dir(join(target,'GriefPreventionData')),'config.yml'),
-    'GriefPrevention:\n  MaxPlayersPerIpAddress: '+players+'\n  Claims:\n    Mode:\n      world: Survival\n');
+    'GriefPrevention:\n  MaxPlayersPerIpAddress: '+players+'\n  Claims:\n    Mode:\n      world: Survival\n'+
+    (full ? '  PvP:\n    PunishLogout: false\n    CombatTimeoutSeconds: 0\n' : ''));
+  if (full) {
+    writeFileSync(join(dir(join(target,'bStats')),'config.yml'), 'enabled: false\n');
+    writeFileSync(join(dir(join(target,'CraftBook')),'config.yml'), 'enabled-mechanics: [Bridge, Door, Gate, Elevator]\n');
+    const menus = dir(join(target,'DeluxeMenus'));
+    writeFileSync(join(menus,'config.yml'), 'check_updates: false\ngui_menus:\n  capacity:\n    file: capacity.yml\n');
+    writeFileSync(join(dir(join(menus,'gui_menus')),'capacity.yml'),
+      "open_command: capacitymenu\nmenu_title: 'Market - %capacity_name%'\nsize: 9\nitems:\n  gem:\n    material: EMERALD\n    slot: 4\n");
+  }
   const port = await loopbackPort();
   const clients = [], state = {done:false};
   let login, wait, start, end;
-  const output = await server(cwd, {jar:jars[engine], seconds:(trial.circuits ? 540 : 240)+players, flags:['-Duser.home='+cwd,
+  const output = await server(cwd, {jar:jars[engine], seconds:(trial.circuits ? 540 : 240)+players+(full ? 420 : 0),
+    flags:['-Duser.home='+cwd, '-Dcapacity.full='+full, '-Dcapacity.settle='+settle,
     '-Dcapacity.players='+players,'-Dcapacity.warmup='+warmup,'-Dcapacity.ticks='+ticks,'-Dcapacity.heavy='+(profile!=='mixed'),
     '-Dcapacity.circuits='+(trial.circuits ?? 0)],
     properties:{'server-port':port, 'network-compression-threshold':256, 'max-players':players,
-      'gamemode':'survival', difficulty:'normal', 'spawn-protection':0},
+      'gamemode':'survival', difficulty:'normal', 'spawn-protection':0, ...(full ? {'pause-when-empty-seconds':-1} : {})},
     line(text, command, fail) {
-      if (text.includes('Done (') && !login) {
+      if (text.includes(settle ? 'CAPACITY_LOGIN' : 'Done (') && !login) {
         login = setInterval(() => {
           try {
             clients.push(client(port, clients.length, trial, state, fail));
@@ -198,6 +217,13 @@ async function measure(trial) {
   assert.ok(!warning, warning);
   const versions = Object.fromEntries([...output.matchAll(/CAPACITY_PLUGIN (\S+) (.+)$/gm)].map(m => [m[1],m[2]]));
   assert.deepEqual(Object.keys(versions).sort(), [...plugins].sort());
+  const hooks = Object.fromEntries([...output.matchAll(/CAPACITY_HOOKS (\S+) (\d+) (\d+)$/gm)]
+    .map(m => [m[1],{listeners:Number(m[2]), pendingTasks:Number(m[3])}]));
+  assert.deepEqual(Object.keys(hooks).sort(), [...plugins].sort());
+  for (const name of plugins) {
+    const file = name.toLowerCase()+'.jar';
+    assert.equal(hash(join(target,file)), hash(join(scratch,'plugins',file)), name+' changed during trial');
+  }
   const work = Object.fromEntries([...output.match(/CAPACITY_OK (.*)/)[1].matchAll(/(\w+)=(\d+)/g)].map(m => [m[1],Number(m[2])]));
   const moves = JSON.parse(read(join(cwd,'moves.txt')));
   const traffic = clients.map(c => c.stats);
@@ -206,10 +232,12 @@ async function measure(trial) {
   const metrics = summarize(rows, ticks);
   console.log(engine, profile, players, 'round', round, metrics.tps.toFixed(2), 'TPS', metrics.p95ms.toFixed(2), 'p95 ms');
   const deps = {};
-  for (const tree of ['libraries','plugins/LuckPerms/libs']) {
+  for (const tree of ['libraries','plugins/LuckPerms/libs', ...(full ? ['plugins/ajLeaderboards/libs',
+    'plugins/UltimateAdvancementAPI/.libs','plugins/BKCommonLib/minecraft'] : [])]) {
     const root = join(cwd,tree);
+    if (!existsSync(root)) continue;
     for (const path of readdirSync(root, {recursive:true})) {
-      if (!path.endsWith('.jar') || path.endsWith('-remapped.jar')) continue;
+      if (!path.endsWith('.jar') || /-(remapped|relocated)\.jar$/.test(path) || path.split(sep).includes('relocated')) continue;
       const file = tree + '/' + path.split(sep).join('/');
       deps[file] = hash(join(root,path));
       if (!report.dependencies) {
@@ -225,12 +253,13 @@ async function measure(trial) {
   prune(cwd, ['libraries','plugins']);
   assert.ok(start && end && start.cores === end.cores);
   const hostCpu = {cores:start.cores, elapsedMs:end.time-start.time, idleMs:end.idle-start.idle};
-  return {...trial, versions, work, hostCpu, moves, traffic, rows, metrics};
+  return {...trial, versions, hooks, work, hostCpu, moves, traffic, rows, metrics};
 }
 
 const builds = Object.fromEntries(servers.map(k => [k,hash(jars[k])]));
 assert.equal(new Set(Object.values(builds)).size, servers.length, 'Identical server JARs');
-const report = {schema:1, mode, levels, repeats, profiles, circuits, servers, builds,
+const report = {schema:1, mode, levels, repeats, profiles, circuits, servers, builds, stack:args.stack, settle,
+  ...(full ? {fullPins:hash(fullLock), fullProbe:hash(join(folder,'FullWork.java'))} : {}),
   stockApi:hash(stock), pins:hash(lock), probe:hash(join(folder,'CapacityProbe.java')), limits,
   started:new Date().toISOString(), runner:hash(join(folder,'run.mjs')), scoring:hash(join(folder,'metrics.mjs')),
   host:{cpu:cpus()[0].model, logical:availableParallelism(), os:platform(), release:release(), node:process.version,
@@ -241,7 +270,7 @@ for (const players of levels) for (let round=1; round<=repeats; round++) {
   const order = round%2 ? servers : [...servers].reverse();
   for (const profile of profiles) for (const engine of order) {
     console.log('RUN', {players, round, profile, engine});
-    const trial = await measure({...workload(mode,players), engine, profile, round,
+    const trial = await measure({...workload(mode,players), engine, profile, round, stack:args.stack, settle,
       circuits:profile === 'stress' ? circuits : undefined});
     assert.deepEqual(trial.versions, report.trials[0]?.versions ?? trial.versions);
     report.trials.push(trial);

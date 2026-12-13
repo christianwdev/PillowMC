@@ -18,7 +18,72 @@ node benchmarks/capacity/run.mjs --fetch --smoke --players=8
 
 PowerShell accepts the same Node commands. Set `$env:SPIGOT_JAR` and `$env:PILLOW_JAR` or use the repository's default build paths. Set `PILLOW_TEST_JDK` to the JDK root to override discovery. The test plugin always compiles against stock, including for a PillowMC-only run.
 
-`--fetch` downloads missing releases from the [plugin lock](../plugins/plugins.lock.json) into `.tools/cache`. Alternatively supply `--cache=/path/to/verified/cache` from the [plugin tests](../plugins/README.md). The runner verifies every plugin's SHA-512 before compilation. Some plugins also fetch runtime libraries on the first start. The suite copies original library JARs between trials and checks their SHA-256 hashes. It creates fresh plugin data, mappings, databases and worlds every time.
+`--fetch` downloads missing releases from the [core plugin lock](../plugins/plugins.lock.json) into `.tools/cache`. The full stack also uses the [additional plugin lock](full.lock.json) and the `full` subdirectory of that cache. Alternatively supply `--cache=/path/to/verified/cache`. The runner verifies every plugin's SHA-512 before compilation. Some plugins fetch runtime libraries on the first start or check for updates. The suite copies original library JARs between trials and checks their SHA-256 hashes. It creates fresh plugin data, mappings, databases and worlds every time. These are third-party programs. Use a disposable test account and review the plugin licenses and network requirements before running them.
+
+## Full server with 41 plugins
+
+Choose a plugin stack independently of the gameplay profile. The default `--stack=core` uses seven plugins. `--stack=full` keeps those seven and adds 34 more. The benchmark probe is excluded from both counts. The full stack includes libraries, integrations and gameplay plugins, as a server's plugin list typically does.
+
+```sh
+node benchmarks/capacity/run.mjs --fetch --stack=full --profiles=heavy --players=16 --smoke
+node benchmarks/capacity/run.mjs --stack=full --servers=pillow --profiles=heavy --players=16,32,48
+node benchmarks/capacity/run.mjs --stack=full --servers=pillow --profiles=stress --players=16 --circuits=24
+```
+
+| Area | Additional plugins |
+| --- | --- |
+| Progression and economy | AuraSkills, Quests, VaultUnlocked, DiamondEconomy, UltimateShop, PlayerKits2, ajLeaderboards |
+| Menus and displays | TAB, DeluxeMenus, DecentHolograms |
+| World management | Multiverse-Inventories, Multiverse-Portals, Multiverse-NetherPortals, Multiverse-SignPortals, Chunky, ChunkyBorder |
+| Mechanics and protection | TrainCarts, CraftBook, PvPManager, GSit, HeadDrop, FarmProtect, AntiEndermanGrief, FastLeafDecay, OnePlayerSleep, ChestSort |
+| Moderation and automation | InvSee++, InventoryRollbackPlus, ConditionalEvents, ServerVariables |
+| Libraries | BKCommonLib, CommandAPI, NBTAPI, UltimateAdvancementAPI |
+
+The full stack adds the following work to **every** gameplay profile, including warmup. Actions are staggered across players. A 16-player, 1,200-tick measurement must complete every row.
+
+| Checked operation | Frequency | Count |
+| --- | --- | ---: |
+| Credit and debit one unit through Vault and DiamondEconomy, checking both balances | Per player every 20 ticks | 960 pairs |
+| Award 0.25 mining XP through AuraSkills and verify the change | Per player every 20 ticks | 960 |
+| Resolve the player's Quests profile and read current quests and quest points | Per player every 20 ticks | 960 |
+| Update and read back the player's TAB suffix | Per player every 20 ticks | 960 |
+| Change and verify a DecentHolograms station display | Per station every 20 ticks | 240 |
+| Open a personalized DeluxeMenus inventory, check the name and emerald, round-trip the item through NBTAPI, then close it | Per player every 100 ticks | 192 |
+
+The probe uses real player accounts and server-side plugin APIs. The menu stays open for ten ticks. Its title uses PlaceholderAPI. Transactions exercise a SQLite-backed provider and restore the opening balance. These checks measure live responses, without asserting that every async write is durable after a restart.
+
+All 41 plugins must load, remain enabled and keep their original JARs. Each trial records versions, registered listener counts and pending Bukkit tasks at setup. Those are snapshots of registrations. They do not tell us how many callbacks ran. Other plugins respond to logins, movement, chunk loads, combat, inventory events and scheduled tasks according to their configuration. For example, the test does not start a Chunky pregeneration job or run a train network. Comparing the two stacks includes both the added plugins and the extra scripted work.
+
+The runner enables CraftBook bridges, doors, gates and elevators. PvPManager handles combat logout penalties, so the duplicate GriefPrevention settings are off. Empty-server pausing is off for Chunky. The full stack disables bStats via its shared configuration. DeluxeMenus warns that its optional NBT item settings are unavailable on this version and PvPManager cannot use the optional lunge event. The fixture uses neither feature.
+
+### Full-stack stress baseline
+
+PillowMC `6b93351` sustained **9.79 TPS** over 3,600 measured ticks in 367.633 seconds on a shared Windows desktop with an Intel Core i5-12600K and Temurin 25.0.5.1. The median run was **10.16 TPS**. All 3,600 ticks exceeded 50 ms. Pooled tick durations averaged 99.84 ms with a 139.69 ms p95. Main-thread allocations averaged 38.70 MiB per tick.
+
+| Start | TPS | Slowest 100 ticks (TPS) | p50 (ms) | p95 (ms) | Main thread CPU (ms/tick) | Host idle |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.16 | 8.48 | 91.76 | 126.90 | 90.26 | 62.3% |
+| 2 | 8.90 | 5.97 | 102.05 | 157.21 | 98.68 | 46.4% |
+| 3 | 10.47 | 8.26 | 87.65 | 129.55 | 86.48 | 62.9% |
+
+Each start used 16 clients, four stations with 24 circuits each, 192 pigs and the standard heap. All three recorded 1,057 listener registrations and 99 pending tasks at setup. Each measured run completed the table above plus 115,200 circuit transitions, 134,400 core query groups, 307,200 edited blocks, 9,600 audit submissions, 600 hopper transfers, 240 hits, 240 additional redstone pulses and 1,200 new chunks. This is an overload test. It cannot predict ordinary server capacity or isolate the cost of adding plugins. The seven-plugin baseline uses a different circuit count.
+
+Before these three runs, a [single calibration per engine](../results/capacity_full_calibration_i5_12600k.json) at 26 circuits per station yielded 9.15 TPS on stock Spigot and 8.16 TPS on PillowMC. We reduced the count to 24 for the [three-start PillowMC baseline](../results/capacity_full_stress_i5_12600k.json) to target roughly 10 TPS. The short calibration and varying host load do not support ranking the servers. To compare builds, use the same count and repeat on an isolated host.
+
+```sh
+node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_stress_i5_12600k.json
+node benchmarks/capacity/report.mjs benchmarks/results/capacity_full_calibration_i5_12600k.json
+```
+
+### Startup diagnostics
+
+Full-stack logins begin 100 server ticks after the probe enables so first-run plugin initialization can finish. This precedes gameplay warmup. The core stack keeps its original login schedule. Use the following check to start full-stack logins as soon as the server reports ready.
+
+```sh
+node benchmarks/capacity/run.mjs --stack=full --early-login --profiles=heavy --players=16 --servers=pillow --smoke
+```
+
+During development, two immediate-login starts on PillowMC `6b93351` failed on the first player's `prepare_spawn` task. The stack trace showed a null `wrapped` list in the fastutil iterator at `DistanceManager.runAllUpdates` line 90. The failure was intermittent and its cause remains open. The second occurrence invalidated a 38-circuit sweep after two completed trials. Allowing plugins to initialize before login changes the test conditions. The server code is unchanged. Every startup failure still aborts the suite. Keep this setting identical when comparing runs.
 
 ## Run a capacity sweep
 
@@ -47,7 +112,7 @@ All trials use the same normal Overworld seed and survival mode. Logins are pace
 
 ## What makes the heavy profile different
 
-Both profiles use the same seven real plugins and gameplay. The heavy profile requests **20 times as much scheduled plugin work**. Background plugin tasks and ordinary gameplay events run in both.
+For a given stack, the heavy profile requests **20 times as much scheduled core plugin work** as mixed. The extra full-stack operations above run at the same rate in both. Background plugin tasks and ordinary gameplay events run in both.
 
 | Scheduled work | Mixed | Heavy |
 | --- | ---: | ---: |
@@ -59,7 +124,7 @@ A query group checks a LuckPerms grant, renders the player's name with a registe
 
 ## Reproduce an overloaded server
 
-Use `stress` to measure changes when a tick consistently takes longer than 50 ms. This is a deliberately dense redstone and plugin workload. It keeps the heavy profile's connected clients, exploration, combat, hoppers and seven plugins. Each four-player station also does the following.
+Use `stress` to measure changes when a tick consistently takes longer than 50 ms. This is a deliberately dense redstone and plugin workload. It keeps the heavy profile's connected clients, exploration, combat, hoppers and selected plugin stack. Each four-player station also does the following.
 
 * Switch independent lines of 12 redstone dust every tick. Adjacent lines start in opposite phases. The probe verifies each far end after every transition and runs one additional five-plugin query group per transition.
 * Run one 64-block WorldEdit fill and submit two CoreProtect audit requests every tick.
@@ -74,7 +139,7 @@ node benchmarks/capacity/run.mjs --servers=pillow --profiles=stress --players=16
 
 The server runs at its normal tick rate. No sleeps, altered tick budget or feedback loop hold it near a particular TPS. A future optimization should raise TPS for the same work. The standard capacity thresholds still apply, so an overloaded trial should show `miss`. Failed workload checks invalidate the measurement even under overload.
 
-### PillowMC stress baseline
+### PillowMC stress baseline with seven plugins
 
 PillowMC `6b93351` sustained **9.87 TPS** across 3,600 measured ticks in 364.825 seconds. The median of three fresh starts was **9.40 TPS**. All 3,600 ticks exceeded 50 ms. The pooled mean tick duration was 98.15 ms and the pooled 95th percentile was 140.14 ms. Wall time also includes time between ticks.
 

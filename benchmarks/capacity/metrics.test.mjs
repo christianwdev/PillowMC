@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import {capacity, checkShutdown, limits, plugins, summarize, workload, validateCircuits, validateWork} from './metrics.mjs';
+import {capacity, checkShutdown, limits, plugins, stackPlugins, summarize, workload, validateCircuits, validateWork} from './metrics.mjs';
 import {review} from './report.mjs';
 
 const sample = (length = 1200) => Array.from({length}, () => [12e6, 50e6]);
@@ -86,6 +86,69 @@ test('Stress intensity stays within build height and is opt-in', () => {
   for (const n of [undefined,0,-1,1.1,161,Infinity,'8']) assert.throws(() => validateCircuits(['stress'],n));
   for (const n of [1,17,160]) validateCircuits(['heavy','stress'],n);
   assert.throws(() => validateCircuits(['mixed','heavy'],1));
+});
+
+test('Full stack uses unique pinned plugin JARs and retains the seven core plugins', () => {
+  assert.deepEqual(stackPlugins(), plugins);
+  assert.throws(() => stackPlugins('other'));
+  const names = stackPlugins('full');
+  assert.ok(names.length >= 40);
+  assert.deepEqual(names.slice(0,plugins.length),plugins);
+  assert.equal(new Set(names.map(n => n.toLowerCase())).size,names.length);
+  const pins = Object.values(JSON.parse(readFileSync(new URL('./full.lock.json',import.meta.url),'utf8')));
+  assert.equal(new Set(pins.map(p => p.sha512)).size,pins.length);
+  assert.equal(new Set(pins.map(p => p.slug)).size,pins.length);
+  for (const pin of pins) {
+    assert.match(pin.slug,/^[a-z0-9.-]+$/);
+    assert.match(pin.sha512,/^[a-f0-9]{128}$/);
+    assert.ok(pin.url.startsWith('https://cdn.modrinth.com/data/'+pin.project+'/versions/'+pin.release+'/'));
+    assert.ok(pin.url.endsWith('.jar'));
+  }
+});
+
+test('Full plugin transactions must match the measured player and station schedules', () => {
+  const config = {...workload('smoke',8), stack:'full', profile:'heavy'};
+  const actions = {payments:40, skillXp:40, questChecks:40, tabUpdates:40, holograms:10, menus:8};
+  const work = {players:8, ticks:100, hits:10, pulses:10, bytes:1, generated:20, transferred:24,
+    pigs:12, edges:0, queries:800, edits:2560, logs:80,...actions};
+  const moves = Array(8).fill(100);
+  const clients = moves.map(() => ({sent:200, chunks:400, batches:20, streamed:50}));
+  validateWork(config,work,moves,clients);
+  for (const [key,count] of Object.entries(actions)) {
+    for (const value of [undefined,count-1,count+1])
+      assert.throws(() => validateWork(config,{...work,[key]:value},moves,clients));
+  }
+  assert.throws(() => validateWork({...config,stack:'core'}, work, moves, clients));
+});
+
+test('Both full-stack calibration traces replay with matching stack and login settings', () => {
+  const file = new URL('../results/capacity_full_calibration_i5_12600k.json', import.meta.url);
+  const report = JSON.parse(readFileSync(file,'utf8'));
+  assert.deepEqual(review(report), {});
+  assert.deepEqual(report.servers,['stock','pillow']);
+  assert.equal(report.stack,'full');
+  assert.equal(report.settle,100);
+  for (const mutate of [
+    r => r.stack = 'core', r => r.trials[0].stack = 'core', r => r.trials[1].settle = 0,
+    r => r.fullPins = undefined, r => r.fullProbe = undefined,
+    r => delete r.trials[0].versions.AuraSkills, r => delete r.trials[1].hooks.Quests,
+    r => r.trials[0].hooks.TAB.pendingTasks = -1, r => r.trials[1].work.payments--
+  ]) {
+    const changed = structuredClone(report);
+    mutate(changed);
+    assert.throws(() => review(changed));
+  }
+});
+
+test('The recorded full server baseline requires all three overloaded starts', () => {
+  const file = new URL('../results/capacity_full_stress_i5_12600k.json', import.meta.url);
+  const report = JSON.parse(readFileSync(file,'utf8'));
+  assert.deepEqual(review(report), {'pillow/stress':{sustainedThrough:null,firstMiss:16}});
+  assert.equal(report.circuits,24);
+  assert.equal(report.stack,'full');
+  assert.ok(report.trials.every(t => !t.metrics.pass && t.work.edges === 115200 && t.work.menus === 192));
+  report.trials.pop();
+  assert.throws(() => review(report));
 });
 
 test('The recorded stress baseline replays as three valid overloaded trials', () => {

@@ -2,13 +2,22 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {capacity, limits, plugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
+import {capacity, limits, stackPlugins, summarize, validateCircuits, validateWork, workload} from './metrics.mjs';
 
 // Treat a saved result as untrusted input. Recompute the score from every tick and cross-check the matrix.
 export function review(report) {
   const {mode, servers, builds, profiles, levels, repeats, trials} = report;
   assert.equal(report.schema, 1);
   assert.equal(report.complete, true, 'Incomplete suite');
+  const plugins = stackPlugins(report.stack);
+  if (report.stack === 'full') {
+    assert.ok([0,100].includes(report.settle), 'Invalid pre-login interval');
+    for (const digest of [report.fullPins, report.fullProbe]) assert.match(digest, /^[0-9a-f]{64}$/);
+  } else {
+    assert.ok(report.settle === undefined || report.settle === 0);
+    assert.equal(report.fullPins, undefined);
+    assert.equal(report.fullProbe, undefined);
+  }
   assert.equal(repeats, mode === 'capacity' ? 3 : 1);
   assert.deepEqual(report.limits, limits);
   for (const list of [levels, profiles, servers]) {
@@ -32,10 +41,18 @@ export function review(report) {
       const order = round%2 ? servers : [...servers].reverse();
       for (const profile of profiles) for (const engine of order) {
         const t = trials[index++];
+        assert.equal(t.stack, report.stack, 'Plugin stack changed');
+        assert.equal(t.settle, report.settle, 'Pre-login interval changed');
         assert.equal(t.circuits, profile === 'stress' ? report.circuits : undefined, 'Circuit count changed');
         assert.deepEqual([t.engine,t.profile,t.round,t.players,t.ticks,t.warmup], [engine,profile,round,players,ticks,warmup]);
         assert.deepEqual(Object.keys(t.versions).sort(), [...plugins].sort());
         assert.deepEqual(t.versions, trials[0].versions);
+        if (t.stack === 'full' || t.hooks !== undefined) {
+          assert.deepEqual(Object.keys(t.hooks).sort(), [...plugins].sort());
+          for (const {listeners,pendingTasks} of Object.values(t.hooks)) {
+            assert.ok([listeners,pendingTasks].every(n => Number.isSafeInteger(n) && n >= 0));
+          }
+        }
         validateWork(t,t.work,t.moves,t.traffic);
         if (t.hostCpu !== undefined) {
           const {cores,elapsedMs,idleMs} = t.hostCpu;
@@ -59,6 +76,7 @@ export function review(report) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const data = JSON.parse(readFileSync(process.argv[2], 'utf8'));
   const scores = review(data);
+  console.log('Plugin stack', data.stack ?? 'core', '('+stackPlugins(data.stack).length+' plugins)');
   console.table(data.trials.map(t => ({
     server:t.engine, profile:t.profile, players:t.players, circuits:t.circuits ?? 0, round:t.round, TPS:t.metrics.tps.toFixed(2),
     slowest100:t.metrics.min100tps.toFixed(2), p50:t.metrics.p50ms.toFixed(2),
@@ -71,6 +89,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     threadCpuMsPerTick:(t.work.threadCpuNs/t.ticks/1e6).toFixed(2),
     jvmCpuMsPerTick:(t.work.processCpuNs/t.ticks/1e6).toFixed(2),
     hostIdlePct:(100*t.hostCpu.idleMs/t.hostCpu.cores/t.hostCpu.elapsedMs).toFixed(1)
+  })));
+  if (data.stack === 'full') console.table(data.trials.map(t => ({
+    server:t.engine, profile:t.profile, players:t.players, round:t.round,
+    listeners:Object.values(t.hooks).reduce((n,h) => n+h.listeners,0),
+    pendingTasks:Object.values(t.hooks).reduce((n,h) => n+h.pendingTasks,0),
+    paymentPairs:t.work.payments, xpAwards:t.work.skillXp, questChecks:t.work.questChecks,
+    tabUpdates:t.work.tabUpdates, holograms:t.work.holograms, menus:t.work.menus
   })));
   if (data.mode !== 'capacity') console.log(data.mode + ' only. No capacity estimate.');
   else console.table(scores);

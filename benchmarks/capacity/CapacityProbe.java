@@ -38,6 +38,7 @@ import org.bukkit.entity.Pig;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
@@ -64,6 +65,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     private RegionManager regions;
     private GriefPrevention claims;
     private CoreProtect audit;
+    private ExtraWork extra;
     private int pending, step = -1, startTick, hits, pulses, edits, logs, queries, generated;
     private long last, allocated, edges, threadCpu, processCpu;
     private boolean measuring;
@@ -74,6 +76,9 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
 
     @Override public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
+        int settle = Integer.getInteger("capacity.settle", 0);
+        if (settle > 0) Bukkit.getScheduler().runTaskLater(this,
+                () -> getLogger().info("CAPACITY_LOGIN"), settle);
         Bukkit.getScheduler().runTaskTimer(this, task -> {
             try {
                 if (step < 0) {
@@ -94,15 +99,25 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
         }, 1L, 1L);
     }
 
-    private void setup() {
+    // Only the full stack compiles and loads the additional plugin APIs.
+    interface ExtraWork {
+        void tick(Player[] players, int step, boolean measuring) throws Exception;
+        String counters();
+    }
+
+    private void setup() throws Exception {
         world = Bukkit.getWorld("world");
         check(world != null && world.getSeed() == 114862964781274189L, "wrong world");
         check(memory.isThreadAllocatedMemoryEnabled(), "allocation counter disabled");
         check(memory.isThreadCpuTimeEnabled() && os.getProcessCpuTime() >= 0, "CPU counters disabled");
+        var tasks = Bukkit.getScheduler().getPendingTasks();
+        check(Bukkit.getPluginManager().getPlugins().length == getDescription().getDepend().size() + 1, "extra plugins");
         for (String name : getDescription().getDepend()) {
             var plugin = Bukkit.getPluginManager().getPlugin(name);
             check(plugin != null && plugin.isEnabled(), name);
             getLogger().info("CAPACITY_PLUGIN " + name + " " + plugin.getDescription().getVersion());
+            getLogger().info("CAPACITY_HOOKS " + name + " " + HandlerList.getRegisteredListeners(plugin).size()
+                    + " " + tasks.stream().filter(t -> t.getOwner() == plugin).count());
         }
         claims = (GriefPrevention) Bukkit.getPluginManager().getPlugin("GriefPrevention");
         audit = (CoreProtect) Bukkit.getPluginManager().getPlugin("CoreProtect");
@@ -126,6 +141,10 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             user.transientData().add(Node.builder("capacity.member").build());
         }
         for (int g = 0; g < stations.length; g++) stations[g] = new Station(g);
+        if (Boolean.getBoolean("capacity.full")) {
+            extra = (ExtraWork) Class.forName("dev.pillowmc.capacity.FullWork")
+                    .getDeclaredConstructor(World.class, int.class).newInstance(world, stations.length);
+        }
         getLogger().info("CAPACITY_READY");
     }
 
@@ -288,6 +307,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             if (heavy || (step + i) % 20 == 0) query(p, step + i);
         }
         for (Station station : stations) station.run();
+        if (extra != null) extra.tick(players, step, measuring);
         step++;
         return false;
     }
@@ -314,6 +334,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
                 + " transferred=" + transferred + " queries=" + queries + " edits=" + edits + " logs=" + logs
                 + " generated=" + generated + " bytes=" + bytes
                 + " threadCpuNs=" + threadCpu + " processCpuNs=" + processCpu
-                + " edges=" + edges + " pigs=" + (stations.length * stations[0].pigs.length));
+                + " edges=" + edges + " pigs=" + (stations.length * stations[0].pigs.length)
+                + (extra == null ? "" : extra.counters()));
     }
 }

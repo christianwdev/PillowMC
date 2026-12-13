@@ -2,7 +2,7 @@
 
 [Results for the Ryzen 9 9900X](results/comparison_ryzen_9900x.json) · [Memory use](memory/README.md) · [Player tracking](tracking/README.md) · [Chunk packets](packets/README.md) · [Real plugins](plugins/README.md) · [Hopper ticking](hoppers/README.md) · [PillowMC overview](../README.md) · [Other benchmark suites](docker/README.md)
 
-This comparison measures how quickly a server generates and saves a fresh square of Overworld terrain. It includes generation, lighting and the explicit save. For tick latency with connected clients and seven plugins, see the [mixed and heavy player capacity suite](capacity/README.md).
+This comparison measures how quickly a server generates and saves a fresh square of Overworld terrain. It includes generation, lighting and the explicit save. For tick latency with connected clients and either seven or 41 plugins, see the [player capacity and stress tests](capacity/README.md).
 
 ## Test environment
 
