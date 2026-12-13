@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/BlockCollisions.java b/src/main/java/net/minecraft/world/level/BlockCollisions.java
-index f0d08dd..5d056c5 100644
+index f0d08dd..3b69564 100644
 --- a/src/main/java/net/minecraft/world/level/BlockCollisions.java
 +++ b/src/main/java/net/minecraft/world/level/BlockCollisions.java
-@@ -1,16 +1,26 @@
+@@ -1,18 +1,29 @@
  package net.minecraft.world.level;
  
  import com.google.common.collect.AbstractIterator;
@@ -29,12 +29,19 @@ index f0d08dd..5d056c5 100644
 +import net.minecraft.world.phys.Vec3;
  import net.minecraft.world.phys.shapes.BooleanOp;
  import net.minecraft.world.phys.shapes.CollisionContext;
++import net.minecraft.world.phys.shapes.EntityCollisionContext;
  import net.minecraft.world.phys.shapes.Shapes;
-@@ -21,14 +31,24 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+ import net.minecraft.world.phys.shapes.VoxelShape;
+ import org.jspecify.annotations.Nullable;
+@@ -20,24 +31,58 @@ import org.jspecify.annotations.Nullable;
+ public class BlockCollisions<T> extends AbstractIterator<T> {
  
      private final AABB box;
-     private final CollisionContext context;
+-    private final CollisionContext context;
 -    private final Cursor3D cursor;
++    private @Nullable CollisionContext context;
++    private final @Nullable Entity lazySource;
++    private final boolean canUseStaticShape;
 +    // Walk the Cursor3D order (X, then Y, then Z) without two divisions per block.
 +    private final int minX, minY, minZ, width, height, depth;
 +    private int x = -1, y, z, remaining;
@@ -54,12 +61,35 @@ index f0d08dd..5d056c5 100644
 +    static BlockCollisions<BlockPos> supportingBlocks(CollisionGetter level, Entity source, AABB box) {
 +        return new BlockCollisions<>(level, source, box, false, POSITION_ONLY);
 +    }
++
++    private static boolean isStandardCollisionContext(CollisionContext context) {
++        return context.getClass() == EntityCollisionContext.class
++                || context == CollisionContext.empty()
++                || context == CollisionContext.emptyWithFluidCollisions();
++    }
++
++    private static CollisionContext materializeContext(@Nullable Entity source, boolean alwaysCollideWithFluids) {
++        if (source == null) {
++            return alwaysCollideWithFluids ? CollisionContext.emptyWithFluidCollisions() : CollisionContext.empty();
++        }
++        return alwaysCollideWithFluids ? CollisionContext.of(source, true) : CollisionContext.of(source);
++    }
  
      public BlockCollisions(CollisionGetter collisionGetter, @Nullable Entity source, AABB box, boolean onlySuffocatingBlocks, BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider) {
-         this(collisionGetter, source == null ? CollisionContext.empty() : CollisionContext.of(source), box, onlySuffocatingBlocks, resultProvider);
-@@ -37,7 +57,8 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+-        this(collisionGetter, source == null ? CollisionContext.empty() : CollisionContext.of(source), box, onlySuffocatingBlocks, resultProvider);
++        this(collisionGetter, source == null ? CollisionContext.empty() : null, source, box, onlySuffocatingBlocks, resultProvider);
+     }
+ 
      public BlockCollisions(CollisionGetter collisionGetter, CollisionContext context, AABB box, boolean onlySuffocatingBlocks, BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider) {
++        this(collisionGetter, context, null, box, onlySuffocatingBlocks, resultProvider);
++    }
++
++    private BlockCollisions(CollisionGetter collisionGetter, @Nullable CollisionContext context, @Nullable Entity lazySource, AABB box, boolean onlySuffocatingBlocks, BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider) {
          this.context = context;
++        this.lazySource = lazySource;
++        this.canUseStaticShape = context != null
++                ? isStandardCollisionContext(context)
++                : !(lazySource instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart);
          this.pos = new BlockPos.MutableBlockPos();
 -        this.entityShape = Shapes.create(box);
 +        // PillowMC: lazy entityShape creation (never needed for air, full cubes, or single-box slabs/carpets/paths!)
@@ -67,7 +97,7 @@ index f0d08dd..5d056c5 100644
          this.collisionGetter = collisionGetter;
          this.box = box;
          this.onlySuffocatingBlocks = onlySuffocatingBlocks;
-@@ -49,7 +70,13 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -49,7 +94,13 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
          int i1 = Mth.floor(box.minZ - 1.0E-7D) - 1;
          int j1 = Mth.floor(box.maxZ + 1.0E-7D) + 1;
  
@@ -82,7 +112,7 @@ index f0d08dd..5d056c5 100644
      }
  
      private @Nullable BlockGetter getChunk(int x, int z) {
-@@ -64,17 +91,30 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -64,17 +115,30 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
  
              this.cachedBlockGetter = blockgetter;
              this.cachedBlockGetterPos = i1;
@@ -118,7 +148,7 @@ index f0d08dd..5d056c5 100644
  
                  if (l == 3) {
                      continue;
-@@ -86,10 +126,36 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -86,26 +150,70 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
                      continue;
                  }
  
@@ -143,22 +173,34 @@ index f0d08dd..5d056c5 100644
 +                    this.pos.set(i, j, k);
 +                    blockstate = blockgetter.getBlockState(this.pos);
 +                }
-+
-+                if (blockstate.isAir()) {
-+                    continue;
-+                }
  
 -                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos) || l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
++                if (blockstate.isAir()) {
+                     continue;
+                 }
+ 
+-                VoxelShape voxelshape = this.context.getCollisionShape(blockstate, this.collisionGetter, this.pos);
 +                if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
 +                    continue;
 +                }
 +
 +                this.pos.set(i, j, k);
 +                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos)) {
-                     continue;
-                 }
++                    continue;
++                }
++
++                VoxelShape voxelshape = this.canUseStaticShape ? blockstate.pillowStaticCollisionShape : null;
++                if (voxelshape == null) {
++                    CollisionContext ctx = this.context;
++                    if (ctx == null) {
++                        ctx = materializeContext(this.lazySource, false);
++                        this.context = ctx;
++                    }
++                    voxelshape = ctx.getCollisionShape(blockstate, this.collisionGetter, this.pos);
++                }
  
-@@ -100,12 +166,22 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+                 if (voxelshape == Shapes.block()) {
+                     if (!this.box.intersects((double) i, (double) j, (double) k, (double) i + 1.0D, (double) j + 1.0D, (double) k + 1.0D)) {
                          continue;
                      }
  
@@ -184,7 +226,7 @@ index f0d08dd..5d056c5 100644
                      continue;
                  }
  
-@@ -115,4 +191,661 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -115,4 +223,715 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
              return (T) this.endOfData();
          }
      }
@@ -227,6 +269,23 @@ index f0d08dd..5d056c5 100644
 +    /**
 +     * PillowMC: Zero-VoxelShape.move() boolean test for CollisionGetter.noBlockCollision & collidesWithSuffocatingBlock.
 +     */
++    static boolean hasBlockCollision(CollisionGetter level, @Nullable Entity source, boolean alwaysCollideWithFluids, AABB box, boolean onlySuffocatingBlocks) {
++        SweepScratch scratch = SWEEP_SCRATCH.get();
++        boolean pooled = !scratch.inUse;
++        if (pooled) {
++            scratch.inUse = true;
++        } else {
++            scratch = new SweepScratch();
++        }
++        try {
++            return scanHasBlockCollision(level, null, source, alwaysCollideWithFluids, box, onlySuffocatingBlocks, scratch.pos);
++        } finally {
++            if (pooled) {
++                scratch.inUse = false;
++            }
++        }
++    }
++
 +    static boolean hasBlockCollision(CollisionGetter level, CollisionContext context, AABB box, boolean onlySuffocatingBlocks) {
 +        SweepScratch scratch = SWEEP_SCRATCH.get();
 +        boolean pooled = !scratch.inUse;
@@ -236,7 +295,7 @@ index f0d08dd..5d056c5 100644
 +            scratch = new SweepScratch();
 +        }
 +        try {
-+            return scanHasBlockCollision(level, context, box, onlySuffocatingBlocks, scratch.pos);
++            return scanHasBlockCollision(level, context, null, false, box, onlySuffocatingBlocks, scratch.pos);
 +        } finally {
 +            if (pooled) {
 +                scratch.inUse = false;
@@ -244,7 +303,10 @@ index f0d08dd..5d056c5 100644
 +        }
 +    }
 +
-+    private static boolean scanHasBlockCollision(CollisionGetter level, CollisionContext context, AABB box, boolean onlySuffocatingBlocks, BlockPos.MutableBlockPos pos) {
++    private static boolean scanHasBlockCollision(CollisionGetter level, @Nullable CollisionContext context, @Nullable Entity source, boolean alwaysCollideWithFluids, AABB box, boolean onlySuffocatingBlocks, BlockPos.MutableBlockPos pos) {
++        final boolean canUseStatic = context != null
++                ? isStandardCollisionContext(context)
++                : (alwaysCollideWithFluids || !(source instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart));
 +        final int minX = Mth.floor(box.minX - 1.0E-7D) - 1;
 +        final int maxX = Mth.floor(box.maxX + 1.0E-7D) + 1;
 +        final int minY = Mth.floor(box.minY - 1.0E-7D) - 1;
@@ -279,6 +341,7 @@ index f0d08dd..5d056c5 100644
 +                        cachedSecIdx = Integer.MIN_VALUE;
 +                    }
 +                    if (cachedGetter == null) {
++                        i = Math.min(maxX, (cx << 4) | 15);
 +                        continue;
 +                    }
 +                    final BlockState blockstate;
@@ -290,6 +353,7 @@ index f0d08dd..5d056c5 100644
 +                            cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
 +                        }
 +                        if (cachedSec == null || cachedSec.hasOnlyAir()) {
++                            i = Math.min(maxX, (cx << 4) | 15);
 +                            continue;
 +                        }
 +                        blockstate = cachedSec.getBlockState(i & 15, j & 15, k & 15);
@@ -303,11 +367,20 @@ index f0d08dd..5d056c5 100644
 +                    if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
 +                        continue;
 +                    }
-+                    pos.set(i, j, k);
-+                    if (onlySuffocatingBlocks && !blockstate.isSuffocating(cachedGetter, pos)) {
-+                        continue;
++                    if (onlySuffocatingBlocks) {
++                        pos.set(i, j, k);
++                        if (!blockstate.isSuffocating(cachedGetter, pos)) {
++                            continue;
++                        }
 +                    }
-+                    VoxelShape voxelshape = context.getCollisionShape(blockstate, level, pos);
++                    VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
++                    if (voxelshape == null) {
++                        if (context == null) {
++                            context = materializeContext(source, alwaysCollideWithFluids);
++                        }
++                        pos.set(i, j, k);
++                        voxelshape = context.getCollisionShape(blockstate, level, pos);
++                    }
 +                    if (voxelshape == Shapes.block()) {
 +                        if (box.intersects((double) i, (double) j, (double) k, (double) i + 1.0D, (double) j + 1.0D, (double) k + 1.0D)) {
 +                            return true;
@@ -321,6 +394,7 @@ index f0d08dd..5d056c5 100644
 +                    if (hit > 0) {
 +                        return true;
 +                    }
++                    pos.set(i, j, k);
 +                    VoxelShape moved = voxelshape.move((Vec3i) pos);
 +                    if (entityShape == null) {
 +                        entityShape = Shapes.create(box);
@@ -362,7 +436,8 @@ index f0d08dd..5d056c5 100644
 +            CollisionGetter level, Entity source,
 +            double bMinX, double bMinY, double bMinZ, double bMaxX, double bMaxY, double bMaxZ,
 +            @Nullable Optional<BlockPos> previous, BlockPos.MutableBlockPos pos) {
-+        final CollisionContext context = CollisionContext.of(source);
++        final boolean canUseStatic = !(source instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart);
++        CollisionContext context = null;
 +        final Vec3 srcPos = source.position();
 +        final double px = srcPos.x, py = srcPos.y, pz = srcPos.z;
 +
@@ -404,6 +479,7 @@ index f0d08dd..5d056c5 100644
 +                        cachedSecIdx = Integer.MIN_VALUE;
 +                    }
 +                    if (cachedGetter == null) {
++                        i = Math.min(maxX, (cx << 4) | 15);
 +                        continue;
 +                    }
 +                    final BlockState blockstate;
@@ -415,6 +491,7 @@ index f0d08dd..5d056c5 100644
 +                            cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
 +                        }
 +                        if (cachedSec == null || cachedSec.hasOnlyAir()) {
++                            i = Math.min(maxX, (cx << 4) | 15);
 +                            continue;
 +                        }
 +                        blockstate = cachedSec.getBlockState(i & 15, j & 15, k & 15);
@@ -428,8 +505,14 @@ index f0d08dd..5d056c5 100644
 +                    if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
 +                        continue;
 +                    }
-+                    pos.set(i, j, k);
-+                    VoxelShape voxelshape = context.getCollisionShape(blockstate, level, pos);
++                    VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
++                    if (voxelshape == null) {
++                        if (context == null) {
++                            context = CollisionContext.of(source);
++                        }
++                        pos.set(i, j, k);
++                        voxelshape = context.getCollisionShape(blockstate, level, pos);
++                    }
 +                    if (voxelshape == Shapes.block()) {
 +                        if (!(bMinX < (double) (i + 1) && bMaxX > (double) i
 +                                && bMinY < (double) (j + 1) && bMaxY > (double) j
@@ -442,6 +525,7 @@ index f0d08dd..5d056c5 100644
 +                            continue;
 +                        }
 +                        if (hit == 0) {
++                            pos.set(i, j, k);
 +                            VoxelShape moved = voxelshape.move((Vec3i) pos);
 +                            if (entityShape == null) {
 +                                entityShape = Shapes.create(new AABB(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ));
@@ -492,7 +576,7 @@ index f0d08dd..5d056c5 100644
 +     * PillowMC: Zero-VoxelShape.move() / zero-ImmutableList swept-box resolver for Entity.collideBoundingBox.
 +     */
 +    public static Vec3 collideBoundingBox(
-+            CollisionGetter level, @Nullable Entity source, CollisionContext context,
++            CollisionGetter level, @Nullable Entity source, @Nullable CollisionContext context,
 +            Vec3 movement, AABB boundingBox, List<VoxelShape> entityColliders, boolean checkWorldBorder) {
 +        if (movement.x == 0.0D && movement.y == 0.0D && movement.z == 0.0D) {
 +            return movement;
@@ -534,7 +618,7 @@ index f0d08dd..5d056c5 100644
 +            scratch = new SweepScratch();
 +        }
 +        try {
-+            collectSweptColliders(level, source, CollisionContext.of(source),
++            collectSweptColliders(level, source, null,
 +                    sweptBox.minX, sweptBox.minY, sweptBox.minZ, sweptBox.maxX, sweptBox.maxY, sweptBox.maxZ,
 +                    sweptBox, true, scratch);
 +            float skipHeight = (float) baseCollision.y;
@@ -594,9 +678,12 @@ index f0d08dd..5d056c5 100644
 +    }
 +
 +    private static void collectSweptColliders(
-+            CollisionGetter level, @Nullable Entity source, CollisionContext context,
++            CollisionGetter level, @Nullable Entity source, @Nullable CollisionContext context,
 +            double sMinX, double sMinY, double sMinZ, double sMaxX, double sMaxY, double sMaxZ,
 +            @Nullable AABB sweptBox, boolean checkWorldBorder, SweepScratch scratch) {
++        final boolean canUseStatic = context != null
++                ? isStandardCollisionContext(context)
++                : !(source instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart);
 +        if (checkWorldBorder && source != null) {
 +            WorldBorder border = level.getWorldBorder();
 +            // Fast primitive check: skip AABB construction when entity is far from the world border.
@@ -649,6 +736,7 @@ index f0d08dd..5d056c5 100644
 +                        cachedSecIdx = Integer.MIN_VALUE;
 +                    }
 +                    if (cachedGetter == null) {
++                        i = Math.min(maxX, (cx << 4) | 15);
 +                        continue;
 +                    }
 +                    final BlockState blockstate;
@@ -660,6 +748,7 @@ index f0d08dd..5d056c5 100644
 +                            cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
 +                        }
 +                        if (cachedSec == null || cachedSec.hasOnlyAir()) {
++                            i = Math.min(maxX, (cx << 4) | 15);
 +                            continue;
 +                        }
 +                        blockstate = cachedSec.getBlockState(i & 15, j & 15, k & 15);
@@ -673,8 +762,14 @@ index f0d08dd..5d056c5 100644
 +                    if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
 +                        continue;
 +                    }
-+                    pos.set(i, j, k);
-+                    VoxelShape voxelshape = context.getCollisionShape(blockstate, level, pos);
++                    VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
++                    if (voxelshape == null) {
++                        if (context == null) {
++                            context = materializeContext(source, false);
++                        }
++                        pos.set(i, j, k);
++                        voxelshape = context.getCollisionShape(blockstate, level, pos);
++                    }
 +                    if (voxelshape == Shapes.block()) {
 +                        if (sMinX < (double) (i + 1) && sMaxX > (double) i
 +                                && sMinY < (double) (j + 1) && sMaxY > (double) j
@@ -703,6 +798,7 @@ index f0d08dd..5d056c5 100644
 +                        scratch.boxDoubles = off + 6;
 +                        continue;
 +                    }
++                    pos.set(i, j, k);
 +                    VoxelShape moved = voxelshape.move((Vec3i) pos);
 +                    if (entityShape == null) {
 +                        if (sweptBox == null) {

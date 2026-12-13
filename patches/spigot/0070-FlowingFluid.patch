@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/material/FlowingFluid.java b/src/main/java/net/minecraft/world/level/material/FlowingFluid.java
-index acdd15f5a..1fa441ecc 100644
+index acdd15f5a..8d8dca2a7 100644
 --- a/src/main/java/net/minecraft/world/level/material/FlowingFluid.java
 +++ b/src/main/java/net/minecraft/world/level/material/FlowingFluid.java
 @@ -1,7 +1,7 @@
@@ -31,13 +31,13 @@ index acdd15f5a..1fa441ecc 100644
  
  // CraftBukkit start
  import org.bukkit.block.BlockFace;
-@@ -45,15 +48,19 @@ public abstract class FlowingFluid extends Fluid {
+@@ -45,15 +48,132 @@ public abstract class FlowingFluid extends Fluid {
      public static final BooleanProperty FALLING = BlockStateProperties.FALLING;
      public static final IntegerProperty LEVEL = BlockStateProperties.LEVEL_FLOWING;
      private static final int CACHE_SIZE = 200;
 -    private static final ThreadLocal<Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey>> OCCLUSION_CACHE = ThreadLocal.withInitial(() -> {
 -        Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey> object2bytelinkedopenhashmap = new Object2ByteLinkedOpenHashMap<FlowingFluid.BlockStatePairKey>(200) {
-+    private static final Direction[] HORIZONTAL_DIRECTIONS = new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST};
++    private static final Direction[] HORIZONTAL_DIRECTIONS = new Direction[]{Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
 +    private static final IdleScratch<Long2ByteLinkedOpenHashMap> OCCLUSION_CACHE = new IdleScratch<>(() -> {
 +        Long2ByteLinkedOpenHashMap map = new Long2ByteLinkedOpenHashMap(200) {
 +            @Override
@@ -53,10 +53,123 @@ index acdd15f5a..1fa441ecc 100644
 +    private FluidState @Nullable [] cachedFlowingStates;
 +    private @Nullable FluidState cachedSourceStill;
 +    private @Nullable FluidState cachedSourceFalling;
++
++    // PillowMC: verify subclasses do not override getFlow before taking the zero-alloc computeFlow fast path
++    private static final ClassValue<Boolean> OVERRIDES_GET_FLOW = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != FlowingFluid.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("getFlow", BlockGetter.class, BlockPos.class, FluidState.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    public static boolean overridesGetFlow(FlowingFluid fluid) {
++        return OVERRIDES_GET_FLOW.get(fluid.getClass());
++    }
++
++    /**
++     * PillowMC: Zero-allocation equivalent of getFlow(BlockGetter, BlockPos, FluidState).
++     * Writes normalized (x, y, z) into outFlow[0..2] with exact Vec3.normalize() IEEE-754 parity.
++     */
++    public void computeFlow(BlockGetter level, int bx, int by, int bz, FluidState fluidState, BlockPos.MutableBlockPos scratchPos, double[] outFlow) {
++        double d0 = 0.0D;
++        double d1 = 0.0D;
++        float ownHeight = fluidState.getOwnHeight();
++
++        for (Direction direction : HORIZONTAL_DIRECTIONS) {
++            int nx = bx + direction.getStepX();
++            int nz = bz + direction.getStepZ();
++            scratchPos.set(nx, by, nz);
++            BlockState blockstate1 = level.getBlockState(scratchPos);
++            FluidState fluidstate1 = blockstate1.getFluidState();
++
++            if (this.affectsFlow(fluidstate1)) {
++                float f = fluidstate1.getOwnHeight();
++                float f1 = 0.0F;
++
++                if (f == 0.0F) {
++                    if (!blockstate1.is(BlockTags.BLOCKS_FLUID_FLOW)) {
++                        scratchPos.set(nx, by - 1, nz);
++                        FluidState fluidstate2 = level.getFluidState(scratchPos);
++
++                        if (this.affectsFlow(fluidstate2)) {
++                            f = fluidstate2.getOwnHeight();
++                            if (f > 0.0F) {
++                                f1 = ownHeight - (f - 0.8888889F);
++                            }
++                        }
++                    }
++                } else if (f > 0.0F) {
++                    f1 = ownHeight - f;
++                }
++
++                if (f1 != 0.0F) {
++                    d0 += (double) ((float) direction.getStepX() * f1);
++                    d1 += (double) ((float) direction.getStepZ() * f1);
++                }
++            }
++        }
++
++        double fx = d0;
++        double fy = 0.0D;
++        double fz = d1;
++
++        if ((Boolean) fluidState.getValue(FlowingFluid.FALLING)) {
++            for (Direction direction1 : HORIZONTAL_DIRECTIONS) {
++                int nx = bx + direction1.getStepX();
++                int nz = bz + direction1.getStepZ();
++                scratchPos.set(nx, by, nz);
++                if (this.isSolidFace(level, scratchPos, direction1)) {
++                    double len = Math.sqrt(fx * fx + fz * fz);
++                    if (len < (double) 1.0E-5F) {
++                        fx = 0.0D;
++                        fz = 0.0D;
++                    } else {
++                        fx /= len;
++                        fz /= len;
++                    }
++                    fy = -6.0D;
++                    break;
++                }
++                scratchPos.set(nx, by + 1, nz);
++                if (this.isSolidFace(level, scratchPos, direction1)) {
++                    double len = Math.sqrt(fx * fx + fz * fz);
++                    if (len < (double) 1.0E-5F) {
++                        fx = 0.0D;
++                        fz = 0.0D;
++                    } else {
++                        fx /= len;
++                        fz /= len;
++                    }
++                    fy = -6.0D;
++                    break;
++                }
++            }
++        }
++
++        double len = Math.sqrt(fx * fx + fy * fy + fz * fz);
++        if (len < (double) 1.0E-5F) {
++            outFlow[0] = 0.0D;
++            outFlow[1] = 0.0D;
++            outFlow[2] = 0.0D;
++        } else {
++            outFlow[0] = fx / len;
++            outFlow[1] = fy / len;
++            outFlow[2] = fz / len;
++        }
++    }
  
      public FlowingFluid() {}
  
-@@ -68,18 +75,19 @@ public abstract class FlowingFluid extends Fluid {
+@@ -68,18 +188,19 @@ public abstract class FlowingFluid extends Fluid {
          double d1 = 0.0D;
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
  
@@ -81,7 +194,7 @@ index acdd15f5a..1fa441ecc 100644
  
                          if (this.affectsFlow(fluidstate2)) {
                              f = fluidstate2.getOwnHeight();
-@@ -102,9 +110,14 @@ public abstract class FlowingFluid extends Fluid {
+@@ -102,9 +223,14 @@ public abstract class FlowingFluid extends Fluid {
          Vec3 vec3 = new Vec3(d0, 0.0D, d1);
  
          if ((Boolean) fluidState.getValue(FlowingFluid.FALLING)) {
@@ -98,7 +211,7 @@ index acdd15f5a..1fa441ecc 100644
                      vec3 = vec3.normalize().add(0.0D, -6.0D, 0.0D);
                      break;
                  }
-@@ -120,7 +133,7 @@ public abstract class FlowingFluid extends Fluid {
+@@ -120,7 +246,7 @@ public abstract class FlowingFluid extends Fluid {
  
      protected boolean isSolidFace(BlockGetter level, BlockPos pos, Direction direction) {
          BlockState blockstate = level.getBlockState(pos);
@@ -107,7 +220,7 @@ index acdd15f5a..1fa441ecc 100644
  
          return fluidstate.getType().isSame(this) ? false : (direction == Direction.UP ? true : (blockstate.getBlock() instanceof IceBlock ? false : blockstate.isFaceSturdy(level, pos, direction)));
      }
-@@ -250,35 +263,33 @@ public abstract class FlowingFluid extends Fluid {
+@@ -250,35 +376,33 @@ public abstract class FlowingFluid extends Fluid {
                  } else if (voxelshape1 == Shapes.empty() && voxelshape == Shapes.empty()) {
                      return true;
                  } else {
@@ -154,7 +267,7 @@ index acdd15f5a..1fa441ecc 100644
                      }
  
                      return flag;
-@@ -292,13 +303,40 @@ public abstract class FlowingFluid extends Fluid {
+@@ -292,13 +416,40 @@ public abstract class FlowingFluid extends Fluid {
      public abstract Fluid getFlowing();
  
      public FluidState getFlowing(int amount, boolean falling) {
@@ -196,7 +309,7 @@ index acdd15f5a..1fa441ecc 100644
      }
  
      protected abstract boolean canConvertToSource(ServerLevel level);
-@@ -321,24 +359,32 @@ public abstract class FlowingFluid extends Fluid {
+@@ -321,24 +472,32 @@ public abstract class FlowingFluid extends Fluid {
      protected abstract void beforeDestroyingBlock(LevelAccessor level, BlockPos pos, BlockState state);
  
      protected int getSlopeDistance(LevelReader level, BlockPos pos, int pass, Direction from, BlockState state, FlowingFluid.SpreadContext context) {
@@ -233,7 +346,7 @@ index acdd15f5a..1fa441ecc 100644
                          }
                      }
                  }
-@@ -385,8 +431,9 @@ public abstract class FlowingFluid extends Fluid {
+@@ -385,8 +544,9 @@ public abstract class FlowingFluid extends Fluid {
          int i = 1000;
          Map<Direction, FluidState> map = Maps.newEnumMap(Direction.class);
          FlowingFluid.SpreadContext flowingfluid_spreadcontext = null;
@@ -244,7 +357,7 @@ index acdd15f5a..1fa441ecc 100644
              BlockPos blockpos1 = pos.relative(direction);
              BlockState blockstate1 = level.getBlockState(blockpos1);
              FluidState fluidstate = blockstate1.getFluidState();
-@@ -403,8 +450,11 @@ public abstract class FlowingFluid extends Fluid {
+@@ -403,8 +563,11 @@ public abstract class FlowingFluid extends Fluid {
  
                      if (flowingfluid_spreadcontext.isHole(blockpos1)) {
                          j = 0;
@@ -257,7 +370,7 @@ index acdd15f5a..1fa441ecc 100644
                      }
  
                      if (j < i) {
-@@ -454,7 +504,7 @@ public abstract class FlowingFluid extends Fluid {
+@@ -454,7 +617,7 @@ public abstract class FlowingFluid extends Fluid {
      @Override
      public void tick(ServerLevel level, BlockPos pos, BlockState blockState, FluidState fluidState) {
          if (!fluidState.isSource()) {
@@ -266,7 +379,7 @@ index acdd15f5a..1fa441ecc 100644
              int i = this.getSpreadDelay(level, pos, fluidState, fluidstate1);
  
              if (fluidstate1.isEmpty()) {
-@@ -541,43 +591,114 @@ public abstract class FlowingFluid extends Fluid {
+@@ -541,43 +704,114 @@ public abstract class FlowingFluid extends Fluid {
  
      protected class SpreadContext {
  

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-index a538227a2..7ea2543a5 100644
+index a538227a2..bb3291396 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 @@ -104,6 +104,22 @@ public abstract class BlockBehaviour implements FeatureElement {
@@ -67,24 +67,104 @@ index a538227a2..7ea2543a5 100644
          private final boolean useShapeForLightOcclusion;
          private final boolean isAir;
          private final boolean ignitedByLava;
-@@ -839,9 +852,15 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -839,9 +852,95 @@ public abstract class BlockBehaviour implements FeatureElement {
          private boolean isRandomlyTicking;
          private boolean solidRender;
          private VoxelShape occlusionShape;
 -        private VoxelShape[] occlusionShapesByFace;
          private boolean propagatesSkylightDown;
          private int lightDampening;
-+        // PillowMC: packed tag-independent immutable state flags (bit 0: hasBlockEntity, 1: hasAnalogOutputSignal, 2: emissiveRendering, 3: defaultRedstoneConductor, 7: initialized)
++        // PillowMC: packed tag-independent immutable state flags (bit 0: hasBlockEntity, 1: hasAnalogOutputSignal, 2: emissiveRendering, 3: defaultRedstoneConductor, 4: hasEntityInside, 5: hasStepOn, 7: initialized)
 +        private byte pillowFlags;
++        // PillowMC: precomputed context-independent collision shape for O(1) zero-context BlockCollisions fast path (null for dynamic/context-dependent/custom blocks)
++        public @Nullable VoxelShape pillowStaticCollisionShape;
 +        private static final int PFLAG_HAS_BLOCK_ENTITY = 1;
 +        private static final int PFLAG_HAS_ANALOG_OUTPUT = 1 << 1;
 +        private static final int PFLAG_EMISSIVE_RENDERING = 1 << 2;
 +        private static final int PFLAG_DEFAULT_REDSTONE_CONDUCTOR = 1 << 3;
++        private static final int PFLAG_HAS_ENTITY_INSIDE = 1 << 4;
++        private static final int PFLAG_HAS_STEP_ON = 1 << 5;
 +        private static final int PFLAG_INIT = 1 << 7;
++
++        private static final ClassValue<Boolean> PILLOW_OVERRIDES_ENTITY_INSIDE = new ClassValue<>() {
++            @Override
++            protected Boolean computeValue(Class<?> type) {
++                for (Class<?> c = type; c != null && c != BlockBehaviour.class; c = c.getSuperclass()) {
++                    try {
++                        c.getDeclaredMethod("entityInside", BlockState.class, Level.class, BlockPos.class, Entity.class, InsideBlockEffectApplier.class, boolean.class);
++                        return Boolean.TRUE;
++                    } catch (NoSuchMethodException ignored) {
++                    } catch (LinkageError | SecurityException ignored) {
++                        return Boolean.TRUE;
++                    }
++                    try {
++                        c.getDeclaredMethod("getEntityInsideCollisionShape", BlockState.class, BlockGetter.class, BlockPos.class, Entity.class);
++                        return Boolean.TRUE;
++                    } catch (NoSuchMethodException ignored) {
++                    } catch (LinkageError | SecurityException ignored) {
++                        return Boolean.TRUE;
++                    }
++                }
++                return Boolean.FALSE;
++            }
++        };
++
++        private static final ClassValue<Boolean> PILLOW_OVERRIDES_STEP_ON = new ClassValue<>() {
++            @Override
++            protected Boolean computeValue(Class<?> type) {
++                for (Class<?> c = type; c != null && c != Block.class && c != BlockBehaviour.class; c = c.getSuperclass()) {
++                    try {
++                        c.getDeclaredMethod("stepOn", Level.class, BlockPos.class, BlockState.class, Entity.class);
++                        return Boolean.TRUE;
++                    } catch (NoSuchMethodException ignored) {
++                    } catch (LinkageError | SecurityException ignored) {
++                        return Boolean.TRUE;
++                    }
++                }
++                return Boolean.FALSE;
++            }
++        };
++
++        private static final java.util.Set<Class<?>> PILLOW_PURE_COLLISION_SHAPE_CLASSES = java.util.Set.of(
++                net.minecraft.world.level.block.CrossCollisionBlock.class,
++                net.minecraft.world.level.block.WallBlock.class,
++                net.minecraft.world.level.block.FenceGateBlock.class,
++                net.minecraft.world.level.block.SnowLayerBlock.class,
++                net.minecraft.world.level.block.SoulSandBlock.class,
++                net.minecraft.world.level.block.HoneyBlock.class,
++                net.minecraft.world.level.block.MudBlock.class,
++                net.minecraft.world.level.block.CactusBlock.class,
++                net.minecraft.world.level.block.BigDripleafBlock.class,
++                net.minecraft.world.level.block.ComposterBlock.class,
++                net.minecraft.world.level.block.LecternBlock.class,
++                net.minecraft.world.level.block.GrindstoneBlock.class,
++                net.minecraft.world.level.block.BellBlock.class,
++                net.minecraft.world.level.block.SculkShriekerBlock.class,
++                net.minecraft.world.level.block.SkullBlock.class,
++                net.minecraft.world.level.block.WallHangingSignBlock.class,
++                net.minecraft.world.level.block.MossyCarpetBlock.class,
++                net.minecraft.world.level.block.PitcherCropBlock.class
++        );
++
++        private static final ClassValue<Boolean> PILLOW_HAS_STATIC_COLLISION_SHAPE = new ClassValue<>() {
++            @Override
++            protected Boolean computeValue(Class<?> type) {
++                for (Class<?> c = type; c != null && c != BlockBehaviour.class; c = c.getSuperclass()) {
++                    try {
++                        c.getDeclaredMethod("getCollisionShape", BlockState.class, BlockGetter.class, BlockPos.class, CollisionContext.class);
++                        return PILLOW_PURE_COLLISION_SHAPE_CLASSES.contains(c);
++                    } catch (NoSuchMethodException ignored) {
++                    } catch (LinkageError | SecurityException ignored) {
++                        return Boolean.FALSE;
++                    }
++                }
++                return Boolean.TRUE;
++            }
++        };
  
          protected BlockStateBase(Block owner, Property<?>[] propertyKeys, Comparable<?>[] propertyValues) {
              super(owner, propertyKeys, propertyValues);
-@@ -899,20 +918,16 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -899,20 +998,32 @@ public abstract class BlockBehaviour implements FeatureElement {
              this.legacySolid = this.calculateSolid();
              this.occlusionShape = this.canOcclude ? ((Block) this.owner).getOcclusionShape(this.asState()) : Shapes.empty();
              this.solidRender = Block.isShapeFullBlock(this.occlusionShape);
@@ -109,11 +189,27 @@ index a538227a2..7ea2543a5 100644
 +            if (blk.hasAnalogOutputSignal(self)) pf |= PFLAG_HAS_ANALOG_OUTPUT;
 +            if (this.emissiveRendering.test(self)) pf |= PFLAG_EMISSIVE_RENDERING;
 +            if (this.isRedstoneConductor == BlockBehaviour.Properties.DEFAULT_REDSTONE_CONDUCTOR) pf |= PFLAG_DEFAULT_REDSTONE_CONDUCTOR;
++            Class<?> blkClass = blk.getClass();
++            if (PILLOW_OVERRIDES_ENTITY_INSIDE.get(blkClass)) pf |= PFLAG_HAS_ENTITY_INSIDE;
++            if (PILLOW_OVERRIDES_STEP_ON.get(blkClass)) pf |= PFLAG_HAS_STEP_ON;
++            this.pillowStaticCollisionShape = (this.cache != null && PILLOW_HAS_STATIC_COLLISION_SHAPE.get(blkClass))
++                    ? this.cache.collisionShape
++                    : null;
 +            this.pillowFlags = (byte) pf;
++        }
++
++        public boolean pillowHasEntityInside() {
++            int pf = this.pillowFlags;
++            return (pf & PFLAG_INIT) != 0 ? (pf & PFLAG_HAS_ENTITY_INSIDE) != 0 : true;
++        }
++
++        public boolean pillowHasStepOn() {
++            int pf = this.pillowFlags;
++            return (pf & PFLAG_INIT) != 0 ? (pf & PFLAG_HAS_STEP_ON) != 0 : true;
          }
  
          public Block getBlock() {
-@@ -943,7 +958,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -943,7 +1054,9 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public VoxelShape getFaceOcclusionShape(Direction direction) {
@@ -124,7 +220,7 @@ index a538227a2..7ea2543a5 100644
          }
  
          public VoxelShape getOcclusionShape() {
-@@ -993,7 +1010,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -993,7 +1106,8 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean emissiveRendering() {
@@ -134,7 +230,7 @@ index a538227a2..7ea2543a5 100644
          }
  
          public float getShadeBrightness(BlockGetter level, BlockPos pos) {
-@@ -1001,6 +1019,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1001,6 +1115,9 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean isRedstoneConductor(BlockGetter level, BlockPos pos) {
@@ -144,7 +240,7 @@ index a538227a2..7ea2543a5 100644
              return this.isRedstoneConductor.test(this.asState(), level, pos);
          }
  
-@@ -1021,7 +1042,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1021,7 +1138,8 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean hasAnalogOutputSignal() {
@@ -154,7 +250,7 @@ index a538227a2..7ea2543a5 100644
          }
  
          public int getAnalogOutputSignal(Level level, BlockPos pos, Direction direction) {
-@@ -1239,7 +1261,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1239,7 +1357,8 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean hasBlockEntity() {
@@ -164,7 +260,7 @@ index a538227a2..7ea2543a5 100644
          }
  
          public boolean shouldChangedStateKeepBlockEntity(BlockState oldState) {
-@@ -1320,7 +1343,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1320,7 +1439,7 @@ public abstract class BlockBehaviour implements FeatureElement {
              private static final int SUPPORT_TYPE_COUNT = SupportType.values().length;
              public final VoxelShape collisionShape;
              public final boolean largeCollisionShape;
@@ -173,7 +269,7 @@ index a538227a2..7ea2543a5 100644
              public final boolean isCollisionShapeFullBlock;
  
              private Cache(BlockState state) {
-@@ -1333,20 +1356,21 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1333,20 +1452,21 @@ public abstract class BlockBehaviour implements FeatureElement {
                      this.largeCollisionShape = Arrays.stream(Direction.Axis.values()).anyMatch((direction_axis) -> {
                          return this.collisionShape.min(direction_axis) < 0.0D || this.collisionShape.max(direction_axis) > 1.0D;
                      });

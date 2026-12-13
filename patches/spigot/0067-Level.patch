@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
-index 5ef5c8c98..4eba658bf 100644
+index 5ef5c8c98..8b451b38a 100644
 --- a/src/main/java/net/minecraft/world/level/Level.java
 +++ b/src/main/java/net/minecraft/world/level/Level.java
 @@ -3,6 +3,7 @@ package net.minecraft.world.level;
@@ -86,7 +86,7 @@ index 5ef5c8c98..4eba658bf 100644
      }
  
      @Override
-@@ -833,8 +853,163 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -833,8 +853,214 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          return mutableboolean.isTrue();
      }
  
@@ -177,13 +177,59 @@ index 5ef5c8c98..4eba658bf 100644
 +        }
 +    }
 +
++    private static final ClassValue<Boolean> PILLOW_OVERRIDES_GET_ENTITY_COLLISIONS = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Level.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("getEntityCollisions", Entity.class, AABB.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    // PillowMC: zero-AABB expanded entity collision query for Entity.collide(Vec3)
++    public List<VoxelShape> getEntityCollisions(@Nullable Entity source, AABB baseBox, Vec3 movement) {
++        if (PILLOW_OVERRIDES_GET_ENTITY_COLLISIONS.get(this.getClass())) {
++            return this.getEntityCollisions(source, baseBox.expandTowards(movement));
++        }
++        double minX = movement.x < 0.0D ? baseBox.minX + movement.x : baseBox.minX;
++        double minY = movement.y < 0.0D ? baseBox.minY + movement.y : baseBox.minY;
++        double minZ = movement.z < 0.0D ? baseBox.minZ + movement.z : baseBox.minZ;
++        double maxX = movement.x > 0.0D ? baseBox.maxX + movement.x : baseBox.maxX;
++        double maxY = movement.y > 0.0D ? baseBox.maxY + movement.y : baseBox.maxY;
++        double maxZ = movement.z > 0.0D ? baseBox.maxZ + movement.z : baseBox.maxZ;
++        return this.getEntityCollisionsBounds(source, minX, minY, minZ, maxX, maxY, maxZ);
++    }
++
 +    @Override
 +    public List<VoxelShape> getEntityCollisions(@Nullable Entity source, AABB testArea) {
-+        if (testArea.getSize() < 1.0E-7D) {
++        return this.getEntityCollisionsBounds(source, testArea.minX, testArea.minY, testArea.minZ, testArea.maxX, testArea.maxY, testArea.maxZ);
++    }
++
++    private List<VoxelShape> getEntityCollisionsBounds(@Nullable Entity source, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
++        // Exact match to AABB.getSize() < 1.0E-7D
++        if ((((maxX - minX) + (maxY - minY) + (maxZ - minZ)) / 3.0D) < 1.0E-7D) {
 +            return List.of();
 +        }
 +        Profiler.get().incrementCounter("getEntities");
-+        AABB inflated = testArea.inflate(1.0E-7D);
++        boolean onlyHardCollidable = source == null || !Entity.overridesCanCollideWith(source);
++        LevelEntityGetter<Entity> entityGetter = this.getEntities();
++        Collection<EnderDragonPart> parts = this.dragonParts();
++        if (onlyHardCollidable && !entityGetter.hasAnyHardCollidable() && parts.isEmpty()) {
++            return List.of();
++        }
++        double iMinX = minX - 1.0E-7D;
++        double iMinY = minY - 1.0E-7D;
++        double iMinZ = minZ - 1.0E-7D;
++        double iMaxX = maxX + 1.0E-7D;
++        double iMaxY = maxY + 1.0E-7D;
++        double iMaxZ = maxZ + 1.0E-7D;
 +        EntityCollisionCollector collector = (Thread.currentThread() == this.thread && !this.entityCollisionCollector.inUse)
 +                ? this.entityCollisionCollector
 +                : new EntityCollisionCollector();
@@ -191,11 +237,16 @@ index 5ef5c8c98..4eba658bf 100644
 +        collector.source = source;
 +        collector.shapes = null;
 +        try {
-+            this.getEntities().get(inflated, collector);
-+            Collection<EnderDragonPart> parts = this.dragonParts();
++            if (onlyHardCollidable) {
++                if (entityGetter.hasAnyHardCollidable()) {
++                    entityGetter.getHardCollidable(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ, collector);
++                }
++            } else {
++                entityGetter.get(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ, collector);
++            }
 +            if (!parts.isEmpty()) {
 +                for (EnderDragonPart part : parts) {
-+                    if (part != source && part.parentMob != source && inflated.intersects(part.getBoundingBox())) {
++                    if (part != source && part.parentMob != source && part.getBoundingBox().intersects(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ)) {
 +                        collector.accept(part);
 +                    }
 +                }
@@ -251,7 +302,7 @@ index 5ef5c8c98..4eba658bf 100644
      }
  
      public abstract @Nullable Entity getEntity(int id);
-@@ -888,6 +1063,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -888,6 +1114,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          this.getBlockState(pos).triggerEvent(this, pos, b0, b1);
      }
  
@@ -271,7 +322,7 @@ index 5ef5c8c98..4eba658bf 100644
      @Override
      public LevelData getLevelData() {
          return this.levelData;
-@@ -990,20 +1178,50 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -990,20 +1229,50 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
  
      public abstract Scoreboard getScoreboard();
  

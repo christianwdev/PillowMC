@@ -154,6 +154,18 @@ export function integration(add) {
     }
     assert.equal(traces[1], traces[0], 'Gameplay callbacks or collision results differ');
   });
+  add('parity', 'EntityPhysicsWave3', async cwd => {
+    const hashes = [];
+    for (const [side, jar] of [['stock',stock],['pillow',candidate]]) {
+      const work = dir(join(cwd, side));
+      await installPlugin(work, 'EntityPhysicsWave3');
+      const output = await server(work, {jar, flat:true});
+      const marker = /ENTITY_PHYSICS_WAVE3_OK [0-9a-f]{64}/;
+      requireLine(output, marker);
+      hashes.push(output.match(marker)[0]);
+    }
+    assert.equal(hashes[1], hashes[0], 'EntityPhysicsWave3 physics/fluid output differs from stock');
+  });
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
   add('parity', 'StockActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /, stock));
   add('parity', 'ChunkWrappers', async cwd => {

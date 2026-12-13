@@ -1,10 +1,27 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java b/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java
-index 55ced82..ccaad1d 100644
+index 55ced82..d373581 100644
 --- a/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java
 +++ b/src/main/java/net/minecraft/world/level/entity/EntitySectionStorage.java
-@@ -36,6 +36,9 @@ public class EntitySectionStorage<T extends EntityAccess> {
+@@ -29,13 +29,26 @@ public class EntitySectionStorage<T extends EntityAccess> {
+     private final Long2ObjectFunction<Visibility> intialSectionVisibility;
+     private final Long2ObjectMap<EntitySection<T>> sections = new Long2ObjectOpenHashMap();
+     private final LongSortedSet sectionIds = new LongAVLTreeSet();
++    // PillowMC: O(1) global count of hard-collidable entities (Boat/Shulker/HappyGhast/custom overrides)
++    private int totalHardCollidable;
+ 
+     public EntitySectionStorage(Class<T> entityClass, Long2ObjectFunction<Visibility> intialSectionVisibility) {
+         this.entityClass = entityClass;
+         this.intialSectionVisibility = intialSectionVisibility;
      }
  
++    void onHardCollidableDelta(int delta) {
++        this.totalHardCollidable += delta;
++    }
++
++    public boolean hasAnyHardCollidable() {
++        return this.totalHardCollidable > 0;
++    }
++
      public void forEachAccessibleNonEmptySection(AABB bb, AbortableIterationConsumer<EntitySection<T>> output) {
 +        if (this.sections.isEmpty()) {
 +            return;
@@ -12,7 +29,7 @@ index 55ced82..ccaad1d 100644
          int i = SectionPos.posToSectionCoord(bb.minX - 2.0D);
          int j = SectionPos.posToSectionCoord(bb.minY - 4.0D);
          int k = SectionPos.posToSectionCoord(bb.minZ - 2.0D);
-@@ -43,6 +46,29 @@ public class EntitySectionStorage<T extends EntityAccess> {
+@@ -43,6 +56,29 @@ public class EntitySectionStorage<T extends EntityAccess> {
          int i1 = SectionPos.posToSectionCoord(bb.maxY + 0.0D);
          int j1 = SectionPos.posToSectionCoord(bb.maxZ + 2.0D);
  
@@ -42,7 +59,7 @@ index 55ced82..ccaad1d 100644
          for (int k1 = i; k1 <= l; ++k1) {
              long l1 = SectionPos.asLong(k1, 0, 0);
              long i2 = SectionPos.asLong(k1, -1, -1);
-@@ -88,7 +114,7 @@ public class EntitySectionStorage<T extends EntityAccess> {
+@@ -88,7 +124,7 @@ public class EntitySectionStorage<T extends EntityAccess> {
  
      public Stream<EntitySection<T>> getExistingSectionsInChunk(long chunkKey) {
          LongStream longstream = this.getExistingSectionPositionsInChunk(chunkKey);
@@ -51,3 +68,135 @@ index 55ced82..ccaad1d 100644
  
          Objects.requireNonNull(this.sections);
          return longstream.mapToObj(long2objectmap::get).filter(Objects::nonNull);
+@@ -111,7 +147,9 @@ public class EntitySectionStorage<T extends EntityAccess> {
+         Visibility visibility = (Visibility) this.intialSectionVisibility.get(j);
+ 
+         this.sectionIds.add(sectionPos);
+-        return new EntitySection<T>(this.entityClass, visibility);
++        EntitySection<T> section = new EntitySection<T>(this.entityClass, visibility);
++        section.setOwner(this);
++        return section;
+     }
+ 
+     public LongSet getAllChunksWithExistingSections() {
+@@ -135,8 +173,119 @@ public class EntitySectionStorage<T extends EntityAccess> {
+         });
+     }
+ 
++    // PillowMC: zero-lambda direct primitive-bounds entity scan
++    public void forEachEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        if (this.sections.isEmpty()) {
++            return;
++        }
++        int i = SectionPos.posToSectionCoord(minX - 2.0D);
++        int j = SectionPos.posToSectionCoord(minY - 4.0D);
++        int k = SectionPos.posToSectionCoord(minZ - 2.0D);
++        int l = SectionPos.posToSectionCoord(maxX + 2.0D);
++        int i1 = SectionPos.posToSectionCoord(maxY + 0.0D);
++        int j1 = SectionPos.posToSectionCoord(maxZ + 2.0D);
++
++        long countX = (long) l - (long) i + 1L;
++        long countY = (long) i1 - (long) j + 1L;
++        long countZ = (long) j1 - (long) k + 1L;
++        if (countX <= 8L && countY <= 8L && countZ <= 8L && (countX * countY * countZ) <= 64L) {
++            final Long2ObjectMap<EntitySection<T>> map = this.sections;
++            int firstZ = k < 0 && j1 >= 0 ? 0 : k;
++            int firstY = j < 0 && i1 >= 0 ? 0 : j;
++            for (int sx = i; sx <= l; ++sx) {
++                for (int z = 0, sz = firstZ; z < countZ; ++z, sz = sz == j1 ? k : sz + 1) {
++                    for (int y = 0, sy = firstY; y < countY; ++y, sy = sy == i1 ? j : sy + 1) {
++                        EntitySection<T> entitysection = map.get(SectionPos.asLong(sx, sy, sz));
++                        if (entitysection != null && !entitysection.isEmpty() && entitysection.getStatus().isAccessible()) {
++                            entitysection.forEachEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++                        }
++                    }
++                }
++            }
++            return;
++        }
++
++        for (int k1 = i; k1 <= l; ++k1) {
++            long l1 = SectionPos.asLong(k1, 0, 0);
++            long i2 = SectionPos.asLong(k1, -1, -1);
++            LongIterator longiterator = this.sectionIds.subSet(l1, i2 + 1L).iterator();
++
++            while (longiterator.hasNext()) {
++                long j2 = longiterator.nextLong();
++                int k2 = SectionPos.y(j2);
++                int l2 = SectionPos.z(j2);
++
++                if (k2 >= j && k2 <= i1 && l2 >= k && l2 <= j1) {
++                    EntitySection<T> entitysection = this.sections.get(j2);
++                    if (entitysection != null && !entitysection.isEmpty() && entitysection.getStatus().isAccessible()) {
++                        entitysection.forEachEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++                    }
++                }
++            }
++        }
++    }
++
++    // PillowMC: O(1) section-pruned scan visiting only hard-collidable entities (Boat/Shulker/HappyGhast/custom overrides)
++    public void forEachHardCollidableEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        if (this.totalHardCollidable <= 0 || this.sections.isEmpty()) {
++            return;
++        }
++        int i = SectionPos.posToSectionCoord(minX - 2.0D);
++        int j = SectionPos.posToSectionCoord(minY - 4.0D);
++        int k = SectionPos.posToSectionCoord(minZ - 2.0D);
++        int l = SectionPos.posToSectionCoord(maxX + 2.0D);
++        int i1 = SectionPos.posToSectionCoord(maxY + 0.0D);
++        int j1 = SectionPos.posToSectionCoord(maxZ + 2.0D);
++
++        long countX = (long) l - (long) i + 1L;
++        long countY = (long) i1 - (long) j + 1L;
++        long countZ = (long) j1 - (long) k + 1L;
++        if (countX <= 8L && countY <= 8L && countZ <= 8L && (countX * countY * countZ) <= 64L) {
++            final Long2ObjectMap<EntitySection<T>> map = this.sections;
++            int firstZ = k < 0 && j1 >= 0 ? 0 : k;
++            int firstY = j < 0 && i1 >= 0 ? 0 : j;
++            for (int sx = i; sx <= l; ++sx) {
++                for (int z = 0, sz = firstZ; z < countZ; ++z, sz = sz == j1 ? k : sz + 1) {
++                    for (int y = 0, sy = firstY; y < countY; ++y, sy = sy == i1 ? j : sy + 1) {
++                        EntitySection<T> entitysection = map.get(SectionPos.asLong(sx, sy, sz));
++                        if (entitysection != null && entitysection.hasHardCollidable() && entitysection.getStatus().isAccessible()) {
++                            entitysection.forEachHardCollidableEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++                        }
++                    }
++                }
++            }
++            return;
++        }
++
++        for (int k1 = i; k1 <= l; ++k1) {
++            long l1 = SectionPos.asLong(k1, 0, 0);
++            long i2 = SectionPos.asLong(k1, -1, -1);
++            LongIterator longiterator = this.sectionIds.subSet(l1, i2 + 1L).iterator();
++
++            while (longiterator.hasNext()) {
++                long j2 = longiterator.nextLong();
++                int k2 = SectionPos.y(j2);
++                int l2 = SectionPos.z(j2);
++
++                if (k2 >= j && k2 <= i1 && l2 >= k && l2 <= j1) {
++                    EntitySection<T> entitysection = this.sections.get(j2);
++                    if (entitysection != null && entitysection.hasHardCollidable() && entitysection.getStatus().isAccessible()) {
++                        entitysection.forEachHardCollidableEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++                    }
++                }
++            }
++        }
++    }
++
+     public void remove(long sectionKey) {
+-        this.sections.remove(sectionKey);
++        EntitySection<T> removed = this.sections.remove(sectionKey);
++        if (removed != null) {
++            int hc = removed.hardCollidableCount();
++            if (hc > 0) {
++                this.totalHardCollidable -= hc;
++            }
++            removed.clearOwner();
++        }
+         this.sectionIds.remove(sectionKey);
+     }
+ 

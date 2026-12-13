@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/InsideBlockEffectApplier.java b/src/main/java/net/minecraft/world/entity/InsideBlockEffectApplier.java
-index 5ac6ca8..3c11104 100644
+index 5ac6ca8..9549fbb 100644
 --- a/src/main/java/net/minecraft/world/entity/InsideBlockEffectApplier.java
 +++ b/src/main/java/net/minecraft/world/entity/InsideBlockEffectApplier.java
 @@ -1,12 +1,13 @@
@@ -17,7 +17,7 @@ index 5ac6ca8..3c11104 100644
  
  public interface InsideBlockEffectApplier {
  
-@@ -32,13 +33,10 @@ public interface InsideBlockEffectApplier {
+@@ -32,17 +33,19 @@ public interface InsideBlockEffectApplier {
          private static final InsideBlockEffectType[] APPLY_ORDER = InsideBlockEffectType.values();
          private static final int NO_STEP = -1;
          private final Set<InsideBlockEffectType> effectsInStep = EnumSet.noneOf(InsideBlockEffectType.class);
@@ -31,11 +31,20 @@ index 5ac6ca8..3c11104 100644
 +        // Every entity owns a collector. Most never register a block callback.
 +        private @Nullable Map<InsideBlockEffectType, List<Consumer<Entity>>> beforeEffectsInStep;
 +        private @Nullable Map<InsideBlockEffectType, List<Consumer<Entity>>> afterEffectsInStep;
++        private boolean hasCallbacksInStep;
 +        private final List<Consumer<Entity>> finalEffects = new ArrayList<>();
          private int lastStep = -1;
  
          public StepBasedCollector() {}
-@@ -53,6 +51,10 @@ public interface InsideBlockEffectApplier {
+ 
++        public boolean hasPendingStep() {
++            return !this.effectsInStep.isEmpty() || this.hasCallbacksInStep;
++        }
++
+         public void advanceStep(int step) {
+             if (this.lastStep != step) {
+                 this.lastStep = step;
+@@ -53,6 +56,10 @@ public interface InsideBlockEffectApplier {
  
          public void applyAndClear(Entity entity) {
              this.flushStep();
@@ -46,7 +55,7 @@ index 5ac6ca8..3c11104 100644
  
              for (Consumer<Entity> consumer : this.finalEffects) {
                  if (!entity.isAlive()) {
-@@ -63,25 +65,29 @@ public interface InsideBlockEffectApplier {
+@@ -63,25 +70,30 @@ public interface InsideBlockEffectApplier {
              }
  
              this.finalEffects.clear();
@@ -57,7 +66,7 @@ index 5ac6ca8..3c11104 100644
          private void flushStep() {
 -            for (InsideBlockEffectType insideblockeffecttype : InsideBlockEffectApplier.StepBasedCollector.APPLY_ORDER) {
 -                List<Consumer<Entity>> list = (List) this.beforeEffectsInStep.get(insideblockeffecttype);
-+            if (this.beforeEffectsInStep == null && this.afterEffectsInStep == null && this.effectsInStep.isEmpty()) {
++            if (!this.hasCallbacksInStep && this.effectsInStep.isEmpty()) {
 +                return;
 +            }
 +            for (InsideBlockEffectType type : APPLY_ORDER) {
@@ -67,6 +76,7 @@ index 5ac6ca8..3c11104 100644
 +                }
 +                this.drain(this.afterEffectsInStep, type);
 +            }
++            this.hasCallbacksInStep = false;
 +        }
  
 +        private void drain(@Nullable Map<InsideBlockEffectType, List<Consumer<Entity>>> callbacks, InsideBlockEffectType type) {
@@ -88,7 +98,7 @@ index 5ac6ca8..3c11104 100644
          }
  
          @Override
-@@ -91,12 +97,18 @@ public interface InsideBlockEffectApplier {
+@@ -91,12 +103,20 @@ public interface InsideBlockEffectApplier {
  
          @Override
          public void runBefore(InsideBlockEffectType type, Consumer<Entity> effect) {
@@ -97,6 +107,7 @@ index 5ac6ca8..3c11104 100644
 +                this.beforeEffectsInStep = new EnumMap<>(InsideBlockEffectType.class);
 +            }
 +            this.beforeEffectsInStep.computeIfAbsent(type, key -> new ArrayList<>()).add(effect);
++            this.hasCallbacksInStep = true;
          }
  
          @Override
@@ -106,6 +117,7 @@ index 5ac6ca8..3c11104 100644
 +                this.afterEffectsInStep = new EnumMap<>(InsideBlockEffectType.class);
 +            }
 +            this.afterEffectsInStep.computeIfAbsent(type, key -> new ArrayList<>()).add(effect);
++            this.hasCallbacksInStep = true;
          }
      }
  }
