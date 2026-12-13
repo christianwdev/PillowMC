@@ -1,0 +1,65 @@
+diff --git a/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java b/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java
+index 3af620187..dcb66eebf 100644
+--- a/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java
++++ b/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java
+@@ -21,6 +21,8 @@ public class SynchedEntityData {
+     private final SyncedDataHolder entity;
+     private final SynchedEntityData.DataItem<?>[] itemsById;
+     private boolean isDirty;
++    private long dirtyMask; // PillowMC: 64-bit bitmask of dirty IDs 0..63 avoids full array scan in packDirty()
++    private boolean hasHighDirty;
+ 
+     private SynchedEntityData(SyncedDataHolder entity, SynchedEntityData.DataItem<?>[] itemsById) {
+         this.entity = entity;
+@@ -68,6 +70,12 @@ public class SynchedEntityData {
+             synchedentitydata_dataitem.setValue(value);
+             this.entity.onSyncedDataUpdated(accessor);
+             synchedentitydata_dataitem.setDirty(true);
++            int id = accessor.id();
++            if (id < 64) {
++                this.dirtyMask |= (1L << id);
++            } else {
++                this.hasHighDirty = true;
++            }
+             this.isDirty = true;
+         }
+ 
+@@ -76,6 +84,12 @@ public class SynchedEntityData {
+     // CraftBukkit start - add method from above
+     public <T> void markDirty(EntityDataAccessor<T> entitydataaccessor) {
+         this.getItem(entitydataaccessor).setDirty(true);
++        int id = entitydataaccessor.id();
++        if (id < 64) {
++            this.dirtyMask |= (1L << id);
++        } else {
++            this.hasHighDirty = true;
++        }
+         this.isDirty = true;
+     }
+     // CraftBukkit end
+@@ -89,7 +103,24 @@ public class SynchedEntityData {
+             return null;
+         } else {
+             this.isDirty = false;
+-            List<SynchedEntityData.DataValue<?>> list = new ArrayList();
++            if (!this.hasHighDirty) {
++                long mask = this.dirtyMask;
++                this.dirtyMask = 0L;
++                List<SynchedEntityData.DataValue<?>> list = new ArrayList<>(Long.bitCount(mask));
++                while (mask != 0L) {
++                    int id = Long.numberOfTrailingZeros(mask);
++                    mask &= mask - 1L;
++                    SynchedEntityData.DataItem<?> item = this.itemsById[id];
++                    if (item.isDirty()) {
++                        item.setDirty(false);
++                        list.add(item.value());
++                    }
++                }
++                return list;
++            }
++            this.dirtyMask = 0L;
++            this.hasHighDirty = false;
++            List<SynchedEntityData.DataValue<?>> list = new ArrayList<>();
+ 
+             for (SynchedEntityData.DataItem<?> synchedentitydata_dataitem : this.itemsById) {
+                 if (synchedentitydata_dataitem.isDirty()) {
