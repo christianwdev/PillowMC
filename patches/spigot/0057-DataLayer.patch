@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-index af78b8849..20db51329 100644
+index af78b8849..62c667715 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 @@ -1,4 +1,3 @@
@@ -103,7 +103,110 @@ index af78b8849..20db51329 100644
      }
  
      private void set(int index, int val) {
-@@ -87,19 +154,42 @@ public class DataLayer {
+@@ -77,6 +144,102 @@ public class DataLayer {
+         this.data = null;
+     }
+ 
++    // PillowMC: true iff every nibble in this layer is 15 (uniform or explicit all-0xFF byte array).
++    public boolean isAllFilledWith15() {
++        byte[] bytes = this.data;
++        if (bytes == null) {
++            return this.defaultValue == 15;
++        }
++        if (bytes.length != SIZE) {
++            return false;
++        }
++        for (int off = 0; off < SIZE; off += 8) {
++            if ((long) WORD.get(bytes, off) != -1L) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    // PillowMC: 64-bit SWAR element-wise max of all 4,096 4-bit nibbles (zero branches per word).
++    // Returns true iff at least one nibble increased. Caller must own this DataLayer (via getDataLayerToWrite).
++    public boolean mergeMaxFrom(DataLayer other) {
++        if (other.isEmpty()) {
++            return false;
++        }
++        if (this.data == null && this.defaultValue == 15) {
++            return false;
++        }
++        byte[] src = other.data;
++        if (src == null) {
++            int ov = other.defaultValue & 15;
++            if (ov == 15) {
++                this.fill(15);
++                return true;
++            }
++            if (this.data == null) {
++                if (ov > this.defaultValue) {
++                    this.defaultValue = ov;
++                    return true;
++                }
++                return false;
++            }
++            byte[] dst = this.getData();
++            long b = ((long) (ov | (ov << 4))) * 0x0101010101010101L;
++            long bE = b & 0x0F0F0F0F0F0F0F0FL;
++            long bO = (b >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++            boolean changed = false;
++            for (int off = 0; off < SIZE; off += 8) {
++                long a = (long) WORD.get(dst, off);
++                long aE = a & 0x0F0F0F0F0F0F0F0FL;
++                long mE = (((aE | 0x1010101010101010L) - bE) & 0x1010101010101010L) >>> 4;
++                long maskE = (mE << 4) - mE;
++                long maxE = (aE & maskE) | (bE & ~maskE);
++                long aO = (a >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                long mO = (((aO | 0x1010101010101010L) - bO) & 0x1010101010101010L) >>> 4;
++                long maskO = (mO << 4) - mO;
++                long maxO = (aO & maskO) | (bO & ~maskO);
++                long res = maxE | (maxO << 4);
++                if (res != a) {
++                    WORD.set(dst, off, res);
++                    changed = true;
++                }
++            }
++            return changed;
++        }
++        if (src.length != SIZE) {
++            src = other.copyData();
++        }
++        if (this.data == null && this.defaultValue == 0) {
++            this.data = src.clone();
++            return true;
++        }
++        byte[] dst = this.getData();
++        boolean changed = false;
++        for (int off = 0; off < SIZE; off += 8) {
++            long a = (long) WORD.get(dst, off);
++            long b = (long) WORD.get(src, off);
++            if (a != b) {
++                long aE = a & 0x0F0F0F0F0F0F0F0FL;
++                long bE = b & 0x0F0F0F0F0F0F0F0FL;
++                long mE = (((aE | 0x1010101010101010L) - bE) & 0x1010101010101010L) >>> 4;
++                long maskE = (mE << 4) - mE;
++                long maxE = (aE & maskE) | (bE & ~maskE);
++                long aO = (a >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                long bO = (b >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                long mO = (((aO | 0x1010101010101010L) - bO) & 0x1010101010101010L) >>> 4;
++                long maskO = (mO << 4) - mO;
++                long maxO = (aO & maskO) | (bO & ~maskO);
++                long res = maxE | (maxO << 4);
++                if (res != a) {
++                    WORD.set(dst, off, res);
++                    changed = true;
++                }
++            }
++        }
++        return changed;
++    }
++
+     private static byte packFilled(int value) {
+         byte b0 = (byte) value;
+ 
+@@ -87,19 +250,42 @@ public class DataLayer {
          return b0;
      }
  

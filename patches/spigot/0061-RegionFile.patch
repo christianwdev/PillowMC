@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..5692e3d10 100644
+index 8ea795818..e2548ca5a 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -143,7 +143,10 @@ index 8ea795818..5692e3d10 100644
 +            if (declaredLen == 0) {
 +                RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
 +                return null;
-+            }
+             }
+-            // Spigot end
+-            int l = k * 4096;
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
 +            compressedLen = declaredLen - 1;
 +            if (isExternalStreamChunk(versionId)) {
 +                if (compressedLen != 0) {
@@ -163,10 +166,7 @@ index 8ea795818..5692e3d10 100644
 +                    return null;
 +                }
 +                JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, compressedLen);
-             }
--            // Spigot end
--            int l = k * 4096;
--            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
++            }
 +        } finally {
 +            this.rwLock.readLock().unlock();
 +        }
@@ -176,11 +176,7 @@ index 8ea795818..5692e3d10 100644
 +                return NbtIo.read((DataInput) dis);
 +            }
 +        }
- 
--            this.file.read(bytebuffer, (long) (j * 4096));
--            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
--            if (bytebuffer.remaining() < 5) {
--                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
++
 +        // Fast path 1: VERSION_DEFLATE (id == 2, standard Anvil compression)
 +        if (versionId == 2) {
 +            int inflatedLen = scratch.inflate(scratch.compressedBuf, 5, compressedLen);
@@ -195,7 +191,11 @@ index 8ea795818..5692e3d10 100644
 +            input.reset(scratch.compressedBuf, 5, compressedLen);
 +            return NbtIo.read((DataInput) input);
 +        }
-+
+ 
+-            this.file.read(bytebuffer, (long) (j * 4096));
+-            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-            if (bytebuffer.remaining() < 5) {
+-                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
 +        // Fallback for GZIP (1), LZ4 (4), or custom versions
 +        try (DataInputStream dis = this.createChunkInputStream(pos, versionId, new ByteArrayInputStream(scratch.compressedBuf, 5, compressedLen))) {
 +            return dis == null ? null : NbtIo.read((DataInput) dis);
@@ -396,25 +396,16 @@ index 8ea795818..5692e3d10 100644
  
      public boolean doesChunkExist(ChunkPos pos) {
 -        int i = this.getOffset(pos);
--
++        this.rwLock.readLock().lock();
++        try {
++            int i = this.getOffset(pos);
+ 
 -        if (i == 0) {
 -            return false;
 -        } else {
 -            int j = getSectorNumber(i);
 -            int k = getNumSectors(i);
 -            ByteBuffer bytebuffer = ByteBuffer.allocate(5);
-+        this.rwLock.readLock().lock();
-+        try {
-+            int i = this.getOffset(pos);
- 
--            try {
--                this.file.read(bytebuffer, (long) (j * 4096));
--                ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
--                if (bytebuffer.remaining() != 5) {
--                    return false;
--                } else {
--                    int l = bytebuffer.getInt();
--                    byte b0 = bytebuffer.get();
 +            if (i == 0) {
 +                return false;
 +            } else {
@@ -431,20 +422,21 @@ index 8ea795818..5692e3d10 100644
 +                        int l = bytebuffer.getInt();
 +                        byte b0 = bytebuffer.get();
  
--                    if (isExternalStreamChunk(b0)) {
--                        if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(b0))) {
--                            return false;
--                        }
+-            try {
+-                this.file.read(bytebuffer, (long) (j * 4096));
+-                ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-                if (bytebuffer.remaining() != 5) {
+-                    return false;
+-                } else {
+-                    int l = bytebuffer.getInt();
+-                    byte b0 = bytebuffer.get();
 +                        if (isExternalStreamChunk(b0)) {
 +                            if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(b0))) {
 +                                return false;
 +                            }
  
--                        if (!Files.isRegularFile(this.getExternalChunkPath(pos), new LinkOption[0])) {
--                            return false;
--                        }
--                    } else {
--                        if (!RegionFileVersion.isValidVersion(b0)) {
+-                    if (isExternalStreamChunk(b0)) {
+-                        if (!RegionFileVersion.isValidVersion(getExternalChunkVersion(b0))) {
 -                            return false;
 -                        }
 +                            if (!Files.isRegularFile(this.getExternalChunkPath(pos), new LinkOption[0])) {
@@ -455,16 +447,24 @@ index 8ea795818..5692e3d10 100644
 +                                return false;
 +                            }
  
--                        if (l == 0) {
+-                        if (!Files.isRegularFile(this.getExternalChunkPath(pos), new LinkOption[0])) {
+-                            return false;
+-                        }
+-                    } else {
+-                        if (!RegionFileVersion.isValidVersion(b0)) {
 -                            return false;
 -                        }
 +                            if (l == 0) {
 +                                return false;
 +                            }
  
--                        int i1 = l - 1;
+-                        if (l == 0) {
+-                            return false;
+-                        }
 +                            int i1 = l - 1;
  
+-                        int i1 = l - 1;
+-
 -                        if (i1 < 0 || i1 > 4096 * k) {
 -                            return false;
 +                            if (i1 < 0 || i1 > 4096 * k) {
@@ -634,7 +634,7 @@ index 8ea795818..5692e3d10 100644
      }
  
      private int getOffset(ChunkPos pos) {
-@@ -391,7 +681,12 @@ public class RegionFile implements AutoCloseable {
+@@ -391,7 +681,24 @@ public class RegionFile implements AutoCloseable {
      }
  
      public boolean hasChunk(ChunkPos pos) {
@@ -645,10 +645,22 @@ index 8ea795818..5692e3d10 100644
 +        } finally {
 +            this.rwLock.readLock().unlock();
 +        }
++    }
++
++    // PillowMC: non-blocking absence probe (returns true only if lock acquired immediately and offset == 0).
++    boolean tryIsChunkAbsent(ChunkPos pos) {
++        if (!this.rwLock.readLock().tryLock()) {
++            return false;
++        }
++        try {
++            return !this.closed && this.getOffset(pos) == 0;
++        } finally {
++            this.rwLock.readLock().unlock();
++        }
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,16 +694,24 @@ public class RegionFile implements AutoCloseable {
+@@ -399,16 +706,24 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -678,7 +690,7 @@ index 8ea795818..5692e3d10 100644
      }
  
      private void padToFullSector() throws IOException {
-@@ -421,7 +724,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +736,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -686,7 +698,7 @@ index 8ea795818..5692e3d10 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +755,623 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +767,623 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }

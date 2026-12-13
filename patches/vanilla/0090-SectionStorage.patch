@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
-index bd0673b..86a62bf 100644
+index bd0673b..4608670 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
 @@ -56,6 +56,10 @@ public class SectionStorage<R, P> implements AutoCloseable {
@@ -55,7 +55,7 @@ index bd0673b..86a62bf 100644
                      iterator.remove();
                      this.loadedChunks.add(i);
                  }
-@@ -161,6 +191,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -161,18 +191,35 @@ public class SectionStorage<R, P> implements AutoCloseable {
                  });
  
                  this.storage.put(sectionPos, Optional.of(r0));
@@ -63,7 +63,38 @@ index bd0673b..86a62bf 100644
                  return r0;
              }
          }
-@@ -196,14 +227,35 @@ public class SectionStorage<R, P> implements AutoCloseable {
+     }
+ 
++    private static final CompletableFuture<?> COMPLETED_NULL_FUTURE = CompletableFuture.completedFuture(null);
++    private static final CompletableFuture<Optional<?>> COMPLETED_EMPTY_OPTIONAL = CompletableFuture.completedFuture(Optional.empty());
++
++    @SuppressWarnings({"unchecked", "rawtypes"})
+     public CompletableFuture<?> prefetch(ChunkPos chunkPos) {
+         synchronized (this.loadLock) {
+             long i = chunkPos.pack();
+ 
+-            return this.loadedChunks.contains(i) ? CompletableFuture.completedFuture((Object) null) : (CompletableFuture) this.pendingLoads.computeIfAbsent(i, (j) -> {
+-                return this.tryRead(chunkPos);
+-            });
++            if (this.loadedChunks.contains(i)) {
++                return COMPLETED_NULL_FUTURE;
++            }
++            CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> existing = this.pendingLoads.get(i);
++            if (existing != null) {
++                return existing;
++            }
++            if (this.simpleRegionStorage.isDefinitelyAbsent(chunkPos)) {
++                CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> empty = (CompletableFuture) COMPLETED_EMPTY_OPTIONAL;
++                this.pendingLoads.put(i, empty);
++                return empty;
++            }
++            CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> read = this.tryRead(chunkPos);
++            this.pendingLoads.put(i, read);
++            return read;
+         }
+     }
+ 
+@@ -196,14 +243,35 @@ public class SectionStorage<R, P> implements AutoCloseable {
          }
      }
  
@@ -101,7 +132,7 @@ index bd0673b..86a62bf 100644
              if (throwable instanceof CompletionException) {
                  throwable = throwable.getCause();
              }
-@@ -235,13 +287,13 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -235,13 +303,13 @@ public class SectionStorage<R, P> implements AutoCloseable {
                  });
  
                  this.storage.put(k, optional);
@@ -118,7 +149,7 @@ index bd0673b..86a62bf 100644
              }
          }
  
-@@ -323,7 +375,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -323,7 +391,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
  
              for (int i = levelHeightAccessor.getMinSectionY(); i <= levelHeightAccessor.getMaxSectionY(); ++i) {
                  Optional<T> optional = optionaldynamic.get(Integer.toString(i)).result().flatMap((dynamic2) -> {

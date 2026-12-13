@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java b/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
-index 6b7526e..fa1c5d8 100644
+index 6b7526e..611e76d 100644
 --- a/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
 +++ b/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
 @@ -3,7 +3,6 @@ package net.minecraft.world.level.lighting;
@@ -338,12 +338,12 @@ index 6b7526e..fa1c5d8 100644
              this.changedSections.clear();
          }
  
-@@ -291,8 +381,41 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+@@ -291,8 +381,71 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
              }
  
              this.sectionsAffectedByLightUpdates.clear();
 +            java.util.Arrays.fill(this.affectedMasks, 0);
-         }
++        }
 +    }
 +
 +    // PillowMC: install a precomputed DataLayer directly into updatingSectionData without propagation
@@ -359,6 +359,36 @@ index 6b7526e..fa1c5d8 100644
 +            if (this.writeCacheGens[slot] == this.writeCacheGen && this.writeCacheKeys[slot] == secKey) {
 +                this.writeCacheLayers[slot] = layer;
 +            }
++        }
++    }
++
++    // PillowMC: monotone max-merge of a parallel-computed self-source DataLayer into updatingSectionData
++    void mergePrecomputedSection(long secKey, DataLayer layer) {
++        if (layer.isEmpty() || !this.storingLightForSection(secKey)) {
++            return;
+         }
++        DataLayer existing = this.getDataLayer(secKey, true);
++        if (existing == null || existing.isAllFilledWith15()) {
++            return;
++        }
++        boolean changed;
++        if (existing.isEmpty() || layer.isDefinitelyFilledWith(15)) {
++            this.updatingSectionData.setLayer(secKey, layer);
++            this.changedSections.add(secKey);
++            if (this.lastWriteSecKey == secKey) {
++                this.lastWriteLayer = layer;
++            }
++            int slot = writeCacheSlot(secKey);
++            if (this.writeCacheGens[slot] == this.writeCacheGen && this.writeCacheKeys[slot] == secKey) {
++                this.writeCacheLayers[slot] = layer;
++            }
++            changed = true;
++        } else {
++            DataLayer writable = this.getDataLayerToWrite(secKey);
++            changed = writable.mergeMaxFrom(layer);
++        }
++        if (changed) {
++            this.markSectionAndNeighborsAsAffected(secKey);
 +        }
 +    }
  

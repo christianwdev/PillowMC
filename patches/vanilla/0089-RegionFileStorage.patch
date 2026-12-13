@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index afd0252..9fc1a6b 100644
+index afd0252..70dbcc7 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -2,7 +2,6 @@ package net.minecraft.world.level.chunk.storage;
@@ -39,7 +39,7 @@ index afd0252..9fc1a6b 100644
      private final RegionStorageInfo info;
      private final Path folder;
      private final boolean sync;
-@@ -46,122 +51,234 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -46,122 +51,253 @@ public final class RegionFileStorage implements AutoCloseable {
  
      private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
          long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
@@ -63,9 +63,7 @@ index afd0252..9fc1a6b 100644
 +        } finally {
 +            this.cacheLock.readLock().unlock();
 +        }
- 
--            if (!create) {
--                return null;
++
 +        this.cacheLock.writeLock().lock();
 +        try {
 +            Optional<RegionFile> optional = this.regionCache.getAndMoveToFirst(i);
@@ -74,43 +72,63 @@ index afd0252..9fc1a6b 100644
 +                if (optional.isPresent()) {
 +                    return optional.get();
 +                }
-+
+ 
+-            if (!create) {
 +                if (!create) {
 +                    return null;
 +                }
++            }
++
++            Path path = this.regionPath(pos);
++
++            if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
++                this.cache(i, Optional.empty());
+                 return null;
++            } else {
++                FileUtil.createDirectoriesSafe(this.folder);
++                RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
++
++                this.cache(i, Optional.of(regionfile));
++                return regionfile;
              }
--        }
++        } finally {
++            this.cacheLock.writeLock().unlock();
+         }
++    }
  
 -        Path path = this.regionPath(pos);
-+            Path path = this.regionPath(pos);
- 
+-
 -        if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
 -            this.cache(i, Optional.empty());
 -            return null;
 -        } else {
 -            FileUtil.createDirectoriesSafe(this.folder);
 -            RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
-+            if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
-+                this.cache(i, Optional.empty());
-+                return null;
-+            } else {
-+                FileUtil.createDirectoriesSafe(this.folder);
-+                RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
- 
--            this.cache(i, Optional.of(regionfile));
--            return regionfile;
-+                this.cache(i, Optional.of(regionfile));
-+                return regionfile;
-+            }
-+        } finally {
-+            this.cacheLock.writeLock().unlock();
-         }
-     }
- 
 +    boolean hasRegionFile(int regionX, int regionZ) throws IOException {
 +        return this.getRegionFile(ChunkPos.minFromRegion(regionX, regionZ), false) != null;
 +    }
-+
+ 
+-            this.cache(i, Optional.of(regionfile));
+-            return regionfile;
++    // PillowMC: truly non-blocking O(1) check whether a chunk is already known absent in cache/header (zero disk I/O or lock waits).
++    public boolean isDefinitelyAbsent(ChunkPos pos) {
++        if (!this.cacheLock.readLock().tryLock()) {
++            return false;
++        }
++        try {
++            Optional<RegionFile> cached = this.regionCache.get(ChunkPos.pack(pos.getRegionX(), pos.getRegionZ()));
++            if (cached == null) {
++                return false;
++            }
++            if (cached.isEmpty()) {
++                return true;
++            }
++            return cached.get().tryIsChunkAbsent(pos);
++        } finally {
++            this.cacheLock.readLock().unlock();
+         }
+     }
+ 
      private RegionFile getOrCreateRegionFile(ChunkPos pos) throws IOException {
 -        return (RegionFile) Objects.requireNonNull(this.getRegionFile(pos, true));
 +        return Objects.requireNonNull(this.getRegionFile(pos, true));
