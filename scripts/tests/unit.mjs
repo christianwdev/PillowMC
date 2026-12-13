@@ -21,7 +21,8 @@ const tests = {
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
   RegionFlush: /Verified 19 region flushes/,
   WorldgenScaling: /WORLDGEN_SCALING_OK/,
-  WorldgenCpuBreakthroughs: /WORLDGEN_CPU_OK [0-9a-f]{64}/
+  WorldgenCpuBreakthroughs: /WORLDGEN_CPU_OK [0-9a-f]{64}/,
+  StreamingChunkNbt: /STREAMING_CHUNK_NBT_OK/
 };
 
 export function verifier(name) {
