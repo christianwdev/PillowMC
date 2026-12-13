@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
-index 5ef5c8c98..8b451b38a 100644
+index 5ef5c8c98..40f187872 100644
 --- a/src/main/java/net/minecraft/world/level/Level.java
 +++ b/src/main/java/net/minecraft/world/level/Level.java
 @@ -3,6 +3,7 @@ package net.minecraft.world.level;
@@ -39,11 +39,12 @@ index 5ef5c8c98..8b451b38a 100644
                      BlockPhysicsEvent event = new BlockPhysicsEvent(world.getBlockAt(blockpos.getX(), blockpos.getY(), blockpos.getZ()), CraftBlockData.fromData(blockstate));
                      this.getCraftServer().getPluginManager().callEvent(event);
  
-@@ -592,10 +598,22 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -592,20 +598,53 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          boolean flag = this.tickRateManager().runsNormally();
  
          int tilesThisCycle = 0;
 +        int nextBatchAttempt = 0;
++        long lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
          for (tileLimiter.initTick();
                  tilesThisCycle < blockEntityTickers.size() && (tilesThisCycle % 10 != 0 || tileLimiter.shouldContinue());
                  tileTickPosition++, tilesThisCycle++) {
@@ -54,6 +55,7 @@ index 5ef5c8c98..8b451b38a 100644
 +                    // Do not repeatedly probe overlapping windows of incompatible inventories.
 +                    nextBatchAttempt = tilesThisCycle - advanced;
 +                } else if (advanced > 0) {
++                    lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
 +                    tilesThisCycle += advanced - 1;
 +                    tileTickPosition += advanced - 1;
 +                    continue;
@@ -62,7 +64,41 @@ index 5ef5c8c98..8b451b38a 100644
              TickingBlockEntity tickingblockentity = (TickingBlockEntity) this.blockEntityTickers.get(tileTickPosition);
              // Spigot end
  
-@@ -747,9 +765,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+             if (tickingblockentity.isRemoved()) {
+-                // Spigot start
++                // PillowMC: bulk-remove contiguous runs of removed tickers in one array shift (O(N) vs O(N^2) on chunk unload)
++                int runStart = tileTickPosition;
++                int runEnd = runStart + 1;
++                int listSize = this.blockEntityTickers.size();
++                while (runEnd < listSize && this.blockEntityTickers.get(runEnd).isRemoved()) {
++                    ++runEnd;
++                }
++                if (runEnd - runStart > 1) {
++                    this.blockEntityTickers.subList(runStart, runEnd).clear();
++                } else {
++                    this.blockEntityTickers.remove(runStart);
++                }
+                 tilesThisCycle--;
+-                this.blockEntityTickers.remove(tileTickPosition--);
+-                // Spigot end
+-            } else if (flag && this.shouldTickBlocksAt(tickingblockentity.getPos())) {
+-                tickingblockentity.tick();
++                tileTickPosition--;
++            } else if (flag) {
++                BlockPos pos = tickingblockentity.getPos();
++                long ckey = ChunkPos.pack(pos);
++                if (ckey != lastNonTickingChunkKey) {
++                    if (this.shouldTickBlocksAt(pos)) {
++                        lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
++                        tickingblockentity.tick();
++                    } else {
++                        lastNonTickingChunkKey = ckey;
++                    }
++                }
+             }
+         }
+ 
+@@ -747,9 +786,13 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
  
      @Override
      public List<Entity> getEntities(@Nullable Entity except, AABB bb, Predicate<? super Entity> selector) {
@@ -77,7 +113,7 @@ index 5ef5c8c98..8b451b38a 100644
          this.getEntities().get(bb, (entity1) -> {
              if (entity1 != except && selector.test(entity1)) {
                  list.add(entity1);
-@@ -762,8 +784,6 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -762,8 +805,6 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
                  list.add(enderdragonpart);
              }
          }
@@ -86,7 +122,7 @@ index 5ef5c8c98..8b451b38a 100644
      }
  
      @Override
-@@ -833,8 +853,214 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -833,8 +874,214 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          return mutableboolean.isTrue();
      }
  
@@ -302,7 +338,7 @@ index 5ef5c8c98..8b451b38a 100644
      }
  
      public abstract @Nullable Entity getEntity(int id);
-@@ -888,6 +1114,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -888,6 +1135,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          this.getBlockState(pos).triggerEvent(this, pos, b0, b1);
      }
  
@@ -322,7 +358,7 @@ index 5ef5c8c98..8b451b38a 100644
      @Override
      public LevelData getLevelData() {
          return this.levelData;
-@@ -990,20 +1229,50 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -990,20 +1250,50 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
  
      public abstract Scoreboard getScoreboard();
  

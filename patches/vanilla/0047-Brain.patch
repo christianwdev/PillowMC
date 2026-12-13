@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/Brain.java b/src/main/java/net/minecraft/world/entity/ai/Brain.java
-index 4729d49..5a13ad9 100644
+index 4729d49..e981851 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/Brain.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/Brain.java
 @@ -10,6 +10,8 @@ import com.mojang.datafixers.util.Pair;
@@ -11,7 +11,7 @@ index 4729d49..5a13ad9 100644
  import java.util.Collection;
  import java.util.List;
  import java.util.Map;
-@@ -38,16 +40,24 @@ import org.jspecify.annotations.Nullable;
+@@ -38,16 +40,27 @@ import org.jspecify.annotations.Nullable;
  public class Brain<E extends LivingEntity> {
  
      private static final int SCHEDULE_UPDATE_DELAY = 20;
@@ -34,6 +34,9 @@ index 4729d49..5a13ad9 100644
 +    private static final int MAX_DIRECT_MEMORY_ID = 256;
 +    private static final MemorySlot<?>[] EMPTY_SLOTS = new MemorySlot<?>[0];
 +    private MemorySlot<?>[] memoryById = EMPTY_SLOTS;
++    // PillowMC: 256-bit registered & value-present bitmasks for O(1) Behavior/GateBehavior precondition checks
++    private long regMask0, regMask1, regMask2, regMask3;
++    private long presMask0, presMask1, presMask2, presMask3;
 +    private @Nullable ObjectArrayList<MemorySlot<?>> expiringSlots;
 +    private Sensor<? super E> @Nullable [] sensorsCache;
 +    private BehaviorControl<? super E> @Nullable [] allBehaviorsCache;
@@ -41,7 +44,7 @@ index 4729d49..5a13ad9 100644
  
      public static <E extends LivingEntity> Brain.Provider<E> provider(Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
          return new Brain.Provider<E>(ImmutableList.of(), sensorTypes, (livingentity) -> {
-@@ -98,7 +108,21 @@ public class Brain<E extends LivingEntity> {
+@@ -98,7 +111,159 @@ public class Brain<E extends LivingEntity> {
      }
  
      private void registerMemory(MemoryModuleType<?> memoryType) {
@@ -52,19 +55,157 @@ index 4729d49..5a13ad9 100644
 +                return;
 +            }
 +            MemorySlot<?> slot = MemorySlot.create();
++            slot.pillowMemoryId = id;
 +            this.memories.put(memoryType, slot);
 +            if (id >= this.memoryById.length) {
 +                int newLen = Math.min(MAX_DIRECT_MEMORY_ID, Math.max(id + 1, Math.max(16, this.memoryById.length << 1)));
 +                this.memoryById = java.util.Arrays.copyOf(this.memoryById, newLen);
 +            }
 +            this.memoryById[id] = slot;
++            this.setRegisteredBit(id);
 +        } else {
 +            this.memories.putIfAbsent(memoryType, MemorySlot.create());
++        }
++    }
++
++    private void setRegisteredBit(int id) {
++        long bit = 1L << (id & 63);
++        switch (id >>> 6) {
++            case 0 -> this.regMask0 |= bit;
++            case 1 -> this.regMask1 |= bit;
++            case 2 -> this.regMask2 |= bit;
++            default -> this.regMask3 |= bit;
++        }
++    }
++
++    private void setPresentBit(int id) {
++        if (id >= 0 && id < MAX_DIRECT_MEMORY_ID) {
++            long bit = 1L << (id & 63);
++            switch (id >>> 6) {
++                case 0 -> this.presMask0 |= bit;
++                case 1 -> this.presMask1 |= bit;
++                case 2 -> this.presMask2 |= bit;
++                default -> this.presMask3 |= bit;
++            }
++        }
++    }
++
++    private void clearPresentBit(int id) {
++        if (id >= 0 && id < MAX_DIRECT_MEMORY_ID) {
++            long bit = ~(1L << (id & 63));
++            switch (id >>> 6) {
++                case 0 -> this.presMask0 &= bit;
++                case 1 -> this.presMask1 &= bit;
++                case 2 -> this.presMask2 &= bit;
++                default -> this.presMask3 &= bit;
++            }
++        }
++    }
++
++    public boolean matchesMemoryMask(
++            long reqReg0, long reqReg1, long reqReg2, long reqReg3,
++            long reqPres0, long reqPres1, long reqPres2, long reqPres3,
++            long reqAbs0, long reqAbs1, long reqAbs2, long reqAbs3) {
++        return ((this.regMask0 & reqReg0) == reqReg0)
++            && ((this.regMask1 & reqReg1) == reqReg1)
++            && ((this.regMask2 & reqReg2) == reqReg2)
++            && ((this.regMask3 & reqReg3) == reqReg3)
++            && ((this.presMask0 & reqPres0) == reqPres0)
++            && ((this.presMask1 & reqPres1) == reqPres1)
++            && ((this.presMask2 & reqPres2) == reqPres2)
++            && ((this.presMask3 & reqPres3) == reqPres3)
++            && ((this.presMask0 & reqAbs0) == 0L)
++            && ((this.presMask1 & reqAbs1) == 0L)
++            && ((this.presMask2 & reqAbs2) == 0L)
++            && ((this.presMask3 & reqAbs3) == 0L);
++    }
++
++    // PillowMC: compiled 256-bit precondition mask for immutable Behavior/GateBehavior entryCondition maps
++    public static final class MemoryMask {
++        public static final MemoryMask EMPTY = new MemoryMask(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
++        final long reqReg0, reqReg1, reqReg2, reqReg3;
++        final long reqPres0, reqPres1, reqPres2, reqPres3;
++        final long reqAbs0, reqAbs1, reqAbs2, reqAbs3;
++
++        private MemoryMask(
++                long r0, long r1, long r2, long r3,
++                long p0, long p1, long p2, long p3,
++                long a0, long a1, long a2, long a3) {
++            this.reqReg0 = r0; this.reqReg1 = r1; this.reqReg2 = r2; this.reqReg3 = r3;
++            this.reqPres0 = p0; this.reqPres1 = p1; this.reqPres2 = p2; this.reqPres3 = p3;
++            this.reqAbs0 = a0; this.reqAbs1 = a1; this.reqAbs2 = a2; this.reqAbs3 = a3;
++        }
++
++        private static boolean isKnownImmutableMap(Map<?, ?> map) {
++            if (map instanceof com.google.common.collect.ImmutableMap) {
++                return true;
++            }
++            Class<?> c = map.getClass();
++            if (c == java.util.Collections.EMPTY_MAP.getClass()) {
++                return true;
++            }
++            String name = c.getName();
++            return name.startsWith("java.util.ImmutableCollections$")
++                    || name.equals("java.util.Collections$SingletonMap");
++        }
++
++        public static @Nullable MemoryMask compile(Map<MemoryModuleType<?>, MemoryStatus> entryCondition) {
++            if (!isKnownImmutableMap(entryCondition)) {
++                return null;
++            }
++            if (entryCondition.isEmpty()) {
++                return EMPTY;
++            }
++            long r0 = 0L, r1 = 0L, r2 = 0L, r3 = 0L;
++            long p0 = 0L, p1 = 0L, p2 = 0L, p3 = 0L;
++            long a0 = 0L, a1 = 0L, a2 = 0L, a3 = 0L;
++            for (Map.Entry<MemoryModuleType<?>, MemoryStatus> entry : entryCondition.entrySet()) {
++                MemoryModuleType<?> type = entry.getKey();
++                MemoryStatus status = entry.getValue();
++                if (type == null || status == null) {
++                    return null;
++                }
++                int id = type.pillowId;
++                if (id < 0 || id >= MAX_DIRECT_MEMORY_ID) {
++                    return null;
++                }
++                long bit = 1L << (id & 63);
++                switch (id >>> 6) {
++                    case 0 -> {
++                        r0 |= bit;
++                        if (status == MemoryStatus.VALUE_PRESENT) p0 |= bit;
++                        else if (status == MemoryStatus.VALUE_ABSENT) a0 |= bit;
++                    }
++                    case 1 -> {
++                        r1 |= bit;
++                        if (status == MemoryStatus.VALUE_PRESENT) p1 |= bit;
++                        else if (status == MemoryStatus.VALUE_ABSENT) a1 |= bit;
++                    }
++                    case 2 -> {
++                        r2 |= bit;
++                        if (status == MemoryStatus.VALUE_PRESENT) p2 |= bit;
++                        else if (status == MemoryStatus.VALUE_ABSENT) a2 |= bit;
++                    }
++                    default -> {
++                        r3 |= bit;
++                        if (status == MemoryStatus.VALUE_PRESENT) p3 |= bit;
++                        else if (status == MemoryStatus.VALUE_ABSENT) a3 |= bit;
++                    }
++                }
++            }
++            return new MemoryMask(r0, r1, r2, r3, p0, p1, p2, p3, a0, a1, a2, a3);
++        }
++
++        public boolean matches(Brain<?> brain) {
++            return brain.matchesMemoryMask(
++                    this.reqReg0, this.reqReg1, this.reqReg2, this.reqReg3,
++                    this.reqPres0, this.reqPres1, this.reqPres2, this.reqPres3,
++                    this.reqAbs0, this.reqAbs1, this.reqAbs2, this.reqAbs3);
 +        }
      }
  
      public Brain() {
-@@ -138,8 +162,14 @@ public class Brain<E extends LivingEntity> {
+@@ -138,8 +303,14 @@ public class Brain<E extends LivingEntity> {
          return new Brain.Packed(memorymap_builder.build());
      }
  
@@ -80,10 +221,14 @@ index 4729d49..5a13ad9 100644
      }
  
      private <T> MemorySlot<T> getMemorySlot(MemoryModuleType<T> memoryType) {
-@@ -158,6 +188,12 @@ public class Brain<E extends LivingEntity> {
+@@ -158,6 +329,16 @@ public class Brain<E extends LivingEntity> {
  
      public void clearMemories() {
          this.memories.values().forEach(MemorySlot::clear);
++        this.presMask0 = 0L;
++        this.presMask1 = 0L;
++        this.presMask2 = 0L;
++        this.presMask3 = 0L;
 +        if (this.expiringSlots != null) {
 +            for (int i = 0, n = this.expiringSlots.size(); i < n; ++i) {
 +                this.expiringSlots.get(i).pillowInExpiringList = false;
@@ -93,7 +238,15 @@ index 4729d49..5a13ad9 100644
      }
  
      public <U> void eraseMemory(MemoryModuleType<U> type) {
-@@ -178,7 +214,7 @@ public class Brain<E extends LivingEntity> {
+@@ -165,6 +346,7 @@ public class Brain<E extends LivingEntity> {
+ 
+         if (memoryslot != null) {
+             memoryslot.clear();
++            this.clearPresentBit(type.pillowId);
+         }
+ 
+     }
+@@ -178,7 +360,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      public <U> void setMemory(MemoryModuleType<U> type, Optional<? extends U> optionalValue) {
@@ -102,7 +255,7 @@ index 4729d49..5a13ad9 100644
      }
  
      private <U> void setMemoryInternal(MemoryMap.Value<U> value) {
-@@ -192,6 +228,16 @@ public class Brain<E extends LivingEntity> {
+@@ -192,6 +374,16 @@ public class Brain<E extends LivingEntity> {
  
      }
  
@@ -119,17 +272,31 @@ index 4729d49..5a13ad9 100644
      private <U> void setMemoryInternal(MemoryModuleType<U> type, U value, long tileToLive) {
          MemorySlot<U> memoryslot = this.<U>getMemorySlotIfPresent(type);
  
-@@ -204,6 +250,9 @@ public class Brain<E extends LivingEntity> {
+@@ -202,8 +394,13 @@ public class Brain<E extends LivingEntity> {
+ 
+             if (value == null) {
                  memoryslot.clear();
++                this.clearPresentBit(type.pillowId);
              } else {
                  memoryslot.set(value, tileToLive);
++                this.setPresentBit(type.pillowId);
 +                if (memoryslot.canExpire()) {
 +                    this.trackExpiringSlot(memoryslot);
 +                }
              }
          }
  
-@@ -227,13 +276,13 @@ public class Brain<E extends LivingEntity> {
+@@ -219,21 +416,23 @@ public class Brain<E extends LivingEntity> {
+ 
+             if (value == null) {
+                 memoryslot.clear();
++                this.clearPresentBit(type.pillowId);
+             } else {
+                 memoryslot.set(value);
++                this.setPresentBit(type.pillowId);
+             }
+         }
+ 
      }
  
      public <U> Optional<U> getMemory(MemoryModuleType<U> type) {
@@ -145,7 +312,7 @@ index 4729d49..5a13ad9 100644
      }
  
      public <U> long getTimeUntilExpiry(MemoryModuleType<U> type) {
-@@ -247,7 +296,7 @@ public class Brain<E extends LivingEntity> {
+@@ -247,7 +446,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      private static <U> void callVisitor(Brain.Visitor visitor, MemoryModuleType<U> memoryModuleType, MemorySlot<?> slot) {
@@ -154,7 +321,7 @@ index 4729d49..5a13ad9 100644
      }
  
      public <U> boolean isMemoryValue(MemoryModuleType<U> memoryType, U value) {
-@@ -325,6 +374,7 @@ public class Brain<E extends LivingEntity> {
+@@ -325,6 +524,7 @@ public class Brain<E extends LivingEntity> {
              this.activeActivities.clear();
              this.activeActivities.addAll(this.coreActivities);
              this.activeActivities.add(activity);
@@ -162,7 +329,7 @@ index 4729d49..5a13ad9 100644
          }
      }
  
-@@ -391,12 +441,16 @@ public class Brain<E extends LivingEntity> {
+@@ -391,12 +591,16 @@ public class Brain<E extends LivingEntity> {
                  return Sets.newLinkedHashSet();
              })).add(behaviorcontrol);
          }
@@ -179,7 +346,7 @@ index 4729d49..5a13ad9 100644
      }
  
      public boolean isActive(Activity activity) {
-@@ -410,59 +464,111 @@ public class Brain<E extends LivingEntity> {
+@@ -410,59 +614,114 @@ public class Brain<E extends LivingEntity> {
          this.tickEachRunningBehavior(level, body);
      }
  
@@ -208,6 +375,9 @@ index 4729d49..5a13ad9 100644
 +            MemorySlot<?> slot = list.get(i);
 +            slot.tick();
 +            if (!slot.hasValue() || !slot.canExpire()) {
++                if (!slot.hasValue()) {
++                    this.clearPresentBit(slot.pillowMemoryId);
++                }
 +                slot.pillowInExpiringList = false;
 +                int last = list.size() - 1;
 +                if (i != last) {

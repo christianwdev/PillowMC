@@ -1,8 +1,42 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java
-index 26f1efe..ca6f4b0 100644
+index 26f1efe..32a63bf 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java
-@@ -69,7 +69,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+@@ -18,6 +18,8 @@ import net.minecraft.world.entity.ai.memory.MemoryStatus;
+ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E> {
+ 
+     private final Map<MemoryModuleType<?>, MemoryStatus> entryCondition;
++    // PillowMC: compiled 256-bit precondition mask for O(1) entryCondition checks
++    private final Brain.@org.jspecify.annotations.Nullable MemoryMask entryMask;
+     private final Set<MemoryModuleType<?>> exitErasedMemories;
+     private final GateBehavior.OrderPolicy orderPolicy;
+     private final GateBehavior.RunningPolicy runningPolicy;
+@@ -27,6 +29,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+     public GateBehavior(Map<MemoryModuleType<?>, MemoryStatus> entryCondition, Set<MemoryModuleType<?>> exitErasedMemories, GateBehavior.OrderPolicy orderPolicy, GateBehavior.RunningPolicy runningPolicy, List<Pair<? extends BehaviorControl<? super E>, Integer>> behaviors) {
+         this.status = Behavior.Status.STOPPED;
+         this.entryCondition = entryCondition;
++        this.entryMask = Brain.MemoryMask.compile(entryCondition);
+         this.exitErasedMemories = exitErasedMemories;
+         this.orderPolicy = orderPolicy;
+         this.runningPolicy = runningPolicy;
+@@ -52,6 +55,16 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+     }
+ 
+     private boolean hasRequiredMemories(E body) {
++        Brain.MemoryMask mask = this.entryMask;
++        if (mask != null) {
++            if (mask == Brain.MemoryMask.EMPTY) {
++                return true;
++            }
++            Brain<?> brain = body.getBrain();
++            if (brain.getClass() == Brain.class) {
++                return mask.matches(brain);
++            }
++        }
+         for (Map.Entry<MemoryModuleType<?>, MemoryStatus> map_entry : this.entryCondition.entrySet()) {
+             MemoryModuleType<?> memorymoduletype = (MemoryModuleType) map_entry.getKey();
+             MemoryStatus memorystatus = (MemoryStatus) map_entry.getValue();
+@@ -69,7 +82,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
          if (this.hasRequiredMemories(body)) {
              this.status = Behavior.Status.RUNNING;
              this.orderPolicy.apply(this.behaviors);
@@ -11,7 +45,7 @@ index 26f1efe..ca6f4b0 100644
              return true;
          } else {
              return false;
-@@ -78,32 +78,38 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+@@ -78,32 +91,38 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
  
      @Override
      public final void tickOrStop(ServerLevel level, E body, long timestamp) {
@@ -70,7 +104,7 @@ index 26f1efe..ca6f4b0 100644
      }
  
      @Override
-@@ -145,6 +151,16 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+@@ -145,6 +164,16 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
                      return behaviorcontrol.tryStart(level, body, timestamp);
                  }).findFirst();
              }
@@ -87,7 +121,7 @@ index 26f1efe..ca6f4b0 100644
          },
          TRY_ALL {
              @Override
-@@ -155,10 +171,22 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+@@ -155,10 +184,22 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
                      behaviorcontrol.tryStart(level, body, timestamp);
                  });
              }
