@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
-index d25ba80cc..608d39444 100644
+index d25ba80cc..127757060 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
 +++ b/src/main/java/net/minecraft/world/entity/Entity.java
 @@ -415,7 +415,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
@@ -12,7 +12,32 @@ index d25ba80cc..608d39444 100644
          this.insideEffectCollector = new InsideBlockEffectApplier.StepBasedCollector();
          this.customData = CustomData.EMPTY;
          this.type = type;
-@@ -938,14 +939,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -782,12 +783,21 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     protected void computeSpeed() {
++        Vec3 pos = this.position();
+         if (this.lastKnownPosition == null) {
+-            this.lastKnownPosition = this.position();
++            this.lastKnownPosition = pos;
++            this.lastKnownSpeed = Vec3.ZERO;
++            return;
++        }
++
++        if (pos == this.lastKnownPosition || (pos.x == this.lastKnownPosition.x && pos.y == this.lastKnownPosition.y && pos.z == this.lastKnownPosition.z)) {
++            this.lastKnownSpeed = Vec3.ZERO;
++            this.lastKnownPosition = pos;
++            return;
+         }
+ 
+-        this.lastKnownSpeed = this.position().subtract(this.lastKnownPosition);
+-        this.lastKnownPosition = this.position();
++        this.lastKnownSpeed = pos.subtract(this.lastKnownPosition);
++        this.lastKnownPosition = pos;
+     }
+ 
+     public void setSharedFlagOnFire(boolean value) {
+@@ -938,14 +948,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      protected void checkSupportingBlock(boolean onGround, @Nullable Vec3 movement) {
          if (onGround) {
              AABB aabb = this.getBoundingBox();
@@ -35,29 +60,51 @@ index d25ba80cc..608d39444 100644
                      this.mainSupportingBlockPos = optional;
                  }
              } else {
-@@ -1365,7 +1369,11 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1086,7 +1099,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+                 float f = this.getBlockSpeedFactor();
+ 
+-                this.setDeltaMovement(this.getDeltaMovement().multiply((double) f, 1.0D, (double) f));
++                if (f != 1.0F) {
++                    this.setDeltaMovement(this.getDeltaMovement().multiply((double) f, 1.0D, (double) f));
++                }
+                 profilerfiller.pop();
+             }
+         }
+@@ -1363,9 +1378,16 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             if (offset <= 1.0E-5F) {
+                 return blockpos;
              } else {
++                int targetY = Mth.floor(this.position.y - (double) offset);
++                if (targetY == blockpos.getY()) {
++                    return blockpos;
++                }
                  BlockState blockstate = this.level().getBlockState(blockpos);
  
 -                return ((double) offset > 0.5D || !blockstate.is(BlockTags.FENCES)) && !blockstate.is(BlockTags.WALLS) && !(blockstate.getBlock() instanceof FenceGateBlock) ? blockpos.atY(Mth.floor(this.position.y - (double) offset)) : blockpos;
 +                if (((double) offset > 0.5D || !blockstate.is(BlockTags.FENCES)) && !blockstate.is(BlockTags.WALLS) && !(blockstate.getBlock() instanceof FenceGateBlock)) {
-+                    int targetY = Mth.floor(this.position.y - (double) offset);
-+                    return targetY == blockpos.getY() ? blockpos : blockpos.atY(targetY);
++                    return blockpos.atY(targetY);
 +                }
 +                return blockpos;
              }
          } else {
              int i = Mth.floor(this.position.x);
-@@ -1442,7 +1450,7 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1441,9 +1463,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
  
      private Vec3 collide(Vec3 movement) {
++        if (movement.lengthSqr() == 0.0D) {
++            return movement;
++        }
          AABB aabb = this.getBoundingBox();
 -        List<VoxelShape> list = this.level().getEntityCollisions(this, aabb.expandTowards(movement).expandTowards(0.0D, (double) this.maxUpStep(), 0.0D));
+-        Vec3 vec31 = movement.lengthSqr() == 0.0D ? movement : collideBoundingBox(this, movement, aabb, this.level(), list);
 +        List<VoxelShape> list = this.level().getEntityCollisions(this, aabb.expandTowards(movement));
-         Vec3 vec31 = movement.lengthSqr() == 0.0D ? movement : collideBoundingBox(this, movement, aabb, this.level(), list);
++        Vec3 vec31 = collideBoundingBox(this, movement, aabb, this.level(), list);
          boolean flag = movement.x != vec31.x;
          boolean flag1 = movement.y != vec31.y;
-@@ -1457,18 +1465,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         boolean flag2 = movement.z != vec31.z;
+@@ -1457,18 +1482,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  aabb2 = aabb2.expandTowards(0.0D, (double) -1.0E-5F, 0.0D);
              }
  
@@ -80,7 +127,7 @@ index d25ba80cc..608d39444 100644
              }
          }
  
-@@ -1480,10 +1480,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1480,10 +1497,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
  
          for (VoxelShape voxelshape : colliders) {
              DoubleList doublelist = voxelshape.getCoords(Direction.Axis.Y);
@@ -93,7 +140,7 @@ index d25ba80cc..608d39444 100644
                  float f2 = (float) (d0 - boundingBox.minY);
  
                  if (f2 >= 0.0F && f2 != stepHeightToSkip) {
-@@ -1502,16 +1501,15 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1502,16 +1518,15 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          return afloat;
      }
  
@@ -116,7 +163,7 @@ index d25ba80cc..608d39444 100644
      }
  
      public static List<VoxelShape> collectAllColliders(@Nullable Entity source, Level level, AABB boundingBox) {
-@@ -1553,21 +1551,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1553,21 +1568,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          if (shapes.isEmpty()) {
              return movement;
          } else {
@@ -151,7 +198,7 @@ index d25ba80cc..608d39444 100644
          }
      }
  
-@@ -1601,122 +1603,262 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1601,122 +1620,262 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
      // CraftBukkit end
  
@@ -312,7 +359,7 @@ index d25ba80cc..608d39444 100644
 -            longset.clear();
 -        }
 -    }
--
+ 
 -    private int checkInsideBlocks(Vec3 from, Vec3 to, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
 -        AABB aabb;
 -        boolean flag;
@@ -322,7 +369,7 @@ index d25ba80cc..608d39444 100644
 -            aabb = this.makeBoundingBox(to).deflate((double) 1.0E-5F);
 -            flag = from.distanceToSqr(to) > Mth.square(0.9999900000002526D);
 -            Level level = this.level;
- 
+-
 -            if (level instanceof ServerLevel serverlevel) {
 -                if (serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
 -                    flag1 = true;
@@ -506,29 +553,75 @@ index d25ba80cc..608d39444 100644
      }
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
-@@ -2798,11 +2940,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
-             float f = this.dimensions.width() * 0.8F;
-             AABB aabb = AABB.ofSize(this.getEyePosition(), (double) f, 1.0E-6D, (double) f);
+@@ -1945,9 +2104,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
  
+     private boolean isInRain() {
++        Level level = this.level();
++        if (!level.isRaining()) {
++            return false;
++        }
+         BlockPos blockpos = this.blockPosition();
+ 
+-        return this.level().isRainingAt(blockpos) || this.level().isRainingAt(BlockPos.containing((double) blockpos.getX(), this.getBoundingBox().maxY, (double) blockpos.getZ()));
++        if (level.isRainingAt(blockpos)) {
++            return true;
++        }
++        int maxY = Mth.floor(this.getBoundingBox().maxY);
++        return maxY != blockpos.getY() && level.isRainingAt(new BlockPos(blockpos.getX(), maxY, blockpos.getZ()));
+     }
+ 
+     public boolean isInWaterOrRain() {
+@@ -2202,7 +2369,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     public final Vec3 oldPosition() {
+-        return new Vec3(this.xOld, this.yOld, this.zOld);
++        return this.xOld == this.position.x && this.yOld == this.position.y && this.zOld == this.position.z
++                ? this.position
++                : new Vec3(this.xOld, this.yOld, this.zOld);
+     }
+ 
+     public float distanceTo(Entity entity) {
+@@ -2795,14 +2964,38 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         if (this.noPhysics) {
+             return false;
+         } else {
+-            float f = this.dimensions.width() * 0.8F;
+-            AABB aabb = AABB.ofSize(this.getEyePosition(), (double) f, 1.0E-6D, (double) f);
+-
 -            return BlockPos.betweenClosedStream(aabb).anyMatch((blockpos) -> {
 -                BlockState blockstate = this.level().getBlockState(blockpos);
 -
 -                return !blockstate.isAir() && blockstate.isSuffocating(this.level(), blockpos) && Shapes.joinIsNotEmpty(blockstate.getCollisionShape(this.level(), blockpos).move((Vec3i) blockpos), Shapes.create(aabb), BooleanOp.AND);
 -            });
++            double halfW = (double) (this.dimensions.width() * 0.8F) * 0.5D;
++            double eyeX = this.position.x;
++            double eyeY = this.position.y + (double) this.eyeHeight;
++            double eyeZ = this.position.z;
++            double boxMinX = eyeX - halfW, boxMaxX = eyeX + halfW;
++            double boxMinY = eyeY - 5.0E-7D, boxMaxY = eyeY + 5.0E-7D;
++            double boxMinZ = eyeZ - halfW, boxMaxZ = eyeZ + halfW;
++
 +            // Same inclusive, X-first scan as betweenClosedStream without a stream per living entity.
-+            int minX = Mth.floor(aabb.minX), minY = Mth.floor(aabb.minY), minZ = Mth.floor(aabb.minZ);
-+            int width = Mth.floor(aabb.maxX) - minX + 1;
-+            int height = Mth.floor(aabb.maxY) - minY + 1;
-+            int depth = Mth.floor(aabb.maxZ) - minZ + 1;
++            int minX = Mth.floor(boxMinX), minY = Mth.floor(boxMinY), minZ = Mth.floor(boxMinZ);
++            int width = Mth.floor(boxMaxX) - minX + 1;
++            int height = Mth.floor(boxMaxY) - minY + 1;
++            int depth = Mth.floor(boxMaxZ) - minZ + 1;
 +            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++            VoxelShape eyeShape = null;
 +            for (int z = 0; z < depth; ++z) {
 +                for (int y = 0; y < height; ++y) {
 +                    for (int x = 0; x < width; ++x) {
 +                        pos.set(minX + x, minY + y, minZ + z);
 +                        BlockState state = this.level().getBlockState(pos);
-+                        if (!state.isAir() && state.isSuffocating(this.level(), pos)
-+                                && Shapes.joinIsNotEmpty(state.getCollisionShape(this.level(), pos).move(pos), Shapes.create(aabb), BooleanOp.AND)) {
-+                            return true;
++                        if (!state.isAir() && state.isSuffocating(this.level(), pos)) {
++                            if (eyeShape == null) {
++                                eyeShape = Shapes.create(new AABB(boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ));
++                            }
++                            if (Shapes.joinIsNotEmpty(state.getCollisionShape(this.level(), pos).move(pos), eyeShape, BooleanOp.AND)) {
++                                return true;
++                            }
 +                        }
 +                    }
 +                }
@@ -537,7 +630,17 @@ index d25ba80cc..608d39444 100644
          }
      }
  
-@@ -3513,7 +3669,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3465,7 +3658,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     public void updateDynamicGameEventListener(BiConsumer<DynamicGameEventListener<?>, ServerLevel> action) {}
+ 
+     public @Nullable PlayerTeam getTeam() {
+-        return this.level().getScoreboard().getPlayersTeam(this.getScoreboardName());
++        net.minecraft.world.scores.Scoreboard scoreboard = this.level().getScoreboard();
++        return scoreboard.hasPlayerTeams() ? scoreboard.getPlayersTeam(this.getScoreboardName()) : null;
+     }
+ 
+     public final boolean isAlliedTo(@Nullable Entity other) {
+@@ -3513,7 +3707,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
  
      public void setAirSupply(int supply) {
          // CraftBukkit start

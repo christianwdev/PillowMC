@@ -1,0 +1,88 @@
+diff --git a/src/main/java/net/minecraft/world/item/enchantment/EnchantmentHelper.java b/src/main/java/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+index 928b233..032a55b 100644
+--- a/src/main/java/net/minecraft/world/item/enchantment/EnchantmentHelper.java
++++ b/src/main/java/net/minecraft/world/item/enchantment/EnchantmentHelper.java
+@@ -169,14 +169,24 @@ public class EnchantmentHelper {
+         }
+     }
+ 
++    private static final EquipmentSlot[] EQUIPMENT_SLOTS = EquipmentSlot.values();
++
+     private static void runIterationOnEquipment(LivingEntity owner, EnchantmentHelper.EnchantmentInSlotVisitor method) {
+-        for (EquipmentSlot equipmentslot : EquipmentSlot.VALUES) {
++        int mask = owner.getNonEmptyEquipmentMask();
++
++        while (mask != 0) {
++            int ord = Integer.numberOfTrailingZeros(mask);
++            mask &= mask - 1;
++            EquipmentSlot equipmentslot = EQUIPMENT_SLOTS[ord];
+             runIterationOnItem(owner.getItemBySlot(equipmentslot), equipmentslot, owner, method);
+         }
+ 
+     }
+ 
+     public static boolean isImmuneToDamage(ServerLevel serverLevel, LivingEntity victim, DamageSource source) {
++        if (victim.getNonEmptyEquipmentMask() == 0) {
++            return false;
++        }
+         MutableBoolean mutableboolean = new MutableBoolean();
+ 
+         runIterationOnEquipment(victim, (holder, i, enchantediteminuse) -> {
+@@ -186,6 +196,9 @@ public class EnchantmentHelper {
+     }
+ 
+     public static float getDamageProtection(ServerLevel serverLevel, LivingEntity victim, DamageSource source) {
++        if (victim.getNonEmptyEquipmentMask() == 0) {
++            return 0.0F;
++        }
+         MutableFloat mutablefloat = new MutableFloat(0.0F);
+ 
+         runIterationOnEquipment(victim, (holder, i, enchantediteminuse) -> {
+@@ -252,7 +265,7 @@ public class EnchantmentHelper {
+     }
+ 
+     public static void doPostAttackEffectsWithItemSourceOnBreak(ServerLevel serverLevel, Entity victim, DamageSource damageSource, @Nullable ItemStack source, @Nullable Consumer<ItemStack> attackerlessOnBreak) {
+-        if (victim instanceof LivingEntity livingentity) {
++        if (victim instanceof LivingEntity livingentity && livingentity.getNonEmptyEquipmentMask() != 0) {
+             runIterationOnEquipment(livingentity, (holder, i, enchantediteminuse) -> {
+                 ((Enchantment) holder.value()).doPostAttack(serverLevel, i, enchantediteminuse, EnchantmentTarget.VICTIM, victim, damageSource);
+             });
+@@ -279,6 +292,9 @@ public class EnchantmentHelper {
+     }
+ 
+     public static void runLocationChangedEffects(ServerLevel serverLevel, LivingEntity entity) {
++        if (entity.getNonEmptyEquipmentMask() == 0) {
++            return;
++        }
+         runIterationOnEquipment(entity, (holder, i, enchantediteminuse) -> {
+             ((Enchantment) holder.value()).runLocationChangedEffects(serverLevel, i, enchantediteminuse, entity);
+         });
+@@ -291,6 +307,9 @@ public class EnchantmentHelper {
+     }
+ 
+     public static void stopLocationBasedEffects(LivingEntity entity) {
++        if (entity.getNonEmptyEquipmentMask() == 0) {
++            return;
++        }
+         runIterationOnEquipment(entity, (holder, i, enchantediteminuse) -> {
+             ((Enchantment) holder.value()).stopLocationBasedEffects(i, enchantediteminuse, entity);
+         });
+@@ -303,6 +322,9 @@ public class EnchantmentHelper {
+     }
+ 
+     public static void tickEffects(ServerLevel serverLevel, LivingEntity entity) {
++        if (entity.getNonEmptyEquipmentMask() == 0) {
++            return;
++        }
+         runIterationOnEquipment(entity, (holder, i, enchantediteminuse) -> {
+             ((Enchantment) holder.value()).tick(serverLevel, i, enchantediteminuse, entity);
+         });
+@@ -613,7 +635,7 @@ public class EnchantmentHelper {
+             List<EnchantmentInstance> list1 = getAvailableEnchantmentResults(enchantmentCost, itemStack, source);
+ 
+             if (!list1.isEmpty()) {
+-                Optional optional = WeightedRandom.getRandomItem(random, list1, EnchantmentInstance::weight);
++                Optional<EnchantmentInstance> optional = WeightedRandom.getRandomItem(random, list1, EnchantmentInstance::weight);
+ 
+                 Objects.requireNonNull(list);
+                 optional.ifPresent(list::add);
