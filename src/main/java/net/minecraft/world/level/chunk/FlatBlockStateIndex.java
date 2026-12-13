@@ -28,8 +28,8 @@ public final class FlatBlockStateIndex {
     // !isAir && !isRandomlyTicking && getFluidState().isEmpty()
     private static final boolean[] plainSolid = new boolean[TABLE_SIZE];
     private static final boolean[] air = new boolean[TABLE_SIZE];
-    // Incremented whenever Holder.Reference.bindTags updates tag sets (automatic reload-safe invalidation)
-    private static volatile int tagEpoch = 1;
+    // Incremented atomically whenever Holder.Reference.bindTags updates tag sets (automatic reload-safe invalidation)
+    private static final java.util.concurrent.atomic.AtomicInteger TAG_EPOCH = new java.util.concurrent.atomic.AtomicInteger(1);
 
     static {
         air[0] = true;
@@ -38,11 +38,11 @@ public final class FlatBlockStateIndex {
     private FlatBlockStateIndex() {}
 
     public static int tagEpoch() {
-        return tagEpoch;
+        return TAG_EPOCH.get();
     }
 
     public static void bumpTagEpoch() {
-        ++tagEpoch;
+        TAG_EPOCH.incrementAndGet();
     }
 
     public static int idOf(BlockState state) {

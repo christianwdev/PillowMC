@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-index a538227a2..d053dd90b 100644
+index a538227a2..7ea2543a5 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 @@ -104,6 +104,22 @@ public abstract class BlockBehaviour implements FeatureElement {
@@ -33,7 +33,24 @@ index a538227a2..d053dd90b 100644
      }
  
      public BlockBehaviour.Properties properties() {
-@@ -803,14 +820,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -480,7 +497,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+             this.isValidSpawn = (blockstate, blockgetter, blockpos, entitytype) -> {
+                 return blockstate.isFaceSturdy(blockgetter, blockpos, Direction.UP) && blockstate.getLightEmission() < 14;
+             };
+-            this.isRedstoneConductor = BlockBehaviour.BlockStateBase::isCollisionShapeFullBlock;
++            this.isRedstoneConductor = BlockBehaviour.Properties.DEFAULT_REDSTONE_CONDUCTOR;
+             this.isSuffocating = (blockstate, blockgetter, blockpos) -> {
+                 return blockstate.is(BlockTags.CAUSES_SUFFOCATION) && blockstate.isCollisionShapeFullBlock(blockgetter, blockpos);
+             };
+@@ -496,6 +513,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+             this.requiredFeatures = FeatureFlags.VANILLA_SET;
+         }
+ 
++        private static final BlockBehaviour.StatePredicate DEFAULT_REDSTONE_CONDUCTOR = BlockBehaviour.BlockStateBase::isCollisionShapeFullBlock;
+         public static BlockBehaviour.Properties of() {
+             return new BlockBehaviour.Properties();
+         }
+@@ -803,14 +821,9 @@ public abstract class BlockBehaviour implements FeatureElement {
  
      public abstract static class BlockStateBase extends StateHolder<Block, BlockState> implements TypedInstance<Block> {
  
@@ -50,15 +67,24 @@ index a538227a2..d053dd90b 100644
          private final boolean useShapeForLightOcclusion;
          private final boolean isAir;
          private final boolean ignitedByLava;
-@@ -839,7 +851,6 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -839,9 +852,15 @@ public abstract class BlockBehaviour implements FeatureElement {
          private boolean isRandomlyTicking;
          private boolean solidRender;
          private VoxelShape occlusionShape;
 -        private VoxelShape[] occlusionShapesByFace;
          private boolean propagatesSkylightDown;
          private int lightDampening;
++        // PillowMC: packed tag-independent immutable state flags (bit 0: hasBlockEntity, 1: hasAnalogOutputSignal, 2: emissiveRendering, 3: defaultRedstoneConductor, 7: initialized)
++        private byte pillowFlags;
++        private static final int PFLAG_HAS_BLOCK_ENTITY = 1;
++        private static final int PFLAG_HAS_ANALOG_OUTPUT = 1 << 1;
++        private static final int PFLAG_EMISSIVE_RENDERING = 1 << 2;
++        private static final int PFLAG_DEFAULT_REDSTONE_CONDUCTOR = 1 << 3;
++        private static final int PFLAG_INIT = 1 << 7;
  
-@@ -899,18 +910,6 @@ public abstract class BlockBehaviour implements FeatureElement {
+         protected BlockStateBase(Block owner, Property<?>[] propertyKeys, Comparable<?>[] propertyValues) {
+             super(owner, propertyKeys, propertyValues);
+@@ -899,20 +918,16 @@ public abstract class BlockBehaviour implements FeatureElement {
              this.legacySolid = this.calculateSolid();
              this.occlusionShape = this.canOcclude ? ((Block) this.owner).getOcclusionShape(this.asState()) : Shapes.empty();
              this.solidRender = Block.isShapeFullBlock(this.occlusionShape);
@@ -76,8 +102,18 @@ index a538227a2..d053dd90b 100644
 -
              this.propagatesSkylightDown = ((Block) this.owner).propagatesSkylightDown(this.asState());
              this.lightDampening = ((Block) this.owner).getLightDampening(this.asState());
++            BlockState self = this.asState();
++            Block blk = (Block) this.owner;
++            int pf = PFLAG_INIT;
++            if (blk instanceof EntityBlock) pf |= PFLAG_HAS_BLOCK_ENTITY;
++            if (blk.hasAnalogOutputSignal(self)) pf |= PFLAG_HAS_ANALOG_OUTPUT;
++            if (this.emissiveRendering.test(self)) pf |= PFLAG_EMISSIVE_RENDERING;
++            if (this.isRedstoneConductor == BlockBehaviour.Properties.DEFAULT_REDSTONE_CONDUCTOR) pf |= PFLAG_DEFAULT_REDSTONE_CONDUCTOR;
++            this.pillowFlags = (byte) pf;
          }
-@@ -943,7 +942,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+ 
+         public Block getBlock() {
+@@ -943,7 +958,9 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public VoxelShape getFaceOcclusionShape(Direction direction) {
@@ -88,7 +124,47 @@ index a538227a2..d053dd90b 100644
          }
  
          public VoxelShape getOcclusionShape() {
-@@ -1320,7 +1321,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -993,7 +1010,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         public boolean emissiveRendering() {
+-            return this.emissiveRendering.test(this.asState());
++            int pf = this.pillowFlags;
++            return (pf & PFLAG_INIT) != 0 ? (pf & PFLAG_EMISSIVE_RENDERING) != 0 : this.emissiveRendering.test(this.asState());
+         }
+ 
+         public float getShadeBrightness(BlockGetter level, BlockPos pos) {
+@@ -1001,6 +1019,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         public boolean isRedstoneConductor(BlockGetter level, BlockPos pos) {
++            if ((this.pillowFlags & PFLAG_DEFAULT_REDSTONE_CONDUCTOR) != 0 && this.cache != null) {
++                return this.cache.isCollisionShapeFullBlock;
++            }
+             return this.isRedstoneConductor.test(this.asState(), level, pos);
+         }
+ 
+@@ -1021,7 +1042,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         public boolean hasAnalogOutputSignal() {
+-            return this.getBlock().hasAnalogOutputSignal(this.asState());
++            int pf = this.pillowFlags;
++            return (pf & PFLAG_INIT) != 0 ? (pf & PFLAG_HAS_ANALOG_OUTPUT) != 0 : this.getBlock().hasAnalogOutputSignal(this.asState());
+         }
+ 
+         public int getAnalogOutputSignal(Level level, BlockPos pos, Direction direction) {
+@@ -1239,7 +1261,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         public boolean hasBlockEntity() {
+-            return this.getBlock() instanceof EntityBlock;
++            int pf = this.pillowFlags;
++            return (pf & PFLAG_INIT) != 0 ? (pf & PFLAG_HAS_BLOCK_ENTITY) != 0 : this.getBlock() instanceof EntityBlock;
+         }
+ 
+         public boolean shouldChangedStateKeepBlockEntity(BlockState oldState) {
+@@ -1320,7 +1343,7 @@ public abstract class BlockBehaviour implements FeatureElement {
              private static final int SUPPORT_TYPE_COUNT = SupportType.values().length;
              public final VoxelShape collisionShape;
              public final boolean largeCollisionShape;
@@ -97,7 +173,7 @@ index a538227a2..d053dd90b 100644
              public final boolean isCollisionShapeFullBlock;
  
              private Cache(BlockState state) {
-@@ -1333,20 +1334,21 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1333,20 +1356,21 @@ public abstract class BlockBehaviour implements FeatureElement {
                      this.largeCollisionShape = Arrays.stream(Direction.Axis.values()).anyMatch((direction_axis) -> {
                          return this.collisionShape.min(direction_axis) < 0.0D || this.collisionShape.max(direction_axis) > 1.0D;
                      });
