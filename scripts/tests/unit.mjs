@@ -15,7 +15,8 @@ const tests = {
   LightPackets: /Verified 1024 filtered light packets and 2000 concurrent snapshots, 256 void reload orders/,
   VarInts: /Verified 827800 VarInts across five buffer types and 15 partial writes/,
   SurfaceRules: /Verified 672000 surface gradient decisions with two random factories/,
-  PacketCompression: /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
+  PacketCompression: /Verified 1200 compression cases, limit and pipeline removal, exact=false/,
+  FastDeflate: /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=(true|false)/,
   FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
   ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
@@ -40,7 +41,8 @@ export async function verify(cwd, name, pattern, args=[], flags=[], cp=testPath)
 
 export function units(add) {
   for (const [name, pattern] of Object.entries(tests)) {
-    const flags = name === 'TerrainKernels' ? ['-Dpillow.test.expectVector=false'] : [];
+    const flags = name === 'TerrainKernels' ? ['-Dpillow.test.expectVector=false']
+      : name === 'PacketCompression' ? ['-Dpillow.test.fastDeflate=true'] : [];
     add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
   }
   add('parity', 'LegacyBlocks', async cwd => {
@@ -78,7 +80,7 @@ export function units(add) {
   add('parity', 'StockMobAi', cwd => verify(cwd, 'MobAi', tests.MobAi, [], [], [classes, classpath('stock')].join(delimiter)));
   add('parity', 'StockLightPackets', cwd => verify(cwd, 'LightPackets', tests.LightPackets, [], [], [classes, classpath('stock')].join(delimiter)));
   add('parity', 'StockVarInts', cwd => verify(cwd, 'VarInts', tests.VarInts, [], [], [classes, classpath('stock')].join(delimiter)));
-  add('parity', 'StockPacketCompression', cwd => verify(cwd, 'PacketCompression', tests.PacketCompression, [], ['-Dpillow.test.stock=true'], [classes, classpath('stock')].join(delimiter)));
+  add('parity', 'StockPacketCompression', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/, [], ['-Dpillow.test.stock=true'], [classes, classpath('stock')].join(delimiter)));
   add('unit', 'VectorKernels', async cwd => {
     const flags = [vector, '-Dpillow.test.expectVector=true'];
     const output = await verify(cwd, 'TerrainKernels', tests.TerrainKernels, [], flags);
@@ -93,8 +95,11 @@ export function units(add) {
     }
   });
   add('native', 'NativeWrites', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=true/, ['native'], nativeArgs));
-  add('unit', 'PacketFallback', cwd => verify(cwd, 'PacketCompression', tests.PacketCompression,
-    [], ['-Dpillowmc.nativePackets=true']));
+  add('native', 'NativeFastDeflate', cwd => verify(cwd, 'FastDeflate', /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=true/, ['10000'], nativeArgs));
+  add('unit', 'PacketJdkExact', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
+    [], ['-Dpillowmc.fastDeflate=false']));
+  add('unit', 'PacketFallback', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
+    [], ['-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false']));
   add('native', 'NativePackets', cwd => verify(cwd, 'PacketCompression', /1200 compression cases, limit and pipeline removal, exact=false/,
-    [], [...nativeArgs, '-Dpillowmc.nativePackets=true', '-Dpillow.test.nativePackets=true']));
+    [], [...nativeArgs, '-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false', '-Dpillow.test.nativePackets=true']));
 }

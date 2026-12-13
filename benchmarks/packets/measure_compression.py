@@ -72,9 +72,12 @@ def main():
         for engine in ENGINES[i:] + ENGINES[:i]:
             name = f"{i + 1}-{engine}"
             cmd = ["taskset", "-c", str(args.cpu), "java", *FLAGS]
-            if engine == "native":
+            if engine == "jdk":
+                cmd.append("-Dpillowmc.fastDeflate=false")
+            elif engine == "native":
                 cmd.extend(["--enable-native-access=ALL-UNNAMED", "-Dpillowmc.nativePackets=true",
-                            "-Dpillow.test.nativePackets=true", "-Dpillowmc.libdeflate=" + str(args.libdeflate)])
+                            "-Dpillowmc.fastDeflate=false", "-Dpillow.test.nativePackets=true",
+                            "-Dpillowmc.libdeflate=" + str(args.libdeflate)])
             cp = paths["stock" if engine == "stock" else "candidate"]
             cmd.extend(["-cp", str(classes) + os.pathsep + cp, "net.minecraft.network.VerifyPacketCompression", corpus])
             log = args.work / (name + ".log")

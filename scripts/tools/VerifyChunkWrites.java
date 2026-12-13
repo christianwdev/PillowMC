@@ -46,6 +46,7 @@ public final class VerifyChunkWrites {
                 tag.putByteArray("payload", payload);
                 checkStream(tag);
             }
+            checkScratchRetentionAndFallback(expectNative);
             System.out.println("Verified " + count + " scheduled ticks and 12 zlib records, native=" + expectNative);
         } finally {
             net.minecraft.util.Util.shutdownExecutors();
@@ -208,6 +209,74 @@ public final class VerifyChunkWrites {
         }
         try (var in = new InflaterInputStream(new ByteArrayInputStream(record, 5, record.length - 5))) {
             if (!Arrays.equals(expected.toByteArray(), in.readAllBytes())) throw new AssertionError("NBT changed");
+        }
+    }
+
+    private static void checkScratchRetentionAndFallback(boolean expectNative) throws Exception {
+        // Compress a 2 MiB chunk followed by a 1 KiB chunk, then verify WriteScratch does not retain >256 KiB buffers.
+        CompoundTag huge = new CompoundTag();
+        huge.putByteArray("big", new byte[2 * 1024 * 1024]);
+        checkStream(huge);
+        CompoundTag small = new CompoundTag();
+        small.putByteArray("small", new byte[1024]);
+        checkStream(small);
+
+        var scratchField = RegionFile.class.getDeclaredField("WRITE_SCRATCH");
+        scratchField.setAccessible(true);
+        var idleScratch = (net.minecraft.util.IdleScratch<?>) scratchField.get(null);
+        Object ws = idleScratch.get();
+
+        var outBufField = ws.getClass().getDeclaredField("outBuf");
+        outBufField.setAccessible(true);
+        byte[] outBuf = (byte[]) outBufField.get(ws);
+        if (outBuf.length > 256 * 1024) {
+            throw new AssertionError("WriteScratch retained oversized outBuf: " + outBuf.length);
+        }
+
+        var nbtOutField = ws.getClass().getDeclaredField("nbtOut");
+        nbtOutField.setAccessible(true);
+        Object nbtOut = nbtOutField.get(ws);
+        var backingField = nbtOut.getClass().getDeclaredField("buf");
+        backingField.setAccessible(true);
+        byte[] nbtBuf = (byte[]) backingField.get(nbtOut);
+        if (nbtBuf.length > 256 * 1024) {
+            throw new AssertionError("WriteScratch retained oversized nbtOut buffer: " + nbtBuf.length);
+        }
+
+        // L1: Verify Native -> Fast -> JDK priority (2 MiB chunk exceeded native 128 KiB cap, so FastDeflater handled it without allocating JDK Deflater)
+        if (net.minecraft.util.FastDeflater.isEnabled()) {
+            var fastField = ws.getClass().getDeclaredField("fastWriter");
+            fastField.setAccessible(true);
+            var defField = ws.getClass().getDeclaredField("deflater");
+            defField.setAccessible(true);
+            if (fastField.get(ws) == null) {
+                throw new AssertionError("Expected lazy FastDeflater to activate (expectNative=" + expectNative + ")");
+            }
+            if (defField.get(ws) != null) {
+                throw new AssertionError("JDK Deflater unexpectedly allocated when FastDeflater was eligible");
+            }
+        }
+
+        // M1 (JDK fallback): Exceed FastDeflater.MAX_INPUT_SIZE (16 MiB + 1) to force JDK Deflater fallback,
+        // then verify outBuf, nbtOut, and Deflater input reference are all released after completion.
+        CompoundTag overFast = new CompoundTag();
+        overFast.putByteArray("huge", new byte[net.minecraft.util.FastDeflater.MAX_INPUT_SIZE + 1]);
+        byte[] overRec = RegionFile.tryCompressChunk(overFast);
+        if (overRec == null || overRec.length <= 5 || overRec[4] != 2) {
+            throw new AssertionError("Failed to compress >16 MiB chunk via JDK fallback");
+        }
+        checkStream(small);
+        if (((byte[]) outBufField.get(ws)).length > 256 * 1024) {
+            throw new AssertionError("WriteScratch retained oversized outBuf after JDK fallback");
+        }
+        if (((byte[]) backingField.get(nbtOut)).length > 256 * 1024) {
+            throw new AssertionError("WriteScratch retained oversized nbtOut after JDK fallback");
+        }
+        var defField = ws.getClass().getDeclaredField("deflater");
+        defField.setAccessible(true);
+        java.util.zip.Deflater jdkDef = (java.util.zip.Deflater) defField.get(ws);
+        if (jdkDef == null || jdkDef.getBytesRead() != 0L || !jdkDef.needsInput()) {
+            throw new AssertionError("JDK Deflater was not reset after fallback compression");
         }
     }
 }

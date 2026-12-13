@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..4aabee815 100644
+index 8ea795818..a0d863345 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,20 +5,30 @@ import com.google.common.annotations.VisibleForTesting;
@@ -121,9 +121,7 @@ index 8ea795818..4aabee815 100644
 +            int sector = getSectorNumber(offset);
 +            int numSectors = getNumSectors(offset);
 +            if (numSectors == 255) {
-                 ByteBuffer realLen = ByteBuffer.allocate(4);
--                this.file.read(realLen, j * 4096);
--                k = (realLen.getInt(0) + 4) / 4096 + 1;
++                ByteBuffer realLen = ByteBuffer.allocate(4);
 +                readFully(this.file, realLen, (long) sector * 4096L);
 +                numSectors = (realLen.getInt(0) + 4) / 4096 + 1;
 +            }
@@ -163,18 +161,11 @@ index 8ea795818..4aabee815 100644
 +                    return null;
 +                }
 +                JvmProfiler.INSTANCE.onRegionFileRead(this.info, pos, this.version, compressedLen);
-             }
--            // Spigot end
--            int l = k * 4096;
--            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
++            }
 +        } finally {
 +            this.rwLock.readLock().unlock();
 +        }
- 
--            this.file.read(bytebuffer, (long) (j * 4096));
--            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
--            if (bytebuffer.remaining() < 5) {
--                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
++
 +        if (externalStream != null) {
 +            try (DataInputStream dis = externalStream) {
 +                return NbtIo.read((DataInput) dis);
@@ -223,7 +214,9 @@ index 8ea795818..4aabee815 100644
 +            int sector = getSectorNumber(offset);
 +            int numSectors = getNumSectors(offset);
 +            if (numSectors == 255) {
-+                ByteBuffer realLen = ByteBuffer.allocate(4);
+                 ByteBuffer realLen = ByteBuffer.allocate(4);
+-                this.file.read(realLen, j * 4096);
+-                k = (realLen.getInt(0) + 4) / 4096 + 1;
 +                readFully(this.file, realLen, (long) sector * 4096L);
 +                numSectors = (realLen.getInt(0) + 4) / 4096 + 1;
 +            }
@@ -320,7 +313,7 @@ index 8ea795818..4aabee815 100644
 +            }
 +            int offset = this.getOffset(pos);
 +            if (offset == 0) {
-                 return null;
++                return null;
 +            }
 +            int sector = getSectorNumber(offset);
 +            int numSectors = getNumSectors(offset);
@@ -355,9 +348,7 @@ index 8ea795818..4aabee815 100644
 +                if (externalStream == null) {
 +                    return null;
 +                }
-             } else {
--                int i1 = bytebuffer.getInt();
--                byte b0 = bytebuffer.get();
++            } else {
 +                if (compressedLen > bytesRead - 5) {
 +                    RegionFile.LOGGER.error("Chunk {} stream is truncated: expected {} but read {}", new Object[]{pos, compressedLen, bytesRead - 5});
 +                    return null;
@@ -391,9 +382,7 @@ index 8ea795818..4aabee815 100644
 +            return dis == null ? null : new DirectReadResult(null, NbtIo.read((DataInput) dis));
 +        }
 +    }
- 
--                if (i1 == 0) {
--                    RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
++
 +    private static DirectReadResult decodeDirectOrFallback(FastByteArrayDataInput input, byte[] buf, int off, int len, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) throws IOException {
 +        input.reset(buf, off, len);
 +        SerializableChunkData direct = FastChunkDeserializer.readChunkDirect(input, levelHeight, containerFactory, targetVersion);
@@ -435,12 +424,21 @@ index 8ea795818..4aabee815 100644
 +        try {
 +            if (this.closed) {
 +                throw CLOSED_SENTINEL;
-+            }
+             }
+-            // Spigot end
+-            int l = k * 4096;
+-            ByteBuffer bytebuffer = ByteBuffer.allocate(l);
 +            int i = this.getOffset(pos);
-+
+ 
+-            this.file.read(bytebuffer, (long) (j * 4096));
+-            ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
+-            if (bytebuffer.remaining() < 5) {
+-                RegionFile.LOGGER.error("Chunk {} header is truncated: expected {} but read {}", new Object[]{pos, l, bytebuffer.remaining()});
 +            if (i == 0) {
-+                return null;
-+            } else {
+                 return null;
+             } else {
+-                int i1 = bytebuffer.getInt();
+-                byte b0 = bytebuffer.get();
 +                int j = getSectorNumber(i);
 +                int k = getNumSectors(i);
 +                // Spigot start
@@ -452,7 +450,9 @@ index 8ea795818..4aabee815 100644
 +                // Spigot end
 +                int l = k * 4096;
 +                ByteBuffer bytebuffer = ByteBuffer.allocate(l);
-+
+ 
+-                if (i1 == 0) {
+-                    RegionFile.LOGGER.warn("Chunk {} is allocated, but stream is missing", pos);
 +                readFully(this.file, bytebuffer, (long) j * 4096L);
 +                ((java.nio.Buffer) bytebuffer).flip(); // CraftBukkit - decompile error
 +                if (bytebuffer.remaining() < 5) {
@@ -813,7 +813,7 @@ index 8ea795818..4aabee815 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -453,4 +882,732 @@ public class RegionFile implements AutoCloseable {
+@@ -453,4 +882,775 @@ public class RegionFile implements AutoCloseable {
  
          void run() throws IOException;
      }
@@ -968,20 +968,31 @@ index 8ea795818..4aabee815 100644
 +        private static final int DEFLATE_LEVEL = Integer.getInteger("pillowmc.deflateLevel", Deflater.DEFAULT_COMPRESSION);
 +        private static final int LEVEL = DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
 +                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION;
++        private static final int MAX_RETAINED_SCRATCH = 256 * 1024;
 +        private final @Nullable ChunkDeflater nativeWriter = ChunkDeflater.create(LEVEL);
-+        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate is active).
++        // PillowMC: lazy pure-Java FastDeflater (used by default when libdeflate is absent or declines >128 KiB records).
++        private net.minecraft.util.@Nullable FastDeflater fastWriter;
++        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate/FastDeflater is active).
 +        private @Nullable Deflater deflater;
 +        private byte[] outBuf = new byte[16384];
 +
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
 +            this.nbtOut.reset();
-+            NbtIo.write(tag, (java.io.DataOutput) this.nbtOut);
-+            return this.finishDeflate(versionId);
++            try {
++                NbtIo.write(tag, (java.io.DataOutput) this.nbtOut);
++                return this.finishDeflate(versionId);
++            } finally {
++                this.nbtOut.trimIfOversized(MAX_RETAINED_SCRATCH, 32768);
++            }
 +        }
 +
 +        byte @Nullable [] compressDeflateDirect(SerializableChunkData snapshot, boolean disposable, int versionId) {
 +            this.nbtOut.reset();
-+            return FastChunkDeserializer.tryWriteAndCompressDirect(snapshot, disposable, this.nbtOut, this.fallbackOut, () -> this.finishDeflate(versionId));
++            try {
++                return FastChunkDeserializer.tryWriteAndCompressDirect(snapshot, disposable, this.nbtOut, this.fallbackOut, () -> this.finishDeflate(versionId));
++            } finally {
++                this.nbtOut.trimIfOversized(MAX_RETAINED_SCRATCH, 32768);
++            }
 +        }
 +
 +        private byte[] finishDeflate(int versionId) throws IOException {
@@ -989,6 +1000,26 @@ index 8ea795818..4aabee815 100644
 +            byte[] rawBuf = this.nbtOut.backingArray();
 +
 +            byte[] result = this.nativeWriter == null ? null : this.nativeWriter.compress(rawBuf, rawLen);
++            if (result == null && net.minecraft.util.FastDeflater.isEnabled() && rawLen <= net.minecraft.util.FastDeflater.MAX_INPUT_SIZE) {
++                net.minecraft.util.FastDeflater fw = this.fastWriter;
++                if (fw == null) {
++                    this.fastWriter = fw = new net.minecraft.util.FastDeflater(LEVEL);
++                }
++                int needed = Math.addExact(5, net.minecraft.util.FastDeflater.maxCompressedSize(rawLen));
++                byte[] work;
++                if (needed <= MAX_RETAINED_SCRATCH) {
++                    if (this.outBuf.length < needed) {
++                        this.outBuf = new byte[Math.min(MAX_RETAINED_SCRATCH, Math.max(needed, this.outBuf.length << 1))];
++                    }
++                    work = this.outBuf;
++                } else {
++                    work = new byte[needed];
++                }
++                int written = fw.compressZlib(rawBuf, 0, rawLen, work, 5, work.length - 5);
++                if (written > 0) {
++                    result = Arrays.copyOf(work, 5 + written);
++                }
++            }
 +            if (result == null) result = this.compressJdk(rawBuf, rawLen);
 +            int headerLen = result.length - 4;
 +            result[0] = (byte) (headerLen >>> 24);
@@ -1003,25 +1034,30 @@ index 8ea795818..4aabee815 100644
 +            Deflater def = this.deflater;
 +            if (def == null) {
 +                this.deflater = def = new Deflater(LEVEL);
-+            } else {
++            }
++            try {
++                def.setInput(rawBuf, 0, rawLen);
++                def.finish();
++
++                byte[] buf = this.outBuf;
++                int total = 5;
++                while (!def.finished()) {
++                    if (total == buf.length) {
++                        buf = Arrays.copyOf(buf, buf.length << 1);
++                    }
++                    int n = def.deflate(buf, total, buf.length - total);
++                    if (n == 0 && !def.finished()) {
++                        throw new IOException("Incomplete chunk compression");
++                    }
++                    total += n;
++                }
++                if (buf.length <= MAX_RETAINED_SCRATCH) {
++                    this.outBuf = buf;
++                }
++                return Arrays.copyOf(buf, total);
++            } finally {
 +                def.reset();
 +            }
-+            def.setInput(rawBuf, 0, rawLen);
-+            def.finish();
-+
-+            int total = 5;
-+            while (!def.finished()) {
-+                if (total == this.outBuf.length) {
-+                    this.outBuf = Arrays.copyOf(this.outBuf, this.outBuf.length << 1);
-+                }
-+                int n = def.deflate(this.outBuf, total, this.outBuf.length - total);
-+                if (n == 0 && !def.finished()) {
-+                    throw new IOException("Incomplete chunk compression");
-+                }
-+                total += n;
-+            }
-+
-+            return Arrays.copyOf(this.outBuf, total);
 +        }
 +    }
 +
@@ -1040,6 +1076,13 @@ index 8ea795818..4aabee815 100644
 +
 +        void reset() {
 +            this.count = 0;
++        }
++
++        void trimIfOversized(int maxRetained, int resetCapacity) {
++            this.count = 0;
++            if (this.buf.length > maxRetained) {
++                this.buf = new byte[resetCapacity];
++            }
 +        }
 +
 +        int size() {
