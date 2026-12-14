@@ -6,6 +6,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Target Minecraft version from versions.json (e.g. 26.3)'
+        required: false
+        default: '26.3'
       tests:
         description: 'Optional space-separated test groups/cases (blank = full suite)'
         required: false
@@ -36,8 +40,8 @@ jobs:
       - name: Check test inventory, audit coverage, patches, and JS unit tests
         run: |
           node scripts/test.mjs --audit
-          node scripts/audit-report.mjs --check
-          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs benchmarks/capacity/metrics.test.mjs
+          node scripts/audit-report.mjs --all --check
+          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs scripts/tests/versions.test.mjs benchmarks/capacity/metrics.test.mjs
       - name: Run Python benchmark verifier unit tests
         run: |
           python3 -m unittest discover -s benchmarks/docker -v
@@ -57,25 +61,34 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+      - name: Resolve version metadata
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ('${{ inputs.version }}') { '${{ inputs.version }}' } else { '26.3' }
+          $desc = Get-Content "versions/$v/version.json" -Raw | ConvertFrom-Json
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "rev=$($desc.buildToolsRev)" >> $env:GITHUB_OUTPUT
+          "java=$($desc.java)" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '25'
-      - name: Restore stock Spigot 26.3 BuildTools cache
+          java-version: ${{ steps.ver.outputs.java }}
+      - name: Restore stock Spigot BuildTools cache
         id: cache-spigot
         uses: actions/cache@v4
         with:
           path: |
             buildtools
             ~/.m2/repository
-          key: spigot-26.3-buildtools-win-v1
-      - name: Build stock Spigot 26.3
+          key: spigot-${{ steps.ver.outputs.rev }}-buildtools-win-v1
+      - name: Build stock Spigot ${{ steps.ver.outputs.rev }}
         if: steps.cache-spigot.outputs.cache-hit != 'true'
         run: |
           New-Item -ItemType Directory -Force buildtools | Out-Null
           Set-Location buildtools
           Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
-          java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
+          java -jar BuildTools.jar --rev ${{ steps.ver.outputs.rev }} --compile SPIGOT
       - name: Reset cached Spigot working trees
         if: steps.cache-spigot.outputs.cache-hit == 'true'
         run: |
@@ -83,8 +96,8 @@ jobs:
           git -C buildtools/Spigot/Spigot-Server clean -fd
           git -C buildtools/Spigot/Spigot-API reset --hard HEAD
           git -C buildtools/Spigot/Spigot-API clean -fd
-      - name: Apply patches and package PillowMC
-        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools
+      - name: Apply patches and package PillowMC ${{ steps.ver.outputs.version }}
+        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools -Version ${{ steps.ver.outputs.version }}
       - name: Restore compiled libdeflate 1.24 cache
         id: cache-libdeflate
         uses: actions/cache@v4
@@ -114,7 +127,7 @@ jobs:
         run: |
           $jobs = if ('${{ inputs.jobs }}') { '${{ inputs.jobs }}' } else { '4' }
           $extra = if ('${{ inputs.tests }}'.Trim()) { '${{ inputs.tests }}'.Trim() -split '\s+' } else { @() }
-          node scripts/test.mjs "--jobs=$jobs" @extra
+          node scripts/test.mjs "--version=${{ steps.ver.outputs.version }}" "--jobs=$jobs" @extra
       - uses: actions/upload-artifact@v4
         if: always()
         with:

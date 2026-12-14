@@ -5,6 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { delimiter, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { getVersionConfig } from '../versions.mjs';
 
 export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const at = (...parts) => resolve(root, ...parts);
@@ -12,14 +13,15 @@ export const read = file => readFileSync(file, 'utf8');
 export const dir = path => { mkdirSync(path, { recursive: true }); return path; };
 export const files = path => readdirSync(path, {recursive: true}).map(f => join(path, f));
 const windows = process.platform === 'win32';
-const local = at('.tools/jdk25');
+const activeVersion = getVersionConfig();
+const local = at('.tools/jdk' + activeVersion.descriptor.java);
 const jdk = process.env.PILLOW_TEST_JDK || (existsSync(local) && filesIn(local)[0]) || process.env.JAVA_HOME;
 function filesIn(path) {
   return readdirSync(path, {withFileTypes:true}).filter(f => f.isDirectory()).map(f => join(path, f.name));
 }
 export const bin = tool => jdk ? join(jdk, 'bin', tool + (windows ? '.exe' : '')) : tool;
-export const candidate = resolve(process.env.PILLOW_JAR || at('buildtools/Spigot/Spigot-Server/target/spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar'));
-export const stock = resolve(process.env.SPIGOT_JAR || at('buildtools/spigot-26.3.jar'));
+export const candidate = resolve(process.env.PILLOW_JAR || at('buildtools/Spigot/Spigot-Server/target', activeVersion.descriptor.bootstrapJar));
+export const stock = resolve(process.env.SPIGOT_JAR || at('buildtools', activeVersion.descriptor.stockJar));
 export let scratch, classes, testPath;
 export function setup() {
   scratch = mkdtempSync(join(dir(at('.tools/tests')), 'run-'));

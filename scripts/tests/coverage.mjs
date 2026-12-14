@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { basename, relative, sep } from 'node:path';
 import { at, files, read } from './harness.mjs';
+import { getVersionConfig } from '../versions.mjs';
 
 function unique(values, label) {
   const seen = new Set();
@@ -26,32 +28,49 @@ export function validate(areas, sources, tests, tools) {
   for (const name of tools) assert.ok(registered.has(name), 'Unregistered Java verifier ' + name);
   for (const name of registered) assert.ok(used.has(name), 'No source area assigned to test ' + name);
   assert.deepEqual(unique(mapped, 'mapping'), unique(sources, 'source'),
-    'Update scripts/tests/coverage.json for added, removed or renamed sources');
+    'Update versions/<ver>/coverage.json for added, removed or renamed sources');
 }
 
-export function audit(cases) {
+export function audit(cases, versionId = null) {
+  const cfg = getVersionConfig(versionId);
   const sources = [];
-  for (const kind of ['vanilla','spigot','api']) {
-    const patches = files(at('patches', kind)).filter(f => f.endsWith('.patch'));
+  const patchDirs = {
+    vanilla: cfg.vanillaPatchDir,
+    spigot: cfg.spigotPatchDir,
+    api: cfg.apiPatchDir
+  };
+  for (const [kind, dir] of Object.entries(patchDirs)) {
+    const patches = existsSync(dir) ? files(dir).filter(f => f.endsWith('.patch')) : [];
     const paths = patches.map(file => {
       const headers = [...read(file).matchAll(/^\+\+\+ b\/(?:src\/main\/java\/)?([^\r\n]+)$/gm)];
       assert.equal(headers.length, 1, 'Expected one destination in ' + file);
       return kind === 'api' ? 'api/' + headers[0][1] : headers[0][1];
     });
     if (kind === 'vanilla') {
-      const manifest = read(at('patches/vanilla/manifest.txt')).trim().split(/\r?\n/);
+      const manifest = existsSync(cfg.manifestPath)
+        ? read(cfg.manifestPath).trim().split(/\r?\n/).filter(Boolean)
+        : [];
       assert.deepEqual(unique(manifest, 'manifest entry'), paths.sort(), 'Vanilla manifest differs from patches');
     }
     sources.push(...paths);
   }
-  const root = at('src/main/java');
-  sources.push(...files(root).filter(f => f.endsWith('.java')).map(f => relative(root,f).split(sep).join('/')));
-  const tools = files(at('scripts/tools')).filter(f => /^Verify.+\.java$/.test(basename(f)));
-  const areas = JSON.parse(read(at('scripts/tests/coverage.json')));
-  validate(areas, sources, cases.keys(), tools.map(f => basename(f,'.java').slice(6)));
-  for (const [area,{sources,checks}] of Object.entries(areas)) {
-    console.log('  ' + area + ' (' + sources.length + ') → ' + checks.join(', '));
+
+  // Merge common/ + versions/<ver>/src/ (version-specific classes may override common/ if declared)
+  const originals = new Set();
+  for (const dir of [cfg.commonSrcDir, cfg.versionSrcDir]) {
+    if (!existsSync(dir)) continue;
+    for (const f of files(dir).filter(x => x.endsWith('.java'))) {
+      originals.add(relative(dir, f).split(sep).join('/'));
+    }
   }
-  console.log('Audited', sources.length, 'server files,', tools.length, 'Java verifiers and', cases.size, 'test cases');
+  sources.push(...originals);
+
+  const tools = files(at('scripts/tools')).filter(f => /^Verify.+\.java$/.test(basename(f)));
+  const areas = JSON.parse(read(cfg.coveragePath));
+  validate(areas, sources, cases.keys(), tools.map(f => basename(f, '.java').slice(6)));
+  for (const [area, { sources: areaSources, checks }] of Object.entries(areas)) {
+    console.log('  ' + area + ' (' + areaSources.length + ') → ' + checks.join(', '));
+  }
+  console.log(`Audited [${cfg.id}]`, sources.length, 'server files,', tools.length, 'Java verifiers and', cases.size, 'test cases');
   return tools;
 }

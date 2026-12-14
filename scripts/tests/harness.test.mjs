@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { at, dir, files, requireLine, run } from './harness.mjs';
 import { validate } from './coverage.mjs';
+import { getVersionConfig, listVersions } from '../versions.mjs';
 import { view, inView, flightClock } from './flight.mjs';
 import { heapBytes, readRollup } from '../../benchmarks/plugins/memory.mjs';
 
@@ -52,13 +53,16 @@ test('Connected client memory rejects incomplete or inconsistent snapshots', () 
 });
 
 test('Git parses every checked-out patch including empty context lines', () => {
-  for (const kind of ['spigot', 'vanilla', 'api']) {
-    const patches = files(at('patches', kind)).filter(f => f.endsWith('.patch'));
-    assert.ok(patches.length > 0);
-    const result = execFileSync('git', ['apply', '--numstat', '--', ...patches], {
-      cwd: at(), encoding: 'utf8', windowsHide: true
-    });
-    assert.equal(result.trim().split(/\r?\n/).length, patches.length);
+  for (const ver of listVersions(undefined, { activeOnly: true })) {
+    const cfg = getVersionConfig(ver);
+    for (const dir of [cfg.spigotPatchDir, cfg.vanillaPatchDir, cfg.apiPatchDir]) {
+      const patches = files(dir).filter(f => f.endsWith('.patch'));
+      assert.ok(patches.length > 0, `Expected patches in ${dir}`);
+      const result = execFileSync('git', ['apply', '--numstat', '--', ...patches], {
+        cwd: at(), encoding: 'utf8', windowsHide: true
+      });
+      assert.equal(result.trim().split(/\r?\n/).length, patches.length);
+    }
   }
 });
 

@@ -1,9 +1,31 @@
 param(
-    [string]$BuildToolsDir = "$PSScriptRoot\..\buildtools"
+    [string]$BuildToolsDir = "$PSScriptRoot\..\buildtools",
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path "$PSScriptRoot\..").Path
+$registryPath = Join-Path $repoRoot "versions.json"
+if (-not (Test-Path $registryPath)) {
+    throw "Missing versions.json registry at $registryPath"
+}
+$registry = Get-Content $registryPath -Raw | ConvertFrom-Json
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = if ($env:PILLOW_MC_VERSION) { $env:PILLOW_MC_VERSION } else { $registry.defaultVersion }
+}
+$verEntry = $registry.versions.PSObject.Properties[$Version]
+if (-not $verEntry) {
+    $avail = ($registry.versions.PSObject.Properties.Name -join ", ")
+    throw "Unknown PillowMC version '$Version'. Available versions: $avail"
+}
+
+$versionDir = Join-Path $repoRoot ($verEntry.Value.dir -replace '/', '\')
+$descriptorPath = Join-Path $versionDir "version.json"
+if (-not (Test-Path $descriptorPath)) {
+    throw "Missing version descriptor: $descriptorPath"
+}
+$descriptor = Get-Content $descriptorPath -Raw | ConvertFrom-Json
+
 $bt = (Resolve-Path $BuildToolsDir).Path
 $spigotSrv = "$bt\Spigot\Spigot-Server"
 $spigotApi = "$bt\Spigot\Spigot-API"
@@ -19,9 +41,15 @@ if ($LASTEXITCODE -ne 0) { throw "Spigot-Server is missing required 'refs/tags/s
 git -C $spigotApi rev-parse --verify --quiet "refs/tags/stock-base^{commit}" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Spigot-API is missing required 'refs/tags/stock-base' git tag" }
 
-$spigotPatchDir = "$repoRoot\patches\spigot"
-$vanillaPatchDir = "$repoRoot\patches\vanilla"
-$apiPatchDir = "$repoRoot\patches\api"
+$patchesRel = if ($descriptor.paths.patches) { $descriptor.paths.patches } else { "patches" }
+$srcRel = if ($descriptor.paths.src) { $descriptor.paths.src } else { "src/main/java" }
+$patchesRoot = Join-Path $versionDir ($patchesRel -replace '/', '\')
+$commonSrcRoot = Join-Path $repoRoot (($registry.commonSourceDir) -replace '/', '\')
+$versionSrcRoot = Join-Path $versionDir ($srcRel -replace '/', '\')
+
+$spigotPatchDir = Join-Path $patchesRoot "spigot"
+$vanillaPatchDir = Join-Path $patchesRoot "vanilla"
+$apiPatchDir = Join-Path $patchesRoot "api"
 New-Item -ItemType Directory -Force -Path $spigotPatchDir, $vanillaPatchDir, $apiPatchDir | Out-Null
 
 # Clean previous patches
@@ -90,11 +118,23 @@ foreach ($rel in $untracked) {
         Write-Host "Exported vanilla patch: $patchName ($subRel)"
         $vIdx++
     } else {
-        # Original PillowMC class (no Mojang source counterpart)
-        $dst = Join-Path "$repoRoot\src\main\java" ($subRel -replace '/', '\')
+        # Original PillowMC class: sync back to version-specific dir if present/new, or common/ if owned by common/
+        $relWin = $subRel -replace '/', '\'
+        $verDst = Join-Path $versionSrcRoot $relWin
+        $commonDst = Join-Path $commonSrcRoot $relWin
+        if (Test-Path $verDst) {
+            $dst = $verDst
+            $scope = "version $Version"
+        } elseif (Test-Path $commonDst) {
+            $dst = $commonDst
+            $scope = "common"
+        } else {
+            $dst = $verDst
+            $scope = "version $Version (new)"
+        }
         New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
         Copy-Item $livePath $dst -Force
-        Write-Host "Synced original PillowMC class: $subRel"
+        Write-Host "Synced original PillowMC class [$scope]: $subRel"
     }
 }
 
@@ -117,4 +157,4 @@ foreach ($rel in $modifiedApi) {
 $manifestPath = Join-Path $vanillaPatchDir "manifest.txt"
 [IO.File]::WriteAllText($manifestPath, (($vanillaManifest -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 Write-Host ""
-Write-Host "Export complete: $($idx - 1) spigot patches, $($vIdx - 1) vanilla patches, $($aIdx - 1) api patches, manifest written to patches/vanilla/manifest.txt."
+Write-Host "Export complete [$Version]: $($idx - 1) spigot patches, $($vIdx - 1) vanilla patches, $($aIdx - 1) api patches, manifest written to versions/$Version/patches/vanilla/manifest.txt."

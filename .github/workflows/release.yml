@@ -3,8 +3,12 @@ name: Build and publish PillowMC release
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: 'Target Minecraft version from versions.json (e.g. 26.3)'
+        required: true
+        default: '26.3'
       tag:
-        description: 'Release tag name (e.g. v26.3-b1)'
+        description: 'Release tag name (e.g. v26.3-b2)'
         required: true
         default: 'v26.3-dev'
       prerelease:
@@ -31,30 +35,40 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+      - name: Resolve version metadata
+        id: ver
+        shell: pwsh
+        run: |
+          $v = '${{ inputs.version }}'
+          $desc = Get-Content "versions/$v/version.json" -Raw | ConvertFrom-Json
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "rev=$($desc.buildToolsRev)" >> $env:GITHUB_OUTPUT
+          "java=$($desc.java)" >> $env:GITHUB_OUTPUT
+          "bootstrapJar=$($desc.bootstrapJar)" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '25'
+          java-version: ${{ steps.ver.outputs.java }}
       - name: Verify patch & audit integrity before building
         run: |
-          node scripts/test.mjs --audit
-          node scripts/audit-report.mjs --check
-          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs benchmarks/capacity/metrics.test.mjs
-      - name: Restore stock Spigot 26.3 BuildTools cache
+          node scripts/test.mjs --version=${{ steps.ver.outputs.version }} --audit
+          node scripts/audit-report.mjs --version=${{ steps.ver.outputs.version }} --check
+          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs scripts/tests/versions.test.mjs benchmarks/capacity/metrics.test.mjs
+      - name: Restore stock Spigot BuildTools cache
         id: cache-spigot
         uses: actions/cache@v4
         with:
           path: |
             buildtools
             ~/.m2/repository
-          key: spigot-26.3-buildtools-win-v1
-      - name: Build stock Spigot 26.3
+          key: spigot-${{ steps.ver.outputs.rev }}-buildtools-win-v1
+      - name: Build stock Spigot ${{ steps.ver.outputs.rev }}
         if: steps.cache-spigot.outputs.cache-hit != 'true'
         run: |
           New-Item -ItemType Directory -Force buildtools | Out-Null
           Set-Location buildtools
           Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
-          java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
+          java -jar BuildTools.jar --rev ${{ steps.ver.outputs.rev }} --compile SPIGOT
       - name: Reset cached Spigot working trees
         if: steps.cache-spigot.outputs.cache-hit == 'true'
         run: |
@@ -62,19 +76,20 @@ jobs:
           git -C buildtools/Spigot/Spigot-Server clean -fd
           git -C buildtools/Spigot/Spigot-API reset --hard HEAD
           git -C buildtools/Spigot/Spigot-API clean -fd
-      - name: Apply patches and package PillowMC 26.3
-        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools
+      - name: Apply patches and package PillowMC ${{ steps.ver.outputs.version }}
+        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools -Version ${{ steps.ver.outputs.version }}
       - name: Stage release artifacts and SHA-256 checksums
         id: stage
         shell: pwsh
         run: |
+          $mc = '${{ steps.ver.outputs.version }}'
           $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
           $shortSha = (git rev-parse --short HEAD).Trim()
           $fullSha = (git rev-parse HEAD).Trim()
-          $jarSrc = (Resolve-Path 'buildtools/Spigot/Spigot-Server/target/spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar').Path
+          $jarSrc = (Resolve-Path "buildtools/Spigot/Spigot-Server/target/${{ steps.ver.outputs.bootstrapJar }}").Path
           $dist = 'dist'
           New-Item -ItemType Directory -Force $dist | Out-Null
-          $jarName = "pillowmc-26.3-$tag.jar"
+          $jarName = "pillowmc-$mc-$tag.jar"
           $jarDst = Join-Path $dist $jarName
           Copy-Item -LiteralPath $jarSrc -Destination $jarDst -Force
           $hash = (Get-FileHash -LiteralPath $jarDst -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -84,8 +99,8 @@ jobs:
           Copy-Item -LiteralPath 'scripts/pillow-aot.ps1' -Destination (Join-Path $dist 'pillow-aot.ps1') -Force
           $meta = [ordered]@{
             tag = $tag
-            minecraft = '26.3'
-            java = '25+'
+            minecraft = $mc
+            java = '${{ steps.ver.outputs.java }}+'
             commit = $shortSha
             fullCommit = $fullSha
             date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -103,15 +118,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
+          $mc = '${{ steps.ver.outputs.version }}'
+          $java = '${{ steps.ver.outputs.java }}'
           $tag = '${{ steps.stage.outputs.tag }}'
           $jarName = '${{ steps.stage.outputs.jar_name }}'
           $sha256 = '${{ steps.stage.outputs.sha256 }}'
           $shortSha = '${{ steps.stage.outputs.short_sha }}'
           $lines = @(
-            "## PillowMC 26.3 ($tag)",
+            "## PillowMC $mc ($tag)",
             "",
-            "- **Minecraft**: 26.3 (drop-in Spigot replacement with Paper async APIs)",
-            '- **Java**: JDK 25+ required (`-XX:+UseCompactObjectHeaders` recommended)',
+            "- **Minecraft**: $mc (drop-in Spigot replacement with Paper async APIs)",
+            "- **Java**: JDK $java+ required (`-XX:+UseCompactObjectHeaders` recommended)",
             "- **Commit**: ``$shortSha``",
             "- **SHA-256 (``$jarName``)**: ``$sha256``",
             "",
@@ -133,7 +150,7 @@ jobs:
           )
           $notesFile = 'dist/RELEASE_NOTES.md'
           Set-Content -LiteralPath $notesFile -Value ($lines -join "`n") -Encoding UTF8
-          $flags = @('release', 'create', $tag, "dist/$jarName", "dist/$jarName.sha256", 'dist/pillow-aot.sh', 'dist/pillow-aot.ps1', 'dist/release-meta.json', '--title', "PillowMC 26.3 ($tag)", '--notes-file', $notesFile)
+          $flags = @('release', 'create', $tag, "dist/$jarName", "dist/$jarName.sha256", 'dist/pillow-aot.sh', 'dist/pillow-aot.ps1', 'dist/release-meta.json', '--title', "PillowMC $mc ($tag)", '--notes-file', $notesFile)
           if ('${{ inputs.prerelease }}' -eq 'true' -or $tag -match '-(alpha|beta|rc|dev)') {
             $flags += '--prerelease'
           }

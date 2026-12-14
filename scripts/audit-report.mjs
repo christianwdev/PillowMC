@@ -1,22 +1,25 @@
 #!/usr/bin/env node
 /**
- * PillowMC Auditor Coverage & Patch Hygiene Report
+ * PillowMC Auditor Coverage, Common-Core Purity & Patch Hygiene Report
  *
- * Maps every patched and original PillowMC source file against:
- *   - scripts/tests/coverage.json group membership
+ * Maps every patched and original PillowMC source file for one or all active versions against:
+ *   - versions/<ver>/coverage.json group membership
  *   - Patch hunk count & +/- line counts
  *   - Direct Java verifier references across scripts/tools/Verify*.java
- *   - Byte-for-byte sync between src/main/java/ and buildtools/Spigot/Spigot-Server/src/main/java/ (when checkout exists)
+ *   - common/src/main/java/ NMS-purity check (no version-coupled net.minecraft.* imports outside common/)
+ *   - Byte-for-byte sync between common/ + versions/<ver>/src/ and buildtools/Spigot/Spigot-Server/ (for default version when checkout exists)
  *
  * Usage:
- *   node scripts/audit-report.mjs [--check] [--json]
+ *   node scripts/audit-report.mjs [--version=<ver> | --all] [--check] [--json]
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { getVersionConfig, listVersions, loadRegistry, resolveVersionArg } from './versions.mjs';
 
 const checkMode = process.argv.includes('--check');
 const jsonMode = process.argv.includes('--json');
+const allMode = process.argv.includes('--all');
 
 const read = p => readFileSync(p, 'utf8');
 const sha256 = p => createHash('sha256').update(readFileSync(p)).digest('hex');
@@ -42,16 +45,6 @@ function listFiles(dir, prefix = '') {
   return out;
 }
 
-const coverage = JSON.parse(read('scripts/tests/coverage.json'));
-const sourceToGroups = new Map();
-for (const [group, def] of Object.entries(coverage)) {
-  for (const src of def.sources) {
-    if (!sourceToGroups.has(src)) sourceToGroups.set(src, []);
-    sourceToGroups.get(src).push({ group, checks: def.checks });
-  }
-}
-
-// Index verifier files for direct class-name references
 const verifierDir = 'scripts/tools';
 const verifierFiles = readdirSync(verifierDir).filter(f => f.startsWith('Verify') && f.endsWith('.java'));
 const verifierContents = new Map(verifierFiles.map(f => [f, read(join(verifierDir, f))]));
@@ -65,113 +58,173 @@ function findVerifiersForClass(simpleName) {
   return hits;
 }
 
-const entries = [];
-const errors = [];
-
-// 1. Spigot patches
-for (const f of readdirSync('patches/spigot').filter(x => x.endsWith('.patch')).sort()) {
-  const text = read(join('patches/spigot', f));
-  const m = text.match(/^--- a\/(.+)$/m);
-  const target = m ? m[1].replace(/^src\/main\/java\//, '') : f;
-  entries.push({ kind: 'spigot', patch: f, target, ...parsePatchStats(text) });
-}
-
-// 2. Vanilla patches
-const vanillaPatches = readdirSync('patches/vanilla').filter(x => x.endsWith('.patch')).sort();
-const manifestLines = read('patches/vanilla/manifest.txt').trim().split(/\r?\n/).filter(Boolean);
-if (vanillaPatches.length !== manifestLines.length) {
-  errors.push(`Vanilla patch count (${vanillaPatches.length}) != manifest.txt lines (${manifestLines.length})`);
-}
-for (let i = 0; i < Math.min(vanillaPatches.length, manifestLines.length); i++) {
-  const f = vanillaPatches[i];
-  const target = manifestLines[i].trim();
-  const text = read(join('patches/vanilla', f));
-  entries.push({ kind: 'vanilla', patch: f, target, ...parsePatchStats(text) });
-}
-
-// 3. API patches
-for (const f of readdirSync('patches/api').filter(x => x.endsWith('.patch')).sort()) {
-  const text = read(join('patches/api', f));
-  const m = text.match(/^--- a\/(.+)$/m);
-  const target = 'api/' + (m ? m[1].replace(/^src\/main\/java\//, '') : f);
-  entries.push({ kind: 'api', patch: f, target, ...parsePatchStats(text) });
-}
-
-// 4. Original PillowMC Java files in src/main/java
-for (const rel of listFiles('src/main/java').filter(x => x.endsWith('.java')).sort()) {
-  const lines = read(join('src/main/java', rel)).split(/\r?\n/).length;
-  const liveCopy = join('buildtools/Spigot/Spigot-Server/src/main/java', rel);
-  let synced = null;
-  if (existsSync(liveCopy)) {
-    synced = sha256(join('src/main/java', rel)) === sha256(liveCopy);
-    if (!synced) {
-      errors.push(`Drift between src/main/java/${rel} and ${liveCopy}`);
+function auditVersion(versionId) {
+  const cfg = getVersionConfig(versionId);
+  const registry = loadRegistry();
+  const isDefault = versionId === registry.defaultVersion;
+  const coverage = JSON.parse(read(cfg.coveragePath));
+  const sourceToGroups = new Map();
+  for (const [group, def] of Object.entries(coverage)) {
+    for (const src of def.sources) {
+      if (!sourceToGroups.has(src)) sourceToGroups.set(src, []);
+      sourceToGroups.get(src).push({ group, checks: def.checks });
     }
   }
-  entries.push({ kind: 'original', patch: null, target: rel, hunks: 1, added: lines, removed: 0, synced });
-}
 
-let unmapped = 0;
-let directRefCount = 0;
-let totalHunks = 0;
-let totalAdded = 0;
-let totalRemoved = 0;
+  const entries = [];
+  const errors = [];
 
-for (const e of entries) {
-  totalHunks += e.hunks;
-  totalAdded += e.added;
-  totalRemoved += e.removed;
-  const groups = sourceToGroups.get(e.target) ?? [];
-  e.groups = groups.map(g => g.group);
-  e.checks = [...new Set(groups.flatMap(g => g.checks))];
-  const simpleName = basename(e.target, '.java');
-  e.directVerifiers = e.target.endsWith('.java') ? findVerifiersForClass(simpleName) : [];
-  if (e.directVerifiers.length > 0) directRefCount++;
-  if (e.groups.length === 0) {
-    unmapped++;
-    errors.push(`Unmapped modified file in coverage.json: ${e.target}`);
+  // 1. Spigot patches
+  if (existsSync(cfg.spigotPatchDir)) {
+    for (const f of readdirSync(cfg.spigotPatchDir).filter(x => x.endsWith('.patch')).sort()) {
+      const text = read(join(cfg.spigotPatchDir, f));
+      const m = text.match(/^--- a\/(.+)$/m);
+      const target = m ? m[1].replace(/^src\/main\/java\//, '') : f;
+      entries.push({ kind: 'spigot', patch: f, target, ...parsePatchStats(text) });
+    }
   }
+
+  // 2. Vanilla patches
+  const vanillaPatches = existsSync(cfg.vanillaPatchDir)
+    ? readdirSync(cfg.vanillaPatchDir).filter(x => x.endsWith('.patch')).sort()
+    : [];
+  const manifestLines = existsSync(cfg.manifestPath)
+    ? read(cfg.manifestPath).trim().split(/\r?\n/).filter(Boolean)
+    : [];
+  if (vanillaPatches.length !== manifestLines.length) {
+    errors.push(`[${versionId}] Vanilla patch count (${vanillaPatches.length}) != manifest.txt lines (${manifestLines.length})`);
+  }
+  for (let i = 0; i < Math.min(vanillaPatches.length, manifestLines.length); i++) {
+    const f = vanillaPatches[i];
+    const target = manifestLines[i].trim();
+    const text = read(join(cfg.vanillaPatchDir, f));
+    entries.push({ kind: 'vanilla', patch: f, target, ...parsePatchStats(text) });
+  }
+
+  // 3. API patches
+  if (existsSync(cfg.apiPatchDir)) {
+    for (const f of readdirSync(cfg.apiPatchDir).filter(x => x.endsWith('.patch')).sort()) {
+      const text = read(join(cfg.apiPatchDir, f));
+      const m = text.match(/^--- a\/(.+)$/m);
+      const target = 'api/' + (m ? m[1].replace(/^src\/main\/java\//, '') : f);
+      entries.push({ kind: 'api', patch: f, target, ...parsePatchStats(text) });
+    }
+  }
+
+  // 4. Shared common/ + version-specific original PillowMC Java files
+  const commonFiles = listFiles(cfg.commonSrcDir).filter(x => x.endsWith('.java')).sort();
+  const commonFqcns = new Set(commonFiles.map(rel => rel.replace(/\.java$/, '').replace(/\//g, '.')));
+  const versionFiles = listFiles(cfg.versionSrcDir).filter(x => x.endsWith('.java')).sort();
+  const versionSet = new Set(versionFiles);
+  const allowedOverrides = new Set(cfg.overrides);
+
+  // Enforce common/ purity: common classes may only import other common classes from net.minecraft.*
+  for (const rel of commonFiles) {
+    const text = read(join(cfg.commonSrcDir, rel));
+    for (const m of text.matchAll(/^import\s+(?:static\s+)?(net\.minecraft\.[A-Za-z0-9_.]+);/gm)) {
+      const imported = m[1];
+      if (!commonFqcns.has(imported)) {
+        errors.push(`[${versionId}] common/${rel} imports version-coupled NMS class ${imported}`);
+      }
+    }
+    if (versionSet.has(rel) && !allowedOverrides.has(rel)) {
+      errors.push(`[${versionId}] Duplicate source ${rel} in both common/ and versions/${versionId}/src/ (add to version.json overrides if intentional)`);
+    }
+  }
+
+  const effectiveOriginals = new Map();
+  for (const rel of commonFiles) effectiveOriginals.set(rel, { scope: 'common', path: join(cfg.commonSrcDir, rel) });
+  for (const rel of versionFiles) effectiveOriginals.set(rel, { scope: 'version', path: join(cfg.versionSrcDir, rel) });
+
+  for (const rel of [...effectiveOriginals.keys()].sort()) {
+    const { scope, path: srcPath } = effectiveOriginals.get(rel);
+    const lines = read(srcPath).split(/\r?\n/).length;
+    let synced = null;
+    if (isDefault) {
+      const liveCopy = join('buildtools/Spigot/Spigot-Server/src/main/java', rel);
+      if (existsSync(liveCopy)) {
+        synced = sha256(srcPath) === sha256(liveCopy);
+        if (!synced) {
+          errors.push(`[${versionId}] Drift between ${scope}/${rel} and ${liveCopy}`);
+        }
+      }
+    }
+    entries.push({ kind: scope === 'common' ? 'common' : 'version', patch: null, target: rel, hunks: 1, added: lines, removed: 0, synced });
+  }
+
+  let unmapped = 0;
+  let directRefCount = 0;
+  let totalHunks = 0;
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  for (const e of entries) {
+    totalHunks += e.hunks;
+    totalAdded += e.added;
+    totalRemoved += e.removed;
+    const groups = sourceToGroups.get(e.target) ?? [];
+    e.groups = groups.map(g => g.group);
+    e.checks = [...new Set(groups.flatMap(g => g.checks))];
+    const simpleName = basename(e.target, '.java');
+    e.directVerifiers = e.target.endsWith('.java') ? findVerifiersForClass(simpleName) : [];
+    if (e.directVerifiers.length > 0) directRefCount++;
+    if (e.groups.length === 0) {
+      unmapped++;
+      errors.push(`[${versionId}] Unmapped modified file in coverage.json: ${e.target}`);
+    }
+  }
+
+  return {
+    version: versionId,
+    summary: {
+      totalFiles: entries.length,
+      byKind: {
+        spigot: entries.filter(e => e.kind === 'spigot').length,
+        vanilla: entries.filter(e => e.kind === 'vanilla').length,
+        api: entries.filter(e => e.kind === 'api').length,
+        common: entries.filter(e => e.kind === 'common').length,
+        version: entries.filter(e => e.kind === 'version').length,
+      },
+      totalHunks,
+      totalAdded,
+      totalRemoved,
+      verifiers: verifierFiles.length,
+      coverageGroups: Object.keys(coverage).length,
+      mappedFiles: entries.length - unmapped,
+      unmappedFiles: unmapped,
+      directVerifierReferencedFiles: directRefCount,
+      errors,
+    },
+    entries
+  };
 }
 
-const summary = {
-  totalFiles: entries.length,
-  byKind: {
-    spigot: entries.filter(e => e.kind === 'spigot').length,
-    vanilla: entries.filter(e => e.kind === 'vanilla').length,
-    api: entries.filter(e => e.kind === 'api').length,
-    original: entries.filter(e => e.kind === 'original').length,
-  },
-  totalHunks,
-  totalAdded,
-  totalRemoved,
-  verifiers: verifierFiles.length,
-  coverageGroups: Object.keys(coverage).length,
-  mappedFiles: entries.length - unmapped,
-  unmappedFiles: unmapped,
-  directVerifierReferencedFiles: directRefCount,
-  errors,
-};
+const targetVersions = allMode ? listVersions(undefined, { activeOnly: true }) : [resolveVersionArg()];
+const reports = targetVersions.map(auditVersion);
+const allErrors = reports.flatMap(r => r.summary.errors);
 
 if (jsonMode) {
-  console.log(JSON.stringify({ summary, entries }, null, 2));
+  console.log(JSON.stringify(allMode ? { versions: reports } : reports[0], null, 2));
 } else {
-  console.log(`PillowMC Audit Report`);
-  console.log(`  Modified files: ${summary.totalFiles} (spigot=${summary.byKind.spigot}, vanilla=${summary.byKind.vanilla}, api=${summary.byKind.api}, original=${summary.byKind.original})`);
-  console.log(`  Patch surface:  ${summary.totalHunks} hunks, +${summary.totalAdded} / -${summary.totalRemoved} lines`);
-  console.log(`  Test inventory: ${summary.verifiers} Java verifiers across ${summary.coverageGroups} coverage groups`);
-  console.log(`  Coverage map:   ${summary.mappedFiles}/${summary.totalFiles} mapped (${summary.unmappedFiles} unmapped)`);
-  console.log(`  Direct refs:    ${summary.directVerifierReferencedFiles}/${summary.totalFiles} classes directly referenced by Verify*.java`);
-  const topHotspots = [...entries].sort((a, b) => (b.added + b.removed) - (a.added + a.removed)).slice(0, 12);
-  console.log(`  Largest modified files (audit priority):`);
-  for (const h of topHotspots) {
-    console.log(`    ${h.target} (+${h.added}/-${h.removed}, ${h.hunks} hunks, ${h.checks.length} suites, ${h.directVerifiers.length} direct refs)`);
-  }
-  if (errors.length > 0) {
-    console.error(`  AUDIT ERRORS (${errors.length}):`);
-    for (const err of errors) console.error(`    - ${err}`);
+  for (const { version, summary, entries } of reports) {
+    console.log(`PillowMC Audit Report [${version}]`);
+    console.log(`  Modified files: ${summary.totalFiles} (spigot=${summary.byKind.spigot}, vanilla=${summary.byKind.vanilla}, api=${summary.byKind.api}, common=${summary.byKind.common}, version=${summary.byKind.version})`);
+    console.log(`  Patch surface:  ${summary.totalHunks} hunks, +${summary.totalAdded} / -${summary.totalRemoved} lines`);
+    console.log(`  Test inventory: ${summary.verifiers} Java verifiers across ${summary.coverageGroups} coverage groups`);
+    console.log(`  Coverage map:   ${summary.mappedFiles}/${summary.totalFiles} mapped (${summary.unmappedFiles} unmapped)`);
+    console.log(`  Direct refs:    ${summary.directVerifierReferencedFiles}/${summary.totalFiles} classes directly referenced by Verify*.java`);
+    const topHotspots = [...entries].sort((a, b) => (b.added + b.removed) - (a.added + a.removed)).slice(0, 10);
+    console.log(`  Largest modified files (audit priority):`);
+    for (const h of topHotspots) {
+      console.log(`    ${h.target} (+${h.added}/-${h.removed}, ${h.hunks} hunks, ${h.checks.length} suites, ${h.directVerifiers.length} direct refs)`);
+    }
+    if (summary.errors.length > 0) {
+      console.error(`  AUDIT ERRORS (${summary.errors.length}):`);
+      for (const err of summary.errors) console.error(`    - ${err}`);
+    }
   }
 }
 
-if (checkMode && errors.length > 0) {
+if (checkMode && allErrors.length > 0) {
   process.exit(1);
 }

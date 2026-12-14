@@ -26,16 +26,19 @@ for (const suite of ['terrain','lighting','plugins']) add('parity', suite, cwd =
 
 const rawArgs = process.argv.slice(2);
 let jobs = Number(process.env.PILLOW_TEST_JOBS || 1);
+let targetVersion = process.env.PILLOW_MC_VERSION || null;
 const selected = [];
 for (const arg of rawArgs) {
   if (arg.startsWith('--jobs=')) {
     jobs = Number(arg.slice('--jobs='.length));
+  } else if (arg.startsWith('--version=')) {
+    targetVersion = arg.slice('--version='.length);
   } else {
     selected.push(arg);
   }
 }
 assert.ok(Number.isInteger(jobs) && jobs >= 1, 'Invalid --jobs value: ' + jobs);
-const sources = audit(cases);
+const sources = audit(cases, targetVersion);
 if (selected.length === 1 && selected[0] === '--audit') process.exit(0);
 const names = [...cases.keys()];
 const groups = [...new Set([...cases.values()].map(item => item.group))];

@@ -107,7 +107,7 @@ Rates are **saved chunks per second** on Minecraft 26.3 with the same seed, save
 
 ## Development
 
-The repository contains [Spigot patches](patches/spigot), [vanilla patches](patches/vanilla), [API patches](patches/api) and [PillowMC source](src/main/java). After building, run `node scripts/audit-report.mjs --check` and `node scripts/test.mjs` with Node.js 22 and JDK 25. See the [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
+PillowMC uses a multi-version repository layout separating version-independent shared classes ([common/src/main/java](common/src/main/java)) from per-version patches and NMS adapters ([versions/26.3](versions/26.3), registered in [versions.json](versions.json)). After building, run `node scripts/audit-report.mjs --all --check` and `node scripts/test.mjs` with Node.js 22 and JDK 25. See the [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
 
 ## License
 
