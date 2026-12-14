@@ -885,7 +885,9 @@ public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
                         (direct ? "$DirectEventExecutor" : "$ReflectiveEventExecutor")).getDeclaredConstructors()[0];
                 ctor.setAccessible(true);
                 var executor = (EventExecutor) (direct
-                        ? ctor.newInstance(TestEvent.class, ThrowingListener.class, timer, invoker, server)
+                        ? (ctor.getParameterCount() == 6
+                                ? ctor.newInstance(TestEvent.class, ThrowingListener.class, null, timer, invoker, server)
+                                : ctor.newInstance(TestEvent.class, ThrowingListener.class, timer, invoker, server))
                         : ctor.newInstance(TestEvent.class, timer, handler, server));
                 for (int i = 1; i <= 5; i++) {
                     try {

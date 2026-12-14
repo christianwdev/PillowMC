@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
-index d25ba80cc..87d8e5063 100644
+index d25ba80cc..1494e03d1 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
 +++ b/src/main/java/net/minecraft/world/entity/Entity.java
 @@ -359,6 +359,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
@@ -335,13 +335,18 @@ index d25ba80cc..87d8e5063 100644
          }
      }
  
-@@ -1601,122 +1685,330 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1601,122 +1685,376 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
      // CraftBukkit end
  
 -    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
 -        if (this.isAffectedByBlocks()) {
 -            LongSet longset = this.visitedBlocks;
+-
+-            for (Entity.Movement entity_movement : movements) {
+-                Vec3 vec3 = entity_movement.from;
+-                Vec3 vec31 = entity_movement.to().subtract(entity_movement.from());
+-                int i = 16;
 +    // PillowMC: idle-swept re-entrant visitor for zero-allocation Entity.checkInsideBlocks()
 +    private static final net.minecraft.util.IdleScratch<InsideBlockWalk> INSIDE_BLOCK_WALK = new net.minecraft.util.IdleScratch<>(InsideBlockWalk::new);
 +    private static final ClassValue<Boolean> USES_DEFAULT_MAKE_BBOX = new ClassValue<>() {
@@ -358,10 +363,8 @@ index d25ba80cc..87d8e5063 100644
 +        }
 +    };
  
--            for (Entity.Movement entity_movement : movements) {
--                Vec3 vec3 = entity_movement.from;
--                Vec3 vec31 = entity_movement.to().subtract(entity_movement.from());
--                int i = 16;
+-                if (entity_movement.axisDependentOriginalMovement().isPresent() && vec31.lengthSqr() > 0.0D) {
+-                    UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder((Vec3) entity_movement.axisDependentOriginalMovement().get()).iterator();
 +    private static final ClassValue<Boolean> OVERRIDES_ON_INSIDE_BLOCK = new ClassValue<>() {
 +        @Override
 +        protected Boolean computeValue(Class<?> type) {
@@ -377,7 +380,10 @@ index d25ba80cc..87d8e5063 100644
 +            return Boolean.FALSE;
 +        }
 +    };
-+
+ 
+-                    while (unmodifiableiterator.hasNext()) {
+-                        Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
+-                        double d0 = vec31.get(direction_axis);
 +    private static final ClassValue<Boolean> OVERRIDES_CAN_BE_COLLIDED_WITH = new ClassValue<>() {
 +        @Override
 +        protected Boolean computeValue(Class<?> type) {
@@ -393,7 +399,9 @@ index d25ba80cc..87d8e5063 100644
 +            return Boolean.FALSE;
 +        }
 +    };
-+
+ 
+-                        if (d0 != 0.0D) {
+-                            Vec3 vec32 = vec3.relative(direction_axis.getPositive(), d0);
 +    private static final ClassValue<Boolean> OVERRIDES_CAN_COLLIDE_WITH = new ClassValue<>() {
 +        @Override
 +        protected Boolean computeValue(Class<?> type) {
@@ -410,21 +418,83 @@ index d25ba80cc..87d8e5063 100644
 +        }
 +    };
  
--                if (entity_movement.axisDependentOriginalMovement().isPresent() && vec31.lengthSqr() > 0.0D) {
--                    UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder((Vec3) entity_movement.axisDependentOriginalMovement().get()).iterator();
+-                            i -= this.checkInsideBlocks(vec3, vec32, effectCollector, longset, i);
+-                            vec3 = vec32;
+-                        }
++    public static final byte PILLOW_MAY_BE_PUSHABLE = 1;
++    public static final byte PILLOW_STANDARD_LIVING_PUSHABLE = 2;
++    private static final ClassValue<Byte> PILLOW_PUSHABLE_FLAGS = new ClassValue<>() {
++        @Override
++        protected Byte computeValue(Class<?> type) {
++            boolean mayBePushable = false;
++            try {
++                boolean sawArmorStand = false;
++                for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                    if (c == net.minecraft.world.entity.decoration.ArmorStand.class) {
++                        sawArmorStand = true;
++                        break;
++                    }
++                    try {
++                        c.getDeclaredMethod("isPushable");
++                        mayBePushable = true;
++                        break;
++                    } catch (NoSuchMethodException ignored) {
++                    }
++                    try {
++                        c.getDeclaredMethod("canCollideWithBukkit", Entity.class);
++                        mayBePushable = true;
++                        break;
++                    } catch (NoSuchMethodException ignored) {
+                     }
+-                } else {
+-                    i -= this.checkInsideBlocks(entity_movement.from(), entity_movement.to(), effectCollector, longset, 16);
+                 }
+-
+-                if (i <= 0) {
+-                    this.checkInsideBlocks(entity_movement.to(), entity_movement.to(), effectCollector, longset, 1);
++                if (sawArmorStand) {
++                    return (byte) 0;
++                }
++                if (!mayBePushable) {
++                    return (byte) 0;
++                }
++                byte flags = PILLOW_MAY_BE_PUSHABLE;
++                if (LivingEntity.class.isAssignableFrom(type)
++                        && !LivingEntity.pillowOverridesCanCollideWithBukkit(type)
++                        && LivingEntity.pillowHasStandardIsPushable(type)) {
++                    flags |= PILLOW_STANDARD_LIVING_PUSHABLE;
+                 }
++                return flags;
++            } catch (LinkageError | SecurityException ignored) {
++                return PILLOW_MAY_BE_PUSHABLE;
+             }
+-
+-            longset.clear();
+         }
++    };
++    public final byte pillowPushableFlags = PILLOW_PUSHABLE_FLAGS.get(this.getClass());
++
 +    public static boolean overridesCanBeCollidedWith(Entity entity) {
 +        return OVERRIDES_CAN_BE_COLLIDED_WITH.get(entity.getClass());
-+    }
+     }
  
--                    while (unmodifiableiterator.hasNext()) {
--                        Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
--                        double d0 = vec31.get(direction_axis);
+-    private int checkInsideBlocks(Vec3 from, Vec3 to, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
+-        AABB aabb;
+-        boolean flag;
+-        boolean flag1;
+-        label16:
+-        {
+-            aabb = this.makeBoundingBox(to).deflate((double) 1.0E-5F);
+-            flag = from.distanceToSqr(to) > Mth.square(0.9999900000002526D);
+-            Level level = this.level;
 +    public static boolean overridesCanCollideWith(Entity entity) {
 +        return OVERRIDES_CAN_COLLIDE_WITH.get(entity.getClass());
 +    }
  
--                        if (d0 != 0.0D) {
--                            Vec3 vec32 = vec3.relative(direction_axis.getPositive(), d0);
+-            if (level instanceof ServerLevel serverlevel) {
+-                if (serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
+-                    flag1 = true;
+-                    break label16;
 +    private static final class InsideBlockWalk implements BlockGetter.BlockStepVisitor {
 +        boolean inUse;
 +        Entity entity;
@@ -445,11 +515,7 @@ index d25ba80cc..87d8e5063 100644
 +        net.minecraft.world.level.chunk.@Nullable LevelChunk cachedChunk;
 +        net.minecraft.world.level.chunk.@Nullable LevelChunkSection cachedSec;
 +        int cachedSecIdx = Integer.MIN_VALUE;
- 
--                            i -= this.checkInsideBlocks(vec3, vec32, effectCollector, longset, i);
--                            vec3 = vec32;
--                        }
--                    }
++
 +        @Override
 +        public boolean visit(BlockPos blockpos, int j) {
 +            Entity self = this.entity;
@@ -484,34 +550,22 @@ index d25ba80cc..87d8e5063 100644
 +                }
 +                if (this.cachedSec == null || this.cachedSec.hasOnlyAir()) {
 +                    blockstate = Blocks.AIR.defaultBlockState();
-                 } else {
--                    i -= this.checkInsideBlocks(entity_movement.from(), entity_movement.to(), effectCollector, longset, 16);
++                } else {
 +                    blockstate = this.cachedSec.getBlockState(x & 15, y & 15, z & 15);
                  }
-+            }
+             }
  
--                if (i <= 0) {
--                    this.checkInsideBlocks(entity_movement.to(), entity_movement.to(), effectCollector, longset, 1);
+-            flag1 = false;
+-        }
 +            if (blockstate.isAir()) {
 +                if (this.debug) {
 +                    self.debugBlockIntersection((ServerLevel) curLevel, blockpos.immutable(), false, false);
-                 }
++                }
 +                return true;
-             }
++            }
  
--            longset.clear();
--        }
--    }
--
--    private int checkInsideBlocks(Vec3 from, Vec3 to, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
--        AABB aabb;
--        boolean flag;
--        boolean flag1;
--        label16:
--        {
--            aabb = this.makeBoundingBox(to).deflate((double) 1.0E-5F);
--            flag = from.distanceToSqr(to) > Mth.square(0.9999900000002526D);
--            Level level = this.level;
+-        boolean flag2 = flag1;
+-        AtomicInteger atomicinteger = new AtomicInteger();
 +            // PillowMC: O(1) fast-skip for non-air blocks with no entityInside/getEntityInsideCollisionShape override and no fluid
 +            if (!this.debug && !this.entityOverridesOnInsideBlock && !blockstate.pillowHasEntityInside() && blockstate.getFluidState().isEmpty()) {
 +                if (this.visitedBlocks.add(blockpos.asLong()) && this.effectCollector.hasPendingStep()) {
@@ -520,19 +574,22 @@ index d25ba80cc..87d8e5063 100644
 +                return true;
 +            }
  
--            if (level instanceof ServerLevel serverlevel) {
--                if (serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
--                    flag1 = true;
--                    break label16;
+-        BlockGetter.forEachBlockIntersectedBetween(from, to, aabb, (blockpos, j) -> {
+-            if (!this.isAlive()) {
+-                return false;
+-            } else if (j >= maxMovementIterations) {
+-                return false;
 +            VoxelShape voxelshape = blockstate.getEntityInsideCollisionShape(curLevel, blockpos, self);
 +            boolean flag3;
 +            if (voxelshape == Shapes.block()) {
 +                flag3 = true;
-+            } else {
+             } else {
+-                atomicinteger.set(j);
+-                BlockState blockstate = this.level().getBlockState(blockpos);
 +                if (this.fromVec == null) {
 +                    this.fromVec = new Vec3(this.fromX, this.fromY, this.fromZ);
 +                    this.toVec = new Vec3(this.toX, this.toY, this.toZ);
-                 }
++                }
 +                flag3 = self.collidedWithShapeMovingFrom(this.fromVec, this.toVec, voxelshape.move(new Vec3(blockpos)).toAabbs());
 +            }
 +            FluidState fluidState = blockstate.getFluidState();
@@ -543,10 +600,8 @@ index d25ba80cc..87d8e5063 100644
 +                    this.toVec = new Vec3(this.toX, this.toY, this.toZ);
 +                }
 +                flag4 = self.collidedWithFluid(fluidState, blockpos, this.fromVec, this.toVec);
-             }
- 
--            flag1 = false;
--        }
++            }
++
 +            if ((flag3 || flag4) && this.visitedBlocks.add(blockpos.asLong())) {
 +                // Invalidate chunk cache across callbacks in case entityInside modifies blocks or changes dimensions.
 +                this.cachedLevel = null;
@@ -556,9 +611,7 @@ index d25ba80cc..87d8e5063 100644
 +                            this.targetBox = new AABB(this.minX, this.minY, this.minZ, this.maxX, this.maxY, this.maxZ);
 +                        }
 +                        boolean flag5 = this.longMove || this.targetBox.intersects(blockpos);
- 
--        boolean flag2 = flag1;
--        AtomicInteger atomicinteger = new AtomicInteger();
++
 +                        this.effectCollector.advanceStep(j);
 +                        blockstate.entityInside(curLevel, blockpos, self, this.effectCollector, flag5);
 +                        self.onInsideBlock(blockstate);
@@ -566,20 +619,12 @@ index d25ba80cc..87d8e5063 100644
 +                        CrashReport crashreport = CrashReport.forThrowable(throwable, "Colliding entity with block");
 +                        CrashReportCategory crashreportcategory = crashreport.addCategory("Block being collided with");
  
--        BlockGetter.forEachBlockIntersectedBetween(from, to, aabb, (blockpos, j) -> {
--            if (!this.isAlive()) {
--                return false;
--            } else if (j >= maxMovementIterations) {
--                return false;
--            } else {
--                atomicinteger.set(j);
--                BlockState blockstate = this.level().getBlockState(blockpos);
-+                        CrashReportCategory.populateBlockDetails(crashreportcategory, self.level(), blockpos, blockstate);
-+                        CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
- 
 -                if (blockstate.isAir()) {
 -                    if (flag2) {
 -                        this.debugBlockIntersection((ServerLevel) this.level(), blockpos.immutable(), false, false);
++                        CrashReportCategory.populateBlockDetails(crashreportcategory, self.level(), blockpos, blockstate);
++                        CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
++
 +                        self.fillCrashReportCategory(crashreportcategory1);
 +                        throw new ReportedException(crashreport);
                      }
@@ -648,10 +693,7 @@ index d25ba80cc..87d8e5063 100644
 +    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
 +        if (this.isAffectedByBlocks()) {
 +            LongSet longset = this.visitedBlocks;
- 
--                        return true;
--                    } else {
--                        return true;
++
 +            for (int m = 0, mn = movements.size(); m < mn; ++m) {
 +                Entity.Movement entity_movement = movements.get(m);
 +                Vec3 fromPos = entity_movement.from;
@@ -659,7 +701,10 @@ index d25ba80cc..87d8e5063 100644
 +                double curX = fromPos.x, curY = fromPos.y, curZ = fromPos.z;
 +                double dx = toPos.x - curX, dy = toPos.y - curY, dz = toPos.z - curZ;
 +                int i = 16;
-+
+ 
+-                        return true;
+-                    } else {
+-                        return true;
 +                if (entity_movement.axisDependentOriginalMovement != null && (dx * dx + dy * dy + dz * dz) > 0.0D) {
 +                    List<Direction.Axis> axes = Direction.axisStepOrder(entity_movement.axisDependentOriginalMovement);
 +                    for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
@@ -756,7 +801,7 @@ index d25ba80cc..87d8e5063 100644
      }
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
-@@ -1945,9 +2237,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1945,9 +2283,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      private boolean isInRain() {
@@ -775,7 +820,7 @@ index d25ba80cc..87d8e5063 100644
      }
  
      public boolean isInWaterOrRain() {
-@@ -2202,7 +2502,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2202,7 +2548,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      public final Vec3 oldPosition() {
@@ -786,7 +831,7 @@ index d25ba80cc..87d8e5063 100644
      }
  
      public float distanceTo(Entity entity) {
-@@ -2795,14 +3097,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2795,14 +3143,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          if (this.noPhysics) {
              return false;
          } else {
@@ -900,7 +945,7 @@ index d25ba80cc..87d8e5063 100644
          }
      }
  
-@@ -3139,6 +3532,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3139,6 +3578,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  this.passengers = ImmutableList.copyOf(list);
              }
  
@@ -910,7 +955,7 @@ index d25ba80cc..87d8e5063 100644
          }
      }
  
-@@ -3465,7 +3861,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3465,7 +3907,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      public void updateDynamicGameEventListener(BiConsumer<DynamicGameEventListener<?>, ServerLevel> action) {}
  
      public @Nullable PlayerTeam getTeam() {
@@ -920,7 +965,7 @@ index d25ba80cc..87d8e5063 100644
      }
  
      public final boolean isAlliedTo(@Nullable Entity other) {
-@@ -3513,7 +3910,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3513,7 +3956,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
  
      public void setAirSupply(int supply) {
          // CraftBukkit start
@@ -935,7 +980,7 @@ index d25ba80cc..87d8e5063 100644
          // Suppress during worldgen
          if (this.valid) {
              event.getEntity().getServer().getPluginManager().callEvent(event);
-@@ -4727,8 +5130,20 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4727,8 +5176,20 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
              if (i != this.blockPosition.getX() || j != this.blockPosition.getY() || k != this.blockPosition.getZ()) {
                  this.blockPosition = new BlockPos(i, j, k);
                  this.inBlockState = null;
@@ -956,7 +1001,7 @@ index d25ba80cc..87d8e5063 100644
                  }
              }
  
-@@ -5058,14 +5473,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -5058,14 +5519,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          return passengerBox;
      }
  

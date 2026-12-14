@@ -1,17 +1,20 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkHolder.java b/src/main/java/net/minecraft/server/level/ChunkHolder.java
-index 987016cd2..5c4e650ef 100644
+index 987016cd2..f18efe0fa 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkHolder.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkHolder.java
-@@ -36,6 +36,8 @@ public class ChunkHolder extends GenerationChunkHolder {
+@@ -36,17 +36,22 @@ public class ChunkHolder extends GenerationChunkHolder {
  
      public static final ChunkResult<LevelChunk> UNLOADED_LEVEL_CHUNK = ChunkResult.error("Unloaded level chunk");
      private static final CompletableFuture<ChunkResult<LevelChunk>> UNLOADED_LEVEL_CHUNK_FUTURE = CompletableFuture.completedFuture(ChunkHolder.UNLOADED_LEVEL_CHUNK);
 +    // PillowMC: read-only empty BitSet passed when only one light layer has dirty sections.
 +    private static final BitSet EMPTY_LIGHT_FILTER = new BitSet(0);
      private final LevelHeightAccessor levelHeightAccessor;
++    private record TickingCache(CompletableFuture<ChunkResult<LevelChunk>> future, @Nullable LevelChunk chunk) {}
      private volatile CompletableFuture<ChunkResult<LevelChunk>> fullChunkFuture;
      private volatile CompletableFuture<ChunkResult<LevelChunk>> tickingChunkFuture;
-@@ -44,9 +46,10 @@ public class ChunkHolder extends GenerationChunkHolder {
++    private volatile @Nullable TickingCache pillowTickingCache;
+     private volatile CompletableFuture<ChunkResult<LevelChunk>> entityTickingChunkFuture;
+     public int oldTicketLevel;
      private int ticketLevel;
      private int queueLevel;
      private boolean hasChangedSections;
@@ -25,7 +28,7 @@ index 987016cd2..5c4e650ef 100644
      private final LevelLightEngine lightEngine;
      private final ChunkHolder.LevelChangeListener onLevelChange;
      public final ChunkHolder.PlayerProvider playerProvider;
-@@ -60,11 +63,9 @@ public class ChunkHolder extends GenerationChunkHolder {
+@@ -60,11 +65,9 @@ public class ChunkHolder extends GenerationChunkHolder {
          this.fullChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
          this.tickingChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
          this.entityTickingChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
@@ -40,7 +43,7 @@ index 987016cd2..5c4e650ef 100644
          this.levelHeightAccessor = levelHeightAccessor;
          this.lightEngine = lightEngine;
          this.onLevelChange = onLevelChange;
-@@ -73,7 +74,6 @@ public class ChunkHolder extends GenerationChunkHolder {
+@@ -73,7 +76,6 @@ public class ChunkHolder extends GenerationChunkHolder {
          this.ticketLevel = this.oldTicketLevel;
          this.queueLevel = this.oldTicketLevel;
          this.setTicketLevel(ticketLevel);
@@ -48,7 +51,21 @@ index 987016cd2..5c4e650ef 100644
      }
  
      // CraftBukkit start
-@@ -151,13 +151,19 @@ public class ChunkHolder extends GenerationChunkHolder {
+@@ -101,7 +103,12 @@ public class ChunkHolder extends GenerationChunkHolder {
+     }
+ 
+     public @Nullable LevelChunk getTickingChunk() {
+-        return (LevelChunk) ((ChunkResult) this.getTickingChunkFuture().getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK)).orElse(null); // CraftBukkit - decompile error
++        CompletableFuture<ChunkResult<LevelChunk>> f = this.tickingChunkFuture;
++        TickingCache c = this.pillowTickingCache;
++        if (c != null && c.future == f) {
++            return c.chunk;
++        }
++        return (LevelChunk) ((ChunkResult) f.getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK)).orElse(null); // CraftBukkit - decompile error
+     }
+ 
+     public @Nullable LevelChunk getChunkToSend() {
+@@ -151,13 +158,19 @@ public class ChunkHolder extends GenerationChunkHolder {
          } else {
              boolean flag = this.hasChangedSections;
              int i = this.levelHeightAccessor.getSectionIndex(pos.getY());
@@ -71,7 +88,7 @@ index 987016cd2..5c4e650ef 100644
              }
  
              shortset.add(SectionPos.sectionRelativePos(pos));
-@@ -181,7 +187,18 @@ public class ChunkHolder extends GenerationChunkHolder {
+@@ -181,7 +194,18 @@ public class ChunkHolder extends GenerationChunkHolder {
                  int k = this.lightEngine.getMaxLightSection();
  
                  if (chunkY >= j && chunkY <= k) {
@@ -91,7 +108,7 @@ index 987016cd2..5c4e650ef 100644
                      int l = chunkY - j;
  
                      if (!bitset.get(l)) {
-@@ -198,58 +215,70 @@ public class ChunkHolder extends GenerationChunkHolder {
+@@ -198,58 +222,70 @@ public class ChunkHolder extends GenerationChunkHolder {
      }
  
      public boolean hasChangesToBroadcast() {
@@ -194,3 +211,25 @@ index 987016cd2..5c4e650ef 100644
              }
          }
      }
+@@ -372,12 +408,20 @@ public class ChunkHolder extends GenerationChunkHolder {
+         boolean flag3 = fullchunkstatus1.isOrAfter(FullChunkStatus.BLOCK_TICKING);
+ 
+         if (!flag2 && flag3) {
+-            this.tickingChunkFuture = scheduler.prepareTickingChunk(this);
++            this.pillowTickingCache = null;
++            CompletableFuture<ChunkResult<LevelChunk>> future = scheduler.prepareTickingChunk(this);
++            this.tickingChunkFuture = future;
++            future.thenAccept((result) -> {
++                if (this.tickingChunkFuture == future) {
++                    this.pillowTickingCache = new TickingCache(future, result != null ? result.orElse(null) : null);
++                }
++            });
+             this.scheduleFullChunkPromotion(scheduler, this.tickingChunkFuture, mainThreadExecutor, FullChunkStatus.BLOCK_TICKING);
+             this.addSaveDependency(this.tickingChunkFuture);
+         }
+ 
+         if (flag2 && !flag3) {
++            this.pillowTickingCache = null;
+             this.tickingChunkFuture.complete(ChunkHolder.UNLOADED_LEVEL_CHUNK);
+             this.tickingChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
+         }

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java b/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java
-index 29a8efdf..9a202abf 100644
+index 29a8efdf..2fb1ed4c 100644
 --- a/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java
 +++ b/src/main/java/org/bukkit/plugin/java/JavaPluginLoader.java
 @@ -5,8 +5,14 @@ import java.io.File;
@@ -27,7 +27,7 @@ index 29a8efdf..9a202abf 100644
  import java.util.jar.JarEntry;
  import java.util.jar.JarFile;
  import java.util.logging.Level;
-@@ -56,6 +64,153 @@ public final class JavaPluginLoader implements PluginLoader {
+@@ -56,6 +64,163 @@ public final class JavaPluginLoader implements PluginLoader {
      private final LibraryLoader libraryLoader;
      public static final CustomTimingsHandler pluginParentTimer = new CustomTimingsHandler("** Plugins"); // Spigot
  
@@ -94,16 +94,21 @@ index 29a8efdf..9a202abf 100644
 +    private static final class DirectEventExecutor implements EventExecutor {
 +        private final Class<? extends Event> eventClass;
 +        private final Class<?> declaringClass;
++        private final Listener expectedListener;
 +        private final CustomTimingsHandler timings;
 +        private final BiConsumer<Object, Object> directInvoker;
 +        private final Server server;
++        private final org.bukkit.plugin.SimplePluginManager simplePluginManager;
 +
-+        DirectEventExecutor(Class<? extends Event> eventClass, Class<?> declaringClass, CustomTimingsHandler timings, BiConsumer<Object, Object> directInvoker, Server server) {
++        DirectEventExecutor(Class<? extends Event> eventClass, Class<?> declaringClass, Listener listener, CustomTimingsHandler timings, BiConsumer<Object, Object> directInvoker, Server server) {
 +            this.eventClass = eventClass;
 +            this.declaringClass = declaringClass;
++            this.expectedListener = (listener != null && declaringClass.isInstance(listener)) ? listener : null;
 +            this.timings = timings;
 +            this.directInvoker = directInvoker;
 +            this.server = server;
++            org.bukkit.plugin.PluginManager pm = server.getPluginManager();
++            this.simplePluginManager = (pm instanceof org.bukkit.plugin.SimplePluginManager) ? (org.bukkit.plugin.SimplePluginManager) pm : null;
 +        }
 +
 +        @Override
@@ -113,14 +118,19 @@ index 29a8efdf..9a202abf 100644
 +                if (actualClass != eventClass && !eventClass.isAssignableFrom(actualClass)) {
 +                    return;
 +                }
-+                if (listener == null) {
-+                    throw new NullPointerException();
-+                }
-+                if (!declaringClass.isInstance(listener)) {
-+                    throw new IllegalArgumentException("object is not an instance of declaring class");
++                if (listener != expectedListener) {
++                    if (listener == null) {
++                        throw new NullPointerException();
++                    }
++                    if (!declaringClass.isInstance(listener)) {
++                        throw new IllegalArgumentException("object is not an instance of declaring class");
++                    }
 +                }
 +                // Spigot start
-+                if (server.getPluginManager().useTimings() && !event.isAsynchronous()) {
++                boolean useTimings = (simplePluginManager != null)
++                        ? simplePluginManager.useTimings()
++                        : server.getPluginManager().useTimings();
++                if (useTimings && !event.isAsynchronous()) {
 +                    timings.startTiming();
 +                    try {
 +                        directInvoker.accept(listener, event);
@@ -181,7 +191,7 @@ index 29a8efdf..9a202abf 100644
      /**
       * This class was not meant to be constructed explicitly
       *
-@@ -293,26 +448,10 @@ public final class JavaPluginLoader implements PluginLoader {
+@@ -293,26 +458,10 @@ public final class JavaPluginLoader implements PluginLoader {
              }
  
              final CustomTimingsHandler timings = new CustomTimingsHandler("Plugin: " + plugin.getDescription().getFullName() + " Event: " + listener.getClass().getName() + "::" + method.getName() + "(" + eventClass.getSimpleName() + ")", pluginParentTimer); // Spigot
@@ -207,7 +217,7 @@ index 29a8efdf..9a202abf 100644
 -            };
 +            final BiConsumer<Object, Object> directInvoker = getOrCreateDirectInvoker(method, eventClass);
 +            EventExecutor executor = (directInvoker != null)
-+                    ? new DirectEventExecutor(eventClass, method.getDeclaringClass(), timings, directInvoker, server)
++                    ? new DirectEventExecutor(eventClass, method.getDeclaringClass(), listener, timings, directInvoker, server)
 +                    : new ReflectiveEventExecutor(eventClass, timings, method, server);
              if (false) { // Spigot - RL handles useTimings check now
                  eventSet.add(new TimedRegisteredListener(listener, executor, eh.priority(), plugin, eh.ignoreCancelled()));
