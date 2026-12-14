@@ -1,0 +1,831 @@
+package net.minecraft.network;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.CompositeByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalChannel;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.codec.EncoderException;
+import io.netty.handler.codec.MessageToByteEncoder;
+import io.netty.util.ResourceLeakDetector;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.Deflater;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ChunkWorldgenLock;
+import net.minecraft.util.IdleScratch;
+import net.minecraft.util.Util;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.behavior.Behavior;
+import net.minecraft.world.entity.ai.behavior.BehaviorControl;
+import net.minecraft.world.entity.schedule.Activity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
+import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.storage.FastChunkDeserializer;
+import net.minecraft.world.level.chunk.storage.IOWorker;
+import net.minecraft.world.level.chunk.storage.RegionFile;
+import net.minecraft.world.level.chunk.storage.RegionFileStorage;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
+import net.minecraft.world.level.pathfinder.PathType;
+import net.minecraft.world.level.pathfinder.PathfindingContext;
+import net.minecraft.world.level.pathfinder.WalkNodeEvaluator;
+import net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape;
+import net.minecraft.world.phys.shapes.BooleanOp;
+import net.minecraft.world.phys.shapes.DiscreteVoxelShape;
+import net.minecraft.world.phys.shapes.IndexMerger;
+import org.bukkit.craftbukkit.scheduler.CraftScheduler;
+import org.bukkit.craftbukkit.scheduler.CraftTask;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.plugin.EventExecutor;
+import org.bukkit.plugin.RegisteredListener;
+import sun.misc.Unsafe;
+
+/**
+ * Comprehensive safety, failure-resilience, fuzzing, and ABI-parity verifier
+ * covering all Safety Wave S1+S2 fixes and critical DoS/corruption boundaries.
+ */
+public final class VerifySafetyHardening {
+    private static final Unsafe UNSAFE;
+    static {
+        try {
+            Field f = Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            UNSAFE = (Unsafe) f.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        try {
+            testCompressionDecoderFuzzAndRecovery();
+            testVarint21LengthFieldPrependerContract();
+            testConnectionNonBlockingPipelineAndDisconnect();
+            testFastChunkDeserializerHostileFuzz();
+            testIdleScratchAndRegionStorageLifecycle();
+            testChunkWorldgenLockRejectionCascade();
+            testDataLayerAndVoxelShapeGuards();
+            testSchedulerTorchWalkUtf8RegisteredListener();
+            System.out.println("SAFETY_HARDENING_OK 8_suites_passed");
+        } finally {
+            Util.shutdownExecutors();
+        }
+    }
+
+    // 1. CompressionDecoder fuzzing: corrupt zlib, recovery, zip-bomb rejection, composite ByteBuf, refCnt leak check
+    private static void testCompressionDecoderFuzzAndRecovery() throws Exception {
+        Random rng = new Random(0x5AF371L);
+        byte[] samplePayload = new byte[1024];
+        for (int i = 0; i < samplePayload.length; i++) samplePayload[i] = (byte) ((i * 31) ^ (i >>> 3));
+        byte[] validZlib = deflateZlib(samplePayload);
+
+        // 1a. Valid contiguous + composite round-trip
+        EmbeddedChannel ch = new EmbeddedChannel(new CompressionDecoder(256, true));
+        try {
+            ByteBuf frame = Unpooled.buffer();
+            VarInt.write(frame, samplePayload.length);
+            frame.writeBytes(validZlib);
+            check(ch.writeInbound(frame), "valid compressed packet must decode");
+            ByteBuf out = ch.readInbound();
+            check(out != null && out.readableBytes() == samplePayload.length, "decoded length mismatch");
+            byte[] got = new byte[out.readableBytes()];
+            out.readBytes(got);
+            out.release();
+            check(Arrays.equals(got, samplePayload), "decoded bytes mismatch");
+            check(frame.refCnt() == 0, "input frame leaked");
+
+            // Uncompressed (VarInt 0)
+            byte[] small = new byte[64];
+            rng.nextBytes(small);
+            ByteBuf raw = Unpooled.buffer();
+            VarInt.write(raw, 0);
+            raw.writeBytes(small);
+            check(ch.writeInbound(raw), "uncompressed packet must decode");
+            ByteBuf outRaw = ch.readInbound();
+            byte[] gotRaw = new byte[outRaw.readableBytes()];
+            outRaw.readBytes(gotRaw);
+            outRaw.release();
+            check(Arrays.equals(gotRaw, small), "uncompressed bytes mismatch");
+
+            // Composite ByteBuf (fragmented compressed stream)
+            int split = validZlib.length / 2;
+            ByteBuf p1 = Unpooled.buffer();
+            VarInt.write(p1, samplePayload.length);
+            p1.writeBytes(validZlib, 0, split);
+            ByteBuf p2 = Unpooled.wrappedBuffer(validZlib, split, validZlib.length - split);
+            CompositeByteBuf comp = Unpooled.compositeBuffer(2).addComponents(true, p1, p2);
+            check(ch.writeInbound(comp), "composite compressed packet must decode");
+            ByteBuf outComp = ch.readInbound();
+            byte[] gotComp = new byte[outComp.readableBytes()];
+            outComp.readBytes(gotComp);
+            outComp.release();
+            check(Arrays.equals(gotComp, samplePayload), "composite decoded bytes mismatch");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+
+        // 1b. Explicit structural corruptions (must throw DecoderException) + 60 random fuzz frames (zero leaks/crashes)
+        byte[][] mustFail = {
+            new byte[]{0x00, 0x00, 0x00, 0x00},             // invalid CMF
+            new byte[]{(byte) 0x78, (byte) 0x9C},           // truncated header-only
+            new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}, // invalid header/stream
+            Arrays.copyOf(validZlib, Math.max(4, validZlib.length / 3)), // severely truncated stream
+        };
+        for (int i = 0; i < mustFail.length; i++) {
+            EmbeddedChannel badCh = new EmbeddedChannel(new CompressionDecoder(256, true));
+            try {
+                ByteBuf bad = Unpooled.buffer();
+                VarInt.write(bad, samplePayload.length);
+                bad.writeBytes(mustFail[i]);
+                boolean threw = false;
+                try {
+                    badCh.writeInbound(bad);
+                } catch (DecoderException expected) {
+                    threw = true;
+                }
+                check(threw, "structural corrupt zlib case #" + i + " must throw DecoderException");
+                check(bad.refCnt() == 0, "structural corrupt frame #" + i + " leaked");
+            } finally {
+                try { badCh.finishAndReleaseAll(); } catch (DecoderException ignored) {}
+            }
+        }
+        int rejected = 0;
+        for (int i = 0; i < 60; i++) {
+            EmbeddedChannel badCh = new EmbeddedChannel(new CompressionDecoder(256, true));
+            try {
+                byte[] mutated = Arrays.copyOf(validZlib, Math.max(1, validZlib.length - (i % 5)));
+                int flips = 1 + (i % 4);
+                for (int f = 0; f < flips; f++) {
+                    mutated[rng.nextInt(mutated.length)] ^= (byte) (1 + rng.nextInt(254));
+                }
+                ByteBuf bad = Unpooled.buffer();
+                VarInt.write(bad, samplePayload.length);
+                bad.writeBytes(mutated);
+                try {
+                    badCh.writeInbound(bad);
+                    ByteBuf maybe = badCh.readInbound();
+                    if (maybe != null) maybe.release();
+                } catch (DecoderException expected) {
+                    rejected++;
+                }
+                check(bad.refCnt() == 0, "corrupt frame leaked at case " + i);
+            } finally {
+                try { badCh.finishAndReleaseAll(); } catch (DecoderException ignored) {}
+            }
+        }
+        check(rejected >= 10, "expected >=10 random corrupt zlib frames to throw DecoderException, got " + rejected);
+
+        // Threshold below 256 & zip bomb (> 8 MiB), each on its own channel + direct decode() recovery test
+        for (int declaredLen : new int[]{100, 16 * 1024 * 1024}) {
+            EmbeddedChannel limitCh = new EmbeddedChannel(new CompressionDecoder(256, true));
+            ByteBuf frame = Unpooled.buffer();
+            boolean threw = false;
+            try {
+                VarInt.write(frame, declaredLen);
+                frame.writeBytes(validZlib);
+                try { limitCh.writeInbound(frame); } catch (DecoderException e) { threw = true; }
+            } finally {
+                try { limitCh.finishAndReleaseAll(); } catch (DecoderException ignored) {}
+            }
+            check(threw && frame.refCnt() == 0, "limit violation " + declaredLen + " must fail without leak");
+        }
+        // Recovery: same CompressionDecoder instance recovers cleanly after a corrupt decode() error (inflater.reset() in finally)
+        CompressionDecoder reusable = new CompressionDecoder(256, true);
+        EmbeddedChannel recCh = new EmbeddedChannel(reusable);
+        try {
+            ByteBuf bad = Unpooled.buffer();
+            VarInt.write(bad, samplePayload.length);
+            bad.writeBytes(new byte[]{0x00, 0x01, 0x02, 0x03});
+            boolean threwBad = false;
+            try { recCh.writeInbound(bad); } catch (DecoderException e) { threwBad = true; }
+            check(threwBad && bad.refCnt() == 0, "corrupt packet before recovery must throw without leak");
+
+            ByteBuf good = Unpooled.buffer();
+            VarInt.write(good, samplePayload.length);
+            good.writeBytes(validZlib);
+            check(recCh.writeInbound(good), "decoder must recover cleanly after corrupt zlib via inflater.reset()");
+            ByteBuf recovered = recCh.readInbound();
+            byte[] got = new byte[recovered.readableBytes()];
+            recovered.readBytes(got);
+            recovered.release();
+            check(Arrays.equals(got, samplePayload), "recovered payload mismatch");
+        } finally {
+            recCh.finishAndReleaseAll();
+        }
+    }
+
+    // 2. Varint21LengthFieldPrepender ABI: MessageToByteEncoder superclass, encode(), subclass override, oversized release
+    private static void testVarint21LengthFieldPrependerContract() throws Exception {
+        Varint21LengthFieldPrepender prepender = new Varint21LengthFieldPrepender();
+        check(prepender instanceof MessageToByteEncoder, "Varint21LengthFieldPrepender must extend MessageToByteEncoder");
+
+        int[] sizes = {0, 1, 63, 64, 65, 128, 16384};
+        for (int sz : sizes) {
+            byte[] payload = new byte[sz];
+            for (int i = 0; i < sz; i++) payload[i] = (byte) (i * 13 + 7);
+
+            ByteBuf directIn = Unpooled.wrappedBuffer(payload);
+            ByteBuf directOut = Unpooled.buffer();
+            prepender.encode(null, directIn, directOut);
+            byte[] expected = new byte[directOut.readableBytes()];
+            directOut.readBytes(expected);
+            directOut.release();
+
+            EmbeddedChannel ch = new EmbeddedChannel(prepender);
+            try {
+                ByteBuf msg = Unpooled.buffer(sz).writeBytes(payload);
+                check(ch.writeOutbound(msg), "writeOutbound failed for size " + sz);
+                ByteBuf actualBuf = ch.readOutbound();
+                byte[] actual = new byte[actualBuf.readableBytes()];
+                actualBuf.readBytes(actual);
+                actualBuf.release();
+                check(Arrays.equals(actual, expected), "write() vs encode() mismatch for size " + sz);
+                check(msg.refCnt() == 0, "input buffer leaked for size " + sz);
+            } finally {
+                ch.finishAndReleaseAll();
+            }
+        }
+
+        // Custom subclass overriding encode() must not be bypassed
+        AtomicInteger customEncodeCalls = new AtomicInteger();
+        Varint21LengthFieldPrepender custom = new Varint21LengthFieldPrepender() {
+            @Override
+            protected void encode(ChannelHandlerContext ctx, ByteBuf msg, ByteBuf out) {
+                customEncodeCalls.incrementAndGet();
+                super.encode(ctx, msg, out);
+            }
+        };
+        EmbeddedChannel customCh = new EmbeddedChannel(custom);
+        try {
+            ByteBuf msg = Unpooled.wrappedBuffer(new byte[128]);
+            check(customCh.writeOutbound(msg), "subclass writeOutbound failed");
+            ByteBuf out = customCh.readOutbound();
+            if (out != null) out.release();
+            check(customEncodeCalls.get() == 1, "subclass encode() override was bypassed");
+        } finally {
+            customCh.finishAndReleaseAll();
+        }
+
+        // Oversized packet must throw EncoderException and release input
+        EmbeddedChannel bigCh = new EmbeddedChannel(new Varint21LengthFieldPrepender());
+        try {
+            ByteBuf huge = Unpooled.buffer(1 << 21).writerIndex(1 << 21);
+            boolean threw = false;
+            try { bigCh.writeOutbound(huge); } catch (EncoderException e) { threw = true; }
+            check(threw && huge.refCnt() == 0, "oversized packet must throw EncoderException and release buffer");
+        } finally {
+            bigCh.finishAndReleaseAll();
+        }
+    }
+
+    // 3. Connection non-blocking off-loop pipeline change under stalled listener barrier + event-loop disconnect FIFO
+    private static void testConnectionNonBlockingPipelineAndDisconnect() throws Exception {
+        DefaultEventLoopGroup group = new DefaultEventLoopGroup(1);
+        LocalChannel channel = new LocalChannel();
+        try {
+            AtomicReference<ChannelPromise> heldPromise = new AtomicReference<>();
+            CountDownLatch writeObserved = new CountDownLatch(1);
+            List<String> order = java.util.Collections.synchronizedList(new ArrayList<>());
+
+            group.register(channel).sync();
+            channel.pipeline().addLast("stall", new ChannelOutboundHandlerAdapter() {
+                @Override
+                public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                    if (heldPromise.compareAndSet(null, promise)) {
+                        writeObserved.countDown();
+                        // Deliberately hold promise uncompleted to simulate a stalled zero-window TCP peer!
+                        return;
+                    }
+                    promise.setSuccess();
+                }
+            });
+            channel.pipeline().addLast("splitter", new ChannelOutboundHandlerAdapter());
+            channel.pipeline().addLast("prepender", new ChannelOutboundHandlerAdapter());
+
+            Connection conn = new Connection(PacketFlow.SERVERBOUND);
+            conn.channel = channel;
+
+            // Send flushed packet with listener -> event loop sets awaitingListenerBarrier=true
+            CountDownLatch listenerRan = new CountDownLatch(1);
+            conn.send(new ClientboundKeepAlivePacket(42L), (ChannelFutureListener) f -> {
+                order.add("listener");
+                listenerRan.countDown();
+            }, true);
+            check(writeObserved.await(2, TimeUnit.SECONDS), "stalled write was not observed");
+
+            // Wait briefly for event loop to register the listener barrier
+            Field awaitingF = Connection.class.getDeclaredField("awaitingListenerBarrier");
+            awaitingF.setAccessible(true);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (!awaitingF.getBoolean(conn) && System.nanoTime() < deadline) Thread.yield();
+            check(awaitingF.getBoolean(conn), "awaitingListenerBarrier was not set");
+
+            // Off-event-loop setupCompression must return IMMEDIATELY (<250ms), NOT block 5 seconds!
+            long t0 = System.nanoTime();
+            conn.setupCompression(256, true);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            check(elapsedMs < 250, "setupCompression blocked main thread under stalled peer: " + elapsedMs + "ms");
+            check(channel.pipeline().get("compress") == null, "compression installed prematurely ahead of stalled listener!");
+
+            // Also test event-loop disconnect while awaitingListenerBarrier == true (must defer via CLOSE_SENTINEL!)
+            CountDownLatch disconnectSubmitted = new CountDownLatch(1);
+            channel.eventLoop().execute(() -> {
+                conn.disconnect(net.minecraft.network.chat.Component.literal("fifo"));
+                disconnectSubmitted.countDown();
+            });
+            check(disconnectSubmitted.await(2, TimeUnit.SECONDS), "event-loop disconnect timed out");
+            check(channel.isOpen(), "event-loop disconnect closed channel prematurely before listener completed!");
+
+            // Release stalled promise -> listener runs, then compression installs, then channel closes!
+            channel.eventLoop().execute(() -> heldPromise.get().setSuccess());
+            check(listenerRan.await(2, TimeUnit.SECONDS), "listener never completed");
+            check(channel.closeFuture().await(2, TimeUnit.SECONDS), "deferred disconnect never closed channel");
+            check(order.equals(List.of("listener")), "unexpected listener order: " + order);
+        } finally {
+            channel.close();
+            group.shutdownGracefully(0, 2, TimeUnit.SECONDS).sync();
+        }
+    }
+
+    // 4. FastChunkDeserializer hostile OOM-bomb and 500x random byte-flip fuzzing
+    private static void testFastChunkDeserializerHostileFuzz() throws Exception {
+        // Construct crafted NBT bombs in memory and verify FastChunkDeserializer rejects cleanly without OOM
+        byte[][] bombs = {
+            craftBombChunk("sections", (byte) 10, 500_000),
+            craftBombChunk("block_ticks", (byte) 10, 20_000_000),
+            craftBombChunk("fluid_ticks", (byte) 10, 20_000_000),
+            craftBombChunk("PostProcessing", (byte) 9, 100_000),
+            craftBombChunk("block_entities", (byte) 10, 10_000_000),
+        };
+        Class<?> fbaiClass = Class.forName("net.minecraft.world.level.chunk.storage.RegionFile$FastByteArrayDataInput");
+        Constructor<?> fbaiCtor = fbaiClass.getDeclaredConstructor();
+        fbaiCtor.setAccessible(true);
+        Method resetM = fbaiClass.getDeclaredMethod("reset", byte[].class, int.class, int.class);
+        resetM.setAccessible(true);
+        Method readDirectM = FastChunkDeserializer.class.getDeclaredMethod(
+                "readChunkDirect",
+                fbaiClass,
+                net.minecraft.world.level.LevelHeightAccessor.class,
+                net.minecraft.world.level.chunk.PalettedContainerFactory.class,
+                int.class);
+        readDirectM.setAccessible(true);
+
+        net.minecraft.world.level.LevelHeightAccessor height = net.minecraft.world.level.LevelHeightAccessor.create(-64, 384);
+        int dataVersion = SharedConstants.getCurrentVersion().dataVersion().version();
+        net.minecraft.core.MappedRegistry<net.minecraft.world.level.biome.Biome> biomeReg =
+                new net.minecraft.core.MappedRegistry<>(net.minecraft.core.registries.Registries.BIOME, com.mojang.serialization.Lifecycle.stable());
+        net.minecraft.core.Holder.Reference<net.minecraft.world.level.biome.Biome> plains = biomeReg.register(
+                ResourceKey.create(net.minecraft.core.registries.Registries.BIOME, net.minecraft.resources.Identifier.withDefaultNamespace("plains")),
+                (net.minecraft.world.level.biome.Biome) UNSAFE.allocateInstance(net.minecraft.world.level.biome.Biome.class),
+                net.minecraft.core.RegistrationInfo.BUILT_IN);
+        biomeReg.freeze();
+        net.minecraft.world.level.chunk.PalettedContainerFactory factory = new net.minecraft.world.level.chunk.PalettedContainerFactory(
+                net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY),
+                net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
+                null,
+                net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeReg.asHolderIdMap()),
+                plains,
+                null,
+                null
+        );
+
+        Object fbai = fbaiCtor.newInstance();
+        for (int i = 0; i < bombs.length; i++) {
+            resetM.invoke(fbai, bombs[i], 0, bombs[i].length);
+            try {
+                Object res = readDirectM.invoke(null, fbai, height, factory, dataVersion);
+                check(res == null, "bomb #" + i + " should return null");
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                Throwable cause = ite.getCause();
+                check(cause instanceof IOException || cause instanceof net.minecraft.nbt.NbtAccounterException,
+                        "bomb #" + i + " threw unexpected " + cause);
+            }
+        }
+
+        // 500 seeded random byte-flip / truncation mutations on a synthetic valid-structure chunk NBT
+        CompoundTag base = new CompoundTag();
+        base.putInt("DataVersion", dataVersion);
+        base.putInt("xPos", 0);
+        base.putInt("yPos", -4);
+        base.putInt("zPos", 0);
+        base.putString("Status", "minecraft:full");
+        base.putLong("LastUpdate", 10L);
+        base.putLong("InhabitedTime", 5L);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (var dos = new java.io.DataOutputStream(baos)) {
+            NbtIo.write(base, dos);
+        }
+        byte[] validBytes = baos.toByteArray();
+        Random rng = new Random(0xF0221234L);
+        for (int i = 0; i < 500; i++) {
+            int len = i % 7 == 0 ? rng.nextInt(validBytes.length + 1) : validBytes.length;
+            byte[] mutated = Arrays.copyOf(validBytes, len);
+            int flips = 1 + rng.nextInt(5);
+            for (int f = 0; f < flips && mutated.length > 0; f++) {
+                mutated[rng.nextInt(mutated.length)] ^= (byte) (1 + rng.nextInt(254));
+            }
+            resetM.invoke(fbai, mutated, 0, mutated.length);
+            try {
+                readDirectM.invoke(null, fbai, height, factory, dataVersion);
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                Throwable cause = ite.getCause();
+                check(cause instanceof IOException || cause instanceof net.minecraft.nbt.NbtAccounterException,
+                        "fuzz #" + i + " threw unexpected " + cause);
+            }
+        }
+    }
+
+    private static byte[] craftBombChunk(String listKey, byte elemType, int fakeCount) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (var dos = new java.io.DataOutputStream(baos)) {
+            dos.writeByte(10); // root TAG_COMPOUND
+            dos.writeUTF("");
+            dos.writeByte(3); // TAG_INT DataVersion
+            dos.writeUTF("DataVersion");
+            dos.writeInt(SharedConstants.getCurrentVersion().dataVersion().version());
+            dos.writeByte(9); // TAG_LIST
+            dos.writeUTF(listKey);
+            dos.writeByte(elemType);
+            dos.writeInt(fakeCount);
+            // Only 8 trailing bytes -> must bail immediately on remaining/count guard!
+            dos.writeLong(0L);
+            dos.writeByte(0); // TAG_END
+        }
+        return baos.toByteArray();
+    }
+
+    // 5. IdleScratch onEvict + RegionFileStorage closed/hasRegionFile + IOWorker failed-write fallback & post-close sync
+    private static void testIdleScratchAndRegionStorageLifecycle() throws Exception {
+        // 5a. IdleScratch eviction callback
+        AtomicInteger evicted = new AtomicInteger();
+        IdleScratch<String> scratch = new IdleScratch<>(() -> "holder", 2, s -> evicted.incrementAndGet());
+        check("holder".equals(scratch.get()), "IdleScratch.get failed");
+        IdleScratch.sweep();
+        check(evicted.get() == 0, "evicted too early after 1 epoch");
+        IdleScratch.sweep();
+        check(evicted.get() == 1, "onEvict must fire after 2 idle epochs");
+        IdleScratch.sweep();
+        check(evicted.get() == 1, "onEvict must not fire twice");
+
+        // 5b. FastByteArrayDataOutput overflow guard
+        Class<?> fbadoClass = Class.forName("net.minecraft.world.level.chunk.storage.RegionFile$FastByteArrayDataOutput");
+        Constructor<?> fbadoCtor = fbadoClass.getDeclaredConstructor(int.class);
+        fbadoCtor.setAccessible(true);
+        Object fbado = fbadoCtor.newInstance(16);
+        Method ensureM = fbadoClass.getDeclaredMethod("ensure", int.class);
+        ensureM.setAccessible(true);
+        boolean threwNeg = false;
+        try { ensureM.invoke(fbado, -1); } catch (java.lang.reflect.InvocationTargetException ite) {
+            threwNeg = ite.getCause() instanceof OutOfMemoryError;
+        }
+        check(threwNeg, "FastByteArrayDataOutput.ensure(-1) must throw OutOfMemoryError");
+
+        // 5c. RegionFileStorage hasRegionFile does not open FileChannel & closed guard rejects post-close access
+        Path dir = Files.createTempDirectory("pillow-safety-rfs");
+        try {
+            RegionStorageInfo info = new RegionStorageInfo("safety", Level.OVERWORLD, "region");
+            ChunkPos pos = new ChunkPos(0, 0);
+            try (RegionFileStorage storage = new RegionFileStorage(info, dir, false)) {
+                CompoundTag tag = new CompoundTag();
+                tag.putInt("k", 77);
+                storage.write(pos, tag);
+            }
+            Path mca = dir.resolve("r.0.0.mca");
+            check(Files.isRegularFile(mca), "expected r.0.0.mca on disk");
+            RegionFileStorage storage2 = new RegionFileStorage(info, dir, false);
+            Method hasRegionM = RegionFileStorage.class.getDeclaredMethod("hasRegionFile", int.class, int.class);
+            hasRegionM.setAccessible(true);
+            check((boolean) hasRegionM.invoke(storage2, 0, 0), "hasRegionFile must report true for existing .mca");
+            check(storage2.regionCache.isEmpty(), "hasRegionFile must NOT open/cache a RegionFile FD!");
+            // Deleting mca on Windows proves zero open FileChannel handles!
+            Files.delete(mca);
+            check(!(boolean) hasRegionM.invoke(storage2, 0, 0), "hasRegionFile must report false after delete");
+            storage2.close();
+            check(!(boolean) hasRegionM.invoke(storage2, 0, 0), "closed hasRegionFile must return false");
+            check(!storage2.isDefinitelyAbsent(pos), "closed isDefinitelyAbsent must return false");
+            storage2.flush(); // must be a safe no-op
+            boolean threwClosed = false;
+            try { storage2.read(pos); } catch (IOException expected) { threwClosed = true; }
+            check(threwClosed, "closed RegionFileStorage.read must throw IOException");
+
+            // 5d. IOWorker failed storePrecompressed supplier falls back to intact disk chunk + post-close synchronize
+            Constructor<IOWorker> ioCtor = IOWorker.class.getDeclaredConstructor(RegionStorageInfo.class, Path.class, boolean.class);
+            ioCtor.setAccessible(true);
+            IOWorker worker = ioCtor.newInstance(info, dir, false);
+            try {
+                CompoundTag persisted = new CompoundTag();
+                persisted.putInt("ok", 12345);
+                worker.store(pos, persisted).get(5, TimeUnit.SECONDS);
+                worker.synchronize(true).get(5, TimeUnit.SECONDS);
+
+                // Submit a failing write supplier (when previousView == null!) and immediately read concurrently
+                CountDownLatch releaseFail = new CountDownLatch(1);
+                CompletableFuture<Void> failedWrite = worker.storePrecompressed(pos, () -> {
+                    try { releaseFail.await(2, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    throw new RuntimeException("simulated serialization boom");
+                });
+                CompletableFuture<Optional<CompoundTag>> readDuringFail = worker.loadAsync(pos);
+                releaseFail.countDown();
+                boolean writeFailed = false;
+                try { failedWrite.get(5, TimeUnit.SECONDS); } catch (Exception expected) { writeFailed = true; }
+                check(writeFailed, "failing supplier write must complete exceptionally");
+                Optional<CompoundTag> fallbackRead = readDuringFail.get(5, TimeUnit.SECONDS);
+                check(fallbackRead.isPresent() && fallbackRead.get().getIntOr("ok", 0) == 12345,
+                        "concurrent loadAsync must fall back to intact disk chunk when write supplier fails");
+            } finally {
+                worker.close();
+            }
+            // Post-close synchronize must NOT strand/hang
+            worker.synchronize(true).get(2, TimeUnit.SECONDS);
+        } finally {
+            try (var stream = Files.walk(dir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    // 6. ChunkWorldgenLock deep rejection cascade (4,000 parked tasks -> zero StackOverflowError)
+    private static void testChunkWorldgenLockRejectionCascade() throws Exception {
+        ChunkWorldgenLock lock = new ChunkWorldgenLock();
+        CountDownLatch holderEntered = new CountDownLatch(1);
+        CountDownLatch releaseHolder = new CountDownLatch(1);
+        Executor rejecting = cmd -> { throw new RejectedExecutionException("shutdown"); };
+        CompletableFuture<net.minecraft.world.level.chunk.ChunkAccess> first = lock.runWithWriteLock(0, 0, 0,
+                r -> new Thread(r, "LockHolder").start(),
+                () -> {
+                    holderEntered.countDown();
+                    try { releaseHolder.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    return null;
+                });
+        check(holderEntered.await(2, TimeUnit.SECONDS), "holder did not start");
+
+        int n = 4000;
+        List<CompletableFuture<?>> parked = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            parked.add(lock.runWithWriteLock(0, 0, 0, rejecting, () -> null));
+        }
+        releaseHolder.countDown();
+        first.get(5, TimeUnit.SECONDS);
+        int failedCount = 0;
+        for (CompletableFuture<?> f : parked) {
+            check(f.isCompletedExceptionally(), "parked task must fail on rejection");
+            failedCount++;
+        }
+        check(failedCount == n, "expected all 4000 rejected futures to complete exceptionally");
+    }
+
+    // 7. DataLayer compact isAllFilledWith15 + BitSetDiscreteVoxelShape negative/overflow guards
+    private static void testDataLayerAndVoxelShapeGuards() {
+        byte[] allFF = new byte[2048];
+        Arrays.fill(allFF, (byte) 0xFF);
+        DataLayer compactAllFF = DataLayer.fromStorage(allFF);
+        check(compactAllFF.isAllFilledWith15(), "compact all-0xFF DataLayer must report isAllFilledWith15=true");
+
+        byte[] almostFF = Arrays.copyOf(allFF, 2048);
+        almostFF[1024] = (byte) 0xFE;
+        DataLayer compactAlmost = DataLayer.fromStorage(almostFF);
+        check(!compactAlmost.isAllFilledWith15(), "compact layer with one 14 nibble must report isAllFilledWith15=false");
+
+        // Negative & overflow voxel shape dimensions must throw IllegalArgumentException
+        IndexMerger badMerger = new IndexMerger() {
+            @Override public it.unimi.dsi.fastutil.doubles.DoubleList getList() { return it.unimi.dsi.fastutil.doubles.DoubleList.of(); }
+            @Override public boolean forMergedIndexes(IndexConsumer c) { return true; }
+            @Override public int size() { return 0; } // outX = size - 1 = -1!
+        };
+        DiscreteVoxelShape unit = new BitSetDiscreteVoxelShape(1, 1, 1);
+        boolean threwNeg = false;
+        try {
+            BitSetDiscreteVoxelShape.join(unit, unit, badMerger, badMerger, badMerger, BooleanOp.OR);
+        } catch (IllegalArgumentException expected) {
+            threwNeg = true;
+        }
+        check(threwNeg, "negative voxel dimension must throw IllegalArgumentException");
+
+        IndexMerger hugeMerger = new IndexMerger() {
+            @Override public it.unimi.dsi.fastutil.doubles.DoubleList getList() { return it.unimi.dsi.fastutil.doubles.DoubleList.of(); }
+            @Override public boolean forMergedIndexes(IndexConsumer c) { return true; }
+            @Override public int size() { return 1_000_001; } // 10^18 bits -> overflow!
+        };
+        boolean threwOverflow = false;
+        try {
+            BitSetDiscreteVoxelShape.join(unit, unit, hugeMerger, hugeMerger, hugeMerger, BooleanOp.OR);
+        } catch (IllegalArgumentException expected) {
+            threwOverflow = true;
+        }
+        check(threwOverflow, "overflowing voxel dimensions must throw IllegalArgumentException");
+    }
+
+    // 8. ClientboundLevelChunkPacketData mutability, CraftScheduler TaskMinHeap Queue/Iterator/shrink,
+    //    RedstoneTorchBlock ToggleTracker shrink, WalkNodeEvaluator null-mob & override, Utf8String subclass, RegisteredListener reflection
+    @SuppressWarnings("unchecked")
+    private static void testSchedulerTorchWalkUtf8RegisteredListener() throws Exception {
+        // 8a. ClientboundLevelChunkPacketData empty blockEntitiesData must be mutable
+        LevelChunk stubChunk = (LevelChunk) UNSAFE.allocateInstance(LevelChunk.class);
+        Field beField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("blockEntities");
+        beField.setAccessible(true);
+        beField.set(stubChunk, Map.of());
+        Field hmField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("heightmaps");
+        hmField.setAccessible(true);
+        hmField.set(stubChunk, Map.of());
+        Field secField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("sections");
+        secField.setAccessible(true);
+        secField.set(stubChunk, new net.minecraft.world.level.chunk.LevelChunkSection[0]);
+        ClientboundLevelChunkPacketData pktData = new ClientboundLevelChunkPacketData(stubChunk);
+        Field bedField = ClientboundLevelChunkPacketData.class.getDeclaredField("blockEntitiesData");
+        bedField.setAccessible(true);
+        List<Object> bedList = (List<Object>) bedField.get(pktData);
+        bedList.add(null);
+        bedList.clear();
+
+        // 8b. CraftScheduler TaskMinHeap: Queue + Iterable + iterator().remove() with forgetMeNot + shrink
+        CraftScheduler sched = new CraftScheduler();
+        Field pendingF = CraftScheduler.class.getDeclaredField("pending");
+        pendingF.setAccessible(true);
+        Object pendingObj = pendingF.get(sched);
+        check(pendingObj instanceof Queue && pendingObj instanceof Iterable, "CraftScheduler.pending must be Queue & Iterable");
+        Queue<CraftTask> pending = (Queue<CraftTask>) pendingObj;
+        Constructor<CraftTask> taskCtor = CraftTask.class.getDeclaredConstructor();
+        taskCtor.setAccessible(true);
+        Method setNextRunM = CraftTask.class.getDeclaredMethod("setNextRun", long.class);
+        setNextRunM.setAccessible(true);
+
+        // Grow > 1024 and drain -> verify shrink back to 16
+        for (int i = 0; i < 1200; i++) {
+            CraftTask t = taskCtor.newInstance();
+            setNextRunM.invoke(t, (long) (1200 - i));
+            pending.add(t);
+        }
+        while (!pending.isEmpty()) pending.poll();
+        Field heapF = pendingObj.getClass().getDeclaredField("heap");
+        heapF.setAccessible(true);
+        check(((Object[]) heapF.get(pendingObj)).length == 16, "TaskMinHeap must shrink after draining >1024 elements");
+
+        // Iterator remove() with upward sift must visit ALL remaining elements (forgetMeNot)
+        Set<CraftTask> inserted = new HashSet<>();
+        for (int i = 0; i < 64; i++) {
+            CraftTask t = taskCtor.newInstance();
+            setNextRunM.invoke(t, (long) ((i * 37) % 64));
+            pending.add(t);
+            inserted.add(t);
+        }
+        Set<CraftTask> visited = new HashSet<>();
+        for (Iterator<CraftTask> it = pending.iterator(); it.hasNext(); ) {
+            CraftTask cur = it.next();
+            check(visited.add(cur), "iterator visited duplicate task");
+            if ((visited.size() & 1) == 0) it.remove();
+        }
+        check(visited.size() == 64, "iterator().remove() skipped sifted-up elements: visited=" + visited.size());
+        check(pending.size() == 32, "expected 32 remaining tasks, got " + pending.size());
+        pending.clear();
+
+        // 8c. RedstoneTorchBlock.ToggleTracker shrink
+        Class<?> trackerCls = Class.forName("net.minecraft.world.level.block.RedstoneTorchBlock$ToggleTracker");
+        Constructor<?> trackerCtor = trackerCls.getDeclaredConstructor();
+        trackerCtor.setAccessible(true);
+        Object tracker = trackerCtor.newInstance();
+        Method addAndCheckM = trackerCls.getDeclaredMethod("addAndCheck", long.class, long.class);
+        addAndCheckM.setAccessible(true);
+        Method expireBeforeM = trackerCls.getDeclaredMethod("expireBefore", long.class);
+        expireBeforeM.setAccessible(true);
+        for (int i = 0; i < 1200; i++) {
+            addAndCheckM.invoke(tracker, (long) i, 100L);
+        }
+        expireBeforeM.invoke(tracker, 200L);
+        Field posArrF = trackerCls.getDeclaredField("positions");
+        posArrF.setAccessible(true);
+        check(((long[]) posArrF.get(tracker)).length == 32, "ToggleTracker must shrink to 32 after expiring >1024 entries");
+
+        // 8d. WalkNodeEvaluator null this.mob (post-done) + custom getPathTypeWithinMobBB override (set.size()==1 & BIG_MOBS_CLOSE_TO_DANGER)
+        WalkNodeEvaluator postDoneEval = new WalkNodeEvaluator() {
+            @Override
+            public PathType getPathType(PathfindingContext ctx, int x, int y, int z) {
+                return PathType.OPEN;
+            }
+        };
+        Field ewF = net.minecraft.world.level.pathfinder.NodeEvaluator.class.getDeclaredField("entityWidth");
+        Field ehF = net.minecraft.world.level.pathfinder.NodeEvaluator.class.getDeclaredField("entityHeight");
+        Field edF = net.minecraft.world.level.pathfinder.NodeEvaluator.class.getDeclaredField("entityDepth");
+        ewF.setAccessible(true); ehF.setAccessible(true); edF.setAccessible(true);
+        ewF.setInt(postDoneEval, 1); ehF.setInt(postDoneEval, 2); edF.setInt(postDoneEval, 1);
+        Mob dummyMob = (Mob) UNSAFE.allocateInstance(net.minecraft.world.entity.animal.pig.Pig.class);
+        PathType pt = postDoneEval.getPathTypeOfMob(null, 0, 64, 0, dummyMob);
+        check(pt == PathType.OPEN, "WalkNodeEvaluator.getPathTypeOfMob with null this.mob failed: " + pt);
+
+        AtomicInteger withinCalls = new AtomicInteger();
+        WalkNodeEvaluator customEval = new WalkNodeEvaluator() {
+            @Override
+            public Set<PathType> getPathTypeWithinMobBB(PathfindingContext ctx, int x, int y, int z) {
+                withinCalls.incrementAndGet();
+                return EnumSet.of(PathType.WALKABLE);
+            }
+            @Override
+            public PathType getPathType(PathfindingContext ctx, int x, int y, int z) {
+                return PathType.OPEN;
+            }
+        };
+        ewF.setInt(customEval, 1); ehF.setInt(customEval, 2); edF.setInt(customEval, 1);
+        PathType customPt = customEval.getPathTypeOfMob(null, 0, 64, 0, dummyMob);
+        check(withinCalls.get() == 1 && customPt == PathType.WALKABLE,
+                "custom getPathTypeWithinMobBB must be called and return single-element WALKABLE, got " + customPt);
+
+        // 8e. Utf8String custom FriendlyByteBuf subclass must not bypass writeBytes override
+        AtomicInteger customWrites = new AtomicInteger();
+        FriendlyByteBuf customFbb = new FriendlyByteBuf(Unpooled.buffer(64)) {
+            @Override
+            public FriendlyByteBuf writeBytes(ByteBuf src) {
+                customWrites.incrementAndGet();
+                return super.writeBytes(src);
+            }
+        };
+        Utf8String.write(customFbb, "hello-subclass", 64);
+        check(customWrites.get() == 1, "Utf8String.write bypassed custom FriendlyByteBuf subclass!");
+        customFbb.release();
+
+        // 8f. RegisteredListener reflective executor wrapping must disable pillowDirectInvoker bypass
+        Listener lst = new Listener() {};
+        EventExecutor origExec = (l, e) -> {};
+        RegisteredListener reg = new RegisteredListener(lst, origExec, EventPriority.NORMAL, null, false);
+        Method matchM = RegisteredListener.class.getDeclaredMethod("pillowExecutorMatchesDirect");
+        matchM.setAccessible(true);
+        Field directExecF = RegisteredListener.class.getDeclaredField("pillowDirectExecutor");
+        directExecF.setAccessible(true);
+        directExecF.set(reg, origExec);
+        check((boolean) matchM.invoke(reg), "unwrapped executor must match direct");
+        Field execF = RegisteredListener.class.getDeclaredField("executor");
+        execF.setAccessible(true);
+        execF.set(reg, (EventExecutor) (l, e) -> origExec.execute(l, e));
+        check(!(boolean) matchM.invoke(reg), "reflectively wrapped executor must invalidate pillowDirectExecutor match");
+    }
+
+    private static byte[] deflateZlib(byte[] input) {
+        Deflater d = new Deflater();
+        try {
+            d.setInput(input);
+            d.finish();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            while (!d.finished()) {
+                int n = d.deflate(buf);
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            d.end();
+        }
+    }
+}

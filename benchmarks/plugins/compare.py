@@ -92,11 +92,27 @@ def verify(log, phase):
                 warnings=[s.split("WARN]: ", 1)[-1] for s in log.splitlines() if "/WARN]:" in s])
 
 
-def run(folder, binary, probe, plugins, eula, profile, *, launch=None):
+def verify_and_seed_deps(cache, folder):
+    deps_root = cache / "deps"
+    manifest_path = deps_root / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    manifest = json.loads(manifest_path.read_text())
+    for rel, expected in manifest.items():
+        src = deps_root / rel
+        if src.is_file() and sha(src) == expected:
+            dst = folder / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+
+
+def run(folder, binary, probe, plugins, eula, profile, *, launch=None, cache=None):
     if launch is None:
         launch = ["-jar", binary, "--nogui"]
     dest = folder / "plugins"
     dest.mkdir(parents=True)
+    if cache is not None:
+        verify_and_seed_deps(cache, folder)
     for plugin in [probe, *plugins]:
         shutil.copyfile(plugin, dest / plugin.name)
     shutil.copyfile(eula, folder / "eula.txt")
@@ -148,7 +164,7 @@ def main():
     result = dict(lock=sha(HERE / "plugins.lock.json"), source=sha(HERE / "PluginProbe.java"),
                   flags=FLAGS, profiled=args.profile)
     for label in ("stock", "pillow"):
-        result[label] = run(args.work / label, getattr(args, label), probe, plugins, args.eula, args.profile)
+        result[label] = run(args.work / label, getattr(args, label), probe, plugins, args.eula, args.profile, cache=args.cache)
     if result["stock"]["dependencies"] != result["pillow"]["dependencies"]:
         raise ValueError("Different runtime dependencies")
     for phase in ("write", "read"):

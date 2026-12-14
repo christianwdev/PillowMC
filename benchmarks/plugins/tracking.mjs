@@ -1,8 +1,8 @@
 // Run with a cache populated by compare.py. No third-party binaries in the repository.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { at, candidate, compile, dir, hash, prune, scratch, setup, stock } from '../../scripts/tests/harness.mjs';
 import { tracking } from '../../scripts/tests/tracking.mjs';
 import { memoryProbe } from './memory.mjs';
@@ -59,6 +59,18 @@ for (const [index, label] of order.entries()) {
   const jar = servers[label];
   const cwd = dir(join(scratch, (memory || compilerPair ? index + '-' : '') + label + '-plugins'));
   const target = dir(join(cwd, 'plugins'));
+  // Pre-seed verified runtime dependencies from <cache>/deps if present (avoids CoreProtect duckdb_jdbc download stalls).
+  const depsManifest = join(cache, 'deps', 'manifest.json');
+  if (existsSync(depsManifest)) {
+    const manifest = JSON.parse(readFileSync(depsManifest, 'utf8'));
+    for (const [rel, expected] of Object.entries(manifest)) {
+      const src = join(cache, 'deps', rel);
+      if (existsSync(src) && hash(src) === expected) {
+        dir(dirname(join(cwd, rel)));
+        copyFileSync(src, join(cwd, rel));
+      }
+    }
+  }
   for (const name of plugins) {
     const key = name.toLowerCase();
     const file = key + '.jar';

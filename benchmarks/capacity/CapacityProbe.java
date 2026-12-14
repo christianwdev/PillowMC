@@ -71,7 +71,7 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
     private CoreProtect audit;
     private ExtraWork extra;
     private int pending, step = -1, startTick, hits, pulses, edits, logs, queries, generated;
-    private long last, allocated, edges, threadCpu, processCpu;
+    private long last, allocated, edges, threadCpu, processCpu, startGcCount, startGcTimeMs;
     private int scans;
     private boolean measuring;
     private Recording recording;
@@ -370,6 +370,14 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             processCpu = os.getProcessCpuTime();
             threadCpu = memory.getCurrentThreadCpuTime();
             allocated = memory.getCurrentThreadAllocatedBytes();
+            long gcC = 0, gcT = 0;
+            for (var gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+                long c = gc.getCollectionCount(), t = gc.getCollectionTime();
+                if (c > 0) gcC += c;
+                if (t > 0) gcT += t;
+            }
+            startGcCount = gcC;
+            startGcTimeMs = gcT;
         } else if (sample > 0) {
             check(tick == startTick + sample, "missing tick");
             long[] ring = server.getTickTimesNanos();
@@ -430,6 +438,17 @@ public final class CapacityProbe extends JavaPlugin implements Listener {
             if (i % 4 == 0) check(players[i].getLocation().getX() > (warmup + ticks) * 0.7, "explorer stopped");
         }
         for (String name : getDescription().getDepend()) check(Bukkit.getPluginManager().isPluginEnabled(name), name);
+        long endGcCount = 0, endGcTimeMs = 0;
+        for (var gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            long c = gc.getCollectionCount(), t = gc.getCollectionTime();
+            if (c > 0) endGcCount += c;
+            if (t > 0) endGcTimeMs += t;
+        }
+        var heap = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+        var nonHeap = ManagementFactory.getMemoryMXBean().getNonHeapMemoryUsage();
+        getLogger().info("CAPACITY_MEM heapUsed=" + heap.getUsed() + " heapCommitted=" + heap.getCommitted()
+                + " heapMax=" + heap.getMax() + " nonHeapUsed=" + nonHeap.getUsed()
+                + " gcCount=" + (endGcCount - startGcCount) + " gcTimeMs=" + (endGcTimeMs - startGcTimeMs));
         getLogger().info("CAPACITY_OK players=" + count + " ticks=" + ticks + " hits=" + hits + " pulses=" + pulses
                 + " transferred=" + transferred + " queries=" + queries + " edits=" + edits + " logs=" + logs
                 + " generated=" + generated + " bytes=" + bytes

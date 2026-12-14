@@ -71,10 +71,14 @@ public class VerifyPregen {
         if (maxX < minX || maxZ < minZ) throw new IllegalArgumentException("Empty region");
         int verified = 0;
         long sectors = 0;
+        long fileBytes = 0;
+        int regionFiles = 0;
         for (int rz = minZ >> 5; rz <= maxZ >> 5; rz++) {
             for (int rx = minX >> 5; rx <= maxX >> 5; rx++) {
                 Path path = region.resolve("r." + rx + "." + rz + ".mca");
                 try (var file = new RandomAccessFile(path.toFile(), "r")) {
+                    fileBytes += file.length();
+                    regionFiles++;
                     for (int z = Math.max(minZ, rz * 32); z <= Math.min(maxZ, rz * 32 + 31); z++) {
                         for (int x = Math.max(minX, rx * 32); x <= Math.min(maxX, rx * 32 + 31); x++) {
                             sectors += verify(file, x, z, portable, heights);
@@ -84,7 +88,11 @@ public class VerifyPregen {
                 }
             }
         }
-        System.out.println("Verified " + verified + " FULL chunks in " + sectors + " Anvil sectors");
+        long headerBytes = regionFiles * 8192L;
+        long allocatedBytes = sectors * 4096L;
+        long slackBytes = Math.max(0L, fileBytes - headerBytes - allocatedBytes);
+        System.out.println("Verified " + verified + " FULL chunks in " + sectors + " Anvil sectors"
+                + " (diskBytes=" + fileBytes + " allocatedBytes=" + allocatedBytes + " slackBytes=" + slackBytes + ")");
         if (heights) System.out.println("Verified all saved heightmaps for " + verified + " chunks");
     }
 

@@ -11,7 +11,7 @@ import {flightClock} from '../../scripts/tests/flight.mjs';
 import {capacity, checkShutdown, limits, stackPlugins, summarize, validateCircuits, validateFeeders, validateWork, workload} from './metrics.mjs';
 
 const {values:args} = parseArgs({options:{
-  cache:{type:'string', default:at('.tools/cache')}, fetch:{type:'boolean'}, smoke:{type:'boolean'},
+  cache:{type:'string', default:at('.tools/cache')}, fetch:{type:'boolean'}, offline:{type:'boolean'}, smoke:{type:'boolean'},
   players:{type:'string'}, servers:{type:'string', default:'stock,pillow'},
   profiles:{type:'string', default:'mixed,heavy'}, circuits:{type:'string'}, calibrate:{type:'boolean'},
   stack:{type:'string', default:'core'}, 'early-login':{type:'boolean'}, sample:{type:'boolean'}
@@ -147,15 +147,58 @@ function hostSample() {
   return {time:performance.now(), idle:cores.reduce((sum,c) => sum + c.times.idle, 0), cores:cores.length};
 }
 
+const persistentDepsDir = join(resolve(args.cache), 'deps');
+const persistentDepsManifestPath = join(persistentDepsDir, 'manifest.json');
+function loadPersistentDeps() {
+  if (!existsSync(persistentDepsManifestPath)) return null;
+  try {
+    const manifest = JSON.parse(read(persistentDepsManifestPath));
+    for (const [rel, expectedSha] of Object.entries(manifest)) {
+      const p = join(persistentDepsDir, rel);
+      if (!existsSync(p) || hash(p) !== expectedSha) return null;
+    }
+    return manifest;
+  } catch {
+    return null;
+  }
+}
+function savePersistentDeps(depsMap, sourceRoot) {
+  const existing = loadPersistentDeps() ?? {};
+  const merged = {...existing};
+  for (const [rel, expectedSha] of Object.entries(depsMap)) {
+    const src = join(sourceRoot, rel);
+    const dst = join(persistentDepsDir, rel);
+    if (existsSync(src)) {
+      dir(dirname(dst));
+      copyFileSync(src, dst);
+      merged[rel] = expectedSha;
+    }
+  }
+  dir(persistentDepsDir);
+  writeFileSync(persistentDepsManifestPath, JSON.stringify(merged, null, 2) + '\n');
+}
+const persistentDeps = loadPersistentDeps();
+if (args.offline && !persistentDeps) {
+  throw new Error('Missing verified persistent dependency cache at ' + persistentDepsDir + '. Run once without --offline to populate.');
+}
+if (persistentDeps) {
+  console.log('Pre-seeded', Object.keys(persistentDeps).length, 'verified plugin runtime dependencies from', persistentDepsDir);
+}
+
 async function measure(trial) {
   const {players, warmup, ticks, profile, engine, round} = trial;
   const cwd = dir(join(scratch, [engine,profile,players,round].join('-')));
   const target = dir(join(cwd,'plugins'));
-  // Reuse only the original dependency JARs within one suite. Configs, remapped
-  // classes, player data and databases always start fresh.
-  for (const file of Object.keys(report.dependencies ?? {})) {
-    dir(dirname(join(cwd, file)));
-    copyFileSync(join(scratch, 'dependencies', file), join(cwd, file));
+  // Pre-seed verified runtime plugin dependencies (e.g. CoreProtect duckdb_jdbc, LuckPerms/ajLeaderboards libs)
+  // so ephemeral trial runs never hang downloading from Maven Central.
+  const seedMap = report.dependencies ?? persistentDeps ?? {};
+  const seedRoot = report.dependencies ? join(scratch, 'dependencies') : persistentDepsDir;
+  for (const file of Object.keys(seedMap)) {
+    const src = join(seedRoot, file);
+    if (existsSync(src)) {
+      dir(dirname(join(cwd, file)));
+      copyFileSync(src, join(cwd, file));
+    }
   }
   for (const name of [...plugins, 'capacity']) {
     const file = name.toLowerCase()+'.jar';
@@ -226,6 +269,10 @@ async function measure(trial) {
     assert.equal(hash(join(target,file)), hash(join(scratch,'plugins',file)), name+' changed during trial');
   }
   const work = Object.fromEntries([...output.match(/CAPACITY_OK (.*)/)[1].matchAll(/(\w+)=(\d+)/g)].map(m => [m[1],Number(m[2])]));
+  const memMatch = output.match(/CAPACITY_MEM (.*)/);
+  const memory = memMatch
+    ? Object.fromEntries([...memMatch[1].matchAll(/(\w+)=(-?\d+)/g)].map(m => [m[1], Number(m[2])]))
+    : undefined;
   const moves = JSON.parse(read(join(cwd,'moves.txt')));
   const traffic = clients.map(c => c.stats);
   validateWork(trial, work, moves, traffic);
@@ -257,12 +304,13 @@ async function measure(trial) {
     }
   }
   report.dependencies ??= deps;
+  savePersistentDeps(deps, join(scratch, 'dependencies'));
   assert.deepEqual(deps, report.dependencies, 'Plugin dependencies changed between servers');
   assert.equal(hash(jars[engine]), builds[engine], 'Server JAR changed during suite');
   prune(cwd, ['libraries','plugins']);
   assert.ok(start && end && start.cores === end.cores);
   const hostCpu = {cores:start.cores, elapsedMs:end.time-start.time, idleMs:end.idle-start.idle};
-  return {...trial, versions, hooks, work, hostCpu, moves, traffic, rows, metrics, samples, feeders};
+  return {...trial, versions, hooks, work, memory, hostCpu, moves, traffic, rows, metrics, samples, feeders};
 }
 
 const builds = Object.fromEntries(servers.map(k => [k,hash(jars[k])]));

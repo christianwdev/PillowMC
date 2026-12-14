@@ -25,7 +25,8 @@ const tests = {
   WorldgenScaling: /WORLDGEN_SCALING_OK/,
   WorldgenCpuBreakthroughs: /WORLDGEN_CPU_OK [0-9a-f]{64}/,
   StreamingChunkNbt: /STREAMING_CHUNK_NBT_OK/,
-  GameplayPhysicsAudit: /GAMEPLAY_PHYSICS_AUDIT_OK 19_suites_passed/
+  GameplayPhysicsAudit: /GAMEPLAY_PHYSICS_AUDIT_OK 19_suites_passed/,
+  SafetyHardening: /SAFETY_HARDENING_OK 8_suites_passed/
 };
 
 export function verifier(name) {
