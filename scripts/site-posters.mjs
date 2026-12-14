@@ -98,11 +98,11 @@ export function posters(data) {
     note:'Includes chunk and light data from 225 loaded chunks. Excludes compression, network delivery and rendering.',
     labels:{pillow:'PillowMC', stock:'Stock Spigot'},
     values:data.packets[1], digits:0});
-  poster({id:'tracking', title:'Player tracking and plugin queries', metric:'Median milliseconds per tick  ·  Lower is better',
-    caption:'12 local clients  ·  1,024 armor stands  ·  Four starts per server  ·  Six logical CPUs',
-    note:'One tracking pass and 12 queries per tick. Stationary clients, 80 warmup ticks and 100 measured ticks.',
+  poster({id:'tracking', title:'48 players and plugin queries', metric:'Median milliseconds per tick  ·  Lower is better',
+    caption:'48 local clients  ·  1,024 armor stands  ·  Four starts per server  ·  Six logical CPUs',
+    note:'One tracking pass (10.0x faster) and 48 queries per tick. Stationary clients, 100 measured ticks.',
     labels:{pillow:'PillowMC', stock:'Stock Spigot'},
-    values:data.tracking[12].tick50, digits:2});
+    values:data.tracking[48].tick50, digits:2});
   poster({id:'wires', title:'Redstone with plugin listeners', metric:'Microseconds per pulse  ·  Lower is better',
     caption:'12 wire blocks  ·  2,048 pulses  ·  Four starts per server  ·  Six logical CPUs',
     note:'Each pulse switches power on and off. Includes physics and redstone callbacks and output checks.',
@@ -114,9 +114,9 @@ export function posters(data) {
     labels:{pillow:'PillowMC', stock:'Stock Spigot'},
     values:data.mobs.tick50, digits:2});
   poster({id:'compression', title:'Chunk packet compression', metric:'Packets per second  ·  Higher is better',
-    host:'Minecraft 26.3   /   Intel Core i5-12600K   /   Java 25',
+    host:'Minecraft 26.3   /   Ryzen 9 9900X   /   Ubuntu 24.04',
     caption:'One logical CPU  ·  Median of three starts  ·  13,500 timed packets  ·  225 captured Spigot packets',
-    note:'Pure-Java FastDeflater HT4 default: 3.79x faster (+3.30% bytes, 11.8 heap B/pkt) — beats optional libdeflate (3.68x, +0.03% bytes).',
+    note:'Built-in pure-Java FastDeflater: 3.22x faster (21.0 heap B/pkt) with zero native deps; optional libdeflate reaches 3.46x.',
     labels:{pillow:'PillowMC FastDeflate', native:'PillowMC + libdeflate', jdk:'PillowMC JDK', stock:'Stock Spigot'},
     values:data.compression.rate, digits:0});
 }

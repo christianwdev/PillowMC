@@ -70,24 +70,26 @@ Grant `pillowmc.admin` to authorize all `/pillow` subcommands. [Estimate chunk c
 
 Explore interactive charts and standalone posters on the [PillowMC homepage](https://christianwdev.github.io/PillowMC/) and full methodology in the [Benchmarks Wiki](https://christianwdev.github.io/PillowMC/wiki/benchmarks.html).
 
-### Raspberry Pi 4 ARM64 & Wave V Verification
+### Latest Verification · AMD Ryzen 9 9900X & Raspberry Pi 4 ARM64
 
-Measured on signed-off Wave V (`SHA-256 d622a784...`, 345 audited files, 55 Java verifiers) with exact trace/checksum parity verified against Stock Spigot 26.3 (`SHA-256 131caf7e...`):
+Measured on the latest signed-off build (`51529bf`, `SHA-256 b109209f...`, 345 audited files, 55 Java verifiers) with exact trace/checksum parity verified against Stock Spigot 26.3 (`SHA-256 131caf7e...`):
 
-| Workload (Host) | PillowMC Wave V | Baseline / Stock Spigot | Improvement |
+| Workload (Host) | PillowMC 26.3 | Stock Spigot 26.3 | Improvement |
 | --- | ---: | ---: | ---: |
-| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 625-chunk gen (`-Xmx1G`) | **36.37 s** (17.19 c/s) · 1,042–1,183 MiB peak | 147.86 s (4.23 c/s) · 1,340.6 MiB peak | **4.07× faster** |
-| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 1,024-chunk RAM (`-Xmx1G` G1GC) | **487.0 MiB** @ 1,024ch · **506.2 MiB** peak (0 swap) | 623.3 MiB @ 1,024ch · 808.7 MiB peak | **−37.4% peak RSS** |
-| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 1,024-chunk RAM (`-Xmx512M` SerialGC) | **397.7 MiB** @ 1,024ch · **542.4 MiB** peak (0 swap) | 574.4 MiB @ 1,024ch · 778.3 MiB peak | **−30.3% peak RSS** |
-| [41-plugin / 40-player survival](benchmarks/results/capacity_full_balanced_wave_v_i5_12600k.json) (i5-12600K, 3 rounds) | **18.45 TPS** mean (18.88 peak · 39.7 ms CPU) | 10.17 TPS (M21) · 13.58 TPS (Waves A–E) | **+81.4%** vs M21 |
-| [41-plugin / 32-player survival](benchmarks/results/capacity_full_balanced_32p_wave_v_i5_12600k.json) (i5-12600K, 3 rounds) | **20.00 / 20.00 / 19.92 TPS** (32.7 ms CPU) | 4,104 hoppers · 1,024 pigs · 4.9M edits | **20.00 TPS** (2/3 rounds) |
-| [100-player walking swarm](benchmarks/results/capacity_swarm_100_wave_v_i5_12600k.json.gz) (i5-12600K, 3 rounds) | **20.000 / 20.000 / 19.996 TPS** (1.11 s view p50) | 71,000+ chunks delivered | **20.000 TPS** |
-| [48-player tracking + queries](benchmarks/results/tracking_48_wave_v_i5_12600k.json) (i5-12600K, 4 rounds) | **385.3 µs/tick** · 1.15 KiB/tick · **4.75 ms** tick50 | 6,112 µs/tick · 20.06 MiB/tick · 14.04 ms tick50 | **15.86×** tracking · **−99.994%** alloc |
-| [640 active mobs](benchmarks/results/mob_contacts_wave_v_i5_12600k.json) (i5-12600K, 4 rounds) | **2.77 ms** tick50 · **3.75 ms** p95 · 0.37 MiB/tick | 7.26 ms tick50 · 10.26 ms p95 · 3.60 MiB/tick | **2.62×** tick50 · **−89.6%** alloc |
-| [Redstone wires](benchmarks/results/wires_wave_v_i5_12600k.json) (i5-12600K, 2,048 pulses, 4 rounds) | **498.7 ms** (no listeners) · **678.2 ms** (listeners) | 1,072.0 ms · 1,294.4 ms | **2.15×** / **1.91×** faster |
-| [Plugin event dispatch](benchmarks/results/events_wave_v_i5_12600k.json) (i5-12600K, 4 rounds, `c97dee11`) | **11.81 ms** (2M single) · **17.29 ms** (500k multi) | 20.16 ms · 35.58 ms | **1.71×** / **2.06×** faster |
+| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 625-chunk gen (`-Xmx1G`) | **36.37 s** (17.19 c/s) | 147.86 s (4.23 c/s) | **4.07× faster** |
+| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 1,024-chunk RAM (`-Xmx1G`) | **487.0 MiB** loaded · **506.2 MiB** peak (0 swap) | 623.3 MiB loaded · 808.7 MiB peak | **−37.4% peak RAM** |
+| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 1,024-chunk RAM (`-Xmx512M`) | **397.7 MiB** loaded · **542.4 MiB** peak (0 swap) | 574.4 MiB loaded · 778.3 MiB peak | **−30.3% peak RAM** |
+| [100-player walking swarm](benchmarks/results/capacity_swarm_100_b2_ryzen_9900x.json.gz) (Ryzen 9 9900X, 3 rounds) | **20.00 / 20.00 / 20.00 TPS** (1.10 s view) | 70,900+ chunks · 30,000 chat receipts | **Full 20 TPS** |
+| [48-player tracking + queries](benchmarks/results/tracking_48_b2_ryzen_9900x.json) (Ryzen 9 9900X, 4 rounds) | **3.60 ms/tick** · **434 µs** tracking · 1.2 KiB/tick | 9.59 ms/tick · 4,354 µs tracking · 21.0 MiB/tick | **2.66× tick · 10.0× tracking** |
+| [640 active mobs](benchmarks/results/mob_contacts_b2_ryzen_9900x.json) (Ryzen 9 9900X, 4 rounds) | **3.07 ms/tick** · 3.68 ms p95 · 0.38 MiB/tick | 6.29 ms/tick · 7.24 ms p95 · 3.56 MiB/tick | **2.04× · −89.4% alloc** |
+| [Redstone wires](benchmarks/results/wires_b2_ryzen_9900x.json) (Ryzen 9 9900X, 2,048 pulses, 4 rounds) | **180.1 µs** plain · **246.4 µs** w/ listeners | 390.0 µs · 467.4 µs | **2.17× / 1.90× faster** |
+| [Plugin event dispatch](benchmarks/results/events_b2_ryzen_9900x.json) (Ryzen 9 9900X, 4 rounds) | **8.09 ms** (2M single) · **15.69 ms** (500k multi) | 16.30 ms · 25.89 ms | **2.02× / 1.65× faster** |
+| [Packet compression](benchmarks/results/compression_b2_ryzen_9900x.json) (Ryzen 9 9900X, 1 CPU) | **6,175 pkt/s** built-in · **6,636 pkt/s** native | 1,917 pkt/s (34,129 B/pkt) | **3.22× / 3.46× faster** |
+| [Standard 4 GB memory](benchmarks/results/memory_b2_ryzen_9900x.json) (Ryzen 9 9900X, 1,024 chunks) | **1,003.9 MiB** loaded · **1,035.7 MiB** peak | 1,096.4 MiB loaded · 1,421.1 MiB peak | **−27.1% peak RAM** |
+| [512 MB small Linux memory](benchmarks/results/small_b2_ryzen_9900x.json) (Ryzen 9 9900X, 1,024 chunks) | **482.1 MiB** loaded · **530.4 MiB** peak | 538.6 MiB loaded · 725.8 MiB peak | **−26.9% peak RAM** |
+| [Live Java heap](benchmarks/results/live_b2_ryzen_9900x.json) (Ryzen 9 9900X, 1,024 chunks) | **168.0 MiB** loaded (0 retained sections) | 223.7 MiB loaded (Vanilla: 233.6 MiB) | **−24.9% live heap** |
 
-### World generation (AMD Ryzen 9 9900X)
+### World generation & hoppers (AMD Ryzen 9 9900X)
 
 | Server | 1 CPU · first area | 1 CPU · sustained | 24 CPUs · first area | 24 CPUs · sustained |
 | --- | ---: | ---: | ---: | ---: |
@@ -97,20 +99,11 @@ Measured on signed-off Wave V (`SHA-256 d622a784...`, 345 audited files, 55 Java
 
 Rates are **saved chunks per second** on Minecraft 26.3 with the same seed, save flushes included, and on-disk verification before shutdown ([raw samples](benchmarks/results/comparison_ryzen_9900x.json)).
 
-### Gameplay, networking, hoppers and memory (AMD Ryzen 9 9900X)
-
 | Workload | PillowMC | Stock Spigot |
 | --- | ---: | ---: |
 | [Hopper ticking](benchmarks/hoppers/README.md) · 100,000 active hoppers (5.7M items) | **1.47 ms/tick** | 71.16 ms/tick |
-| [Player tracking](benchmarks/tracking/README.md#forty-eight-connected-clients) · 48 clients and 1,024 armor stands | 5.20 ms/tick | 9.24 ms/tick |
 | [Active mobs](benchmarks/tracking/README.md#active-mobs) · 640 pigs | 2.61 ms/tick | 4.58 ms/tick |
-| [Redstone](benchmarks/tracking/README.md#redstone-and-plugin-events) · 12-block wire with event listeners | 419.66 µs/pulse | 496.36 µs/pulse |
-| [Plugin event dispatch](benchmarks/tracking/README.md#plugin-event-dispatch) · 8 listeners (`callEvent`) | 30.58 ns/call | 52.29 ns/call |
 | [Chunk packets](benchmarks/packets/README.md) · encoding on one CPU | 137,486 packets/s | 103,074 packets/s |
-| [Packet compression](benchmarks/packets/README.md#packet-compression) · pure-Java `FastDeflater` HT4 default (i5-12600K, 1 CPU) | 4,257 packets/s (11.8 B/pkt) | 1,124 packets/s (42,410 B/pkt) |
-| [Process memory](benchmarks/memory/README.md#standard-process-memory-in-mib) · standard launch | 1,007.79 MiB | 1,098.38 MiB |
-| [Process memory](benchmarks/memory/README.md#small-linux-servers) · two CPUs, 512 MiB heap limit | 473.30 MiB | 541.82 MiB |
-| [Live Java heap](benchmarks/memory/README.md#live-java-heap-with-1024-target-chunks) · after collection | 161.10 MiB | 223.94 MiB |
 
 ## Development
 

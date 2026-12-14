@@ -260,7 +260,7 @@ function updatePlay() {
       pillow: 'PillowMC (built-in)',
       stock: 'Stock Spigot'
     }, 0);
-    byId('play-note').textContent = 'Built-in pure-Java packet compression (no native setup required) — 3.79× faster with 99.97% less temporary memory.';
+    byId('play-note').textContent = 'Built-in pure-Java packet compression on Ryzen 9 9900X (no native setup required) — 3.22× faster with 99.94% less temporary memory.';
     byId('play-poster').href = 'pillowmc-compression.svg';
   } else if (test === 'aot') {
     setMetric('play-metric', 'Seconds until server ready', '↓ Lower is better');

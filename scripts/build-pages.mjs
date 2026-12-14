@@ -20,25 +20,52 @@ function positive(value) {
 const data = { world: {}, hopper: {} };
 data.aot = aotSeries(JSON.parse(read('benchmarks/results/aot_ryzen_9900x.json')),
   JSON.parse(read('benchmarks/results/aot_small_ryzen_9900x.json')));
-data.events = eventSeries(JSON.parse(read('benchmarks/results/events_ryzen_9900x.json')));
+data.events = eventSeries(JSON.parse(read('benchmarks/results/events_b2_ryzen_9900x.json')));
 
 const standard = JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json'));
-const rawMemory = memorySeries(standard);
+const standardB2 = JSON.parse(read('benchmarks/results/memory_b2_ryzen_9900x.json'));
 data.memory = {};
-for (const [phase, values] of Object.entries(rawMemory)) {
+for (const phase of ['idle', '256', '1024', 'released']) {
   data.memory[phase] = {
-    pillow: values.pillow,
-    vanilla: values.vanilla,
-    spigot: values.spigot,
-    paper: values.paper
+    pillow: positive(standardB2.builds.pillow.median_mib[phase]),
+    vanilla: positive(standardB2.builds.vanilla.median_mib[phase]),
+    spigot: positive(standardB2.builds.spigot.median_mib[phase]),
+    paper: positive(standardB2.builds.paper.median_mib[phase])
   };
 }
+data.memory.peak = {
+  pillow: positive(standardB2.builds.pillow.median_mib.peak_rss),
+  vanilla: positive(standardB2.builds.vanilla.median_mib.peak_rss),
+  spigot: positive(standardB2.builds.spigot.median_mib.peak_rss),
+  paper: positive(standardB2.builds.paper.median_mib.peak_rss)
+};
 
 const small = JSON.parse(read('benchmarks/results/small_ryzen_9900x.json'));
+const smallB2 = JSON.parse(read('benchmarks/results/small_b2_ryzen_9900x.json'));
 const live = JSON.parse(read('benchmarks/results/live_ryzen_9900x.json'));
+const liveB2 = JSON.parse(read('benchmarks/results/live_b2_ryzen_9900x.json'));
 const elastic = JSON.parse(read('benchmarks/results/elastic_ryzen_9900x.json'));
 data.budget = budgetSeries(small, live, standard, read('benchmarks/memory/small-linux.args'),
   elastic, read('benchmarks/memory/elastic-linux.args'));
+for (const phase of ['idle', '256', '1024', 'released']) {
+  data.budget.small[phase] = {
+    pillow: positive(smallB2.builds.pillow.median_mib[phase]),
+    vanilla: positive(smallB2.builds.vanilla.median_mib[phase]),
+    spigot: positive(smallB2.builds.spigot.median_mib[phase])
+  };
+}
+data.budget.small.peak = {
+  pillow: positive(smallB2.builds.pillow.median_mib.peak_rss),
+  vanilla: positive(smallB2.builds.vanilla.median_mib.peak_rss),
+  spigot: positive(smallB2.builds.spigot.median_mib.peak_rss)
+};
+for (const [k, phase] of [['idle', 'idle'], ['1024', 'loaded'], ['released', 'released']]) {
+  data.budget.live[k] = {
+    pillow: positive(liveB2.builds.pillow.median_mib[phase]),
+    vanilla: positive(liveB2.builds.vanilla.median_mib[phase]),
+    spigot: positive(liveB2.builds.spigot.median_mib[phase])
+  };
+}
 
 const compilerTables = ['standard', 'small'].map(mode => {
   const study = JSON.parse(read('benchmarks/results/c2_' + mode + '_ryzen_9900x.json'));
@@ -61,13 +88,13 @@ const compilerTables = ['standard', 'small'].map(mode => {
 
 const packets = JSON.parse(read('benchmarks/results/packets_ryzen_9900x.json'));
 data.packets = packetSeries(packets);
-data.wires = wireSeries(JSON.parse(read('benchmarks/results/wires_ryzen_9900x.json')));
-data.mobs = mobSeries(JSON.parse(read('benchmarks/results/mob_contacts_ryzen_9900x.json')));
+data.wires = wireSeries(JSON.parse(read('benchmarks/results/wires_b2_ryzen_9900x.json')));
+data.mobs = mobSeries(JSON.parse(read('benchmarks/results/mob_contacts_b2_ryzen_9900x.json')));
 data.tracking = {
-  12: trackingSeries(JSON.parse(read('benchmarks/results/tracking_ryzen_9900x.json'))),
-  48: trackingSeries(JSON.parse(read('benchmarks/results/tracking_48_ryzen_9900x.json')), 48)
+  12: trackingSeries(JSON.parse(read('benchmarks/results/tracking_b2_ryzen_9900x.json'))),
+  48: trackingSeries(JSON.parse(read('benchmarks/results/tracking_48_b2_ryzen_9900x.json')), 48)
 };
-const compression = JSON.parse(read('benchmarks/results/compression_i5_12600k.json'));
+const compression = JSON.parse(read('benchmarks/results/compression_b2_ryzen_9900x.json'));
 data.compression = compressionSeries(compression);
 data.pi4 = pi4Series(JSON.parse(read('benchmarks/results/pi4_wave_v_arm64.json')));
 
@@ -114,7 +141,28 @@ for (const asset of ['style.css', 'downloads.js', 'site.js']) {
 }
 writeFileSync('_site/index.html', template.replace('BENCHMARK_DATA', JSON.stringify(data)));
 
-// Cache-bust stylesheets on every Wiki page.
+// Stamp data-label attributes from <thead> headers onto <td> cells for mobile stacked cards.
+function labelWikiTables(html) {
+  return html.replace(/<table\b[^>]*>[\s\S]*?<\/table>/g, table => {
+    const thead = table.match(/<thead\b[^>]*>([\s\S]*?)<\/thead>/);
+    if (!thead) return table;
+    const headers = [...thead[1].matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/g)]
+      .map(m => m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+    if (!headers.length) return table;
+    return table.replace(/<tbody\b[^>]*>[\s\S]*?<\/tbody>/g, tbody =>
+      tbody.replace(/<tr\b[^>]*>[\s\S]*?<\/tr>/g, row => {
+        let col = 0;
+        return row.replace(/<(td|th)\b([^>]*)>/g, (full, tag, attrs) => {
+          const label = headers[col++];
+          if (!label || /\bdata-label=/.test(attrs)) return full;
+          return '<' + tag + attrs + ' data-label="' + label.replace(/"/g, '&quot;') + '">';
+        });
+      })
+    );
+  });
+}
+
+// Cache-bust stylesheets on every Wiki page and stamp mobile table labels.
 if (existsSync('_site/wiki')) {
   for (const file of readdirSync('_site/wiki')) {
     if (!file.endsWith('.html')) continue;
@@ -127,6 +175,8 @@ if (existsSync('_site/wiki')) {
     html = html.replaceAll('CONNECTED_MEASUREMENTS', Object.entries(connected).map(([key, result]) =>
       '<tr><th scope="row">' + (key === 'pillow' ? 'PillowMC' : 'Stock Spigot') + '</th><td>' + result.pss.toFixed(2) +
       ' MiB</td><td>' + result.live.toFixed(2) + ' MiB</td></tr>').join(''));
+    html = labelWikiTables(html);
+    html = html.replace('</body>', '<script>document.querySelector(\'.wiki-sidebar [aria-current="page"]\')?.scrollIntoView({inline:"center",block:"nearest"});</script>\n</body>');
     writeFileSync('_site/wiki/' + file, html);
   }
 }
