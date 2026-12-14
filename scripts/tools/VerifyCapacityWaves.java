@@ -1402,6 +1402,219 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 .append(',').append(clampOk).append(',').append(pushHitB).append(',').append(activationHitB)
                 .append(',').append(wavePConnCount).append('\n');
 
+        // 18. Wave Q: SimplePluginManager flattened DirectEventExecutor dispatch, PersistentEntitySectionManager L1+byte[] L2 cache, ChunkMap.TrackedEntity inline section coords
+        // 18a. Flattened DirectEventExecutor dispatch: exact class, subclass, ignoreCancelled, mid-event useTimings toggle, custom RegisteredListener subclass
+        final StringBuilder evTrace = new StringBuilder();
+        final boolean[] toggleTimingsInNormal = new boolean[1];
+        Listener waveQListener = new Listener() {
+            @EventHandler(priority = org.bukkit.event.EventPriority.LOWEST)
+            public void onLowest(WaveQBaseEvent e) {
+                evTrace.append('L');
+                if (e.shouldCancel) {
+                    e.setCancelled(true);
+                }
+            }
+
+            @EventHandler(priority = org.bukkit.event.EventPriority.NORMAL, ignoreCancelled = true)
+            public void onNormal(WaveQBaseEvent e) {
+                evTrace.append('N');
+                if (toggleTimingsInNormal[0] && getServer().getPluginManager() instanceof org.bukkit.plugin.SimplePluginManager spm) {
+                    spm.useTimings(true);
+                }
+            }
+
+            @EventHandler(priority = org.bukkit.event.EventPriority.HIGH)
+            public void onHighSub(WaveQSubEvent e) {
+                evTrace.append(getServer().getPluginManager().useTimings() ? 'T' : 'H');
+            }
+        };
+        org.bukkit.plugin.RegisteredListener customSubReg = new org.bukkit.plugin.RegisteredListener(
+                waveQListener, (l, ev) -> evTrace.append('C'), org.bukkit.event.EventPriority.MONITOR, this, false) {
+        };
+        // Custom RegisteredListener subclass constructed with enabled JavaPlugin `this` whose getPlugin() returns a disabled Plugin (M1)
+        final org.bukkit.plugin.Plugin disabledProxy = (org.bukkit.plugin.Plugin) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.plugin.Plugin.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.plugin.Plugin.class},
+                (proxy, method, args) -> {
+                    if ("isEnabled".equals(method.getName())) return Boolean.FALSE;
+                    if ("getDescription".equals(method.getName())) return VerifyCapacityWaves.this.getDescription();
+                    if ("getName".equals(method.getName())) return "DisabledProxy";
+                    return null;
+                });
+        org.bukkit.plugin.RegisteredListener disabledOverrideReg = new org.bukkit.plugin.RegisteredListener(
+                waveQListener, (l, ev) -> evTrace.append('X'), org.bukkit.event.EventPriority.MONITOR, this, false) {
+            @Override
+            public org.bukkit.plugin.Plugin getPlugin() {
+                return disabledProxy;
+            }
+        };
+        getServer().getPluginManager().registerEvents(waveQListener, this);
+        WaveQBaseEvent.getHandlerList().register(customSubReg);
+        WaveQBaseEvent.getHandlerList().register(disabledOverrideReg);
+        long highTimingsBefore = 0L;
+        long highTimingsAfter = 0L;
+        try {
+            // Confirm PillowMC's RegisteredListener extracted pillowDirectInvoker on the registered DirectEventExecutor listeners
+            try {
+                java.lang.reflect.Field invField = org.bukkit.plugin.RegisteredListener.class.getDeclaredField("pillowDirectInvoker");
+                invField.setAccessible(true);
+                int directHits = 0;
+                for (org.bukkit.plugin.RegisteredListener rl : WaveQBaseEvent.getHandlerList().getRegisteredListeners()) {
+                    if (rl.getListener() == waveQListener && rl != customSubReg && rl != disabledOverrideReg && invField.get(rl) != null) {
+                        directHits++;
+                    }
+                }
+                check(directHits == 3, "Wave Q RegisteredListener must extract pillowDirectInvoker for all 3 @EventHandler methods: " + directHits);
+            } catch (NoSuchFieldException ignored) {
+                // Stock Spigot does not have pillowDirectInvoker
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+            // Locate CustomTimingsHandler for onHighSub to verify real timing counter increment on mid-event useTimings(true) toggle (M2)
+            org.spigotmc.CustomTimingsHandler highTimings = null;
+            java.lang.reflect.Field countField;
+            try {
+                java.lang.reflect.Field handlersField = org.spigotmc.CustomTimingsHandler.class.getDeclaredField("HANDLERS");
+                java.lang.reflect.Field nameField = org.spigotmc.CustomTimingsHandler.class.getDeclaredField("name");
+                countField = org.spigotmc.CustomTimingsHandler.class.getDeclaredField("count");
+                handlersField.setAccessible(true);
+                nameField.setAccessible(true);
+                countField.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                java.util.Queue<org.spigotmc.CustomTimingsHandler> allTimings =
+                        (java.util.Queue<org.spigotmc.CustomTimingsHandler>) handlersField.get(null);
+                for (org.spigotmc.CustomTimingsHandler h : allTimings) {
+                    String n = (String) nameField.get(h);
+                    if (n != null && n.contains("onHighSub")) {
+                        highTimings = h;
+                    }
+                }
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+            check(highTimings != null, "Wave Q could not locate CustomTimingsHandler for onHighSub");
+            // Base uncancelled: L, N, C (HighSub skipped; disabledOverrideReg skipped)
+            getServer().getPluginManager().callEvent(new WaveQBaseEvent(false));
+            evTrace.append('|');
+            // Sub uncancelled: L, N, H, C (useTimings=false -> timings count stays unchanged)
+            getServer().getPluginManager().callEvent(new WaveQSubEvent(false));
+            evTrace.append('|');
+            // Sub cancelled: L, H, C (N skipped due to ignoreCancelled=true)
+            getServer().getPluginManager().callEvent(new WaveQSubEvent(true));
+            evTrace.append('|');
+            try {
+                highTimingsBefore = countField.getLong(highTimings);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+            // Mid-event useTimings(true) toggle in NORMAL: L, N, T, C AND highTimings.count must increment!
+            toggleTimingsInNormal[0] = true;
+            getServer().getPluginManager().callEvent(new WaveQSubEvent(false));
+            try {
+                highTimingsAfter = countField.getLong(highTimings);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        } finally {
+            if (getServer().getPluginManager() instanceof org.bukkit.plugin.SimplePluginManager spm) {
+                spm.useTimings(false);
+            }
+            org.bukkit.event.HandlerList.unregisterAll(waveQListener);
+            WaveQBaseEvent.getHandlerList().unregister(customSubReg);
+            WaveQBaseEvent.getHandlerList().unregister(disabledOverrideReg);
+        }
+        check("LNC|LNHC|LHC|LNTC".equals(evTrace.toString()) && highTimingsAfter == highTimingsBefore + 1L,
+                "Wave Q event dispatch/timings mismatch: trace=" + evTrace
+                        + ", timings=" + highTimingsBefore + "->" + highTimingsAfter);
+
+        // Throwing Cancellable.isCancelled() must be caught per registration so subsequent listeners still run (H1)
+        final java.util.logging.Logger silentLogger = java.util.logging.Logger.getAnonymousLogger();
+        silentLogger.setUseParentHandlers(false);
+        final boolean[] ranAfterCancelThrow = new boolean[1];
+        org.bukkit.Server dummyServer = (org.bukkit.Server) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.Server.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.Server.class},
+                (proxy, method, args) -> {
+                    if ("isPrimaryThread".equals(method.getName())) return Boolean.TRUE;
+                    if ("getLogger".equals(method.getName())) return silentLogger;
+                    return null;
+                });
+        org.bukkit.plugin.SimplePluginManager isolatedPm = new org.bukkit.plugin.SimplePluginManager(dummyServer, null);
+        org.bukkit.plugin.RegisteredListener throwCancelFirst = new org.bukkit.plugin.RegisteredListener(
+                waveQListener, (l, ev) -> {}, org.bukkit.event.EventPriority.LOWEST, this, true);
+        org.bukkit.plugin.RegisteredListener afterThrowSecond = new org.bukkit.plugin.RegisteredListener(
+                waveQListener, (l, ev) -> ranAfterCancelThrow[0] = true, org.bukkit.event.EventPriority.HIGH, this, false);
+        WaveQThrowingCancelEvent.getHandlerList().register(throwCancelFirst);
+        WaveQThrowingCancelEvent.getHandlerList().register(afterThrowSecond);
+        try {
+            isolatedPm.callEvent(new WaveQThrowingCancelEvent());
+        } finally {
+            WaveQThrowingCancelEvent.getHandlerList().unregister(throwCancelFirst);
+            WaveQThrowingCancelEvent.getHandlerList().unregister(afterThrowSecond);
+        }
+        check(ranAfterCancelThrow[0], "Wave Q throwing Cancellable.isCancelled() escaped dispatch and blocked subsequent listener");
+
+        // 18b. PersistentEntitySectionManager L1 + byte[] L2 repeated hits, alias, transition & load-status checks
+        ChunkPos qVisA = new ChunkPos(221, 1);
+        ChunkPos qVisB = new ChunkPos(285, 1); // 64-chunk alias of (221, 1)
+        level.entityManager.updateChunkStatus(qVisA, net.minecraft.server.level.FullChunkStatus.ENTITY_TICKING);
+        boolean qv1 = level.entityManager.canPositionTick(qVisA); // miss -> L1+L2
+        boolean qv2 = level.entityManager.canPositionTick(qVisA); // L1 hit
+        boolean qv3 = level.entityManager.canPositionTick(qVisB); // alias miss -> overwrites L1+L2
+        boolean qv4 = level.entityManager.canPositionTick(qVisA); // repopulates L1+L2
+        level.entityManager.updateChunkStatus(qVisA, net.minecraft.server.level.FullChunkStatus.FULL); // invalidates L1+L2
+        boolean qv5 = level.entityManager.canPositionTick(qVisA); // must observe false!
+        level.entityManager.updateChunkStatus(qVisA, net.minecraft.server.level.FullChunkStatus.INACCESSIBLE);
+        long qLoadKeyLoaded = ChunkPos.pack(2, 1);
+        long qLoadKeyMissing = ChunkPos.pack(999, 999);
+        boolean ql1 = level.entityManager.areEntitiesLoaded(qLoadKeyLoaded);
+        boolean ql2 = level.entityManager.areEntitiesLoaded(qLoadKeyLoaded); // L1 hit
+        boolean qlMiss1 = level.entityManager.areEntitiesLoaded(qLoadKeyMissing);
+        boolean qlMiss2 = level.entityManager.areEntitiesLoaded(qLoadKeyMissing); // L1 hit
+        check(qv1 && qv2 && !qv3 && qv4 && !qv5 && ql1 && ql2 && !qlMiss1 && !qlMiss2,
+                "Wave Q entityManager L1/L2 cache mismatch: " + qv1 + "," + qv2 + "," + qv3 + "," + qv4 + "," + qv5
+                        + "," + ql1 + "," + ql2 + "," + qlMiss1 + "," + qlMiss2);
+
+        // 18c. ChunkMap.TrackedEntity inline section coords, reflective lastSectionPos resync, cached second tick & passenger sync
+        org.bukkit.entity.Pig trackPig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 40.5D, 64.0D, 24.5D), org.bukkit.entity.EntityType.PIG);
+        org.bukkit.entity.Pig qRiderPig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 40.5D, 64.0D, 24.5D), org.bukkit.entity.EntityType.PIG);
+        net.minecraft.world.entity.Entity nmsTrackPig = ((org.bukkit.craftbukkit.entity.CraftEntity) trackPig).getHandle();
+        boolean trackResyncOk = false;
+        boolean passengerSyncOk = false;
+        try {
+            net.minecraft.server.level.ChunkMap cm = level.getChunkSource().chunkMap;
+            net.minecraft.server.level.ChunkMap.TrackedEntity te = cm.entityMap.get(nmsTrackPig.getId());
+            check(te != null, "Wave Q TrackedEntity for trackPig missing");
+            java.lang.reflect.Field lspField = net.minecraft.server.level.ChunkMap.TrackedEntity.class.getDeclaredField("lastSectionPos");
+            lspField.setAccessible(true);
+            net.minecraft.core.SectionPos expectedSec = net.minecraft.core.SectionPos.of(nmsTrackPig.blockPosition());
+            lspField.set(te, net.minecraft.core.SectionPos.of(expectedSec.x() + 5, expectedSec.y(), expectedSec.z() + 5));
+            java.lang.reflect.Method tickCm = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod("tick");
+            tickCm.setAccessible(true);
+            tickCm.invoke(cm); // resyncs reflected lastSectionPos
+            boolean firstResync = expectedSec.equals(lspField.get(te));
+            tickCm.invoke(cm); // steady-state cached-coord tick
+            boolean secondSteady = expectedSec.equals(lspField.get(te));
+            trackResyncOk = firstResync && secondSteady;
+            // Exercise ServerEntity passenger list identity + change sync
+            trackPig.addPassenger(qRiderPig);
+            tickCm.invoke(cm);
+            boolean hadPassenger = !nmsTrackPig.getPassengers().isEmpty();
+            trackPig.eject();
+            tickCm.invoke(cm);
+            boolean clearedPassenger = nmsTrackPig.getPassengers().isEmpty();
+            passengerSyncOk = hadPassenger && clearedPassenger;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            qRiderPig.remove();
+            trackPig.remove();
+        }
+        check(trackResyncOk && passengerSyncOk,
+                "Wave Q TrackedEntity/ServerEntity mismatch: resync=" + trackResyncOk + ", pass=" + passengerSyncOk);
+        out.append("WAVEQ=").append(evTrace).append(',').append(ranAfterCancelThrow[0]).append(',').append(qv1).append(',').append(qv5)
+                .append(',').append(ql1).append(',').append(qlMiss1).append(',').append(trackResyncOk).append(',').append(passengerSyncOk).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 
@@ -1435,6 +1648,67 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         src.setType(Material.HOPPER, false);
         ((Hopper) src.getState()).getInventory().setItem(0, item);
         tickHopper(level, (HopperBlockEntity) level.getBlockEntity(new BlockPos(x, y, z)), 1);
+    }
+
+    private static class WaveQBaseEvent extends org.bukkit.event.Event implements org.bukkit.event.Cancellable {
+        private static final org.bukkit.event.HandlerList HANDLERS = new org.bukkit.event.HandlerList();
+        final boolean shouldCancel;
+        private boolean cancelled;
+
+        WaveQBaseEvent(boolean shouldCancel) {
+            this.shouldCancel = shouldCancel;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return this.cancelled;
+        }
+
+        @Override
+        public void setCancelled(boolean cancel) {
+            this.cancelled = cancel;
+        }
+
+        @Override
+        public org.bukkit.event.HandlerList getHandlers() {
+            return HANDLERS;
+        }
+
+        public static org.bukkit.event.HandlerList getHandlerList() {
+            return HANDLERS;
+        }
+    }
+
+    private static final class WaveQSubEvent extends WaveQBaseEvent {
+        WaveQSubEvent(boolean shouldCancel) {
+            super(shouldCancel);
+        }
+    }
+
+    private static final class WaveQThrowingCancelEvent extends org.bukkit.event.Event implements org.bukkit.event.Cancellable {
+        private static final org.bukkit.event.HandlerList HANDLERS = new org.bukkit.event.HandlerList();
+        private int cancelCalls;
+
+        @Override
+        public boolean isCancelled() {
+            if (++this.cancelCalls == 1) {
+                throw new RuntimeException("intentional-cancel-throw");
+            }
+            return false;
+        }
+
+        @Override
+        public void setCancelled(boolean cancel) {
+        }
+
+        @Override
+        public org.bukkit.event.HandlerList getHandlers() {
+            return HANDLERS;
+        }
+
+        public static org.bukkit.event.HandlerList getHandlerList() {
+            return HANDLERS;
+        }
     }
 
     private static String sha256(String s) {

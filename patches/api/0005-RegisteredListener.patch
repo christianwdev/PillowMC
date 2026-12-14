@@ -1,8 +1,102 @@
 diff --git a/src/main/java/org/bukkit/plugin/RegisteredListener.java b/src/main/java/org/bukkit/plugin/RegisteredListener.java
-index 419aec56..44b8f1f5 100644
+index 419aec56..674fc611 100644
 --- a/src/main/java/org/bukkit/plugin/RegisteredListener.java
 +++ b/src/main/java/org/bukkit/plugin/RegisteredListener.java
-@@ -62,7 +62,11 @@ public class RegisteredListener {
+@@ -11,18 +11,93 @@ import org.jetbrains.annotations.NotNull;
+  * Stores relevant information for plugin listeners
+  */
+ public class RegisteredListener {
++    private static final Class<?> PILLOW_DIRECT_EXECUTOR_CLASS;
++    private static final java.lang.reflect.Field PILLOW_DIRECT_EVENT_CLASS_FIELD;
++    private static final java.lang.reflect.Field PILLOW_DIRECT_EXPECTED_LISTENER_FIELD;
++    private static final java.lang.reflect.Field PILLOW_DIRECT_INVOKER_FIELD;
++    private static final java.lang.reflect.Field PILLOW_DIRECT_SIMPLE_PM_FIELD;
++
++    static {
++        Class<?> cls = null;
++        java.lang.reflect.Field fEvent = null;
++        java.lang.reflect.Field fListener = null;
++        java.lang.reflect.Field fInvoker = null;
++        java.lang.reflect.Field fPm = null;
++        try {
++            cls = Class.forName("org.bukkit.plugin.java.JavaPluginLoader$DirectEventExecutor", false, RegisteredListener.class.getClassLoader());
++            fEvent = cls.getDeclaredField("eventClass");
++            fListener = cls.getDeclaredField("expectedListener");
++            fInvoker = cls.getDeclaredField("directInvoker");
++            fPm = cls.getDeclaredField("simplePluginManager");
++            fEvent.setAccessible(true);
++            fListener.setAccessible(true);
++            fInvoker.setAccessible(true);
++            fPm.setAccessible(true);
++        } catch (Throwable ignored) {
++            cls = null;
++            fEvent = null;
++            fListener = null;
++            fInvoker = null;
++            fPm = null;
++        }
++        PILLOW_DIRECT_EXECUTOR_CLASS = cls;
++        PILLOW_DIRECT_EVENT_CLASS_FIELD = fEvent;
++        PILLOW_DIRECT_EXPECTED_LISTENER_FIELD = fListener;
++        PILLOW_DIRECT_INVOKER_FIELD = fInvoker;
++        PILLOW_DIRECT_SIMPLE_PM_FIELD = fPm;
++    }
++
+     private final Listener listener;
+     private final EventPriority priority;
+     private final Plugin plugin;
+     private final EventExecutor executor;
+     private final boolean ignoreCancelled;
++    // PillowMC: precomputed dispatch metadata (zero public API additions; extracted once at registration)
++    final boolean pillowExactClass;
++    final org.bukkit.plugin.java.JavaPlugin pillowJavaPlugin;
++    final boolean pillowIgnoreCancelled;
++    final Class<? extends Event> pillowDirectEventClass;
++    final java.util.function.BiConsumer<Object, Object> pillowDirectInvoker;
++    final Listener pillowDirectListener;
++    final SimplePluginManager pillowDirectSimplePm;
+ 
++    @SuppressWarnings("unchecked")
+     public RegisteredListener(@NotNull final Listener listener, @NotNull final EventExecutor executor, @NotNull final EventPriority priority, @NotNull final Plugin plugin, final boolean ignoreCancelled) {
+         this.listener = listener;
+         this.priority = priority;
+         this.plugin = plugin;
+         this.executor = executor;
+         this.ignoreCancelled = ignoreCancelled;
++        boolean exact = this.getClass() == RegisteredListener.class;
++        this.pillowExactClass = exact;
++        this.pillowJavaPlugin = (exact && plugin instanceof org.bukkit.plugin.java.JavaPlugin) ? (org.bukkit.plugin.java.JavaPlugin) plugin : null;
++        this.pillowIgnoreCancelled = ignoreCancelled;
++        Class<? extends Event> directEvt = null;
++        java.util.function.BiConsumer<Object, Object> directInv = null;
++        Listener directLst = null;
++        SimplePluginManager directPm = null;
++        if (exact && listener != null && executor != null && PILLOW_DIRECT_EXECUTOR_CLASS != null && executor.getClass() == PILLOW_DIRECT_EXECUTOR_CLASS) {
++            try {
++                Object expected = PILLOW_DIRECT_EXPECTED_LISTENER_FIELD.get(executor);
++                Object pm = PILLOW_DIRECT_SIMPLE_PM_FIELD.get(executor);
++                if (expected == listener && pm instanceof SimplePluginManager) {
++                    Class<? extends Event> ec = (Class<? extends Event>) PILLOW_DIRECT_EVENT_CLASS_FIELD.get(executor);
++                    java.util.function.BiConsumer<Object, Object> inv = (java.util.function.BiConsumer<Object, Object>) PILLOW_DIRECT_INVOKER_FIELD.get(executor);
++                    if (ec != null && inv != null) {
++                        directEvt = ec;
++                        directInv = inv;
++                        directLst = listener;
++                        directPm = (SimplePluginManager) pm;
++                    }
++                }
++            } catch (Throwable ignored) {
++                // Fall back to standard executor.execute()
++            }
++        }
++        this.pillowDirectEventClass = directEvt;
++        this.pillowDirectInvoker = directInv;
++        this.pillowDirectListener = directLst;
++        this.pillowDirectSimplePm = directPm;
+     }
+ 
+     /**
+@@ -62,7 +137,11 @@ public class RegisteredListener {
       * @throws EventException If an event handler throws an exception.
       */
      public void callEvent(@NotNull final Event event) throws EventException {
@@ -15,7 +109,7 @@ index 419aec56..44b8f1f5 100644
              if (((Cancellable) event).isCancelled() && isIgnoringCancelled()) {
                  return;
              }
-@@ -70,6 +74,10 @@ public class RegisteredListener {
+@@ -70,6 +149,10 @@ public class RegisteredListener {
          executor.execute(listener, event);
      }
  

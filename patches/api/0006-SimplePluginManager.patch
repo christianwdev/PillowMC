@@ -1,8 +1,8 @@
 diff --git a/src/main/java/org/bukkit/plugin/SimplePluginManager.java b/src/main/java/org/bukkit/plugin/SimplePluginManager.java
-index ccf2aafc..d1e01391 100644
+index ccf2aafc..71735ab8 100644
 --- a/src/main/java/org/bukkit/plugin/SimplePluginManager.java
 +++ b/src/main/java/org/bukkit/plugin/SimplePluginManager.java
-@@ -591,24 +591,41 @@ public final class SimplePluginManager implements PluginManager {
+@@ -591,29 +591,77 @@ public final class SimplePluginManager implements PluginManager {
      private void fireEvent(@NotNull Event event) {
          HandlerList handlers = event.getHandlers();
          RegisteredListener[] listeners = handlers.getRegisteredListeners();
@@ -11,45 +11,90 @@ index ccf2aafc..d1e01391 100644
 +            return;
 +        }
 +        final org.bukkit.event.Cancellable cancellable = (event instanceof org.bukkit.event.Cancellable) ? (org.bukkit.event.Cancellable) event : null;
++        final Class<? extends Event> actualClass = event.getClass();
++        final boolean isAsync = event.isAsynchronous();
  
 -        for (RegisteredListener registration : listeners) {
 -            if (!registration.getPlugin().isEnabled()) {
 +        for (int i = 0; i < len; ++i) {
 +            RegisteredListener registration = listeners[i];
-+            Plugin plugin = registration.getPlugin();
-+            if (plugin instanceof org.bukkit.plugin.java.JavaPlugin) {
-+                if (!((org.bukkit.plugin.java.JavaPlugin) plugin).isEnabled()) {
++            org.bukkit.plugin.java.JavaPlugin jp = registration.pillowJavaPlugin;
++            if (jp != null) {
++                if (!jp.isEnabled()) {
 +                    continue;
 +                }
-+            } else if (!plugin.isEnabled()) {
++            } else if (!registration.getPlugin().isEnabled()) {
                  continue;
              }
  
-             try {
+-            try {
 -                registration.callEvent(event);
-+                if (registration.getClass() == RegisteredListener.class) {
-+                    if (cancellable != null && registration.isIgnoringCancelled() && cancellable.isCancelled()) {
-+                        continue;
-+                    }
-+                    registration.executeDirect(event);
-+                } else {
-+                    registration.callEvent(event);
-+                }
-             } catch (AuthorNagException ex) {
+-            } catch (AuthorNagException ex) {
 -                Plugin plugin = registration.getPlugin();
 -
 -                if (plugin.isNaggable()) {
 -                    plugin.setNaggable(false);
-+                Plugin nagPlugin = registration.getPlugin();
-+                if (nagPlugin.isNaggable()) {
-+                    nagPlugin.setNaggable(false);
- 
-                     server.getLogger().log(Level.SEVERE, String.format(
-                             "Nag author(s): '%s' of '%s' about the following: %s",
+-
+-                    server.getLogger().log(Level.SEVERE, String.format(
+-                            "Nag author(s): '%s' of '%s' about the following: %s",
 -                            plugin.getDescription().getAuthors(),
 -                            plugin.getDescription().getFullName(),
-+                            nagPlugin.getDescription().getAuthors(),
-+                            nagPlugin.getDescription().getFullName(),
-                             ex.getMessage()
-                             ));
+-                            ex.getMessage()
+-                            ));
++            if (registration.pillowExactClass) {
++                try {
++                    if (cancellable != null && registration.pillowIgnoreCancelled && cancellable.isCancelled()) {
++                        continue;
++                    }
++                    java.util.function.BiConsumer<Object, Object> invoker = registration.pillowDirectInvoker;
++                    if (invoker != null && registration.pillowDirectSimplePm == this && (!this.useTimings || isAsync)) {
++                        Class<? extends Event> expectedEvent = registration.pillowDirectEventClass;
++                        if (actualClass != expectedEvent && !expectedEvent.isAssignableFrom(actualClass)) {
++                            continue;
++                        }
++                        try {
++                            invoker.accept(registration.pillowDirectListener, event);
++                        } catch (Throwable ex) {
++                            server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), new org.bukkit.event.EventException(ex));
++                        }
++                        continue;
++                    }
++                    registration.executeDirect(event);
++                } catch (AuthorNagException ex) {
++                    Plugin nagPlugin = registration.getPlugin();
++                    if (nagPlugin.isNaggable()) {
++                        nagPlugin.setNaggable(false);
++
++                        server.getLogger().log(Level.SEVERE, String.format(
++                                "Nag author(s): '%s' of '%s' about the following: %s",
++                                nagPlugin.getDescription().getAuthors(),
++                                nagPlugin.getDescription().getFullName(),
++                                ex.getMessage()
++                                ));
++                    }
++                } catch (Throwable ex) {
++                    server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
++                }
++            } else {
++                try {
++                    registration.callEvent(event);
++                } catch (AuthorNagException ex) {
++                    Plugin nagPlugin = registration.getPlugin();
++                    if (nagPlugin.isNaggable()) {
++                        nagPlugin.setNaggable(false);
++
++                        server.getLogger().log(Level.SEVERE, String.format(
++                                "Nag author(s): '%s' of '%s' about the following: %s",
++                                nagPlugin.getDescription().getAuthors(),
++                                nagPlugin.getDescription().getFullName(),
++                                ex.getMessage()
++                                ));
++                    }
++                } catch (Throwable ex) {
++                    server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
                  }
+-            } catch (Throwable ex) {
+-                server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
+             }
+         }
+     }
