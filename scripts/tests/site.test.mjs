@@ -11,14 +11,17 @@ test('Every homepage section and wiki page is linked cleanly with valid targets'
   const nav = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
   const sections = [...html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
   const links = [...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(sections, ['why', 'downloads', 'raspberry-pi', 'generation', 'memory', 'hoppers', 'subsystems', 'estimate', 'wiki-hub']);
+  assert.deepEqual(sections, ['why', 'downloads', 'benchmarks', 'estimate', 'wiki-hub']);
   assert.ok(html.includes('<title>PillowMC</title>') && html.includes('<h1>PillowMC</h1>'));
   assert.match(html, /href="#downloads">.*Download 26\.3/);
-  assert.match(html, /href="#raspberry-pi">Explore benchmarks/);
+  assert.match(html, /href="#benchmarks">See benchmarks/);
   assert.match(html, /href="wiki\/index\.html".*Read the Wiki/);
   assert.equal(new Set(sections).size, sections.length);
   assert.deepEqual(links.sort(), sections.sort());
   for (const [, id] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(' id="' + id + '"'), id);
+  for (const selectId of ['world-host', 'mem-host', 'play-test', 'est-host', 'opt-platform', 'opt-heap', 'opt-profile']) {
+    assert.ok(html.includes('id="' + selectId + '"'), 'Missing dropdown #' + selectId);
+  }
 
   const wikiPages = ['index.html', 'configuration.html', 'commands.html', 'tuning.html', 'storage.html', 'benchmarks.html', 'developers.html'];
   for (const page of wikiPages) {
@@ -744,10 +747,12 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   assert.ok(pi4.memory_1024_chunks_512m_serialgc.pillow_wave_v.peak_rss_mb < 560);
 
   const html = readFileSync('site/index.html', 'utf8');
-  assert.ok(html.includes('id="raspberry-pi"'));
+  const visibleHtml = html.replace(/<svg[\s\S]*?<\/svg>/g, '');
+  assert.ok(html.includes('id="benchmarks"'));
   assert.ok(html.includes('4.07× faster'));
-  assert.ok(html.includes('18.45 TPS mean'));
-  assert.ok(html.includes('15.86× faster'));
+  assert.ok(html.includes('37% less RAM'));
+  assert.ok(html.includes('value="pi4"'));
+  assert.doesNotMatch(visibleHtml, /\b(Wave V|M21|Scalar|PSS|G1GC|SerialGC)\b/i);
 });
 
 test('Built website, posters, wiki and README exclude Calcite and render cleanly', () => {
