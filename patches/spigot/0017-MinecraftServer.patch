@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..faa02e399 100644
+index 4545f039c..c4d4e2e36 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -10,10 +10,12 @@ index 4545f039c..faa02e399 100644
  import java.util.concurrent.atomic.AtomicReference;
  import java.util.concurrent.locks.LockSupport;
  import java.util.function.BooleanSupplier;
-@@ -285,11 +286,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -285,11 +286,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      private @Nullable GameProfile singleplayerProfile;
      private boolean isDemo;
      private volatile boolean isReady;
++    public volatile int pillowCompletedTickCount;
++    private long pillowLastSlowTickWarnNanos;
 +    // Low word counts active submitters. The high word changes on every completed
 +    // enqueue, including ones that start and finish during the final empty poll.
 +    private static final long TASKS_CLOSED = -1L;
@@ -28,7 +30,7 @@ index 4545f039c..faa02e399 100644
      public final Thread serverThread;
      private long lastTickNanos;
      private long taskExecutionStartNanos;
-@@ -425,6 +432,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -425,6 +434,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
              this.structureTemplateManager = new StructureTemplateManager(worldStem.resourceManager(), storageSource, fixerUpper, holdergetter);
              this.serverThread = serverThread;
@@ -36,7 +38,7 @@ index 4545f039c..faa02e399 100644
              this.executor = Util.backgroundExecutor();
              this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
              this.tickFrame = TracyClient.createDiscontinuousFrame("Server Tick");
-@@ -984,6 +992,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -984,6 +994,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
  
          MinecraftServer.LOGGER.info("Saving worlds");
@@ -44,7 +46,7 @@ index 4545f039c..faa02e399 100644
  
          for (ServerLevel serverlevel : this.getAllLevels()) {
              if (serverlevel != null) {
-@@ -1007,6 +1016,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1007,6 +1018,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
  
          this.saveAllChunks(false, true, false);
@@ -52,16 +54,47 @@ index 4545f039c..faa02e399 100644
  
          for (ServerLevel serverlevel2 : this.getAllLevels()) {
              if (serverlevel2 != null) {
-@@ -1100,6 +1110,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1100,6 +1112,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                          this.lastOverloadWarningNanos = this.nextTickTimeNanos;
                      }
                  }
 +                // PillowMC: release idle worker storage without clearing in-use arrays or requesting GC.
-+                if (tickCount % 20 == 0) net.minecraft.util.IdleScratch.sweep();
++                int pillowSweepTicks = org.spigotmc.PillowConfig.idleScratchSweepTicks();
++                if (tickCount % pillowSweepTicks == 0) net.minecraft.util.IdleScratch.sweep();
                  // Spigot start
                  if ( tickCount++ % SAMPLE_INTERVAL == 0 )
                  {
-@@ -1985,9 +1997,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1160,7 +1175,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     this.endMetricsRecordingTick();
+                 }
+ 
+-                this.isReady = true;
++                if (!this.isReady) {
++                    this.isReady = true;
++                    org.spigotmc.PillowCommand.logStartupSummary(this);
++                }
+                 JvmProfiler.INSTANCE.onServerTick(this.smoothedTickTimeMillis);
+             }
+         } catch (Throwable throwable2) {
+@@ -1424,7 +1442,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.aggregatedTickTimesNanos -= this.tickTimesNanos[l];
+         this.aggregatedTickTimesNanos += k;
+         this.tickTimesNanos[l] = k;
++        this.pillowCompletedTickCount = this.tickCount;
+         this.smoothedTickTimeMillis = this.smoothedTickTimeMillis * 0.8F + (float) k / (float) TimeUtil.NANOSECONDS_PER_MILLISECOND * 0.19999999F;
++        int pillowSlowWarnMs = org.spigotmc.PillowConfig.slowTickWarningMs();
++        if (pillowSlowWarnMs > 0 && k >= (long) pillowSlowWarnMs * 1_000_000L) {
++            long nowWarn = i + k;
++            if (nowWarn - this.pillowLastSlowTickWarnNanos >= 5_000_000_000L) {
++                this.pillowLastSlowTickWarnNanos = nowWarn;
++                MinecraftServer.LOGGER.warn("[PillowMC] Slow tick #{}: {} ms (threshold: {} ms, players: {})",
++                        this.tickCount, String.format(Locale.ROOT, "%.2f", k / 1_000_000.0), pillowSlowWarnMs, this.getPlayerCount());
++            }
++        }
+         this.logTickMethodTime(i);
+         profilerfiller.pop();
+         SpigotTimings.serverTickTimer.stopTiming(); // Spigot
+@@ -1985,9 +2013,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return 29999984;
      }
  

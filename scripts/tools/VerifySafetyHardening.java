@@ -125,7 +125,8 @@ public final class VerifySafetyHardening {
             testWaveTBreakthroughs();
             testWaveUBreakthroughs();
             testWaveVBreakthroughs();
-            System.out.println("SAFETY_HARDENING_OK 14_suites_passed");
+            testDevToolingAndConfigUplift();
+            System.out.println("SAFETY_HARDENING_OK 15_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -2610,6 +2611,246 @@ public final class VerifySafetyHardening {
         check(oldDirectCalls.get() == 0 && swappedExecCalls.get() == 1 && records.isEmpty(),
                 "reentrant executor swap inside isCancelled() must dispatch to replacement executor: old="
                         + oldDirectCalls.get() + " swapped=" + swappedExecCalls.get());
+    }
+
+    // 15. Dev tooling & config uplift: pillow.yml v2 metadata/setAndSave/validationWarnings,
+    //     MSPT tick-ring percentile math, JVM arg secret redaction, and permission-aware tab completion.
+    private static void testDevToolingAndConfigUplift() throws Exception {
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("pillow-tooling-test");
+        java.io.File cfgFile = tmpDir.resolve("pillow.yml").toFile();
+        try {
+            // 15a. Metadata registry & out-of-range YAML validation warnings
+            java.util.List<org.spigotmc.PillowConfig.SettingInfo> all = org.spigotmc.PillowConfig.allSettings();
+            check(all.size() >= 16, "PillowConfig.allSettings must expose all 16 settings: " + all.size());
+            check(org.spigotmc.PillowConfig.findSetting("slow-tick-warning-ms") != null
+                            && org.spigotmc.PillowConfig.findSetting("settings.diagnostics.slow-tick-warning-ms") != null,
+                    "PillowConfig.findSetting must match both short and full keys");
+            java.nio.file.Files.writeString(cfgFile.toPath(),
+                    "settings:\n  diagnostics:\n    slow-tick-warning-ms: 999999\n  memory:\n    idle-scratch-sweep-ticks: 5\n");
+            org.spigotmc.PillowConfig.init(cfgFile);
+            check(org.spigotmc.PillowConfig.slowTickWarningMs() == 60000,
+                    "out-of-range slow-tick-warning-ms must clamp to 60000");
+            check(org.spigotmc.PillowConfig.idleScratchSweepTicks() == 20,
+                    "out-of-range idle-scratch-sweep-ticks must clamp to 20");
+            check(org.spigotmc.PillowConfig.validationWarnings().size() == 2,
+                    "validationWarnings must report both clamped keys: " + org.spigotmc.PillowConfig.validationWarnings());
+
+            // 15b. Live setAndSave validation, persistence, security boundary, failure rollback, and -D override detection
+            var badBool = org.spigotmc.PillowConfig.setAndSave("fast-deflate", "notabool");
+            check(!badBool.success(), "setAndSave must reject non-boolean");
+            var badRange = org.spigotmc.PillowConfig.setAndSave("slow-tick-warning-ms", "70000");
+            check(!badRange.success(), "setAndSave must reject out-of-range int");
+            var blockedLib = org.spigotmc.PillowConfig.setAndSave("libdeflate-path", "/tmp/evil.so");
+            check(!blockedLib.success() && org.spigotmc.PillowConfig.libdeflatePath() == null,
+                    "setAndSave must refuse libdeflate-path changes for native-code trust boundary");
+            var okHot = org.spigotmc.PillowConfig.setAndSave("slow-tick-warning-ms", "250");
+            check(okHot.success() && !okHot.restartRequired() && org.spigotmc.PillowConfig.slowTickWarningMs() == 250,
+                    "setAndSave hot-reloadable int must apply immediately");
+            var okRestart = org.spigotmc.PillowConfig.setAndSave("serial-features", "true");
+            check(okRestart.success() && okRestart.restartRequired(),
+                    "setAndSave on serial-features must report restartRequired=true");
+            // Failed persistence (target path is a directory) must return failure and MUST NOT publish new value
+            java.io.File dirAsFile = tmpDir.resolve("not-a-file-dir").toFile();
+            check(dirAsFile.mkdir(), "failed to create temp dir for persistence failure test");
+            Field cfgFileF = org.spigotmc.PillowConfig.class.getDeclaredField("configFile");
+            cfgFileF.setAccessible(true);
+            cfgFileF.set(null, dirAsFile);
+            try {
+                var failSave = org.spigotmc.PillowConfig.setAndSave("slow-tick-warning-ms", "999");
+                check(!failSave.success() && org.spigotmc.PillowConfig.slowTickWarningMs() == 250,
+                        "failed save must return success=false and keep prior in-memory value: " + failSave);
+            } finally {
+                cfgFileF.set(null, cfgFile);
+                java.nio.file.Files.deleteIfExists(dirAsFile.toPath());
+            }
+            // Non-atomic fallback replacement failure must preserve existing YAML byte-for-byte and clean up backup
+            String originalYaml = java.nio.file.Files.readString(cfgFile.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+            Method replaceSafelyM = org.spigotmc.PillowConfig.class.getDeclaredMethod(
+                    "replaceFileSafely", java.nio.file.Path.class, java.nio.file.Path.class, boolean.class);
+            replaceSafelyM.setAccessible(true);
+            boolean nonAtomicThrew = false;
+            try {
+                replaceSafelyM.invoke(null, tmpDir.resolve("nonexistent-source.tmp"), cfgFile.toPath(), true);
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                nonAtomicThrew = expected.getCause() instanceof java.io.IOException;
+            }
+            check(nonAtomicThrew, "non-atomic fallback with missing source must throw IOException");
+            String afterFailYaml = java.nio.file.Files.readString(cfgFile.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+            check(originalYaml.equals(afterFailYaml), "failed non-atomic replacement must preserve existing YAML on disk");
+            try (var dirStream = java.nio.file.Files.list(tmpDir)) {
+                boolean leftoverBak = dirStream.anyMatch(p -> p.getFileName().toString().endsWith(".bak"));
+                check(!leftoverBak, "successful backup restore must not leave stray .bak files behind");
+            }
+            // Non-atomic fallback success must replace target with distinct content and clean up backup
+            String distinctYaml = originalYaml + "\n# replaced-non-atomic\n";
+            java.nio.file.Path goodTmp = tmpDir.resolve("replace-ok.tmp");
+            java.nio.file.Files.writeString(goodTmp, distinctYaml, java.nio.charset.StandardCharsets.UTF_8);
+            replaceSafelyM.invoke(null, goodTmp, cfgFile.toPath(), true);
+            check(distinctYaml.equals(java.nio.file.Files.readString(cfgFile.toPath(), java.nio.charset.StandardCharsets.UTF_8)),
+                    "non-atomic fallback success must replace target with new distinct content");
+            try (var dirStream = java.nio.file.Files.list(tmpDir)) {
+                boolean leftoverBak = dirStream.anyMatch(p -> p.getFileName().toString().endsWith(".bak"));
+                check(!leftoverBak, "successful non-atomic replacement must not leave stray .bak files behind");
+            }
+            java.nio.file.Files.writeString(cfgFile.toPath(), originalYaml, java.nio.charset.StandardCharsets.UTF_8);
+            System.setProperty("pillowmc.slowTickWarningMs", "500");
+            try {
+                check(org.spigotmc.PillowConfig.isOverriddenBySystemProperty("slow-tick-warning-ms")
+                                && org.spigotmc.PillowConfig.slowTickWarningMs() == 500,
+                        "-Dpillowmc.slowTickWarningMs must override pillow.yml");
+                var ovRes = org.spigotmc.PillowConfig.setAndSave("slow-tick-warning-ms", "100");
+                check(ovRes.success() && ovRes.overriddenBySystemProperty() && org.spigotmc.PillowConfig.slowTickWarningMs() == 500,
+                        "setAndSave must report overriddenBySystemProperty when -D is set");
+            } finally {
+                System.clearProperty("pillowmc.slowTickWarningMs");
+            }
+            // Restore clean defaults
+            org.spigotmc.PillowConfig.setAndSave("slow-tick-warning-ms", "0");
+            org.spigotmc.PillowConfig.setAndSave("serial-features", "false");
+            org.spigotmc.PillowConfig.setAndSave("idle-scratch-sweep-ticks", "20");
+            check(org.spigotmc.PillowConfig.validationWarnings().isEmpty(), "valid config must clear validationWarnings");
+
+            // 15c. TickStats percentile math across empty, partial, in-progress tick exclusion, and full 100-entry rings
+            var emptyStats = org.spigotmc.PillowCommand.computeTickStats(new long[100], 0);
+            check(emptyStats.samples() == 0 && emptyStats.meanMs() == 0.0, "empty tick ring must yield 0 samples");
+            long[] partialRing = new long[100];
+            partialRing[1] = 10_000_000L;
+            partialRing[2] = 20_000_000L;
+            partialRing[3] = 30_000_000L;
+            partialRing[4] = 40_000_000L;
+            partialRing[5] = 0L; // valid 0ns tick at tick 5; tick 6 is in-progress and not yet completed
+            partialRing[6] = 999_000_000L;
+            var partialStats = org.spigotmc.PillowCommand.computeTickStats(partialRing, 5);
+            check(partialStats.samples() == 5 && Math.abs(partialStats.meanMs() - 20.0) < 1e-6
+                            && Math.abs(partialStats.p50Ms() - 20.0) < 1e-6 && Math.abs(partialStats.maxMs() - 40.0) < 1e-6,
+                    "partial tick ring must exclude unfinished tick 6: " + partialStats);
+            long[] fullRing = new long[100];
+            for (int i = 0; i < 100; i++) fullRing[i] = (i + 1) * 1_000_000L;
+            var fullStats = org.spigotmc.PillowCommand.computeTickStats(fullRing, 250);
+            check(fullStats.samples() == 100 && Math.abs(fullStats.p50Ms() - 50.0) < 1e-6
+                            && Math.abs(fullStats.p95Ms() - 95.0) < 1e-6 && Math.abs(fullStats.p99Ms() - 99.0) < 1e-6
+                            && Math.abs(fullStats.maxMs() - 100.0) < 1e-6,
+                    "full tick ring percentile mismatch: " + fullStats);
+
+            // 15d. JVM arg secret redaction (keys + URL credentials) & diagnostics report + dump failure recovery
+            check("-Ddb.password=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.password=hunter2")),
+                    "password arg must be redacted");
+            check("-Dapi-key=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Dapi-key=sk_live_123")),
+                    "api-key arg must be redacted");
+            check("-Dapi.key=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Dapi.key=sk_live_456")),
+                    "api.key arg must be redacted");
+            check("-Dapi_key=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Dapi_key=sk_live_789")),
+                    "api_key arg must be redacted");
+            check("-Dauth.token=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Dauth.token=xyz")),
+                    "token arg must be redacted");
+            check("-Ddb.url=jdbc:postgresql://<redacted>@db.internal:5432/mc".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.url=jdbc:postgresql://admin:s3cr3t@db.internal:5432/mc")),
+                    "embedded URL credentials must be redacted");
+            check("-Ddb.url=jdbc:postgresql://host/db?password=<redacted>&sslmode=require".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.url=jdbc:postgresql://host/db?password=example&sslmode=require")),
+                    "URL query password parameter must be redacted");
+            check("-Ddb.url=jdbc:sqlserver://host:1433;user=sa;password=<redacted>;encrypt=true".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.url=jdbc:sqlserver://host:1433;user=sa;password=MyP@ss!;encrypt=true")),
+                    "JDBC semicolon password parameter must be redacted");
+            check("-Ddb.url=jdbc:sqlserver://host:1433;user=sa;password=<redacted>;encrypt=true".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.url=jdbc:sqlserver://host:1433;user=sa;password=abc#secret,123;encrypt=true")),
+                    "JDBC semicolon password containing # and comma must be fully redacted");
+            check("-Ddb.url=jdbc:postgresql://host/db?password=<redacted>&sslmode=require".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.url=jdbc:postgresql://host/db?password=part1,part2&sslmode=require")),
+                    "URL query password containing comma must be fully redacted");
+            check("-Dsvc.url=https://<redacted>@api.example.com/v1?api-key=<redacted>&key=<redacted>#token=<redacted>".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Dsvc.url=https://user:pass@api.example.com/v1?api-key=sk_123&key=raw456#token=frag789")),
+                    "combined URL creds + query/fragment secret params must be redacted");
+            check("-Ddb.url=jdbc:postgresql://host/db?sslmode=require&keyboard=us".equals(
+                    org.spigotmc.PillowCommand.sanitizeJvmArg("-Ddb.url=jdbc:postgresql://host/db?sslmode=require&keyboard=us")),
+                    "safe URL query parameters must stay intact");
+            check("-Xmx4G".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Xmx4G")),
+                    "non-secret JVM arg must stay intact");
+            check("-Dpillowmc.fastDeflate=true".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Dpillowmc.fastDeflate=true")),
+                    "safe pillowmc flag must stay intact");
+            String report = org.spigotmc.PillowCommand.buildDiagnosticsReport();
+            check(report.contains("=== PillowMC Diagnostics Dump ===") && report.contains("settings.diagnostics.slow-tick-warning-ms"),
+                    "diagnostics report must include header and pillow.yml settings");
+
+            // Dump failure recovery: if pillow-dumps is a regular file so createDirectories fails, DUMPING must reset to false
+            java.nio.file.Path blocker = tmpDir.resolve("pillow-dumps");
+            java.nio.file.Files.writeString(blocker, "blocker");
+            org.spigotmc.PillowCommand cmd = new org.spigotmc.PillowCommand("pillow");
+            org.bukkit.command.CommandSender dumpSender = (org.bukkit.command.CommandSender) java.lang.reflect.Proxy.newProxyInstance(
+                    org.bukkit.command.CommandSender.class.getClassLoader(),
+                    new Class<?>[]{org.bukkit.command.CommandSender.class},
+                    (proxy, m, a) -> switch (m.getName()) {
+                        case "hasPermission" -> "pillowmc.dump".equals(a[0]);
+                        default -> null;
+                    });
+            try {
+                cmd.execute(dumpSender, "pillow", new String[]{"dump"});
+                Field dumpingF = org.spigotmc.PillowCommand.class.getDeclaredField("DUMPING");
+                dumpingF.setAccessible(true);
+                java.util.concurrent.atomic.AtomicBoolean dumpingFlag = (java.util.concurrent.atomic.AtomicBoolean) dumpingF.get(null);
+                long deadline = System.nanoTime() + 5_000_000_000L;
+                while (dumpingFlag.get() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                check(!dumpingFlag.get(), "DUMPING flag must reset to false after async dump write failure");
+            } finally {
+                java.nio.file.Files.deleteIfExists(blocker);
+            }
+
+            // 15e. Permission-gated tab completion across new subcommands + exclusion of libdeflate-path from set
+            org.bukkit.command.CommandSender statusOnly = (org.bukkit.command.CommandSender) java.lang.reflect.Proxy.newProxyInstance(
+                    org.bukkit.command.CommandSender.class.getClassLoader(),
+                    new Class<?>[]{org.bukkit.command.CommandSender.class},
+                    (proxy, m, a) -> switch (m.getName()) {
+                        case "hasPermission" -> "pillowmc.status".equals(a[0]);
+                        default -> null;
+                    });
+            List<String> statusTabs = cmd.tabComplete(statusOnly, "pillow", new String[]{""});
+            check(statusTabs.contains("status") && statusTabs.contains("worlds") && statusTabs.contains("memory")
+                            && statusTabs.contains("doctor") && statusTabs.contains("aot")
+                            && !statusTabs.contains("config") && !statusTabs.contains("dump") && !statusTabs.contains("pregen"),
+                    "status-only tab completion leaked unauthorized subcommands: " + statusTabs);
+            org.bukkit.command.CommandSender cfgOnly = (org.bukkit.command.CommandSender) java.lang.reflect.Proxy.newProxyInstance(
+                    org.bukkit.command.CommandSender.class.getClassLoader(),
+                    new Class<?>[]{org.bukkit.command.CommandSender.class},
+                    (proxy, m, a) -> switch (m.getName()) {
+                        case "hasPermission" -> "pillowmc.config".equals(a[0]);
+                        default -> null;
+                    });
+            List<String> cfgKeyTabs = cmd.tabComplete(cfgOnly, "pillow", new String[]{"config", "set", "slow-tick"});
+            check(cfgKeyTabs.contains("slow-tick-warning-ms"), "config set tab completion must suggest matching keys: " + cfgKeyTabs);
+            List<String> cfgLibSetTabs = cmd.tabComplete(cfgOnly, "pillow", new String[]{"config", "set", "libdeflate"});
+            check(cfgLibSetTabs.isEmpty(), "config set tab completion must omit non-editable libdeflate-path: " + cfgLibSetTabs);
+            List<String> cfgLibGetTabs = cmd.tabComplete(cfgOnly, "pillow", new String[]{"config", "get", "libdeflate"});
+            check(cfgLibGetTabs.contains("libdeflate-path"), "config get tab completion must still allow inspecting libdeflate-path");
+            List<String> cfgBoolTabs = cmd.tabComplete(cfgOnly, "pillow", new String[]{"config", "set", "fast-deflate", "t"});
+            check(cfgBoolTabs.equals(List.of("true")), "config set boolean tab completion failed: " + cfgBoolTabs);
+
+            // 15f. Serialized FIFO config executor: sequential /pillow config set + /pillow reload run off-thread in submission order
+            org.bukkit.command.CommandSender adminSender = (org.bukkit.command.CommandSender) java.lang.reflect.Proxy.newProxyInstance(
+                    org.bukkit.command.CommandSender.class.getClassLoader(),
+                    new Class<?>[]{org.bukkit.command.CommandSender.class},
+                    (proxy, m, a) -> switch (m.getName()) {
+                        case "hasPermission" -> true;
+                        default -> null;
+                    });
+            for (int v = 101; v <= 105; v++) {
+                cmd.execute(adminSender, "pillow", new String[]{"config", "set", "slow-tick-warning-ms", Integer.toString(v)});
+            }
+            cmd.execute(adminSender, "pillow", new String[]{"reload"});
+            Field cfgExecF = org.spigotmc.PillowCommand.class.getDeclaredField("CONFIG_IO_EXECUTOR");
+            cfgExecF.setAccessible(true);
+            java.util.concurrent.ExecutorService cfgExec = (java.util.concurrent.ExecutorService) cfgExecF.get(null);
+            String workerName = cfgExec.submit(() -> Thread.currentThread().getName()).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            check("PillowMC-Config-IO".equals(workerName) && !workerName.equals(Thread.currentThread().getName()),
+                    "config I/O must run on dedicated PillowMC-Config-IO thread, got " + workerName);
+            check(org.spigotmc.PillowConfig.slowTickWarningMs() == 105,
+                    "serialized FIFO config executor must finish on final submitted value 105, got " + org.spigotmc.PillowConfig.slowTickWarningMs());
+            org.spigotmc.PillowConfig.setAndSave("slow-tick-warning-ms", "0");
+        } finally {
+            java.nio.file.Files.deleteIfExists(cfgFile.toPath());
+            java.nio.file.Files.deleteIfExists(tmpDir);
+        }
     }
 
     private static Object getField(Object target, Class<?> cls, String name) throws Exception {
