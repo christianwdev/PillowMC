@@ -214,9 +214,9 @@ export function integration(add) {
   add('server', 'ParallelLight', cwd => plugin(cwd, 'ParallelLight', /PARALLEL_LIGHT_OK 24576 cells/));
   add('server', 'ChunkSender', cwd => plugin(cwd, 'ChunkSender', /SENDER_OK 500 batches/));
   add('server', 'HopperEvents', cwd => plugin(cwd, 'HopperEvents', /HOPPER_CHECK_OK/));
-  add('server', 'HopperBatches', cwd => plugin(cwd, 'HopperBatches', /BATCH_CHECK_OK 5235\b/));
+  add('server', 'HopperBatches', cwd => plugin(cwd, 'HopperBatches', /BATCH_CHECK_OK 5241\b/));
   add('parity', 'StockHopperEvents', cwd => plugin(cwd, 'HopperEvents', /HOPPER_CHECK_OK/, stock));
-  add('parity', 'StockHopperBatches', cwd => plugin(cwd, 'HopperBatches', /BATCH_CHECK_OK 5235\b/, stock));
+  add('parity', 'StockHopperBatches', cwd => plugin(cwd, 'HopperBatches', /BATCH_CHECK_OK 5241\b/, stock));
   add('server', 'RegionAttributes', cwd => plugin(cwd, 'RegionAttributes', /Verified [1-9]\d* region attribute queries/));
   add('server', 'Pregen', cwd => pregen(cwd));
   add('parity', 'Reload', reload);

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
-index aa42acc6e..4cbc9bd02 100644
+index aa42acc6e..0ebcd3be9 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -42,6 +42,7 @@ import net.minecraft.world.level.block.LiquidBlock;
@@ -10,8 +10,13 @@ index aa42acc6e..4cbc9bd02 100644
  import net.minecraft.world.level.block.state.BlockState;
  import net.minecraft.world.level.chunk.status.ChunkStatus;
  import net.minecraft.world.level.gameevent.EuclideanGameEventListenerRegistry;
-@@ -90,27 +91,32 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -88,29 +89,37 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+     private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel;
+     public boolean loaded;
      public final ServerLevel level; // CraftBukkit - type
++    // PillowMC: epoch-validated SimulationChunkTracker block-ticking cache for Level.tickBlockEntities()
++    public long pillowSimEpoch;
++    public boolean pillowBlockTicking;
      private @Nullable Supplier<FullChunkStatus> fullStatus;
      private LevelChunk.@Nullable PostLoadProcessor postLoad;
 -    private final Int2ObjectMap<GameEventListenerRegistry> gameEventListenerRegistrySections;
@@ -50,7 +55,7 @@ index aa42acc6e..4cbc9bd02 100644
          }
  
          this.postLoad = postLoad;
-@@ -122,9 +128,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -122,9 +131,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      public boolean mustNotSave;
      public boolean needsDecoration;
      // CraftBukkit end
@@ -66,7 +71,7 @@ index aa42acc6e..4cbc9bd02 100644
          if (!Collections.disjoint(protoChunk.pendingBlockEntities.keySet(), protoChunk.blockEntities.keySet())) {
              LevelChunk.LOGGER.error("Chunk at {} contains duplicated block entities", protoChunk.getPos());
          }
-@@ -142,19 +153,24 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -142,19 +156,24 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          this.setAllStarts(protoChunk.getAllStarts());
          this.setAllReferences(protoChunk.getAllReferences());
  
@@ -98,7 +103,7 @@ index aa42acc6e..4cbc9bd02 100644
      }
  
      public void setUnsavedListener(LevelChunk.UnsavedListener unsavedListener) {
-@@ -196,14 +212,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -196,14 +215,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          Level level = this.level;
  
          if (level instanceof ServerLevel serverlevel) {
@@ -147,7 +152,7 @@ index aa42acc6e..4cbc9bd02 100644
      @Override
      public BlockState getBlockState(BlockPos pos) {
          int i = pos.getX();
-@@ -293,6 +340,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -293,6 +343,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
              if (blockstate1 == state) {
                  return null;
              } else {
@@ -155,7 +160,7 @@ index aa42acc6e..4cbc9bd02 100644
                  Block block = state.getBlock();
  
                  ((Heightmap) this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING)).update(k, j, i1, state);
-@@ -451,6 +499,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -451,6 +502,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          return this.loaded || this.level.isClientSide();
      }
  
@@ -174,7 +179,7 @@ index aa42acc6e..4cbc9bd02 100644
      private boolean isTicking(BlockPos pos) {
          if (!this.level.getWorldBorder().isWithinBounds(pos)) {
              return false;
-@@ -559,16 +619,29 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -559,16 +622,29 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
              if (gameeventlistener != null) {
                  int i = SectionPos.blockToSectionCoord(blockEntity.getBlockPos().getY());
@@ -207,13 +212,38 @@ index aa42acc6e..4cbc9bd02 100644
      }
  
      private void removeBlockEntityTicker(BlockPos pos) {
-@@ -964,13 +1037,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -901,6 +977,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+             this.ticker = ticker;
+         }
+ 
++        private LevelChunk ownerChunk() {
++            return LevelChunk.this;
++        }
++
+         @Override
+         public void tick() {
+             if (!this.blockEntity.isRemoved() && this.blockEntity.hasLevel()) {
+@@ -961,16 +1041,38 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+         }
+     }
+ 
++    public static @Nullable LevelChunk pillowOwnerChunk(TickingBlockEntity ticker) {
++        if (ticker instanceof LevelChunk.RebindableTickingBlockEntityWrapper wrap) {
++            return wrap.chunk;
++        }
++        if (ticker instanceof LevelChunk.BoundTickingBlockEntity<?> bound) {
++            return bound.ownerChunk();
++        }
++        return null;
++    }
++
      private static class RebindableTickingBlockEntityWrapper implements TickingBlockEntity {
  
          private TickingBlockEntity ticker;
 +        // Keep the live entity one dereference away for every removal and range
 +        // check. The bound ticker stays immutable during reentrant callbacks.
 +        private @Nullable BlockEntity entity;
++        private @Nullable LevelChunk chunk;
  
          private RebindableTickingBlockEntityWrapper(TickingBlockEntity ticker) {
 -            this.ticker = ticker;
@@ -223,11 +253,17 @@ index aa42acc6e..4cbc9bd02 100644
          private void rebind(TickingBlockEntity ticker) {
 +            if (this.entity instanceof HopperBlockEntity hopper) hopper.releaseBatch();
              this.ticker = ticker;
-+            this.entity = ticker instanceof LevelChunk.BoundTickingBlockEntity<?> bound ? bound.blockEntity : null;
++            if (ticker instanceof LevelChunk.BoundTickingBlockEntity<?> bound) {
++                this.entity = bound.blockEntity;
++                this.chunk = bound.ownerChunk();
++            } else {
++                this.entity = null;
++                this.chunk = null;
++            }
          }
  
          @Override
-@@ -980,12 +1058,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -980,12 +1082,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
          @Override
          public boolean isRemoved() {

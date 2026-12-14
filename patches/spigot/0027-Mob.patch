@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Mob.java b/src/main/java/net/minecraft/world/entity/Mob.java
-index 6dbbb0d70..fa115c2b6 100644
+index 6dbbb0d70..5bcf531bb 100644
 --- a/src/main/java/net/minecraft/world/entity/Mob.java
 +++ b/src/main/java/net/minecraft/world/entity/Mob.java
 @@ -155,7 +155,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
@@ -101,7 +101,74 @@ index 6dbbb0d70..fa115c2b6 100644
              }
          }
  
-@@ -854,6 +886,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+@@ -821,12 +853,66 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         return this.isPassenger() || this.isLeashed();
+     }
+ 
++    private static final ClassValue<Boolean> PILLOW_NEVER_DESPAWN_FAR = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            try {
++                return type.getMethod("removeWhenFarAway", double.class).getDeclaringClass() == net.minecraft.world.entity.animal.Animal.class;
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
++    private static final ClassValue<Boolean> PILLOW_STANDARD_DESPAWN_ENTITY = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            try {
++                return type.getMethod("position").getDeclaringClass() == Entity.class
++                        && type.getMethod("distanceToSqr", Entity.class).getDeclaringClass() == Entity.class
++                        && type.getMethod("distanceToSqr", double.class, double.class, double.class).getDeclaringClass() == Entity.class
++                        && type.getMethod("distanceToSqr", Vec3.class).getDeclaringClass() == Entity.class
++                        && type.getMethod("getType").getDeclaringClass() == Entity.class;
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
+     @Override
+     public void checkDespawn() {
+         if (this.level().getDifficulty() == Difficulty.PEACEFUL && !this.getType().isAllowedInPeaceful()) {
+             this.discard(EntityRemoveEvent.Cause.DESPAWN); // CraftBukkit - add Bukkit remove cause
+         } else {
+             boolean flag = this.isPersistenceRequired() || this.requiresCustomPersistence();
++            if (this.level().getClass() == ServerLevel.class
++                    && (flag || this.noActionTime <= 600)
++                    && PILLOW_STANDARD_DESPAWN_ENTITY.get(this.getClass())) {
++                ServerLevel sl = (ServerLevel) this.level();
++                if (sl.players().isEmpty()) {
++                    return;
++                }
++                double mx = this.getX();
++                double my = this.getY();
++                double mz = this.getZ();
++                EntityType<?> entityType = this.getType();
++                if (sl.canUseStandardPlayerGridForDespawn()
++                        && entityType.getClass() == EntityType.class
++                        && Double.isFinite(mx) && Double.isFinite(my) && Double.isFinite(mz)) {
++                    MobCategory cat = entityType.getCategory();
++                    int k = cat.getNoDespawnDistance();
++                    if (k >= 0 && k <= cat.getDespawnDistance()) {
++                        int l = k * k;
++                        if (sl.hasNearbyNonSpectatorPlayer(mx, my, mz, (double) k, (double) l)) {
++                            this.noActionTime = 0;
++                            return;
++                        }
++                        if (flag || PILLOW_NEVER_DESPAWN_FAR.get(this.getClass())) {
++                            return;
++                        }
++                    }
++                }
++            }
+             Entity entity = this.level().getNearestPlayer(this, -1.0D);
+ 
+             if (entity != null) {
+@@ -854,6 +940,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
      @Override
      protected final void serverAiStep() {
          ++this.noActionTime;

@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6971ac60d..50a36cedc 100644
+index 6971ac60d..da2591d5d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -12,14 +12,317 @@ import net.minecraft.world.level.material.FluidState;
+@@ -12,14 +12,359 @@ import net.minecraft.world.level.material.FluidState;
  public class LevelChunkSection {
  
      public static final int BIOME_CONTAINER_BITS = 2;
@@ -25,6 +25,7 @@ index 6971ac60d..50a36cedc 100644
 +    static final Predicate<BlockState> DIRECT_SIGNAL_PREDICATE = (state) -> state.pillowMayEmitDirectSignal();
 +    static final Predicate<BlockState> SIGNAL_PREDICATE = (state) -> state.pillowMayEmitSignal();
 +    static final Predicate<BlockState> LARGE_COLLISION_PREDICATE = (state) -> state.hasLargeCollisionShape() || state.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON);
++    static final Predicate<BlockState> COMPARATOR_PREDICATE = (state) -> state.is(net.minecraft.world.level.block.Blocks.COMPARATOR);
 +    private static final short[] NO_EMISSIVE = new short[0];
 +    private static final net.minecraft.util.IdleScratch<short[]> EMISSIVE_SCAN_SCRATCH = new net.minecraft.util.IdleScratch<>(() -> new short[256]);
 +
@@ -43,15 +44,24 @@ index 6971ac60d..50a36cedc 100644
 +    // PillowMC: cached palette-level WalkNodeEvaluator neighbor-hazard check (0 = unknown, 1 = hazard-free, 2 = maybe-has-hazard)
 +    private byte cachedPathHazardState;
 +    private int cachedPathHazardEpoch;
-+    private int cachedPathHazardStatesVer;
++    private long cachedPathHazardStatesVer;
 +    // PillowMC: cached palette-level redstone signal checks (0 = unknown, 1 = none, 2 = maybe-has)
 +    private byte cachedDirectSignalState;
-+    private int cachedDirectSignalStatesVer;
++    private long cachedDirectSignalStatesVer;
 +    private byte cachedSignalState;
-+    private int cachedSignalStatesVer;
++    private long cachedSignalStatesVer;
 +    // PillowMC: cached palette-level large-collision / moving-piston check (0 = unknown, 1 = none, 2 = maybe-has)
 +    private byte cachedLargeCollisionState;
-+    private int cachedLargeCollisionStatesVer;
++    private long cachedLargeCollisionStatesVer;
++    private byte cachedComparatorState;
++    private long cachedComparatorStatesVer;
++    // PillowMC: exact per-section block counts synchronized with states.pillowModVersion (eliminates PalettedContainer.maybeHas scans on air/block toggles)
++    private short signalBlockCount;
++    private short directSignalBlockCount;
++    private short largeCollisionBlockCount;
++    private short comparatorBlockCount;
++    private long specialCountsStatesVer;
++    private boolean specialCountsValid;
 +
 +    // All direct writers must record the state before overwriting the cell.
 +    public void setFlatId(short[] cells, int index, short stateId) {
@@ -112,7 +122,7 @@ index 6971ac60d..50a36cedc 100644
 +            return true;
 +        }
 +        int epoch = FlatBlockStateIndex.tagEpoch();
-+        int statesVer = this.states.pillowModVersion;
++        long statesVer = this.states.pillowModVersion;
 +        byte st = this.cachedPathHazardState;
 +        if (st != 0 && this.cachedPathHazardEpoch == epoch && this.cachedPathHazardStatesVer == statesVer) {
 +            return st == 2;
@@ -131,7 +141,10 @@ index 6971ac60d..50a36cedc 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
-+        int statesVer = this.states.pillowModVersion;
++        long statesVer = this.states.pillowModVersion;
++        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++            return this.directSignalBlockCount > 0;
++        }
 +        byte st = this.cachedDirectSignalState;
 +        if (st != 0 && this.cachedDirectSignalStatesVer == statesVer) {
 +            return st == 2;
@@ -149,7 +162,10 @@ index 6971ac60d..50a36cedc 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
-+        int statesVer = this.states.pillowModVersion;
++        long statesVer = this.states.pillowModVersion;
++        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++            return this.signalBlockCount > 0;
++        }
 +        byte st = this.cachedSignalState;
 +        if (st != 0 && this.cachedSignalStatesVer == statesVer) {
 +            return st == 2;
@@ -167,7 +183,10 @@ index 6971ac60d..50a36cedc 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
-+        int statesVer = this.states.pillowModVersion;
++        long statesVer = this.states.pillowModVersion;
++        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++            return this.largeCollisionBlockCount > 0;
++        }
 +        byte st = this.cachedLargeCollisionState;
 +        if (st != 0 && this.cachedLargeCollisionStatesVer == statesVer) {
 +            return st == 2;
@@ -175,6 +194,27 @@ index 6971ac60d..50a36cedc 100644
 +        boolean has = this.states.maybeHas(LARGE_COLLISION_PREDICATE);
 +        this.cachedLargeCollisionStatesVer = statesVer;
 +        this.cachedLargeCollisionState = has ? (byte) 2 : (byte) 1;
++        return has;
++    }
++
++    public boolean maybeHasComparator() {
++        if (this.hasOnlyAir()) {
++            return false;
++        }
++        if (this.flatIds != null) {
++            return true;
++        }
++        long statesVer = this.states.pillowModVersion;
++        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++            return this.comparatorBlockCount > 0;
++        }
++        byte st = this.cachedComparatorState;
++        if (st != 0 && this.cachedComparatorStatesVer == statesVer) {
++            return st == 2;
++        }
++        boolean has = this.states.maybeHas(COMPARATOR_PREDICATE);
++        this.cachedComparatorStatesVer = statesVer;
++        this.cachedComparatorState = has ? (byte) 2 : (byte) 1;
 +        return has;
 +    }
 +
@@ -264,6 +304,7 @@ index 6971ac60d..50a36cedc 100644
 +    }
 +
 +    public void finishFastFlatFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid, boolean hasEmissive) {
++        this.specialCountsValid = false;
 +        this.nonEmptyBlockCount = (short) nonEmpty;
 +        this.fluidCount = (short) fluid;
 +        this.tickingBlockCount = (short) tickingBlock;
@@ -286,6 +327,7 @@ index 6971ac60d..50a36cedc 100644
 +            return;
 +        }
 +        this.states.packFromFlatIds(flat, FlatBlockStateIndex.byIdTable(), this.flatPalette);
++        this.specialCountsValid = false;
 +        this.flatPalette = null;
 +        this.flatIds = null;
 +        this.cachedEmissiveOffsets = null;
@@ -320,7 +362,17 @@ index 6971ac60d..50a36cedc 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -40,11 +343,61 @@ public class LevelChunkSection {
+@@ -37,14 +382,72 @@ public class LevelChunkSection {
+     public LevelChunkSection(PalettedContainerFactory containerFactory) {
+         this.states = containerFactory.createForBlockStates();
+         this.biomes = containerFactory.createForBiomes();
++        if (this.states.getClass() == PalettedContainer.class) {
++            BlockState single = this.states.getSingleValue();
++            if (single != null && single.isAir()) {
++                this.specialCountsStatesVer = this.states.pillowModVersion;
++                this.specialCountsValid = true;
++            }
++        }
      }
  
      public BlockState getBlockState(int sectionX, int sectionY, int sectionZ) {
@@ -353,6 +405,7 @@ index 6971ac60d..50a36cedc 100644
 +            this.cachedEmissiveOffsets = null;
 +        }
 +        this.cachedPathHazardState = 0;
++        this.specialCountsValid = false;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -384,7 +437,7 @@ index 6971ac60d..50a36cedc 100644
      }
  
      public void acquire() {
-@@ -60,12 +413,88 @@ public class LevelChunkSection {
+@@ -60,12 +463,120 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
@@ -436,48 +489,80 @@ index 6971ac60d..50a36cedc 100644
 +            }
          } else {
 -            blockstate1 = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
-+            int prevVer = this.states.pillowModVersion;
++            long prevVer = this.states.pillowModVersion;
 +            if (checkThreading) {
 +                blockstate1 = this.states.getAndSet(sectionX, sectionY, sectionZ, state);
 +            } else {
 +                blockstate1 = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
 +            }
 +
++            long newVer = this.states.pillowModVersion;
 +            if (blockstate1 == state) {
++                if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1L) {
++                    if (this.specialCountsValid && this.specialCountsStatesVer == prevVer) this.specialCountsStatesVer = newVer;
++                    if (this.cachedSignalState != 0 && this.cachedSignalStatesVer == prevVer) this.cachedSignalStatesVer = newVer;
++                    if (this.cachedDirectSignalState != 0 && this.cachedDirectSignalStatesVer == prevVer) this.cachedDirectSignalStatesVer = newVer;
++                    if (this.cachedLargeCollisionState != 0 && this.cachedLargeCollisionStatesVer == prevVer) this.cachedLargeCollisionStatesVer = newVer;
++                    if (this.cachedComparatorState != 0 && this.cachedComparatorStatesVer == prevVer) this.cachedComparatorStatesVer = newVer;
++                }
 +                return blockstate1;
 +            }
-+            // PillowMC: preserve palette-level capability caches across single standard-container edits when outcome is guaranteed unchanged
-+            int newVer = this.states.pillowModVersion;
-+            if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1) {
-+                if (this.cachedSignalState != 0 && this.cachedSignalStatesVer == prevVer) {
-+                    if (SIGNAL_PREDICATE.test(state)) {
-+                        this.cachedSignalState = 2;
-+                        this.cachedSignalStatesVer = newVer;
-+                    } else if (this.cachedSignalState == 1) {
-+                        this.cachedSignalStatesVer = newVer;
++            // PillowMC: maintain exact per-section counts or preserve palette-level capability caches across single standard-container edits
++            if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1L) {
++                if (this.specialCountsValid && this.specialCountsStatesVer == prevVer) {
++                    if (!blockstate1.isAir()) {
++                        if (blockstate1.pillowMayEmitSignal()) --this.signalBlockCount;
++                        if (blockstate1.pillowMayEmitDirectSignal()) --this.directSignalBlockCount;
++                        if (blockstate1.hasLargeCollisionShape() || blockstate1.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON)) --this.largeCollisionBlockCount;
++                        if (blockstate1.is(net.minecraft.world.level.block.Blocks.COMPARATOR)) --this.comparatorBlockCount;
 +                    }
-+                }
-+                if (this.cachedDirectSignalState != 0 && this.cachedDirectSignalStatesVer == prevVer) {
-+                    if (DIRECT_SIGNAL_PREDICATE.test(state)) {
-+                        this.cachedDirectSignalState = 2;
-+                        this.cachedDirectSignalStatesVer = newVer;
-+                    } else if (this.cachedDirectSignalState == 1) {
-+                        this.cachedDirectSignalStatesVer = newVer;
++                    if (!state.isAir()) {
++                        if (state.pillowMayEmitSignal()) ++this.signalBlockCount;
++                        if (state.pillowMayEmitDirectSignal()) ++this.directSignalBlockCount;
++                        if (state.hasLargeCollisionShape() || state.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON)) ++this.largeCollisionBlockCount;
++                        if (state.is(net.minecraft.world.level.block.Blocks.COMPARATOR)) ++this.comparatorBlockCount;
 +                    }
-+                }
-+                if (this.cachedLargeCollisionState != 0 && this.cachedLargeCollisionStatesVer == prevVer) {
-+                    if (LARGE_COLLISION_PREDICATE.test(state)) {
-+                        this.cachedLargeCollisionState = 2;
-+                        this.cachedLargeCollisionStatesVer = newVer;
-+                    } else if (this.cachedLargeCollisionState == 1) {
-+                        this.cachedLargeCollisionStatesVer = newVer;
++                    this.specialCountsStatesVer = newVer;
++                } else {
++                    this.specialCountsValid = false;
++                    if (this.cachedSignalState != 0 && this.cachedSignalStatesVer == prevVer) {
++                        if (SIGNAL_PREDICATE.test(state)) {
++                            this.cachedSignalState = 2;
++                            this.cachedSignalStatesVer = newVer;
++                        } else if (this.cachedSignalState == 1) {
++                            this.cachedSignalStatesVer = newVer;
++                        }
++                    }
++                    if (this.cachedDirectSignalState != 0 && this.cachedDirectSignalStatesVer == prevVer) {
++                        if (DIRECT_SIGNAL_PREDICATE.test(state)) {
++                            this.cachedDirectSignalState = 2;
++                            this.cachedDirectSignalStatesVer = newVer;
++                        } else if (this.cachedDirectSignalState == 1) {
++                            this.cachedDirectSignalStatesVer = newVer;
++                        }
++                    }
++                    if (this.cachedLargeCollisionState != 0 && this.cachedLargeCollisionStatesVer == prevVer) {
++                        if (LARGE_COLLISION_PREDICATE.test(state)) {
++                            this.cachedLargeCollisionState = 2;
++                            this.cachedLargeCollisionStatesVer = newVer;
++                        } else if (this.cachedLargeCollisionState == 1) {
++                            this.cachedLargeCollisionStatesVer = newVer;
++                        }
++                    }
++                    if (this.cachedComparatorState != 0 && this.cachedComparatorStatesVer == prevVer) {
++                        if (COMPARATOR_PREDICATE.test(state)) {
++                            this.cachedComparatorState = 2;
++                            this.cachedComparatorStatesVer = newVer;
++                        } else if (this.cachedComparatorState == 1) {
++                            this.cachedComparatorStatesVer = newVer;
++                        }
 +                    }
 +                }
 +            }
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +532,126 @@ public class LevelChunkSection {
+@@ -103,6 +614,146 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -515,6 +600,23 @@ index 6971ac60d..50a36cedc 100644
 +                this.tickingFluidCount = 0;
 +            }
 +        }
++        if (this.flatIds == null && this.states.getClass() == PalettedContainer.class) {
++            if (state.isAir()) {
++                this.signalBlockCount = 0;
++                this.directSignalBlockCount = 0;
++                this.largeCollisionBlockCount = 0;
++                this.comparatorBlockCount = 0;
++            } else {
++                this.signalBlockCount = state.pillowMayEmitSignal() ? (short) 4096 : 0;
++                this.directSignalBlockCount = state.pillowMayEmitDirectSignal() ? (short) 4096 : 0;
++                this.largeCollisionBlockCount = (state.hasLargeCollisionShape() || state.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON)) ? (short) 4096 : 0;
++                this.comparatorBlockCount = state.is(net.minecraft.world.level.block.Blocks.COMPARATOR) ? (short) 4096 : 0;
++            }
++            this.specialCountsStatesVer = this.states.pillowModVersion;
++            this.specialCountsValid = true;
++        } else {
++            this.specialCountsValid = false;
++        }
 +    }
 +
 +    // PillowMC: zero-dispatch direct 4-bit raw array writer for NoiseBasedChunkGenerator.doFill on initially-empty sections
@@ -528,6 +630,7 @@ index 6971ac60d..50a36cedc 100644
 +
 +    public void finishFastAirFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid) {
 +        this.cachedPathHazardState = 0;
++        this.specialCountsValid = false;
 +        this.nonEmptyBlockCount = (short) nonEmpty;
 +        this.fluidCount = (short) fluid;
 +        this.tickingBlockCount = (short) tickingBlock;
@@ -540,6 +643,7 @@ index 6971ac60d..50a36cedc 100644
 +            this.cachedEmissiveOffsets = null;
 +        }
 +        this.cachedPathHazardState = 0;
++        this.specialCountsValid = false;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -566,6 +670,7 @@ index 6971ac60d..50a36cedc 100644
 +            this.cachedEmissiveOffsets = null;
 +        }
 +        this.cachedPathHazardState = 0;
++        this.specialCountsValid = false;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -604,7 +709,7 @@ index 6971ac60d..50a36cedc 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,6 +673,10 @@ public class LevelChunkSection {
+@@ -124,12 +775,20 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
@@ -615,7 +720,55 @@ index 6971ac60d..50a36cedc 100644
          class InnerBlockCounter implements PalettedContainer.CountConsumer<BlockState> {
  
              public int nonEmptyBlockCount;
-@@ -166,6 +719,9 @@ public class LevelChunkSection {
+             public int fluidCount;
+             public int tickingBlockCount;
+             public int tickingFluidCount;
++            public int signalBlockCount;
++            public int directSignalBlockCount;
++            public int largeCollisionBlockCount;
++            public int comparatorBlockCount;
+ 
+             InnerBlockCounter() {
+                 Objects.requireNonNull(LevelChunkSection.this);
+@@ -142,6 +801,18 @@ public class LevelChunkSection {
+                     if (state.isRandomlyTicking()) {
+                         this.tickingBlockCount += count;
+                     }
++                    if (state.pillowMayEmitSignal()) {
++                        this.signalBlockCount += count;
++                    }
++                    if (state.pillowMayEmitDirectSignal()) {
++                        this.directSignalBlockCount += count;
++                    }
++                    if (state.hasLargeCollisionShape() || state.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON)) {
++                        this.largeCollisionBlockCount += count;
++                    }
++                    if (state.is(net.minecraft.world.level.block.Blocks.COMPARATOR)) {
++                        this.comparatorBlockCount += count;
++                    }
+ 
+                     FluidState fluidstate = state.getFluidState();
+ 
+@@ -158,14 +829,28 @@ public class LevelChunkSection {
+ 
+         InnerBlockCounter innerblockcounter = new InnerBlockCounter();
+ 
++        long statesVer = this.states.pillowModVersion;
+         this.states.count(innerblockcounter);
+         this.nonEmptyBlockCount = (short) innerblockcounter.nonEmptyBlockCount;
+         this.fluidCount = (short) innerblockcounter.fluidCount;
+         this.tickingBlockCount = (short) innerblockcounter.tickingBlockCount;
+         this.tickingFluidCount = (short) innerblockcounter.tickingFluidCount;
++        this.signalBlockCount = (short) innerblockcounter.signalBlockCount;
++        this.directSignalBlockCount = (short) innerblockcounter.directSignalBlockCount;
++        this.largeCollisionBlockCount = (short) innerblockcounter.largeCollisionBlockCount;
++        this.comparatorBlockCount = (short) innerblockcounter.comparatorBlockCount;
++        if (this.states.getClass() == PalettedContainer.class && this.states.pillowModVersion == statesVer) {
++            this.specialCountsStatesVer = statesVer;
++            this.specialCountsValid = true;
++        } else {
++            this.specialCountsValid = false;
++        }
      }
  
      public PalettedContainer<BlockState> getStates() {
@@ -625,7 +778,7 @@ index 6971ac60d..50a36cedc 100644
          return this.states;
      }
  
-@@ -174,6 +730,15 @@ public class LevelChunkSection {
+@@ -174,6 +859,16 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
@@ -633,6 +786,7 @@ index 6971ac60d..50a36cedc 100644
 +            this.cachedEmissiveOffsets = null;
 +        }
 +        this.cachedPathHazardState = 0;
++        this.specialCountsValid = false;
 +        if (this.flatIds != null) {
 +            this.flatIds = null;
 +            this.flatPalette = null;
@@ -641,7 +795,7 @@ index 6971ac60d..50a36cedc 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -191,6 +756,9 @@ public class LevelChunkSection {
+@@ -191,6 +886,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -651,7 +805,7 @@ index 6971ac60d..50a36cedc 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -198,10 +766,28 @@ public class LevelChunkSection {
+@@ -198,10 +896,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {
@@ -680,7 +834,7 @@ index 6971ac60d..50a36cedc 100644
          return this.states.maybeHas(predicate);
      }
  
-@@ -217,7 +803,6 @@ public class LevelChunkSection {
+@@ -217,7 +933,6 @@ public class LevelChunkSection {
  
      public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
          PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();

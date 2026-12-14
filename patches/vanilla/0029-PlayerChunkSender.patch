@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/network/PlayerChunkSender.java b/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
-index 1846a74..da82804 100644
+index 1846a74..f056d11 100644
 --- a/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
 +++ b/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
 @@ -1,15 +1,11 @@
@@ -19,16 +19,19 @@ index 1846a74..da82804 100644
  import net.minecraft.SharedConstants;
  import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
  import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
-@@ -31,6 +27,8 @@ public class PlayerChunkSender {
+@@ -31,6 +27,11 @@ public class PlayerChunkSender {
      private static final float START_CHUNKS_PER_TICK = 9.0F;
      private static final int MAX_UNACKNOWLEDGED_BATCHES = 10;
      private final LongSet pendingChunks = new LongOpenHashSet();
-+    // PillowMC: 64-bit 2-bit Bloom filter over pendingChunks (0L = empty, -1L = >12 pending, else exact 2-bit mask)
-+    private long pendingMask;
++    // PillowMC: 512-bit (8x64-bit, 1 cache line) 2-bit Bloom filter over pendingChunks (valid up to 96 pending chunks)
++    private static final int PENDING_BLOOM_MAX = 96;
++    private long @org.jspecify.annotations.Nullable [] pendingBloom;
++    private int pendingCount;
++    private boolean pendingBloomValid;
      private final boolean memoryConnection;
      private float desiredChunksPerTick = 9.0F;
      private float batchQuota;
-@@ -42,11 +40,42 @@ public class PlayerChunkSender {
+@@ -42,11 +43,67 @@ public class PlayerChunkSender {
      }
  
      public void markChunkPendingToSend(LevelChunk chunk) {
@@ -36,44 +39,69 @@ index 1846a74..da82804 100644
 +        this.markChunkPendingToSend(chunk.getPos());
 +    }
 +
-+    private static long pendingBit(long pos) {
++    private static void addPendingBloom(long[] bloom, long pos) {
 +        long h = pos * 0x9E3779B97F4A7C15L;
-+        return (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63L));
++        bloom[(int) (h >>> 61)] |= 1L << (int) ((h >>> 55) & 63L);
++        bloom[(int) ((h >>> 52) & 7L)] |= 1L << (int) ((h >>> 46) & 63L);
 +    }
 +
-+    private void rebuildPendingMask() {
++    private void rebuildPendingBloom() {
 +        int sz = this.pendingChunks.size();
++        this.pendingCount = sz;
 +        if (sz == 0) {
-+            this.pendingMask = 0L;
-+        } else if (sz > 12) {
-+            this.pendingMask = -1L;
-+        } else {
-+            long mask = 0L;
-+            var it = this.pendingChunks.iterator();
-+            while (it.hasNext()) {
-+                mask |= pendingBit(it.nextLong());
-+            }
-+            this.pendingMask = mask;
++            this.pendingBloomValid = false;
++            return;
 +        }
++        if (sz > PENDING_BLOOM_MAX) {
++            this.pendingBloomValid = false;
++            return;
++        }
++        long[] bloom = this.pendingBloom;
++        if (bloom == null) {
++            bloom = new long[8];
++            this.pendingBloom = bloom;
++        } else {
++            Arrays.fill(bloom, 0L);
++        }
++        var it = this.pendingChunks.iterator();
++        while (it.hasNext()) {
++            addPendingBloom(bloom, it.nextLong());
++        }
++        this.pendingBloomValid = true;
 +    }
 +
 +    public void markChunkPendingToSend(ChunkPos pos) {
 +        long packed = pos.pack();
 +        if (this.pendingChunks.add(packed)) {
 +            int sz = this.pendingChunks.size();
-+            this.pendingMask = sz <= 12 ? (this.pendingMask | pendingBit(packed)) : -1L;
++            this.pendingCount = sz;
++            if (sz > PENDING_BLOOM_MAX) {
++                this.pendingBloomValid = false;
++            } else if (this.pendingBloomValid) {
++                addPendingBloom(this.pendingBloom, packed);
++            } else if (sz == 1) {
++                long[] bloom = this.pendingBloom;
++                if (bloom == null) {
++                    bloom = new long[8];
++                    this.pendingBloom = bloom;
++                } else {
++                    Arrays.fill(bloom, 0L);
++                }
++                addPendingBloom(bloom, packed);
++                this.pendingBloomValid = true;
++            }
 +        }
      }
  
      public void dropChunk(ServerPlayer player, ChunkPos pos) {
 -        if (!this.pendingChunks.remove(pos.pack()) && player.isAlive()) {
 +        if (this.pendingChunks.remove(pos.pack())) {
-+            this.rebuildPendingMask();
++            this.rebuildPendingBloom();
 +        } else if (player.isAlive()) {
              player.connection.send(new ClientboundForgetLevelChunkPacket(pos));
          }
  
-@@ -75,6 +104,11 @@ public class PlayerChunkSender {
+@@ -75,6 +132,11 @@ public class PlayerChunkSender {
  
                          servergamepacketlistenerimpl.send(new ClientboundChunkBatchFinishedPacket(list.size()));
                          this.batchQuota -= (float) list.size();
@@ -85,7 +113,7 @@ index 1846a74..da82804 100644
                      }
                  }
              }
-@@ -93,31 +127,41 @@ public class PlayerChunkSender {
+@@ -93,31 +155,41 @@ public class PlayerChunkSender {
      }
  
      private List<LevelChunk> collectChunksToSend(ChunkMap chunkMap, ChunkPos playerPos) {
@@ -143,24 +171,24 @@ index 1846a74..da82804 100644
 -
 -        return list;
 +        if (count > 0) {
-+            this.rebuildPendingMask();
++            this.rebuildPendingBloom();
 +        }
 +        return Arrays.asList(best).subList(0, count);
      }
  
      public void onChunkBatchReceivedByClient(float desiredChunksPerTick) {
-@@ -135,6 +179,22 @@ public class PlayerChunkSender {
+@@ -135,6 +207,22 @@ public class PlayerChunkSender {
      }
  
      public boolean isPending(long pos) {
-+        long mask = this.pendingMask;
-+        if (mask == 0L) {
++        if (this.pendingCount == 0) {
 +            return false;
 +        }
-+        if (mask != -1L) {
++        if (this.pendingBloomValid) {
++            long[] bloom = this.pendingBloom;
 +            long h = pos * 0x9E3779B97F4A7C15L;
-+            long bit = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63L));
-+            if ((mask & bit) != bit) {
++            if ((bloom[(int) (h >>> 61)] & (1L << (int) ((h >>> 55) & 63L))) == 0L
++                    || (bloom[(int) ((h >>> 52) & 7L)] & (1L << (int) ((h >>> 46) & 63L))) == 0L) {
 +                return false;
 +            }
 +        }
@@ -169,6 +197,6 @@ index 1846a74..da82804 100644
 +
 +    // PillowMC: O(1) fast check to skip chunk-pending set probes when view is fully delivered
 +    public boolean hasNoPendingChunks() {
-+        return this.pendingMask == 0L;
++        return this.pendingCount == 0;
 +    }
  }

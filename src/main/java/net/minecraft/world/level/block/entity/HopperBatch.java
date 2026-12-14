@@ -75,13 +75,20 @@ public final class HopperBatch {
         private int barrelIndex = -1;
 
         Slots(int size) {
-            super(Arrays.asList(new ItemStack[size]), ItemStack.EMPTY);
+            super(new ItemStack[size], ItemStack.EMPTY);
             clear();
         }
 
         void loaded(ValueInput input) {
             owned = input.getClass() == TagValueInput.class
                     && peek() != ItemStack.EMPTY;
+        }
+
+        @Override
+        public void clear() {
+            if (batch != null) batch.release();
+            owned = false;
+            super.clear();
         }
 
         @Override

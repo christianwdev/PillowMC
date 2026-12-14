@@ -294,9 +294,63 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         pig.remove();
         pig2.remove();
 
-        // 7. SimulationChunkTracker level consistency
+        // 7. SimulationChunkTracker level consistency + Wave H section special counts & PlayerChunkSender bloom parity
         ChunkPos cp = new ChunkPos(7, 1);
         out.append("SIM=").append(level.getChunkSource().chunkMap.getDistanceManager().inBlockTickingRange(cp.pack())).append('\n');
+
+        // 8. Wave H: section special block counts (signal, direct signal, large collision, comparator) across add/remove/noop
+        Block rb = world.getBlockAt(160, 120, 40);
+        Block adj = world.getBlockAt(161, 120, 40);
+        Block cmp = world.getBlockAt(162, 120, 40);
+        rb.setType(Material.AIR, false);
+        adj.setType(Material.AIR, false);
+        cmp.setType(Material.AIR, false);
+        boolean s0 = level.hasNeighborSignal(new BlockPos(161, 120, 40));
+        rb.setType(Material.REDSTONE_BLOCK, false);
+        rb.setType(Material.REDSTONE_BLOCK, false); // no-op write
+        boolean s1 = level.hasNeighborSignal(new BlockPos(161, 120, 40));
+        rb.setType(Material.AIR, false);
+        boolean s2 = level.hasNeighborSignal(new BlockPos(161, 120, 40));
+        // Comparator update parity
+        adj.setType(Material.BARREL, false);
+        cmp.setType(Material.COMPARATOR, false);
+        ((org.bukkit.block.Barrel) adj.getState()).getInventory().setItem(0, new ItemStack(Material.STONE, 64));
+        level.updateNeighbourForOutputSignal(new BlockPos(161, 120, 40), Blocks.BARREL);
+        // Large collision shape (fence) toggle parity
+        Block fence = world.getBlockAt(160, 120, 44);
+        fence.setType(Material.OAK_FENCE, false);
+        boolean fc1 = level.noCollision(new net.minecraft.world.phys.AABB(160.2, 121.1, 44.2, 160.8, 121.4, 44.8));
+        fence.setType(Material.AIR, false);
+        boolean fc2 = level.noCollision(new net.minecraft.world.phys.AABB(160.2, 121.1, 44.2, 160.8, 121.4, 44.8));
+        adj.setType(Material.AIR, false);
+        cmp.setType(Material.AIR, false);
+        out.append("SECCOUNT=").append(s0).append(',').append(s1).append(',').append(s2).append(',').append(fc1).append(',').append(fc2).append('\n');
+
+        // 9. Wave H: PlayerChunkSender 512-bit bloom filter across >96 threshold (plus stock LevelChunk overload)
+        net.minecraft.server.network.PlayerChunkSender pcs = new net.minecraft.server.network.PlayerChunkSender(false);
+        net.minecraft.world.level.chunk.LevelChunk c0 = level.getChunk(0, 0);
+        pcs.markChunkPendingToSend(c0);
+        check(pcs.isPending(c0.getPos().pack()), "PlayerChunkSender LevelChunk pending");
+        check(!pcs.isPending(ChunkPos.pack(999, 999)), "PlayerChunkSender non-pending");
+        try {
+            java.lang.reflect.Method markPos = net.minecraft.server.network.PlayerChunkSender.class
+                    .getMethod("markChunkPendingToSend", ChunkPos.class);
+            net.minecraft.server.network.PlayerChunkSender pcs2 = new net.minecraft.server.network.PlayerChunkSender(false);
+            for (int i = 0; i < 120; i++) {
+                markPos.invoke(pcs2, new ChunkPos(i - 60, i * 3 - 100));
+            }
+            int pendingHits = 0, pendingMisses = 0;
+            for (int i = 0; i < 120; i++) {
+                if (pcs2.isPending(ChunkPos.pack(i - 60, i * 3 - 100))) pendingHits++;
+                if (pcs2.isPending(ChunkPos.pack(i + 500, i - 500))) pendingMisses++;
+            }
+            check(pendingHits == 120 && pendingMisses == 0, "PlayerChunkSender bloom mismatch: " + pendingHits + "/" + pendingMisses);
+        } catch (NoSuchMethodException ignored) {
+            // Stock Spigot only exposes markChunkPendingToSend(LevelChunk)
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+        out.append("PCS=").append(pcs.isPending(c0.getPos().pack())).append('\n');
 
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');

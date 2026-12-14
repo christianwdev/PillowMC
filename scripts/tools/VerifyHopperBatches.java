@@ -288,6 +288,25 @@ public final class VerifyHopperBatches extends JavaPlugin implements Listener {
         check(old.getCount() == 61, "old reference detached");
         field(4, 8);
 
+        // Clearing a destination barrel or source hopper with a live deferred batch must release it
+        loadField(64, -1);
+        tick(17);
+        shared(3);
+        barrels[50].clearContent();
+        check(barrels[50].getItem(0).isEmpty(), "cleared barrel is empty");
+        tick(8);
+        check(barrels[50].getItem(0).getCount() == 1, "cleared barrel only receives post-clear transfer");
+        check(hoppers[50].getItem(0).getCount() == 60, "source reflects pre-clear + post-clear transfers");
+
+        loadField(64, -1);
+        tick(17);
+        shared(3);
+        hoppers[50].clearContent();
+        check(hoppers[50].getItem(0).isEmpty(), "cleared hopper is empty");
+        tick(8);
+        check(hoppers[50].getItem(0).isEmpty(), "cleared hopper stays empty");
+        check(barrels[50].getItem(0).getCount() == 3, "barrel keeps only pre-clear transfers");
+
         loadField(64, -1);
         tick(10);
         shared(2);
