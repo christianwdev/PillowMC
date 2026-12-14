@@ -1,8 +1,16 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
-index 8ce68741b..0e24f0b9d 100644
+index 8ce68741b..403aba994 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
-@@ -71,21 +71,27 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -61,6 +61,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public static final int NO_FILLED_SECTION = -1;
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final LongSet EMPTY_REFERENCE_SET = new LongOpenHashSet();
++    private static final ShortList[] EMPTY_POST_PROCESSING = new ShortList[0];
+     protected final @Nullable ShortList[] postProcessing;
+     private volatile boolean unsaved;
+     private volatile boolean isLightCorrect;
+@@ -71,29 +72,52 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
      private @Nullable BiomeGenerationSettings carverBiomeSettings;
      protected final UpgradeData upgradeData;
      protected final @Nullable BlendingData blendingData;
@@ -14,8 +22,8 @@ index 8ce68741b..0e24f0b9d 100644
 -    protected final Map<BlockPos, CompoundTag> pendingBlockEntities = Maps.newHashMap();
 -    public final Map<BlockPos, BlockEntity> blockEntities = new Object2ObjectOpenHashMap();
 +    private boolean precomputedSkyLightSources;
-+    private final Map<Structure, StructureStart> structureStarts;
-+    private final Map<Structure, LongSet> structureReferences;
++    private @Nullable Map<Structure, StructureStart> structureStarts;
++    private @Nullable Map<Structure, LongSet> structureReferences;
 +    protected final Map<BlockPos, CompoundTag> pendingBlockEntities;
 +    public final Map<BlockPos, BlockEntity> blockEntities;
      protected final LevelHeightAccessor levelHeightAccessor;
@@ -36,22 +44,23 @@ index 8ce68741b..0e24f0b9d 100644
          this.chunkPos = chunkPos;
          this.upgradeData = upgradeData;
          this.levelHeightAccessor = levelHeightAccessor;
-@@ -93,7 +99,24 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         this.sections = new LevelChunkSection[levelHeightAccessor.getSectionsCount()];
          this.inhabitedTime = inhabitedTime;
-         this.postProcessing = new ShortList[levelHeightAccessor.getSectionsCount()];
+-        this.postProcessing = new ShortList[levelHeightAccessor.getSectionsCount()];
++        this.postProcessing = isImposter ? EMPTY_POST_PROCESSING : new ShortList[levelHeightAccessor.getSectionsCount()];
          this.blendingData = blendingData;
 -        this.skyLightSources = new ChunkSkyLightSources(levelHeightAccessor);
 +        if (isImposter) {
 +            // PillowMC: ImposterProtoChunk delegates maps, skylight and PDC to its wrapped LevelChunk.
 +            this.heightmaps = Collections.emptyMap();
-+            this.structureStarts = Collections.emptyMap();
-+            this.structureReferences = Collections.emptyMap();
++            this.structureStarts = null;
++            this.structureReferences = null;
 +            this.pendingBlockEntities = Collections.emptyMap();
 +            this.blockEntities = Collections.emptyMap();
 +        } else {
 +            this.heightmaps = Maps.newEnumMap(Heightmap.Types.class);
-+            this.structureStarts = Maps.newHashMap();
-+            this.structureReferences = Maps.newHashMap();
++            this.structureStarts = null;
++            this.structureReferences = null;
 +            this.pendingBlockEntities = Maps.newHashMap();
 +            this.blockEntities = new BlockEntityPosMap();
 +            if (!fromProtoChunk) {
@@ -62,7 +71,7 @@ index 8ce68741b..0e24f0b9d 100644
          if (sections != null) {
              if (this.sections.length == sections.length) {
                  System.arraycopy(sections, 0, this.sections, 0, this.sections.length);
-@@ -102,7 +125,37 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -102,7 +126,37 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
              }
          }
  
@@ -101,7 +110,7 @@ index 8ce68741b..0e24f0b9d 100644
      }
  
      private static void replaceMissingSections(PalettedContainerFactory containerFactory, LevelChunkSection[] sections) {
-@@ -118,6 +171,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -118,6 +172,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
          return GameEventListenerRegistry.NOOP;
      }
  
@@ -117,18 +126,97 @@ index 8ce68741b..0e24f0b9d 100644
      public @Nullable BlockState setBlockState(BlockPos pos, BlockState state) {
          return this.setBlockState(pos, state, 3);
      }
-@@ -213,6 +275,10 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -204,47 +267,83 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     @Override
+     public @Nullable StructureStart getStartForStructure(Structure structure) {
+-        return (StructureStart) this.structureStarts.get(structure);
++        return this.structureStarts == null ? null : this.structureStarts.get(structure);
+     }
+ 
+     @Override
+     public void setStartForStructure(Structure structure, StructureStart structureStart) {
++        if (this.structureStarts == null) {
++            this.structureStarts = Maps.newHashMap();
++        }
+         this.structureStarts.put(structure, structureStart);
          this.markUnsaved();
      }
  
 +    public boolean hasStructureStarts() {
-+        return !this.structureStarts.isEmpty();
++        return this.structureStarts != null && !this.structureStarts.isEmpty();
++    }
++
++    public Map<Structure, StructureStart> getAllStartsReadOnly() {
++        return this.structureStarts == null ? Collections.emptyMap() : Collections.unmodifiableMap(this.structureStarts);
 +    }
 +
      public Map<Structure, StructureStart> getAllStarts() {
++        if (this.structureStarts == null) {
++            this.structureStarts = Maps.newHashMap();
++        }
          return Collections.unmodifiableMap(this.structureStarts);
      }
-@@ -271,7 +337,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     public void setAllStarts(Map<Structure, StructureStart> starts) {
+-        this.structureStarts.clear();
+-        this.structureStarts.putAll(starts);
++        if (this.structureStarts != null) {
++            this.structureStarts.clear();
++            this.structureStarts.putAll(starts);
++        } else if (!starts.isEmpty()) {
++            this.structureStarts = new java.util.HashMap<>(starts);
++        }
+         this.markUnsaved();
+     }
+ 
+     @Override
+     public LongSet getReferencesForStructure(Structure structure) {
+-        return (LongSet) this.structureReferences.getOrDefault(structure, ChunkAccess.EMPTY_REFERENCE_SET);
++        return this.structureReferences == null ? ChunkAccess.EMPTY_REFERENCE_SET : this.structureReferences.getOrDefault(structure, ChunkAccess.EMPTY_REFERENCE_SET);
+     }
+ 
+     @Override
+     public void addReferenceForStructure(Structure structure, long reference) {
++        if (this.structureReferences == null) {
++            this.structureReferences = Maps.newHashMap();
++        }
+         ((LongSet) this.structureReferences.computeIfAbsent(structure, (structure1) -> {
+             return new LongOpenHashSet();
+         })).add(reference);
+         this.markUnsaved();
+     }
+ 
++    public boolean hasStructureReferences() {
++        return this.structureReferences != null && !this.structureReferences.isEmpty();
++    }
++
++    public Map<Structure, LongSet> getAllReferencesReadOnly() {
++        return this.structureReferences == null ? Collections.emptyMap() : Collections.unmodifiableMap(this.structureReferences);
++    }
++
+     @Override
+     public Map<Structure, LongSet> getAllReferences() {
++        if (this.structureReferences == null) {
++            this.structureReferences = Maps.newHashMap();
++        }
+         return Collections.unmodifiableMap(this.structureReferences);
+     }
+ 
+     @Override
+     public void setAllReferences(Map<Structure, LongSet> data) {
+-        this.structureReferences.clear();
+-        this.structureReferences.putAll(data);
++        if (this.structureReferences != null) {
++            this.structureReferences.clear();
++            this.structureReferences.putAll(data);
++        } else if (!data.isEmpty()) {
++            this.structureReferences = new java.util.HashMap<>(data);
++        }
+         this.markUnsaved();
+     }
+ 
+@@ -271,7 +370,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
      }
  
      public boolean tryMarkSaved() {
@@ -137,7 +225,7 @@ index 8ce68741b..0e24f0b9d 100644
              this.unsaved = false;
              this.persistentDataContainer.dirty(false); // CraftBukkit - SPIGOT-6814: chunk was saved, pdc is no longer dirty
              return true;
-@@ -330,9 +396,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -330,9 +429,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
  
      @Override
      public final void findBlockLightSources(BiConsumer<BlockPos, BlockState> consumer) {
@@ -148,7 +236,7 @@ index 8ce68741b..0e24f0b9d 100644
      }
  
      public void findBlocks(Predicate<BlockState> predicate, BiConsumer<BlockPos, BlockState> consumer) {
-@@ -345,7 +409,21 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -345,7 +442,21 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
          for (int j = this.getMinSectionY(); j <= this.getMaxSectionY(); ++j) {
              LevelChunkSection levelchunksection = this.getSection(this.getSectionIndexFromSectionY(j));
  
@@ -171,7 +259,7 @@ index 8ce68741b..0e24f0b9d 100644
                  BlockPos blockpos = SectionPos.of(this.chunkPos, j).origin();
  
                  BlockScanUtils.findBlocksInSection(levelchunksection, blockpos, 0, 0, 0, 15, 15, 15, predicate, blockstateconsumer);
-@@ -359,7 +437,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -359,7 +470,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
      public abstract TickContainerAccess<Fluid> getFluidTicks();
  
      public void collectBiomesInPalette(Set<Holder<Biome>> output) {
@@ -181,7 +269,7 @@ index 8ce68741b..0e24f0b9d 100644
              PalettedContainerRO<Holder<Biome>> palettedcontainerro = levelchunksection.getBiomes(); // CraftBukkit - decompile error
  
              Objects.requireNonNull(output);
-@@ -446,7 +525,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -446,7 +558,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
              int j1 = Mth.clamp(quartY, l, i1);
              int k1 = this.getSectionIndex(QuartPos.toBlock(j1));
  
@@ -190,7 +278,7 @@ index 8ce68741b..0e24f0b9d 100644
          } catch (Throwable throwable) {
              CrashReport crashreport = CrashReport.forThrowable(throwable, "Getting biome");
              CrashReportCategory crashreportcategory = crashreport.addCategory("Biome being got");
-@@ -466,7 +545,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -466,7 +578,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
              int j1 = Mth.clamp(j, l, i1);
              int k1 = this.getSectionIndex(QuartPos.toBlock(j1));
  
@@ -199,7 +287,7 @@ index 8ce68741b..0e24f0b9d 100644
          } catch (Throwable throwable) {
              CrashReport crashreport = CrashReport.forThrowable(throwable, "Setting biome");
              CrashReportCategory crashreportcategory = crashreport.addCategory("Biome being set");
-@@ -506,7 +585,16 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -506,7 +618,16 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
          return this;
      }
  
@@ -216,7 +304,7 @@ index 8ce68741b..0e24f0b9d 100644
          this.skyLightSources.fillFrom(this);
      }
  
-@@ -534,4 +622,129 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -534,4 +655,129 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
              return "chunk@" + String.valueOf(this.pos);
          }
      }

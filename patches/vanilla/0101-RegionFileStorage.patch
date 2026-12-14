@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index afd0252..0e3050e 100644
+index afd0252..b87a461 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -1,8 +1,8 @@
@@ -26,7 +26,7 @@ index afd0252..0e3050e 100644
  import net.minecraft.SharedConstants;
  import net.minecraft.nbt.CompoundTag;
  import net.minecraft.nbt.NbtAccounter;
-@@ -19,6 +24,7 @@ import net.minecraft.nbt.NbtIo;
+@@ -19,17 +24,26 @@ import net.minecraft.nbt.NbtIo;
  import net.minecraft.nbt.StreamTagVisitor;
  import net.minecraft.util.ExceptionCollector;
  import net.minecraft.util.FileUtil;
@@ -34,14 +34,19 @@ index afd0252..0e3050e 100644
  import net.minecraft.world.level.ChunkPos;
  import org.jspecify.annotations.Nullable;
  
-@@ -27,9 +33,14 @@ public final class RegionFileStorage implements AutoCloseable {
+ public final class RegionFileStorage implements AutoCloseable {
+ 
      public static final String ANVIL_EXTENSION = ".mca";
-     private static final int MAX_CACHE_SIZE = 256;
+-    private static final int MAX_CACHE_SIZE = 256;
++    private static final int MAX_CACHE_SIZE = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L ? 64 : 256;
      public final Long2ObjectLinkedOpenHashMap<Optional<RegionFile>> regionCache = new Long2ObjectLinkedOpenHashMap();
 +    private final ReentrantReadWriteLock cacheLock = new ReentrantReadWriteLock();
 +    private final Condition compactingDone = this.cacheLock.writeLock().newCondition();
 +    private final LongOpenHashSet compactingKeys = new LongOpenHashSet();
 +    private volatile boolean anyCompacting;
++    private final java.util.concurrent.ConcurrentLinkedQueue<Long> autoCompactQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
++    private volatile @Nullable Runnable autoCompactNotifier;
++    private volatile boolean atomicMoveUnsupported;
      private final RegionStorageInfo info;
      private final Path folder;
      private final boolean sync;
@@ -49,7 +54,7 @@ index afd0252..0e3050e 100644
  
      public RegionFileStorage(RegionStorageInfo info, Path folder, boolean sync) {
          this.folder = folder;
-@@ -46,122 +57,404 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -46,122 +60,441 @@ public final class RegionFileStorage implements AutoCloseable {
  
      private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
          long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
@@ -63,7 +68,7 @@ index afd0252..0e3050e 100644
 +        try {
 +            if (this.closed) {
 +                throw new IOException("RegionFileStorage closed");
-             }
++            }
 +            if (!this.anyCompacting || !this.compactingKeys.contains(i)) {
 +                Optional<RegionFile> cached = this.regionCache.get(i);
 +                if (cached != null) {
@@ -79,6 +84,7 @@ index afd0252..0e3050e 100644
 +            this.cacheLock.readLock().unlock();
 +        }
 +
++        boolean queuedAutoCompact = false;
 +        this.cacheLock.writeLock().lock();
 +        try {
 +            while (!this.closed && this.compactingKeys.contains(i)) {
@@ -88,8 +94,7 @@ index afd0252..0e3050e 100644
 +                throw new IOException("RegionFileStorage closed");
 +            }
 +            Optional<RegionFile> optional = this.regionCache.getAndMoveToFirst(i);
- 
--            if (!create) {
++
 +            if (optional != null) {
 +                if (optional.isPresent()) {
 +                    return optional.get();
@@ -98,22 +103,29 @@ index afd0252..0e3050e 100644
 +                if (!create) {
 +                    return null;
 +                }
-+            }
-+
+             }
+ 
+-            if (!create) {
 +            Path path = this.regionPath(pos);
 +
 +            if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
-+                this.cache(i, Optional.empty());
++                queuedAutoCompact = this.cache(i, Optional.empty());
                  return null;
 +            } else {
 +                FileUtil.createDirectoriesSafe(this.folder);
 +                RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
 +
-+                this.cache(i, Optional.of(regionfile));
++                queuedAutoCompact = this.cache(i, Optional.of(regionfile));
 +                return regionfile;
-             }
++            }
 +        } finally {
 +            this.cacheLock.writeLock().unlock();
++            if (queuedAutoCompact) {
++                Runnable notifier = this.autoCompactNotifier;
++                if (notifier != null) {
++                    notifier.run();
++                }
+             }
          }
 +    }
  
@@ -198,21 +210,50 @@ index afd0252..0e3050e 100644
      private RegionFile getOrCreateRegionFile(ChunkPos pos) throws IOException {
 -        return (RegionFile) Objects.requireNonNull(this.getRegionFile(pos, true));
 +        return Objects.requireNonNull(this.getRegionFile(pos, true));
++    }
++
++    void setAutoCompactNotifier(@Nullable Runnable notifier) {
++        this.autoCompactNotifier = notifier;
      }
  
-     private void cache(long key, Optional<RegionFile> entry) throws IOException {
+-    private void cache(long key, Optional<RegionFile> entry) throws IOException {
++    private boolean cache(long key, Optional<RegionFile> entry) throws IOException {
++        boolean queued = false;
          this.regionCache.putAndMoveToFirst(key, entry);
 -        if (this.regionCache.size() > 256) {
 -            Optional<RegionFile> optional1 = (Optional) this.regionCache.removeLast();
 +        if (this.regionCache.size() > MAX_CACHE_SIZE) {
++            long evictedKey = this.regionCache.lastLongKey();
 +            Optional<RegionFile> optional1 = this.regionCache.removeLast();
  
              if (optional1.isPresent()) {
 -                ((RegionFile) optional1.get()).close();
-+                optional1.get().close();
++                RegionFile evicted = optional1.get();
++                evicted.close();
++                if (org.spigotmc.PillowConfig.autoCompactSlackPercent() <= 0) {
++                    this.autoCompactQueue.clear();
++                } else if (!this.closed && !this.atomicMoveUnsupported
++                        && evicted.consumeNeedsAutoCompact()
++                        && this.autoCompactQueue.size() < 64 && !this.autoCompactQueue.contains(evictedKey)) {
++                    this.autoCompactQueue.offer(evictedKey);
++                    queued = true;
++                }
              }
          }
--
++        return queued;
++    }
++
++    @Nullable Long pollAutoCompactKey() {
++        if (this.closed || this.atomicMoveUnsupported || org.spigotmc.PillowConfig.autoCompactSlackPercent() <= 0) {
++            this.autoCompactQueue.clear();
++            return null;
++        }
++        return this.autoCompactQueue.poll();
++    }
+ 
++    void markAtomicMoveUnsupported() {
++        this.atomicMoveUnsupported = true;
++        this.autoCompactQueue.clear();
      }
  
      public @Nullable CompoundTag read(ChunkPos pos) throws IOException {
@@ -333,7 +374,7 @@ index afd0252..0e3050e 100644
 +        }
 +        if (positions.isEmpty() || positions.size() != payloads.size()) {
 +            return false;
-+        }
+         }
 +        ChunkPos first = positions.get(0);
 +        for (int attempt = 0; attempt < 4; ++attempt) {
 +            RegionFile regionfile = this.getOrCreateRegionFile(first);
@@ -344,7 +385,7 @@ index afd0252..0e3050e 100644
 +                    throw e;
 +                }
 +            }
-         }
++        }
 +        return false;
      }
  
@@ -354,6 +395,7 @@ index afd0252..0e3050e 100644
 +        this.cacheLock.writeLock().lock();
 +        try {
 +            this.closed = true;
++            this.autoCompactQueue.clear();
 +            while (!this.compactingKeys.isEmpty()) {
 +                this.compactingDone.awaitUninterruptibly();
 +            }
@@ -413,11 +455,11 @@ index afd0252..0e3050e 100644
 +                flushStripe(files, 0, workers, errors);
 +            } finally {
 +                CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).join();
-+            }
+             }
 +            ExceptionCollector<IOException> failures = new ExceptionCollector<>();
 +            for (IOException error : errors) {
 +                if (error != null) failures.add(error);
-             }
++            }
 +            failures.throwIfPresent();
 +        } finally {
 +            this.cacheLock.readLock().unlock();

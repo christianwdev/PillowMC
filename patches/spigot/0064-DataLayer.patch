@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-index af78b8849..502a9f62c 100644
+index af78b8849..82a97c8a4 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 @@ -1,4 +1,3 @@
@@ -7,7 +7,7 @@ index af78b8849..502a9f62c 100644
  package net.minecraft.world.level.chunk;
  
  import java.util.Arrays;
-@@ -12,8 +11,104 @@ public class DataLayer {
+@@ -12,8 +11,143 @@ public class DataLayer {
      public static final int LAYER_SIZE = 128;
      public static final int SIZE = 2048;
      private static final int NIBBLE_SIZE = 4;
@@ -86,6 +86,45 @@ index af78b8849..502a9f62c 100644
 +        return new DataLayer(Arrays.copyOf(scratch, SIZE));
 +    }
 +
++    /**
++     * PillowMC: re-compacts an expanded 2,048-byte DataLayer after parallel light merge or edits.
++     * Collapses all-15 (0xFF) to uniform DataLayer(15); preserves explicit-all-zero semantics for packet masks
++     * while applying row-indexing or prefix/suffix trimming whenever it saves >= 256 bytes.
++     */
++    public DataLayer compactIfExpanded() {
++        byte[] bytes = this.data;
++        if (bytes == null || bytes.length != SIZE) {
++            return this;
++        }
++        int lo = 1, hi = SIZE;
++        byte b0 = bytes[0];
++        while (lo < SIZE && bytes[lo] == b0) ++lo;
++        if (lo == SIZE && b0 == (byte) 0xFF) {
++            return new DataLayer(15);
++        }
++        while (hi > lo && bytes[hi - 1] == bytes[SIZE - 1]) --hi;
++        int trimmedSize = hi - lo <= SIZE - 256 ? hi - lo : SIZE;
++        int limit = (trimmedSize - ROWS - 256) / 8;
++        if (limit > 0) {
++            byte[] indexed = indexRows(bytes, limit);
++            if (indexed != null) {
++                DataLayer layer = new DataLayer(0);
++                layer.start = INDEXED;
++                layer.data = indexed;
++                return layer;
++            }
++        }
++        if (trimmedSize < SIZE) {
++            DataLayer layer = new DataLayer(0);
++            layer.start = (short) lo;
++            layer.prefix = b0;
++            layer.suffix = bytes[SIZE - 1];
++            layer.data = Arrays.copyOfRange(bytes, lo, hi);
++            return layer;
++        }
++        return this;
++    }
++
 +    private static byte @Nullable [] indexRows(byte[] bytes, int limit) {
 +        // First half maps a hash slot to a source row. The rest records each
 +        // row's ID and the first source row of each ID. No retained input arrays.
@@ -113,7 +152,7 @@ index af78b8849..502a9f62c 100644
  
      public DataLayer() {
          this(0);
-@@ -44,14 +139,19 @@ public class DataLayer {
+@@ -44,14 +178,19 @@ public class DataLayer {
      }
  
      private int get(int index) {
@@ -139,7 +178,7 @@ index af78b8849..502a9f62c 100644
      }
  
      private void set(int index, int val) {
-@@ -77,6 +177,126 @@ public class DataLayer {
+@@ -77,6 +216,126 @@ public class DataLayer {
          this.data = null;
      }
  
@@ -266,7 +305,7 @@ index af78b8849..502a9f62c 100644
      private static byte packFilled(int value) {
          byte b0 = (byte) value;
  
-@@ -87,19 +307,42 @@ public class DataLayer {
+@@ -87,19 +346,42 @@ public class DataLayer {
          return b0;
      }
  

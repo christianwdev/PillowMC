@@ -1944,8 +1944,14 @@ public final class ParallelChunkLighter {
             return buf;
         }
 
+        private static final boolean LOW_HEAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
+        private static final int MAX_FREE_BUFS = LOW_HEAP ? 16 : 64;
+
         void release(int lightSecCount) {
             this.resetBuffers(lightSecCount);
+            if (LOW_HEAP && this.queue.length > 65536) {
+                this.queue = new int[65536];
+            }
             Arrays.fill(this.chunks, null);
             Arrays.fill(this.sections, null);
             Arrays.fill(this.secSingle, null);
@@ -1959,11 +1965,13 @@ public final class ParallelChunkLighter {
                 byte[] buf = this.secBufs[slot];
                 this.secBufs[slot] = null;
                 if (buf != null) {
-                    Arrays.fill(buf, (byte) 0);
-                    if (this.freeCount == this.freeBufs.length) {
-                        this.freeBufs = Arrays.copyOf(this.freeBufs, this.freeBufs.length * 2);
+                    if (this.freeCount < MAX_FREE_BUFS) {
+                        Arrays.fill(buf, (byte) 0);
+                        if (this.freeCount == this.freeBufs.length) {
+                            this.freeBufs = Arrays.copyOf(this.freeBufs, Math.min(MAX_FREE_BUFS, this.freeBufs.length * 2));
+                        }
+                        this.freeBufs[this.freeCount++] = buf;
                     }
-                    this.freeBufs[this.freeCount++] = buf;
                 }
             }
             this.dirtyCount = 0;

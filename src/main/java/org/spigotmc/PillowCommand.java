@@ -283,12 +283,13 @@ public class PillowCommand extends Command {
                 vectorApi ? "on" : "off",
                 libdeflateStatus));
         sender.sendMessage(String.format(Locale.ROOT,
-                "%s  Config: fastDeflate=%s (pktLvl=%d, chunkLvl=%d, adaptive=%s, nativePkt=%s) | parallelLight=%s | serialFeat=%s | tickBatch=%s | autoTruncate=%s | pregenTiles=%d",
+                "%s  Config: fastDeflate=%s (pktLvl=%d, chunkLvl=%d, adaptive=%s, nativePkt=%s) | parallelLight=%s | serialFeat=%s | tickBatch=%s | autoTruncate=%s (compact=%d%%) | pregenTiles=%d",
                 ChatColor.GRAY,
                 FastDeflater.isEnabled(), PillowConfig.packetDeflateLevel(), PillowConfig.chunkDeflateLevel(),
                 PillowConfig.adaptiveChunkDeflate(), PillowConfig.nativePackets(),
                 PillowConfig.parallelLighting(), PillowConfig.serialFeatures(),
                 PillowConfig.tickPacketBatching(), PillowConfig.autoTruncateRegions(),
+                PillowConfig.autoCompactSlackPercent(),
                 PillowConfig.resolvePregenMaxInFlight()));
 
         PregenJob job = ACTIVE_JOB.get();
@@ -306,11 +307,12 @@ public class PillowCommand extends Command {
         String newLib = PillowConfig.libdeflatePath();
         boolean libChanged = !java.util.Objects.equals(prevLib, newLib);
         sender.sendMessage(String.format(Locale.ROOT,
-                "%s[PillowMC] Reloaded pillow.yml (fastDeflate=%s, pktLvl=%d, chunkLvl=%d, parallelLight=%s, tickBatch=%s, autoTruncate=%s, pregenTiles=%d).",
+                "%s[PillowMC] Reloaded pillow.yml (fastDeflate=%s, pktLvl=%d, chunkLvl=%d, parallelLight=%s, tickBatch=%s, autoTruncate=%s, autoCompact=%d%%, pregenTiles=%d).",
                 ChatColor.GREEN,
                 FastDeflater.isEnabled(), PillowConfig.packetDeflateLevel(), PillowConfig.chunkDeflateLevel(),
                 PillowConfig.parallelLighting(), PillowConfig.tickPacketBatching(),
-                PillowConfig.autoTruncateRegions(), PillowConfig.resolvePregenMaxInFlight()));
+                PillowConfig.autoTruncateRegions(), PillowConfig.autoCompactSlackPercent(),
+                PillowConfig.resolvePregenMaxInFlight()));
         if (libChanged) {
             sender.sendMessage(ChatColor.YELLOW + "[PillowMC] Note: settings.compression.libdeflate-path changes require a server restart.");
         }

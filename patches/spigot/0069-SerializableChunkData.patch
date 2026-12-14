@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
-index 1ec8e8d1f..85e9dff4b 100644
+index 1ec8e8d1f..3bb242394 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
 @@ -16,6 +16,8 @@ import java.util.Map;
@@ -255,7 +255,7 @@ index 1ec8e8d1f..85e9dff4b 100644
          } else {
              ProtoChunkTicks<Block> protochunkticks = ProtoChunkTicks.<Block>load(this.packedTicks.blocks());
              ProtoChunkTicks<Fluid> protochunkticks1 = ProtoChunkTicks.<Fluid>load(this.packedTicks.fluids());
-@@ -268,9 +345,19 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -268,9 +345,20 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              set.remove(map_entry.getKey());
          }
  
@@ -265,6 +265,7 @@ index 1ec8e8d1f..85e9dff4b 100644
 +        if (!set.isEmpty()) {
 +            Heightmap.primeHeightmaps(chunkaccess, set);
 +        }
++        Heightmap.deduplicate(chunkaccess.heightmaps);
 +        if (!this.structureData.isEmpty()) {
 +            CompoundTag startsTag = this.structureData.getCompoundOrEmpty("starts");
 +            if (!startsTag.isEmpty()) {
@@ -278,7 +279,7 @@ index 1ec8e8d1f..85e9dff4b 100644
  
          for (int j = 0; j < this.postProcessingSections.length; ++j) {
              ShortList shortlist = this.postProcessingSections[j];
-@@ -306,15 +393,24 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -306,15 +394,24 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              throw new IllegalArgumentException("Chunk can't be serialized: " + String.valueOf(chunk));
          } else {
              ChunkPos chunkpos = chunk.getPos();
@@ -307,7 +308,7 @@ index 1ec8e8d1f..85e9dff4b 100644
                  DataLayer datalayer2 = datalayer != null && !datalayer.isEmpty() ? datalayer.copy() : null;
                  DataLayer datalayer3 = datalayer1 != null && !datalayer1.isEmpty() ? datalayer1.copy() : null;
  
-@@ -325,9 +421,10 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -325,9 +422,10 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
                  }
              }
  
@@ -320,7 +321,7 @@ index 1ec8e8d1f..85e9dff4b 100644
                  CompoundTag compoundtag = chunk.getBlockEntityNbtForSaving(blockpos, level.registryAccess());
  
                  if (compoundtag != null) {
-@@ -335,12 +432,14 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -335,29 +433,34 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
                  }
              }
  
@@ -337,7 +338,12 @@ index 1ec8e8d1f..85e9dff4b 100644
              }
  
              Map<Heightmap.Types, long[]> map = new EnumMap(Heightmap.Types.class);
-@@ -352,11 +451,14 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+ 
+             for (Map.Entry<Heightmap.Types, Heightmap> map_entry : chunk.getHeightmaps()) {
+-                long[] along = ((Heightmap) map_entry.getValue()).getRawData();
++                long[] along = ((Heightmap) map_entry.getValue()).getRawDataReadOnly();
+ 
+                 map.put((Heightmap.Types) map_entry.getKey(), (long[]) along.clone());
              }
  
              ChunkAccess.PackedTicks chunkaccess_packedticks = chunk.getTicksForSerialization(level.getGameTime());
@@ -346,6 +352,7 @@ index 1ec8e8d1f..85e9dff4b 100644
 -            }).toArray((k) -> {
 -                return new ShortList[k];
 -            });
+-            CompoundTag compoundtag1 = packStructureData(StructurePieceSerializationContext.fromLevel(level), chunkpos, chunk.getAllStarts(), chunk.getAllReferences());
 +            ShortList[] srcPost = chunk.getPostProcessing();
 +            ShortList[] ashortlist = new ShortList[srcPost.length];
 +            for (int k = 0; k < srcPost.length; ++k) {
@@ -354,10 +361,11 @@ index 1ec8e8d1f..85e9dff4b 100644
 +                    ashortlist[k] = new ShortArrayList(shortlist);
 +                }
 +            }
-             CompoundTag compoundtag1 = packStructureData(StructurePieceSerializationContext.fromLevel(level), chunkpos, chunk.getAllStarts(), chunk.getAllReferences());
++            CompoundTag compoundtag1 = packStructureData(StructurePieceSerializationContext.fromLevel(level), chunkpos, chunk.getAllStartsReadOnly(), chunk.getAllReferencesReadOnly());
  
              // CraftBukkit start - store chunk persistent data in nbt
-@@ -370,7 +472,27 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+             CompoundTag persistentDataContainer = null;
+@@ -370,7 +473,27 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
          }
      }
  
@@ -385,7 +393,7 @@ index 1ec8e8d1f..85e9dff4b 100644
          CompoundTag compoundtag = NbtUtils.addCurrentDataVersion(new CompoundTag());
  
          compoundtag.putInt("xPos", this.chunkPos.x());
-@@ -385,25 +507,49 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -385,25 +508,49 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
              compoundtag.put("UpgradeData", this.upgradeData.write());
          }
  
@@ -442,7 +450,7 @@ index 1ec8e8d1f..85e9dff4b 100644
              }
  
              if (!compoundtag1.isEmpty()) {
-@@ -446,8 +592,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
+@@ -446,8 +593,37 @@ public record SerializableChunkData(PalettedContainerFactory containerFactory, C
      }
  
      private static void saveTicks(CompoundTag levelData, ChunkAccess.PackedTicks ticksForSerialization) {

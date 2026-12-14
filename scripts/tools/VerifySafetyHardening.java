@@ -122,7 +122,8 @@ public final class VerifySafetyHardening {
             testWaveRBreakthroughs();
             testPillowConfigContract();
             testWaveSStorageAndSectionCache();
-            System.out.println("SAFETY_HARDENING_OK 11_suites_passed");
+            testWaveTBreakthroughs();
+            System.out.println("SAFETY_HARDENING_OK 12_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -1204,6 +1205,379 @@ public final class VerifySafetyHardening {
             sec.setBlockState(4, 5, 6, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
             check(sec.hasOnlyAir() && !sec.maybeHasPathHazard(), "emptying section to all air must clear pathHazard");
         } finally {
+            try (var stream = Files.walk(dir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    // 12. Wave T: DataLayer.compactIfExpanded, PalettedContainer.compactInPlace + lazy HashMapPalette,
+    //     Heightmap COW deduplicate/detach, RegionFile LZ4/NONE fast paths + auto-compaction + PillowConfig,
+    //     LevelChunkSection non-tag cache + SimplePluginManager primaryThread fast path.
+    private static void testWaveTBreakthroughs() throws Exception {
+        // 12a. DataLayer.compactIfExpanded()
+        Field dlDataF = DataLayer.class.getDeclaredField("data");
+        dlDataF.setAccessible(true);
+        // All-15 expanded -> uniform DataLayer(15)
+        byte[] all15 = new byte[DataLayer.SIZE];
+        Arrays.fill(all15, (byte) 0xFF);
+        DataLayer dl15 = new DataLayer(all15).compactIfExpanded();
+        check(dl15.isDefinitelyFilledWith(15) && dlDataF.get(dl15) == null,
+                "compactIfExpanded must collapse all-15 byte[2048] to uniform DataLayer(15)");
+        // All-0 expanded -> explicit-all-zero packet mask (!isEmpty(), 0-byte backing)
+        DataLayer dl0 = new DataLayer(new byte[DataLayer.SIZE]).compactIfExpanded();
+        check(!dl0.isEmpty(), "compactIfExpanded must preserve explicit-all-zero !isEmpty() packet mask");
+        byte[] dl0Backing = (byte[]) dlDataF.get(dl0);
+        check(dl0Backing != null && dl0Backing.length == 0, "compactIfExpanded should shrink explicit-all-zero backing to 0 bytes");
+        for (int i = 0; i < 4096; i++) {
+            check(dl0.get(i & 15, (i >>> 8) & 15, (i >>> 4) & 15) == 0, "explicit-all-zero nibble mismatch");
+        }
+        check(Arrays.equals(dl0.copyData(), new byte[DataLayer.SIZE]), "explicit-all-zero copyData mismatch");
+        // Repetitive sky-like expanded -> row-indexed compact, exact readback, CoW set()
+        byte[] rep = new byte[DataLayer.SIZE];
+        for (int row = 0; row < 256; row++) {
+            byte fill = (row < 160) ? (byte) 0xFF : (row < 192 ? (byte) 0x3C : (byte) 0x00);
+            Arrays.fill(rep, row * 8, row * 8 + 8, fill);
+        }
+        byte[] repExpected = rep.clone();
+        DataLayer dlRep = new DataLayer(rep).compactIfExpanded();
+        byte[] repBacking = (byte[]) dlDataF.get(dlRep);
+        check(repBacking != null && repBacking.length < DataLayer.SIZE, "compactIfExpanded should row-index repetitive layer");
+        check(Arrays.equals(dlRep.copyData(), repExpected), "compactIfExpanded repetitive copyData mismatch");
+        dlRep.set(5, 6, 7, 11);
+        check(dlRep.get(5, 6, 7) == 11, "set() after compactIfExpanded failed");
+
+        // 12b. PalettedContainer.compactInPlace() + lazy HashMapPalette in packFromFlatIds
+        var strategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(
+                net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+        net.minecraft.world.level.block.state.BlockState[] distinct = new net.minecraft.world.level.block.state.BlockState[24];
+        int dIdx = 0;
+        for (var st : net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY) {
+            distinct[dIdx++] = st;
+            if (dIdx == distinct.length) break;
+        }
+        var pc = new net.minecraft.world.level.chunk.PalettedContainer<>(distinct[0], strategy);
+        for (int i = 0; i < 24; i++) {
+            pc.set(i & 15, (i >>> 8) & 15, (i >>> 4) & 15, distinct[i]);
+        }
+        // Now overwrite back down to just 2 states (distinct[0] and distinct[1])
+        for (int i = 0; i < 24; i++) {
+            pc.set(i & 15, (i >>> 8) & 15, (i >>> 4) & 15, (i & 1) == 0 ? distinct[0] : distinct[1]);
+        }
+        long verBefore = pc.pillowModVersion;
+        pc.compactInPlace();
+        check(pc.pillowModVersion > verBefore, "compactInPlace shrinking 5-bit -> 4-bit must bump pillowModVersion");
+        for (int i = 0; i < 4096; i++) {
+            var expected = (i < 24 && (i & 1) == 1) ? distinct[1] : distinct[0];
+            check(pc.get(i & 15, (i >>> 8) & 15, (i >>> 4) & 15) == expected, "compactInPlace 2-state readback mismatch at " + i);
+        }
+        // Overwrite down to single uniform state -> compactInPlace must shrink to 0-bit uniform
+        for (int i = 0; i < 24; i++) {
+            pc.set(i & 15, (i >>> 8) & 15, (i >>> 4) & 15, distinct[0]);
+        }
+        long verBeforeUniform = pc.pillowModVersion;
+        pc.compactInPlace();
+        check(pc.pillowModVersion > verBeforeUniform, "compactInPlace shrinking to uniform must bump pillowModVersion");
+        check(pc.get(0, 0, 0) == distinct[0] && pc.get(15, 15, 15) == distinct[0], "compactInPlace uniform readback failed");
+
+        // Lazy HashMapPalette from packFromFlatIds with 24 distinct states
+        Class<?> flatPaletteCls = Class.forName("net.minecraft.world.level.chunk.PalettedContainer$FlatPalette");
+        Constructor<?> fpCtor = flatPaletteCls.getDeclaredConstructor(short.class);
+        fpCtor.setAccessible(true);
+        Method fpInclude = flatPaletteCls.getDeclaredMethod("include", short.class, short[].class);
+        fpInclude.setAccessible(true);
+        short[] cells = new short[4096];
+        net.minecraft.world.level.block.state.BlockState[] byId =
+                new net.minecraft.world.level.block.state.BlockState[net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.size()];
+        for (int i = 0; i < byId.length; i++) {
+            byId[i] = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.byId(i);
+        }
+        short firstId = (short) net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(distinct[0]);
+        Object fp = fpCtor.newInstance(firstId);
+        for (int i = 0; i < 4096; i++) {
+            short id = (short) net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(distinct[i % 24]);
+            cells[i] = id;
+            fpInclude.invoke(fp, id, cells);
+        }
+        var packed = new net.minecraft.world.level.chunk.PalettedContainer<>(distinct[0], strategy);
+        Method packFlatM = net.minecraft.world.level.chunk.PalettedContainer.class.getDeclaredMethod(
+                "packFromFlatIds", short[].class, Object[].class, flatPaletteCls);
+        packFlatM.setAccessible(true);
+        packFlatM.invoke(packed, cells, byId, fp);
+        for (int i = 0; i < 4096; i++) {
+            check(packed.get(i & 15, (i >>> 8) & 15, (i >>> 4) & 15) == distinct[i % 24], "packFromFlatIds lazy HashMapPalette readback mismatch at " + i);
+        }
+        packed.set(3, 4, 5, distinct[0]);
+        check(packed.get(3, 4, 5) == distinct[0], "set() on lazy HashMapPalette failed to materialize");
+
+        // 12c. Heightmap COW deduplicate + getRawDataReadOnly() sharing + getRawData() CoW detachment
+        net.minecraft.world.level.chunk.ProtoChunk fakeChunk =
+                (net.minecraft.world.level.chunk.ProtoChunk) UNSAFE.allocateInstance(net.minecraft.world.level.chunk.ProtoChunk.class);
+        Field lhaF = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("levelHeightAccessor");
+        lhaF.setAccessible(true);
+        lhaF.set(fakeChunk, net.minecraft.world.level.LevelHeightAccessor.create(-64, 384));
+        var hm1 = new net.minecraft.world.level.levelgen.Heightmap(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE);
+        var hm2 = new net.minecraft.world.level.levelgen.Heightmap(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING);
+        long[] rawHm = hm1.getRawData().clone();
+        rawHm[0] = 0x123456789ABCDEFL;
+        hm1.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, rawHm);
+        hm2.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, rawHm.clone());
+        Map<net.minecraft.world.level.levelgen.Heightmap.Types, net.minecraft.world.level.levelgen.Heightmap> hmaps =
+                new java.util.EnumMap<>(net.minecraft.world.level.levelgen.Heightmap.Types.class);
+        hmaps.put(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, hm1);
+        hmaps.put(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, hm2);
+        net.minecraft.world.level.levelgen.Heightmap.deduplicate(hmaps);
+        check(hm1.getRawDataReadOnly() == hm2.getRawDataReadOnly(), "Heightmap.deduplicate must share identical long[] via getRawDataReadOnly()");
+        // External getRawData() must detach so caller mutation cannot corrupt sibling!
+        long[] detachedRaw = hm1.getRawData();
+        check(detachedRaw != hm2.getRawDataReadOnly(), "Heightmap.getRawData() must detach shared backing");
+        detachedRaw[0] = 0L;
+        check(hm2.getRawDataReadOnly()[0] == 0x123456789ABCDEFL, "mutating getRawData() corrupted sibling Heightmap!");
+        // Re-deduplicate and verify internal setHeight() detaches cleanly too
+        hm1.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, rawHm.clone());
+        net.minecraft.world.level.levelgen.Heightmap.deduplicate(hmaps);
+        check(hm1.getRawDataReadOnly() == hm2.getRawDataReadOnly(), "re-deduplicate must share backing");
+        Method setHeightM = net.minecraft.world.level.levelgen.Heightmap.class.getDeclaredMethod("setHeight", int.class, int.class, int.class);
+        setHeightM.setAccessible(true);
+        setHeightM.invoke(hm1, 0, 0, 120);
+        check(hm1.getRawDataReadOnly() != hm2.getRawDataReadOnly(), "Heightmap setHeight must detach shared long[] backing");
+        check(hm2.getRawDataReadOnly()[0] == 0x123456789ABCDEFL, "Heightmap CoW setHeight corrupted sibling Heightmap!");
+
+        // 12c2. ChunkAccess lazy structureStarts/structureReferences live-view semantics
+        var liveStarts = fakeChunk.getAllStarts();
+        var liveRefs = fakeChunk.getAllReferences();
+        check(liveStarts.isEmpty() && liveRefs.isEmpty(), "fresh structure views must be empty");
+        fakeChunk.setStartForStructure(null, net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START);
+        check(liveStarts.containsKey(null) && liveStarts.get(null) == net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START,
+                "previously obtained getAllStarts() view must reflect subsequent mutations");
+        fakeChunk.setAllStarts(java.util.Collections.emptyMap());
+        check(liveStarts.isEmpty(), "setAllStarts(empty) must clear existing live view in-place");
+        fakeChunk.setStartForStructure(null, net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START);
+        check(liveStarts.containsKey(null), "setAllStarts(empty) must not detach live view from future mutations");
+        fakeChunk.addReferenceForStructure(null, 42L);
+        check(liveRefs.containsKey(null) && liveRefs.get(null).contains(42L),
+                "previously obtained getAllReferences() view must reflect subsequent mutations");
+        fakeChunk.setAllReferences(java.util.Collections.emptyMap());
+        check(liveRefs.isEmpty(), "setAllReferences(empty) must clear existing live view in-place");
+        fakeChunk.addReferenceForStructure(null, 99L);
+        check(liveRefs.containsKey(null) && liveRefs.get(null).contains(99L),
+                "setAllReferences(empty) must not detach live view from future mutations");
+
+        // 12c3. SimplePluginManager.pillowSetPrimaryThread write-once & thread-enforcement contract
+        final Thread mainTestThread = Thread.currentThread();
+        final java.util.logging.Logger silentPmLog = java.util.logging.Logger.getAnonymousLogger();
+        silentPmLog.setUseParentHandlers(false);
+        org.bukkit.Server mockSrv = (org.bukkit.Server) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.Server.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.Server.class},
+                (proxy, method, args) -> {
+                    if ("isPrimaryThread".equals(method.getName())) return Thread.currentThread() == mainTestThread;
+                    if ("getLogger".equals(method.getName())) return silentPmLog;
+                    return null;
+                });
+        org.bukkit.plugin.SimplePluginManager pm = new org.bukkit.plugin.SimplePluginManager(mockSrv, null);
+        // Worker thread must NOT be allowed to bind primary thread
+        AtomicBoolean workerBindRejected = new AtomicBoolean(false);
+        Thread badBinder = new Thread(() -> {
+            try {
+                pm.pillowSetPrimaryThread(Thread.currentThread());
+            } catch (IllegalStateException expected) {
+                workerBindRejected.set(true);
+            }
+        });
+        badBinder.start();
+        badBinder.join();
+        check(workerBindRejected.get(), "worker thread must not be allowed to bind pillowPrimaryThread");
+        // Primary thread binds once cleanly
+        pm.pillowSetPrimaryThread(mainTestThread);
+        // Second bind attempt must be rejected (write-once!)
+        boolean secondBindRejected = false;
+        try {
+            pm.pillowSetPrimaryThread(mainTestThread);
+        } catch (IllegalStateException expected) {
+            secondBindRejected = true;
+        }
+        check(secondBindRejected, "pillowSetPrimaryThread must be strictly write-once");
+        // Sync event succeeds on primary thread, fails on worker thread
+        Event syncEv = new Event(false) {
+            private final org.bukkit.event.HandlerList hl = new org.bukkit.event.HandlerList();
+            @Override public org.bukkit.event.HandlerList getHandlers() { return hl; }
+        };
+        pm.callEvent(syncEv);
+        AtomicBoolean offThreadRejected = new AtomicBoolean(false);
+        Thread offCaller = new Thread(() -> {
+            try {
+                pm.callEvent(syncEv);
+            } catch (IllegalStateException expected) {
+                offThreadRejected.set(true);
+            }
+        });
+        offCaller.start();
+        offCaller.join();
+        check(offThreadRejected.get(), "sync event from non-primary thread must still throw IllegalStateException");
+
+        // 12d. RegionFile VERSION_LZ4 (ID 4) and VERSION_NONE (ID 3) + autoCompactSlackPercent config + background auto-compaction
+        Path dir = Files.createTempDirectory("pillow-wavet-storage");
+        try {
+            CompoundTag sampleTag = new CompoundTag();
+            sampleTag.putString("hello", "world-lz4-none");
+            sampleTag.putInt("xPos", 3);
+            sampleTag.putInt("zPos", -2);
+            sampleTag.putByteArray("blob", randomBytes(99L, 8192));
+
+            net.minecraft.world.level.chunk.storage.RegionFileVersion.configure("lz4");
+            byte[] lz4Pre = RegionFile.tryCompressChunk(sampleTag);
+            check(lz4Pre != null && lz4Pre.length > 5 && lz4Pre[4] == 4, "VERSION_LZ4 tryCompressChunk must produce version=4 record");
+            CompoundTag lz4Out = RegionFile.decompressPrecompressedChunk(lz4Pre);
+            check(lz4Out != null && "world-lz4-none".equals(lz4Out.getStringOr("hello", ""))
+                    && Arrays.equals(lz4Out.getByteArray("blob").orElse(null), sampleTag.getByteArray("blob").orElse(null)),
+                    "VERSION_LZ4 decompressPrecompressedChunk round-trip mismatch");
+
+            net.minecraft.world.level.chunk.storage.RegionFileVersion.configure("none");
+            byte[] nonePre = RegionFile.tryCompressChunk(sampleTag);
+            check(nonePre != null && nonePre.length > 5 && nonePre[4] == 3, "VERSION_NONE tryCompressChunk must produce version=3 record");
+            CompoundTag noneOut = RegionFile.decompressPrecompressedChunk(nonePre);
+            check(noneOut != null && "world-lz4-none".equals(noneOut.getStringOr("hello", ""))
+                    && Arrays.equals(noneOut.getByteArray("blob").orElse(null), sampleTag.getByteArray("blob").orElse(null)),
+                    "VERSION_NONE decompressPrecompressedChunk round-trip mismatch");
+
+            // Hostile crafted LZ4 record with compressedLen = 0x7FFF_FF00 must throw IOException immediately (no 2 GiB OOM!)
+            byte[] hostileLz4 = new byte[5 + 21];
+            hostileLz4[3] = 22;
+            hostileLz4[4] = 4; // VERSION_LZ4
+            System.arraycopy("LZ4Block".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 0, hostileLz4, 5, 8);
+            hostileLz4[13] = 0x20; // LZ4 method, level 10
+            hostileLz4[14] = 0x00; hostileLz4[15] = (byte) 0xFF; hostileLz4[16] = (byte) 0xFF; hostileLz4[17] = 0x7F; // compressedLen = 0x7FFF_FF00
+            hostileLz4[18] = 0x10; // originalLen = 16
+            boolean lz4Rejected = false;
+            try {
+                RegionFile.decompressPrecompressedChunk(hostileLz4);
+            } catch (IOException expected) {
+                lz4Rejected = true;
+            }
+            check(lz4Rejected, "hostile LZ4 record with giant compressedLen must fail with IOException without OOM");
+
+            // Oversized LZ4 payload (> 2 MiB LOW_HEAP LZ4_SCRATCH_LIMIT) must stream cleanly without OOM
+            CompoundTag bigLz4Tag = new CompoundTag();
+            bigLz4Tag.putString("kind", "big-lz4-stream");
+            bigLz4Tag.putByteArray("zeros", new byte[3 * 1024 * 1024]); // 3 MiB compressible -> tiny LZ4 wire bytes, > 2 MiB scratch limit!
+            net.minecraft.world.level.chunk.storage.RegionFileVersion.configure("lz4");
+            byte[] bigLz4Pre = RegionFile.tryCompressChunk(bigLz4Tag);
+            check(bigLz4Pre != null && bigLz4Pre[4] == 4, "3 MiB LZ4 tryCompressChunk failed");
+            CompoundTag bigLz4Out = RegionFile.decompressPrecompressedChunk(bigLz4Pre);
+            check(bigLz4Out != null && "big-lz4-stream".equals(bigLz4Out.getStringOr("kind", ""))
+                    && bigLz4Out.getByteArray("zeros").orElse(new byte[0]).length == 3 * 1024 * 1024,
+                    "oversized LZ4 streaming fallback round-trip mismatch");
+
+            // Full RegionFile read/write + batch round-trip for VERSION_LZ4 and VERSION_NONE
+            RegionStorageInfo lz4Info = new RegionStorageInfo("wavet-lz4", Level.OVERWORLD, "region");
+            Method batchM = RegionFile.class.getDeclaredMethod("writePrecompressedBatch", List.class, List.class);
+            batchM.setAccessible(true);
+            String[] optNames = { "lz4", "none" };
+            var versions = new net.minecraft.world.level.chunk.storage.RegionFileVersion[] {
+                    net.minecraft.world.level.chunk.storage.RegionFileVersion.VERSION_LZ4,
+                    net.minecraft.world.level.chunk.storage.RegionFileVersion.VERSION_NONE };
+            for (int vi = 0; vi < versions.length; vi++) {
+                var ver = versions[vi];
+                Path mca = dir.resolve("r." + ver.getId() + ".0.mca");
+                net.minecraft.world.level.chunk.storage.RegionFileVersion.configure(optNames[vi]);
+                byte[] rec = RegionFile.tryCompressChunk(sampleTag);
+                try (RegionFile rf = new RegionFile(lz4Info, mca, dir, ver, false)) {
+                    rf.writePrecompressed(new ChunkPos(0, 0), rec);
+                    check((boolean) batchM.invoke(rf, List.of(new ChunkPos(1, 0)), List.of(rec)),
+                            "writePrecompressedBatch should support " + ver.getId());
+                    CompoundTag r0 = rf.readChunkNbt(new ChunkPos(0, 0));
+                    CompoundTag r1 = rf.readChunkNbt(new ChunkPos(1, 0));
+                    check(r0 != null && "world-lz4-none".equals(r0.getStringOr("hello", "")), "RegionFile readChunkNbt failed for version " + ver.getId());
+                    check(r1 != null && "world-lz4-none".equals(r1.getStringOr("hello", "")), "RegionFile batch readChunkNbt failed for version " + ver.getId());
+                }
+            }
+            net.minecraft.world.level.chunk.storage.RegionFileVersion.configure("deflate");
+
+            // Auto-compaction threshold config & clamping
+            Path cfg = dir.resolve("pillow.yml");
+            org.spigotmc.PillowConfig.init(cfg.toFile());
+            check(org.spigotmc.PillowConfig.autoCompactSlackPercent() == 25, "default autoCompactSlackPercent must be 25");
+            Files.writeString(cfg, "settings:\n  storage:\n    auto-compact-slack-percent: 40\n");
+            check(org.spigotmc.PillowConfig.reload() && org.spigotmc.PillowConfig.autoCompactSlackPercent() == 40,
+                    "reloaded autoCompactSlackPercent must be 40");
+            Files.writeString(cfg, "settings:\n  storage:\n    auto-compact-slack-percent: 999\n");
+            check(org.spigotmc.PillowConfig.reload() && org.spigotmc.PillowConfig.autoCompactSlackPercent() == 90,
+                    "autoCompactSlackPercent > 90 must clamp to 90");
+            System.setProperty("pillowmc.autoCompactSlackPercent", "15");
+            try {
+                check(org.spigotmc.PillowConfig.autoCompactSlackPercent() == 15, "-Dpillowmc.autoCompactSlackPercent must override YAML");
+            } finally {
+                System.clearProperty("pillowmc.autoCompactSlackPercent");
+            }
+            Files.deleteIfExists(cfg);
+            org.spigotmc.PillowConfig.init(cfg.toFile());
+
+            // Real IOWorker + RegionFileStorage cache-eviction -> autoCompactQueue -> Priority.BACKGROUND trigger!
+            Path autoDir = dir.resolve("auto");
+            Files.createDirectories(autoDir);
+            RegionStorageInfo autoInfo = new RegionStorageInfo("wavet-auto", Level.OVERWORLD, "region");
+            Path autoMca = autoDir.resolve("r.0.0.mca");
+            try (IOWorker worker = new IOWorker(autoInfo, autoDir, false) {}) {
+                for (int i = 0; i < 16; i++) {
+                    CompoundTag t = new CompoundTag();
+                    t.putInt("idx", i);
+                    t.putByteArray("pad", randomBytes(1000L + i, 20000)); // ~5 sectors each => ~80 sectors total
+                    worker.store(new ChunkPos(i, 0), t);
+                }
+                worker.synchronize(true).join(); // Flush chunks 0..15 to disk BEFORE deleting 0..14!
+                // Clear chunks 0..14 leaving chunk 15 at tail -> ~75 sectors slack (>= 64 sectors & > 90% slack!)
+                for (int i = 0; i < 15; i++) {
+                    worker.store(new ChunkPos(i, 0), (CompoundTag) null);
+                }
+                worker.synchronize(true).join();
+                long beforeAuto = Files.size(autoMca);
+                check(beforeAuto >= 64 * 4096L, "expected >= 64 sectors before eviction auto-compact, got " + beforeAuto);
+                // Evict r.0.0.mca purely via read-only loadAsync calls on > MAX_CACHE_SIZE distinct regions!
+                // This exercises cache eviction -> autoCompactNotifier -> Priority.BACKGROUND drain on idle IOWorker.
+                Field maxCacheF = RegionFileStorage.class.getDeclaredField("MAX_CACHE_SIZE");
+                maxCacheF.setAccessible(true);
+                int maxCache = maxCacheF.getInt(null);
+                List<CompletableFuture<Optional<CompoundTag>>> evictReads = new ArrayList<>();
+                for (int r = 1; r <= maxCache + 4; r++) {
+                    evictReads.add(worker.loadAsync(new ChunkPos(r * 32, 0)));
+                }
+                CompletableFuture.allOf(evictReads.toArray(new CompletableFuture[0])).join();
+                // Wait up to 5 seconds for the scheduled background auto-compaction to shrink r.0.0.mca!
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < deadline && Files.size(autoMca) >= beforeAuto / 2) {
+                    Thread.sleep(20L);
+                }
+                long afterAuto = Files.size(autoMca);
+                check(afterAuto < beforeAuto / 2,
+                        "IOWorker cache-eviction background auto-compaction did not shrink r.0.0.mca: before=" + beforeAuto + " after=" + afterAuto);
+                // Verify surviving chunk 15 is 100% intact after automatic background compaction!
+                Optional<CompoundTag> surviving = worker.loadAsync(new ChunkPos(15, 0)).join();
+                check(surviving.isPresent() && surviving.get().getIntOr("idx", -1) == 15,
+                        "surviving chunk 15 lost or corrupted after automatic background compaction");
+            }
+
+            // 12e. LevelChunkSection non-tag cache + compactForSave() parity
+            var sec = new net.minecraft.world.level.chunk.LevelChunkSection(
+                    new net.minecraft.world.level.chunk.PalettedContainer<>(
+                            net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), strategy), null);
+            sec.setBlockState(0, 0, 0, net.minecraft.world.level.block.Blocks.OAK_FENCE.defaultBlockState());
+            check(sec.maybeHasLargeCollisionShape(), "non-tag cache miss -> largeCollisionShape must be true");
+            check(sec.maybeHasLargeCollisionShape(), "non-tag cache hit -> largeCollisionShape must stay true");
+            for (int i = 1; i < 20; i++) {
+                sec.setBlockState(i & 15, (i >>> 4) & 15, 1, distinct[i]);
+            }
+            for (int i = 1; i < 20; i++) {
+                sec.setBlockState(i & 15, (i >>> 4) & 15, 1, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            }
+            sec.setBlockState(0, 0, 0, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            sec.compactForSave();
+            check(!sec.maybeHasLargeCollisionShape() && sec.hasOnlyAir(),
+                    "compactForSave must keep non-tag capability cache coherent");
+        } finally {
+            net.minecraft.world.level.chunk.storage.RegionFileVersion.configure("deflate");
             try (var stream = Files.walk(dir)) {
                 stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
                     try { Files.deleteIfExists(p); } catch (IOException ignored) {}

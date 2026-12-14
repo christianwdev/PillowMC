@@ -1,8 +1,48 @@
 diff --git a/src/main/java/org/bukkit/plugin/SimplePluginManager.java b/src/main/java/org/bukkit/plugin/SimplePluginManager.java
-index ccf2aafc..50f1c453 100644
+index ccf2aafc..8375975a 100644
 --- a/src/main/java/org/bukkit/plugin/SimplePluginManager.java
 +++ b/src/main/java/org/bukkit/plugin/SimplePluginManager.java
-@@ -591,29 +591,77 @@ public final class SimplePluginManager implements PluginManager {
+@@ -46,6 +46,7 @@ import org.jetbrains.annotations.Nullable;
+  */
+ public final class SimplePluginManager implements PluginManager {
+     private final Server server;
++    private volatile Thread pillowPrimaryThread;
+     private final Map<Pattern, PluginLoader> fileAssociations = new HashMap<Pattern, PluginLoader>();
+     private final List<Plugin> plugins = new ArrayList<Plugin>();
+     private final Map<String, Plugin> lookupNames = new HashMap<String, Plugin>();
+@@ -570,17 +571,29 @@ public final class SimplePluginManager implements PluginManager {
+      *
+      * @param event Event details
+      */
++    public synchronized void pillowSetPrimaryThread(@NotNull Thread thread) {
++        if (this.pillowPrimaryThread != null) {
++            throw new IllegalStateException("Primary thread already bound");
++        }
++        if (thread == null || thread != Thread.currentThread() || !this.server.isPrimaryThread()) {
++            throw new IllegalStateException("Primary thread must be bound on the server primary thread");
++        }
++        this.pillowPrimaryThread = thread;
++    }
++
+     @Override
+     public void callEvent(@NotNull Event event) {
++        Thread primary = this.pillowPrimaryThread;
++        boolean isPrimary = (primary != null && Thread.currentThread() == primary) || server.isPrimaryThread();
+         if (event.isAsynchronous()) {
+             if (Thread.holdsLock(this)) {
+                 throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from inside synchronized code.");
+             }
+-            if (server.isPrimaryThread()) {
++            if (isPrimary) {
+                 throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from primary server thread.");
+             }
+         } else {
+-            if (!server.isPrimaryThread()) {
++            if (!isPrimary) {
+                 throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from another thread.");
+             }
+         }
+@@ -591,29 +604,77 @@ public final class SimplePluginManager implements PluginManager {
      private void fireEvent(@NotNull Event event) {
          HandlerList handlers = event.getHandlers();
          RegisteredListener[] listeners = handlers.getRegisteredListeners();
@@ -47,7 +87,7 @@ index ccf2aafc..50f1c453 100644
 +                        continue;
 +                    }
 +                    java.util.function.BiConsumer<Object, Object> invoker = registration.pillowDirectInvoker;
-+                    if (invoker != null && registration.pillowDirectSimplePm == this && registration.pillowExecutorMatchesDirect() && (!this.useTimings || isAsync)) {
++                    if (invoker != null && (!this.useTimings || isAsync) && registration.pillowDirectSimplePm == this && registration.pillowExecutorMatchesDirect()) {
 +                        Class<? extends Event> expectedEvent = registration.pillowDirectEventClass;
 +                        if (actualClass != expectedEvent && !expectedEvent.isAssignableFrom(actualClass)) {
 +                            continue;

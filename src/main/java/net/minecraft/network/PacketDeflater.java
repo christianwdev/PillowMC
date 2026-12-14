@@ -12,14 +12,16 @@ import org.jspecify.annotations.Nullable;
 /** One bounded workspace shared by the connections on a Netty event loop. */
 final class PacketDeflater {
     private static final int LIMIT = 128 * 1024;
+    private static final boolean LOW_HEAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
+    private static final int RETAINED_BUF_CAP = LOW_HEAP ? 32 * 1024 : LIMIT;
     private static final ThreadLocal<PacketDeflater> LOCAL = ThreadLocal.withInitial(PacketDeflater::create);
     private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
 
     private static final class FastScratch {
         private int level = -1;
         private @Nullable FastDeflater deflater;
-        final byte[] outBuf = new byte[FastDeflater.maxCompressedSize(LIMIT)];
-        byte @Nullable [] inBuf;
+        private byte[] outBuf = new byte[FastDeflater.maxCompressedSize(RETAINED_BUF_CAP)];
+        private byte @Nullable [] inBuf;
 
         FastDeflater deflater() {
             int target = org.spigotmc.PillowConfig.packetDeflateLevel();
@@ -31,11 +33,28 @@ final class PacketDeflater {
             return def;
         }
 
-        byte[] inputScratch() {
-            byte[] buf = this.inBuf;
-            if (buf == null) {
-                this.inBuf = buf = new byte[LIMIT];
+        byte[] outputScratch(int length) {
+            int needed = FastDeflater.maxCompressedSize(length);
+            if (needed <= this.outBuf.length) {
+                return this.outBuf;
             }
+            byte[] grown = new byte[needed];
+            if (!LOW_HEAP) {
+                this.outBuf = grown;
+            }
+            return grown;
+        }
+
+        byte[] inputScratch(int length) {
+            byte[] buf = this.inBuf;
+            if (buf != null && buf.length >= length) {
+                return buf;
+            }
+            if (LOW_HEAP && length > RETAINED_BUF_CAP) {
+                return new byte[length];
+            }
+            int alloc = LOW_HEAP ? RETAINED_BUF_CAP : LIMIT;
+            this.inBuf = buf = new byte[Math.max(alloc, length)];
             return buf;
         }
     }
@@ -82,20 +101,21 @@ final class PacketDeflater {
         if (length < 0 || length > LIMIT) return false;
         FastScratch scratch = FAST_LOCAL.get();
         FastDeflater deflater = scratch.deflater();
+        byte[] outBuf = scratch.outputScratch(length);
         int written;
         if (in.hasArray()) {
             written = deflater.compressZlib(
                     in.array(), in.arrayOffset() + in.readerIndex(), length,
-                    scratch.outBuf, 0, scratch.outBuf.length);
+                    outBuf, 0, outBuf.length);
         } else {
-            byte[] inBuf = scratch.inputScratch();
+            byte[] inBuf = scratch.inputScratch(length);
             in.getBytes(in.readerIndex(), inBuf, 0, length);
             written = deflater.compressZlib(
                     inBuf, 0, length,
-                    scratch.outBuf, 0, scratch.outBuf.length);
+                    outBuf, 0, outBuf.length);
         }
         if (written <= 0) return false;
-        out.writeBytes(scratch.outBuf, 0, written);
+        out.writeBytes(outBuf, 0, written);
         in.skipBytes(length);
         return true;
     }

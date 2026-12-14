@@ -380,6 +380,9 @@ public final class FastDeflater {
             return (p + 4) - outOff;
         } finally {
             this.outBuf = null;
+            if (this.tokens.length > INITIAL_TOKENS) {
+                this.tokens = new int[INITIAL_TOKENS];
+            }
         }
     }
 

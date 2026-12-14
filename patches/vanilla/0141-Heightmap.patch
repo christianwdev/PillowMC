@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
-index ae8b0f5..cfd6bb5 100644
+index ae8b0f5..f6cb393 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 @@ -3,9 +3,7 @@ package net.minecraft.world.level.levelgen;
@@ -20,10 +20,11 @@ index ae8b0f5..cfd6bb5 100644
  import org.slf4j.Logger;
  
  public class Heightmap {
-@@ -32,59 +31,206 @@ public class Heightmap {
+@@ -32,59 +31,250 @@ public class Heightmap {
      private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = (blockstate) -> {
          return blockstate.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
      };
+-    private final BitStorage data;
 +    // PillowMC: reload-safe generation-isolated 65536-entry heightmap opacity bitmask eliminates virtual Predicate + TagKey SetN.probe in Heightmap.update & primeHeightmaps
 +    // Bit 0: populated, Bit 1: NOT_AIR, Bit 2: OCEAN_FLOOR, Bit 3: MOTION_BLOCKING, Bit 4: MOTION_BLOCKING_NO_LEAVES
 +    private static final class HeightmapFlagGen {
@@ -74,17 +75,60 @@ index ae8b0f5..cfd6bb5 100644
 +        };
 +    }
 +
-     private final BitStorage data;
++    private BitStorage data;
 +    // Generation writes each column repeatedly. Saved chunks stay packed,
 +    // even after edits, and need no second 256-entry height array.
 +    private short[] heights;
 +    private final int minY;
 +    private boolean loaded;
 +    private boolean dirty;
++    // PillowMC: COW flag when multiple Heightmap.Types in a chunk share identical packed long[37] storage
++    private boolean sharedData;
      private final Predicate<BlockState> isOpaque;
 -    private final ChunkAccess chunk;
 +    private final int opaqueFlagBit;
 +    private ChunkAccess chunk;
++
++    private void detachIfShared() {
++        if (this.sharedData) {
++            this.data = this.data.copy();
++            this.sharedData = false;
++        }
++    }
++
++    /**
++     * PillowMC: deduplicates bit-for-bit identical packed heightmap storage across Heightmap.Types within a chunk
++     * (e.g. WORLD_SURFACE, OCEAN_FLOOR, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES) using copy-on-write sharing.
++     */
++    public static void deduplicate(java.util.Map<Heightmap.Types, Heightmap> heightmaps) {
++        if (heightmaps.size() < 2) {
++            return;
++        }
++        Heightmap[] seen = new Heightmap[6];
++        long[][] seenRaw = new long[6][];
++        int count = 0;
++        for (Heightmap hm : heightmaps.values()) {
++            if (hm == null || !hm.loaded || hm.dirty) {
++                continue;
++            }
++            long[] raw = hm.data.getRaw();
++            boolean matched = false;
++            for (int i = 0; i < count; ++i) {
++                if (seen[i].data.getBits() == hm.data.getBits() && java.util.Arrays.equals(seenRaw[i], raw)) {
++                    hm.data = seen[i].data;
++                    hm.sharedData = true;
++                    seen[i].sharedData = true;
++                    matched = true;
++                    break;
++                }
++            }
++            if (!matched && count < seen.length) {
++                seen[count] = hm;
++                seenRaw[count] = raw;
++                ++count;
++            }
++        }
++    }
 +
 +    // PillowMC: zero-copy transfer of primed FULL Heightmap from ProtoChunk to LevelChunk during promotion.
 +    public boolean transferToLevelChunk(ChunkAccess newChunk) {
@@ -92,6 +136,7 @@ index ae8b0f5..cfd6bb5 100644
 +            return false;
 +        }
 +        if (this.dirty) {
++            this.detachIfShared();
 +            for (int i = 0; i < 256; ++i) {
 +                this.data.set(i, this.heights[i] & 0xFFFF);
 +            }
@@ -258,7 +303,7 @@ index ae8b0f5..cfd6bb5 100644
          }
      }
  
-@@ -94,23 +240,60 @@ public class Heightmap {
+@@ -94,23 +284,60 @@ public class Heightmap {
          if (localY <= l - 2) {
              return false;
          } else {
@@ -328,7 +373,7 @@ index ae8b0f5..cfd6bb5 100644
                  return true;
              }
  
-@@ -127,11 +310,17 @@ public class Heightmap {
+@@ -127,25 +354,52 @@ public class Heightmap {
      }
  
      private int getFirstAvailable(int index) {
@@ -339,6 +384,7 @@ index ae8b0f5..cfd6bb5 100644
      private void setHeight(int x, int z, int height) {
 -        this.data.set(getIndex(x, z), height - this.chunk.getMinY());
 +        if (this.loaded) {
++            this.detachIfShared();
 +            this.data.set(getIndex(x, z), height - this.minY);
 +            return;
 +        }
@@ -348,20 +394,36 @@ index ae8b0f5..cfd6bb5 100644
      }
  
      public void setRawData(ChunkAccess chunk, Heightmap.Types type, long[] data) {
-@@ -139,6 +328,9 @@ public class Heightmap {
- 
-         if (along1.length == data.length) {
-             System.arraycopy(data, 0, along1, 0, data.length);
+-        long[] along1 = this.data.getRaw();
+-
+-        if (along1.length == data.length) {
+-            System.arraycopy(data, 0, along1, 0, data.length);
++        if (this.data.getRaw().length == data.length) {
++            this.detachIfShared();
++            System.arraycopy(data, 0, this.data.getRaw(), 0, data.length);
 +            this.loaded = true;
 +            this.heights = null;
 +            this.dirty = false;
          } else {
-             Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), along1.length, data.length});
+-            Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), along1.length, data.length});
++            Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), this.data.getRaw().length, data.length});
              primeHeightmaps(chunk, EnumSet.of(type));
-@@ -146,6 +338,12 @@ public class Heightmap {
+         }
      }
  
++    public long[] getRawDataReadOnly() {
++        if (this.dirty) {
++            this.detachIfShared();
++            for (int i = 0; i < 256; ++i) {
++                this.data.set(i, this.heights[i] & 0xFFFF);
++            }
++            this.dirty = false;
++        }
++        return this.data.getRaw();
++    }
++
      public long[] getRawData() {
++        this.detachIfShared();
 +        if (this.dirty) {
 +            for (int i = 0; i < 256; ++i) {
 +                this.data.set(i, this.heights[i] & 0xFFFF);
