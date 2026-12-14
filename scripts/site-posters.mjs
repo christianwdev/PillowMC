@@ -2,7 +2,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 // Inline the site's pixel icons. Standalone downloads need no external assets or scripts.
 function poster({id, title, metric, caption, labels, values, digits, note, art = id, host = 'Minecraft 26.3   /   Ryzen 9 9900X   /   Ubuntu 24.04'}) {
-  const icon = readFileSync('site/' + (art === 'packets' ? 'packet' : art) + '.svg', 'utf8')
+  const iconMap = { packets: 'packet', 'world-generation': 'block', hoppers: 'hopper', pi4: 'block', 'pi4-memory': 'memory' };
+  const iconFile = iconMap[art] || art;
+  const icon = readFileSync('site/' + iconFile + '.svg', 'utf8')
     .replace('<svg ', '<svg x="1090" y="40" width="94" height="94" ');
   const keys = Object.keys(labels);
   const max = Math.max(...keys.map(key => values[key]));
@@ -10,12 +12,12 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
   const rows = keys.map((key, i) => {
     const value = values[key];
     const text = value.toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits});
-    const highlight = key === 'pillow' || key.endsWith('-aot');
+    const highlight = key === 'pillow' || key === 'scalar' || key.endsWith('-aot');
     const color = highlight ? '#653de0' : '#32234f';
     return `<g transform="translate(58 ${214 + height * (i + 0.5)})" fill="${color}">
       <text y="9" font-size="25" font-weight="bold">${labels[key]}</text>
-      <rect x="276" y="-16" width="676" height="32" rx="5" fill="#f3f0fb"/>
-      <rect x="276" y="-16" width="${(676*value/max).toFixed(2)}" height="32" rx="5" fill="${highlight ? color : 'url(#stripe)'}"/>
+      <rect x="306" y="-16" width="646" height="32" rx="5" fill="#f3f0fb"/>
+      <rect x="306" y="-16" width="${(646 * value / max).toFixed(2)}" height="32" rx="5" fill="${highlight ? color : 'url(#stripe)'}"/>
       <text x="1122" y="9" font-family="monospace" font-size="27" font-weight="bold" text-anchor="end">${text}</text>
     </g>`;
   }).join('\n');
@@ -42,6 +44,28 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
 }
 
 export function posters(data) {
+  poster({id:'world-generation', title:'World generation', metric:'Sustained saved chunks per second  ·  Higher is better',
+    caption:'24 logical CPUs  ·  64-chunk radius  ·  Two passes  ·  Save flush included',
+    note:'Same Minecraft 26.3 seed with no players. All target chunks verified on disk before shutdown.',
+    labels:{pillow:'PillowMC', paper:'Paper + Chunky', c2me:'Fabric + C2ME'},
+    values:data.world.many.sustained, digits:1});
+  poster({id:'hoppers', title:'100,000 active hoppers', metric:'Median milliseconds per tick  ·  Lower is better',
+    caption:'100,000 hoppers  ·  5.7M items moved  ·  Mixed cooking blocks and entities',
+    note:'Each hopper feeds its own barrel across 49 chunks. PillowMC matches Stock Spigot smelt parity.',
+    labels:{pillow:'PillowMC', vanilla:'Vanilla 26.3', stock:'Stock Spigot'},
+    values:data.hopper[100000], digits:2});
+  poster({id:'pi4', title:'Raspberry Pi 4 world gen', metric:'Saved chunks per second (625 chunks)  ·  Higher is better',
+    host:'Minecraft 26.3   /   Raspberry Pi 4 (ARM64)   /   Java 25',
+    caption:'4x Cortex-A72 ARM64  ·  1 GiB heap  ·  625 chunks saved to disk',
+    note:'4.07x faster than Stock Spigot (36.37 s vs 147.86 s). Scalar mode peaks 298 MiB lower in RSS.',
+    labels:{pillow:'PillowMC (Vector)', scalar:'PillowMC (Scalar)', stock:'Stock Spigot'},
+    values:data.pi4.genCps, digits:2});
+  poster({id:'pi4-memory', title:'Raspberry Pi 4 memory', metric:'Peak process RSS in MiB (1,024 chunks)  ·  Lower is better',
+    host:'Minecraft 26.3   /   Raspberry Pi 4 (ARM64)   /   Java 25',
+    caption:'1,024 chunks loaded and released  ·  1 GiB G1GC profile  ·  0.0 MiB swap',
+    note:'37.4% lower peak RAM than Stock Spigot (506.2 vs 808.7 MiB). Also tested at -Xmx512M SerialGC (542.4 MiB).',
+    labels:{pillow:'PillowMC Wave V', stock:'Stock Spigot'},
+    values:data.pi4.ram1g.peak, digits:1});
   poster({id:'aot', title:'Java 25 AOT startup', metric:'Mean seconds to ready  ·  Lower is better',
     caption:'24 logical CPUs  ·  Two starts per profile  ·  6 GiB heap  ·  No plugins or players',
     note:'Training and library extraction excluded. Direct classpath is experimental and bypasses the Spigot bootstrap.',
@@ -54,7 +78,7 @@ export function posters(data) {
   poster({id:'memory', title:'Server memory', metric:'Process tree PSS in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
     note:'24 logical CPUs. No players or plugins. Java heap from 512 MiB to 4 GiB. No forced garbage collection.',
-    labels:{calcite:'Calcite', pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot', paper:'Paper'},
+    labels:{pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot', paper:'Paper'},
     values:data.memory['1024'], digits:2});
   const jvms = {pillow:'PillowMC', vanilla:'Vanilla', spigot:'Stock Spigot'};
   poster({id:'elastic', art:'memory', title:'Tuned 4 GiB heap', metric:'Process tree PSS in MiB  ·  Lower is better',
@@ -63,8 +87,8 @@ export function posters(data) {
     labels:jvms, values:data.budget.elastic['1024'], digits:2});
   poster({id:'small', art:'memory', title:'512 MiB Java heap limit', metric:'Process tree PSS in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
-    note:'Two logical CPUs. Same G1 settings for each JVM. Calcite used native defaults. No players or plugins.',
-    labels:{calcite:'Calcite', ...jvms}, values:data.budget.small['1024'], digits:2});
+    note:'Two logical CPUs. Same G1 settings for each JVM. No players or plugins.',
+    labels:jvms, values:data.budget.small['1024'], digits:2});
   poster({id:'live', art:'memory', title:'Live Java heap', metric:'Reachable Java objects in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
     note:'24 logical CPUs. No players or plugins. Full GC before each reading. Excludes native allocations and unused heap.',

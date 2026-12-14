@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wiki · Developers &amp; Safety — PillowMC</title>
+  <meta name="description" content="Build PillowMC from source, use built-in Paper async APIs, understand LambdaMetafactory event dispatch, and run the 345-file safety audit harness.">
+  <meta name="theme-color" id="theme-color" content="#e1c2ff">
+  <link rel="icon" href="../pillow.svg">
+  <script>
+    (() => {
+      const system = window.matchMedia?.('(prefers-color-scheme: dark)');
+      let preference;
+      try { const s = localStorage.getItem('theme'); if (s === 'light' || s === 'dark') preference = s; } catch {}
+      function applyTheme() {
+        const theme = preference ?? (system?.matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+        document.getElementById('theme-color').content = theme === 'dark' ? '#130f22' : '#e1c2ff';
+      }
+      applyTheme();
+      document.addEventListener('DOMContentLoaded', () => {
+        applyTheme();
+        const btn = document.getElementById('theme');
+        if (btn) btn.onclick = () => {
+          preference = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+          applyTheme();
+          try { localStorage.setItem('theme', preference); } catch {}
+        };
+      });
+    })();
+  </script>
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="../index.html"><img src="../pillow.svg" alt="" width="45" height="31">PillowMC</a>
+      <nav aria-label="Wiki header">
+        <div id="nav" style="display:flex;">
+          <a href="../index.html">Home</a>
+          <a href="../index.html#downloads">Downloads</a>
+          <a href="index.html">Wiki</a>
+          <a class="button" href="https://github.com/christianwdev/PillowMC">GitHub</a>
+        </div>
+      </nav>
+      <button id="theme" type="button" aria-label="Toggle theme" title="Toggle theme">
+        <svg class="icon moon" aria-hidden="true"><use href="#moon"/></svg>
+        <svg class="icon sun" aria-hidden="true"><use href="#sun"/></svg>
+      </button>
+    </div>
+  </header>
+  <main class="wrap wiki-shell">
+    <aside class="wiki-sidebar" aria-label="Wiki navigation">
+      <h2>PillowMC Wiki</h2>
+      <ul>
+        <li><a href="index.html">Getting Started</a></li>
+        <li><a href="configuration.html">Configuration (pillow.yml)</a></li>
+        <li><a href="commands.html">Commands &amp; Permissions</a></li>
+        <li><a href="tuning.html">JVM, AOT &amp; Raspberry Pi</a></li>
+        <li><a href="storage.html">Storage &amp; Compression</a></li>
+        <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
+        <li><a href="developers.html" aria-current="page">Developers &amp; Safety</a></li>
+      </ul>
+    </aside>
+    <article class="wiki-article">
+      <h1>Developers &amp; Safety</h1>
+      <p class="lead">Build PillowMC from source, target built-in Paper async APIs, and inspect the 345-file automated audit and verification harness.</p>
+
+      <h2 id="build">Building from Source</h2>
+      <p>Install Git and JDK 25, download Spigot <code>BuildTools.jar</code> into <code>buildtools\BuildTools.jar</code>, and run:</p>
+      <pre><code>Push-Location .\buildtools
+java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
+Pop-Location
+
+.\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools</code></pre>
+      <p>The finished bootstrap JAR is written to <code>buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar</code>. After editing patched files, export updated diffs with <code>.\scripts\export-patches.ps1</code>.</p>
+
+      <h2 id="paper-apis">Supported Paper Async APIs</h2>
+      <p>PillowMC ships strict, main-thread-safe implementations of the Paper async chunk &amp; teleport methods directly on Spigot-API without spoofing <code>PaperConfig</code>:</p>
+      <ul>
+        <li><code>World.getChunkAtAsync(int x, int z, boolean gen, boolean urgent)</code> (plus overloads &amp; <code>Consumer&lt;Chunk&gt;</code> callbacks)</li>
+        <li><code>World.getChunkAtAsyncUrgently(int x, int z)</code> &amp; <code>getChunkAtAsyncUrgently(Location)</code></li>
+        <li><code>Entity.teleportAsync(Location, TeleportCause)</code></li>
+        <li><code>Server.getTPS()</code>, <code>getAverageTickTime()</code>, and <code>getTickTimes()</code></li>
+      </ul>
+      <p>When <code>gen=false</code>, PillowMC prefetches chunk and POI data off-thread and never creates a generation ticket for missing or incomplete chunks. All callbacks execute strictly on the primary server thread.</p>
+
+      <h2 id="event-dispatch">Direct Event Dispatch (<code>LambdaMetafactory</code>)</h2>
+      <p>PillowMC compiles plugin <code>@EventHandler</code> methods at registration time using per-<code>PluginClassLoader</code> hidden lookup anchors and <code>LambdaMetafactory</code>—eliminating reflection overhead while preserving Stock Spigot’s exact <code>isCancelled()</code> evaluation order, reentrant executor swaps, timings toggles, and <code>EventException</code> wrapping.</p>
+
+      <h2 id="audit">Safety Audit &amp; Regression Harness</h2>
+      <ul>
+        <li><strong>100% file coverage map:</strong> <code>node scripts/audit-report.mjs --check</code> verifies that all <strong>345</strong> modified server files (108 Spigot patches, 215 Vanilla patches, 8 API patches, 14 original classes) are mapped across <strong>55 Java verifiers</strong> and <strong>22 coverage groups</strong>.</li>
+        <li><strong>15 Safety Hardening suites:</strong> Run <code>node scripts/test.mjs SafetyHardening LifecycleResilience</code> to exercise concurrency invariants, packet ordering barriers, chunk-cache invalidation, config atomic rollback, secret redaction, and FIFO async config I/O.</li>
+        <li><strong>Verified plugin compatibility:</strong> WorldEdit, WorldGuard, LuckPerms, PlaceholderAPI, CoreProtect, GriefPrevention, and Multiverse-Core passed write/read/restart cross-server verification and 12/48-client tracking suites.</li>
+      </ul>
+      <pre><code>node scripts/audit-report.mjs --check
+node scripts/test.mjs SafetyHardening LifecycleResilience
+node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs benchmarks/capacity/metrics.test.mjs</code></pre>
+      <p>See <a href="https://github.com/christianwdev/PillowMC/blob/main/docs/auditor-guide.md">docs/auditor-guide.md ↗</a> and <a href="https://github.com/christianwdev/PillowMC/blob/main/docs/development.md">docs/development.md ↗</a> for deep engineering notes.</p>
+
+      <div class="wiki-pager">
+        <a href="benchmarks.html">← Benchmarks &amp; Methodology</a>
+        <a href="index.html">Back to Wiki Home ↑</a>
+      </div>
+    </article>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="../index.html"><img src="../pillow.svg" alt="" width="34" height="24">PillowMC</a>
+      <span>MIT License · <a href="../index.html">Homepage</a> · <a href="https://github.com/christianwdev/PillowMC">GitHub</a></span>
+    </div>
+  </footer>
+</body>
+</html>

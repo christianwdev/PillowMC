@@ -438,3 +438,57 @@ export function packetSeries(results) {
   }
   return series;
 }
+
+export function pi4Series(pi4) {
+  assert.match(pi4.builds.pillow_sha256, /^[0-9a-f]{64}$/);
+  assert.match(pi4.builds.stock_sha256, /^[0-9a-f]{64}$/);
+  assert.notEqual(pi4.builds.pillow_sha256, pi4.builds.stock_sha256);
+  const g = pi4.generation_625_chunks;
+  for (const k of ['stock_spigot', 'pillow_wave_v_vector', 'pillow_wave_v_scalar']) {
+    assert.equal(g[k].chunks, 625);
+    assert.ok(g[k].cps > 0 && g[k].wall_s > 0 && g[k].peak_rss_mb > 0);
+  }
+  const m1g = pi4.memory_1024_chunks_1g_g1gc;
+  const m512 = pi4.memory_1024_chunks_512m_serialgc;
+  for (const m of [m1g, m512]) {
+    for (const k of ['stock_spigot', 'pillow_wave_v']) {
+      assert.ok(m[k].peak_rss_mb > 0);
+      for (const p of ['idle', '256_chunks', '1024_chunks', 'released']) {
+        assert.ok(m[k].phases[p].rss_mb > 0);
+        assert.equal(m[k].phases[p].swap_mb, 0);
+      }
+    }
+  }
+  return {
+    hardware: pi4.host.hardware,
+    genCps: {
+      pillow: g.pillow_wave_v_vector.cps,
+      scalar: g.pillow_wave_v_scalar.cps,
+      stock: g.stock_spigot.cps
+    },
+    genWall: {
+      pillow: g.pillow_wave_v_vector.wall_s,
+      scalar: g.pillow_wave_v_scalar.wall_s,
+      stock: g.stock_spigot.wall_s
+    },
+    genPeakRss: {
+      pillow: g.pillow_wave_v_vector.peak_rss_mb,
+      scalar: g.pillow_wave_v_scalar.peak_rss_mb,
+      stock: g.stock_spigot.peak_rss_mb
+    },
+    ram1g: {
+      idle: { pillow: m1g.pillow_wave_v.phases.idle.rss_mb, stock: m1g.stock_spigot.phases.idle.rss_mb },
+      256: { pillow: m1g.pillow_wave_v.phases['256_chunks'].rss_mb, stock: m1g.stock_spigot.phases['256_chunks'].rss_mb },
+      1024: { pillow: m1g.pillow_wave_v.phases['1024_chunks'].rss_mb, stock: m1g.stock_spigot.phases['1024_chunks'].rss_mb },
+      released: { pillow: m1g.pillow_wave_v.phases.released.rss_mb, stock: m1g.stock_spigot.phases.released.rss_mb },
+      peak: { pillow: m1g.pillow_wave_v.peak_rss_mb, stock: m1g.stock_spigot.peak_rss_mb }
+    },
+    ram512: {
+      idle: { pillow: m512.pillow_wave_v.phases.idle.rss_mb, stock: m512.stock_spigot.phases.idle.rss_mb },
+      256: { pillow: m512.pillow_wave_v.phases['256_chunks'].rss_mb, stock: m512.stock_spigot.phases['256_chunks'].rss_mb },
+      1024: { pillow: m512.pillow_wave_v.phases['1024_chunks'].rss_mb, stock: m512.stock_spigot.phases['1024_chunks'].rss_mb },
+      released: { pillow: m512.pillow_wave_v.phases.released.rss_mb, stock: m512.stock_spigot.phases.released.rss_mb },
+      peak: { pillow: m512.pillow_wave_v.peak_rss_mb, stock: m512.stock_spigot.peak_rss_mb }
+    }
+  };
+}

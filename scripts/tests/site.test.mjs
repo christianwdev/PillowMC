@@ -1,33 +1,32 @@
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
-import { aotSeries, budgetSeries, compilerSeries, compressionSeries, connectedMemory, eventSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
+import { aotSeries, budgetSeries, compilerSeries, compressionSeries, connectedMemory, eventSeries, generationPair, memorySeries, mobSeries, packetSeries, pi4Series, trackingSeries, wireSeries } from '../site-results.mjs';
 
-test('Every benchmark and resource has one direct link in the main navigation', () => {
+test('Every homepage section and wiki page is linked cleanly with valid targets', () => {
   const html = readFileSync('site/index.html', 'utf8');
   const nav = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
   const sections = [...html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
   const links = [...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(sections, ['downloads','aot','generation','hoppers','memory','packets','compression',
-    'tracking','mobs','wires','events','latest','plugins','estimate','method']);
+  assert.deepEqual(sections, ['why', 'downloads', 'raspberry-pi', 'generation', 'memory', 'hoppers', 'subsystems', 'estimate', 'wiki-hub']);
   assert.ok(html.includes('<title>PillowMC</title>') && html.includes('<h1>PillowMC</h1>'));
   assert.match(html, /href="#downloads">.*Download 26\.3/);
-  assert.match(html, /href="#generation">Explore benchmarks/);
+  assert.match(html, /href="#raspberry-pi">Explore benchmarks/);
+  assert.match(html, /href="wiki\/index\.html".*Read the Wiki/);
   assert.equal(new Set(sections).size, sections.length);
   assert.deepEqual(links.sort(), sections.sort());
-  const icons = [...nav.matchAll(/<a href="#([^"]+)"><img src="([^"]+)" alt="">([^<]+)<\/a>/g)];
-  assert.deepEqual(icons.map(m => m[1]).sort(), ['compression','events','generation','hoppers','latest','memory','mobs','packets','tracking','wires']);
-  for (const [, id, icon, label] of icons) {
-    const section = html.split('<section id="' + id + '"')[1].split('</section>')[0];
-    assert.ok(section.includes('<h2><img src="' + icon + '" alt="">' + label + '</h2>'), id);
-    assert.match(readFileSync('site/' + icon, 'utf8'), /^<svg /);
-  }
-  assert.match(nav, /<a href="#aot">Java 25 AOT<\/a>/);
-  assert.ok(nav.includes('<img src="aot.svg" alt="">') && html.includes('<h2><img src="aot.svg" alt="">Java 25 AOT startup</h2>'));
   for (const [, id] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(' id="' + id + '"'), id);
+
+  const wikiPages = ['index.html', 'configuration.html', 'commands.html', 'tuning.html', 'storage.html', 'benchmarks.html', 'developers.html'];
+  for (const page of wikiPages) {
+    const content = readFileSync('site/wiki/' + page, 'utf8');
+    assert.ok(content.includes('wiki.css'), page);
+    assert.ok(content.includes('aria-current="page"'), page);
+    for (const other of wikiPages) assert.ok(content.includes('href="' + other + '"'), page + ' -> ' + other);
+  }
 });
 
 const catalog = JSON.parse(readFileSync('site/downloads.json', 'utf8'));
@@ -42,7 +41,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
   assert.equal(catalog.versions[0].minecraft, '26.3');
-  assert.equal(catalog.versions[0].latest.commit, '6ec57d6');
+  assert.equal(catalog.versions[0].latest.commit, '51529bf');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
@@ -719,6 +718,8 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   const mobs = load('mob_contacts_wave_v_i5_12600k.json');
   const track48 = load('tracking_48_wave_v_i5_12600k.json');
   const pi4 = load('pi4_wave_v_arm64.json');
+  const pi4Data = pi4Series(pi4);
+  assert.ok(pi4Data.genCps.pillow > 17.0 && pi4Data.ram1g.peak.pillow < 520 && pi4Data.ram512.peak.pillow < 560);
 
   assert.equal(cap40.builds.pillow, expectedPillow);
   assert.equal(cap32.builds.pillow, expectedPillow);
@@ -743,8 +744,37 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   assert.ok(pi4.memory_1024_chunks_512m_serialgc.pillow_wave_v.peak_rss_mb < 560);
 
   const html = readFileSync('site/index.html', 'utf8');
-  assert.ok(html.includes('id="latest"'));
-  assert.ok(html.includes('345 changed source files'));
+  assert.ok(html.includes('id="raspberry-pi"'));
+  assert.ok(html.includes('4.07× faster'));
   assert.ok(html.includes('18.45 TPS mean'));
-  assert.ok(html.includes('15.86× tracking'));
+  assert.ok(html.includes('15.86× faster'));
+});
+
+test('Built website, posters, wiki and README exclude Calcite and render cleanly', () => {
+  execFileSync(process.execPath, ['scripts/build-pages.mjs'], { stdio: 'pipe' });
+  const checkClean = path => {
+    const text = readFileSync(path, 'utf8');
+    assert.doesNotMatch(text, /calcite/i, path + ' must not mention Calcite');
+  };
+  checkClean('README.md');
+  checkClean('_site/index.html');
+  checkClean('_site/site.js');
+  for (const file of readdirSync('_site')) {
+    if (file.endsWith('.svg')) checkClean('_site/' + file);
+  }
+  assert.ok(existsSync('_site/pillowmc-pi4.svg'));
+  assert.ok(existsSync('_site/pillowmc-pi4-memory.svg'));
+  assert.ok(existsSync('_site/pillowmc-world-generation.svg'));
+  assert.ok(existsSync('_site/pillowmc-hoppers.svg'));
+  assert.ok(!existsSync('_site/pillowmc-world-generation.png'));
+  assert.ok(!existsSync('_site/pillowmc-hoppers.png'));
+  for (const file of readdirSync('_site/wiki')) {
+    if (file.endsWith('.html')) {
+      checkClean('_site/wiki/' + file);
+      const html = readFileSync('_site/wiki/' + file, 'utf8');
+      assert.match(html, /\.\.\/style\.css\?v=[0-9a-f]{12}/, file + ' cache-busted style.css');
+      assert.match(html, /wiki\.css\?v=[0-9a-f]{12}/, file + ' cache-busted wiki.css');
+      assert.ok(!html.includes('COMPILER_TABLES') && !html.includes('CONNECTED_MEASUREMENTS'), file + ' placeholders replaced');
+    }
+  }
 });
