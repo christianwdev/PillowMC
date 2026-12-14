@@ -749,8 +749,10 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   const html = readFileSync('site/index.html', 'utf8');
   const visibleHtml = html.replace(/<svg[\s\S]*?<\/svg>/g, '');
   assert.ok(html.includes('id="benchmarks"'));
-  assert.ok(html.includes('4.07× faster'));
-  assert.ok(html.includes('37% less RAM'));
+  assert.ok(html.includes('Up to 48× faster'));
+  assert.ok(html.includes('Up to 10× faster'));
+  assert.ok(html.includes('Up to 4× faster'));
+  assert.ok(html.includes('Up to 37% less RAM'));
   assert.ok(html.includes('value="pi4"'));
   assert.doesNotMatch(visibleHtml, /\b(Wave V|M21|Scalar|PSS|G1GC|SerialGC)\b/i);
 });

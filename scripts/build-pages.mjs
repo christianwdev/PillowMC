@@ -162,7 +162,20 @@ function labelWikiTables(html) {
   });
 }
 
-// Cache-bust stylesheets on every Wiki page and stamp mobile table labels.
+// Inject a native mobile page selector into the Wiki sidebar so phones never scroll sideways.
+function addMobileWikiSelect(html) {
+  const aside = html.match(/<aside class="wiki-sidebar"[^>]*>([\s\S]*?)<\/aside>/);
+  if (!aside) return html;
+  const options = [...aside[1].matchAll(/<a href="([^"]+)"([^>]*)>([\s\S]*?)<\/a>/g)].map(([, href, attrs, label]) => {
+    const selected = attrs.includes('aria-current="page"') ? ' selected' : '';
+    return `<option value="${href}"${selected}>${label.trim()}</option>`;
+  }).join('');
+  if (!options) return html;
+  const select = `<select class="select wiki-mobile-nav" aria-label="Wiki pages" onchange="if(this.value)location.href=this.value">${options}</select>\n      `;
+  return html.replace('<ul>', select + '<ul>');
+}
+
+// Cache-bust stylesheets on every Wiki page and stamp mobile table labels + mobile nav select.
 if (existsSync('_site/wiki')) {
   for (const file of readdirSync('_site/wiki')) {
     if (!file.endsWith('.html')) continue;
@@ -176,7 +189,7 @@ if (existsSync('_site/wiki')) {
       '<tr><th scope="row">' + (key === 'pillow' ? 'PillowMC' : 'Stock Spigot') + '</th><td>' + result.pss.toFixed(2) +
       ' MiB</td><td>' + result.live.toFixed(2) + ' MiB</td></tr>').join(''));
     html = labelWikiTables(html);
-    html = html.replace('</body>', '<script>document.querySelector(\'.wiki-sidebar [aria-current="page"]\')?.scrollIntoView({inline:"center",block:"nearest"});</script>\n</body>');
+    html = addMobileWikiSelect(html);
     writeFileSync('_site/wiki/' + file, html);
   }
 }
