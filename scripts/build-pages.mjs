@@ -9,6 +9,7 @@ import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
 const world = JSON.parse(read('benchmarks/results/comparison_ryzen_9900x.json'));
+const worldPillow = JSON.parse(read('benchmarks/results/generation_pair_ryzen_9900x.json'));
 const hopper = JSON.parse(read('benchmarks/results/hoppers_ryzen_9900x.json'));
 
 function positive(value) {
@@ -102,7 +103,8 @@ for (const cpu of ['one', 'many']) {
   data.world[cpu] = {};
   for (const phase of ['first', 'sustained', 'all']) {
     const rates = data.world[cpu][phase] = {};
-    for (const engine of ['pillow', 'paper', 'c2me']) {
+    rates.pillow = positive(worldPillow[cpu].pillow[phase].cps);
+    for (const engine of ['paper', 'c2me']) {
       rates[engine] = positive(world[cpu][engine][phase].cps);
     }
   }

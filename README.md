@@ -93,11 +93,11 @@ Measured on the latest signed-off build (`51529bf`, `SHA-256 b109209f...`, 345 a
 
 | Server | 1 CPU · first area | 1 CPU · sustained | 24 CPUs · first area | 24 CPUs · sustained |
 | --- | ---: | ---: | ---: | ---: |
-| **PillowMC** | **196.0** | **236.0** | **2,072.5** | **2,289.8** |
+| **PillowMC** | **195.6** | **252.8** | **2,177.3** | **2,597.2** |
 | Paper + Chunky | 88.7 | 94.3 | 830.7 | 925.3 |
 | Fabric + C2ME + Chunky | 74.0 | 77.4 | 750.0 | 812.2 |
 
-Rates are **saved chunks per second** on Minecraft 26.3 with the same seed, save flushes included, and on-disk verification before shutdown ([raw samples](benchmarks/results/comparison_ryzen_9900x.json)).
+Rates are **saved chunks per second** on Minecraft 26.3 with the same Ryzen 9 9900X host and seed, save flushes included, and on-disk verification before shutdown ([PillowMC raw samples](benchmarks/results/generation_pair_ryzen_9900x.json), [Paper & C2ME raw samples](benchmarks/results/comparison_ryzen_9900x.json)).
 
 | Workload | PillowMC | Stock Spigot |
 | --- | ---: | ---: |
