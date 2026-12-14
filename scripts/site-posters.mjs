@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 
 // Inline the site's pixel icons. Standalone downloads need no external assets or scripts.
-function poster({id, title, metric, caption, labels, values, digits, note, art = id}) {
+function poster({id, title, metric, caption, labels, values, digits, note, art = id, host = 'Minecraft 26.3   /   Ryzen 9 9900X   /   Ubuntu 24.04'}) {
   const icon = readFileSync('site/' + (art === 'packets' ? 'packet' : art) + '.svg', 'utf8')
     .replace('<svg ', '<svg x="1090" y="40" width="94" height="94" ');
   const keys = Object.keys(labels);
@@ -28,7 +28,7 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
     <rect width="1240" height="700" fill="#faf9ff"/>
     <g font-family="Arial, sans-serif" fill="#281b4b">
       <text x="58" y="60" font-size="25" font-weight="bold" fill="#653de0">PillowMC</text>
-      <text x="206" y="60" font-size="20" fill="#64597a">Minecraft 26.3   /   Ryzen 9 9900X   /   Ubuntu 24.04</text>
+      <text x="206" y="60" font-size="20" fill="#64597a">${host}</text>
       <text x="56" y="133" font-size="60" font-weight="bold">${title}</text>
       <text x="58" y="183" font-size="26" fill="#5b4d75">${metric}</text>
       ${icon}
@@ -90,8 +90,9 @@ export function posters(data) {
     labels:{pillow:'PillowMC', stock:'Stock Spigot'},
     values:data.mobs.tick50, digits:2});
   poster({id:'compression', title:'Chunk packet compression', metric:'Packets per second  ·  Higher is better',
-    caption:'One logical CPU  ·  Median of three starts  ·  13,500 timed packets per run  ·  Java 25',
-    note:'225 captured Spigot packets. Optional libdeflate produced 0.52% more bytes. Excludes encoding and delivery.',
-    labels:{pillow:'PillowMC default', native:'PillowMC + libdeflate', stock:'Stock Spigot'},
+    host:'Minecraft 26.3   /   Intel Core i5-12600K   /   Java 25',
+    caption:'One logical CPU  ·  Median of three starts  ·  13,500 timed packets  ·  225 captured Spigot packets',
+    note:'Pure-Java FastDeflater default: 2.98x faster (+2.88% bytes, 11.8 heap B/pkt). Optional libdeflate: 3.64x faster (+0.03% bytes).',
+    labels:{pillow:'PillowMC FastDeflate', native:'PillowMC + libdeflate', jdk:'PillowMC JDK', stock:'Stock Spigot'},
     values:data.compression.rate, digits:0});
 }

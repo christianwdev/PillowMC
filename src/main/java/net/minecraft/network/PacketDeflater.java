@@ -12,15 +12,14 @@ import org.jspecify.annotations.Nullable;
 /** One bounded workspace shared by the connections on a Netty event loop. */
 final class PacketDeflater {
     private static final int LIMIT = 128 * 1024;
-    private static final boolean LOW_HEAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
-    private static final int RETAINED_BUF_CAP = LOW_HEAP ? 32 * 1024 : LIMIT;
+    private static final int INITIAL_BUF_CAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L ? 32 * 1024 : LIMIT;
     private static final ThreadLocal<PacketDeflater> LOCAL = ThreadLocal.withInitial(PacketDeflater::create);
     private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
 
     private static final class FastScratch {
         private int level = -1;
         private @Nullable FastDeflater deflater;
-        private byte[] outBuf = new byte[FastDeflater.maxCompressedSize(RETAINED_BUF_CAP)];
+        private byte[] outBuf = new byte[FastDeflater.maxCompressedSize(INITIAL_BUF_CAP)];
         private byte @Nullable [] inBuf;
 
         FastDeflater deflater() {
@@ -38,10 +37,8 @@ final class PacketDeflater {
             if (needed <= this.outBuf.length) {
                 return this.outBuf;
             }
-            byte[] grown = new byte[needed];
-            if (!LOW_HEAP) {
-                this.outBuf = grown;
-            }
+            byte[] grown = new byte[Math.min(FastDeflater.maxCompressedSize(LIMIT), Math.max(needed, this.outBuf.length << 1))];
+            this.outBuf = grown;
             return grown;
         }
 
@@ -50,11 +47,8 @@ final class PacketDeflater {
             if (buf != null && buf.length >= length) {
                 return buf;
             }
-            if (LOW_HEAP && length > RETAINED_BUF_CAP) {
-                return new byte[length];
-            }
-            int alloc = LOW_HEAP ? RETAINED_BUF_CAP : LIMIT;
-            this.inBuf = buf = new byte[Math.max(alloc, length)];
+            int cap = Math.min(LIMIT, Math.max(length, buf == null ? INITIAL_BUF_CAP : (buf.length << 1)));
+            this.inBuf = buf = new byte[cap];
             return buf;
         }
     }

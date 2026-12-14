@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from measure_packets import digest, run, validate
 
-ENGINES = ("stock", "jdk", "native")
+ENGINES = ("stock", "jdk", "fast", "native")
 FLAGS = ["-Xms512M", "-Xmx512M"]
 
 
@@ -74,6 +74,8 @@ def main():
             cmd = ["taskset", "-c", str(args.cpu), "java", *FLAGS]
             if engine == "jdk":
                 cmd.append("-Dpillowmc.fastDeflate=false")
+            elif engine == "fast":
+                cmd.append("-Dpillow.test.fastDeflate=true")
             elif engine == "native":
                 cmd.extend(["--enable-native-access=ALL-UNNAMED", "-Dpillowmc.nativePackets=true",
                             "-Dpillowmc.fastDeflate=false", "-Dpillow.test.nativePackets=true",
@@ -84,7 +86,7 @@ def main():
             with log.open("x") as stream:
                 subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, cwd=args.work,
                                stdin=subprocess.DEVNULL, timeout=180, check=True)
-            key = "native" if engine == "native" else "jdk"
+            key = engine if engine in ("fast", "native") else "jdk"
             rows = parse(log.read_text(), sizes.get(key))
             sizes[key] = rows[0]["bytes"]
             if digest(corpus) != info["corpus"]:

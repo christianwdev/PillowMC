@@ -21,7 +21,7 @@ For current PillowMC builds, add `--add-modules=jdk.incubator.vector` before `-j
 
 Worker counts configure different pools. The **CPU allowance** is the same within each column. On one CPU the runner requests one worker and pins the entire process tree, including compilation, lighting and I/O. On all CPUs it lets each server use CPUs 0–23. The three Java servers use compact object headers and `--add-modules=jdk.incubator.vector`. View and simulation distances are 6 on Java and 10 on Calcite.
 
-PillowMC uses JDK compression by default. This test explicitly enables [native compression](docker/README.md#optional-libdeflate-chunk-saves). Its 16-worker setting was selected during earlier tuning on this machine and seed. Paper and C2ME use the same numeric worker setting without a separate tuning sweep. The servers use different schedulers, generators and save implementations. The figures apply to these configurations. They cannot isolate the effect of the implementation language.
+Current PillowMC builds use pure-Java `FastDeflater` compression by default (`settings.compression.fast-deflate: true`, with JDK `Deflater` fallback when disabled). This historical comparison explicitly enabled [native compression](docker/README.md#optional-libdeflate-chunk-saves). Its 16-worker setting was selected during earlier tuning on this machine and seed. Paper and C2ME use the same numeric worker setting without a separate tuning sweep. The servers use different schedulers, generators and save implementations. The figures apply to these configurations. They cannot isolate the effect of the implementation language.
 
 ### Two-server follow-up
 

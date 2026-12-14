@@ -51,9 +51,10 @@ data.tracking = {
   12:trackingSeries(JSON.parse(read('benchmarks/results/tracking_ryzen_9900x.json'))),
   48:trackingSeries(JSON.parse(read('benchmarks/results/tracking_48_ryzen_9900x.json')), 48)
 };
-const compression = JSON.parse(read('benchmarks/results/compression_ryzen_9900x.json'));
-data.compression = compressionSeries(compression, packets);
-data.pair = generationPair(JSON.parse(read('benchmarks/results/generation_pair_ryzen_9900x.json')), world, compression);
+const compressionLegacy = JSON.parse(read('benchmarks/results/compression_ryzen_9900x.json'));
+const compression = JSON.parse(read('benchmarks/results/compression_i5_12600k.json'));
+data.compression = compressionSeries(compression);
+data.pair = generationPair(JSON.parse(read('benchmarks/results/generation_pair_ryzen_9900x.json')), world, compressionLegacy);
 for (const cpu of ['one', 'many']) {
   data.world[cpu] = {};
   for (const phase of ['first', 'sustained', 'all']) {

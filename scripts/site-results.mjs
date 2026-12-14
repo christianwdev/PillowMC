@@ -262,23 +262,34 @@ function samplePss(results, engines) {
   return series;
 }
 
-export function compressionSeries(results, packets) {
-  assert.deepEqual(results.payload, packets.payload);
-  assert.equal(results.hashes.stock, packets.builds.stock);
+export function compressionSeries(results, packets = null) {
+  if (packets) {
+    assert.deepEqual(results.payload, packets.payload);
+    assert.equal(results.hashes.stock, packets.builds.stock);
+  } else {
+    assert.ok(Number.isSafeInteger(results.payload?.bytes_per_pass) && results.payload.bytes_per_pass > 0);
+    assert.match(results.payload.chunk, /^[0-9a-f]{64}$/);
+    assert.match(results.payload.light, /^[0-9a-f]{64}$/);
+    assert.match(results.hashes.stock, /^[0-9a-f]{64}$/);
+  }
   assert.notEqual(results.hashes.stock, results.hashes.candidate);
   assert.equal(results.corpus_bytes, results.payload.bytes_per_pass + 225 * 5);
   for (const key of ['candidate', 'libdeflate', 'plugin']) assert.match(results.hashes[key], /^[0-9a-f]{64}$/);
   assert.match(results.corpus, /^[0-9a-f]{64}$/);
-  assert.equal(results.samples.length, 9);
+  const hasFast = results.samples.some(sample => sample.engine === 'fast');
+  const engines = hasFast ? ['stock', 'jdk', 'fast', 'native'] : ['stock', 'jdk', 'native'];
+  assert.equal(results.samples.length, engines.length * 3);
   const series = {rate:{}, bytes:{}, heap:{}};
   const sizes = {};
-  for (const engine of ['stock', 'jdk', 'native']) {
-    const key = engine === 'jdk' ? 'pillow' : engine;
+  for (const engine of engines) {
+    const key = hasFast
+      ? (engine === 'fast' ? 'pillow' : engine)
+      : (engine === 'jdk' ? 'pillow' : engine);
     const runs = results.samples.filter(sample => sample.engine === engine);
     assert.deepEqual(runs.map(r => r.rotation).sort(), [1, 2, 3]);
     const measurements = runs.map(({passes}) => {
       assert.deepEqual(passes.map(p => p.phase), [-1, 0, 1, 2, 3, 4]);
-      const codec = engine === 'native' ? 'native' : 'jdk';
+      const codec = (engine === 'native' || engine === 'fast') ? engine : 'jdk';
       for (const p of passes) {
         assert.equal(p.packets, 2700);
         assert.ok([p.bytes, p.ns, p.cpu_ns].every(n => Number.isSafeInteger(n) && n > 0));

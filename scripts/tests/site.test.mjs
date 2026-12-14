@@ -42,7 +42,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
   assert.equal(catalog.versions[0].minecraft, '26.3');
-  assert.equal(catalog.versions[0].latest.commit, '9b74a8c');
+  assert.equal(catalog.versions[0].latest.commit, '6ec57d6');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
@@ -270,6 +270,26 @@ test('Compression chart checks inputs, rotations, byte counts and excludes warmu
     const copy = structuredClone(data);
     change(copy);
     assert.throws(() => compressionSeries(copy, packets));
+  }
+
+  // Four-engine FastDeflater benchmark (stock, jdk fallback, fast default, native libdeflate)
+  const fastData = JSON.parse(readFileSync('benchmarks/results/compression_i5_12600k.json', 'utf8'));
+  const fastSeries = compressionSeries(fastData);
+  assert.equal(fastSeries.bytes.jdk, fastSeries.bytes.stock);
+  assert.ok(fastSeries.rate.pillow > fastSeries.rate.stock * 2.5);
+  assert.ok(fastSeries.rate.native > fastSeries.rate.pillow);
+  assert.ok(fastSeries.heap.pillow < 20 && fastSeries.heap.stock > 40000);
+  for (const row of fastData.samples) row.passes[0].ns = 1;
+  assert.deepEqual(compressionSeries(fastData), fastSeries);
+  for (const change of [
+    d => d.samples.pop(),
+    d => d.samples[0].passes[1].bytes++,
+    d => d.corpus_bytes++,
+    d => d.hashes.stock = d.hashes.candidate
+  ]) {
+    const copy = structuredClone(fastData);
+    change(copy);
+    assert.throws(() => compressionSeries(copy));
   }
 });
 

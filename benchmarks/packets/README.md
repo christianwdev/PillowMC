@@ -45,19 +45,26 @@ Only a complete comparison creates `packets/result.json`. The raw data includes 
 
 ## Packet compression
 
-[All nine JVM runs](../results/compression_ryzen_9900x.json) · [Capture and measurement](measure_compression.py) · [Correctness verifier](../../scripts/tools/VerifyPacketCompression.java)
+[All 12 JVM runs (4 encoders, i5-12600K)](../results/compression_i5_12600k.json) · [Earlier 9-run JDK/libdeflate archive (Ryzen 9 9900X)](../results/compression_ryzen_9900x.json) · [Capture and measurement](measure_compression.py) · [Correctness verifier](../../scripts/tools/VerifyPacketCompression.java)
 
-Every run compresses identical bytes from **stock** on the same 225 chunks, including the packet ID. The dedicated host used Temurin 25.0.5.1, a 512 MiB heap, one logical CPU (3) and direct Netty buffers. Each fresh JVM verifies the capture, warms up for 2,700 frames and measures five batches of 2,700. For each metric we sum the five batches, normalize over all 13,500 frames and take the median across three JVMs. Each implementation ran once in each position. The Java allocation counter covers only the encoding thread. Output includes the uncompressed-length VarInt and zlib data. The test excludes packet construction, outer framing, encryption, sockets and client work.
+Every run compresses identical bytes from **stock Spigot** on the same 225 chunks, including the packet ID. Each fresh JVM (`-Xms512M -Xmx512M`, Java 25.0.5.1, pinned to 1 logical CPU, direct Netty buffers) verifies the capture, warms up for 2,700 frames and measures five batches of 2,700. For each metric we sum the five batches, normalize over all 13,500 frames and take the median across three alternating rotations. The Java allocation counter covers only the encoding thread. Output includes the uncompressed-length VarInt and zlib data. The test excludes packet construction, outer framing, encryption, sockets and client work.
 
-| Encoder | Packets/s | Thread CPU µs/packet | Heap bytes/packet | Output bytes/packet |
+### Four-encoder comparison (Intel Core i5-12600K, 1 logical CPU, Java 25.0.5.1)
+
+| Encoder | Packets/s | Speedup vs Spigot | Heap bytes/packet | Output bytes/packet |
 | --- | ---: | ---: | ---: | ---: |
-| Spigot | 1,921 | 517.9 | 34,129.5 | 5,577.4 |
-| PillowMC default | 1,929 | 516.2 | 64.6 | 5,577.4 |
-| PillowMC with libdeflate 1.19 | 6,633 | 147.7 | 13.3 | 5,605.5 |
+| Stock Spigot | 1,110 | 1.00× | 42,410.2 | 5,844.4 |
+| PillowMC JDK fallback (`fast-deflate: false`) | 1,119 | 1.01× | 64.6 | 5,844.4 |
+| **PillowMC default (pure-Java `FastDeflater`)** | **3,306** | **2.98×** | **11.8** | **6,013.0** |
+| PillowMC + optional `libdeflate` | **4,043** | **3.64×** | **11.9** | **5,846.2** |
 
-The default change saves an allocation. The throughput difference between the two Java encoders falls within the observed run spread. A separate local Flight Recorder profile of stock attributed about 92% of sampled allocation weight under the compression loop to the input copy. It used another 225-chunk capture. The timed runs above used no profiler.
+PillowMC’s default pure-Java custom **`FastDeflater`** requires zero native libraries, compresses **2.98× faster** than Stock Spigot, and cuts encoding-thread heap allocation by **99.97%** (11.8 vs 42,410.2 B/packet, using an idle-evicted scratch buffer) at +2.88% wire bytes. Administrators who require byte-identical JDK zlib output can set `settings.compression.fast-deflate: false` in `pillow.yml` (or `-Dpillowmc.fastDeflate=false`) to keep exact Spigot bytes with 64.6 B/packet heap allocation.
 
-The [Netty encoder](https://netty.io/4.2/api/io/netty/handler/codec/MessageToByteEncoder.html) owns its input during the synchronous call. The default path passes a backing array or single NIO view to [Deflater](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/zip/Deflater.html) and resets it even if the write fails. Composite input can still require a copy. The tests compare output byte for byte with a second JDK compressor, check exact consumption and bounds, force an output failure, then verify another frame. Native frames can differ. Each is inflated independently and checked for trailing data and exact input equality.
+### Earlier 9900X archive (pre-`FastDeflater`, 3 encoders)
+
+On the AMD Ryzen 9 9900X host before `FastDeflater` became the default, Stock Spigot measured 1,921 packets/s (34,129.5 heap B/packet), PillowMC JDK fallback (`-Dpillowmc.fastDeflate=false`) measured 1,929 packets/s (64.6 heap B/packet, identical bytes), and optional `libdeflate` 1.19 measured 6,633 packets/s (3.44×, 13.3 heap B/packet, +0.50% bytes).
+
+The [Netty encoder](https://netty.io/4.2/api/io/netty/handler/codec/MessageToByteEncoder.html) owns its input during the synchronous call. The default `FastDeflater` path compresses whole frames directly into an idle-evicted workspace; the JDK fallback passes a backing array or single NIO view to [Deflater](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/zip/Deflater.html) and resets it even if the write fails. Composite input can still require a copy. The tests compare JDK fallback output byte for byte with a second JDK compressor, check exact consumption and bounds, force an output failure, then verify another frame. `FastDeflater` and native frames can differ from JDK zlib; each is inflated independently and checked for trailing data and exact input equality.
 
 ### Optional native packets
 

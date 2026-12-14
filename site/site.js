@@ -251,7 +251,10 @@ function updateCompression() {
   hint.textContent = metric === 'rate' ? '↑ Higher is better' : '↓ Lower is better';
   byId('compression-metric').replaceChildren(units[metric], hint);
   chart('compression-chart', results.compression[metric], {
-    pillow:'PillowMC default', native:'PillowMC + libdeflate', stock:'Stock Spigot'
+    pillow:'PillowMC default (FastDeflater)',
+    native:'PillowMC + libdeflate',
+    jdk:'PillowMC JDK fallback',
+    stock:'Stock Spigot'
   }, metric === 'rate' ? 0 : 1);
 }
 
