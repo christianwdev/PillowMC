@@ -58,6 +58,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
             for (int cx = 1; cx <= 11; cx++) {
                 for (int cz = 0; cz <= 2; cz++) {
                     world.setChunkForceLoaded(cx, cz, true);
+                    world.getChunkAt(cx, cz);
                 }
             }
             Bukkit.getScheduler().runTaskLater(this, () -> {
@@ -67,7 +68,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 } finally {
                     Bukkit.shutdown();
                 }
-            }, 5L);
+            }, 20L);
         });
     }
 
@@ -661,9 +662,9 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
             world.getBlockAt(bx, 128, bz).setType(Material.AIR, false);
             world.getBlockAt(bx, 127, bz).setType(Material.AIR, false);
         }
-        // PersistentEntitySectionManager.canPositionTick: repeated hit, 32-chunk aliasing (220 vs 252), and status transition
+        // PersistentEntitySectionManager.canPositionTick: repeated hit, 64-chunk aliasing (220 vs 284), and status transition
         ChunkPos aliasA = new ChunkPos(220, 0);
-        ChunkPos aliasB = new ChunkPos(252, 0);
+        ChunkPos aliasB = new ChunkPos(284, 0);
         level.entityManager.updateChunkStatus(aliasA, net.minecraft.server.level.FullChunkStatus.ENTITY_TICKING);
         boolean visA1 = level.entityManager.canPositionTick(aliasA);
         boolean visA2 = level.entityManager.canPositionTick(aliasA);
@@ -769,9 +770,9 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 && level.getChunk(9, 1).getBlockEntity(new BlockPos(149, 80, 20)) == null;
         boolean vec3iHit = level.getChunk(9, 1).blockEntities.get(new net.minecraft.core.Vec3i(148, 80, 20)) != null
                 && level.getChunk(9, 1).blockEntities.containsKey(new net.minecraft.core.Vec3i(148, 80, 20));
-        // World-height extrema (minY and maxY - 1) redstone signal boundary checks
+        // World-height extrema (minY and inclusive maxY) redstone signal boundary checks
         BlockPos minYPos = new BlockPos(rsX, level.getMinY(), rsZ);
-        BlockPos maxYPos = new BlockPos(rsX, level.getMaxY() - 1, rsZ);
+        BlockPos maxYPos = new BlockPos(rsX, level.getMaxY(), rsZ);
         int extremaSig = level.getBestNeighborSignal(minYPos) + level.getDirectSignalTo(minYPos)
                 + level.getBestNeighborSignal(maxYPos) + level.getDirectSignalTo(maxYPos);
         org.bukkit.block.Barrel patchedSnap = (org.bukkit.block.Barrel) world.getBlockAt(148, 80, 20).getState();
@@ -801,6 +802,96 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         check(pc6Matches == states6.length, "6-bit HashMapPalette read mismatch: " + pc6Matches);
         out.append("WAVEM=").append(rsM).append(',').append(emptyBeNull).append(',').append(popBeNonNull)
                 .append(',').append(snapName).append(',').append(snapCoal).append(',').append(pc6Matches).append('\n');
+
+        // 15. Wave N: chunk X/Z border & corner redstone, SimulationChunkTracker multi-chunk cache, areEntitiesLoaded cache, and fenced-pen scanSupportingBlock
+        // 15a. Redstone wire crossing chunk X border (x=63 lx=15 -> x=64 lx=0) and corner (x=63, z=31 -> z=32) at y=64 (ly=0!)
+        StringBuilder rsN = new StringBuilder();
+        for (int bx = 61; bx <= 66; bx++) {
+            for (int bz = 29; bz <= 34; bz++) {
+                for (int by = 62; by <= 66; by++) {
+                    world.getBlockAt(bx, by, bz).setType(Material.AIR, false);
+                }
+                world.getBlockAt(bx, 63, bz).setType(Material.STONE, false);
+            }
+        }
+        world.getBlockAt(62, 64, 31).setType(Material.REDSTONE_BLOCK, true);
+        world.getBlockAt(63, 64, 31).setType(Material.REDSTONE_WIRE, true); // corner (lx=15, lz=15) of chunk (3,1)
+        world.getBlockAt(64, 64, 31).setType(Material.REDSTONE_WIRE, true); // lx=0 of chunk (4,1)
+        world.getBlockAt(63, 64, 32).setType(Material.REDSTONE_WIRE, true); // lz=0 of chunk (3,2)
+        BlockPos cornerPos = new BlockPos(63, 64, 31);
+        BlockPos eastChunkPos = new BlockPos(64, 64, 31);
+        BlockPos southChunkPos = new BlockPos(63, 64, 32);
+        rsN.append(level.getBlockState(cornerPos).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBlockState(eastChunkPos).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBlockState(southChunkPos).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBestNeighborSignal(cornerPos)).append(':')
+           .append(level.getBestNeighborSignal(eastChunkPos)).append(':')
+           .append(level.getDirectSignalTo(new BlockPos(63, 63, 31)));
+        for (int bx = 61; bx <= 66; bx++) {
+            for (int bz = 29; bz <= 34; bz++) {
+                for (int by = 62; by <= 66; by++) {
+                    world.getBlockAt(bx, by, bz).setType(Material.AIR, false);
+                }
+            }
+        }
+        // 15b. SimulationChunkTracker 4096-slot cache: L1 hit, L2 hit after non-aliasing eviction, 64-chunk aliasing, and live promotion/demotion
+        net.minecraft.server.level.DistanceManager dm = level.getChunkSource().chunkMap.getDistanceManager();
+        long simA = ChunkPos.pack(2, 1);
+        long simC = ChunkPos.pack(3, 1); // non-aliasing chunk to evict L1 scalar slot while leaving L2 intact
+        long simB = ChunkPos.pack(66, 1); // aliases slot with (2, 1) mod 64
+        boolean simA1 = dm.inEntityTickingRange(simA);
+        boolean simA1L1 = dm.inEntityTickingRange(simA);
+        boolean simC1 = dm.inEntityTickingRange(simC);
+        boolean simA2L2 = dm.inEntityTickingRange(simA); // L2 hit after L1 eviction
+        boolean simB1 = dm.inEntityTickingRange(simB);
+        boolean simA3 = dm.inEntityTickingRange(simA);
+        // Live simulation-level demotion & re-promotion on an isolated force-loaded chunk (221, 1)
+        long simTransKey = ChunkPos.pack(221, 1);
+        boolean simTransBefore = dm.inEntityTickingRange(simTransKey);
+        world.setChunkForceLoaded(221, 1, true);
+        level.getChunk(221, 1);
+        level.getChunkSource().tick(() -> true, false);
+        boolean simTransOn = dm.inEntityTickingRange(simTransKey);
+        world.setChunkForceLoaded(221, 1, false);
+        level.getChunkSource().tick(() -> true, false);
+        boolean simTransOff = dm.inEntityTickingRange(simTransKey);
+        // areEntitiesLoaded cache positive hit, non-aliasing hit, and 64-chunk aliasing
+        boolean entA1 = level.areEntitiesLoaded(simA);
+        boolean entC1 = level.areEntitiesLoaded(simC);
+        boolean entA2 = level.areEntitiesLoaded(simA);
+        boolean entB1 = level.areEntitiesLoaded(simB);
+        boolean entA3 = level.areEntitiesLoaded(simA);
+        check(simA1 && simA1L1 && simC1 && simA2L2 && !simB1 && simA3
+                && !simTransBefore && simTransOn && !simTransOff
+                && entA1 && entC1 && entA2 && !entB1 && entA3,
+                "Wave N sim/entityLoaded cache mismatch: " + simA1 + "," + simA2L2 + "," + simB1
+                        + "," + simTransBefore + "," + simTransOn + "," + simTransOff + "," + entA1 + "," + entB1);
+        // 15c. Fenced pig pen on y=64 (exercises single-chunk hasLarge == true scanSupportingBlock path!)
+        int penX = 86, penZ = 22; // chunk (5,1), interior lx=6, lz=6
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                world.getBlockAt(penX + dx, 63, penZ + dz).setType(Material.STONE, false);
+                world.getBlockAt(penX + dx, 64, penZ + dz).setType((Math.abs(dx) == 2 || Math.abs(dz) == 2) ? Material.OAK_FENCE : Material.AIR, false);
+            }
+        }
+        org.bukkit.entity.Pig penPig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, penX + 0.5D, 64.0D, penZ + 0.5D), org.bukkit.entity.EntityType.PIG);
+        net.minecraft.world.entity.Entity nmsPenPig = ((org.bukkit.craftbukkit.entity.CraftEntity) penPig).getHandle();
+        java.util.Optional<BlockPos> penSup1 = level.findSupportingBlock(nmsPenPig, nmsPenPig.getBoundingBox().move(0.0D, -1.0E-6D, 0.0D));
+        // Stand right against the fence (exercises l==1 large collision shape interaction!)
+        nmsPenPig.setPos(penX + 1.35D, 64.0D, penZ + 0.5D);
+        java.util.Optional<BlockPos> penSup2 = level.findSupportingBlock(nmsPenPig, nmsPenPig.getBoundingBox().move(0.0D, -1.0E-6D, 0.0D));
+        penPig.remove();
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                world.getBlockAt(penX + dx, 63, penZ + dz).setType(Material.AIR, false);
+                world.getBlockAt(penX + dx, 64, penZ + dz).setType(Material.AIR, false);
+            }
+        }
+        check(penSup1.isPresent() && penSup1.get().equals(new BlockPos(penX, 63, penZ)) && penSup2.isPresent(),
+                "Wave N fenced-pen scanSupportingBlock mismatch: " + penSup1 + " / " + penSup2);
+        out.append("WAVEN=").append(rsN).append(',').append(simA1).append(',').append(simB1)
+                .append(',').append(entA1).append(',').append(entB1)
+                .append(',').append(penSup1.get().toShortString()).append(',').append(penSup2.get().toShortString()).append('\n');
 
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');

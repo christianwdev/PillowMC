@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
-index 5ef5c8c98..0e1e16192 100644
+index 5ef5c8c98..b016ee016 100644
 --- a/src/main/java/net/minecraft/world/level/Level.java
 +++ b/src/main/java/net/minecraft/world/level/Level.java
 @@ -3,6 +3,7 @@ package net.minecraft.world.level;
@@ -145,7 +145,7 @@ index 5ef5c8c98..0e1e16192 100644
          }
          // CraftBukkit end
          return !this.isInValidBounds(pos) ? null : (!this.isClientSide() && Thread.currentThread() != this.thread ? null : this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE));
-@@ -747,28 +813,232 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -747,28 +813,340 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
  
      @Override
      public List<Entity> getEntities(@Nullable Entity except, AABB bb, Predicate<? super Entity> selector) {
@@ -155,16 +155,16 @@ index 5ef5c8c98..0e1e16192 100644
 +        this.collectEntities(except, bb, selector, list);
 +        return list;
 +    }
- 
--        this.getEntities().get(bb, (entity1) -> {
--            if (entity1 != except && selector.test(entity1)) {
--                list.add(entity1);
++
 +    // PillowMC: section-local fast paths for redstone getDirectSignalTo / getBestNeighborSignal (handles all Y including section boundaries ly == 0 / 15)
 +    private static boolean pillowShouldSkipWire(BlockState st) {
 +        return st.getBlock() == net.minecraft.world.level.block.Blocks.REDSTONE_WIRE
 +                && !((net.minecraft.world.level.block.RedstoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE).pillowShouldSignal();
 +    }
-+
+ 
+-        this.getEntities().get(bb, (entity1) -> {
+-            if (entity1 != except && selector.test(entity1)) {
+-                list.add(entity1);
 +    private int pillowDirectSignalToInSection(net.minecraft.world.level.chunk.LevelChunkSection section, int base, int x, int y, int z) {
 +        int i = 0;
 +        BlockState st = section.getBlockStateByIndex(base - 256);
@@ -270,6 +270,52 @@ index 5ef5c8c98..0e1e16192 100644
 +                int secIdx = this.getSectionIndex(y);
 +                return this.pillowDirectSignalToInChunk(chunk.getSections(), secIdx, lx, y & 15, lz, x, y, z);
 +            }
++            // PillowMC: chunk X/Z border fast path for getDirectSignalTo (falls back to Vanilla at outermost world bounds)
++            if (x >= -29_999_998 && x <= 29_999_997 && z >= -29_999_998 && z <= 29_999_997) {
++                ServerLevel sl = (ServerLevel) this;
++                int cx = x >> 4;
++                int cz = z >> 4;
++                int ly = y & 15;
++                net.minecraft.world.level.chunk.LevelChunkSection[] centerSecs = sl.getChunk(cx, cz).getSections();
++                int secIdx = this.getSectionIndex(y);
++                int secCount = centerSecs.length;
++                int i = 0;
++                // Exact SignalGetter.getDirectSignalTo order: DOWN, UP, NORTH, SOUTH, WEST, EAST
++                net.minecraft.world.level.chunk.LevelChunkSection downSec = ly == 0 ? (secIdx > 0 ? centerSecs[secIdx - 1] : null) : centerSecs[secIdx];
++                if (downSec != null && downSec.maybeHasDirectSignal()) {
++                    BlockState st = downSec.getBlockStateByIndex((((ly - 1) & 15) << 8) | (lz << 4) | lx);
++                    if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                        i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y - 1, z), Direction.DOWN));
++                        if (i >= 15) return i;
++                    }
++                }
++                net.minecraft.world.level.chunk.LevelChunkSection upSec = ly == 15 ? (secIdx + 1 < secCount ? centerSecs[secIdx + 1] : null) : centerSecs[secIdx];
++                if (upSec != null && upSec.maybeHasDirectSignal()) {
++                    BlockState st = upSec.getBlockStateByIndex((((ly + 1) & 15) << 8) | (lz << 4) | lx);
++                    if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                        i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y + 1, z), Direction.UP));
++                        if (i >= 15) return i;
++                    }
++                }
++                for (int d = 2; d < 6; ++d) {
++                    Direction dir = SignalGetter.DIRECTIONS[d]; // NORTH, SOUTH, WEST, EAST
++                    int nx = x + dir.getStepX();
++                    int nz = z + dir.getStepZ();
++                    int ncx = nx >> 4;
++                    int ncz = nz >> 4;
++                    net.minecraft.world.level.chunk.LevelChunkSection nSec = (ncx == cx && ncz == cz)
++                            ? centerSecs[secIdx]
++                            : sl.getChunk(ncx, ncz).getSection(secIdx);
++                    if (nSec.maybeHasDirectSignal()) {
++                        BlockState st = nSec.getBlockStateByIndex((ly << 8) | ((nz & 15) << 4) | (nx & 15));
++                        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(nx, y, nz), dir));
++                            if (i >= 15) return i;
++                        }
++                    }
++                }
++                return i;
++            }
 +        }
 +        return LevelAccessor.super.getDirectSignalTo(pos);
 +    }
@@ -285,18 +331,20 @@ index 5ef5c8c98..0e1e16192 100644
 +            int lx = x & 15;
 +            int ly = y & 15;
 +            int lz = z & 15;
++            ServerLevel sl = (ServerLevel) this;
++            int cx = x >> 4;
++            int cz = z >> 4;
++            LevelChunk chunk = sl.getChunk(cx, cz);
++            net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++            int secIdx = this.getSectionIndex(y);
++            net.minecraft.world.level.chunk.LevelChunkSection section = sections[secIdx];
 +            if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14) {
-+                LevelChunk chunk = ((ServerLevel) this).getChunk(x >> 4, z >> 4);
-+                net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
-+                int secIdx = this.getSectionIndex(y);
-+                net.minecraft.world.level.chunk.LevelChunkSection section = sections[secIdx];
 +                boolean interiorXZ2 = lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13;
 +                boolean interiorY1 = ly >= 1 && ly <= 14;
 +                boolean interiorY2 = ly >= 2 && ly <= 13;
 +                if (interiorXZ2 && interiorY2 && !section.maybeHasSignal() && !section.maybeHasDirectSignal()) {
 +                    return 0;
 +                }
-+                int base = (ly << 8) | (lz << 4) | lx;
 +                int best = 0;
 +                for (int d = 0; d < 6; ++d) {
 +                    Direction dir = SignalGetter.DIRECTIONS[d];
@@ -331,9 +379,6 @@ index 5ef5c8c98..0e1e16192 100644
 +                    if (st.pillowMayEmitSignal() && nSec != null && nSec.maybeHasSignal() && !pillowShouldSkipWire(st)) {
 +                        npos = SignalPositions.of(nx, ny, nz);
 +                        sig = st.getSignal(this, npos, dir);
-+                        if (sig >= 15) {
-+                            return 15;
-+                        }
 +                    }
 +                    boolean conductor;
 +                    if (st.pillowHasDefaultRedstoneConductor()) {
@@ -346,6 +391,69 @@ index 5ef5c8c98..0e1e16192 100644
 +                        int dirSig;
 +                        if (interiorXZ2 && nSec != null) {
 +                            dirSig = this.pillowDirectSignalToInChunk(sections, nSecIdx, nlx, nly & 15, nlz, nx, ny, nz);
++                        } else {
++                            if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                            dirSig = this.getDirectSignalTo(npos);
++                        }
++                        if (dirSig > sig) {
++                            sig = dirSig;
++                        }
++                    }
++                    if (sig >= 15) {
++                        return 15;
++                    }
++                    if (sig > best) {
++                        best = sig;
++                    }
++                }
++                return best;
++            }
++            // PillowMC: chunk X/Z border fast path for getBestNeighborSignal (falls back to Vanilla at outermost world bounds)
++            if (x >= -29_999_998 && x <= 29_999_997 && z >= -29_999_998 && z <= 29_999_997) {
++                int best = 0;
++                for (int d = 0; d < 6; ++d) {
++                    Direction dir = SignalGetter.DIRECTIONS[d];
++                    int dx = dir.getStepX();
++                    int dy = dir.getStepY();
++                    int dz = dir.getStepZ();
++                    int nx = x + dx;
++                    int ny = y + dy;
++                    int nz = z + dz;
++                    int ncx = nx >> 4;
++                    int ncz = nz >> 4;
++                    net.minecraft.world.level.chunk.LevelChunkSection[] nSecs = (ncx == cx && ncz == cz)
++                            ? sections
++                            : sl.getChunk(ncx, ncz).getSections();
++                    int nly = ly + dy;
++                    int nSecIdx = (nly & ~15) == 0 ? secIdx : (secIdx + (nly >> 4));
++                    net.minecraft.world.level.chunk.LevelChunkSection nSec;
++                    BlockState st;
++                    if (nSecIdx < 0 || nSecIdx >= nSecs.length) {
++                        nSec = null;
++                        st = net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
++                    } else {
++                        nSec = nSecs[nSecIdx];
++                        st = nSec.getBlockStateByIndex(((nly & 15) << 8) | ((nz & 15) << 4) | (nx & 15));
++                    }
++                    int sig = 0;
++                    BlockPos npos = null;
++                    if (st.pillowMayEmitSignal() && nSec != null && nSec.maybeHasSignal() && !pillowShouldSkipWire(st)) {
++                        npos = SignalPositions.of(nx, ny, nz);
++                        sig = st.getSignal(this, npos, dir);
++                    }
++                    boolean conductor;
++                    if (st.pillowHasDefaultRedstoneConductor()) {
++                        conductor = st.isRedstoneConductor(this, pos);
++                    } else {
++                        if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                        conductor = st.isRedstoneConductor(this, npos);
++                    }
++                    if (conductor) {
++                        int nlx = nx & 15;
++                        int nlz = nz & 15;
++                        int dirSig;
++                        if (nSec != null && nlx >= 1 && nlx <= 14 && nlz >= 1 && nlz <= 14) {
++                            dirSig = this.pillowDirectSignalToInChunk(nSecs, nSecIdx, nlx, nly & 15, nlz, nx, ny, nz);
 +                        } else {
 +                            if (npos == null) npos = SignalPositions.of(nx, ny, nz);
 +                            dirSig = this.getDirectSignalTo(npos);
@@ -387,7 +495,7 @@ index 5ef5c8c98..0e1e16192 100644
  
          this.getEntities(type, bb, selector, list);
          return list;
-@@ -833,8 +1103,251 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -833,8 +1211,251 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          return mutableboolean.isTrue();
      }
  
@@ -640,7 +748,7 @@ index 5ef5c8c98..0e1e16192 100644
      }
  
      public abstract @Nullable Entity getEntity(int id);
-@@ -888,6 +1401,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -888,6 +1509,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
          this.getBlockState(pos).triggerEvent(this, pos, b0, b1);
      }
  
@@ -660,7 +768,7 @@ index 5ef5c8c98..0e1e16192 100644
      @Override
      public LevelData getLevelData() {
          return this.levelData;
-@@ -990,20 +1516,49 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+@@ -990,20 +1624,49 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
  
      public abstract Scoreboard getScoreboard();
  

@@ -1,23 +1,26 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-index 8aec71e0c..441af1d38 100644
+index 8aec71e0c..969ce586d 100644
 --- a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
 +++ b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-@@ -47,6 +47,14 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -47,6 +47,17 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      private final EntityLookup<T> visibleEntityStorage = new EntityLookup<T>();
      private final EntitySectionStorage<T> sectionStorage;
      private final LevelEntityGetter<T> entityGetter;
 +    // PillowMC: dense groups repeatedly check the same few chunk visibilities.
 +    // Keep the cache local to the owning thread. The visibility map is authoritative.
 +    private final Thread visibilityOwner = Thread.currentThread();
-+    private static final int VISIBILITY_CACHE_BITS = 5;
++    private static final int VISIBILITY_CACHE_BITS = 6;
 +    private static final int VISIBILITY_CACHE_MASK = (1 << VISIBILITY_CACHE_BITS) - 1;
 +    private static final int VISIBILITY_CACHE_SIZE = 1 << (VISIBILITY_CACHE_BITS * 2);
 +    private final long[] visibilityKeys = new long[VISIBILITY_CACHE_SIZE];
 +    private final Visibility[] visibilityCache = new Visibility[VISIBILITY_CACHE_SIZE];
++    // PillowMC: parallel 4096-slot (64x64) owner-thread direct-mapped cache for areEntitiesLoaded()
++    private final long[] loadStatusKeys = new long[VISIBILITY_CACHE_SIZE];
++    private final PersistentEntitySectionManager.ChunkLoadStatus[] loadStatusCache = new PersistentEntitySectionManager.ChunkLoadStatus[VISIBILITY_CACHE_SIZE];
      private final Long2ObjectMap<Visibility> chunkVisibility = new Long2ObjectOpenHashMap();
      private final Long2ObjectMap<PersistentEntitySectionManager.ChunkLoadStatus> chunkLoadStatuses = new Long2ObjectOpenHashMap();
      private final LongSet chunksToUnload = new LongOpenHashSet();
-@@ -128,7 +136,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -128,7 +139,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public boolean isTicking(ChunkPos pos) {
@@ -26,7 +29,7 @@ index 8aec71e0c..441af1d38 100644
      }
  
      public void addLegacyChunkEntities(Stream<T> entities) {
-@@ -170,6 +178,8 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -170,6 +181,8 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      public void updateChunkStatus(ChunkPos pos, Visibility chunkStatus) {
          long i = pos.pack();
  
@@ -35,7 +38,34 @@ index 8aec71e0c..441af1d38 100644
          if (chunkStatus == Visibility.HIDDEN) {
              this.chunkVisibility.remove(i);
              this.chunksToUnload.add(i);
-@@ -380,12 +390,28 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -256,6 +269,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+     }
+ 
+     private void requestChunkLoad(long chunkKey) {
++        this.loadStatusCache[visibilitySlot(chunkKey)] = null;
+         this.chunkLoadStatuses.put(chunkKey, PersistentEntitySectionManager.ChunkLoadStatus.PENDING);
+         ChunkPos chunkpos = ChunkPos.unpack(chunkKey);
+         CompletableFuture completablefuture = this.permanentStorage.loadEntities(chunkpos);
+@@ -276,6 +290,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+         if (!flag) {
+             return false;
+         } else {
++            this.loadStatusCache[visibilitySlot(chunkKey)] = null;
+             this.chunkLoadStatuses.remove(chunkKey);
+             return true;
+         }
+@@ -299,7 +314,9 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+             chunkentities.getEntities().forEach((entityaccess) -> {
+                 this.addEntity(entityaccess, true);
+             });
+-            this.chunkLoadStatuses.put(chunkentities.getPos().pack(), PersistentEntitySectionManager.ChunkLoadStatus.LOADED);
++            long loadedKey = chunkentities.getPos().pack();
++            this.loadStatusCache[visibilitySlot(loadedKey)] = null;
++            this.chunkLoadStatuses.put(loadedKey, PersistentEntitySectionManager.ChunkLoadStatus.LOADED);
+             // CraftBukkit start - call entity load event
+             List<Entity> entities = getEntities(chunkentities.getPos());
+             CraftEventFactory.callEntitiesLoadEvent(((EntityStorage) permanentStorage).level, chunkentities.getPos(), entities);
+@@ -380,16 +397,42 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return this.entityGetter;
      }
  
@@ -66,3 +96,18 @@ index 8aec71e0c..441af1d38 100644
      }
  
      public boolean areEntitiesLoaded(long chunkKey) {
+-        return this.chunkLoadStatuses.get(chunkKey) == PersistentEntitySectionManager.ChunkLoadStatus.LOADED;
++        if (Thread.currentThread() != this.visibilityOwner) {
++            return this.chunkLoadStatuses.get(chunkKey) == PersistentEntitySectionManager.ChunkLoadStatus.LOADED;
++        }
++        int slot = visibilitySlot(chunkKey);
++        PersistentEntitySectionManager.ChunkLoadStatus status = this.loadStatusCache[slot];
++        if (status == null || this.loadStatusKeys[slot] != chunkKey) {
++            status = this.chunkLoadStatuses.get(chunkKey);
++            this.loadStatusKeys[slot] = chunkKey;
++            this.loadStatusCache[slot] = status;
++        }
++        return status == PersistentEntitySectionManager.ChunkLoadStatus.LOADED;
+     }
+ 
+     public void dumpSections(Writer output) throws IOException {
