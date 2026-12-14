@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java b/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
-index 07b7ccf..d13200b 100644
+index 07b7ccf..a391330 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
 @@ -1,9 +1,6 @@
@@ -12,7 +12,7 @@ index 07b7ccf..d13200b 100644
  import java.util.Set;
  import java.util.function.Predicate;
  import net.minecraft.util.profiling.Profiler;
-@@ -22,9 +19,74 @@ public class GoalSelector {
+@@ -22,9 +19,152 @@ public class GoalSelector {
              return false;
          }
      };
@@ -35,9 +35,20 @@ index 07b7ccf..d13200b 100644
 +        }
 +
 +        @Override
++        public WrappedGoal addOrGet(WrappedGoal k) {
++            int prevSize = this.size();
++            WrappedGoal existing = super.addOrGet(k);
++            if (this.size() != prevSize) {
++                GoalSelector.this.goalsCache = null;
++            }
++            return existing;
++        }
++
++        @Override
 +        public boolean remove(Object k) {
 +            if (super.remove(k)) {
 +                GoalSelector.this.goalsCache = null;
++                GoalSelector.this.pruneRemovedLockedFlags();
 +                return true;
 +            }
 +            return false;
@@ -48,6 +59,7 @@ index 07b7ccf..d13200b 100644
 +            if (!this.isEmpty()) {
 +                super.clear();
 +                GoalSelector.this.goalsCache = EMPTY_GOALS;
++                GoalSelector.this.clearAllLockedFlags();
 +            }
 +        }
 +
@@ -55,14 +67,43 @@ index 07b7ccf..d13200b 100644
 +        public boolean removeIf(Predicate<? super WrappedGoal> filter) {
 +            if (super.removeIf(filter)) {
 +                GoalSelector.this.goalsCache = null;
++                GoalSelector.this.pruneRemovedLockedFlags();
 +                return true;
 +            }
 +            return false;
 +        }
 +
 +        @Override
-+        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator() {
-+            it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> delegate = super.iterator();
++        public WrappedGoal removeFirst() {
++            WrappedGoal removed = super.removeFirst();
++            GoalSelector.this.goalsCache = null;
++            GoalSelector.this.clearLockedFlagsFor(removed);
++            return removed;
++        }
++
++        @Override
++        public WrappedGoal removeLast() {
++            WrappedGoal removed = super.removeLast();
++            GoalSelector.this.goalsCache = null;
++            GoalSelector.this.clearLockedFlagsFor(removed);
++            return removed;
++        }
++
++        @Override
++        public boolean addAndMoveToFirst(WrappedGoal k) {
++            boolean added = super.addAndMoveToFirst(k);
++            GoalSelector.this.goalsCache = null;
++            return added;
++        }
++
++        @Override
++        public boolean addAndMoveToLast(WrappedGoal k) {
++            boolean added = super.addAndMoveToLast(k);
++            GoalSelector.this.goalsCache = null;
++            return added;
++        }
++
++        private it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> wrapIterator(it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> delegate) {
 +            return new it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal>() {
 +                @Override public boolean hasNext() { return delegate.hasNext(); }
 +                @Override public WrappedGoal next() { return delegate.next(); }
@@ -73,11 +114,48 @@ index 07b7ccf..d13200b 100644
 +                @Override public void remove() {
 +                    delegate.remove();
 +                    GoalSelector.this.goalsCache = null;
++                    GoalSelector.this.pruneRemovedLockedFlags();
 +                }
 +            };
 +        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator() {
++            return wrapIterator(super.iterator());
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator(WrappedGoal fromElement) {
++            return wrapIterator(super.iterator(fromElement));
++        }
 +    };
 +    private int disabledFlagMask;
++
++    private void clearLockedFlagsFor(Object removed) {
++        WrappedGoal[] locked = this.lockedFlags;
++        if (locked[0] == removed) locked[0] = NO_GOAL;
++        if (locked[1] == removed) locked[1] = NO_GOAL;
++        if (locked[2] == removed) locked[2] = NO_GOAL;
++        if (locked[3] == removed) locked[3] = NO_GOAL;
++    }
++
++    private void clearAllLockedFlags() {
++        WrappedGoal[] locked = this.lockedFlags;
++        locked[0] = NO_GOAL;
++        locked[1] = NO_GOAL;
++        locked[2] = NO_GOAL;
++        locked[3] = NO_GOAL;
++    }
++
++    private void pruneRemovedLockedFlags() {
++        WrappedGoal[] locked = this.lockedFlags;
++        for (int bit = 0; bit < 4; ++bit) {
++            WrappedGoal w = locked[bit];
++            if (w != NO_GOAL && this.availableGoals.get(w) != w) {
++                locked[bit] = NO_GOAL;
++            }
++        }
++    }
 +
 +    private WrappedGoal[] goalsArray() {
 +        WrappedGoal[] arr = this.goalsCache;
@@ -90,7 +168,7 @@ index 07b7ccf..d13200b 100644
  
      public GoalSelector() {}
  
-@@ -33,15 +95,13 @@ public class GoalSelector {
+@@ -33,15 +173,13 @@ public class GoalSelector {
      }
  
      public void removeAllGoals(Predicate<Goal> predicate) {
@@ -111,7 +189,7 @@ index 07b7ccf..d13200b 100644
      }
  
      public void removeGoal(Goal toRemove) {
-@@ -50,53 +110,76 @@ public class GoalSelector {
+@@ -50,53 +188,79 @@ public class GoalSelector {
          });
      }
  
@@ -120,10 +198,7 @@ index 07b7ccf..d13200b 100644
 -            if (disabledFlags.contains(goal_flag)) {
 -                return true;
 -            }
-+    private static boolean goalCanBeReplacedForAllFlags(WrappedGoal goal, int flagMask, WrappedGoal[] lockedFlags) {
-+        if (flagMask == 0) {
-+            return true;
-         }
+-        }
 -
 -        return false;
 -    }
@@ -133,7 +208,10 @@ index 07b7ccf..d13200b 100644
 -            if (!((WrappedGoal) lockedFlags.getOrDefault(goal_flag, GoalSelector.NO_GOAL)).canBeReplacedBy(goal)) {
 -                return false;
 -            }
--        }
++    private static boolean goalCanBeReplacedForAllFlags(WrappedGoal goal, int flagMask, WrappedGoal[] lockedFlags) {
++        if (flagMask == 0) {
++            return true;
+         }
 -
 +        if ((flagMask & 1) != 0 && !lockedFlags[0].canBeReplacedBy(goal)) return false;
 +        if ((flagMask & 2) != 0 && !lockedFlags[1].canBeReplacedBy(goal)) return false;
@@ -156,6 +234,9 @@ index 07b7ccf..d13200b 100644
 -            if (wrappedgoal.isRunning() && (goalContainsAnyFlags(wrappedgoal, this.disabledFlags) || !wrappedgoal.canContinueToUse())) {
 +        for (int i = 0, len = goals.length; i < len; ++i) {
 +            WrappedGoal wrappedgoal = goals[i];
++            if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal) != wrappedgoal) {
++                continue;
++            }
 +            if (wrappedgoal.isRunning() && (((wrappedgoal.getFlagMask() & this.disabledFlagMask) != 0) || !wrappedgoal.canContinueToUse())) {
                  wrappedgoal.stop();
              }
@@ -218,7 +299,7 @@ index 07b7ccf..d13200b 100644
              }
          }
  
-@@ -105,11 +188,16 @@ public class GoalSelector {
+@@ -105,11 +269,19 @@ public class GoalSelector {
      }
  
      public void tickRunningGoals(boolean forceTickAllRunningGoals) {
@@ -233,10 +314,13 @@ index 07b7ccf..d13200b 100644
 -        for (WrappedGoal wrappedgoal : this.availableGoals) {
 +        for (int i = 0, len = goals.length; i < len; ++i) {
 +            WrappedGoal wrappedgoal = goals[i];
++            if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal) != wrappedgoal) {
++                continue;
++            }
              if (wrappedgoal.isRunning() && (forceTickAllRunningGoals || wrappedgoal.requiresUpdateEveryTick())) {
                  wrappedgoal.tick();
              }
-@@ -123,11 +211,11 @@ public class GoalSelector {
+@@ -123,11 +295,11 @@ public class GoalSelector {
      }
  
      public void disableControlFlag(Goal.Flag flag) {

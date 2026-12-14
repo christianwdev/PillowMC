@@ -1,16 +1,18 @@
 diff --git a/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java b/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
-index 9674892..8d3a1f3 100644
+index 9674892..1ff0a3e 100644
 --- a/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
 +++ b/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
-@@ -15,19 +15,23 @@ import java.util.stream.Stream;
+@@ -15,19 +15,25 @@ import java.util.stream.Stream;
  
  public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
  
 -    private final Map<Class<?>, List<T>> byClass = Maps.newHashMap();
 +    // PillowMC: lazy byClass map saves ~160 bytes per EntitySection & avoids entrySet() iteration when only baseClass is queried
 +    private Map<Class<?>, List<T>> byClass;
++    private Map<Class<?>, List<T>> byClassViews;
      private final Class<T> baseClass;
      private final List<T> allInstances = Lists.newArrayList();
++    private final List<T> unmodifiableAllInstances = Collections.unmodifiableList(this.allInstances);
  
      public ClassInstanceMultiMap(Class<T> baseClass) {
          this.baseClass = baseClass;
@@ -29,7 +31,7 @@ index 9674892..8d3a1f3 100644
              if (((Class) map_entry.getKey()).isInstance(instance)) {
                  flag |= ((List) map_entry.getValue()).add(instance);
              }
-@@ -37,9 +41,13 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+@@ -37,9 +43,13 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
      }
  
      public boolean remove(Object object) {
@@ -44,7 +46,7 @@ index 9674892..8d3a1f3 100644
              if (((Class) map_entry.getKey()).isInstance(object)) {
                  List<T> list = (List) map_entry.getValue();
  
-@@ -51,22 +59,62 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+@@ -51,22 +61,66 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
      }
  
      public boolean contains(Object o) {
@@ -69,14 +71,14 @@ index 9674892..8d3a1f3 100644
      }
  
      public <S> Collection<S> find(Class<S> index) {
-+        return Collections.unmodifiableCollection(this.findRaw(index));
++        return this.findRaw(index);
 +    }
 +
-+    // PillowMC: allocation-free raw list lookup (avoids Stream + unmodifiableCollection + Iterator churn in EntitySection)
++    // PillowMC: allocation-free unmodifiable RandomAccess list lookup (avoids Stream + per-call wrapper churn while preventing external byClass desync)
 +    @SuppressWarnings("unchecked")
 +    public <S> List<S> findRaw(Class<S> index) {
 +        if (index == this.baseClass) {
-+            return (List<S>) this.allInstances;
++            return (List<S>) this.unmodifiableAllInstances;
 +        }
          if (!this.baseClass.isAssignableFrom(index)) {
              throw new IllegalArgumentException("Don't know how to search for " + String.valueOf(index));
@@ -95,11 +97,13 @@ index 9674892..8d3a1f3 100644
 +            map = Maps.newHashMap();
 +            map.put(this.baseClass, this.allInstances);
 +            this.byClass = map;
++            this.byClassViews = Maps.newHashMap();
++            this.byClassViews.put(this.baseClass, this.unmodifiableAllInstances);
 +        }
-+        List<T> list = map.get(index);
-+        if (list == null) {
++        List<T> view = this.byClassViews.get(index);
++        if (view == null) {
 +            List<T> all = this.allInstances;
-+            list = new java.util.ArrayList<>();
++            List<T> list = new java.util.ArrayList<>();
 +            for (int i = 0, n = all.size(); i < n; ++i) {
 +                T inst = all.get(i);
 +                if (index.isInstance(inst)) {
@@ -107,12 +111,14 @@ index 9674892..8d3a1f3 100644
 +                }
 +            }
 +            map.put(index, list);
++            view = Collections.unmodifiableList(list);
++            this.byClassViews.put(index, view);
 +        }
-+        return (List<S>) list;
++        return (List<S>) view;
 +    }
 +
 +    public List<T> getAllInstancesRaw() {
-+        return this.allInstances;
++        return this.unmodifiableAllInstances;
      }
  
      public Iterator<T> iterator() {

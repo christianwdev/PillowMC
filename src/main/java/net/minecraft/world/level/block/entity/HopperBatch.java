@@ -384,7 +384,8 @@ public final class HopperBatch {
                 || from.getPrototype() != to.immutableComponents()) {
             return 0;
         }
-        return Math.max(0, Math.min(from.getCount() - 1, from.getMaxStackSize() - to.getCount()));
+        int maxStack = Math.min(barrel.getMaxStackSize(), from.getMaxStackSize());
+        return Math.max(0, Math.min(from.getCount() - 1, maxStack - to.getCount()));
     }
 
     private boolean merge(int i) {
@@ -401,7 +402,8 @@ public final class HopperBatch {
             previousComponents = components;
             stackLimit = components.getOrDefault(DataComponents.MAX_STACK_SIZE, 1);
         }
-        if (present >= stackLimit) return false;
+        int maxStack = Math.min(barrels[i].getMaxStackSize(), stackLimit);
+        if (present >= maxStack) return false;
         from.setCount(available - 1);
         to.setCount(present + 1);
         return true;

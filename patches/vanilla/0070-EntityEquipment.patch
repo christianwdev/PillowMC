@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/entity/EntityEquipment.java b/src/main/java/net/minecraft/world/entity/EntityEquipment.java
-index e4076f9..19c6eec 100644
+index e4076f9..437110a 100644
 --- a/src/main/java/net/minecraft/world/entity/EntityEquipment.java
 +++ b/src/main/java/net/minecraft/world/entity/EntityEquipment.java
-@@ -1,75 +1,131 @@
+@@ -1,46 +1,78 @@
  package net.minecraft.world.entity;
  
  import com.mojang.serialization.Codec;
@@ -44,13 +44,13 @@ index e4076f9..19c6eec 100644
          return map;
      });
 -    private final EnumMap<EquipmentSlot, ItemStack> items;
--
--    private EntityEquipment(EnumMap<EquipmentSlot, ItemStack> items) {
--        this.items = items;
--    }
 +    private final ItemStack[] items = new ItemStack[SLOTS.length];
 +    private int nonEmptyMask;
  
+-    private EntityEquipment(EnumMap<EquipmentSlot, ItemStack> items) {
+-        this.items = items;
+-    }
+-
 -    public EntityEquipment() {
 -        this(new EnumMap(EquipmentSlot.class));
 -    }
@@ -66,11 +66,9 @@ index e4076f9..19c6eec 100644
 +            this.nonEmptyMask &= ~(1 << ord);
 +        } else {
 +            this.items[ord] = itemStack;
-+            if (itemStack.isEmpty()) {
-+                this.nonEmptyMask &= ~(1 << ord);
-+            } else {
-+                this.nonEmptyMask |= 1 << ord;
-+            }
++            // Track any non-canonical ItemStack reference: callers like Inventory.addResource
++            // may install a count-0 stack and mutate it in place via grow().
++            this.nonEmptyMask |= 1 << ord;
 +        }
 +
 +        return prev != null ? prev : ItemStack.EMPTY;
@@ -100,11 +98,8 @@ index e4076f9..19c6eec 100644
 +            if (itemstack != null && !itemstack.isEmpty()) {
                  return false;
              }
-+
-+            this.nonEmptyMask &= ~(1 << ord);
          }
- 
-         return true;
+@@ -49,27 +81,45 @@ public class EntityEquipment {
      }
  
      public void tick(Entity owner) {
@@ -127,8 +122,6 @@ index e4076f9..19c6eec 100644
 +
 +            if (itemstack != null && !itemstack.isEmpty()) {
 +                itemstack.inventoryTick(level, owner, SLOTS[ord]);
-+            } else {
-+                this.nonEmptyMask &= ~(1 << ord);
              }
          }
  
@@ -162,7 +155,7 @@ index e4076f9..19c6eec 100644
              }
          }
  
-@@ -77,8 +133,15 @@ public class EntityEquipment {
+@@ -77,8 +127,9 @@ public class EntityEquipment {
      }
  
      public void clear() {
@@ -172,12 +165,6 @@ index e4076f9..19c6eec 100644
 +        if (this.nonEmptyMask != 0) {
 +            Arrays.fill(this.items, null);
 +            this.nonEmptyMask = 0;
-+        } else {
-+            for (int i = 0; i < this.items.length; ++i) {
-+                if (this.items[i] != null) {
-+                    this.items[i] = null;
-+                }
-+            }
 +        }
      }
  }

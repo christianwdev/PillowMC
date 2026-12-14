@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
-index d25ba80cc..0bdea7a34 100644
+index d25ba80cc..f2810033a 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
 +++ b/src/main/java/net/minecraft/world/entity/Entity.java
 @@ -359,6 +359,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
@@ -100,7 +100,7 @@ index d25ba80cc..0bdea7a34 100644
          this.movementThisTick.clear();
          if (this.finalMovementsThisTick.isEmpty()) {
 -            this.finalMovementsThisTick.add(new Entity.Movement(this.oldPosition(), this.position()));
-+            if (this.xo == this.position.x && this.yo == this.position.y && this.zo == this.position.z) {
++            if (this.xOld == this.position.x && this.yOld == this.position.y && this.zOld == this.position.z) {
 +                Entity.Movement m = this.cachedStationaryMovement;
 +                if (m == null || m.from != this.position) {
 +                    m = new Entity.Movement(this.position, this.position);
@@ -335,7 +335,7 @@ index d25ba80cc..0bdea7a34 100644
          }
      }
  
-@@ -1601,122 +1685,394 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1601,122 +1685,400 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
      // CraftBukkit end
  
@@ -761,15 +761,21 @@ index d25ba80cc..0bdea7a34 100644
 +        final double minX, minY, minZ, maxX, maxY, maxZ;
 +        final @Nullable AABB prebuiltTargetBox;
 +        if (USES_DEFAULT_MAKE_BBOX.get(this.getClass())) {
-+            // Exact same IEEE-754 bounds as this.makeBoundingBox(to).deflate(1.0E-5F)
++            // Exact same IEEE-754 bounds as this.makeBoundingBox(to).deflate(1.0E-5F), including AABB min/max normalization for zero/sub-epsilon entities
 +            double halfW = (double) (this.dimensions.width() / 2.0F);
 +            double eps = (double) (-1.0E-5F);
-+            minX = (toX - halfW) - eps;
-+            minY = toY - eps;
-+            minZ = (toZ - halfW) - eps;
-+            maxX = (toX + halfW) + eps;
-+            maxY = (toY + (double) this.dimensions.height()) + eps;
-+            maxZ = (toZ + halfW) + eps;
++            double rawMinX = (toX - halfW) - eps;
++            double rawMaxX = (toX + halfW) + eps;
++            double rawMinY = toY - eps;
++            double rawMaxY = (toY + (double) this.dimensions.height()) + eps;
++            double rawMinZ = (toZ - halfW) - eps;
++            double rawMaxZ = (toZ + halfW) + eps;
++            minX = Math.min(rawMinX, rawMaxX);
++            maxX = Math.max(rawMinX, rawMaxX);
++            minY = Math.min(rawMinY, rawMaxY);
++            maxY = Math.max(rawMinY, rawMaxY);
++            minZ = Math.min(rawMinZ, rawMaxZ);
++            maxZ = Math.max(rawMinZ, rawMaxZ);
 +            prebuiltTargetBox = null;
 +        } else {
 +            prebuiltTargetBox = this.makeBoundingBox(new Vec3(toX, toY, toZ)).deflate((double) 1.0E-5F);
@@ -819,7 +825,7 @@ index d25ba80cc..0bdea7a34 100644
      }
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
-@@ -1945,9 +2301,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1945,9 +2307,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      private boolean isInRain() {
@@ -838,7 +844,7 @@ index d25ba80cc..0bdea7a34 100644
      }
  
      public boolean isInWaterOrRain() {
-@@ -2202,7 +2566,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2202,7 +2572,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      public final Vec3 oldPosition() {
@@ -849,7 +855,7 @@ index d25ba80cc..0bdea7a34 100644
      }
  
      public float distanceTo(Entity entity) {
-@@ -2795,14 +3161,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2795,14 +3167,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          if (this.noPhysics) {
              return false;
          } else {
@@ -963,7 +969,7 @@ index d25ba80cc..0bdea7a34 100644
          }
      }
  
-@@ -3139,6 +3596,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3139,6 +3602,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  this.passengers = ImmutableList.copyOf(list);
              }
  
@@ -973,7 +979,7 @@ index d25ba80cc..0bdea7a34 100644
          }
      }
  
-@@ -3465,7 +3925,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3465,7 +3931,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      public void updateDynamicGameEventListener(BiConsumer<DynamicGameEventListener<?>, ServerLevel> action) {}
  
      public @Nullable PlayerTeam getTeam() {
@@ -983,7 +989,7 @@ index d25ba80cc..0bdea7a34 100644
      }
  
      public final boolean isAlliedTo(@Nullable Entity other) {
-@@ -3513,7 +3974,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3513,7 +3980,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
  
      public void setAirSupply(int supply) {
          // CraftBukkit start
@@ -998,7 +1004,7 @@ index d25ba80cc..0bdea7a34 100644
          // Suppress during worldgen
          if (this.valid) {
              event.getEntity().getServer().getPluginManager().callEvent(event);
-@@ -4720,6 +5187,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4720,6 +5193,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      public final void setPosRaw(double x, double y, double z) {
          if (this.position.x != x || this.position.y != y || this.position.z != z) {
              this.position = new Vec3(x, y, z);
@@ -1008,7 +1014,7 @@ index d25ba80cc..0bdea7a34 100644
              int i = Mth.floor(x);
              int j = Mth.floor(y);
              int k = Mth.floor(z);
-@@ -4727,8 +5197,20 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4727,8 +5203,20 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
              if (i != this.blockPosition.getX() || j != this.blockPosition.getY() || k != this.blockPosition.getZ()) {
                  this.blockPosition = new BlockPos(i, j, k);
                  this.inBlockState = null;
@@ -1029,7 +1035,7 @@ index d25ba80cc..0bdea7a34 100644
                  }
              }
  
-@@ -5058,14 +5540,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -5058,14 +5546,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          return passengerBox;
      }
  

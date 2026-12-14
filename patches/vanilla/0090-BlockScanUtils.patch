@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java b/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java
-index 2021e1b..d3cf09f 100644
+index 2021e1b..69ff878 100644
 --- a/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java
 +++ b/src/main/java/net/minecraft/world/level/blockscan/BlockScanUtils.java
-@@ -84,7 +84,123 @@ public class BlockScanUtils {
+@@ -84,7 +84,147 @@ public class BlockScanUtils {
      }
  
      public static boolean findBlocksInSection(LevelChunkSection section, BlockPos origin, int fromX, int fromY, int fromZ, int toX, int toY, int toZ, Predicate<BlockState> predicate, BlockStateConsumer consumer) {
@@ -23,6 +23,9 @@ index 2021e1b..d3cf09f 100644
 +                    for (int x = fromX; x <= toX; ++x) {
 +                        if (consumer.apply(mpos.set(ox + x, oy + y, oz + z), single).shouldAbort()) {
 +                            return true;
++                        }
++                        if (section.getSingleBlockState() != single) {
++                            return findBlocksInSectionLive(section, ox, oy, oz, fromX, fromZ, toX, toY, toZ, x, y, z, predicate, consumer, mpos);
 +                        }
 +                    }
 +                }
@@ -59,6 +62,9 @@ index 2021e1b..d3cf09f 100644
 +                            if (consumer.apply(mpos.set(ox + x, oy + y, oz + z), bs).shouldAbort()) {
 +                                return true;
 +                            }
++                            if (section.getFlatIdsOrNull() != flatIds) {
++                                return findBlocksInSectionLive(section, ox, oy, oz, fromX, fromZ, toX, toY, toZ, x, y, z, predicate, consumer, mpos);
++                            }
 +                        }
 +                    }
 +                }
@@ -92,7 +98,8 @@ index 2021e1b..d3cf09f 100644
 +                for (int y = fromY; y <= toY; ++y) {
 +                    int yRow = y << 4;
 +                    for (int z = fromZ; z <= toZ; ++z) {
-+                        long word = raw4 != null ? raw4[yRow | z] : rows.row(yRow | z);
++                        int rowIdx = yRow | z;
++                        long word = raw4 != null ? raw4[rowIdx] : rows.row(rowIdx);
 +                        long diff = word ^ targetWord;
 +                        if (((diff - 0x1111111111111111L) & ~diff & 0x8888888888888888L) == 0L) {
 +                            continue;
@@ -102,6 +109,14 @@ index 2021e1b..d3cf09f 100644
 +                                if (consumer.apply(mpos.set(ox + x, oy + y, oz + z), matchedState).shouldAbort()) {
 +                                    return true;
 +                                }
++                                if (section.getStates() != states
++                                        || states.fast4BitRawOrNull() != raw4
++                                        || (raw4 == null && states.packedRows() != rows)
++                                        || states.fastLinearValuesOrNull() != vals
++                                        || states.fastPaletteSize() != palSize) {
++                                    return findBlocksInSectionLive(section, ox, oy, oz, fromX, fromZ, toX, toY, toZ, x, y, z, predicate, consumer, mpos);
++                                }
++                                word = raw4 != null ? raw4[rowIdx] : rows.row(rowIdx);
 +                            }
 +                        }
 +                    }
@@ -111,13 +126,22 @@ index 2021e1b..d3cf09f 100644
 +            for (int y = fromY; y <= toY; ++y) {
 +                int yRow = y << 4;
 +                for (int z = fromZ; z <= toZ; ++z) {
-+                    long word = raw4 != null ? raw4[yRow | z] : rows.row(yRow | z);
++                    int rowIdx = yRow | z;
++                    long word = raw4 != null ? raw4[rowIdx] : rows.row(rowIdx);
 +                    for (int x = fromX; x <= toX; ++x) {
 +                        int id = (int) ((word >>> (x << 2)) & 15L);
 +                        if (((matchMask >>> id) & 1) != 0) {
 +                            if (consumer.apply(mpos.set(ox + x, oy + y, oz + z), (BlockState) vals[id]).shouldAbort()) {
 +                                return true;
 +                            }
++                            if (section.getStates() != states
++                                    || states.fast4BitRawOrNull() != raw4
++                                    || (raw4 == null && states.packedRows() != rows)
++                                    || states.fastLinearValuesOrNull() != vals
++                                    || states.fastPaletteSize() != palSize) {
++                                return findBlocksInSectionLive(section, ox, oy, oz, fromX, fromZ, toX, toY, toZ, x, y, z, predicate, consumer, mpos);
++                            }
++                            word = raw4 != null ? raw4[rowIdx] : rows.row(rowIdx);
 +                        }
 +                    }
 +                }
@@ -127,7 +151,7 @@ index 2021e1b..d3cf09f 100644
  
          for (int k1 = fromY; k1 <= toY; ++k1) {
              for (int l1 = fromZ; l1 <= toZ; ++l1) {
-@@ -92,8 +208,8 @@ public class BlockScanUtils {
+@@ -92,8 +232,8 @@ public class BlockScanUtils {
                      BlockState blockstate = section.getBlockState(i2, k1, l1);
  
                      if (predicate.test(blockstate)) {
@@ -138,3 +162,33 @@ index 2021e1b..d3cf09f 100644
                              return true;
                          }
                      }
+@@ -104,6 +244,29 @@ public class BlockScanUtils {
+         return false;
+     }
+ 
++    private static boolean findBlocksInSectionLive(
++            LevelChunkSection section, int ox, int oy, int oz,
++            int fromX, int fromZ, int toX, int toY, int toZ,
++            int doneX, int doneY, int doneZ,
++            Predicate<BlockState> predicate, BlockStateConsumer consumer, BlockPos.MutableBlockPos mpos) {
++        for (int y = doneY; y <= toY; ++y) {
++            int zStart = (y == doneY) ? doneZ : fromZ;
++            for (int z = zStart; z <= toZ; ++z) {
++                int xStart = (y == doneY && z == doneZ) ? doneX + 1 : fromX;
++                for (int x = xStart; x <= toX; ++x) {
++                    BlockState blockstate = section.getBlockState(x, y, z);
++                    if (predicate.test(blockstate)) {
++                        mpos.set(ox + x, oy + y, oz + z);
++                        if (consumer.apply(mpos, blockstate).shouldAbort()) {
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++        return false;
++    }
++
+     static boolean findBlocksWithCache(LevelReader level, Iterable<BlockPos> positions, Predicate<BlockState> predicate, BlockStateConsumer consumer) {
+         FilteredSectionCache filteredsectioncache = new FilteredSectionCache(level, predicate);
+ 

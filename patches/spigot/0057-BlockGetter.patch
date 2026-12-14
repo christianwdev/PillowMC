@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/BlockGetter.java b/src/main/java/net/minecraft/world/level/BlockGetter.java
-index d8a6afc80..374ae2224 100644
+index d8a6afc80..397c2f5e1 100644
 --- a/src/main/java/net/minecraft/world/level/BlockGetter.java
 +++ b/src/main/java/net/minecraft/world/level/BlockGetter.java
-@@ -178,115 +178,198 @@ public interface BlockGetter extends LevelHeightAccessor {
+@@ -178,115 +178,204 @@ public interface BlockGetter extends LevelHeightAccessor {
      }
  
      static boolean forEachBlockIntersectedBetween(Vec3 from, Vec3 to, AABB aabbAtTarget, BlockGetter.BlockStepVisitor visitor) {
@@ -25,6 +25,10 @@ index d8a6afc80..374ae2224 100644
 +            double minX, double minY, double minZ,
 +            double maxX, double maxY, double maxZ,
 +            BlockGetter.BlockStepVisitor visitor) {
++        // Normalize inverted bounds (e.g., deflated zero/sub-epsilon boxes) to match AABB constructor min/max order.
++        if (minX > maxX) { double t = minX; minX = maxX; maxX = t; }
++        if (minY > maxY) { double t = minY; minY = maxY; maxY = t; }
++        if (minZ > maxZ) { double t = minZ; minZ = maxZ; maxZ = t; }
 +        double dx = toX - fromX;
 +        double dy = toY - fromY;
 +        double dz = toZ - fromZ;
@@ -36,10 +40,12 @@ index d8a6afc80..374ae2224 100644
 +                int bx = Mth.floor(maxX), by = Mth.floor(maxY), bz = Mth.floor(maxZ);
 +                int x0 = Math.min(ax, bx), y0 = Math.min(ay, by), z0 = Math.min(az, bz);
 +                int x1 = Math.max(ax, bx), y1 = Math.max(ay, by), z1 = Math.max(az, bz);
-+                for (int z = z0; z <= z1; ++z) {
-+                    for (int y = y0; y <= y1; ++y) {
-+                        for (int x = x0; x <= x1; ++x) {
-+                            if (!visitor.visit(pos.set(x, y, z), 0)) {
++                for (long zl = z0; zl <= z1; ++zl) {
++                    int z = (int) zl;
++                    for (long yl = y0; yl <= y1; ++yl) {
++                        int y = (int) yl;
++                        for (long xl = x0; xl <= x1; ++xl) {
++                            if (!visitor.visit(pos.set((int) xl, y, z), 0)) {
 +                                return false;
 +                            }
 +                        }
@@ -141,7 +147,7 @@ index d8a6afc80..374ae2224 100644
 -                for (BlockPos blockpos2 : BlockPos.betweenCornersInDirection(aabbAtTarget, vec32)) {
 -                    if (longset.add(blockpos2.asLong()) && !visitor.visit(blockpos2, i + 1)) {
 -                        return false;
-+                    Optional<Vec3> optional = AABB.clip((double) i, (double) j, (double) k, (double) (i + 1), (double) (j + 1), (double) (k + 1), startVec, endVec);
++                    Optional<Vec3> optional = AABB.clip((double) i, (double) j, (double) k, (double) i + 1.0D, (double) j + 1.0D, (double) k + 1.0D, startVec, endVec);
 +                    if (optional.isPresent()) {
 +                        ++iter;
 +                        Vec3 hit = optional.get();
@@ -204,16 +210,16 @@ index d8a6afc80..374ae2224 100644
 +        int minX = Math.min(c1x, c2x), maxX = Math.max(c1x, c2x);
 +        int minY = Math.min(c1y, c2y), maxY = Math.max(c1y, c2y);
 +        int minZ = Math.min(c1z, c2z), maxZ = Math.max(c1z, c2z);
-+        int spanX = maxX - minX, spanY = maxY - minY, spanZ = maxZ - minZ;
++        long spanX = (long) maxX - (long) minX, spanY = (long) maxY - (long) minY, spanZ = (long) maxZ - (long) minZ;
 +        int startX = dx >= 0.0D ? minX : maxX, stepX = dx >= 0.0D ? 1 : -1;
 +        int startY = dy >= 0.0D ? minY : maxY, stepY = dy >= 0.0D ? 1 : -1;
 +        int startZ = dz >= 0.0D ? minZ : maxZ, stepZ = dz >= 0.0D ? 1 : -1;
 +        // Direction.axisStepOrder(delta): YZX when |dx| < |dz|, else YXZ.
 +        if (Math.abs(dx) < Math.abs(dz)) {
-+            for (int iy = 0, y = startY; iy <= spanY; ++iy, y += stepY) {
-+                for (int iz = 0, z = startZ; iz <= spanZ; ++iz, z += stepZ) {
-+                    for (int ix = 0, x = startX; ix <= spanX; ++ix, x += stepX) {
-+                        pos.set(x, y, z);
++            for (long iy = 0L, y = startY; iy <= spanY; ++iy, y += stepY) {
++                for (long iz = 0L, z = startZ; iz <= spanZ; ++iz, z += stepZ) {
++                    for (long ix = 0L, x = startX; ix <= spanX; ++ix, x += stepX) {
++                        pos.set((int) x, (int) y, (int) z);
 +                        if (filterVisited) {
 +                            if (visited.add(pos.asLong()) && !visitor.visit(pos, iteration)) {
 +                                return false;
@@ -253,10 +259,10 @@ index d8a6afc80..374ae2224 100644
 -                    if (visitedBlocks.add(blockpos.asLong()) && !visitor.visit(blockpos, k2)) {
 -                        return -1;
 +        } else {
-+            for (int iy = 0, y = startY; iy <= spanY; ++iy, y += stepY) {
-+                for (int ix = 0, x = startX; ix <= spanX; ++ix, x += stepX) {
-+                    for (int iz = 0, z = startZ; iz <= spanZ; ++iz, z += stepZ) {
-+                        pos.set(x, y, z);
++            for (long iy = 0L, y = startY; iy <= spanY; ++iy, y += stepY) {
++                for (long ix = 0L, x = startX; ix <= spanX; ++ix, x += stepX) {
++                    for (long iz = 0L, z = startZ; iz <= spanZ; ++iz, z += stepZ) {
++                        pos.set((int) x, (int) y, (int) z);
 +                        if (filterVisited) {
 +                            if (visited.add(pos.asLong()) && !visitor.visit(pos, iteration)) {
 +                                return false;
@@ -290,7 +296,7 @@ index d8a6afc80..374ae2224 100644
      }
  
      @FunctionalInterface
-@@ -295,3 +378,33 @@ public interface BlockGetter extends LevelHeightAccessor {
+@@ -295,3 +384,33 @@ public interface BlockGetter extends LevelHeightAccessor {
          boolean visit(BlockPos pos, int iteration);
      }
  }
