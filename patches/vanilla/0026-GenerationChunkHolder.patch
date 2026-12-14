@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java b/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
-index c182c13..c78f441 100644
+index c182c13..850df4a 100644
 --- a/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
 +++ b/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
 @@ -5,7 +5,6 @@ import java.util.ArrayList;
@@ -171,7 +171,7 @@ index c182c13..c78f441 100644
          ChunkStatus chunkstatus1 = status == ChunkStatus.EMPTY ? null : status.getParent();
          ChunkStatus chunkstatus2 = (ChunkStatus) this.startedWork.compareAndExchange(chunkstatus1, status);
  
-@@ -249,31 +288,37 @@ public abstract class GenerationChunkHolder {
+@@ -249,31 +288,46 @@ public abstract class GenerationChunkHolder {
  
      protected abstract void addSaveDependency(CompletableFuture<?> sync);
  
@@ -202,7 +202,16 @@ index c182c13..c78f441 100644
 -        if (i < 0) {
 -            throw new IllegalStateException("More releases than claims. Count: " + i);
 +        if (--this.generationRefCount == 0) {
-+            this.generationSaveSyncFuture.complete(null);
++            try {
++                // PillowMC: pack flat working sections on idle border ProtoChunks (TERRAIN/FEATURES/INITIALIZE_LIGHT/LIGHT)
++                // before completing the save dependency so border rings do not retain 8 KiB short[4096] staging arrays.
++                ChunkAccess latest = this.getLatestChunk();
++                if (latest != null && latest.getClass() == ProtoChunk.class && latest.hasFlatSections()) {
++                    latest.packFlatSections(false);
++                }
++            } finally {
++                this.generationSaveSyncFuture.complete(null);
++            }
          }
      }
  
@@ -225,7 +234,7 @@ index c182c13..c78f441 100644
      }
  
      public @Nullable ChunkAccess getChunkIfPresent(ChunkStatus status) {
-@@ -293,9 +338,7 @@ public abstract class GenerationChunkHolder {
+@@ -293,9 +347,7 @@ public abstract class GenerationChunkHolder {
      }
  
      public @Nullable ChunkStatus getPersistedStatus() {

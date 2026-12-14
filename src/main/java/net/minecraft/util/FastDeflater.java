@@ -46,7 +46,14 @@ public final class FastDeflater {
     private static final int HASH4_SHIFT = 32 - HASH4_BITS;
     private static final int HASH4_MULT = 0x1E35A7BD;
 
-    private static final int HASH3_BITS = 12;
+    // 4-way cache-line bucketed hash table for Levels 1-6 (zero prev[] pointer chasing!)
+    // 8,192 buckets x 4 slots = 32,768 ints (128 KiB; fits cleanly in L2 on both x86-64 and ARM64 Pi!)
+    private static final int BUCKET4_BITS = 13;
+    private static final int BUCKET4_SHIFT = 32 - BUCKET4_BITS;
+    private static final int BUCKET4_INTS = 4 << BUCKET4_BITS;
+
+    // 1-way 14-bit 3-byte hash table (16,384 ints = 64 KiB; single load/store per position)
+    private static final int HASH3_BITS = 14;
     private static final int HASH3_SIZE = 1 << HASH3_BITS;
     private static final int HASH3_SHIFT = 32 - HASH3_BITS;
     private static final int HASH3_MULT = 0x1E35A7BD;
@@ -59,13 +66,19 @@ public final class FastDeflater {
 
     private static final int EPOCH_LIMIT = 0x3F00_0000;
 
-    // Precomputed RFC 1951 tables
+    private static final int[] LEN_SYM_BASE = {
+        3, 4, 5, 6, 7, 8, 9, 10,
+        11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258
+    };
     private static final short[] LEN_SYM = new short[MAX_MATCH + 1];
     private static final byte[] LEN_EXTRA_BITS = new byte[MAX_MATCH + 1];
     private static final byte[] LEN_EXTRA_VAL = new byte[MAX_MATCH + 1];
     private static final byte[] LEN_SYM_EXTRA_BITS = new byte[29];
 
     private static final int[] DIST_BASE = new int[NUM_DIST];
+    private static final int[] DIST_BASE_M1 = new int[NUM_DIST];
     private static final byte[] DIST_EXTRA_BITS = new byte[NUM_DIST];
     private static final byte[] DIST_SYM_LO = new byte[256];
     private static final byte[] DIST_SYM_HI = new byte[256];
@@ -79,8 +92,12 @@ public final class FastDeflater {
     // Fixed Huffman tables (RFC 1951 §3.2.6)
     private static final byte[] FIXED_LITLEN_LEN = new byte[288];
     private static final int[] FIXED_LITLEN_CODE = new int[288];
+    private static final int[] FIXED_LITLEN_PACKED = new int[288];
+    private static final int[] FIXED_LEN_COMB_CODE = new int[MAX_MATCH + 1];
+    private static final byte[] FIXED_LEN_COMB_BITS = new byte[MAX_MATCH + 1];
     private static final byte[] FIXED_DIST_LEN = new byte[NUM_DIST];
     private static final int[] FIXED_DIST_CODE = new int[NUM_DIST];
+    private static final int[] FIXED_DIST_PACKED = new int[NUM_DIST];
 
     static {
         for (int i = 0; i < 256; i++) {
@@ -122,6 +139,7 @@ public final class FastDeflater {
         for (int sym = 0; sym < NUM_DIST; sym++) {
             int eb = sym < 4 ? 0 : (sym - 2) >>> 1;
             DIST_BASE[sym] = dBase;
+            DIST_BASE_M1[sym] = dBase - 1;
             DIST_EXTRA_BITS[sym] = (byte) eb;
             dBase += 1 << eb;
         }
@@ -138,9 +156,29 @@ public final class FastDeflater {
         for (int i = 256; i <= 279; i++) FIXED_LITLEN_LEN[i] = 7;
         for (int i = 280; i <= 287; i++) FIXED_LITLEN_LEN[i] = 8;
         assignCanonicalCodes(FIXED_LITLEN_LEN, 288, 9, FIXED_LITLEN_CODE, new int[16], new int[16]);
+        for (int i = 0; i < 288; i++) {
+            FIXED_LITLEN_PACKED[i] = FIXED_LITLEN_CODE[i] | (FIXED_LITLEN_LEN[i] << 16);
+        }
+        for (int s = 0; s < 29; s++) {
+            int sym = 257 + s;
+            int bits = FIXED_LITLEN_LEN[sym];
+            int code = FIXED_LITLEN_CODE[sym];
+            int eb = LEN_SYM_EXTRA_BITS[s];
+            int base = LEN_SYM_BASE[s];
+            int totalBits = bits + eb;
+            int count = s == 28 ? 1 : (1 << eb);
+            for (int off = 0; off < count; off++) {
+                int len = base + off;
+                FIXED_LEN_COMB_CODE[len] = code | (off << bits);
+                FIXED_LEN_COMB_BITS[len] = (byte) totalBits;
+            }
+        }
 
         Arrays.fill(FIXED_DIST_LEN, (byte) 5);
         assignCanonicalCodes(FIXED_DIST_LEN, NUM_DIST, 5, FIXED_DIST_CODE, new int[16], new int[16]);
+        for (int s = 0; s < NUM_DIST; s++) {
+            FIXED_DIST_PACKED[s] = FIXED_DIST_CODE[s] | (FIXED_DIST_LEN[s] << 16) | ((FIXED_DIST_LEN[s] + DIST_EXTRA_BITS[s]) << 24);
+        }
     }
 
     private static int computeDistSym(int dist) {
@@ -175,9 +213,9 @@ public final class FastDeflater {
     private final boolean useHash3;
 
     // Matchfinder state (reused across calls via epoch advancement)
-    private final int[] head4 = new int[HASH4_SIZE];
+    private final int[] head4;
     private final int[] head3;
-    private final short[] prev = new short[MAX_DIST];
+    private final short[] prev;
     private int baseEpoch = MAX_DIST + 1;
 
     // Token buffer for current block (grows lazily up to MAX_TOKENS)
@@ -195,12 +233,11 @@ public final class FastDeflater {
     private final byte[] precodeLens = new byte[NUM_PRECODE];
     private final int[] precodeCodes = new int[NUM_PRECODE];
 
-    // Pre-combined (code | (extra << codeLen)) tables for branch-minimal emission
-    private final int[] llPacked = new int[256];
+    // Pre-combined tables for branch-minimal emission
+    private final int[] llPacked = new int[NUM_LITLEN];
+    private final int[] distPacked = new int[NUM_DIST];
     private final int[] lenCombinedCode = new int[MAX_MATCH + 1];
     private final byte[] lenCombinedBits = new byte[MAX_MATCH + 1];
-    private final int[] distCombinedLoCode = new int[256];
-    private final byte[] distCombinedLoBits = new byte[256];
 
     // RLE buffer for dynamic Huffman header (max 286 + 30 = 316 entries)
     private final byte[] combinedLens = new byte[NUM_LITLEN + NUM_DIST];
@@ -312,6 +349,8 @@ public final class FastDeflater {
                 this.useHash3 = true;
             }
         }
+        this.head4 = clamped == 0 ? null : (clamped >= 7 ? new int[HASH4_SIZE] : new int[BUCKET4_INTS]);
+        this.prev = clamped >= 7 ? new short[MAX_DIST] : null;
         this.head3 = this.useHash3 ? new int[HASH3_SIZE] : null;
     }
 
@@ -357,6 +396,8 @@ public final class FastDeflater {
         try {
             if (this.level == 0 || inLen < 16) {
                 emitStoredRange(in, inOff, inLen, true);
+            } else if (this.level <= 6) {
+                compressDeflateBlocksBucket4(in, inOff, inLen);
             } else {
                 compressDeflateBlocks(in, inOff, inLen);
             }
@@ -408,25 +449,34 @@ public final class FastDeflater {
         return Arrays.copyOf(work, headerBytes + written);
     }
 
-    private void compressDeflateBlocks(byte[] in, int inOff, int inLen) {
+    private int prepareEpoch(int inLen) {
         int epoch = this.baseEpoch;
         if (epoch > EPOCH_LIMIT - inLen - MAX_DIST) {
-            Arrays.fill(this.head4, 0);
+            if (this.head4 != null) Arrays.fill(this.head4, 0);
             if (this.head3 != null) Arrays.fill(this.head3, 0);
             epoch = MAX_DIST + 1;
         }
+        this.baseEpoch = epoch + inLen + 1;
+        return epoch;
+    }
+
+    /**
+     * Zero-pointer-chase 4-way cache-line bucketed matchfinder for Levels 1-6.
+     * Stores 4 recent positions per 4-byte hash bucket contiguously in a single cache line
+     * (no {@code prev[]} linked list, cutting L1/L2 pressure and eliminating pointer-chasing stalls).
+     */
+    private void compressDeflateBlocksBucket4(byte[] in, int inOff, int inLen) {
+        int epoch = prepareEpoch(inLen);
         int inEnd = inOff + inLen;
         int pos = inOff;
+        int refBase = inOff - epoch;
 
-        int[] h4 = this.head4;
+        int[] b4 = this.head4;
         int[] h3 = this.head3;
-        short[] prevTab = this.prev;
         int[] llFreq = this.litLenFreq;
         int[] dFreq = this.distFreq;
 
-        int cfgMaxChain = this.maxChain;
         int cfgNiceLen = this.niceLen;
-        int cfgGoodLen = this.goodLen;
         int cfgMaxLazy = this.maxLazy;
         int cfgMaxInsert = this.maxInsertLen;
         boolean cfgHash3 = this.useHash3;
@@ -434,7 +484,7 @@ public final class FastDeflater {
         while (pos < inEnd && !this.overflow) {
             int blockStart = pos;
             int limit = blockStart + Math.min(BLOCK_SIZE, inEnd - blockStart);
-            int safeMatchEnd = limit - 4;
+            int safeMatchEnd = limit - 8;
 
             Arrays.fill(llFreq, 0);
             Arrays.fill(dFreq, 0);
@@ -461,10 +511,282 @@ public final class FastDeflater {
                     continue;
                 }
 
-                int absPos = epoch + (pos - inOff);
-                int minAbs = Math.max(epoch, absPos - MAX_DIST);
+                int absPos = pos - refBase;
+                int minAbs = absPos - MAX_DIST;
+                if (minAbs < epoch) minAbs = epoch;
 
-                int v4 = (int) INT_LE.get(in, pos);
+                long v8 = (long) LONG_LE.get(in, pos);
+                int v4 = (int) v8;
+                int slot = ((v4 * HASH4_MULT) >>> BUCKET4_SHIFT) << 2;
+
+                // Load all 4 candidates from a single cache line and shift-insert absPos
+                int p0 = b4[slot];
+                int p1 = b4[slot + 1];
+                int p2 = b4[slot + 2];
+                int p3 = b4[slot + 3];
+                b4[slot] = absPos;
+                b4[slot + 1] = p0;
+                b4[slot + 2] = p1;
+                b4[slot + 3] = p2;
+
+                int bestLen = 0;
+                int bestDist = 0;
+                int maxLen = Math.min(MAX_MATCH, limit - pos);
+
+                // Check 4 candidates with zero pointer chasing (only check tailByte before extendMatch when bestLen >= 8!)
+                if (p0 >= minAbs) {
+                    int r0 = p0 + refBase;
+                    long d0 = (long) LONG_LE.get(in, r0) ^ v8;
+                    if ((int) d0 == 0) {
+                        bestLen = d0 != 0L ? (Long.numberOfTrailingZeros(d0) >>> 3) : extendMatch(in, pos, r0, 8, maxLen);
+                        bestDist = absPos - p0;
+                    }
+                    if (p1 >= minAbs && bestLen < cfgNiceLen && bestLen < maxLen) {
+                        int r1 = p1 + refBase;
+                        long d1 = (long) LONG_LE.get(in, r1) ^ v8;
+                        if ((int) d1 == 0) {
+                            int m1 = d1 != 0L
+                                    ? (Long.numberOfTrailingZeros(d1) >>> 3)
+                                    : (bestLen < 8 || in[r1 + bestLen] == in[pos + bestLen] ? extendMatch(in, pos, r1, 8, maxLen) : 0);
+                            if (m1 > bestLen) {
+                                bestLen = m1;
+                                bestDist = absPos - p1;
+                            }
+                        }
+                        if (p2 >= minAbs && bestLen < cfgNiceLen && bestLen < maxLen) {
+                            int r2 = p2 + refBase;
+                            long d2 = (long) LONG_LE.get(in, r2) ^ v8;
+                            if ((int) d2 == 0) {
+                                int m2 = d2 != 0L
+                                        ? (Long.numberOfTrailingZeros(d2) >>> 3)
+                                        : (bestLen < 8 || in[r2 + bestLen] == in[pos + bestLen] ? extendMatch(in, pos, r2, 8, maxLen) : 0);
+                                if (m2 > bestLen) {
+                                    bestLen = m2;
+                                    bestDist = absPos - p2;
+                                }
+                            }
+                            if (p3 >= minAbs && bestLen < cfgNiceLen && bestLen < maxLen) {
+                                int r3 = p3 + refBase;
+                                long d3 = (long) LONG_LE.get(in, r3) ^ v8;
+                                if ((int) d3 == 0) {
+                                    int m3 = d3 != 0L
+                                            ? (Long.numberOfTrailingZeros(d3) >>> 3)
+                                            : (bestLen < 8 || in[r3 + bestLen] == in[pos + bestLen] ? extendMatch(in, pos, r3, 8, maxLen) : 0);
+                                    if (m3 > bestLen) {
+                                        bestLen = m3;
+                                        bestDist = absPos - p3;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 1-way 14-bit 3-byte hash check when no good 4-byte match found
+                if (cfgHash3) {
+                    int hash3 = ((v4 & 0x00FF_FFFF) * HASH3_MULT) >>> HASH3_SHIFT;
+                    int cur3 = h3[hash3];
+                    h3[hash3] = absPos;
+                    if (bestLen == 0 || (bestLen == 4 && bestDist > 16384)) {
+                        int minAbs3 = absPos - MAX_DIST_3;
+                        if (minAbs3 < epoch) minAbs3 = epoch;
+                        if (cur3 >= minAbs3 && ((((int) INT_LE.get(in, cur3 + refBase) ^ v4) & 0x00FF_FFFF) == 0)) {
+                            int dist3 = absPos - cur3;
+                            if (bestLen == 0 || dist3 < 256) {
+                                bestLen = 3;
+                                bestDist = dist3;
+                            }
+                        }
+                    }
+                }
+
+                if (bestLen < MIN_MATCH) {
+                    int b = v4 & 0xFF;
+                    toks[tokCount++] = b;
+                    llFreq[b]++;
+                    pos++;
+                    continue;
+                }
+
+                // 1-step lazy match check using 4-way bucket
+                if (cfgMaxLazy > 0 && bestLen < cfgMaxLazy && pos + 1 <= safeMatchEnd) {
+                    int nextPos = pos + 1;
+                    int nextAbs = absPos + 1;
+                    int nextMinAbs = nextAbs - MAX_DIST;
+                    if (nextMinAbs < epoch) nextMinAbs = epoch;
+                    long nv8 = (long) LONG_LE.get(in, nextPos);
+                    int nv4 = (int) nv8;
+                    int nSlot = ((nv4 * HASH4_MULT) >>> BUCKET4_SHIFT) << 2;
+
+                    int np0 = b4[nSlot];
+                    int np1 = b4[nSlot + 1];
+                    int np2 = b4[nSlot + 2];
+                    int np3 = b4[nSlot + 3];
+                    b4[nSlot] = nextAbs;
+                    b4[nSlot + 1] = np0;
+                    b4[nSlot + 2] = np1;
+                    b4[nSlot + 3] = np2;
+
+                    if (cfgHash3) {
+                        h3[((nv4 & 0x00FF_FFFF) * HASH3_MULT) >>> HASH3_SHIFT] = nextAbs;
+                    }
+
+                    int lazyLen = bestLen;
+                    int lazyDist = 0;
+                    int nextMaxLen = Math.min(MAX_MATCH, limit - nextPos);
+
+                    if (np0 >= nextMinAbs && lazyLen < nextMaxLen) {
+                        int r0 = np0 + refBase;
+                        long d0 = (long) LONG_LE.get(in, r0) ^ nv8;
+                        if ((int) d0 == 0) {
+                            int m0 = d0 != 0L
+                                    ? (Long.numberOfTrailingZeros(d0) >>> 3)
+                                    : (lazyLen < 8 || in[r0 + lazyLen] == in[nextPos + lazyLen] ? extendMatch(in, nextPos, r0, 8, nextMaxLen) : 0);
+                            if (m0 > lazyLen) { lazyLen = m0; lazyDist = nextAbs - np0; }
+                        }
+                        if (np1 >= nextMinAbs && lazyLen < cfgNiceLen && lazyLen < nextMaxLen) {
+                            int r1 = np1 + refBase;
+                            long d1 = (long) LONG_LE.get(in, r1) ^ nv8;
+                            if ((int) d1 == 0) {
+                                int m1 = d1 != 0L
+                                        ? (Long.numberOfTrailingZeros(d1) >>> 3)
+                                        : (lazyLen < 8 || in[r1 + lazyLen] == in[nextPos + lazyLen] ? extendMatch(in, nextPos, r1, 8, nextMaxLen) : 0);
+                                if (m1 > lazyLen) { lazyLen = m1; lazyDist = nextAbs - np1; }
+                            }
+                            if (np2 >= nextMinAbs && lazyLen < cfgNiceLen && lazyLen < nextMaxLen) {
+                                int r2 = np2 + refBase;
+                                long d2 = (long) LONG_LE.get(in, r2) ^ nv8;
+                                if ((int) d2 == 0) {
+                                    int m2 = d2 != 0L
+                                            ? (Long.numberOfTrailingZeros(d2) >>> 3)
+                                            : (lazyLen < 8 || in[r2 + lazyLen] == in[nextPos + lazyLen] ? extendMatch(in, nextPos, r2, 8, nextMaxLen) : 0);
+                                    if (m2 > lazyLen) { lazyLen = m2; lazyDist = nextAbs - np2; }
+                                }
+                                if (np3 >= nextMinAbs && lazyLen < cfgNiceLen && lazyLen < nextMaxLen) {
+                                    int r3 = np3 + refBase;
+                                    long d3 = (long) LONG_LE.get(in, r3) ^ nv8;
+                                    if ((int) d3 == 0) {
+                                        int m3 = d3 != 0L
+                                                ? (Long.numberOfTrailingZeros(d3) >>> 3)
+                                                : (lazyLen < 8 || in[r3 + lazyLen] == in[nextPos + lazyLen] ? extendMatch(in, nextPos, r3, 8, nextMaxLen) : 0);
+                                        if (m3 > lazyLen) { lazyLen = m3; lazyDist = nextAbs - np3; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (lazyDist != 0 && (lazyLen >= bestLen + 2
+                            || (bestLen == 3 && lazyLen >= 4)
+                            || (lazyLen == bestLen + 1 && lazyDist < (bestDist << 3)))) {
+                        int b = v4 & 0xFF;
+                        toks[tokCount++] = b;
+                        llFreq[b]++;
+                        pos = nextPos;
+                        bestLen = lazyLen;
+                        bestDist = lazyDist;
+                        int endPos = pos + bestLen;
+                        insertSkippedBucket4(in, refBase, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, b4, h3);
+                        emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
+                        pos = endPos;
+                        continue;
+                    }
+                    int endPos = pos + bestLen;
+                    insertSkippedBucket4(in, refBase, pos + 2, endPos, safeMatchEnd, bestLen, cfgMaxInsert, b4, h3);
+                    emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
+                    pos = endPos;
+                    continue;
+                }
+
+                int endPos = pos + bestLen;
+                insertSkippedBucket4(in, refBase, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, b4, h3);
+                emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
+                pos = endPos;
+            }
+
+            boolean isFinal = (pos == inEnd);
+            emitBestBlock(in, blockStart, pos - blockStart, toks, tokCount, isFinal);
+        }
+    }
+
+    private static void insertSkippedBucket4(
+            byte[] in, int refBase,
+            int fromPos, int endPos, int safeMatchEnd,
+            int matchLen, int maxInsertLen,
+            int[] b4, int[] h3) {
+        if (maxInsertLen <= 0) return;
+        int stop = Math.min(endPos, safeMatchEnd + 1);
+        if (fromPos >= stop) return;
+        int start = matchLen <= maxInsertLen ? fromPos : Math.max(fromPos, stop - 2);
+        for (int p = start; p < stop; p++) {
+            int abs = p - refBase;
+            int v4 = (int) INT_LE.get(in, p);
+            int slot = ((v4 * HASH4_MULT) >>> BUCKET4_SHIFT) << 2;
+            b4[slot + 3] = b4[slot + 2];
+            b4[slot + 2] = b4[slot + 1];
+            b4[slot + 1] = b4[slot];
+            b4[slot] = abs;
+            if (h3 != null) {
+                h3[((v4 & 0x00FF_FFFF) * HASH3_MULT) >>> HASH3_SHIFT] = abs;
+            }
+        }
+    }
+
+    private void compressDeflateBlocks(byte[] in, int inOff, int inLen) {
+        int epoch = prepareEpoch(inLen);
+        int inEnd = inOff + inLen;
+        int pos = inOff;
+        int refBase = inOff - epoch;
+
+        int[] h4 = this.head4;
+        int[] h3 = this.head3;
+        short[] prevTab = this.prev;
+        int[] llFreq = this.litLenFreq;
+        int[] dFreq = this.distFreq;
+
+        int cfgMaxChain = this.maxChain;
+        int cfgNiceLen = this.niceLen;
+        int cfgGoodLen = this.goodLen;
+        int cfgMaxLazy = this.maxLazy;
+        int cfgMaxInsert = this.maxInsertLen;
+        boolean cfgHash3 = this.useHash3;
+
+        while (pos < inEnd && !this.overflow) {
+            int blockStart = pos;
+            int limit = blockStart + Math.min(BLOCK_SIZE, inEnd - blockStart);
+            int safeMatchEnd = limit - 8;
+
+            Arrays.fill(llFreq, 0);
+            Arrays.fill(dFreq, 0);
+            int tokCount = 0;
+            int[] toks = this.tokens;
+            int tokCap = toks.length;
+
+            while (pos < limit) {
+                if (tokCount >= tokCap - 2) {
+                    if (tokCap < MAX_TOKENS) {
+                        tokCap = Math.min(MAX_TOKENS, tokCap << 1);
+                        toks = Arrays.copyOf(toks, tokCap);
+                        this.tokens = toks;
+                    } else {
+                        break;
+                    }
+                }
+
+                if (pos > safeMatchEnd) {
+                    int b = in[pos] & 0xFF;
+                    toks[tokCount++] = b;
+                    llFreq[b]++;
+                    pos++;
+                    continue;
+                }
+
+                int absPos = pos - refBase;
+                int minAbs = absPos - MAX_DIST;
+                if (minAbs < epoch) minAbs = epoch;
+
+                long v8 = (long) LONG_LE.get(in, pos);
+                int v4 = (int) v8;
                 int hash4 = (v4 * HASH4_MULT) >>> HASH4_SHIFT;
                 int cur4 = h4[hash4];
 
@@ -475,29 +797,59 @@ public final class FastDeflater {
                 // Walk 4-byte hash chain FIRST (BEFORE inserting absPos into prev[absPos & WINDOW_MASK])
                 if (cur4 >= minAbs) {
                     int chain = cfgMaxChain;
-                    int minLen = 4;
-                    byte tailByte = in[pos + 3];
                     int probe = cur4;
+                    // Phase 1: find first >= 4-byte match via single 64-bit XOR (no redundant byte load!)
                     while (probe >= minAbs && chain-- > 0) {
-                        int ref = inOff + (probe - epoch);
-                        if (in[ref + minLen - 1] == tailByte && (int) INT_LE.get(in, ref) == v4) {
-                            int mLen = extendMatch(in, pos, ref, 4, maxLen);
-                            if (mLen > bestLen) {
-                                bestLen = mLen;
-                                bestDist = absPos - probe;
-                                if (bestLen >= cfgNiceLen || bestLen == maxLen) {
-                                    break;
-                                }
-                                minLen = bestLen + 1;
-                                tailByte = in[pos + minLen - 1];
-                                if (bestLen >= cfgGoodLen && chain > 2) {
-                                    chain >>>= 1;
-                                }
-                            }
+                        int ref = probe + refBase;
+                        long diff = (long) LONG_LE.get(in, ref) ^ v8;
+                        if ((int) diff == 0) {
+                            int mLen = diff != 0L
+                                    ? (Long.numberOfTrailingZeros(diff) >>> 3)
+                                    : extendMatch(in, pos, ref, 8, maxLen);
+                            bestLen = mLen;
+                            bestDist = absPos - probe;
+                            int delta = prevTab[probe & WINDOW_MASK] & 0xFFFF;
+                            probe = delta == 0 ? 0 : probe - delta;
+                            break;
                         }
                         int delta = prevTab[probe & WINDOW_MASK] & 0xFFFF;
-                        if (delta == 0) break;
+                        if (delta == 0) {
+                            probe = 0;
+                            break;
+                        }
                         probe -= delta;
+                    }
+                    // Phase 2: beat bestLen (>= 4) using tail-byte prefilter + 64-bit XOR
+                    if (bestLen >= 4 && bestLen < cfgNiceLen && bestLen < maxLen && probe >= minAbs && chain > 0) {
+                        if (bestLen >= cfgGoodLen && chain > 2) {
+                            chain >>>= 1;
+                        }
+                        byte tailByte = in[pos + bestLen];
+                        while (probe >= minAbs && chain-- > 0) {
+                            int ref = probe + refBase;
+                            if (in[ref + bestLen] == tailByte) {
+                                long diff = (long) LONG_LE.get(in, ref) ^ v8;
+                                if ((int) diff == 0) {
+                                    int mLen = diff != 0L
+                                            ? (Long.numberOfTrailingZeros(diff) >>> 3)
+                                            : extendMatch(in, pos, ref, 8, maxLen);
+                                    if (mLen > bestLen) {
+                                        bestLen = mLen;
+                                        bestDist = absPos - probe;
+                                        if (bestLen >= cfgNiceLen || bestLen == maxLen) {
+                                            break;
+                                        }
+                                        tailByte = in[pos + bestLen];
+                                        if (bestLen >= cfgGoodLen && chain > 2) {
+                                            chain >>>= 1;
+                                        }
+                                    }
+                                }
+                            }
+                            int delta = prevTab[probe & WINDOW_MASK] & 0xFFFF;
+                            if (delta == 0) break;
+                            probe -= delta;
+                        }
                     }
                 }
 
@@ -506,15 +858,15 @@ public final class FastDeflater {
                 prevTab[absPos & WINDOW_MASK] = (short) (prevDelta <= MAX_DIST ? prevDelta : 0);
                 h4[hash4] = absPos;
 
-                // Update 3-byte hash; only probe for a 3-byte match when 4-byte found nothing (and dist <= 4096)
+                // Update 1-way 14-bit 3-byte hash; probe for a 3-byte match when 4-byte found nothing (and dist <= 4096)
                 if (cfgHash3) {
                     int hash3 = ((v4 & 0x00FF_FFFF) * HASH3_MULT) >>> HASH3_SHIFT;
                     int cur3 = h3[hash3];
                     h3[hash3] = absPos;
-                    if (bestLen == 0 && cur3 >= Math.max(epoch, absPos - MAX_DIST_3)) {
-                        int ref3 = inOff + (cur3 - epoch);
-                        int rv4 = (int) INT_LE.get(in, ref3);
-                        if (((rv4 ^ v4) & 0x00FF_FFFF) == 0) {
+                    if (bestLen == 0) {
+                        int minAbs3 = absPos - MAX_DIST_3;
+                        if (minAbs3 < epoch) minAbs3 = epoch;
+                        if (cur3 >= minAbs3 && ((((int) INT_LE.get(in, cur3 + refBase) ^ v4) & 0x00FF_FFFF) == 0)) {
                             bestLen = 3;
                             bestDist = absPos - cur3;
                         }
@@ -533,8 +885,10 @@ public final class FastDeflater {
                 if (cfgMaxLazy > 0 && bestLen < cfgMaxLazy && pos + 1 <= safeMatchEnd) {
                     int nextPos = pos + 1;
                     int nextAbs = absPos + 1;
-                    int nextMinAbs = Math.max(epoch, nextAbs - MAX_DIST);
-                    int nv4 = (int) INT_LE.get(in, nextPos);
+                    int nextMinAbs = nextAbs - MAX_DIST;
+                    if (nextMinAbs < epoch) nextMinAbs = epoch;
+                    long nv8 = (long) LONG_LE.get(in, nextPos);
+                    int nv4 = (int) nv8;
                     int nhash4 = (nv4 * HASH4_MULT) >>> HASH4_SHIFT;
                     int ncur4 = h4[nhash4];
 
@@ -543,27 +897,29 @@ public final class FastDeflater {
                     int nextMaxLen = Math.min(MAX_MATCH, limit - nextPos);
 
                     if (cfgHash3) {
-                        int nhash3 = ((nv4 & 0x00FF_FFFF) * HASH3_MULT) >>> HASH3_SHIFT;
-                        h3[nhash3] = nextAbs;
+                        h3[((nv4 & 0x00FF_FFFF) * HASH3_MULT) >>> HASH3_SHIFT] = nextAbs;
                     }
 
                     if (ncur4 >= nextMinAbs && bestLen < nextMaxLen) {
                         int nChain = Math.max(2, cfgMaxChain >>> 1);
-                        int nMinLen = bestLen + 1;
-                        byte nTail = in[nextPos + nMinLen - 1];
+                        byte nTail = in[nextPos + lazyLen];
                         int probe = ncur4;
                         while (probe >= nextMinAbs && nChain-- > 0) {
-                            int ref = inOff + (probe - epoch);
-                            if (in[ref + nMinLen - 1] == nTail && (int) INT_LE.get(in, ref) == nv4) {
-                                int mLen = extendMatch(in, nextPos, ref, 4, nextMaxLen);
-                                if (mLen > lazyLen) {
-                                    lazyLen = mLen;
-                                    lazyDist = nextAbs - probe;
-                                    if (lazyLen >= cfgNiceLen || lazyLen == nextMaxLen) {
-                                        break;
+                            int ref = probe + refBase;
+                            if (in[ref + lazyLen] == nTail) {
+                                long diff = (long) LONG_LE.get(in, ref) ^ nv8;
+                                if ((int) diff == 0) {
+                                    int mLen = diff != 0L
+                                            ? (Long.numberOfTrailingZeros(diff) >>> 3)
+                                            : extendMatch(in, nextPos, ref, 8, nextMaxLen);
+                                    if (mLen > lazyLen) {
+                                        lazyLen = mLen;
+                                        lazyDist = nextAbs - probe;
+                                        if (lazyLen >= cfgNiceLen || lazyLen == nextMaxLen) {
+                                            break;
+                                        }
+                                        nTail = in[nextPos + lazyLen];
                                     }
-                                    nMinLen = lazyLen + 1;
-                                    nTail = in[nextPos + nMinLen - 1];
                                 }
                             }
                             int delta = prevTab[probe & WINDOW_MASK] & 0xFFFF;
@@ -587,14 +943,14 @@ public final class FastDeflater {
                         bestLen = lazyLen;
                         bestDist = lazyDist;
                         int endPos = pos + bestLen;
-                        insertSkipped(in, inOff, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
+                        insertSkipped(in, refBase, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
                         emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
                         pos = endPos;
                         continue;
                     }
                     // Lazy match rejected; nextPos was already inserted, insert remaining skipped positions
                     int endPos = pos + bestLen;
-                    insertSkipped(in, inOff, epoch, pos + 2, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
+                    insertSkipped(in, refBase, epoch, pos + 2, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
                     emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
                     pos = endPos;
                     continue;
@@ -602,7 +958,7 @@ public final class FastDeflater {
 
                 // Greedy match accepted
                 int endPos = pos + bestLen;
-                insertSkipped(in, inOff, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
+                insertSkipped(in, refBase, epoch, pos + 1, endPos, safeMatchEnd, bestLen, cfgMaxInsert, h4, prevTab);
                 emitMatchToken(toks, tokCount++, bestLen, bestDist, llFreq, dFreq);
                 pos = endPos;
             }
@@ -610,8 +966,6 @@ public final class FastDeflater {
             boolean isFinal = (pos == inEnd);
             emitBestBlock(in, blockStart, pos - blockStart, toks, tokCount, isFinal);
         }
-
-        this.baseEpoch = epoch + inLen + MAX_DIST + 1;
     }
 
     /**
@@ -620,7 +974,7 @@ public final class FastDeflater {
      * ({@code > maxInsertLen}) only the final 2 positions are inserted so RLE/zero runs stay ~2 GB/s.
      */
     private static void insertSkipped(
-            byte[] in, int inOff, int epoch,
+            byte[] in, int refBase, int epoch,
             int fromPos, int endPos, int safeMatchEnd,
             int matchLen, int maxInsertLen,
             int[] h4, short[] prevTab) {
@@ -629,22 +983,22 @@ public final class FastDeflater {
         if (fromPos >= stop) return;
         if (matchLen <= maxInsertLen) {
             for (int p = fromPos; p < stop; p++) {
-                insertPosition4(in, inOff, epoch, p, h4, prevTab);
+                insertPosition4(in, refBase, epoch, p, h4, prevTab);
             }
         } else {
-            // Index up to 2 positions at the end of a long match so subsequent text finds the boundary
             int tailStart = Math.max(fromPos, stop - 2);
             for (int p = tailStart; p < stop; p++) {
-                insertPosition4(in, inOff, epoch, p, h4, prevTab);
+                insertPosition4(in, refBase, epoch, p, h4, prevTab);
             }
         }
     }
 
     private static void insertPosition4(
-            byte[] in, int inOff, int epoch, int p,
+            byte[] in, int refBase, int epoch, int p,
             int[] h4, short[] prevTab) {
-        int abs = epoch + (p - inOff);
-        int minAbs = Math.max(epoch, abs - MAX_DIST);
+        int abs = p - refBase;
+        int minAbs = abs - MAX_DIST;
+        if (minAbs < epoch) minAbs = epoch;
         int v4 = (int) INT_LE.get(in, p);
         int hash4 = (v4 * HASH4_MULT) >>> HASH4_SHIFT;
         int cur = h4[hash4];
@@ -690,10 +1044,7 @@ public final class FastDeflater {
         int padBits = (-(this.bitCount + 3)) & 7;
         long storedBits = 3L + padBits + 32L + ((long) blockLen << 3);
 
-        // 2. Fixed Huffman block bit cost
-        long fixedBits = 3L + computeBlockBodyBits(llFreq, dFreq, FIXED_LITLEN_LEN, FIXED_DIST_LEN);
-
-        // 3. Dynamic Huffman block bit cost
+        // 2. Dynamic Huffman trees
         buildHuffman(llFreq, NUM_LITLEN, MAX_CODE_LEN, this.litLenLens, this.litLenCodes);
         buildHuffman(dFreq, NUM_DIST, MAX_CODE_LEN, this.distLens, this.distCodes);
 
@@ -716,13 +1067,43 @@ public final class FastDeflater {
                 dynHeaderBits += (long) f * (this.precodeLens[i] + extra);
             }
         }
-        long dynBits = dynHeaderBits + computeBlockBodyBits(llFreq, dFreq, this.litLenLens, this.distLens);
+
+        // 3. Fused single-pass fixed + dynamic body bit cost
+        byte[] dynLlLens = this.litLenLens;
+        byte[] dynDLens = this.distLens;
+        long fixedBody = 0L;
+        long dynBody = 0L;
+        for (int s = 0; s <= 256; s++) {
+            int f = llFreq[s];
+            if (f != 0) {
+                fixedBody += (long) f * FIXED_LITLEN_LEN[s];
+                dynBody += (long) f * dynLlLens[s];
+            }
+        }
+        for (int s = 257; s < NUM_LITLEN; s++) {
+            int f = llFreq[s];
+            if (f != 0) {
+                int eb = LEN_SYM_EXTRA_BITS[s - 257];
+                fixedBody += (long) f * (FIXED_LITLEN_LEN[s] + eb);
+                dynBody += (long) f * (dynLlLens[s] + eb);
+            }
+        }
+        for (int s = 0; s < NUM_DIST; s++) {
+            int f = dFreq[s];
+            if (f != 0) {
+                int eb = DIST_EXTRA_BITS[s];
+                fixedBody += (long) f * (5 + eb);
+                dynBody += (long) f * (dynDLens[s] + eb);
+            }
+        }
+        long fixedBits = 3L + fixedBody;
+        long dynBits = dynHeaderBits + dynBody;
 
         if (storedBits <= fixedBits && storedBits <= dynBits) {
             emitStoredRange(in, blockStart, blockLen, isFinal);
         } else if (fixedBits <= dynBits) {
             putBits(isFinal ? 0b011 : 0b010, 3); // BFINAL + BTYPE=01 (fixed)
-            emitTokens(toks, tokCount, FIXED_LITLEN_CODE, FIXED_LITLEN_LEN, FIXED_DIST_CODE, FIXED_DIST_LEN);
+            emitTokensPacked(toks, tokCount, FIXED_LITLEN_PACKED, FIXED_LEN_COMB_CODE, FIXED_LEN_COMB_BITS, FIXED_DIST_PACKED, FIXED_LITLEN_CODE[256], FIXED_LITLEN_LEN[256]);
         } else {
             putBits(isFinal ? 0b101 : 0b100, 3); // BFINAL + BTYPE=10 (dynamic)
             putBits(hlit - 257, 5);
@@ -747,25 +1128,8 @@ public final class FastDeflater {
                 }
             }
             if (this.overflow) return;
-            emitTokens(toks, tokCount, this.litLenCodes, this.litLenLens, this.distCodes, this.distLens);
+            emitTokensDynamic(toks, tokCount, this.litLenCodes, dynLlLens, this.distCodes, dynDLens);
         }
-    }
-
-    private static long computeBlockBodyBits(int[] llFreq, int[] dFreq, byte[] llLens, byte[] dLens) {
-        long bits = 0L;
-        for (int s = 0; s <= 256; s++) {
-            int f = llFreq[s];
-            if (f != 0) bits += (long) f * llLens[s];
-        }
-        for (int s = 257; s < NUM_LITLEN; s++) {
-            int f = llFreq[s];
-            if (f != 0) bits += (long) f * (llLens[s] + LEN_SYM_EXTRA_BITS[s - 257]);
-        }
-        for (int s = 0; s < NUM_DIST; s++) {
-            int f = dFreq[s];
-            if (f != 0) bits += (long) f * (dLens[s] + DIST_EXTRA_BITS[s]);
-        }
-        return bits;
     }
 
     private int buildPrecodeRle(int hlit, int hdist) {
@@ -875,8 +1239,18 @@ public final class FastDeflater {
             return;
         }
 
-        // Sort active symbols ascending by (freq, sym)
-        Arrays.sort(active, 0, numUsed);
+        // Zero-allocation in-place Shell sort on active[0..numUsed) (numUsed <= 286; avoids DualPivotQuicksort scratch allocations)
+        for (int gap = numUsed > 64 ? 57 : (numUsed > 23 ? 23 : 10); gap > 0; gap = gap == 57 ? 23 : (gap == 23 ? 10 : (gap == 10 ? 4 : (gap == 4 ? 1 : 0)))) {
+            for (int i = gap; i < numUsed; i++) {
+                int v = active[i];
+                int j = i;
+                while (j >= gap && active[j - gap] > v) {
+                    active[j] = active[j - gap];
+                    j -= gap;
+                }
+                active[j] = v;
+            }
+        }
 
         // Moffat & Katajainen in-place O(n) Huffman code-length computation
         int[] tree = this.huffTree;
@@ -975,7 +1349,7 @@ public final class FastDeflater {
             }
         }
 
-        assignCanonicalCodes(outLens, numSyms, maxBits, outCodes, blCount, this.huffNextCode);
+        assignCanonicalCodesFromCounts(outLens, numSyms, maxBits, outCodes, blCount, this.huffNextCode);
     }
 
     private static void assignCanonicalCodes(
@@ -985,6 +1359,11 @@ public final class FastDeflater {
             int len = lens[s];
             if (len != 0) blCount[len]++;
         }
+        assignCanonicalCodesFromCounts(lens, numSyms, maxBits, codes, blCount, nextCode);
+    }
+
+    private static void assignCanonicalCodesFromCounts(
+            byte[] lens, int numSyms, int maxBits, int[] codes, int[] blCount, int[] nextCode) {
         int code = 0;
         blCount[0] = 0;
         for (int bits = 1; bits <= maxBits; bits++) {
@@ -996,138 +1375,163 @@ public final class FastDeflater {
             if (len != 0) {
                 int c = nextCode[len]++;
                 // Bit-reverse c of width len for LSB-first DEFLATE emission
-                int rev = ((BIT_REV_8[c & 0xFF] << 8) | BIT_REV_8[c >>> 8]) >>> (16 - len);
-                codes[s] = rev;
+                codes[s] = ((BIT_REV_8[c & 0xFF] << 8) | BIT_REV_8[c >>> 8]) >>> (16 - len);
             } else {
                 codes[s] = 0;
             }
         }
     }
 
-    private void emitTokens(
+    private void emitTokensDynamic(
             int[] toks, int tokCount,
             int[] llCodes, byte[] llLens,
             int[] dCodes, byte[] dLens) {
         // Pre-pack literal (code | (len << 16)) for 1-load emission
         int[] litPack = this.llPacked;
         for (int b = 0; b < 256; b++) {
-            litPack[b] = llCodes[b] | (llLens[b] << 16);
+            int len = llLens[b];
+            if (len != 0) {
+                litPack[b] = llCodes[b] | (len << 16);
+            }
         }
 
-        // Pre-combine length code + length extra bits for 1-shift emission in hot loop
+        // Pre-combine length code + length extra bits ONLY for active length symbols (usually ~15 of 29!)
         int[] lenCombCode = this.lenCombinedCode;
         byte[] lenCombBits = this.lenCombinedBits;
-        for (int len = MIN_MATCH; len <= MAX_MATCH; len++) {
-            int sym = LEN_SYM[len];
+        for (int s = 0; s < 29; s++) {
+            int sym = 257 + s;
             int bits = llLens[sym];
-            lenCombCode[len] = llCodes[sym] | ((LEN_EXTRA_VAL[len] & 0xFF) << bits);
-            lenCombBits[len] = (byte) (bits + LEN_EXTRA_BITS[len]);
+            if (bits == 0) continue;
+            int code = llCodes[sym];
+            int eb = LEN_SYM_EXTRA_BITS[s];
+            int base = LEN_SYM_BASE[s];
+            int totalBits = bits + eb;
+            int count = s == 28 ? 1 : (1 << eb);
+            for (int off = 0; off < count; off++) {
+                int len = base + off;
+                lenCombCode[len] = code | (off << bits);
+                lenCombBits[len] = (byte) totalBits;
+            }
         }
 
-        // Pre-combine small distance codes (1..256) for 1-lookup emission
-        int[] dLoCode = this.distCombinedLoCode;
-        byte[] dLoBits = this.distCombinedLoBits;
-        for (int d = 0; d < 256; d++) {
-            int dSym = DIST_SYM_LO[d];
-            int dBits = dLens[dSym];
-            dLoCode[d] = dCodes[dSym] | (((d + 1) - DIST_BASE[dSym]) << dBits);
-            dLoBits[d] = (byte) (dBits + DIST_EXTRA_BITS[dSym]);
+        // Pre-pack distance symbols: code | (dBits << 16) | (totalBits << 24)
+        int[] dPacked = this.distPacked;
+        for (int s = 0; s < NUM_DIST; s++) {
+            int db = dLens[s];
+            if (db != 0) {
+                dPacked[s] = dCodes[s] | (db << 16) | ((db + DIST_EXTRA_BITS[s]) << 24);
+            }
         }
 
+        emitTokensPacked(toks, tokCount, litPack, lenCombCode, lenCombBits, dPacked, llCodes[256], llLens[256]);
+    }
+
+    private void emitTokensPacked(
+            int[] toks, int tokCount,
+            int[] litPack, int[] lenCombCode, byte[] lenCombBits, int[] dPacked,
+            int eobCode, int eobLen) {
         long bb = this.bitBuf;
         int bc = this.bitCount;
         byte[] out = this.outBuf;
         int op = this.outPos;
         int end = this.outEnd;
-        int fastEnd = end - 8;
+        int fastEnd = end - 12;
 
-        for (int i = 0; i < tokCount; i++) {
+        int i = 0;
+        // Branch-minimal fast loop while >= 12 bytes remain in output buffer
+        for (; i < tokCount && op <= fastEnd; i++) {
             int tok = toks[i];
             if (tok >= 0) {
-                // Literal byte (1 array load)
                 int packed = litPack[tok];
                 bb |= (long) (packed & 0xFFFF) << bc;
                 bc += packed >>> 16;
                 if (bc >= 32) {
-                    if (op <= fastEnd) {
-                        INT_LE.set(out, op, (int) bb);
-                        op += 4;
-                        bb >>>= 32;
-                        bc -= 32;
-                    } else {
-                        while (bc >= 8) {
-                            if (op >= end) {
-                                this.overflow = true;
-                                return;
-                            }
-                            out[op++] = (byte) bb;
-                            bb >>>= 8;
-                            bc -= 8;
-                        }
-                    }
+                    INT_LE.set(out, op, (int) bb);
+                    op += 4;
+                    bb >>>= 32;
+                    bc -= 32;
                 }
             } else {
-                // Match: (len - 3) in bits 16..23, (dist - 1) in bits 0..14
+                // Ensure bc <= 15 so length (<=20 bits) + distance (<=28 bits) <= 48 fits in 64-bit bb (<= 63 bits)
+                if (bc >= 16) {
+                    SHORT_LE.set(out, op, (short) bb);
+                    op += 2;
+                    bb >>>= 16;
+                    bc -= 16;
+                }
                 int len = ((tok >>> 16) & 0xFF) + MIN_MATCH;
                 int dMinus1 = tok & 0x7FFF;
 
-                // Length symbol + extra bits (<= 20 bits)
                 bb |= (long) lenCombCode[len] << bc;
                 bc += lenCombBits[len];
-                if (bc >= 32) {
-                    if (op <= fastEnd) {
-                        INT_LE.set(out, op, (int) bb);
-                        op += 4;
-                        bb >>>= 32;
-                        bc -= 32;
-                    } else {
-                        while (bc >= 8) {
-                            if (op >= end) {
-                                this.overflow = true;
-                                return;
-                            }
-                            out[op++] = (byte) bb;
-                            bb >>>= 8;
-                            bc -= 8;
-                        }
-                    }
-                }
 
-                // Distance symbol + extra bits (<= 28 bits)
-                if (dMinus1 < 256) {
-                    bb |= (long) dLoCode[dMinus1] << bc;
-                    bc += dLoBits[dMinus1];
-                } else {
-                    int dSym = DIST_SYM_HI[dMinus1 >>> 7];
-                    int dBits = dLens[dSym];
-                    int dExtra = (dMinus1 + 1) - DIST_BASE[dSym];
-                    bb |= ((long) (dCodes[dSym] | (dExtra << dBits))) << bc;
-                    bc += dBits + DIST_EXTRA_BITS[dSym];
-                }
-                if (bc >= 32) {
-                    if (op <= fastEnd) {
-                        INT_LE.set(out, op, (int) bb);
-                        op += 4;
-                        bb >>>= 32;
-                        bc -= 32;
-                    } else {
-                        while (bc >= 8) {
-                            if (op >= end) {
-                                this.overflow = true;
-                                return;
-                            }
-                            out[op++] = (byte) bb;
-                            bb >>>= 8;
-                            bc -= 8;
-                        }
+                int dSym = dMinus1 < 256 ? DIST_SYM_LO[dMinus1] : DIST_SYM_HI[dMinus1 >>> 7];
+                int dp = dPacked[dSym];
+                int dBits = (dp >>> 16) & 0xFF;
+                int dCode = (dp & 0xFFFF) | ((dMinus1 - DIST_BASE_M1[dSym]) << dBits);
+                bb |= ((long) dCode) << bc;
+                bc += dp >>> 24;
+
+                // Branchless 64-bit flush: writes complete bytes and leaves bc in [0..7]
+                LONG_LE.set(out, op, bb);
+                int flushBytes = bc >>> 3;
+                op += flushBytes;
+                bb >>>= (flushBytes << 3);
+                bc &= 7;
+            }
+        }
+
+        // Safe tail loop near end of output buffer
+        for (; i < tokCount; i++) {
+            int tok = toks[i];
+            if (tok >= 0) {
+                int packed = litPack[tok];
+                bb |= (long) (packed & 0xFFFF) << bc;
+                bc += packed >>> 16;
+                while (bc >= 8) {
+                    if (op >= end) {
+                        this.overflow = true;
+                        return;
                     }
+                    out[op++] = (byte) bb;
+                    bb >>>= 8;
+                    bc -= 8;
+                }
+            } else {
+                int len = ((tok >>> 16) & 0xFF) + MIN_MATCH;
+                int dMinus1 = tok & 0x7FFF;
+                bb |= (long) lenCombCode[len] << bc;
+                bc += lenCombBits[len];
+                while (bc >= 8) {
+                    if (op >= end) {
+                        this.overflow = true;
+                        return;
+                    }
+                    out[op++] = (byte) bb;
+                    bb >>>= 8;
+                    bc -= 8;
+                }
+                int dSym = dMinus1 < 256 ? DIST_SYM_LO[dMinus1] : DIST_SYM_HI[dMinus1 >>> 7];
+                int dp = dPacked[dSym];
+                int dBits = (dp >>> 16) & 0xFF;
+                int dCode = (dp & 0xFFFF) | ((dMinus1 - DIST_BASE_M1[dSym]) << dBits);
+                bb |= ((long) dCode) << bc;
+                bc += dp >>> 24;
+                while (bc >= 8) {
+                    if (op >= end) {
+                        this.overflow = true;
+                        return;
+                    }
+                    out[op++] = (byte) bb;
+                    bb >>>= 8;
+                    bc -= 8;
                 }
             }
         }
 
         // Emit EOB (symbol 256)
-        bb |= (long) llCodes[256] << bc;
-        bc += llLens[256];
+        bb |= (long) eobCode << bc;
+        bc += eobLen;
         while (bc >= 8) {
             if (op >= end) {
                 this.overflow = true;

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/NaturalSpawner.java b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
-index 1e079a08a..b953cde96 100644
+index 1e079a08a..0603dc7f3 100644
 --- a/src/main/java/net/minecraft/world/level/NaturalSpawner.java
 +++ b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
 @@ -26,6 +26,7 @@ import net.minecraft.util.profiling.Profiler;
@@ -195,7 +195,7 @@ index 1e079a08a..b953cde96 100644
                                  Mob mob = getMobForSpawn(level, mobspawnsettings_spawnerdata.type());
  
                                  if (mob == null) {
-@@ -262,20 +351,27 @@ public final class NaturalSpawner {
+@@ -262,20 +351,57 @@ public final class NaturalSpawner {
          } else {
              LevelData.RespawnData leveldata_respawndata = level.getRespawnData();
  
@@ -213,11 +213,11 @@ index 1e079a08a..b953cde96 100644
 +                if (dx * dx + dy * dy + dz * dz < 576.0D) {
 +                    return false;
 +                }
-             }
++            }
 +            ChunkPos curChunkPos = chunk.getPos();
 +            if ((pos.getX() >> 4) == curChunkPos.x() && (pos.getZ() >> 4) == curChunkPos.z()) {
 +                return true;
-+            }
+             }
 +            return level.canSpawnEntitiesInChunk(ChunkPos.containing(pos));
          }
      }
@@ -227,11 +227,41 @@ index 1e079a08a..b953cde96 100644
          EntityType<?> entitytype = currentSpawnData.type();
  
 -        return entitytype.getCategory() == MobCategory.MISC ? false : (!entitytype.canSpawnFarFromPlayer() && nearestPlayerDistanceSqr > (double) (entitytype.getCategory().getDespawnDistance() * entitytype.getCategory().getDespawnDistance()) ? false : (entitytype.canSummon() && canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos) ? (!SpawnPlacements.isSpawnPositionOk(entitytype, level, pos) ? false : (!SpawnPlacements.checkSpawnRules(entitytype, level, EntitySpawnReason.NATURAL, pos, level.random) ? false : level.noCollision(entitytype.getSpawnAABB((double) pos.getX() + 0.5D, (double) pos.getY(), (double) pos.getZ() + 0.5D)))) : false));
-+        return entitytype.getCategory() == MobCategory.MISC ? false : (!entitytype.canSpawnFarFromPlayer() && nearestPlayerDistanceSqr > (double) (entitytype.getCategory().getDespawnDistance() * entitytype.getCategory().getDespawnDistance()) ? false : (entitytype.canSummon() && (verifiedInMobsAt || canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)) ? (!SpawnPlacements.isSpawnPositionOk(entitytype, level, pos) ? false : (!SpawnPlacements.checkSpawnRules(entitytype, level, EntitySpawnReason.NATURAL, pos, level.random) ? false : level.noCollision(entitytype.getSpawnAABB((double) pos.getX() + 0.5D, (double) pos.getY(), (double) pos.getZ() + 0.5D)))) : false));
++        if (entitytype.getCategory() == MobCategory.MISC) {
++            return false;
++        }
++        if (!entitytype.canSpawnFarFromPlayer() && nearestPlayerDistanceSqr > (double) (entitytype.getCategory().getDespawnDistance() * entitytype.getCategory().getDespawnDistance())) {
++            return false;
++        }
++        if (!entitytype.canSummon()) {
++            return false;
++        }
++        // PillowMC: for standard Vanilla generators, test cheap block placement before expensive biome/structure mobsAt() on pack members (i2 >= 1)
++        if (!verifiedInMobsAt && level.getClass() == ServerLevel.class
++                && (generator.getClass() == net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator.class
++                        || generator.getClass() == net.minecraft.world.level.levelgen.FlatLevelSource.class)) {
++            if (!SpawnPlacements.isSpawnPositionOk(entitytype, level, pos)) {
++                return false;
++            }
++            if (!canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)) {
++                return false;
++            }
++        } else {
++            if (!verifiedInMobsAt && !canSpawnMobAt(level, structureManager, generator, mobCategory, currentSpawnData, pos)) {
++                return false;
++            }
++            if (!SpawnPlacements.isSpawnPositionOk(entitytype, level, pos)) {
++                return false;
++            }
++        }
++        if (!SpawnPlacements.checkSpawnRules(entitytype, level, EntitySpawnReason.NATURAL, pos, level.random)) {
++            return false;
++        }
++        return level.noCollision(entitytype.getSpawnAABB((double) pos.getX() + 0.5D, (double) pos.getY(), (double) pos.getZ() + 0.5D));
      }
  
      private static @Nullable Mob getMobForSpawn(ServerLevel level, EntityType<?> type) {
-@@ -299,9 +395,11 @@ public final class NaturalSpawner {
+@@ -299,9 +425,11 @@ public final class NaturalSpawner {
      }
  
      private static Optional<MobSpawnSettings.SpawnerData> getRandomSpawnMobAt(ServerLevel level, StructureManager structureManager, ChunkGenerator generator, MobCategory mobCategory, RandomSource random, BlockPos pos) {
@@ -246,7 +276,7 @@ index 1e079a08a..b953cde96 100644
      }
  
      private static boolean canSpawnMobAt(ServerLevel level, StructureManager structureManager, ChunkGenerator generator, MobCategory mobCategory, MobSpawnSettings.SpawnerData spawnerData, BlockPos pos) {
-@@ -313,13 +411,44 @@ public final class NaturalSpawner {
+@@ -313,13 +441,44 @@ public final class NaturalSpawner {
      }
  
      public static boolean isInNetherFortressBounds(BlockPos pos, ServerLevel level, MobCategory category, StructureManager structureManager) {
@@ -296,7 +326,7 @@ index 1e079a08a..b953cde96 100644
      }
  
      private static BlockPos getRandomPosWithin(Level level, LevelChunk chunk) {
-@@ -440,6 +569,8 @@ public final class NaturalSpawner {
+@@ -440,6 +599,8 @@ public final class NaturalSpawner {
          private @Nullable BlockPos lastCheckedPos;
          private @Nullable EntityType<?> lastCheckedType;
          private double lastCharge;

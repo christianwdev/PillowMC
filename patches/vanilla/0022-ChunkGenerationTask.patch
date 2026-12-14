@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java b/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
-index 410a0c4..fc4d399 100644
+index 410a0c4..fb70e52 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkGenerationTask.java
 @@ -4,6 +4,7 @@ import java.util.ArrayList;
@@ -111,7 +111,7 @@ index 410a0c4..fc4d399 100644
          } else if (!this.needsGeneration && this.scheduledStatus == ChunkStatus.EMPTY && !this.canLoadWithoutGeneration()) {
              this.needsGeneration = true;
              chunkstatus = ChunkStatus.EMPTY;
-@@ -78,11 +152,17 @@ public class ChunkGenerationTask {
+@@ -78,15 +152,41 @@ public class ChunkGenerationTask {
          this.markedForCancellation = true;
      }
  
@@ -130,7 +130,32 @@ index 410a0c4..fc4d399 100644
          GeneratingChunkMap generatingchunkmap = this.chunkMap;
  
          Objects.requireNonNull(this.chunkMap);
-@@ -156,7 +236,15 @@ public class ChunkGenerationTask {
+-        staticcache2d.forEach(generatingchunkmap::releaseGeneration);
++        Throwable[] firstFailure = new Throwable[1];
++        staticcache2d.forEach(holder -> {
++            try {
++                generatingchunkmap.releaseGeneration(holder);
++            } catch (Throwable t) {
++                if (firstFailure[0] == null) {
++                    firstFailure[0] = t;
++                } else if (firstFailure[0] != t) {
++                    firstFailure[0].addSuppressed(t);
++                }
++            }
++        });
++        if (firstFailure[0] != null) {
++            if (firstFailure[0] instanceof RuntimeException re) {
++                throw re;
++            }
++            if (firstFailure[0] instanceof Error err) {
++                throw err;
++            }
++            throw new RuntimeException(firstFailure[0]);
++        }
+     }
+ 
+     private boolean canLoadWithoutGeneration() {
+@@ -156,7 +256,15 @@ public class ChunkGenerationTask {
              throw new IllegalStateException("Can't load chunk, but didn't expect to need to generate");
          } else {
              CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = chunkHolder.applyStep(chunkpyramid.getStepTo(status), this.chunkMap, this.cache);
@@ -147,7 +172,7 @@ index 410a0c4..fc4d399 100644
  
              if (chunkresult == null) {
                  this.scheduledLayer.add(completablefuture);
-@@ -171,20 +259,53 @@ public class ChunkGenerationTask {
+@@ -171,20 +279,53 @@ public class ChunkGenerationTask {
      }
  
      private @Nullable CompletableFuture<?> waitForScheduledLayer() {

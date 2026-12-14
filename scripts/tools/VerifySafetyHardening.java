@@ -123,7 +123,8 @@ public final class VerifySafetyHardening {
             testPillowConfigContract();
             testWaveSStorageAndSectionCache();
             testWaveTBreakthroughs();
-            System.out.println("SAFETY_HARDENING_OK 12_suites_passed");
+            testWaveUBreakthroughs();
+            System.out.println("SAFETY_HARDENING_OK 13_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -1584,6 +1585,311 @@ public final class VerifySafetyHardening {
                 });
             }
         }
+    }
+
+    // 13. Wave U breakthroughs: PlayerChunkSender bounds/inline keys, BlockStateBase.pillowHasNeighborChanged,
+    //     FastDeflater HT4 all-level parity + zero prev[] on L1..L6, GenerationChunkHolder idle ProtoChunk flat-section packing.
+    private static void testWaveUBreakthroughs() throws Exception {
+        // 13a. PlayerChunkSender differential test across 0 -> 1..4 (inline) -> 5..768 (Bloom+bbox) -> 769+ (bbox+set) -> drops back to 0
+        net.minecraft.server.network.PlayerChunkSender sender = new net.minecraft.server.network.PlayerChunkSender(false);
+        Set<Long> expected = new HashSet<>();
+        Field pendingSetF = net.minecraft.server.network.PlayerChunkSender.class.getDeclaredField("pendingChunks");
+        pendingSetF.setAccessible(true);
+        Method rebuildM = net.minecraft.server.network.PlayerChunkSender.class.getDeclaredMethod("rebuildPendingBloom");
+        rebuildM.setAccessible(true);
+        it.unimi.dsi.fastutil.longs.LongSet rawPending = (it.unimi.dsi.fastutil.longs.LongSet) pendingSetF.get(sender);
+
+        // Edge coordinates including negative X/Z and large values
+        ChunkPos[] edgeCoords = {
+                new ChunkPos(0, 0), new ChunkPos(-1, -1), new ChunkPos(-50000, 75000),
+                new ChunkPos(50000, -75000), new ChunkPos(-1, 0), new ChunkPos(0, -1)
+        };
+        for (ChunkPos cp : edgeCoords) {
+            sender.markChunkPendingToSend(cp);
+            expected.add(cp.pack());
+            // Duplicate add must be a no-op
+            sender.markChunkPendingToSend(cp);
+            for (ChunkPos probe : edgeCoords) {
+                check(sender.isPending(probe.pack()) == expected.contains(probe.pack()),
+                        "PlayerChunkSender mismatch after add " + cp + " probing " + probe);
+            }
+            check(!sender.isPending(ChunkPos.pack(999999, 999999)), "far out-of-bounds chunk must not be pending");
+            check(!sender.isPending(ChunkPos.pack(-999999, -999999)), "far negative out-of-bounds chunk must not be pending");
+        }
+        // Grow past 768 to exercise > PENDING_BLOOM_MAX path, then shrink back through 768 -> 5 -> 4 -> 1 -> 0
+        Random rng = new Random(0xC0FFEE55L);
+        List<ChunkPos> added = new ArrayList<>(Arrays.asList(edgeCoords));
+        for (int i = 0; i < 820; i++) {
+            ChunkPos cp = new ChunkPos(rng.nextInt(400) - 200, rng.nextInt(400) - 200);
+            sender.markChunkPendingToSend(cp);
+            if (expected.add(cp.pack())) {
+                added.add(cp);
+            }
+        }
+        check(expected.size() > 768, "expected > 768 pending chunks for overflow test");
+        for (ChunkPos cp : added) {
+            check(sender.isPending(cp.pack()), "missing pending chunk in >768 mode: " + cp);
+        }
+        for (int i = 0; i < 200; i++) {
+            long p = ChunkPos.pack(rng.nextInt(500) - 250, rng.nextInt(500) - 250);
+            check(sender.isPending(p) == expected.contains(p), "mismatch in >768 mode for " + p);
+        }
+        // Shrink down step-by-step past 768, 5, 4, 1, 0
+        int[] checkpoints = {768, 767, 10, 5, 4, 3, 2, 1, 0};
+        for (int target : checkpoints) {
+            while (expected.size() > target) {
+                ChunkPos cp = added.remove(added.size() - 1);
+                rawPending.remove(cp.pack());
+                expected.remove(cp.pack());
+            }
+            rebuildM.invoke(sender);
+            for (ChunkPos cp : added) {
+                check(sender.isPending(cp.pack()), "missing pending chunk at size=" + target + ": " + cp);
+            }
+            for (int i = 0; i < 100; i++) {
+                long p = ChunkPos.pack(rng.nextInt(500) - 250, rng.nextInt(500) - 250);
+                check(sender.isPending(p) == expected.contains(p), "mismatch at size=" + target);
+            }
+            check(sender.hasNoPendingChunks() == (target == 0), "hasNoPendingChunks mismatch at size=" + target);
+        }
+
+        // 13b. BlockStateBase.pillowHasNeighborChanged() exact classification
+        check(!net.minecraft.world.level.block.Blocks.AIR.defaultBlockState().pillowHasNeighborChanged(), "AIR must not override neighborChanged");
+        check(!net.minecraft.world.level.block.Blocks.STONE.defaultBlockState().pillowHasNeighborChanged(), "STONE must not override neighborChanged");
+        check(!net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState().pillowHasNeighborChanged(), "DIRT must not override neighborChanged");
+        check(!net.minecraft.world.level.block.Blocks.GLASS.defaultBlockState().pillowHasNeighborChanged(), "GLASS must not override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState().pillowHasNeighborChanged(), "REDSTONE_WIRE must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.REDSTONE_TORCH.defaultBlockState().pillowHasNeighborChanged(), "REDSTONE_TORCH must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.PISTON.defaultBlockState().pillowHasNeighborChanged(), "PISTON must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.COMPARATOR.defaultBlockState().pillowHasNeighborChanged(), "COMPARATOR must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.REPEATER.defaultBlockState().pillowHasNeighborChanged(), "REPEATER must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.HOPPER.defaultBlockState().pillowHasNeighborChanged(), "HOPPER must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.TNT.defaultBlockState().pillowHasNeighborChanged(), "TNT must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.OAK_DOOR.defaultBlockState().pillowHasNeighborChanged(), "OAK_DOOR must override neighborChanged");
+        check(net.minecraft.world.level.block.Blocks.RAIL.defaultBlockState().pillowHasNeighborChanged(), "RAIL must override neighborChanged");
+
+        // 13c. FastDeflater HT4 (levels 1-6) zero prev[] memory + exact round-trip across levels 0-9,
+        //      plus tight-buffer / fastEnd=end-12 tail-transition & non-zero inOff/outOff slice boundary checks
+        Field prevF = net.minecraft.util.FastDeflater.class.getDeclaredField("prev");
+        prevF.setAccessible(true);
+        Field head4F = net.minecraft.util.FastDeflater.class.getDeclaredField("head4");
+        head4F.setAccessible(true);
+        byte[] multiBlock = new byte[140_000];
+        for (int i = 0; i < multiBlock.length; i++) {
+            multiBlock[i] = (i % 97 < 40) ? 0 : (byte) ((i * 13 + (i >>> 6)) & 0xFF);
+        }
+        byte[] tinyFixed = "hello-fixed-huffman-check-12345".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] incompressible = randomBytes(0x987654321L, 8192);
+        byte[] mixedMedium = new byte[4096];
+        for (int i = 0; i < mixedMedium.length; i++) {
+            mixedMedium[i] = (i & 31) < 12 ? (byte) (i >>> 5) : (byte) ((i * 73) ^ (i >>> 2));
+        }
+        byte[][] payloads = {new byte[0], tinyFixed, mixedMedium, incompressible, multiBlock};
+        for (int lvl = 0; lvl <= 9; lvl++) {
+            net.minecraft.util.FastDeflater fd = new net.minecraft.util.FastDeflater(lvl);
+            if (lvl == 0) {
+                check(head4F.get(fd) == null && prevF.get(fd) == null, "level 0 must not allocate head4 or prev");
+            } else if (lvl <= 6) {
+                check(prevF.get(fd) == null, "HT4 level " + lvl + " must not allocate prev[] array");
+            }
+            for (byte[] payload : payloads) {
+                byte[] comp = new byte[net.minecraft.util.FastDeflater.maxCompressedSize(payload.length)];
+                int written = fd.compressZlib(payload, 0, payload.length, comp, 0, comp.length);
+                java.util.zip.Inflater inf = new java.util.zip.Inflater();
+                try {
+                    inf.setInput(comp, 0, written);
+                    byte[] dec = new byte[payload.length + 1];
+                    int got = inf.inflate(dec);
+                    check(got == payload.length && inf.finished() && inf.getRemaining() == 0,
+                            "FastDeflater round-trip failed at level=" + lvl + " len=" + payload.length);
+                    check(Arrays.equals(payload, 0, payload.length, dec, 0, got),
+                            "FastDeflater byte mismatch at level=" + lvl + " len=" + payload.length);
+                } finally {
+                    inf.end();
+                }
+                // Exercise tight output-buffer boundaries (exactLen - 1 .. exactLen + 14) with non-zero inOff/outOff sentinels
+                if (lvl >= 1 && lvl <= 6 && payload.length > 0 && payload.length <= 8192) {
+                    int inPad = 7;
+                    byte[] paddedIn = new byte[payload.length + inPad * 2];
+                    Arrays.fill(paddedIn, (byte) 0xA5);
+                    System.arraycopy(payload, 0, paddedIn, inPad, payload.length);
+                    int outPad = 11;
+                    for (int cap = Math.max(0, written - 2); cap <= written + 14; cap++) {
+                        byte[] paddedOut = new byte[cap + outPad * 2];
+                        Arrays.fill(paddedOut, (byte) 0x5A);
+                        int w = fd.compressZlib(paddedIn, inPad, payload.length, paddedOut, outPad, cap);
+                        for (int g = 0; g < outPad; g++) {
+                            check(paddedOut[g] == (byte) 0x5A && paddedOut[outPad + cap + g] == (byte) 0x5A,
+                                    "FastDeflater overwrote slice sentinel at lvl=" + lvl + " cap=" + cap);
+                        }
+                        if (cap < written) {
+                            check(w == -1, "expected overflow (-1) for cap=" + cap + " < written=" + written);
+                        } else {
+                            check(w == written, "tight cap=" + cap + " wrote " + w + " != expected " + written);
+                            check(Arrays.equals(comp, 0, written, paddedOut, outPad, outPad + w),
+                                    "tight cap=" + cap + " output differed from full buffer at lvl=" + lvl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 13d. GenerationChunkHolder.decreaseGenerationRefCount packs idle border ProtoChunk flat sections safely
+        net.minecraft.world.level.LevelHeightAccessor heightAcc = net.minecraft.world.level.LevelHeightAccessor.create(0, 32);
+        var stateStrategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+        net.minecraft.world.level.chunk.LevelChunkSection[] secs = new net.minecraft.world.level.chunk.LevelChunkSection[2];
+        for (int i = 0; i < 2; i++) {
+            secs[i] = new net.minecraft.world.level.chunk.LevelChunkSection(
+                    new net.minecraft.world.level.chunk.PalettedContainer<>(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), stateStrategy), null);
+            secs[i].enableFlatStaging();
+        }
+        net.minecraft.world.level.chunk.ProtoChunk proto = new net.minecraft.world.level.chunk.ProtoChunk(
+                new ChunkPos(7, -3), net.minecraft.world.level.chunk.UpgradeData.EMPTY, secs,
+                new net.minecraft.world.ticks.ProtoChunkTicks<>(), new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+                heightAcc, null, null);
+        secs[0].setBlockState(1, 2, 3, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), false);
+        secs[0].setBlockState(4, 5, 6, net.minecraft.world.level.block.Blocks.DIAMOND_ORE.defaultBlockState(), false);
+        check(proto.hasFlatSections() && secs[0].getFlatIdsOrNull() != null, "ProtoChunk must have active flatIds before release");
+
+        List<CompletableFuture<?>> saveDeps = new ArrayList<>();
+        net.minecraft.server.level.GenerationChunkHolder holder = new net.minecraft.server.level.GenerationChunkHolder(new ChunkPos(7, -3)) {
+            @Override
+            protected void addSaveDependency(CompletableFuture<?> sync) { saveDeps.add(sync); }
+            @Override
+            public int getTicketLevel() { return 35; }
+            @Override
+            public int getQueueLevel() { return 35; }
+        };
+        Field startedF = net.minecraft.server.level.GenerationChunkHolder.class.getDeclaredField("startedWork");
+        startedF.setAccessible(true);
+        ((java.util.concurrent.atomic.AtomicReference<Object>) startedF.get(holder))
+                .set(net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN);
+        Field completedF = net.minecraft.server.level.GenerationChunkHolder.class.getDeclaredField("completedChunks");
+        completedF.setAccessible(true);
+        ((java.util.concurrent.atomic.AtomicReferenceArray<Object>) completedF.get(holder))
+                .set(net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN.getIndex(), proto);
+
+        holder.increaseGenerationRefCount();
+        holder.increaseGenerationRefCount();
+        check(saveDeps.size() == 1 && !saveDeps.get(0).isDone(), "save dependency must be incomplete while refCount > 0");
+        holder.decreaseGenerationRefCount();
+        check(proto.hasFlatSections(), "ProtoChunk must KEEP flatIds while generationRefCount > 0 (active worldgen)");
+        check(!saveDeps.get(0).isDone(), "save dependency must remain incomplete at refCount=1");
+        holder.decreaseGenerationRefCount();
+        check(!proto.hasFlatSections() && secs[0].getFlatIdsOrNull() == null,
+                "idle border ProtoChunk must pack and release flatIds when generationRefCount reaches 0");
+        check(saveDeps.get(0).isDone(), "save dependency must complete when generationRefCount reaches 0");
+        check(secs[0].getBlockState(1, 2, 3) == net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(),
+                "STONE lost after idle border ProtoChunk flat packing");
+        check(secs[0].getBlockState(4, 5, 6) == net.minecraft.world.level.block.Blocks.DIAMOND_ORE.defaultBlockState(),
+                "DIAMOND_ORE lost after idle border ProtoChunk flat packing");
+
+        // 13e. ChunkGenerationTask.releaseClaim must release EVERY holder even when earlier holders throw distinct OR shared Throwable instances
+        IllegalStateException sharedFailure = new IllegalStateException("simulated-pack-failure-2");
+        AtomicInteger releasedCount = new AtomicInteger();
+        List<net.minecraft.server.level.GenerationChunkHolder> claimHolders = new ArrayList<>();
+        net.minecraft.server.level.GeneratingChunkMap fakeMap = new net.minecraft.server.level.GeneratingChunkMap() {
+            @Override
+            public net.minecraft.server.level.GenerationChunkHolder acquireGeneration(long chunkNode) {
+                net.minecraft.server.level.GenerationChunkHolder h = new net.minecraft.server.level.GenerationChunkHolder(ChunkPos.unpack(chunkNode)) {
+                    @Override protected void addSaveDependency(CompletableFuture<?> sync) {}
+                    @Override public int getTicketLevel() { return 35; }
+                    @Override public int getQueueLevel() { return 35; }
+                };
+                h.increaseGenerationRefCount();
+                claimHolders.add(h);
+                return h;
+            }
+            @Override
+            public void releaseGeneration(net.minecraft.server.level.GenerationChunkHolder h) {
+                int idx = releasedCount.incrementAndGet();
+                h.decreaseGenerationRefCount();
+                if (idx == 2 || idx == 4) {
+                    throw sharedFailure; // same Throwable instance twice: must NOT self-suppress!
+                }
+                if (idx == 5) {
+                    throw new IllegalStateException("simulated-pack-failure-5");
+                }
+            }
+            @Override
+            public CompletableFuture<net.minecraft.world.level.chunk.ChunkAccess> applyStep(
+                    net.minecraft.server.level.GenerationChunkHolder h,
+                    net.minecraft.world.level.chunk.status.ChunkStep step,
+                    net.minecraft.util.StaticCache2D<net.minecraft.server.level.GenerationChunkHolder> cache) {
+                return CompletableFuture.completedFuture(null);
+            }
+            @Override
+            public net.minecraft.server.level.ChunkGenerationTask scheduleGenerationTask(
+                    net.minecraft.world.level.chunk.status.ChunkStatus status, ChunkPos pos) {
+                return null;
+            }
+            @Override
+            public void runGenerationTasks() {}
+        };
+        net.minecraft.server.level.ChunkGenerationTask genTask = net.minecraft.server.level.ChunkGenerationTask.create(
+                fakeMap, net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES, new ChunkPos(0, 0));
+        check(claimHolders.size() > 5, "expected multiple holders in StaticCache2D, got " + claimHolders.size());
+        Method releaseClaimM = net.minecraft.server.level.ChunkGenerationTask.class.getDeclaredMethod("releaseClaim");
+        releaseClaimM.setAccessible(true);
+        Throwable caughtRelease = null;
+        try {
+            releaseClaimM.invoke(genTask);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            caughtRelease = ite.getCause();
+        }
+        check(caughtRelease instanceof IllegalStateException && "simulated-pack-failure-2".equals(caughtRelease.getMessage()),
+                "releaseClaim must propagate first failure, got " + caughtRelease);
+        check(caughtRelease.getSuppressed().length == 1 && "simulated-pack-failure-5".equals(caughtRelease.getSuppressed()[0].getMessage()),
+                "releaseClaim must attach subsequent failures as suppressed");
+        check(releasedCount.get() == claimHolders.size(),
+                "releaseClaim leaked claims: released=" + releasedCount.get() + " total=" + claimHolders.size());
+        Field refCntF = net.minecraft.server.level.GenerationChunkHolder.class.getDeclaredField("generationRefCount");
+        refCntF.setAccessible(true);
+        for (net.minecraft.server.level.GenerationChunkHolder ch : claimHolders) {
+            check(refCntF.getInt(ch) == 0, "holder still retained non-zero generationRefCount after releaseClaim failure");
+        }
+
+        // 13f. CollectingNeighborUpdater custom BlockPos subclass must NOT invoke getX/Y/Z unnecessarily before relative(dir)
+        AtomicInteger customCoordReads = new AtomicInteger();
+        AtomicInteger customRelativeCalls = new AtomicInteger();
+        net.minecraft.core.BlockPos customPos = new net.minecraft.core.BlockPos(10, 64, 10) {
+            @Override public int getX() { customCoordReads.incrementAndGet(); return super.getX(); }
+            @Override public int getY() { customCoordReads.incrementAndGet(); return super.getY(); }
+            @Override public int getZ() { customCoordReads.incrementAndGet(); return super.getZ(); }
+            @Override public net.minecraft.core.BlockPos immutable() { return this; }
+            @Override public net.minecraft.core.BlockPos relative(net.minecraft.core.Direction dir) {
+                customRelativeCalls.incrementAndGet();
+                return new net.minecraft.core.BlockPos(super.getX() + dir.getStepX(), super.getY() + dir.getStepY(), super.getZ() + dir.getStepZ());
+            }
+        };
+        net.minecraft.world.level.redstone.CollectingNeighborUpdater dummyUpdater =
+                new net.minecraft.world.level.redstone.CollectingNeighborUpdater(null, 16);
+        Class<?> multiCls = Class.forName("net.minecraft.world.level.redstone.CollectingNeighborUpdater$MultiNeighborUpdate");
+        Constructor<?> multiCtor = multiCls.getDeclaredConstructor(
+                net.minecraft.world.level.redstone.CollectingNeighborUpdater.class,
+                net.minecraft.core.BlockPos.class,
+                net.minecraft.world.level.block.Block.class,
+                net.minecraft.world.level.redstone.Orientation.class,
+                net.minecraft.core.Direction.class);
+        multiCtor.setAccessible(true);
+        Object multiUpdate = multiCtor.newInstance(dummyUpdater, customPos, net.minecraft.world.level.block.Blocks.STONE, null, null);
+        net.minecraft.world.level.Level stubLevel = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(StubLevel.class);
+        Method runNextM = multiCls.getDeclaredMethod("runNext", net.minecraft.world.level.Level.class);
+        runNextM.setAccessible(true);
+        try {
+            runNextM.invoke(multiUpdate, stubLevel);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            check(ite.getCause() instanceof UnsupportedOperationException && "reached-fallback".equals(ite.getCause().getMessage()),
+                    "unexpected failure in custom BlockPos test: " + ite.getCause());
+        }
+        check(customCoordReads.get() == 0 && customRelativeCalls.get() == 1,
+                "custom BlockPos should delegate directly to relative(dir) without calling getX/Y/Z: reads="
+                        + customCoordReads.get() + " rel=" + customRelativeCalls.get());
+    }
+
+    private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
+        private StubLevel() { super(null, null, null, null, null, null, false, 0L, null, false, null, null, null, null, null); }
+        @Override public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos p) { throw new UnsupportedOperationException("reached-fallback"); }
     }
 
     private static byte[] randomBytes(long seed, int len) {
