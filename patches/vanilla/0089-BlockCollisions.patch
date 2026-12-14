@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/BlockCollisions.java b/src/main/java/net/minecraft/world/level/BlockCollisions.java
-index f0d08dd..b10e2ae 100644
+index f0d08dd..878b1ee 100644
 --- a/src/main/java/net/minecraft/world/level/BlockCollisions.java
 +++ b/src/main/java/net/minecraft/world/level/BlockCollisions.java
 @@ -1,18 +1,29 @@
@@ -219,7 +219,7 @@ index f0d08dd..b10e2ae 100644
  
                  if (l == 3) {
                      continue;
-@@ -86,33 +210,1136 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -86,33 +210,1091 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
                      continue;
                  }
  
@@ -544,130 +544,100 @@ index f0d08dd..b10e2ae 100644
 +        int bestX = 0, bestY = 0, bestZ = 0;
 +        double bestDist = Double.MAX_VALUE;
 +        VoxelShape entityShape = null;
++        boolean resumeCursor = false;
++        int resumeK = minZ, resumeJ = minY, resumeI = minX;
 +
-+        // PillowMC: single-chunk, single-section fast path skips the entire l>=1 outer shell (~90% of blocks!)
++        // PillowMC: single-chunk (1..3 Y sections) fast path skips the entire l>=1 outer shell (~85-90% of blocks!), including mobs standing on y%16==0 section boundaries!
 +        // Clipped padding and inclusive int loops at MAX_VALUE require the long-coordinate scan below.
-+        if ((padMinX >> 4) == (padMaxX >> 4) && (padMinZ >> 4) == (padMaxZ >> 4) && (padMinY >> 4) == (padMaxY >> 4)
++        if ((padMinX >> 4) == (padMaxX >> 4) && (padMinZ >> 4) == (padMaxZ >> 4) && (padMaxY >> 4) - (padMinY >> 4) <= 2L
 +                && maxX < Integer.MAX_VALUE && maxY < Integer.MAX_VALUE && maxZ < Integer.MAX_VALUE) {
 +            BlockGetter bg = level.getChunkForCollisions(minX >> 4, minZ >> 4);
 +            if (bg == null) {
 +                return Optional.empty();
 +            }
 +            if (bg instanceof net.minecraft.world.level.chunk.LevelChunk lc) {
-+                int secIdx = lc.getSectionIndex(minY);
 +                net.minecraft.world.level.chunk.LevelChunkSection[] secs = lc.getSections();
-+                net.minecraft.world.level.chunk.LevelChunkSection sec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
-+                if (sec == null || sec.hasOnlyAir()) {
++                int minSecIdx = lc.getSectionIndex(minY);
++                int maxSecIdx = lc.getSectionIndex(maxY);
++                boolean anyNonAir = false;
++                boolean hasLarge = false;
++                for (int si = minSecIdx; si <= maxSecIdx; ++si) {
++                    if (si >= 0 && si < secs.length) {
++                        net.minecraft.world.level.chunk.LevelChunkSection s = secs[si];
++                        if (s != null && !s.hasOnlyAir()) {
++                            anyNonAir = true;
++                            if (s.maybeHasLargeCollisionShape()) {
++                                hasLarge = true;
++                                break;
++                            }
++                        }
++                    }
++                }
++                if (!anyNonAir) {
 +                    return Optional.empty();
 +                }
-+                if (!sec.maybeHasLargeCollisionShape()) {
-+                    boolean mutatedToLarge = false;
++                if (!hasLarge) {
++                    fastSupportLoop:
 +                    for (int k = minZ + 1; k < maxZ; ++k) {
 +                        int lz = k & 15;
 +                        for (int j = minY + 1; j < maxY; ++j) {
++                            int si = lc.getSectionIndex(j);
++                            net.minecraft.world.level.chunk.LevelChunkSection sec = (si >= 0 && si < secs.length) ? secs[si] : null;
++                            if (sec == null || sec.hasOnlyAir()) {
++                                continue;
++                            }
++                            BlockState singleState = sec.getSingleBlockState();
++                            if (singleState != null && singleState.isAir()) {
++                                continue;
++                            }
 +                            int ly = j & 15;
 +                            for (int i = minX + 1; i < maxX; ++i) {
-+                                BlockState blockstate = sec.getBlockState(i & 15, ly, lz);
++                                BlockState blockstate = singleState != null ? singleState : sec.getBlockState(i & 15, ly, lz);
 +                                if (blockstate.isAir()) {
 +                                    continue;
 +                                }
 +                                VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
++                                boolean mutatedToLarge = false;
 +                                if (voxelshape == null) {
 +                                    if (context == null) {
 +                                        context = CollisionContext.of(source);
 +                                    }
 +                                    pos.set(i, j, k);
 +                                    voxelshape = context.getCollisionShape(blockstate, level, pos);
-+                                    if (sec.maybeHasLargeCollisionShape()) {
-+                                        mutatedToLarge = true;
++                                    singleState = sec.getSingleBlockState();
++                                    for (int tsi = minSecIdx; tsi <= maxSecIdx; ++tsi) {
++                                        if (tsi >= 0 && tsi < secs.length) {
++                                            net.minecraft.world.level.chunk.LevelChunkSection ts = secs[tsi];
++                                            if (ts != null && ts.maybeHasLargeCollisionShape()) {
++                                                mutatedToLarge = true;
++                                                break;
++                                            }
++                                        }
 +                                    }
 +                                }
++                                boolean intersects = true;
 +                                if (voxelshape == Shapes.block()) {
 +                                    if (!(bMinX < (double) (i + 1) && bMaxX > (double) i
 +                                            && bMinY < (double) (j + 1) && bMaxY > (double) j
 +                                            && bMinZ < (double) (k + 1) && bMaxZ > (double) k)) {
-+                                        continue;
++                                        intersects = false;
 +                                    }
 +                                } else {
 +                                    int hit = voxelshape.testMovedIntersectsBounds((double) i, (double) j, (double) k, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
 +                                    if (hit < 0) {
-+                                        continue;
-+                                    }
-+                                    if (hit == 0) {
++                                        intersects = false;
++                                    } else if (hit == 0) {
 +                                        pos.set(i, j, k);
 +                                        VoxelShape moved = voxelshape.move((Vec3i) pos);
 +                                        if (entityShape == null) {
 +                                            entityShape = Shapes.create(new AABB(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ));
 +                                        }
 +                                        if (!Shapes.joinIsNotEmpty(moved, entityShape, BooleanOp.AND)) {
-+                                            continue;
++                                            intersects = false;
 +                                        }
 +                                    }
 +                                }
-+                                double dx = ((double) i + 0.5D) - px;
-+                                double dy = ((double) j + 0.5D) - py;
-+                                double dz = ((double) k + 0.5D) - pz;
-+                                double dist = dx * dx + dy * dy + dz * dz;
-+                                if (dist < bestDist || (dist == bestDist && (!found || compareBlockPos(bestX, bestY, bestZ, i, j, k) < 0))) {
-+                                    bestX = i;
-+                                    bestY = j;
-+                                    bestZ = k;
-+                                    bestDist = dist;
-+                                    found = true;
-+                                }
-+                            }
-+                        }
-+                    }
-+                    if (mutatedToLarge) {
-+                        // Scan only the previously skipped outer shell (l == 1 || l == 2) without repeating interior callbacks.
-+                        for (int k = minZ; k <= maxZ; ++k) {
-+                            int zEdge = (k == minZ || k == maxZ) ? 1 : 0;
-+                            int lz = k & 15;
-+                            for (int j = minY; j <= maxY; ++j) {
-+                                int yzEdge = zEdge + ((j == minY || j == maxY) ? 1 : 0);
-+                                int ly = j & 15;
-+                                for (int i = minX; i <= maxX; ++i) {
-+                                    int l = yzEdge + ((i == minX || i == maxX) ? 1 : 0);
-+                                    if (l == 0 || l == 3) {
-+                                        continue;
-+                                    }
-+                                    BlockState blockstate = sec.getBlockState(i & 15, ly, lz);
-+                                    if (blockstate.isAir()) {
-+                                        continue;
-+                                    }
-+                                    if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
-+                                        continue;
-+                                    }
-+                                    VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
-+                                    if (voxelshape == null) {
-+                                        if (context == null) {
-+                                            context = CollisionContext.of(source);
-+                                        }
-+                                        pos.set(i, j, k);
-+                                        voxelshape = context.getCollisionShape(blockstate, level, pos);
-+                                    }
-+                                    if (voxelshape == Shapes.block()) {
-+                                        if (!(bMinX < (double) (i + 1) && bMaxX > (double) i
-+                                                && bMinY < (double) (j + 1) && bMaxY > (double) j
-+                                                && bMinZ < (double) (k + 1) && bMaxZ > (double) k)) {
-+                                            continue;
-+                                        }
-+                                    } else {
-+                                        int hit = voxelshape.testMovedIntersectsBounds((double) i, (double) j, (double) k, bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ);
-+                                        if (hit < 0) {
-+                                            continue;
-+                                        }
-+                                        if (hit == 0) {
-+                                            pos.set(i, j, k);
-+                                            VoxelShape moved = voxelshape.move((Vec3i) pos);
-+                                            if (entityShape == null) {
-+                                                entityShape = Shapes.create(new AABB(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ));
-+                                            }
-+                                            if (!Shapes.joinIsNotEmpty(moved, entityShape, BooleanOp.AND)) {
-+                                                continue;
-+                                            }
-+                                        }
-+                                    }
++                                if (intersects) {
 +                                    double dx = ((double) i + 0.5D) - px;
 +                                    double dy = ((double) j + 0.5D) - py;
 +                                    double dz = ((double) k + 0.5D) - pz;
@@ -680,19 +650,29 @@ index f0d08dd..b10e2ae 100644
 +                                        found = true;
 +                                    }
 +                                }
++                                if (mutatedToLarge) {
++                                    // Resume exact Vanilla Cursor3D (X -> Y -> Z) traversal from the next coordinate without repeating any visited block.
++                                    resumeCursor = true;
++                                    resumeK = k;
++                                    resumeJ = j;
++                                    resumeI = i;
++                                    break fastSupportLoop;
++                                }
 +                            }
 +                        }
 +                    }
-+                    if (!found) {
-+                        return Optional.empty();
-+                    }
-+                    if (previous != null && previous.isPresent()) {
-+                        BlockPos prev = previous.get();
-+                        if (prev.getX() == bestX && prev.getY() == bestY && prev.getZ() == bestZ) {
-+                            return previous;
++                    if (!resumeCursor) {
++                        if (!found) {
++                            return Optional.empty();
 +                        }
++                        if (previous != null && previous.isPresent()) {
++                            BlockPos prev = previous.get();
++                            if (prev.getX() == bestX && prev.getY() == bestY && prev.getZ() == bestZ) {
++                                return previous;
++                            }
++                        }
++                        return Optional.of(new BlockPos(bestX, bestY, bestZ));
 +                    }
-+                    return Optional.of(new BlockPos(bestX, bestY, bestZ));
 +                }
 +            }
 +        }
@@ -703,13 +683,16 @@ index f0d08dd..b10e2ae 100644
 +        net.minecraft.world.level.chunk.LevelChunkSection cachedSec = null;
 +        int cachedSecIdx = Integer.MIN_VALUE;
 +
-+        for (long kl = minZ; kl <= maxZ; ++kl) {
++        long startK = resumeCursor ? resumeK : minZ;
++        for (long kl = startK; kl <= maxZ; ++kl) {
 +            int k = (int) kl;
 +            int zEdge = (kl == padMinZ || kl == padMaxZ) ? 1 : 0;
-+            for (long jl = minY; jl <= maxY; ++jl) {
++            long startJ = (resumeCursor && kl == resumeK) ? resumeJ : minY;
++            for (long jl = startJ; jl <= maxY; ++jl) {
 +                int j = (int) jl;
 +                int yzEdge = zEdge + ((jl == padMinY || jl == padMaxY) ? 1 : 0);
-+                for (long il = minX; il <= maxX; ++il) {
++                long startI = (resumeCursor && kl == resumeK && jl == resumeJ) ? (long) resumeI + 1L : minX;
++                for (long il = startI; il <= maxX; ++il) {
 +                    int i = (int) il;
 +                    int l = yzEdge + ((il == padMinX || il == padMaxX) ? 1 : 0);
 +                    if (l == 3) {
@@ -923,7 +906,7 @@ index f0d08dd..b10e2ae 100644
 +                    }
 +                    out.add(f);
 +                }
-             }
++            }
 +        }
 +    }
 +
@@ -969,42 +952,75 @@ index f0d08dd..b10e2ae 100644
 +
 +        BlockPos.MutableBlockPos pos = scratch.pos;
 +        VoxelShape entityShape = null;
++        boolean resumeCursor = false;
++        int resumeK = minZ, resumeJ = minY, resumeI = minX;
 +
-+        // PillowMC: single-chunk, single-section fast path skips the entire l>=1 outer shell (~80% of swept blocks!)
++        // PillowMC: single-chunk (1..3 Y sections) fast path skips the entire l>=1 outer shell (~80-90% of swept blocks!), including mobs standing on y%16==0 section boundaries!
 +        // Clipped padding and inclusive int loops at MAX_VALUE require the long-coordinate scan below.
-+        if ((padMinX >> 4) == (padMaxX >> 4) && (padMinZ >> 4) == (padMaxZ >> 4) && (padMinY >> 4) == (padMaxY >> 4)
++        if ((padMinX >> 4) == (padMaxX >> 4) && (padMinZ >> 4) == (padMaxZ >> 4) && (padMaxY >> 4) - (padMinY >> 4) <= 2L
 +                && maxX < Integer.MAX_VALUE && maxY < Integer.MAX_VALUE && maxZ < Integer.MAX_VALUE) {
 +            BlockGetter bg = level.getChunkForCollisions(minX >> 4, minZ >> 4);
 +            if (bg == null) {
 +                return;
 +            }
 +            if (bg instanceof net.minecraft.world.level.chunk.LevelChunk lc) {
-+                int secIdx = lc.getSectionIndex(minY);
 +                net.minecraft.world.level.chunk.LevelChunkSection[] secs = lc.getSections();
-+                net.minecraft.world.level.chunk.LevelChunkSection sec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
-+                if (sec == null || sec.hasOnlyAir()) {
++                int minSecIdx = lc.getSectionIndex(minY);
++                int maxSecIdx = lc.getSectionIndex(maxY);
++                boolean anyNonAir = false;
++                boolean hasLarge = false;
++                for (int si = minSecIdx; si <= maxSecIdx; ++si) {
++                    if (si >= 0 && si < secs.length) {
++                        net.minecraft.world.level.chunk.LevelChunkSection s = secs[si];
++                        if (s != null && !s.hasOnlyAir()) {
++                            anyNonAir = true;
++                            if (s.maybeHasLargeCollisionShape()) {
++                                hasLarge = true;
++                                break;
++                            }
++                        }
++                    }
++                }
++                if (!anyNonAir) {
 +                    return;
 +                }
-+                if (!sec.maybeHasLargeCollisionShape()) {
-+                    boolean mutatedToLarge = false;
++                if (!hasLarge) {
++                    fastSweepLoop:
 +                    for (int k = minZ + 1; k < maxZ; ++k) {
 +                        int lz = k & 15;
 +                        for (int j = minY + 1; j < maxY; ++j) {
++                            int si = lc.getSectionIndex(j);
++                            net.minecraft.world.level.chunk.LevelChunkSection sec = (si >= 0 && si < secs.length) ? secs[si] : null;
++                            if (sec == null || sec.hasOnlyAir()) {
++                                continue;
++                            }
++                            BlockState singleState = sec.getSingleBlockState();
++                            if (singleState != null && singleState.isAir()) {
++                                continue;
++                            }
 +                            int ly = j & 15;
 +                            for (int i = minX + 1; i < maxX; ++i) {
-+                                BlockState blockstate = sec.getBlockState(i & 15, ly, lz);
++                                BlockState blockstate = singleState != null ? singleState : sec.getBlockState(i & 15, ly, lz);
 +                                if (blockstate.isAir()) {
 +                                    continue;
 +                                }
 +                                VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
++                                boolean mutatedToLarge = false;
 +                                if (voxelshape == null) {
 +                                    if (context == null) {
 +                                        context = materializeContext(source, false);
 +                                    }
 +                                    pos.set(i, j, k);
 +                                    voxelshape = context.getCollisionShape(blockstate, level, pos);
-+                                    if (sec.maybeHasLargeCollisionShape()) {
-+                                        mutatedToLarge = true;
++                                    singleState = sec.getSingleBlockState();
++                                    for (int tsi = minSecIdx; tsi <= maxSecIdx; ++tsi) {
++                                        if (tsi >= 0 && tsi < secs.length) {
++                                            net.minecraft.world.level.chunk.LevelChunkSection ts = secs[tsi];
++                                            if (ts != null && ts.maybeHasLargeCollisionShape()) {
++                                                mutatedToLarge = true;
++                                                break;
++                                            }
++                                        }
 +                                    }
 +                                }
 +                                if (voxelshape == Shapes.block()) {
@@ -1022,123 +1038,61 @@ index f0d08dd..b10e2ae 100644
 +                                        b[off + 5] = (double) k + 1.0D;
 +                                        scratch.boxDoubles = off + 6;
 +                                    }
-+                                    continue;
-+                                }
-+                                int off = scratch.boxDoubles;
-+                                scratch.ensureBoxCapacity(off + 6);
-+                                int hit = voxelshape.extractMovedSingleBox((double) i, (double) j, (double) k,
-+                                        sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, scratch.boxes, off);
-+                                if (hit < 0) {
-+                                    continue;
-+                                }
-+                                if (hit > 0) {
-+                                    scratch.boxDoubles = off + 6;
-+                                    continue;
-+                                }
-+                                pos.set(i, j, k);
-+                                VoxelShape moved = voxelshape.move((Vec3i) pos);
-+                                if (entityShape == null) {
-+                                    if (sweptBox == null) {
-+                                        sweptBox = new AABB(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
-+                                    }
-+                                    entityShape = Shapes.create(sweptBox);
-+                                }
-+                                if (Shapes.joinIsNotEmpty(moved, entityShape, BooleanOp.AND)) {
-+                                    scratch.complexShapes.add(moved);
-+                                }
-+                            }
-+                        }
-+                    }
-+                    if (mutatedToLarge) {
-+                        // Scan only the previously skipped outer shell (l == 1 || l == 2) without repeating interior callbacks.
-+                        for (int k = minZ; k <= maxZ; ++k) {
-+                            int zEdge = (k == minZ || k == maxZ) ? 1 : 0;
-+                            int lz = k & 15;
-+                            for (int j = minY; j <= maxY; ++j) {
-+                                int yzEdge = zEdge + ((j == minY || j == maxY) ? 1 : 0);
-+                                int ly = j & 15;
-+                                for (int i = minX; i <= maxX; ++i) {
-+                                    int l = yzEdge + ((i == minX || i == maxX) ? 1 : 0);
-+                                    if (l == 0 || l == 3) {
-+                                        continue;
-+                                    }
-+                                    BlockState blockstate = sec.getBlockState(i & 15, ly, lz);
-+                                    if (blockstate.isAir()) {
-+                                        continue;
-+                                    }
-+                                    if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
-+                                        continue;
-+                                    }
-+                                    VoxelShape voxelshape = canUseStatic ? blockstate.pillowStaticCollisionShape : null;
-+                                    if (voxelshape == null) {
-+                                        if (context == null) {
-+                                            context = materializeContext(source, false);
-+                                        }
-+                                        pos.set(i, j, k);
-+                                        voxelshape = context.getCollisionShape(blockstate, level, pos);
-+                                    }
-+                                    if (voxelshape == Shapes.block()) {
-+                                        if (sMinX < (double) (i + 1) && sMaxX > (double) i
-+                                                && sMinY < (double) (j + 1) && sMaxY > (double) j
-+                                                && sMinZ < (double) (k + 1) && sMaxZ > (double) k) {
-+                                            int off = scratch.boxDoubles;
-+                                            scratch.ensureBoxCapacity(off + 6);
-+                                            double[] b = scratch.boxes;
-+                                            b[off] = (double) i;
-+                                            b[off + 1] = (double) j;
-+                                            b[off + 2] = (double) k;
-+                                            b[off + 3] = (double) i + 1.0D;
-+                                            b[off + 4] = (double) j + 1.0D;
-+                                            b[off + 5] = (double) k + 1.0D;
-+                                            scratch.boxDoubles = off + 6;
-+                                        }
-+                                        continue;
-+                                    }
++                                } else {
 +                                    int off = scratch.boxDoubles;
 +                                    scratch.ensureBoxCapacity(off + 6);
 +                                    int hit = voxelshape.extractMovedSingleBox((double) i, (double) j, (double) k,
 +                                            sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, scratch.boxes, off);
-+                                    if (hit < 0) {
-+                                        continue;
-+                                    }
 +                                    if (hit > 0) {
 +                                        scratch.boxDoubles = off + 6;
-+                                        continue;
-+                                    }
-+                                    pos.set(i, j, k);
-+                                    VoxelShape moved = voxelshape.move((Vec3i) pos);
-+                                    if (entityShape == null) {
-+                                        if (sweptBox == null) {
-+                                            sweptBox = new AABB(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
++                                    } else if (hit == 0) {
++                                        pos.set(i, j, k);
++                                        VoxelShape moved = voxelshape.move((Vec3i) pos);
++                                        if (entityShape == null) {
++                                            if (sweptBox == null) {
++                                                sweptBox = new AABB(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
++                                            }
++                                            entityShape = Shapes.create(sweptBox);
 +                                        }
-+                                        entityShape = Shapes.create(sweptBox);
++                                        if (Shapes.joinIsNotEmpty(moved, entityShape, BooleanOp.AND)) {
++                                            scratch.complexShapes.add(moved);
++                                        }
 +                                    }
-+                                    if (Shapes.joinIsNotEmpty(moved, entityShape, BooleanOp.AND)) {
-+                                        scratch.complexShapes.add(moved);
-+                                    }
++                                }
++                                if (mutatedToLarge) {
++                                    // Resume exact Vanilla Cursor3D (X -> Y -> Z) traversal from the next coordinate without repeating any visited block.
++                                    resumeCursor = true;
++                                    resumeK = k;
++                                    resumeJ = j;
++                                    resumeI = i;
++                                    break fastSweepLoop;
 +                                }
 +                            }
 +                        }
 +                    }
-+                    return;
++                    if (!resumeCursor) {
++                        return;
++                    }
 +                }
-+            }
+             }
 +        }
- 
--            return (T) this.endOfData();
++
 +        BlockGetter cachedGetter = null;
 +        long cachedPos = ChunkPos.INVALID_CHUNK_POS;
 +        net.minecraft.world.level.chunk.LevelChunk cachedChunk = null;
 +        net.minecraft.world.level.chunk.LevelChunkSection cachedSec = null;
 +        int cachedSecIdx = Integer.MIN_VALUE;
 +
-+        for (long kl = minZ; kl <= maxZ; ++kl) {
++        long startK = resumeCursor ? resumeK : minZ;
++        for (long kl = startK; kl <= maxZ; ++kl) {
 +            int k = (int) kl;
 +            int zEdge = (kl == padMinZ || kl == padMaxZ) ? 1 : 0;
-+            for (long jl = minY; jl <= maxY; ++jl) {
++            long startJ = (resumeCursor && kl == resumeK) ? resumeJ : minY;
++            for (long jl = startJ; jl <= maxY; ++jl) {
 +                int j = (int) jl;
 +                int yzEdge = zEdge + ((jl == padMinY || jl == padMaxY) ? 1 : 0);
-+                for (long il = minX; il <= maxX; ++il) {
++                long startI = (resumeCursor && kl == resumeK && jl == resumeJ) ? (long) resumeI + 1L : minX;
++                for (long il = startI; il <= maxX; ++il) {
 +                    int i = (int) il;
 +                    int l = yzEdge + ((il == padMinX || il == padMaxX) ? 1 : 0);
 +                    if (l == 3) {
@@ -1289,7 +1243,8 @@ index f0d08dd..b10e2ae 100644
 +        }
 +        return distance;
 +    }
-+
+ 
+-            return (T) this.endOfData();
 +    private static double collideBoxesAxis(
 +            Direction.Axis axis,
 +            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,

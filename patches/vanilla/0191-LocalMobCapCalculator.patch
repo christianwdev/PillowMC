@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java b/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java
-index 263a696..9c08b15 100644
+index 263a696..c3ec106 100644
 --- a/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java
 +++ b/src/main/java/net/minecraft/world/level/LocalMobCapCalculator.java
 @@ -1,10 +1,8 @@
@@ -14,17 +14,19 @@ index 263a696..9c08b15 100644
  import java.util.List;
  import java.util.Map;
  import net.minecraft.server.level.ChunkMap;
-@@ -14,7 +12,8 @@ import net.minecraft.world.entity.MobCategory;
+@@ -14,7 +12,10 @@ import net.minecraft.world.entity.MobCategory;
  public class LocalMobCapCalculator {
  
      private final Long2ObjectMap<List<ServerPlayer>> playersNearChunk = new Long2ObjectOpenHashMap();
 -    private final Map<ServerPlayer, LocalMobCapCalculator.MobCounts> playerMobCounts = Maps.newHashMap();
-+    // PillowMC: flat int[] per MobCategory (eliminates Object2IntOpenHashMap + boxed lambda computeInt while preserving exact ServerPlayer equality)
++    // PillowMC: flat int[] per MobCategory + dense array indexed by ServerPlayer.pillowListIndex (eliminates Object2ObjectOpenHashMap lookups per mob per player)
 +    private final Map<ServerPlayer, LocalMobCapCalculator.MobCounts> playerMobCounts = new Object2ObjectOpenHashMap<>(8);
++    private ServerPlayer[] indexedPlayers = new ServerPlayer[16];
++    private LocalMobCapCalculator.MobCounts[] indexedCounts = new LocalMobCapCalculator.MobCounts[16];
      private final ChunkMap chunkMap;
  
      public LocalMobCapCalculator(ChunkMap chunkMap) {
-@@ -22,23 +21,32 @@ public class LocalMobCapCalculator {
+@@ -22,23 +23,56 @@ public class LocalMobCapCalculator {
      }
  
      private List<ServerPlayer> getPlayersNear(ChunkPos pos) {
@@ -46,14 +48,32 @@ index 263a696..9c08b15 100644
 -                return new LocalMobCapCalculator.MobCounts();
 -            })).add(category);
 +        List<ServerPlayer> players = this.getPlayersNear(pos);
++        net.minecraft.server.level.ServerLevel expectedLevel = this.chunkMap.level;
++        ServerPlayer[] ip = this.indexedPlayers;
 +        for (int i = 0, len = players.size(); i < len; ++i) {
 +            ServerPlayer serverplayer = players.get(i);
++            int idx = serverplayer.pillowListIndex;
++            if (idx >= 0 && idx < ip.length && ip[idx] == serverplayer) {
++                this.indexedCounts[idx].add(category);
++                continue;
++            }
++            // Authoritative equality-based map keeps exact Entity.equals semantics across reindexing & duplicate IDs
 +            LocalMobCapCalculator.MobCounts counts = this.playerMobCounts.get(serverplayer);
 +            if (counts == null) {
 +                counts = new LocalMobCapCalculator.MobCounts();
 +                this.playerMobCounts.put(serverplayer, counts);
 +            }
 +            counts.add(category);
++            if (idx >= 0 && idx < 4096 && serverplayer.getClass() == ServerPlayer.class && serverplayer.level() == expectedLevel) {
++                if (idx >= ip.length) {
++                    int newLen = Math.max(idx + 1, ip.length << 1);
++                    ip = java.util.Arrays.copyOf(ip, newLen);
++                    this.indexedPlayers = ip;
++                    this.indexedCounts = java.util.Arrays.copyOf(this.indexedCounts, newLen);
++                }
++                ip[idx] = serverplayer;
++                this.indexedCounts[idx] = counts;
++            }
          }
 -
      }
@@ -62,12 +82,18 @@ index 263a696..9c08b15 100644
 -        for (ServerPlayer serverplayer : this.getPlayersNear(pos)) {
 -            LocalMobCapCalculator.MobCounts localmobcapcalculator_mobcounts = (LocalMobCapCalculator.MobCounts) this.playerMobCounts.get(serverplayer);
 +        List<ServerPlayer> players = this.getPlayersNear(pos);
++        ServerPlayer[] ip = this.indexedPlayers;
++        LocalMobCapCalculator.MobCounts[] ic = this.indexedCounts;
 +        for (int i = 0, len = players.size(); i < len; ++i) {
-+            LocalMobCapCalculator.MobCounts localmobcapcalculator_mobcounts = this.playerMobCounts.get(players.get(i));
++            ServerPlayer sp = players.get(i);
++            int idx = sp.pillowListIndex;
++            LocalMobCapCalculator.MobCounts localmobcapcalculator_mobcounts = (idx >= 0 && idx < ip.length && ip[idx] == sp)
++                    ? ic[idx]
++                    : this.playerMobCounts.get(sp);
  
              if (localmobcapcalculator_mobcounts == null || localmobcapcalculator_mobcounts.canSpawn(mobCategory)) {
                  return true;
-@@ -50,18 +58,17 @@ public class LocalMobCapCalculator {
+@@ -50,18 +84,17 @@ public class LocalMobCapCalculator {
  
      private static class MobCounts {
  

@@ -326,7 +326,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         cmp.setType(Material.AIR, false);
         out.append("SECCOUNT=").append(s0).append(',').append(s1).append(',').append(s2).append(',').append(fc1).append(',').append(fc2).append('\n');
 
-        // 9. Wave H: PlayerChunkSender 512-bit bloom filter across >96 threshold (plus stock LevelChunk overload)
+        // 9. Wave H/I: PlayerChunkSender 4096-bit bloom filter across >768 threshold (plus stock LevelChunk overload)
         net.minecraft.server.network.PlayerChunkSender pcs = new net.minecraft.server.network.PlayerChunkSender(false);
         net.minecraft.world.level.chunk.LevelChunk c0 = level.getChunk(0, 0);
         pcs.markChunkPendingToSend(c0);
@@ -336,21 +336,46 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
             java.lang.reflect.Method markPos = net.minecraft.server.network.PlayerChunkSender.class
                     .getMethod("markChunkPendingToSend", ChunkPos.class);
             net.minecraft.server.network.PlayerChunkSender pcs2 = new net.minecraft.server.network.PlayerChunkSender(false);
-            for (int i = 0; i < 120; i++) {
-                markPos.invoke(pcs2, new ChunkPos(i - 60, i * 3 - 100));
+            for (int i = 0; i < 800; i++) {
+                markPos.invoke(pcs2, new ChunkPos(i - 400, i * 3 - 1000));
             }
             int pendingHits = 0, pendingMisses = 0;
-            for (int i = 0; i < 120; i++) {
-                if (pcs2.isPending(ChunkPos.pack(i - 60, i * 3 - 100))) pendingHits++;
-                if (pcs2.isPending(ChunkPos.pack(i + 500, i - 500))) pendingMisses++;
+            for (int i = 0; i < 800; i++) {
+                if (pcs2.isPending(ChunkPos.pack(i - 400, i * 3 - 1000))) pendingHits++;
+                if (pcs2.isPending(ChunkPos.pack(i + 5000, i - 5000))) pendingMisses++;
             }
-            check(pendingHits == 120 && pendingMisses == 0, "PlayerChunkSender bloom mismatch: " + pendingHits + "/" + pendingMisses);
+            check(pendingHits == 800 && pendingMisses == 0, "PlayerChunkSender bloom mismatch: " + pendingHits + "/" + pendingMisses);
         } catch (NoSuchMethodException ignored) {
             // Stock Spigot only exposes markChunkPendingToSend(LevelChunk)
         } catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
         out.append("PCS=").append(pcs.isPending(c0.getPos().pack())).append('\n');
+
+        // 10. Wave I: BlockCollisions across y%16==0 section boundary (floor y=127, entity at y=128.0) + large collision shape
+        for (int x = 168; x <= 172; x++) {
+            for (int z = 40; z <= 44; z++) {
+                world.getBlockAt(x, 127, z).setType(Material.STONE, false);
+                world.getBlockAt(x, 128, z).setType(Material.AIR, false);
+                world.getBlockAt(x, 129, z).setType(Material.AIR, false);
+            }
+        }
+        org.bukkit.entity.Pig boundaryPig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 170.5, 128.0, 42.5), EntityType.PIG);
+        Pig nmsBoundaryPig = ((org.bukkit.craftbukkit.entity.CraftPig) boundaryPig).getHandle();
+        nmsBoundaryPig.move(net.minecraft.world.entity.MoverType.SELF, new net.minecraft.world.phys.Vec3(0.2, -0.1, 0.2));
+        BlockPos sup1 = nmsBoundaryPig.mainSupportingBlockPos.orElse(null);
+        // Place a fence at y=127 (large collision shape reaching y=128.5 into section 8!)
+        world.getBlockAt(171, 127, 42).setType(Material.OAK_FENCE, false);
+        nmsBoundaryPig.setPos(170.5, 128.0, 42.5);
+        nmsBoundaryPig.move(net.minecraft.world.entity.MoverType.SELF, new net.minecraft.world.phys.Vec3(0.6, 0.0, 0.0));
+        double blockedX = Math.round(nmsBoundaryPig.getX() * 1000.0) / 1000.0;
+        boundaryPig.remove();
+        for (int x = 168; x <= 172; x++) {
+            for (int z = 40; z <= 44; z++) {
+                world.getBlockAt(x, 127, z).setType(Material.AIR, false);
+            }
+        }
+        out.append("BOUNDARY=").append(sup1).append(',').append(blockedX).append('\n');
 
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
