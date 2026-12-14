@@ -7,6 +7,68 @@ function median(values) {
   return values.sort((a, b) => a - b)[1];
 }
 
+export function aotSeries(aot, aotSmall) {
+  assert.equal(aot.cpu, 'AMD Ryzen 9 9900X 12-Core Processor');
+  assert.match(aot.java[1], /Temurin-25\.0\.5\.1\+2 /);
+  assert.equal(aot.warmup_radius_chunks, 32);
+  assert.deepEqual(aot.order, ['vector', 'standard', 'bundled-aot', 'classpath-aot', 'classpath']);
+  const {bundled, classpath} = aot.caches;
+  const hashes = [aot.jar_sha256, aot.native_sha256, bundled.sha256, classpath.sha256];
+  for (const hash of hashes) assert.match(hash, /^[0-9a-f]{64}$/);
+  assert.equal(new Set(hashes).size, hashes.length);
+  for (const cache of [bundled, classpath]) {
+    for (const key of ['linked_classes', 'method_profiles', 'bytes'])
+      assert.ok(Number.isSafeInteger(cache[key]) && cache[key] > 0);
+    assert.ok(Number.isFinite(cache.training_s) && cache.training_s > 0);
+  }
+  const series = {cache:{
+    classes:bundled.linked_classes, profiles:bundled.method_profiles, mib:bundled.bytes / 1048576
+  }};
+  const allCpus = Array.from({length:24}, (_, i) => i);
+  for (const cpu of ['many', 'one']) {
+    const group = series[cpu] = {ready:{}, save:{}};
+    for (const engine of aot.order) {
+      const {forward, reverse} = aot[cpu][engine];
+      const centers = [1000000,1004096,1008192,1012288];
+      let ready = 0, warmup = 0;
+      for (const pass of [forward, reverse]) {
+        assert.equal(pass.engine, engine);
+        assert.equal(pass.mode, 'pillow-pregen-disk');
+        assert.equal(pass.seed, '114862964781274189');
+        assert.equal(pass.threads, cpu === 'many' ? 16 : 1);
+        assert.deepEqual(pass.cpus, cpu === 'many' ? allCpus : [pass === forward ? 3 : 9]);
+        assert.deepEqual(pass.windows.map(w => w.center), centers.map(c => [c,c]));
+        centers.reverse();
+        for (const w of pass.windows) {
+          assert.equal(w.chunks, cpu === 'many' ? 16641 : 4225);
+          assert.ok(Number.isSafeInteger(w.target_sectors) && w.target_sectors >= w.chunks);
+        }
+        for (const stage of [pass.stages.ready, pass.stages.warmup])
+          assert.ok(Number.isFinite(stage.wall_s) && stage.wall_s > 0);
+        ready += pass.stages.ready.wall_s;
+        warmup += pass.stages.warmup.wall_s;
+      }
+      group.ready[engine] = ready / 2;
+      group.save[engine] = (ready + warmup) / 2;
+    }
+  }
+  // Saved-world runs have no spawn warmup and use three-start medians.
+  series.small = {ready:{}};
+  for (const engine of ['standard', 'bundled-aot', 'classpath-aot']) {
+    series.small.ready[engine] = median(aotSmall[engine].map(run => {
+      assert.deepEqual(run.cpus, [3,9]);
+      assert.equal(run.still_loaded, 0);
+      for (const key of ['idle','256','1024','released']) {
+        const sample = run.kib[key];
+        assert.equal(sample.processes, 1);
+        assert.ok(sample.rss >= sample.pss && sample.pss >= sample.uss && sample.uss > 0);
+      }
+      return run.startup_s;
+    }));
+  }
+  return series;
+}
+
 // This later two-engine trial has its own affinity and order. Keep its samples
 // separate from the four-engine chart and the pregeneration calculator.
 export function generationPair(results, original, compression) {
@@ -253,6 +315,27 @@ function middle(rows, fn) {
   assert.equal(rows.length, 4);
   const values = rows.map(fn).sort((a,b) => a - b);
   return (values[1] + values[2]) / 2;
+}
+
+export function eventSeries({builds, samples, checksum, singleCalls, multiCalls}) {
+  checkPairs(builds, samples, ['singleNs','multiNs']);
+  assert.equal(singleCalls, 2000000);
+  assert.equal(multiCalls, 500000);
+  assert.equal(checksum, 'c97dee11');
+  for (const row of samples) {
+    assert.equal(row.checksum, checksum);
+    for (const bytes of [row.singleBytes, row.multiBytes])
+      assert.ok(Number.isSafeInteger(bytes) && bytes >= 0);
+  }
+  const series = {};
+  for (const [mode, calls] of Object.entries({single:singleCalls, multi:multiCalls})) {
+    const group = series[mode] = {calls};
+    for (const server of ['pillow','stock']) {
+      const rows = samples.filter(r => r.server === server);
+      group[server] = middle(rows, r => r[mode + 'Ns']) / 1e6;
+    }
+  }
+  return series;
 }
 
 export function wireSeries({builds, warmup, pulses, wires, samples}) {

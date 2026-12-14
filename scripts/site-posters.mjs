@@ -10,11 +10,12 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
   const rows = keys.map((key, i) => {
     const value = values[key];
     const text = value.toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits});
-    const color = key === 'pillow' ? '#653de0' : '#32234f';
+    const highlight = key === 'pillow' || key.endsWith('-aot');
+    const color = highlight ? '#653de0' : '#32234f';
     return `<g transform="translate(58 ${214 + height * (i + 0.5)})" fill="${color}">
       <text y="9" font-size="25" font-weight="bold">${labels[key]}</text>
       <rect x="276" y="-16" width="676" height="32" rx="5" fill="#f3f0fb"/>
-      <rect x="276" y="-16" width="${(676*value/max).toFixed(2)}" height="32" rx="5" fill="${key === 'pillow' ? color : 'url(#stripe)'}"/>
+      <rect x="276" y="-16" width="${(676*value/max).toFixed(2)}" height="32" rx="5" fill="${highlight ? color : 'url(#stripe)'}"/>
       <text x="1122" y="9" font-family="monospace" font-size="27" font-weight="bold" text-anchor="end">${text}</text>
     </g>`;
   }).join('\n');
@@ -41,6 +42,15 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
 }
 
 export function posters(data) {
+  poster({id:'aot', title:'Java 25 AOT startup', metric:'Mean seconds to ready  ·  Lower is better',
+    caption:'24 logical CPUs  ·  Two starts per profile  ·  6 GiB heap  ·  No plugins or players',
+    note:'Training and library extraction excluded. Direct classpath is experimental and bypasses the Spigot bootstrap.',
+    labels:{standard:'Standard JAR', 'bundled-aot':'JAR with AOT', classpath:'Direct classpath', 'classpath-aot':'Direct with AOT'},
+    values:data.aot.many.ready, digits:2});
+  poster({id:'events', title:'Plugin event dispatch', metric:'Median milliseconds per 500,000 calls  ·  Lower is better',
+    caption:'Eight listeners  ·  Six priorities  ·  Four alternating rounds per server',
+    note:'PluginManager.callEvent() with matching checksums. Covers the dispatch loop only.',
+    labels:{pillow:'PillowMC', stock:'Stock Spigot'}, values:data.events.multi, digits:2});
   poster({id:'memory', title:'Server memory', metric:'Process tree PSS in MiB  ·  Lower is better',
     caption:'1,024 target chunks loaded  ·  Median of three starts  ·  Same saved Vanilla world',
     note:'24 logical CPUs. No players or plugins. Java heap from 512 MiB to 4 GiB. No forced garbage collection.',

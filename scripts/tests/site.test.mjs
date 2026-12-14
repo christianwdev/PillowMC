@@ -3,19 +3,164 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { budgetSeries, compilerSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
+import { runInNewContext } from 'node:vm';
+import { aotSeries, budgetSeries, compilerSeries, compressionSeries, connectedMemory, eventSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from '../site-results.mjs';
 
 test('Every benchmark and resource has one direct link in the main navigation', () => {
   const html = readFileSync('site/index.html', 'utf8');
   const nav = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
   const sections = [...html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
   const links = [...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
-  assert.ok(sections.length > 0);
+  assert.deepEqual(sections, ['downloads','aot','generation','hoppers','memory','packets','compression',
+    'tracking','mobs','wires','events','plugins','estimate','method']);
+  assert.ok(html.includes('<title>PillowMC</title>') && html.includes('<h1>PillowMC</h1>'));
+  assert.match(html, /href="#downloads">.*Download 26\.3/);
+  assert.match(html, /href="#generation">Explore benchmarks/);
   assert.equal(new Set(sections).size, sections.length);
   assert.deepEqual(links.sort(), sections.sort());
-  for (const [, id, icon, label] of nav.matchAll(/<a href="#([^"]+)"><img src="([^"]+)" alt="">([^<]+)<\/a>/g)) {
+  const icons = [...nav.matchAll(/<a href="#([^"]+)"><img src="([^"]+)" alt="">([^<]+)<\/a>/g)];
+  assert.deepEqual(icons.map(m => m[1]).sort(), ['compression','events','generation','hoppers','memory','mobs','packets','tracking','wires']);
+  for (const [, id, icon, label] of icons) {
     const section = html.split('<section id="' + id + '"')[1].split('</section>')[0];
     assert.ok(section.includes('<h2><img src="' + icon + '" alt="">' + label + '</h2>'), id);
+    assert.match(readFileSync('site/' + icon, 'utf8'), /^<svg /);
+  }
+  assert.match(nav, /<a href="#aot">Java 25 AOT<\/a>/);
+  assert.ok(nav.includes('<img src="aot.svg" alt="">') && html.includes('<h2><img src="aot.svg" alt="">Java 25 AOT startup</h2>'));
+  for (const [, id] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(' id="' + id + '"'), id);
+});
+
+const catalog = JSON.parse(readFileSync('site/downloads.json', 'utf8'));
+const downloads = {};
+runInNewContext(readFileSync('site/downloads.js', 'utf8'), downloads);
+
+test('Download catalog identifies a verified source fallback, workflow and both helpers', () => {
+  assert.equal(catalog.repo, 'christianwdev/PillowMC');
+  const base = 'https://github.com/' + catalog.repo;
+  assert.equal(catalog.releases, base + '/releases');
+  assert.equal(catalog.workflow, base + '/blob/main/.github/workflows/release.yml');
+  assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
+    windows:base + '/blob/main/scripts/pillow-aot.ps1'});
+  assert.equal(catalog.versions[0].minecraft, '26.3');
+  assert.equal(catalog.versions[0].latest.commit, '9b74a8c');
+  assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
+  for (const {minecraft, java, jar, latest} of catalog.versions) {
+    assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
+    assert.equal(java, '25+');
+    assert.equal(jar, 'pillowmc-' + minecraft + '.jar');
+    assert.equal(latest.branch, 'main');
+    assert.match(latest.commit, /^[a-f0-9]{7,40}$/);
+    assert.equal(new Date(latest.date).toISOString().slice(0,10), latest.date);
+    assert.equal(latest.source, base + '/tree/' + latest.commit + '#build-from-source');
+    assert.match(latest.instructions, /BuildTools.*apply-patches\.ps1/);
+  }
+});
+
+test('Release list accepts matching server assets only and preserves published checksums', () => {
+  const version = catalog.versions[0], tag = 'v26.3-b1', sha = 'f'.repeat(64);
+  const name = 'pillowmc-26.3-' + tag + '.jar';
+  const url = catalog.releases + '/download/' + tag + '/' + name;
+  const jar = {name, browser_download_url:url, digest:'sha256:' + sha, state:'uploaded'};
+  const release = {tag_name:tag, published_at:'2026-12-14T00:00:00Z', assets:[jar],
+    target_commitish:'main', body:'- **Commit**: 9b74a8c'};
+  const parse = items => downloads.publishedBuilds(items, catalog.repo, version);
+  assert.equal(parse([]).length, 0);
+  const builds = parse([null, {}, {...release, draft:true}, {...release, published_at:null},
+    {...release, assets:[{...jar, name:'sources.jar'}]}, {...release, assets:[{...jar, browser_download_url:'https://example.com/a.jar'}]},
+    {...release, tag_name:'v26.4'}, {...release, assets:[]}, release]);
+  assert.equal(builds.length, 1);
+  assert.equal(builds[0].download, url);
+  assert.equal(builds[0].changelog, catalog.releases + '/tag/' + tag);
+  assert.equal(builds[0].commit, '9b74a8c');
+  assert.equal(builds[0].sha, sha);
+  delete jar.digest;
+  release.body = '- **SHA-256 (' + name + ')**: ' + sha;
+  assert.equal(parse([release])[0].sha, sha);
+  release.body = null;
+  release.assets.push({name:name + '.sha256', browser_download_url:url + '.sha256'});
+  const [partial] = parse([release]);
+  assert.equal(partial.commit, null);
+  assert.equal(partial.sha, undefined);
+  assert.equal(partial.checksum, url + '.sha256');
+});
+
+test('All 48 launch combinations keep training and native settings aligned and exclude Vector from AOT', () => {
+  const {jar} = catalog.versions[0];
+  for (const platform of ['unix','windows']) for (const heap of ['512M','2G','4G','8G'])
+    for (const profile of ['standard','aot','vector']) for (const native of [true,false]) {
+      const {launch, setup} = downloads.launchCommands({platform, heap, profile, native, jar});
+      assert.ok(launch.includes('-Xmx' + heap + ' ') && launch.endsWith('-jar ' + jar + ' --nogui'));
+      assert.equal(launch.includes('-XX:AOTCache=pillow.aot'), profile === 'aot');
+      assert.equal(launch.includes('--add-modules=jdk.incubator.vector'), profile === 'vector');
+      assert.equal(launch.includes('--enable-native-access=ALL-UNNAMED'), native);
+      assert.equal(launch.includes('-Dpillowmc.libdeflate='), native);
+      if (profile !== 'aot') assert.equal(setup, '');
+      else {
+        const prefix = platform === 'unix' ? './scripts/pillow-aot.sh --jar pillowmc-26.3.jar --accept-eula --heap '
+          : '.\\scripts\\pillow-aot.ps1 -Jar pillowmc-26.3.jar -AcceptEula -Heap ';
+        assert.ok(setup.startsWith(prefix + heap));
+        assert.equal(setup.includes(platform === 'unix' ? '--libdeflate' : '-Libdeflate'), native);
+        if (native) assert.ok(setup.includes(launch.match(/-Dpillowmc\.libdeflate=([^"]+)/)[1]));
+      }
+    }
+});
+
+test('AOT startup matches both passes, the saved-world medians and published cache measurements', () => {
+  const data = read('aot'), small = read('aot_small');
+  const result = aotSeries(data, small);
+  const docs = readFileSync('benchmarks/memory/aot.md', 'utf8');
+  for (const [cpu, count] of [['many',24], ['one',1], ['small',2]]) {
+    const names = {standard:'Standard JAR', 'bundled-aot':'JAR with AOT', 'classpath-aot':'Direct classpath with AOT'};
+    if (cpu !== 'small') Object.assign(names, {classpath:'Direct classpath', vector:'JAR with Vector API'});
+    for (const [engine, label] of Object.entries(names)) {
+      const ready = result[cpu].ready[engine].toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+      const save = result[cpu].save?.[engine].toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+      const row = count === 2 ? [label,ready] : [count,label,ready,save];
+      assert.ok(docs.includes('| ' + row.join(' | ') + ' |'), row.join(' '));
+    }
+  }
+  assert.equal(result.small.save, undefined);
+  assert.equal(result.cache.classes, 4299);
+  assert.equal(result.cache.profiles, 15088);
+  assert.equal(result.cache.mib.toFixed(1), '145.7');
+  for (const change of [
+    d => d.java[1] = 'JDK 21', d => d.cpu = 'unknown', d => d.native_sha256 = d.jar_sha256,
+    d => d.caches.bundled.linked_classes = 0, d => d.caches.classpath.method_profiles = NaN,
+    d => d.caches.bundled.bytes = -1, d => d.order.reverse(), d => d.warmup_radius_chunks++,
+    d => d.one.standard.forward.cpus = [9], d => d.one.classpath.reverse.threads++,
+    d => d.many.vector.reverse.engine = 'standard', d => d.many.standard.forward.seed = '0',
+    d => d.many['bundled-aot'].reverse.stages.ready.wall_s = Infinity,
+    d => d.one['classpath-aot'].forward.stages.warmup.wall_s = 0,
+    d => d.one.standard.reverse.windows.reverse(), d => d.many.classpath.reverse.windows[0].chunks--
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    assert.throws(() => aotSeries(copy, small));
+  }
+  for (const change of [d => d.standard.pop(), d => d['bundled-aot'][1].still_loaded++,
+    d => d.standard[0].cpus.pop(), d => d['classpath-aot'][2].startup_s = -1,
+    d => d.standard[2].kib[1024].processes++, d => delete d.standard[1].kib.released]) {
+    const copy = structuredClone(small);
+    change(copy);
+    assert.throws(() => aotSeries(data, copy));
+  }
+});
+
+test('Event dispatch validates all four alternating pairs and computes median total milliseconds', () => {
+  const data = read('events');
+  assert.deepEqual(eventSeries(data), {
+    single:{calls:2000000, pillow:10.8677885, stock:16.416803},
+    multi:{calls:500000, pillow:15.29195, stock:26.1460175}
+  });
+  for (const change of [
+    d => d.builds.pillow = d.builds.stock, d => d.samples.reverse(), d => d.samples.pop(),
+    d => d.samples[2].round++, d => d.singleCalls--, d => d.multiCalls++, d => d.checksum = 'wrong',
+    d => d.samples[5].checksum = 'bad', d => d.samples[4].singleNs = Infinity, d => d.samples[1].multiNs = 0,
+    d => d.samples[7].multiBytes = -1, d => delete d.samples[0].singleBytes
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    assert.throws(() => eventSeries(copy));
   }
 });
 

@@ -26,6 +26,142 @@ function selected(key) {
   return document.querySelector('[data-' + key + '][aria-pressed="true"]').dataset[key];
 }
 
+const catalog = JSON.parse(byId('catalog').textContent);
+let version = catalog.versions[0];
+let releases;
+
+function updateLaunch() {
+  const platform = selected('platform');
+  const native = byId('native').checked;
+  const {launch, setup} = launchCommands({platform, native, jar:version.jar,
+    heap:selected('heap'), profile:selected('profile')});
+  byId('jar-name').textContent = version.jar;
+  byId('launch-command').textContent = launch;
+  byId('setup-command').textContent = setup;
+  byId('setup').hidden = !setup;
+  byId('library-note').hidden = !native;
+  byId('chmod').hidden = platform === 'windows';
+  byId('helper').href = catalog.helpers[platform];
+  byId('helper').textContent = catalog.helpers[platform].split('/').at(-1);
+}
+
+function copyButton(button, target) {
+  const label = button.textContent;
+  let timer;
+  button.onclick = async () => {
+    clearTimeout(timer);
+    try {
+      await navigator.clipboard.writeText(target.textContent);
+      button.textContent = 'Copied!';
+    } catch {
+      target.hidden = false;
+      window.getSelection()?.selectAllChildren(target);
+      button.textContent = 'Copy manually';
+    }
+    timer = setTimeout(() => button.textContent = label, 1800);
+  };
+}
+
+function link(href, text) {
+  const anchor = document.createElement('a');
+  anchor.href = href;
+  anchor.textContent = text;
+  return anchor;
+}
+
+function updateBuilds() {
+  const builds = publishedBuilds(releases || [], catalog.repo, version);
+  const {latest, minecraft, java} = version;
+  byId('release-status').textContent = 'Java ' + java + ' · ' + (builds.length ? 'Published builds'
+    : releases === undefined ? 'Checking releases…' : releases === null ? 'Release list unavailable' : 'No matching JARs in recent releases');
+  byId('fallback').hidden = builds.length > 0;
+  byId('release-table').hidden = !builds.length;
+  byId('source-build').replaceChildren(latest.branch + ' · ',
+    link('https://github.com/' + catalog.repo + '/commit/' + latest.commit, latest.commit), ' · ' + latest.date);
+  byId('instructions').textContent = latest.instructions;
+  byId('source-link').href = latest.source;
+  byId('release-link').href = catalog.releases;
+  byId('workflow').href = catalog.workflow;
+  const body = byId('release-rows');
+  body.replaceChildren();
+  for (const build of builds) {
+    const row = body.insertRow();
+    row.insertCell().textContent = build.tag + (build.prerelease ? ' (pre-release)' : '');
+    row.insertCell().textContent = build.date;
+    row.insertCell().textContent = minecraft;
+    row.insertCell().append(link(build.history, build.commit?.slice(0,7) || 'View tag'));
+    const checksum = row.insertCell();
+    if (build.sha) {
+      const button = document.createElement('button');
+      button.textContent = 'Copy SHA-256';
+      const hash = document.createElement('code');
+      hash.hidden = true;
+      hash.textContent = build.sha;
+      copyButton(button, hash);
+      checksum.append(button, hash);
+    } else if (build.checksum) checksum.append(link(build.checksum, 'Checksum'));
+    else checksum.textContent = 'Unavailable';
+    row.insertCell().append(link(build.changelog, 'Changelog'));
+    const download = link(build.download, 'Download .jar');
+    download.className = 'button primary';
+    row.insertCell().append(download);
+  }
+}
+
+async function loadReleases() {
+  try {
+    const response = await fetch('https://api.github.com/repos/' + catalog.repo + '/releases?per_page=8',
+      {signal:AbortSignal.timeout(8000)});
+    if (!response.ok) throw new Error('Releases unavailable');
+    const payload = await response.json();
+    releases = Array.isArray(payload) ? payload : null;
+  } catch {
+    releases = null;
+  }
+  updateBuilds();
+}
+
+for (const item of catalog.versions) {
+  const button = document.createElement('button');
+  button.dataset.version = item.minecraft;
+  button.setAttribute('aria-pressed', String(item === version));
+  button.textContent = 'Minecraft ' + item.minecraft;
+  byId('versions').append(button);
+}
+for (const button of document.querySelectorAll('[data-copy]')) copyButton(button, byId(button.dataset.copy));
+byId('native').onchange = updateLaunch;
+updateLaunch();
+byId('launch').hidden = false;
+updateBuilds();
+loadReleases();
+
+function updateStartup() {
+  const cpu = selected('startup');
+  const small = cpu === 'small';
+  byId('stages').hidden = small;
+  const stage = small ? 'ready' : selected('stage');
+  const labels = {standard:'Standard JAR', 'bundled-aot':'JAR with AOT'};
+  if (!small) labels.classpath = 'Direct classpath';
+  labels['classpath-aot'] = 'Direct classpath + AOT';
+  if (!small) labels.vector = 'JAR with Vector API';
+  chart('aot-chart', results.aot[cpu][stage], labels, 2);
+  const cache = results.aot.cache;
+  const description = small ? 'Median of three saved-world starts · Ready only'
+    : 'Mean of two fresh worlds · ' + (cpu === 'many' ? '6' : '3') + ' GiB heap · ' +
+      (stage === 'ready' ? 'Time to Done' : 'Includes 32-chunk spawn radius and flush');
+  byId('aot-note').textContent = description + ' · Training excluded. JAR cache had ' +
+    number(cache.classes) + ' linked classes and ' + number(cache.profiles) + ' method profiles in ' +
+    number(cache.mib, 1) + ' MiB.';
+}
+
+function updateDispatch() {
+  const mode = selected('dispatch');
+  const values = results.events[mode];
+  chart('event-chart', values, {pillow:'PillowMC', stock:'Stock Spigot'}, 2);
+  byId('event-note').textContent = number(values.calls) + ' calls per run · ' +
+    (mode === 'single' ? 'One listener' : 'Eight distinct listeners') + ' · Four alternating rounds';
+}
+
 function updateWorld() {
   const cpu = selected('cpu');
   const phase = selected('phase');
@@ -160,7 +296,15 @@ for (const group of document.querySelectorAll('.segments')) {
   for (const button of buttons) {
     button.onclick = () => {
       for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
-      if (button.dataset.count) updateHoppers();
+      if (button.dataset.version) {
+        version = catalog.versions.find(item => item.minecraft === button.dataset.version);
+        updateBuilds();
+        updateLaunch();
+      }
+      else if (button.dataset.platform || button.dataset.profile || button.dataset.heap) updateLaunch();
+      else if (button.dataset.startup || button.dataset.stage) updateStartup();
+      else if (button.dataset.dispatch) updateDispatch();
+      else if (button.dataset.count) updateHoppers();
       else if (button.dataset.memory || button.dataset.study) updateMemory();
       else if (button.dataset.packets) updatePackets();
       else if (button.dataset.compression) updateCompression();
@@ -172,6 +316,8 @@ for (const group of document.querySelectorAll('.segments')) {
   }
 }
 byId('baselines').onchange = updateHoppers;
+updateStartup();
+updateDispatch();
 updateWorld();
 updateHoppers();
 updateMemory();
@@ -209,44 +355,36 @@ function estimate() {
 }
 radius.oninput = estimate;
 estimate();
-copy.onclick = async () => {
-  try {
-    await navigator.clipboard.writeText(command.textContent);
-    copy.textContent = 'Copied!';
-  } catch {
-    window.getSelection().selectAllChildren(command);
-    copy.textContent = 'Select and copy manually';
-  }
-};
+copyButton(copy, command);
 
 const menu = byId('menu');
 const nav = byId('nav');
 const directory = byId('directory');
-const compact = matchMedia('(max-width: 960px)');
+const benchmarks = byId('benchmarks');
+const compact = matchMedia('(max-width: 1160px)');
+const trigger = () => compact.matches ? menu : benchmarks;
 function setMenu(open) {
-  menu.setAttribute('aria-expanded', String(open));
+  trigger().setAttribute('aria-expanded', String(open));
 }
 function layoutMenu() {
-  // The same button opens just the benchmark list on desktop and all links on mobile.
   const popup = compact.matches ? nav : directory;
-  if (popup.contains(document.activeElement)) menu.focus();
+  if (popup.contains(document.activeElement)) trigger().focus();
   setMenu(false);
   nav.classList.toggle('popup', compact.matches);
   directory.classList.toggle('popup', !compact.matches);
-  menu.setAttribute('aria-controls', popup.id);
 }
 layoutMenu();
 compact.addEventListener('change', layoutMenu);
-menu.onclick = () => setMenu(menu.getAttribute('aria-expanded') !== 'true');
+menu.onclick = benchmarks.onclick = () => setMenu(trigger().getAttribute('aria-expanded') !== 'true');
 document.addEventListener('click', event => {
-  if (!menu.contains(event.target) && (!nav.contains(event.target) || event.target.closest('a'))) setMenu(false);
+  if (!trigger().contains(event.target) && (!nav.contains(event.target) || event.target.closest('a'))) setMenu(false);
 });
 document.addEventListener('focusin', event => {
-  if (event.target !== menu && !(compact.matches ? nav : directory).contains(event.target)) setMenu(false);
+  if (event.target !== trigger() && !(compact.matches ? nav : directory).contains(event.target)) setMenu(false);
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true') {
+  if (event.key === 'Escape' && trigger().getAttribute('aria-expanded') === 'true') {
     setMenu(false);
-    menu.focus();
+    trigger().focus();
   }
 });

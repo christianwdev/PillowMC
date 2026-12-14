@@ -2,7 +2,7 @@
 
 PillowMC is a performance-focused fork of **Spigot 26.3** for **Java 25**. It aims to reduce tick time and memory use while preserving Minecraft world generation, Spigot behavior and Bukkit plugin compatibility.
 
-[Interactive benchmarks](https://christianwdev.github.io/PillowMC/) · [Build from source](#build-from-source) · [Pregenerate a world](#pregenerate-a-world) · [Development guide](docs/development.md)
+[Downloads & benchmarks](https://christianwdev.github.io/PillowMC/) · [Build from source](#build-from-source) · [Configuration & commands](#configuration-and-commands) · [Auditor guide](docs/auditor-guide.md) · [Development guide](docs/development.md)
 
 ## Compatibility
 
@@ -30,19 +30,35 @@ Copy `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap
 java -Xms2G -Xmx6G -jar pillow.jar --nogui
 ```
 
-Adjust the heap to fit your host. Leave room for the rest of the JVM and the operating system. See [server settings](benchmarks/README.md#server-settings) for the Vector API and native compression, [Linux memory profiles](benchmarks/memory/README.md) for smaller hosts, or [Java 25 AOT caching](benchmarks/memory/aot.md) for faster restarts.
+Adjust the heap to fit your host. Leave room for the rest of the JVM and the operating system. See [server settings](benchmarks/README.md#server-settings) for the Vector API and native compression, [Linux memory profiles](benchmarks/memory/README.md) for smaller hosts, or [Java 25 AOT caching](benchmarks/memory/aot.md) for faster restarts (~31% faster ready time on 24 CPUs).
 
-## Pregenerate a world
+To prepare a verified Java 25 AOT cache (`pillow.aot`) without touching your live world:
 
-Run these commands from the server console or as a player with `pillowmc.pregen`. Coordinates and radius are in blocks.
+```sh
+# Linux / macOS
+./scripts/pillow-aot.sh --jar pillow.jar --accept-eula
 
-| Command | Action |
-| --- | --- |
-| `/pillow pregen 0 0 1024 world` | Generate a square centered at the origin with a radius of 1,024 blocks in `world`. |
-| `/pillow pregen status` | Check the current job. |
-| `/pillow pregen cancel` | Stop the job and release its temporary chunk tickets. |
+# Windows (PowerShell)
+.\scripts\pillow-aot.ps1 -Jar pillow.jar -AcceptEula
+```
 
-Only one job can run at a time. Omitting the world name selects the first loaded world. Cancellation preserves generated terrain and existing forced chunks.
+Keep `-XX:AOTCache` and `--add-modules=jdk.incubator.vector` as separate launch choices on JDK 25.
+
+## Configuration and commands
+
+PillowMC creates `pillow.yml` alongside `spigot.yml` with strict-parity defaults for compression (`fast-deflate`, `packet-deflate-level`, `chunk-deflate-level`, `adaptive-chunk-deflate`, `native-packets`, `libdeflate-path`), worldgen (`parallel-lighting`, startup-only `serial-features`), networking (`tick-packet-batching`), and pregeneration (`max-in-flight-tiles`). Explicit `-Dpillowmc.*` JVM properties always take precedence over `pillow.yml`.
+
+Run `/pillow` (alias `/pillowmc`) from the console or as an operator:
+
+| Command | Permission | Action |
+| --- | --- | --- |
+| `/pillow status` | `pillowmc.status` | Inspect live TPS, MSPT, heap/non-heap memory, GC, loaded chunks/entities, runtime flags, and active `pillow.yml` settings. |
+| `/pillow reload` | `pillowmc.reload` | Safely hot-reload `pillow.yml` without restarting (keeps prior settings on YAML syntax errors). |
+| `/pillow aot` | `pillowmc.status` | Inspect Java 25 AOT Cache launch status and setup commands. |
+| `/pillow pregen 0 0 1024 world` | `pillowmc.pregen` | Generate a square centered at `(0, 0)` with a 1,024-block radius in `world`. |
+| `/pillow pregen status` / `cancel` | `pillowmc.pregen` | Check or cancel the active pregeneration job and release its temporary chunk tickets. |
+
+Grant `pillowmc.admin` to authorize all `/pillow` subcommands. Only one pregeneration job can run at a time. Omitting the world name selects the first loaded world. Cancellation preserves generated terrain and existing forced chunks.
 
 [Estimate the chunk count and generation time](https://christianwdev.github.io/PillowMC/#estimate)
 
@@ -92,7 +108,7 @@ PillowMC and Calcite ran five fresh worlds each. Stock Spigot ran once. See the 
 
 ## Development
 
-The repository contains [Spigot patches](patches/spigot), [vanilla patches](patches/vanilla) and [PillowMC source](src/main/java). After building, run `node scripts/test.mjs` with Node.js 22 and JDK 25. The [development guide](docs/development.md#run-the-regression-suite) covers patch export, native dependencies and regression tests for chunk delivery, terrain, lighting, storage, entity behavior and plugin callbacks.
+The repository contains [Spigot patches](patches/spigot), [vanilla patches](patches/vanilla), [API patches](patches/api) and [PillowMC source](src/main/java). After building, run `node scripts/audit-report.mjs --check` and `node scripts/test.mjs` with Node.js 22 and JDK 25. See the [auditor guide](docs/auditor-guide.md) for concurrency, memory, and plugin-compatibility invariants, and the [development guide](docs/development.md#run-the-regression-suite) for patch export, native dependencies and regression tests.
 
 ## License
 

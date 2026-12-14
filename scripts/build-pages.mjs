@@ -1,7 +1,7 @@
 // Run from the repository root with Node 22+. Open _site/index.html locally.
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
-import { budgetSeries, compilerSeries, compressionSeries, connectedMemory, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
+import { aotSeries, budgetSeries, compilerSeries, compressionSeries, connectedMemory, eventSeries, generationPair, memorySeries, mobSeries, packetSeries, trackingSeries, wireSeries } from './site-results.mjs';
 import { posters } from './site-posters.mjs';
 
 const read = file => readFileSync(file, 'utf8');
@@ -15,6 +15,9 @@ function positive(value) {
 
 // Export just the plotted values. The full per-run records are linked on GitHub.
 const data = { world: {}, hopper: {}, control: {}, spikes: {} };
+data.aot = aotSeries(JSON.parse(read('benchmarks/results/aot_ryzen_9900x.json')),
+  JSON.parse(read('benchmarks/results/aot_small_ryzen_9900x.json')));
+data.events = eventSeries(JSON.parse(read('benchmarks/results/events_ryzen_9900x.json')));
 const standard = JSON.parse(read('benchmarks/results/memory_ryzen_9900x.json'));
 data.memory = memorySeries(standard);
 const small = JSON.parse(read('benchmarks/results/small_ryzen_9900x.json'));
@@ -89,7 +92,10 @@ const connected = connectedMemory(JSON.parse(read('benchmarks/results/elastic_co
 template = template.replace('CONNECTED_MEASUREMENTS', Object.entries(connected).map(([key, result]) =>
   '<tr><th scope="row">' + (key === 'pillow' ? 'PillowMC' : 'Spigot') + '</th><td>' + result.pss.toFixed(2) +
   '</td><td>' + result.live.toFixed(2) + '</td></tr>').join(''));
-for (const asset of ['style.css', 'site.js']) {
+// Bundle the fallback with the page so it works from file:// and without GitHub.
+const downloads = JSON.parse(read('site/downloads.json'));
+template = template.replace('DOWNLOAD_DATA', () => JSON.stringify(downloads).replaceAll('<', '\\u003c'));
+for (const asset of ['style.css', 'downloads.js', 'site.js']) {
   const version = createHash('sha256').update(read('site/' + asset)).digest('hex').slice(0, 12);
   template = template.replace('"' + asset + '"', '"' + asset + '?v=' + version + '"');
 }
