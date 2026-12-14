@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java b/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
-index 8df103f..c10e8bb 100644
+index 8df103f..a204177 100644
 --- a/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
 +++ b/src/main/java/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
-@@ -25,24 +25,109 @@ public abstract class RedstoneWireEvaluator {
+@@ -25,24 +25,122 @@ public abstract class RedstoneWireEvaluator {
          return state.is(this.wireBlock) ? (Integer) state.getValue(RedstoneWireBlock.POWER) : 0;
      }
  
@@ -17,19 +17,26 @@ index 8df103f..c10e8bb 100644
 +        int px = pos.getX();
 +        int py = pos.getY();
 +        int pz = pos.getZ();
-+        boolean isDefaultEvaluator = this.getClass() == DefaultRedstoneWireEvaluator.class;
-+        // PillowMC: section-local zero-BlockPos fast path when all 4 horizontal + up/down diagonal neighbors lie in one section
++        boolean isDefaultEvaluator = this.getClass() == DefaultRedstoneWireEvaluator.class
++                && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class);
++        // PillowMC: chunk-local zero-BlockPos fast path for all Y (including section boundaries ly == 0 / 15) when all 4 horizontal neighbors lie in one chunk
 +        if (isDefaultEvaluator
 +                && level.getClass() == net.minecraft.server.level.ServerLevel.class
 +                && !level.isDebug() && !level.captureTreeGeneration && !level.captureBlockStates
 +                && level.isInValidBounds(pos)) {
 +            int lx = px & 15;
-+            int ly = py & 15;
 +            int lz = pz & 15;
-+            if (lx >= 1 && lx <= 14 && ly >= 1 && ly <= 14 && lz >= 1 && lz <= 14) {
++            if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14) {
++                int ly = py & 15;
 +                net.minecraft.world.level.chunk.LevelChunk chunk = ((net.minecraft.server.level.ServerLevel) level).getChunk(px >> 4, pz >> 4);
-+                net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(level.getSectionIndex(py));
-+                if (!section.maybeHasSignal()) {
++                net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                int secIdx = level.getSectionIndex(py);
++                net.minecraft.world.level.chunk.LevelChunkSection section = sections[secIdx];
++                net.minecraft.world.level.chunk.LevelChunkSection secAbove = ly == 15 ? (secIdx + 1 < sections.length ? sections[secIdx + 1] : null) : section;
++                net.minecraft.world.level.chunk.LevelChunkSection secBelow = ly == 0 ? (secIdx > 0 ? sections[secIdx - 1] : null) : section;
++                if (!section.maybeHasSignal()
++                        && (secAbove == null || secAbove == section || !secAbove.maybeHasSignal())
++                        && (secBelow == null || secBelow == section || !secBelow.maybeHasSignal())) {
 +                    return 0;
 +                }
 +                int base = (ly << 8) | (lz << 4) | lx;
@@ -60,7 +67,9 @@ index 8df103f..c10e8bb 100644
 +                    }
 +                    if (conductor) {
 +                        if (aboveConductor < 0) {
-+                            BlockState upState = section.getBlockStateByIndex(base + 256);
++                            BlockState upState = ly == 15
++                                    ? (secAbove != null ? secAbove.getBlockStateByIndex((lz << 4) | lx) : net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState())
++                                    : section.getBlockStateByIndex(base + 256);
 +                            if (upState.pillowHasDefaultRedstoneConductor()) {
 +                                aboveConductor = upState.isRedstoneConductor(level, pos) ? 1 : 0;
 +                            } else {
@@ -69,15 +78,19 @@ index 8df103f..c10e8bb 100644
 +                                aboveConductor = upState.isRedstoneConductor(level, mpos) ? 1 : 0;
 +                            }
 +                        }
-+                        if (aboveConductor == 0) {
-+                            BlockState diagUp = section.getBlockStateByIndex(nIdx + 256);
++                        if (aboveConductor == 0 && secAbove != null) {
++                            BlockState diagUp = ly == 15
++                                    ? secAbove.getBlockStateByIndex((nIdx & 255))
++                                    : section.getBlockStateByIndex(nIdx + 256);
 +                            if (diagUp.getBlock() == wire) {
 +                                int p = diagUp.getValue(RedstoneWireBlock.POWER);
 +                                if (p > best) best = p;
 +                            }
 +                        }
-+                    } else {
-+                        BlockState diagDown = section.getBlockStateByIndex(nIdx - 256);
++                    } else if (secBelow != null) {
++                        BlockState diagDown = ly == 0
++                                ? secBelow.getBlockStateByIndex((15 << 8) | (nIdx & 255))
++                                : section.getBlockStateByIndex(nIdx - 256);
 +                        if (diagDown.getBlock() == wire) {
 +                            int p = diagDown.getValue(RedstoneWireBlock.POWER);
 +                            if (p > best) best = p;

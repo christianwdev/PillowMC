@@ -685,6 +685,123 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 .append(',').append(visA1).append(',').append(visB1).append(',').append(visA3).append(',').append(visAAfter)
                 .append(',').append(minCoordPlayers).append(',').append(minCoordCanSpawn).append('\n');
 
+        // 14. Wave M: redstone vertical section-boundary (y=64 ly=0 & y=79 ly=15) signals/connections, empty-chunk BE lookup, 6-bit HashMapPalette, and patched-item snapshot fallback
+        // 14a. Redstone wire at y=64 (ly=0) stepping down to y=63, and at y=79 (ly=15) stepping up to y=80, plus dot vs cross getSignal across all 4 horizontal dirs
+        StringBuilder rsM = new StringBuilder();
+        int rsX = 54, rsZ = 22; // chunk (3,1) lx=6, lz=6 (already force-loaded)
+        // Clear 7x20x7 box around (rsX, 62..82, rsZ)
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                for (int dy = 62; dy <= 81; dy++) {
+                    world.getBlockAt(rsX + dx, dy, rsZ + dz).setType(Material.AIR, false);
+                }
+            }
+        }
+        // Build stone floor at y=63 with step-down gap at (rsX+2, 63, rsZ) and floor at y=62
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                world.getBlockAt(rsX + dx, 62, rsZ + dz).setType(Material.STONE, false);
+                world.getBlockAt(rsX + dx, 63, rsZ + dz).setType(Material.STONE, false);
+            }
+        }
+        world.getBlockAt(rsX + 2, 63, rsZ).setType(Material.AIR, false);
+        world.getBlockAt(rsX - 1, 64, rsZ).setType(Material.REDSTONE_BLOCK, true);
+        world.getBlockAt(rsX, 64, rsZ).setType(Material.REDSTONE_WIRE, true);
+        world.getBlockAt(rsX + 1, 64, rsZ).setType(Material.REDSTONE_WIRE, true);
+        world.getBlockAt(rsX + 2, 63, rsZ).setType(Material.REDSTONE_WIRE, true); // steps DOWN across y=64 -> y=63!
+        BlockPos p64 = new BlockPos(rsX + 1, 64, rsZ);
+        BlockPos p63 = new BlockPos(rsX + 2, 63, rsZ);
+        rsM.append(level.getBlockState(p64).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBlockState(p63).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBestNeighborSignal(p64)).append(':')
+           .append(level.getDirectSignalTo(new BlockPos(rsX + 1, 63, rsZ))).append('|');
+        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            rsM.append(level.getBlockState(p64).getSignal(level, p64, d)).append(',');
+        }
+        // Isolated redstone dot at y=64 (power=12, all sides NONE) vs cross at y=64: test getSignal in all 4 directions
+        BlockPos dotPos = new BlockPos(rsX, 64, rsZ + 2);
+        net.minecraft.world.level.block.state.BlockState dotState = net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState()
+                .setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 12);
+        level.setBlock(dotPos, dotState, 2);
+        rsM.append('|');
+        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            rsM.append(dotState.getSignal(level, dotPos, d)).append(',');
+        }
+        // Step-UP across y=79 (ly=15) -> y=80 (ly=0 of next section!)
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                world.getBlockAt(rsX + dx, 78, rsZ + dz).setType(Material.STONE, false);
+            }
+        }
+        world.getBlockAt(rsX + 2, 79, rsZ).setType(Material.STONE, false);
+        world.getBlockAt(rsX - 1, 79, rsZ).setType(Material.REDSTONE_BLOCK, true);
+        world.getBlockAt(rsX, 79, rsZ).setType(Material.REDSTONE_WIRE, true);
+        world.getBlockAt(rsX + 1, 79, rsZ).setType(Material.REDSTONE_WIRE, true);
+        world.getBlockAt(rsX + 2, 80, rsZ).setType(Material.REDSTONE_WIRE, true); // steps UP across y=79 -> y=80!
+        BlockPos p79 = new BlockPos(rsX + 1, 79, rsZ);
+        BlockPos p80 = new BlockPos(rsX + 2, 80, rsZ);
+        rsM.append('|')
+           .append(level.getBlockState(p79).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBlockState(p80).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBestNeighborSignal(p80)).append(':')
+           .append(level.getDirectSignalTo(new BlockPos(rsX + 2, 79, rsZ)));
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                for (int dy = 62; dy <= 81; dy++) {
+                    world.getBlockAt(rsX + dx, dy, rsZ + dz).setType(Material.AIR, false);
+                }
+            }
+        }
+        // 14b. Empty-chunk LevelChunk.getBlockEntity & Level.getBlockEntity fast path vs populated BE
+        BlockPos emptyBePos = new BlockPos(148, 80, 20); // chunk (9, 1) - no BEs
+        boolean emptyBeNull = level.getChunk(9, 1).getBlockEntity(emptyBePos) == null && level.getBlockEntity(emptyBePos) == null;
+        world.getBlockAt(148, 80, 20).setType(Material.BARREL, false);
+        org.bukkit.block.Barrel patchedBarrel = (org.bukkit.block.Barrel) world.getBlockAt(148, 80, 20).getState();
+        ItemStack namedSword = new ItemStack(Material.DIAMOND_SWORD, 1);
+        org.bukkit.inventory.meta.ItemMeta meta = namedSword.getItemMeta();
+        meta.setDisplayName("WaveM-Patched");
+        namedSword.setItemMeta(meta);
+        patchedBarrel.getInventory().setItem(0, new ItemStack(Material.COAL, 17));
+        patchedBarrel.getInventory().setItem(4, namedSword);
+        boolean popBeNonNull = level.getChunk(9, 1).getBlockEntity(emptyBePos) != null;
+        boolean bloomMissSameChunk = level.getChunk(9, 1).getBlockEntity(new BlockPos(149, 81, 21)) == null
+                && level.getChunk(9, 1).getBlockEntity(new BlockPos(148, 81, 20)) == null
+                && level.getChunk(9, 1).getBlockEntity(new BlockPos(149, 80, 20)) == null;
+        boolean vec3iHit = level.getChunk(9, 1).blockEntities.get(new net.minecraft.core.Vec3i(148, 80, 20)) != null
+                && level.getChunk(9, 1).blockEntities.containsKey(new net.minecraft.core.Vec3i(148, 80, 20));
+        // World-height extrema (minY and maxY - 1) redstone signal boundary checks
+        BlockPos minYPos = new BlockPos(rsX, level.getMinY(), rsZ);
+        BlockPos maxYPos = new BlockPos(rsX, level.getMaxY() - 1, rsZ);
+        int extremaSig = level.getBestNeighborSignal(minYPos) + level.getDirectSignalTo(minYPos)
+                + level.getBestNeighborSignal(maxYPos) + level.getDirectSignalTo(maxYPos);
+        org.bukkit.block.Barrel patchedSnap = (org.bukkit.block.Barrel) world.getBlockAt(148, 80, 20).getState();
+        String snapName = patchedSnap.getSnapshotInventory().getItem(4).getItemMeta().getDisplayName();
+        int snapCoal = patchedSnap.getSnapshotInventory().getItem(0).getAmount();
+        world.getBlockAt(148, 80, 20).setType(Material.AIR, false);
+        check(emptyBeNull && popBeNonNull && bloomMissSameChunk && vec3iHit && extremaSig == 0 && "WaveM-Patched".equals(snapName) && snapCoal == 17,
+                "Wave M BE/snapshot mismatch: " + emptyBeNull + "," + popBeNonNull + "," + bloomMissSameChunk + "," + vec3iHit + "," + extremaSig + "," + snapName + "," + snapCoal);
+        // 14c. 6-bit HashMapPalette reads (36 distinct states)
+        net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> pc6 =
+                new net.minecraft.world.level.chunk.PalettedContainer<>(
+                        net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
+                        net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY));
+        net.minecraft.world.level.block.state.BlockState[] states6 = new net.minecraft.world.level.block.state.BlockState[36];
+        int s6i = 0;
+        for (net.minecraft.world.level.block.state.BlockState st : net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY) {
+            states6[s6i++] = st;
+            if (s6i == states6.length) break;
+        }
+        for (int i = 0; i < states6.length; i++) {
+            pc6.set(i & 15, (i >> 4) & 15, 0, states6[i]);
+        }
+        int pc6Matches = 0;
+        for (int i = 0; i < states6.length; i++) {
+            if (pc6.get(i & 15, (i >> 4) & 15, 0) == states6[i]) pc6Matches++;
+        }
+        check(pc6Matches == states6.length, "6-bit HashMapPalette read mismatch: " + pc6Matches);
+        out.append("WAVEM=").append(rsM).append(',').append(emptyBeNull).append(',').append(popBeNonNull)
+                .append(',').append(snapName).append(',').append(snapCoal).append(',').append(pc6Matches).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
-index 8ce68741b..5e8f6ca49 100644
+index 8ce68741b..bece4d9c2 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 @@ -71,21 +71,27 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
@@ -53,7 +53,7 @@ index 8ce68741b..5e8f6ca49 100644
 +            this.structureStarts = Maps.newHashMap();
 +            this.structureReferences = Maps.newHashMap();
 +            this.pendingBlockEntities = Maps.newHashMap();
-+            this.blockEntities = new Object2ObjectOpenHashMap();
++            this.blockEntities = new BlockEntityPosMap();
 +            if (!fromProtoChunk) {
 +                this.skyLightSources = new ChunkSkyLightSources(levelHeightAccessor);
 +                this.persistentDataContainer = new org.bukkit.craftbukkit.persistence.DirtyCraftPersistentDataContainer(DATA_TYPE_REGISTRY);
@@ -216,3 +216,107 @@ index 8ce68741b..5e8f6ca49 100644
          this.skyLightSources.fillFrom(this);
      }
  
+@@ -534,4 +622,103 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             return "chunk@" + String.valueOf(this.pos);
+         }
+     }
++
++    // PillowMC: 128-bit (yMask + xzMask) bloom-filtered Object2ObjectOpenHashMap for chunk.blockEntities.
++    // Eliminates BlockPos hashing & table probes on 99.9%+ of non-block-entity getBlockEntity() misses (e.g. WorldEdit 1.5M block scans).
++    static final class BlockEntityPosMap extends Object2ObjectOpenHashMap<BlockPos, BlockEntity> {
++        private long yMask;
++        private long xzMask;
++
++        private void noteKey(@Nullable BlockPos k) {
++            if (k != null) {
++                if (k.getClass() != BlockPos.class) {
++                    // Conservative fallback: a mutable/custom BlockPos key could mutate coordinates later with a colliding hashCode.
++                    this.yMask = -1L;
++                    this.xzMask = -1L;
++                    return;
++                }
++                this.yMask |= 1L << (k.getY() & 63);
++                this.xzMask |= 1L << (((k.getX() & 7) << 3) | (k.getZ() & 7));
++            }
++        }
++
++        private boolean maybeContains(Object k) {
++            if (this.size == 0) {
++                return false;
++            }
++            if (k instanceof net.minecraft.core.Vec3i pos) {
++                return (this.yMask & (1L << (pos.getY() & 63))) != 0L
++                        && (this.xzMask & (1L << (((pos.getX() & 7) << 3) | (pos.getZ() & 7)))) != 0L;
++            }
++            return true;
++        }
++
++        @Override
++        public BlockEntity get(Object k) {
++            return this.maybeContains(k) ? super.get(k) : this.defRetValue;
++        }
++
++        @Override
++        public boolean containsKey(Object k) {
++            return this.maybeContains(k) && super.containsKey(k);
++        }
++
++        @Override
++        public BlockEntity getOrDefault(Object k, BlockEntity defaultValue) {
++            return this.maybeContains(k) ? super.getOrDefault(k, defaultValue) : defaultValue;
++        }
++
++        @Override
++        public BlockEntity put(BlockPos k, BlockEntity v) {
++            this.noteKey(k);
++            return super.put(k, v);
++        }
++
++        @Override
++        public void putAll(Map<? extends BlockPos, ? extends BlockEntity> m) {
++            if (m != null && !m.isEmpty()) {
++                for (BlockPos k : m.keySet()) {
++                    this.noteKey(k);
++                }
++            }
++            super.putAll(m);
++        }
++
++        @Override
++        public BlockEntity putIfAbsent(BlockPos k, BlockEntity v) {
++            this.noteKey(k);
++            return super.putIfAbsent(k, v);
++        }
++
++        @Override
++        public BlockEntity computeIfAbsent(BlockPos k, java.util.function.Function<? super BlockPos, ? extends BlockEntity> mappingFunction) {
++            this.noteKey(k);
++            return super.computeIfAbsent(k, mappingFunction);
++        }
++
++        @Override
++        public BlockEntity computeIfAbsent(BlockPos k, it.unimi.dsi.fastutil.objects.Object2ObjectFunction<? super BlockPos, ? extends BlockEntity> mappingFunction) {
++            this.noteKey(k);
++            return super.computeIfAbsent(k, mappingFunction);
++        }
++
++        @Override
++        public BlockEntity compute(BlockPos k, java.util.function.BiFunction<? super BlockPos, ? super BlockEntity, ? extends BlockEntity> remappingFunction) {
++            this.noteKey(k);
++            return super.compute(k, remappingFunction);
++        }
++
++        @Override
++        public BlockEntity merge(BlockPos k, BlockEntity v, java.util.function.BiFunction<? super BlockEntity, ? super BlockEntity, ? extends BlockEntity> remappingFunction) {
++            this.noteKey(k);
++            return super.merge(k, v, remappingFunction);
++        }
++
++        @Override
++        public void clear() {
++            this.yMask = 0L;
++            this.xzMask = 0L;
++            super.clear();
++        }
++    }
+ }

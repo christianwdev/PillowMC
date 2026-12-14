@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/item/ItemStack.java b/src/main/java/net/minecraft/world/item/ItemStack.java
-index caf2f3482..5ed18cc30 100644
+index caf2f3482..a828def3c 100644
 --- a/src/main/java/net/minecraft/world/item/ItemStack.java
 +++ b/src/main/java/net/minecraft/world/item/ItemStack.java
 @@ -196,8 +196,11 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
@@ -16,7 +16,7 @@ index caf2f3482..5ed18cc30 100644
                      // Spigot end
                      Item.STREAM_CODEC.encode(output, itemStack.typeHolder());
                      patchCodec.encode(output, itemStack.components.asPatch());
-@@ -251,6 +254,11 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
+@@ -251,6 +254,43 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
          return !this.isEmpty() && this.components.hasNonDefault(type);
      }
  
@@ -25,10 +25,42 @@ index caf2f3482..5ed18cc30 100644
 +        return this.isEmpty() || this.components.isPatchEmpty();
 +    }
 +
++    // PillowMC: single-check plain snapshot copy for HopperBatch$Slots.copyFastForSnapshot (avoids redundant isEmpty/typeHolder/getCount calls)
++    // Returns ItemStack.EMPTY if empty, a fresh plain ItemStack(holder, count) if 1..99 with empty patch and builtInRegistryHolder, or null to fall back to NBT.
++    public @Nullable ItemStack pillowCopyPlainForSnapshot() {
++        if (this == ItemStack.EMPTY) {
++            return ItemStack.EMPTY;
++        }
++        Holder<Item> h = this.item;
++        int c = this.count;
++        if (h == null || c <= 0 || h.value() == Items.AIR) {
++            return ItemStack.EMPTY;
++        }
++        if (c > 99 || !this.components.isPatchEmpty() || h.value().builtInRegistryHolder() != h) {
++            return null;
++        }
++        return new ItemStack(h, c);
++    }
++
++    public @Nullable ItemStack pillowCopyPlainForSnapshotWithCount(int count) {
++        if (count == 0) {
++            return ItemStack.EMPTY;
++        }
++        if (count < 0 || count > 99 || this == ItemStack.EMPTY) {
++            return null;
++        }
++        Holder<Item> h = this.item;
++        if (h == null || this.count <= 0 || h.value() == Items.AIR
++                || !this.components.isPatchEmpty() || h.value().builtInRegistryHolder() != h) {
++            return null;
++        }
++        return new ItemStack(h, count);
++    }
++
      public ItemStack(ItemLike item, int count) {
          this((Holder) item.asItem().builtInRegistryHolder(), count);
      }
-@@ -882,7 +890,7 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
+@@ -882,7 +922,7 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
      }
  
      public static boolean isSameItemSameComponents(ItemStack a, ItemStack b) {

@@ -74,9 +74,14 @@ public final class HopperBatch {
         private boolean owned;
         private int barrelIndex = -1;
 
+        private static ItemStack[] filledEmpty(int size) {
+            ItemStack[] arr = new ItemStack[size];
+            Arrays.fill(arr, ItemStack.EMPTY);
+            return arr;
+        }
+
         Slots(int size) {
-            super(new ItemStack[size], ItemStack.EMPTY);
-            clear();
+            super(filledEmpty(size), ItemStack.EMPTY);
         }
 
         void loaded(ValueInput input) {
@@ -145,15 +150,16 @@ public final class HopperBatch {
             if (src instanceof Slots slots) {
                 int moved = slots.batch == null ? 0 : slots.batch.moved;
                 ItemStack first = slots.peek();
-                int count = first.getCount() + (slots.barrelIndex < 0 ? -moved : moved);
+                int count = (first == ItemStack.EMPTY ? 0 : first.getCount()) + (slots.barrelIndex < 0 ? -moved : moved);
                 if (first == ItemStack.EMPTY && moved > 0) {
                     first = slots.batch.sources[slots.barrelIndex];
                 }
                 if (count > 0) {
-                    if (first.isEmpty() || count > 99 || !first.isComponentsPatchEmpty() || first.getItem().builtInRegistryHolder() != first.typeHolder()) {
+                    ItemStack copy0 = first.pillowCopyPlainForSnapshotWithCount(count);
+                    if (copy0 == null) {
                         return false;
                     }
-                    dst.set(0, new ItemStack(first.typeHolder(), count));
+                    dst.set(0, copy0);
                 } else if (count < 0) {
                     return false;
                 }
@@ -161,14 +167,16 @@ public final class HopperBatch {
             }
             for (int i = start; i < size; i++) {
                 ItemStack stack = src.get(i);
-                if (stack == ItemStack.EMPTY || stack.isEmpty()) {
+                if (stack == ItemStack.EMPTY) {
                     continue;
                 }
-                int count = stack.getCount();
-                if (count < 1 || count > 99 || !stack.isComponentsPatchEmpty() || stack.getItem().builtInRegistryHolder() != stack.typeHolder()) {
+                ItemStack copy = stack.pillowCopyPlainForSnapshot();
+                if (copy == null) {
                     return false;
                 }
-                dst.set(i, new ItemStack(stack.typeHolder(), count));
+                if (copy != ItemStack.EMPTY) {
+                    dst.set(i, copy);
+                }
             }
             return true;
         }
