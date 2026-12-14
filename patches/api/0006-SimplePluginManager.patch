@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/plugin/SimplePluginManager.java b/src/main/java/org/bukkit/plugin/SimplePluginManager.java
-index ccf2aafc..8375975a 100644
+index ccf2aafc..bc664a50 100644
 --- a/src/main/java/org/bukkit/plugin/SimplePluginManager.java
 +++ b/src/main/java/org/bukkit/plugin/SimplePluginManager.java
 @@ -46,6 +46,7 @@ import org.jetbrains.annotations.Nullable;
@@ -10,7 +10,7 @@ index ccf2aafc..8375975a 100644
      private final Map<Pattern, PluginLoader> fileAssociations = new HashMap<Pattern, PluginLoader>();
      private final List<Plugin> plugins = new ArrayList<Plugin>();
      private final Map<String, Plugin> lookupNames = new HashMap<String, Plugin>();
-@@ -570,17 +571,29 @@ public final class SimplePluginManager implements PluginManager {
+@@ -570,54 +571,191 @@ public final class SimplePluginManager implements PluginManager {
       *
       * @param event Event details
       */
@@ -26,36 +26,108 @@ index ccf2aafc..8375975a 100644
 +
      @Override
      public void callEvent(@NotNull Event event) {
-+        Thread primary = this.pillowPrimaryThread;
-+        boolean isPrimary = (primary != null && Thread.currentThread() == primary) || server.isPrimaryThread();
-         if (event.isAsynchronous()) {
-             if (Thread.holdsLock(this)) {
-                 throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from inside synchronized code.");
-             }
+-        if (event.isAsynchronous()) {
+-            if (Thread.holdsLock(this)) {
+-                throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from inside synchronized code.");
+-            }
 -            if (server.isPrimaryThread()) {
-+            if (isPrimary) {
-                 throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from primary server thread.");
-             }
-         } else {
+-                throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from primary server thread.");
+-            }
+-        } else {
 -            if (!server.isPrimaryThread()) {
++        if (!event.isAsynchronous()) {
++            Thread primary = this.pillowPrimaryThread;
++            boolean isPrimary = (primary != null && Thread.currentThread() == primary) || server.isPrimaryThread();
 +            if (!isPrimary) {
                  throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from another thread.");
              }
++            fireEventSync(event);
++            return;
          }
-@@ -591,29 +604,77 @@ public final class SimplePluginManager implements PluginManager {
-     private void fireEvent(@NotNull Event event) {
-         HandlerList handlers = event.getHandlers();
-         RegisteredListener[] listeners = handlers.getRegisteredListeners();
++        callAsyncEvent(event);
++    }
+ 
+-        fireEvent(event);
++    private void callAsyncEvent(@NotNull Event event) {
++        if (Thread.holdsLock(this)) {
++            throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from inside synchronized code.");
++        }
++        Thread primary = this.pillowPrimaryThread;
++        boolean isPrimary = (primary != null && Thread.currentThread() == primary) || server.isPrimaryThread();
++        if (isPrimary) {
++            throw new IllegalStateException(event.getEventName() + " cannot be triggered asynchronously from primary server thread.");
++        }
++        fireEventAsync(event);
+     }
+ 
+-    private void fireEvent(@NotNull Event event) {
+-        HandlerList handlers = event.getHandlers();
+-        RegisteredListener[] listeners = handlers.getRegisteredListeners();
++    private void fireEventSync(@NotNull Event event) {
++        RegisteredListener[] listeners = event.getHandlers().getRegisteredListeners();
 +        final int len = listeners.length;
 +        if (len == 0) {
 +            return;
 +        }
 +        final org.bukkit.event.Cancellable cancellable = (event instanceof org.bukkit.event.Cancellable) ? (org.bukkit.event.Cancellable) event : null;
 +        final Class<? extends Event> actualClass = event.getClass();
-+        final boolean isAsync = event.isAsynchronous();
++
++        for (int i = 0; i < len; ++i) {
++            RegisteredListener registration = listeners[i];
++            org.bukkit.plugin.java.JavaPlugin jp = registration.pillowJavaPlugin;
++            if (jp != null) {
++                if (!jp.isEnabled()) {
++                    continue;
++                }
++            } else if (!registration.getPlugin().isEnabled()) {
++                continue;
++            }
++
++            if (registration.pillowExactClass) {
++                if (cancellable != null) {
++                    try {
++                        if (cancellable.isCancelled() && registration.pillowIgnoreCancelled) {
++                            continue;
++                        }
++                    } catch (AuthorNagException ex) {
++                        this.handleAuthorNag(registration, ex);
++                        continue;
++                    } catch (Throwable ex) {
++                        this.logEventError(event, registration, ex);
++                        continue;
++                    }
++                }
++                java.util.function.BiConsumer<Object, Object> invoker = registration.pillowDirectInvoker;
++                if (invoker != null && !this.useTimings && registration.pillowDirectSimplePm == this && registration.pillowExecutorMatchesDirect()) {
++                    Class<? extends Event> expectedEvent = registration.pillowDirectEventClass;
++                    if (actualClass != expectedEvent && !expectedEvent.isAssignableFrom(actualClass)) {
++                        continue;
++                    }
++                    try {
++                        invoker.accept(registration.pillowDirectListener, event);
++                    } catch (Throwable ex) {
++                        this.logDirectEventError(event, registration, ex);
++                    }
++                } else {
++                    this.fireExactExecuteOnly(registration, event);
++                }
++            } else {
++                this.fireCustomRegistration(registration, event);
++            }
++        }
++    }
  
 -        for (RegisteredListener registration : listeners) {
 -            if (!registration.getPlugin().isEnabled()) {
++    private void fireEventAsync(@NotNull Event event) {
++        RegisteredListener[] listeners = event.getHandlers().getRegisteredListeners();
++        final int len = listeners.length;
++        if (len == 0) {
++            return;
++        }
++        final org.bukkit.event.Cancellable cancellable = (event instanceof org.bukkit.event.Cancellable) ? (org.bukkit.event.Cancellable) event : null;
++        final Class<? extends Event> actualClass = event.getClass();
++
 +        for (int i = 0; i < len; ++i) {
 +            RegisteredListener registration = listeners[i];
 +            org.bukkit.plugin.java.JavaPlugin jp = registration.pillowJavaPlugin;
@@ -82,59 +154,82 @@ index ccf2aafc..8375975a 100644
 -                            ex.getMessage()
 -                            ));
 +            if (registration.pillowExactClass) {
-+                try {
-+                    if (cancellable != null && registration.pillowIgnoreCancelled && cancellable.isCancelled()) {
-+                        continue;
-+                    }
-+                    java.util.function.BiConsumer<Object, Object> invoker = registration.pillowDirectInvoker;
-+                    if (invoker != null && (!this.useTimings || isAsync) && registration.pillowDirectSimplePm == this && registration.pillowExecutorMatchesDirect()) {
-+                        Class<? extends Event> expectedEvent = registration.pillowDirectEventClass;
-+                        if (actualClass != expectedEvent && !expectedEvent.isAssignableFrom(actualClass)) {
++                if (cancellable != null) {
++                    try {
++                        if (cancellable.isCancelled() && registration.pillowIgnoreCancelled) {
 +                            continue;
 +                        }
-+                        try {
-+                            invoker.accept(registration.pillowDirectListener, event);
-+                        } catch (Throwable ex) {
-+                            server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), new org.bukkit.event.EventException(ex));
-+                        }
++                    } catch (AuthorNagException ex) {
++                        this.handleAuthorNag(registration, ex);
++                        continue;
++                    } catch (Throwable ex) {
++                        this.logEventError(event, registration, ex);
 +                        continue;
 +                    }
-+                    registration.executeDirect(event);
-+                } catch (AuthorNagException ex) {
-+                    Plugin nagPlugin = registration.getPlugin();
-+                    if (nagPlugin.isNaggable()) {
-+                        nagPlugin.setNaggable(false);
-+
-+                        server.getLogger().log(Level.SEVERE, String.format(
-+                                "Nag author(s): '%s' of '%s' about the following: %s",
-+                                nagPlugin.getDescription().getAuthors(),
-+                                nagPlugin.getDescription().getFullName(),
-+                                ex.getMessage()
-+                                ));
-+                    }
-+                } catch (Throwable ex) {
-+                    server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
-+                }
-+            } else {
-+                try {
-+                    registration.callEvent(event);
-+                } catch (AuthorNagException ex) {
-+                    Plugin nagPlugin = registration.getPlugin();
-+                    if (nagPlugin.isNaggable()) {
-+                        nagPlugin.setNaggable(false);
-+
-+                        server.getLogger().log(Level.SEVERE, String.format(
-+                                "Nag author(s): '%s' of '%s' about the following: %s",
-+                                nagPlugin.getDescription().getAuthors(),
-+                                nagPlugin.getDescription().getFullName(),
-+                                ex.getMessage()
-+                                ));
-+                    }
-+                } catch (Throwable ex) {
-+                    server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
                  }
 -            } catch (Throwable ex) {
 -                server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
++                java.util.function.BiConsumer<Object, Object> invoker = registration.pillowDirectInvoker;
++                if (invoker != null && registration.pillowDirectSimplePm == this && registration.pillowExecutorMatchesDirect()) {
++                    Class<? extends Event> expectedEvent = registration.pillowDirectEventClass;
++                    if (actualClass != expectedEvent && !expectedEvent.isAssignableFrom(actualClass)) {
++                        continue;
++                    }
++                    try {
++                        invoker.accept(registration.pillowDirectListener, event);
++                    } catch (Throwable ex) {
++                        this.logDirectEventError(event, registration, ex);
++                    }
++                } else {
++                    this.fireExactExecuteOnly(registration, event);
++                }
++            } else {
++                this.fireCustomRegistration(registration, event);
              }
          }
      }
+ 
++    private void fireExactExecuteOnly(@NotNull RegisteredListener registration, @NotNull Event event) {
++        try {
++            registration.executeDirect(event);
++        } catch (AuthorNagException ex) {
++            this.handleAuthorNag(registration, ex);
++        } catch (Throwable ex) {
++            this.logEventError(event, registration, ex);
++        }
++    }
++
++    private void fireCustomRegistration(@NotNull RegisteredListener registration, @NotNull Event event) {
++        try {
++            registration.callEvent(event);
++        } catch (AuthorNagException ex) {
++            this.handleAuthorNag(registration, ex);
++        } catch (Throwable ex) {
++            this.logEventError(event, registration, ex);
++        }
++    }
++
++    private void handleAuthorNag(@NotNull RegisteredListener registration, @NotNull AuthorNagException ex) {
++        Plugin nagPlugin = registration.getPlugin();
++        if (nagPlugin.isNaggable()) {
++            nagPlugin.setNaggable(false);
++            server.getLogger().log(Level.SEVERE, String.format(
++                    "Nag author(s): '%s' of '%s' about the following: %s",
++                    nagPlugin.getDescription().getAuthors(),
++                    nagPlugin.getDescription().getFullName(),
++                    ex.getMessage()
++            ));
++        }
++    }
++
++    private void logDirectEventError(@NotNull Event event, @NotNull RegisteredListener registration, @NotNull Throwable ex) {
++        server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), new org.bukkit.event.EventException(ex));
++    }
++
++    private void logEventError(@NotNull Event event, @NotNull RegisteredListener registration, @NotNull Throwable ex) {
++        server.getLogger().log(Level.SEVERE, "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getDescription().getFullName(), ex);
++    }
++
+     @Override
+     public void registerEvents(@NotNull Listener listener, @NotNull Plugin plugin) {
+         if (!plugin.isEnabled()) {

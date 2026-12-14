@@ -1,8 +1,41 @@
 diff --git a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
-index 79c215b..85cce0d 100644
+index 79c215b..1cbb1aa 100644
 --- a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
 +++ b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
-@@ -50,7 +50,7 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+@@ -35,6 +35,32 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     @Override
+     public void shapeUpdate(Direction direction, BlockState neighborState, BlockPos pos, BlockPos neighborPos, @Block.UpdateFlags int updateFlags, int updateLimit) {
++        // PillowMC: non-loading zero-allocation fast exit for top-level no-op shape updates (e.g. stone/air/andesite during bulk edits).
++        // Uses getChunkNow + UNKNOWN ticket epoch check so unloaded or unticketed chunks always go through addAndRun at count==1.
++        if (this.count == 0 && this.debugListener == null && this.maxChainedNeighborUpdates != 0
++                && this.level.getClass() == net.minecraft.server.level.ServerLevel.class
++                && pos != null && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)
++                && neighborPos != null && (neighborPos.getClass() == BlockPos.class || neighborPos.getClass() == BlockPos.MutableBlockPos.class)) {
++            net.minecraft.server.level.ServerLevel sl = (net.minecraft.server.level.ServerLevel) this.level;
++            if (!sl.captureTreeGeneration && !sl.captureBlockStates && !sl.isDebug()
++                    && sl.isInValidBounds(pos) && Thread.currentThread() == sl.thread) {
++                int bx = pos.getX();
++                int by = pos.getY();
++                int bz = pos.getZ();
++                net.minecraft.server.level.ServerChunkCache cache = sl.getChunkSource();
++                net.minecraft.world.level.chunk.LevelChunk chunk = cache.getChunkNow(bx >> 4, bz >> 4);
++                if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class
++                        && chunk.pillowUnknownTicketEpoch == cache.ticketStorage.pillowUnknownTicketEpoch) {
++                    net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                    BlockState target = section.hasOnlyAir()
++                            ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                            : section.getBlockState(bx & 15, by & 15, bz & 15);
++                    if (target.getClass() == BlockState.class && !target.pillowOverridesUpdateShape()) {
++                        return;
++                    }
++                }
++            }
++        }
+         this.addAndRun(pos, new CollectingNeighborUpdater.ShapeUpdate(direction, neighborState, pos.immutable(), neighborPos.immutable(), updateFlags, updateLimit));
+     }
+ 
+@@ -50,7 +76,7 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
  
      @Override
      public void updateNeighborsAtExceptFromFacing(BlockPos pos, Block block, @Nullable Direction skipDirection, @Nullable Orientation orientation) {
@@ -11,7 +44,7 @@ index 79c215b..85cce0d 100644
      }
  
      private void addAndRun(BlockPos pos, CollectingNeighborUpdater.NeighborUpdates update) {
-@@ -103,13 +103,38 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+@@ -103,13 +129,38 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
  
      }
  
@@ -53,7 +86,7 @@ index 79c215b..85cce0d 100644
              return false;
          }
  
-@@ -135,13 +160,23 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+@@ -135,13 +186,23 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
  
      private static final class MultiNeighborUpdate implements CollectingNeighborUpdater.NeighborUpdates {
  
@@ -79,7 +112,7 @@ index 79c215b..85cce0d 100644
              this.sourcePos = sourcePos;
              this.sourceBlock = sourceBlock;
              this.orientation = orientation;
-@@ -154,25 +189,116 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+@@ -154,25 +215,116 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
  
          @Override
          public boolean runNext(Level level) {
@@ -194,8 +227,7 @@ index 79c215b..85cce0d 100644
 -            }
 +                    orientation = this.orientation.withFront(direction);
 +                }
- 
--            return this.idx < NeighborUpdater.UPDATE_ORDER.length;
++
 +                if (states != null) {
 +                    NeighborUpdater.executeUpdate(level, blockstate, ver, states, statesVer, blockpos, this.sourceBlock, orientation, false);
 +                } else {
@@ -204,7 +236,8 @@ index 79c215b..85cce0d 100644
 +                if (this.idx < NeighborUpdater.UPDATE_ORDER.length && NeighborUpdater.UPDATE_ORDER[this.idx] == this.skipDirection) {
 +                    ++this.idx;
 +                }
-+
+ 
+-            return this.idx < NeighborUpdater.UPDATE_ORDER.length;
 +                return this.idx < NeighborUpdater.UPDATE_ORDER.length;
 +            }
 +            return false;

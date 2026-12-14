@@ -124,7 +124,8 @@ public final class VerifySafetyHardening {
             testWaveSStorageAndSectionCache();
             testWaveTBreakthroughs();
             testWaveUBreakthroughs();
-            System.out.println("SAFETY_HARDENING_OK 13_suites_passed");
+            testWaveVBreakthroughs();
+            System.out.println("SAFETY_HARDENING_OK 14_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -1887,9 +1888,837 @@ public final class VerifySafetyHardening {
                         + customCoordReads.get() + " rel=" + customRelativeCalls.get());
     }
 
+    // 14. Wave V: WorldBorder static/moving extent parity, BlockBehaviour no-op flags,
+    //     Entity inline position ref guard, SimplePluginManager outlined sync/async/nag/cancel parity,
+    //     and RedstoneWireBlock.pillowSetShouldSignal + fused evaluator guards.
+    private static void testWaveVBreakthroughs() throws Exception {
+        // 14a. WorldBorder static & moving extent parity across ChunkPos, (x,z), and (x,z,margin)
+        net.minecraft.world.level.border.WorldBorder wb = new net.minecraft.world.level.border.WorldBorder();
+        wb.setCenter(100.0D, -200.0D);
+        wb.setSize(64.0D); // [68..132] x [-232..-168]
+        check(wb.isWithinBounds(68.0D, -232.0D), "WorldBorder min corner should be inclusive");
+        check(!wb.isWithinBounds(132.0D, -200.0D), "WorldBorder maxX should be exclusive");
+        check(!wb.isWithinBounds(100.0D, -168.0D), "WorldBorder maxZ should be exclusive");
+        check(wb.isWithinBounds(133.0D, -167.0D, 2.0D), "WorldBorder margin should expand bounds");
+        check(wb.isWithinBounds(new ChunkPos(5, -13)), "chunk [80..95]x[-208..-193] must be inside border");
+        check(!wb.isWithinBounds(new ChunkPos(4, -13)), "chunk [64..79] straddling minX=68 must be outside border");
+        check(!wb.isWithinBounds(new ChunkPos(8, -13)), "chunk [128..143] straddling maxX=132 must be outside border");
+        wb.setSize(0.0D);
+        check(!wb.isWithinBounds(new ChunkPos(6, -13)), "zero-size border must reject all chunks");
+        wb.lerpSizeBetween(64.0D, 128.0D, 100L, 0L); // MovingBorderExtent
+        check(wb.isWithinBounds(new ChunkPos(5, -13)), "moving border must remain accurate");
+        check(!wb.isWithinBounds(new ChunkPos(4, -13)), "moving border must reject straddling chunk");
+        // Subclass overriding getMinX() must keep virtual dispatch
+        net.minecraft.world.level.border.WorldBorder customWb = new net.minecraft.world.level.border.WorldBorder() {
+            @Override public double getMinX() { return 500.0D; }
+        };
+        customWb.setCenter(0.0D, 0.0D);
+        customWb.setSize(2000.0D);
+        check(!customWb.isWithinBounds(0.0D, 0.0D), "WorldBorder subclass overriding getMinX must keep virtual dispatch");
+        check(!customWb.isWithinBounds(new ChunkPos(0, 0)), "WorldBorder subclass ChunkPos must keep virtual dispatch");
+
+        // 14b. BlockBehaviour no-op flags for handleNeighborChanged, onPlace, affectNeighborsAfterRemoval
+        net.minecraft.world.level.block.state.BlockState stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+        net.minecraft.world.level.block.state.BlockState wire = net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState();
+        net.minecraft.world.level.block.state.BlockState chest = net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState();
+        Field pfField = net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.class.getDeclaredField("pillowFlags");
+        pfField.setAccessible(true);
+        int stoneFlags = pfField.getShort(stone);
+        int wireFlags = pfField.getShort(wire);
+        int chestFlags = pfField.getShort(chest);
+        check((stoneFlags & (1 << 10)) == 0 && (stoneFlags & (1 << 11)) == 0 && (stoneFlags & (1 << 12)) == 0,
+                "STONE must have no-op neighborChanged/onPlace/affectNeighborsAfterRemoval flags");
+        check((wireFlags & (1 << 10)) != 0 && (wireFlags & (1 << 11)) != 0 && (wireFlags & (1 << 12)) != 0,
+                "REDSTONE_WIRE must report overrides for neighborChanged/onPlace/affectNeighborsAfterRemoval");
+        check((chestFlags & (1 << 12)) != 0, "CHEST must report override for affectNeighborsAfterRemoval");
+        // No-op STONE calls must safely return without touching null level; onPlace must still invoke Spigot AsyncCatcher
+        stone.handleNeighborChanged(null, net.minecraft.core.BlockPos.ZERO, net.minecraft.world.level.block.Blocks.STONE, null, false);
+        stone.affectNeighborsAfterRemoval(null, net.minecraft.core.BlockPos.ZERO, false);
+        boolean prevAsyncCatcher = org.spigotmc.AsyncCatcher.enabled;
+        try {
+            org.spigotmc.AsyncCatcher.enabled = false;
+            stone.onPlace(null, net.minecraft.core.BlockPos.ZERO, stone, false, null);
+        } finally {
+            org.spigotmc.AsyncCatcher.enabled = prevAsyncCatcher;
+        }
+        // Verify onPlace STILL triggers AsyncCatcher when enabled off-thread (MinecraftServer.getServer() == null -> NPE/ISE from AsyncCatcher, NOT silent return!)
+        boolean caughtAsyncGuard = false;
+        org.spigotmc.AsyncCatcher.enabled = true;
+        try {
+            stone.onPlace(null, net.minecraft.core.BlockPos.ZERO, stone, false, null);
+        } catch (IllegalStateException | NullPointerException expected) {
+            caughtAsyncGuard = true;
+        } finally {
+            org.spigotmc.AsyncCatcher.enabled = prevAsyncCatcher;
+        }
+        check(caughtAsyncGuard, "STONE.onPlace fast exit must still execute AsyncCatcher.catchOp");
+
+        // 14c. Fused redstone evaluation (interior, section boundaries ly==0/15, short-circuit 15,
+        //      mutation fallback -(best+2), custom non-default conductor fallback -(best+2),
+        //      and shouldSignal disabled BEFORE chunk acquisition & preserved on exception)
+        net.minecraft.world.level.block.RedstoneWireBlock rw = (net.minecraft.world.level.block.RedstoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE;
+        check(rw.pillowShouldSignal(), "RedstoneWireBlock shouldSignal default must be true");
+        rw.pillowSetShouldSignal(false);
+        check(!rw.pillowShouldSignal(), "RedstoneWireBlock pillowSetShouldSignal(false) failed");
+        rw.pillowSetShouldSignal(true);
+        check(rw.pillowShouldSignal(), "RedstoneWireBlock pillowSetShouldSignal(true) failed");
+        net.minecraft.world.level.Level stubLvl = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(StubLevel.class);
+        check(stubLvl.pillowCalculateWireTargetStrength(net.minecraft.core.BlockPos.ZERO, rw) == -1,
+                "non-exact ServerLevel subclass must return -1 from pillowCalculateWireTargetStrength");
+
+        // Construct an exact ServerLevel + ServerChunkCache + LevelChunk fixture (sections y=0..63, 4 sections)
+        net.minecraft.server.level.ServerLevel fakeSl = (net.minecraft.server.level.ServerLevel) UNSAFE.allocateInstance(net.minecraft.server.level.ServerLevel.class);
+        net.minecraft.server.level.ServerChunkCache fakeScc = (net.minecraft.server.level.ServerChunkCache) UNSAFE.allocateInstance(net.minecraft.server.level.ServerChunkCache.class);
+        net.minecraft.world.level.TicketStorage fakeTickets = new net.minecraft.world.level.TicketStorage();
+        fakeTickets.pillowUnknownTicketEpoch = 7;
+        net.minecraft.world.level.dimension.DimensionType dimType = new net.minecraft.world.level.dimension.DimensionType(
+                false, true, false, false, 1.0D, 0, 64, 64,
+                net.minecraft.core.HolderSet.empty(), 0.0F,
+                new net.minecraft.world.level.dimension.DimensionType.MonsterSettings(
+                        net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0),
+                net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD,
+                net.minecraft.world.level.CardinalLighting.Type.DEFAULT,
+                net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
+                net.minecraft.core.HolderSet.empty(),
+                java.util.Optional.empty());
+        setField(fakeSl, net.minecraft.world.level.Level.class, "dimensionTypeRegistration", net.minecraft.core.Holder.direct(dimType));
+        setField(fakeSl, net.minecraft.world.level.Level.class, "thread", Thread.currentThread());
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "chunkSource", fakeScc);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "waypointManager", new net.minecraft.server.waypoints.ServerWaypointManager());
+        org.bukkit.craftbukkit.CraftWorld fakeCw = (org.bukkit.craftbukkit.CraftWorld) UNSAFE.allocateInstance(org.bukkit.craftbukkit.CraftWorld.class);
+        setField(fakeSl, net.minecraft.world.level.Level.class, "world", fakeCw);
+        setField(fakeCw, org.bukkit.craftbukkit.CraftWorld.class, "world", fakeSl);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "mainThread", Thread.currentThread());
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "ticketStorage", fakeTickets);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "fastFullCacheEpoch", 1);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "fastFullChunkGen", new int[4096]);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "fastFullChunkPos", new long[4096]);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "fastFullChunks", new LevelChunk[4096]);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastChunkPos", new long[4]);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastChunkStatus", new net.minecraft.world.level.chunk.status.ChunkStatus[4]);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastChunk", new net.minecraft.world.level.chunk.ChunkAccess[4]);
+
+        LevelChunk fakeChunk = (LevelChunk) UNSAFE.allocateInstance(LevelChunk.class);
+        var waveVStateStrategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+        net.minecraft.world.level.chunk.LevelChunkSection[] fakeSecs = new net.minecraft.world.level.chunk.LevelChunkSection[4];
+        for (int si = 0; si < 4; si++) {
+            fakeSecs[si] = new net.minecraft.world.level.chunk.LevelChunkSection(
+                    new net.minecraft.world.level.chunk.PalettedContainer<>(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), waveVStateStrategy), null);
+        }
+        setField(fakeChunk, net.minecraft.world.level.chunk.ChunkAccess.class, "sections", fakeSecs);
+        setField(fakeChunk, net.minecraft.world.level.chunk.ChunkAccess.class, "chunkPos", new ChunkPos(0, 0));
+        fakeChunk.pillowUnknownTicketEpoch = 7;
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastX", 0);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastZ", 0);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastChunk", fakeChunk);
+
+        // 14c-i. Interior horizontal wire power 12 -> fused returns 11
+        net.minecraft.world.level.block.state.BlockState wire12 = wire.setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 12);
+        net.minecraft.world.level.block.state.BlockState wire10 = wire.setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 10);
+        net.minecraft.world.level.block.state.BlockState wire9 = wire.setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 9);
+        fakeSecs[1].setBlockState(5, 5, 5, wire, false);
+        fakeSecs[1].setBlockState(6, 5, 5, wire12, false);
+        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw) == 11,
+                "fused interior horizontal wire power 12 must yield 11");
+        check(rw.pillowShouldSignal(), "shouldSignal must be restored to true after fused evaluation");
+
+        // 14c-ii. Section boundary ly == 15 diagonal-up wire power 10 -> fused returns 9
+        fakeSecs[1].setBlockState(8, 15, 8, wire, false);
+        fakeSecs[1].setBlockState(9, 15, 8, stone, false); // east conductor
+        fakeSecs[2].setBlockState(9, 0, 8, wire10, false); // east-up wire in next section (ly==0)
+        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(8, 31, 8), rw) == 9,
+                "fused ly==15 diagonal-up wire power 10 must yield 9");
+
+        // 14c-iii. Section boundary ly == 0 diagonal-down wire power 9 -> fused returns 8
+        fakeSecs[2].setBlockState(4, 0, 10, wire, false);
+        fakeSecs[1].setBlockState(4, 15, 9, wire9, false); // north-down wire in previous section (ly==15)
+        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(4, 32, 10), rw) == 8,
+                "fused ly==0 diagonal-down wire power 9 must yield 8");
+
+        // 14c-iv. Direct REDSTONE_BLOCK neighbor short-circuits to 15
+        fakeSecs[1].setBlockState(5, 5, 4, net.minecraft.world.level.block.Blocks.REDSTONE_BLOCK.defaultBlockState(), false);
+        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw) == 15,
+                "fused REDSTONE_BLOCK neighbor must short-circuit to 15");
+        check(rw.pillowShouldSignal(), "shouldSignal must be restored to true after 15 short-circuit");
+        fakeSecs[1].setBlockState(5, 5, 4, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), false);
+
+        // 14c-v. Non-default conductor (custom isRedstoneConductor predicate) returns -(best+2) without re-running Phase 1
+        AtomicInteger customSigCalls = new AtomicInteger();
+        net.minecraft.world.level.block.Block customBlock = (net.minecraft.world.level.block.Block) UNSAFE.allocateInstance(CustomSigCondBlock.class);
+        setField(customBlock, CustomSigCondBlock.class, "calls", customSigCalls);
+        setField(customBlock, CustomSigCondBlock.class, "signal", 6);
+        setField(customBlock, net.minecraft.world.level.block.state.BlockBehaviour.class, "properties",
+                net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().isRedstoneConductor((s, g, p) -> false));
+        net.minecraft.world.level.block.state.BlockState customBlockState = makeSyntheticBlockState(customBlock);
+        fakeSecs[1].setBlockState(5, 5, 6, customBlockState, false);
+        int encoded = fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw);
+        check(encoded == -(6 + 2), "non-default conductor must return -(best+2), got " + encoded);
+        check(customSigCalls.get() == 1, "Phase 1 must call custom getSignal exactly once");
+        // Verify DefaultRedstoneWireEvaluator.calculateTargetStrength handles -(best+2) WITHOUT re-calling getBlockSignal!
+        net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator eval = new net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator(rw);
+        Method calcTargetM = net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator.class
+                .getDeclaredMethod("calculateTargetStrength", net.minecraft.world.level.Level.class, net.minecraft.core.BlockPos.class);
+        calcTargetM.setAccessible(true);
+        customSigCalls.set(0);
+        int evalOut = (Integer) calcTargetM.invoke(eval, fakeSl, new net.minecraft.core.BlockPos(5, 21, 5));
+        check(evalOut == 11 && customSigCalls.get() == 1,
+                "calculateTargetStrength must not re-run Phase 1 on -(best+2): out=" + evalOut + " calls=" + customSigCalls.get());
+        fakeSecs[1].setBlockState(5, 5, 6, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), false);
+
+        // 14c-vi. World mutation during Phase 1 (pillowBlockChangeCount bumped inside getSignal) returns -(best+2)
+        net.minecraft.world.level.block.Block mutBlock = (net.minecraft.world.level.block.Block) UNSAFE.allocateInstance(MutatingSigBlock.class);
+        setField(mutBlock, MutatingSigBlock.class, "targetLevel", fakeSl);
+        setField(mutBlock, MutatingSigBlock.class, "signal", 4);
+        setField(mutBlock, net.minecraft.world.level.block.state.BlockBehaviour.class, "properties",
+                net.minecraft.world.level.block.state.BlockBehaviour.Properties.of());
+        net.minecraft.world.level.block.state.BlockState mutBlockState = makeSyntheticBlockState(mutBlock);
+        fakeSecs[1].setBlockState(5, 5, 6, mutBlockState, false);
+        int mutEncoded = fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw);
+        check(mutEncoded == -(4 + 2), "mutation during Phase 1 must return -(best+2), got " + mutEncoded);
+        fakeSecs[1].setBlockState(5, 5, 6, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), false);
+
+        // 14c-vii. shouldSignal must be disabled BEFORE chunk acquisition and remain disabled on exception (Vanilla parity)
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastX", Integer.MIN_VALUE);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastChunk", null);
+        boolean chunkExCaught = false;
+        try {
+            fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw);
+        } catch (NullPointerException expected) {
+            chunkExCaught = true;
+        }
+        check(chunkExCaught && !rw.pillowShouldSignal(),
+                "shouldSignal must be disabled before chunk acquisition and remain disabled on exception");
+        rw.pillowSetShouldSignal(true);
+        // Restore L1 cache for subsequent tests
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastX", 0);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastZ", 0);
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastChunk", fakeChunk);
+
+        // Wire a minimal ChunkMap onto fakeScc for Entity.setPosRaw chunk-change notifications in 14d
+        net.minecraft.server.level.ChunkMap spChunkMap = (net.minecraft.server.level.ChunkMap) UNSAFE.allocateInstance(net.minecraft.server.level.ChunkMap.class);
+        setField(spChunkMap, net.minecraft.server.level.ChunkMap.class, "entityMap", new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "chunkMap", spChunkMap);
+
+        // 14d. ServerLevel nearest-player SoA cache: warm-up, setPosRaw invalidation, reflective Entity.position detection,
+        //      spectator transition, player removal clearing, external list mutation clearing, and non-finite player clearing
+        Constructor<?> trackedListCtor = Class.forName("net.minecraft.server.level.ServerLevel$TrackedPlayerList")
+                .getDeclaredConstructor(net.minecraft.server.level.ServerLevel.class);
+        trackedListCtor.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<net.minecraft.server.level.ServerPlayer> trackedPlayers =
+                (List<net.minecraft.server.level.ServerPlayer>) trackedListCtor.newInstance(fakeSl);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "players", trackedPlayers);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowPlayerGrid",
+                new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>());
+        it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap gridCellMap = new it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap();
+        gridCellMap.defaultReturnValue(Long.MIN_VALUE);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowPlayerGridCell", gridCellMap);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowPlayerListIndex",
+                new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap());
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowNonSpecCacheGen", Long.MIN_VALUE);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowNonSpecCoords", new double[0]);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowNonSpecPlayers", new net.minecraft.server.level.ServerPlayer[0]);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowNonSpecPosRefs", new net.minecraft.world.phys.Vec3[0]);
+
+        Field posF = net.minecraft.world.entity.Entity.class.getDeclaredField("position");
+        posF.setAccessible(true);
+        Field blockPosF = net.minecraft.world.entity.Entity.class.getDeclaredField("blockPosition");
+        blockPosF.setAccessible(true);
+        Field chunkPosF = net.minecraft.world.entity.Entity.class.getDeclaredField("chunkPosition");
+        chunkPosF.setAccessible(true);
+        Field levelCbF = net.minecraft.world.entity.Entity.class.getDeclaredField("levelCallback");
+        levelCbF.setAccessible(true);
+
+        net.minecraft.server.level.ServerPlayer sp1 = makeMinimalServerPlayer(fakeSl, 101, 0.0D, 64.0D, 0.0D);
+        net.minecraft.server.level.ServerPlayer sp2 = makeMinimalServerPlayer(fakeSl, 102, 50.0D, 64.0D, 0.0D);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowInternalPlayerListOp", true);
+        trackedPlayers.add(sp1);
+        trackedPlayers.add(sp2);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowInternalPlayerListOp", false);
+        Method addGridM = net.minecraft.server.level.ServerLevel.class.getDeclaredMethod("addPlayerToSpatialGrid", net.minecraft.server.level.ServerPlayer.class);
+        addGridM.setAccessible(true);
+        Method remGridM = net.minecraft.server.level.ServerLevel.class.getDeclaredMethod("removePlayerFromSpatialGrid", net.minecraft.server.level.ServerPlayer.class);
+        remGridM.setAccessible(true);
+        addGridM.invoke(fakeSl, sp1);
+        addGridM.invoke(fakeSl, sp2);
+
+        Field nonSpecPlayersF = net.minecraft.server.level.ServerLevel.class.getDeclaredField("pillowNonSpecPlayers");
+        nonSpecPlayersF.setAccessible(true);
+        Field nonSpecPosRefsF = net.minecraft.server.level.ServerLevel.class.getDeclaredField("pillowNonSpecPosRefs");
+        nonSpecPosRefsF.setAccessible(true);
+        check(fakeSl.getNearestNonSpectatorPlayerFast(1.0D, 64.0D, 0.0D) == sp1, "SoA cache should return sp1 at x=0");
+        Object[] warmedPlayers = (Object[]) nonSpecPlayersF.get(fakeSl);
+        Object[] warmedPosRefs = (Object[]) nonSpecPosRefsF.get(fakeSl);
+        check(warmedPlayers != null && warmedPlayers[0] == sp1 && warmedPlayers[1] == sp2
+                        && warmedPosRefs != null && warmedPosRefs[0] == sp1.position() && warmedPosRefs[1] == sp2.position(),
+                "warmed SoA cache must store actual ServerPlayer and Vec3 position references before clearing");
+        // Tie-breaking at midpoint x=25 must return earlier list index sp1
+        check(fakeSl.getNearestNonSpectatorPlayerFast(25.0D, 64.0D, 0.0D) == sp1, "SoA cache tie-breaking must pick earlier list index");
+        // Move sp2 to x=2 via setPosRaw -> invalidates cache via pillowPlayerPosGen
+        sp2.setPosRaw(2.0D, 64.0D, 0.0D);
+        check(fakeSl.getNearestNonSpectatorPlayerFast(2.0D, 64.0D, 0.0D) == sp2, "setPosRaw must invalidate SoA cache");
+        // Reflective Entity.position overwrite bypassing setPosRaw -> Vec3 identity guard must catch it immediately!
+        posF.set(sp1, new net.minecraft.world.phys.Vec3(2.0D, 64.0D, 0.0D));
+        posF.set(sp2, new net.minecraft.world.phys.Vec3(80.0D, 64.0D, 0.0D));
+        check(fakeSl.getNearestNonSpectatorPlayerFast(2.0D, 64.0D, 0.0D) == sp1,
+                "reflective Entity.position overwrite must be caught immediately by Vec3 identity guard");
+        // Restore sync & warm cache again
+        sp1.setPosRaw(0.0D, 64.0D, 0.0D);
+        sp2.setPosRaw(50.0D, 64.0D, 0.0D);
+        check(fakeSl.getNearestNonSpectatorPlayerFast(1.0D, 64.0D, 0.0D) == sp1, "cache re-warm failed");
+        // Spectator transition must immediately exclude sp1
+        Method setGmM = net.minecraft.server.level.ServerPlayerGameMode.class.getDeclaredMethod(
+                "setGameModeForPlayer", net.minecraft.world.level.GameType.class, net.minecraft.world.level.GameType.class);
+        setGmM.setAccessible(true);
+        setGmM.invoke(sp1.gameMode, net.minecraft.world.level.GameType.SPECTATOR, net.minecraft.world.level.GameType.SURVIVAL);
+        check(fakeSl.getNearestNonSpectatorPlayerFast(1.0D, 64.0D, 0.0D) == sp2, "spectator transition must exclude sp1");
+        setGmM.invoke(sp1.gameMode, net.minecraft.world.level.GameType.SURVIVAL, net.minecraft.world.level.GameType.SPECTATOR);
+        check(fakeSl.getNearestNonSpectatorPlayerFast(1.0D, 64.0D, 0.0D) == sp1, "return from spectator must restore sp1");
+        // Removal clears cached ServerPlayer references
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowInternalPlayerListOp", true);
+        trackedPlayers.remove(sp2);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowInternalPlayerListOp", false);
+        remGridM.invoke(fakeSl, sp2);
+        for (Object o : (Object[]) nonSpecPlayersF.get(fakeSl)) check(o == null, "removePlayerFromSpatialGrid must null pillowNonSpecPlayers");
+        for (Object o : (Object[]) nonSpecPosRefsF.get(fakeSl)) check(o == null, "removePlayerFromSpatialGrid must null pillowNonSpecPosRefs");
+        // Re-warm then test markNonFinitePlayer clears BOTH cache reference arrays
+        check(fakeSl.getNearestNonSpectatorPlayerFast(1.0D, 64.0D, 0.0D) == sp1, "re-warm sp1 failed");
+        fakeSl.markNonFinitePlayer();
+        for (Object o : (Object[]) nonSpecPlayersF.get(fakeSl)) check(o == null, "markNonFinitePlayer must null pillowNonSpecPlayers");
+        for (Object o : (Object[]) nonSpecPosRefsF.get(fakeSl)) check(o == null, "markNonFinitePlayer must null pillowNonSpecPosRefs");
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "pillowHasNonFinitePlayer", false);
+        check(fakeSl.getNearestNonSpectatorPlayerFast(1.0D, 64.0D, 0.0D) == sp1, "re-warm before external mutation failed");
+        // External mutation of players() list must clear BOTH cached reference arrays
+        trackedPlayers.add(sp2);
+        for (Object o : (Object[]) nonSpecPlayersF.get(fakeSl)) check(o == null, "external TrackedPlayerList mutation must null pillowNonSpecPlayers");
+        for (Object o : (Object[]) nonSpecPosRefsF.get(fakeSl)) check(o == null, "external TrackedPlayerList mutation must null pillowNonSpecPosRefs");
+
+        // 14e. ChunkMap O(1) bucket swap-remove, deferred reindexing, vertical-only SectionPos skip & Entity.pillowPosRef guard
+        net.minecraft.world.entity.Entity e = (net.minecraft.world.entity.Entity) UNSAFE.allocateInstance(net.minecraft.world.entity.decoration.ArmorStand.class);
+        posF.set(e, net.minecraft.world.phys.Vec3.ZERO);
+        blockPosF.set(e, net.minecraft.core.BlockPos.ZERO);
+        chunkPosF.set(e, ChunkPos.ZERO);
+        levelCbF.set(e, net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
+        e.pillowPosRef = net.minecraft.world.phys.Vec3.ZERO;
+        e.setPosRaw(12.5D, 64.0D, -33.25D);
+        check(e.pillowPosRef == e.position() && e.pillowPosX == 12.5D && e.pillowPosZ == -33.25D,
+                "setPosRaw must keep pillowPosRef/X/Z in sync");
+        net.minecraft.world.phys.Vec3 spoofed = new net.minecraft.world.phys.Vec3(99.0D, 64.0D, 88.0D);
+        posF.set(e, spoofed);
+        check(e.pillowPosRef != e.position(), "reflective Entity.position overwrite must invalidate pillowPosRef identity guard");
+
+        net.minecraft.server.level.ChunkMap fakeCm = (net.minecraft.server.level.ChunkMap) UNSAFE.allocateInstance(net.minecraft.server.level.ChunkMap.class);
+        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> buckets = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "trackedEntitiesByChunk", buckets);
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "largeRangeEntities", new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>());
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "lastBroadcastRangeScale", 100);
+        Class<?> teCls = Class.forName("net.minecraft.server.level.ChunkMap$TrackedEntity");
+        Object t0 = UNSAFE.allocateInstance(teCls);
+        Object t1 = UNSAFE.allocateInstance(teCls);
+        Object t2 = UNSAFE.allocateInstance(teCls);
+        for (Object t : new Object[]{t0, t1, t2}) {
+            net.minecraft.world.entity.Entity teEnt = (net.minecraft.world.entity.Entity) UNSAFE.allocateInstance(net.minecraft.world.entity.decoration.ArmorStand.class);
+            chunkPosF.set(teEnt, new ChunkPos(2, 3));
+            setField(teEnt, net.minecraft.world.entity.Entity.class, "passengers", com.google.common.collect.ImmutableList.of());
+            setField(teEnt, net.minecraft.world.entity.Entity.class, "pillowPushableFlags", net.minecraft.world.entity.Entity.PILLOW_STANDARD_PASSENGERS);
+            setField(t, teCls, "entity", teEnt);
+            setField(t, teCls, "range", 48);
+            setField(t, teCls, "cachedRangeScale", 100);
+            setField(t, teCls, "cachedScaledRange", 48);
+            setField(t, teCls, "indexedBucketSlot", -1);
+        }
+        Method indexNowM = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod("indexTrackedEntityNow", teCls, long.class, boolean.class);
+        indexNowM.setAccessible(true);
+        Method unindexM = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod("unindexTrackedEntity", teCls);
+        unindexM.setAccessible(true);
+        Method reindexM = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod("reindexTrackedEntity", teCls, long.class, boolean.class);
+        reindexM.setAccessible(true);
+        Method flushDefM = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod("flushDeferredSpatialOps");
+        flushDefM.setAccessible(true);
+        Field slotF = teCls.getDeclaredField("indexedBucketSlot");
+        slotF.setAccessible(true);
+        Field bucketF = teCls.getDeclaredField("indexedBucket");
+        bucketF.setAccessible(true);
+        Field keyF = teCls.getDeclaredField("indexedChunkKey");
+        keyF.setAccessible(true);
+
+        long ck23 = ChunkPos.pack(2, 3);
+        indexNowM.invoke(fakeCm, t0, ck23, false);
+        indexNowM.invoke(fakeCm, t1, ck23, false);
+        indexNowM.invoke(fakeCm, t2, ck23, false);
+        check(slotF.getInt(t0) == 0 && slotF.getInt(t1) == 1 && slotF.getInt(t2) == 2 && bucketF.get(t0) != null,
+                "indexTrackedEntityNow must populate indexedBucket and sequential slots");
+        // O(1) swap-remove t0: t2 should move into slot 0 and t0 should clear bucket/slot
+        unindexM.invoke(fakeCm, t0);
+        check(bucketF.get(t0) == null && slotF.getInt(t0) == -1 && slotF.getInt(t2) == 0 && slotF.getInt(t1) == 1,
+                "unindexTrackedEntity O(1) swap-remove must update moved tracker's slot");
+        // Deferred reindex while spatialScanDepth > 0
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "spatialScanDepth", 1);
+        Field teEntF = teCls.getDeclaredField("entity");
+        teEntF.setAccessible(true);
+        chunkPosF.set(teEntF.get(t1), new ChunkPos(4, 5));
+        reindexM.invoke(fakeCm, t1, ChunkPos.pack(4, 5), false);
+        check(keyF.getLong(t1) == ck23, "reindexTrackedEntity must defer mutation while spatialScanDepth > 0");
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "spatialScanDepth", 0);
+        flushDefM.invoke(fakeCm);
+        check(keyF.getLong(t1) == ChunkPos.pack(4, 5) && slotF.getInt(t1) == 0 && buckets.size() == 2,
+                "flushDeferredSpatialOps must apply deferred reindex and keep slots consistent");
+        // Vertical-only movement in ChunkMap.tick() (oldSx==newSx && oldSz==newSz && oldSy!=newSy):
+        // must skip reindexTrackedEntity (leaving trackedEntitiesByChunk untouched) while still updating lastSectionPos!
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "entityMap",
+                new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>());
+        @SuppressWarnings("unchecked")
+        it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Object> cmEntityMap =
+                (it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Object>) getField(fakeCm, net.minecraft.server.level.ChunkMap.class, "entityMap");
+        net.minecraft.world.entity.Entity vertEnt = (net.minecraft.world.entity.Entity) teEntF.get(t1);
+        setField(vertEnt, net.minecraft.world.entity.Entity.class, "id", 555);
+        setField(vertEnt, net.minecraft.world.entity.Entity.class, "passengers", com.google.common.collect.ImmutableList.of());
+        setField(vertEnt, net.minecraft.world.entity.Entity.class, "entityData",
+                UNSAFE.allocateInstance(net.minecraft.network.syncher.SynchedEntityData.class));
+        setField(vertEnt, net.minecraft.world.entity.Entity.class, "blockPosition", new net.minecraft.core.BlockPos(68, 32, 84)); // chunk (4,5), secY=2
+        setField(vertEnt, net.minecraft.world.entity.Entity.class, "position", new net.minecraft.world.phys.Vec3(68.0D, 32.0D, 84.0D));
+        vertEnt.pillowPosRef = vertEnt.position();
+        vertEnt.pillowPosX = 68.0D;
+        vertEnt.pillowPosZ = 84.0D;
+        setField(t1, teCls, "range", 64);
+        setField(t1, teCls, "cachedScaledRange", 64);
+        setField(t1, teCls, "lastSectionPos", net.minecraft.core.SectionPos.of(4, 1, 5)); // prev secY=1 (same chunk 4,5!)
+        setField(t1, teCls, "lastSectionPosRef", getField(t1, teCls, "lastSectionPos"));
+        setField(t1, teCls, "lastSx", 4);
+        setField(t1, teCls, "lastSy", 1);
+        setField(t1, teCls, "lastSz", 5);
+        setField(t1, teCls, "lastChunkKey", ChunkPos.pack(4, 5));
+        setField(t1, teCls, "seenBy", new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>());
+        net.minecraft.server.level.ServerEntity dummySe =
+                (net.minecraft.server.level.ServerEntity) UNSAFE.allocateInstance(net.minecraft.server.level.ServerEntity.class);
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "entity", vertEnt);
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "updateInterval", net.minecraft.world.entity.UpdateInterval.NEVER);
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "interpolationTracker", net.minecraft.world.entity.InterpolationTracker.NO_OP);
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "positionCodec", new net.minecraft.network.protocol.game.VecDeltaCodec());
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "tickCount", 1);
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "lastPassengers", java.util.Collections.emptyList());
+        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "trackedPlayers", getField(t1, teCls, "seenBy"));
+        setField(t1, teCls, "serverEntity", dummySe);
+        setField(t1, teCls, "this$0", fakeCm);
+        cmEntityMap.put(555, t1);
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "level", fakeSl);
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "playerMap", new net.minecraft.server.level.PlayerMap());
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "trackedPlayersByChunk", new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>());
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "serverViewDistance", 10);
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "movedPlayerScratch", new it.unimi.dsi.fastutil.objects.ObjectArrayList<>());
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "playerTrackedEntities", new java.util.IdentityHashMap<>());
+        // Set spatialScanDepth=1 and reset deferredSpatialOps=null to prove ChunkMap.tick() vertical-only move does NOT call reindexTrackedEntity (which would defer!)
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "deferredSpatialOps", null);
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "spatialScanDepth", 1);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "players", new ArrayList<>());
+        net.minecraft.server.MinecraftServer mockMcServer =
+                (net.minecraft.server.MinecraftServer) UNSAFE.allocateInstance(StubMcServerImpl.class);
+        setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "server", mockMcServer);
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "lastBroadcastRangeScale", mockMcServer.getScaledTrackingDistance(100));
+        setField(t1, teCls, "cachedRangeScale", mockMcServer.getScaledTrackingDistance(100));
+        Object prevBucket = bucketF.get(t1);
+        Method cmTickM = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod("tick");
+        cmTickM.setAccessible(true);
+        cmTickM.invoke(fakeCm);
+        check(bucketF.get(t1) == prevBucket && slotF.getInt(t1) == 0
+                        && getField(fakeCm, net.minecraft.server.level.ChunkMap.class, "deferredSpatialOps") == null
+                        && ((net.minecraft.core.SectionPos) getField(t1, teCls, "lastSectionPos")).y() == 2,
+                "ChunkMap.tick() vertical-only movement must skip reindexTrackedEntity and update lastSectionPos");
+        setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "spatialScanDepth", 0);
+
+        // Exercise ChunkMap.updateCurrentlyTrackedForMovedPlayer reflective Entity.position fallback:
+        // Entity has inline pillowPosX/Z=(68,84) (in range of player at 68,84), then reflection overwrites Entity.position to (500,32,500) (out of range).
+        // updateCurrentlyTrackedForMovedPlayer MUST read the spoofed Vec3 via fallback and remove the player from seenBy!
+        Class<?> trackedListCls = Class.forName("net.minecraft.server.level.ChunkMap$TrackedList");
+        Constructor<?> tlCtor = trackedListCls.getDeclaredConstructor();
+        tlCtor.setAccessible(true);
+        Object curTracked = tlCtor.newInstance();
+        Method tlAdd = trackedListCls.getDeclaredMethod("add", teCls);
+        tlAdd.setAccessible(true);
+        tlAdd.invoke(curTracked, t1);
+        net.minecraft.server.level.ServerPlayer viewer = makeMinimalServerPlayer(fakeSl, 201, 68.0D, 32.0D, 84.0D);
+        net.minecraft.server.network.ServerGamePacketListenerImpl viewerConn =
+                (net.minecraft.server.network.ServerGamePacketListenerImpl) UNSAFE.allocateInstance(net.minecraft.server.network.ServerGamePacketListenerImpl.class);
+        net.minecraft.server.network.PlayerChunkSender viewerSender = new net.minecraft.server.network.PlayerChunkSender(false);
+        setField(viewerConn, net.minecraft.server.network.ServerGamePacketListenerImpl.class, "chunkSender", viewerSender);
+        setField(viewer, net.minecraft.server.level.ServerPlayer.class, "connection", viewerConn);
+        setField(viewer, net.minecraft.server.level.ServerPlayer.class, "chunkTrackingView",
+                net.minecraft.server.level.ChunkTrackingView.of(new ChunkPos(4, 5), 10));
+        org.bukkit.craftbukkit.entity.CraftPlayer viewerBukkit =
+                (org.bukkit.craftbukkit.entity.CraftPlayer) UNSAFE.allocateInstance(org.bukkit.craftbukkit.entity.CraftPlayer.class);
+        setField(viewerBukkit, org.bukkit.craftbukkit.entity.CraftPlayer.class, "invertedVisibilityEntities", new java.util.HashMap<>());
+        @SuppressWarnings("unchecked")
+        it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Object> seenBySet =
+                (it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Object>) getField(t1, teCls, "seenBy");
+        seenBySet.add(viewerConn);
+        // Spoof Entity.position out of range while leaving pillowPosX/Z in range
+        posF.set(vertEnt, new net.minecraft.world.phys.Vec3(500.0D, 32.0D, 500.0D));
+        setField(vertEnt, net.minecraft.world.entity.Entity.class, "pillowPushableFlags",
+                (byte) (net.minecraft.world.entity.Entity.PILLOW_STANDARD_POSITION | net.minecraft.world.entity.Entity.PILLOW_STANDARD_PASSENGERS));
+        Method updateCurM = net.minecraft.server.level.ChunkMap.class.getDeclaredMethod(
+                "updateCurrentlyTrackedForMovedPlayer",
+                net.minecraft.server.level.ServerPlayer.class, double.class, double.class, int.class,
+                trackedListCls, int.class, net.minecraft.server.network.PlayerChunkSender.class,
+                org.bukkit.craftbukkit.entity.CraftPlayer.class);
+        updateCurM.setAccessible(true);
+        // removePlayerFast will remove viewerConn from seenBy and then invoke serverEntity.removePairing (which may touch null connection on send),
+        // so we assert viewerConn was removed from seenBy proving the spoofed Vec3 out-of-range branch executed!
+        try {
+            updateCurM.invoke(fakeCm, viewer, 68.0D, 84.0D, 160, curTracked, 1, viewerSender, viewerBukkit);
+        } catch (java.lang.reflect.InvocationTargetException ignored) {
+        }
+        check(!seenBySet.contains(viewerConn),
+                "ChunkMap.updateCurrentlyTrackedForMovedPlayer must fall back to live Entity.position() on reflective overwrite");
+
+        // 14f. CraftBlock getWorld(), getRelative() fast-path equivalence & custom CraftBlock subclass virtual dispatch
+        org.bukkit.craftbukkit.block.CraftBlock cb = org.bukkit.craftbukkit.block.CraftBlock.at(fakeSl, new net.minecraft.core.BlockPos(10, 20, 30));
+        check(cb.getWorld() == fakeCw, "CraftBlock.getWorld() fast path must return exact CraftWorld");
+        org.bukkit.block.Block rel = cb.getRelative(1, 2, -3);
+        check(rel.getX() == 11 && rel.getY() == 22 && rel.getZ() == 27 && rel.getWorld() == fakeCw,
+                "CraftBlock.getRelative() fast path must match CraftWorld.getBlockAt");
+        AtomicInteger subGetXCalls = new AtomicInteger();
+        org.bukkit.craftbukkit.block.CraftBlock subCb = new org.bukkit.craftbukkit.block.CraftBlock(fakeSl, new net.minecraft.core.BlockPos(10, 20, 30)) {
+            @Override public int getX() { subGetXCalls.incrementAndGet(); return 99; }
+        };
+        org.bukkit.block.Block subRel = subCb.getRelative(1, 0, 0);
+        check(subGetXCalls.get() == 1 && subRel.getX() == 100,
+                "custom CraftBlock subclass must retain virtual dispatch in getRelative()");
+
+        // 14g. CollectingNeighborUpdater ticketed shapeUpdate early exit vs expired ticket / overriding block / non-exact ServerLevel
+        // Use a counting ArrayDeque for stack so we prove STONE actually bypassed addAndRun() (0 pushes) while fallback paths pushed (1 push)!
+        net.minecraft.world.level.redstone.CollectingNeighborUpdater liveUpdater =
+                new net.minecraft.world.level.redstone.CollectingNeighborUpdater(fakeSl, 16);
+        AtomicInteger shapePushCount = new AtomicInteger();
+        setField(liveUpdater, net.minecraft.world.level.redstone.CollectingNeighborUpdater.class, "stack",
+                new java.util.ArrayDeque<Object>() {
+                    @Override public void push(Object item) {
+                        shapePushCount.incrementAndGet();
+                        super.push(item);
+                    }
+                });
+        fakeSecs[1].setBlockState(3, 3, 3, stone, false);
+        // Ticketed loaded STONE -> fast zero-alloc exit (NEVER pushes onto stack / NEVER invokes addAndRun!)
+        liveUpdater.shapeUpdate(net.minecraft.core.Direction.UP, stone, new net.minecraft.core.BlockPos(3, 19, 3), new net.minecraft.core.BlockPos(3, 18, 3), 3, 512);
+        check(shapePushCount.get() == 0, "ticketed loaded STONE shapeUpdate must bypass addAndRun (pushes=" + shapePushCount.get() + ")");
+        // Expired ticket epoch -> must NOT fast-exit; falls through to addAndRun (pushes == 1) -> executeShapeUpdate -> getChunk -> NPE on null chunkMap
+        setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "chunkMap", null);
+        fakeChunk.pillowUnknownTicketEpoch = 6;
+        boolean expiredFellThrough = false;
+        try {
+            liveUpdater.shapeUpdate(net.minecraft.core.Direction.UP, stone, new net.minecraft.core.BlockPos(3, 19, 3), new net.minecraft.core.BlockPos(3, 18, 3), 3, 512);
+        } catch (NullPointerException expected) {
+            expiredFellThrough = true;
+        }
+        check(expiredFellThrough && shapePushCount.get() == 1,
+                "expired UNKNOWN ticket epoch must fall through to addAndRun in shapeUpdate: pushes=" + shapePushCount.get());
+        fakeChunk.pillowUnknownTicketEpoch = 7;
+        // Overriding block (REDSTONE_WIRE) in ticketed chunk -> must fall through to addAndRun (pushes == 2)
+        boolean wireFellThrough = false;
+        try {
+            liveUpdater.shapeUpdate(net.minecraft.core.Direction.UP, stone, new net.minecraft.core.BlockPos(5, 21, 5), new net.minecraft.core.BlockPos(5, 20, 5), 3, 512);
+        } catch (RuntimeException expected) {
+            wireFellThrough = true;
+        }
+        check(wireFellThrough && shapePushCount.get() == 2,
+                "REDSTONE_WIRE shapeUpdate must fall through to addAndRun: pushes=" + shapePushCount.get());
+        // Non-exact ServerLevel falls through to addAndRun (pushes == 1)
+        net.minecraft.world.level.redstone.CollectingNeighborUpdater stubUpdater =
+                new net.minecraft.world.level.redstone.CollectingNeighborUpdater(stubLvl, 16);
+        AtomicInteger stubPushCount = new AtomicInteger();
+        setField(stubUpdater, net.minecraft.world.level.redstone.CollectingNeighborUpdater.class, "stack",
+                new java.util.ArrayDeque<Object>() {
+                    @Override public void push(Object item) {
+                        stubPushCount.incrementAndGet();
+                        super.push(item);
+                    }
+                });
+        boolean shapeReachedFallback = false;
+        try {
+            stubUpdater.shapeUpdate(net.minecraft.core.Direction.UP, stone, net.minecraft.core.BlockPos.ZERO, net.minecraft.core.BlockPos.ZERO, 3, 512);
+        } catch (UnsupportedOperationException expected) {
+            shapeReachedFallback = "reached-fallback".equals(expected.getMessage());
+        }
+        check(shapeReachedFallback && stubPushCount.get() == 1,
+                "CollectingNeighborUpdater.shapeUpdate must fall through to addAndRun on non-exact ServerLevel: pushes=" + stubPushCount.get());
+
+        // 14h. SimplePluginManager stock parity: throwing isCancelled() order, isPrimaryThread call-order,
+        //      DirectEventExecutor error wrapping, AuthorNagException, and reentrant executor/useTimings change inside isCancelled()
+        java.util.logging.Logger testLogger = java.util.logging.Logger.getAnonymousLogger();
+        testLogger.setUseParentHandlers(false);
+        List<java.util.logging.LogRecord> records = new ArrayList<>();
+        testLogger.addHandler(new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        });
+        AtomicBoolean primaryFlag = new AtomicBoolean(true);
+        AtomicInteger isPrimaryCalls = new AtomicInteger();
+        org.bukkit.Server mockServer = (org.bukkit.Server) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.Server.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.Server.class},
+                (proxy, m, a) -> switch (m.getName()) {
+                    case "isPrimaryThread" -> { isPrimaryCalls.incrementAndGet(); yield primaryFlag.get(); }
+                    case "getLogger" -> testLogger;
+                    default -> null;
+                });
+        org.bukkit.plugin.SimplePluginManager spm = new org.bukkit.plugin.SimplePluginManager(mockServer, new org.bukkit.command.SimpleCommandMap(mockServer));
+        org.bukkit.plugin.PluginDescriptionFile pdf = new org.bukkit.plugin.PluginDescriptionFile("WaveVTest", "1.0", "dev.test.Main");
+        AtomicBoolean naggable = new AtomicBoolean(true);
+        org.bukkit.plugin.Plugin mockPlugin = (org.bukkit.plugin.Plugin) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.plugin.Plugin.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.plugin.Plugin.class},
+                (proxy, m, a) -> switch (m.getName()) {
+                    case "isEnabled" -> true;
+                    case "isNaggable" -> naggable.get();
+                    case "setNaggable" -> { naggable.set((Boolean) a[0]); yield null; }
+                    case "getDescription" -> pdf;
+                    case "equals" -> proxy == a[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    default -> null;
+                });
+        final org.bukkit.event.HandlerList waveVHandlers = new org.bukkit.event.HandlerList();
+        AtomicInteger listenerRan = new AtomicInteger();
+        class WaveVTestEvent extends Event implements org.bukkit.event.Cancellable {
+            private final Runnable onIsCancelled;
+            private boolean cancelled;
+            WaveVTestEvent(boolean async, Runnable onIsCancelled) { super(async); this.onIsCancelled = onIsCancelled; }
+            @Override public org.bukkit.event.HandlerList getHandlers() { return waveVHandlers; }
+            @Override public boolean isCancelled() {
+                if (onIsCancelled != null) onIsCancelled.run();
+                return cancelled;
+            }
+            @Override public void setCancelled(boolean cancel) { this.cancelled = cancel; }
+        }
+        waveVHandlers.register(new RegisteredListener(new Listener() {}, (l, ev) -> listenerRan.incrementAndGet(), EventPriority.NORMAL, mockPlugin, true));
+        waveVHandlers.register(new RegisteredListener(new Listener() {}, (l, ev) -> listenerRan.incrementAndGet(), EventPriority.HIGH, mockPlugin, false));
+        // Stock Spigot order: isCancelled() runs BEFORE isIgnoringCancelled() -> both throw (0 executions, 2 logged errors)
+        spm.callEvent(new WaveVTestEvent(false, () -> { throw new RuntimeException("cancel-boom"); }));
+        check(listenerRan.get() == 0 && records.size() == 2,
+                "stock Spigot evaluates isCancelled() before ignoreCancelled -> expected 0 ran & 2 logs, got ran=" + listenerRan.get() + " logs=" + records.size());
+        // Sync event off primary thread must throw IllegalStateException
+        primaryFlag.set(false);
+        boolean syncOffThreadThrew = false;
+        try {
+            spm.callEvent(new WaveVTestEvent(false, null));
+        } catch (IllegalStateException expected) {
+            syncOffThreadThrew = true;
+        }
+        check(syncOffThreadThrew, "sync event off primary thread must throw IllegalStateException");
+        // Async event off primary thread succeeds
+        listenerRan.set(0);
+        spm.callEvent(new WaveVTestEvent(true, null));
+        check(listenerRan.get() == 2, "async event off primary thread must invoke both listeners");
+        // Async event while holding lock on SimplePluginManager must throw BEFORE calling server.isPrimaryThread()
+        isPrimaryCalls.set(0);
+        boolean asyncLockedThrew = false;
+        synchronized (spm) {
+            try {
+                spm.callEvent(new WaveVTestEvent(true, null));
+            } catch (IllegalStateException expected) {
+                asyncLockedThrew = true;
+            }
+        }
+        check(asyncLockedThrew && isPrimaryCalls.get() == 0,
+                "async event inside synchronized(spm) must throw before server.isPrimaryThread(): calls=" + isPrimaryCalls.get());
+        // Null event must NPE on event.isAsynchronous() BEFORE calling server.isPrimaryThread()
+        isPrimaryCalls.set(0);
+        boolean nullNpe = false;
+        try {
+            spm.callEvent(null);
+        } catch (NullPointerException expected) {
+            nullNpe = true;
+        }
+        check(nullNpe && isPrimaryCalls.get() == 0,
+                "callEvent(null) must NPE before server.isPrimaryThread(): calls=" + isPrimaryCalls.get());
+
+        // AuthorNagException handling
+        primaryFlag.set(true);
+        waveVHandlers.unregister(mockPlugin);
+        records.clear();
+        waveVHandlers.register(new RegisteredListener(new Listener() {}, (l, ev) -> {
+            throw new org.bukkit.plugin.AuthorNagException("test-nag");
+        }, EventPriority.NORMAL, mockPlugin, false));
+        spm.callEvent(new WaveVTestEvent(false, null));
+        check(!naggable.get() && records.size() == 1 && records.get(0).getMessage().contains("Nag author(s)"),
+                "AuthorNagException must disable naggable and log nag");
+
+        // DirectEventExecutor error wrapping + reentrant executor replacement inside isCancelled()
+        waveVHandlers.unregister(mockPlugin);
+        records.clear();
+        Class<?> directCls = Class.forName("org.bukkit.plugin.java.JavaPluginLoader$DirectEventExecutor");
+        Constructor<?> directCtor = directCls.getDeclaredConstructor(
+                Class.class, Class.class, Listener.class, org.spigotmc.CustomTimingsHandler.class,
+                java.util.function.BiConsumer.class, org.bukkit.Server.class);
+        directCtor.setAccessible(true);
+        Listener directLst = new Listener() {};
+        org.bukkit.Server directMockServer = (org.bukkit.Server) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.Server.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.Server.class},
+                (proxy, m, a) -> switch (m.getName()) {
+                    case "getPluginManager" -> spm;
+                    case "isPrimaryThread" -> true;
+                    case "getLogger" -> testLogger;
+                    default -> null;
+                });
+        AtomicInteger oldDirectCalls = new AtomicInteger();
+        AtomicInteger swappedExecCalls = new AtomicInteger();
+        AtomicInteger timingStartCalls = new AtomicInteger();
+        AtomicInteger timingStopCalls = new AtomicInteger();
+        org.spigotmc.CustomTimingsHandler directTimings = new org.spigotmc.CustomTimingsHandler("wavev-direct") {
+            @Override public void startTiming() { timingStartCalls.incrementAndGet(); }
+            @Override public void stopTiming() { timingStopCalls.incrementAndGet(); }
+        };
+        EventExecutor throwingDirectExec = (EventExecutor) directCtor.newInstance(
+                WaveVTestEvent.class, directLst.getClass(), directLst,
+                directTimings,
+                (java.util.function.BiConsumer<Object, Object>) (l, ev) -> {
+                    oldDirectCalls.incrementAndGet();
+                    throw new IllegalArgumentException("direct-boom");
+                }, directMockServer);
+        RegisteredListener directReg = new RegisteredListener(directLst, throwingDirectExec, EventPriority.NORMAL, mockPlugin, false);
+        waveVHandlers.register(directReg);
+        spm.callEvent(new WaveVTestEvent(false, null));
+        check(oldDirectCalls.get() == 1 && timingStartCalls.get() == 0 && timingStopCalls.get() == 0
+                        && records.size() == 1
+                        && records.get(0).getThrown() instanceof org.bukkit.event.EventException
+                        && records.get(0).getThrown().getCause() instanceof IllegalArgumentException,
+                "direct invoker exception must bypass timings when disabled and be wrapped in EventException once");
+
+        // Reentrant Case A: ONLY toggle useTimings(true) inside isCancelled() (executor unchanged!) ->
+        // must re-check useTimings after isCancelled() and route through DirectEventExecutor.execute() timings!
+        oldDirectCalls.set(0);
+        records.clear();
+        spm.callEvent(new WaveVTestEvent(false, () -> spm.useTimings(true)));
+        spm.useTimings(false);
+        check(oldDirectCalls.get() == 1 && timingStartCalls.get() == 1 && timingStopCalls.get() == 1,
+                "reentrant useTimings(true) inside isCancelled() must route through DirectEventExecutor timings: start="
+                        + timingStartCalls.get() + " stop=" + timingStopCalls.get());
+
+        // Reentrant Case B: ONLY replace registration.executor inside isCancelled() (useTimings stays false!) ->
+        // must re-check pillowExecutorMatchesDirect() after isCancelled() and run the NEW executor, NOT oldDirectCalls!
+        Field execField = RegisteredListener.class.getDeclaredField("executor");
+        execField.setAccessible(true);
+        oldDirectCalls.set(0);
+        records.clear();
+        spm.callEvent(new WaveVTestEvent(false, () -> {
+            try {
+                execField.set(directReg, (EventExecutor) (l, ev) -> swappedExecCalls.incrementAndGet());
+            } catch (IllegalAccessException ex) {
+                throw new RuntimeException(ex);
+            }
+        }));
+        check(oldDirectCalls.get() == 0 && swappedExecCalls.get() == 1 && records.isEmpty(),
+                "reentrant executor swap inside isCancelled() must dispatch to replacement executor: old="
+                        + oldDirectCalls.get() + " swapped=" + swappedExecCalls.get());
+    }
+
+    private static Object getField(Object target, Class<?> cls, String name) throws Exception {
+        Field f = cls.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(target);
+    }
+
+    private static void setField(Object target, Class<?> cls, String name, Object value) throws Exception {
+        Field f = cls.getDeclaredField(name);
+        long off = UNSAFE.objectFieldOffset(f);
+        Class<?> t = f.getType();
+        if (t == int.class) UNSAFE.putInt(target, off, (Integer) value);
+        else if (t == long.class) UNSAFE.putLong(target, off, (Long) value);
+        else if (t == boolean.class) UNSAFE.putBoolean(target, off, (Boolean) value);
+        else if (t == double.class) UNSAFE.putDouble(target, off, (Double) value);
+        else if (t == float.class) UNSAFE.putFloat(target, off, (Float) value);
+        else if (t == byte.class) UNSAFE.putByte(target, off, (Byte) value);
+        else if (t == short.class) UNSAFE.putShort(target, off, (Short) value);
+        else UNSAFE.putObject(target, off, value);
+    }
+
+    private static net.minecraft.server.level.ServerPlayer makeMinimalServerPlayer(
+            net.minecraft.server.level.ServerLevel level, int id, double x, double y, double z) throws Exception {
+        net.minecraft.server.level.ServerPlayer sp =
+                (net.minecraft.server.level.ServerPlayer) UNSAFE.allocateInstance(net.minecraft.server.level.ServerPlayer.class);
+        setField(sp, net.minecraft.world.entity.Entity.class, "id", id);
+        setField(sp, net.minecraft.world.entity.Entity.class, "level", level);
+        net.minecraft.world.phys.Vec3 v = new net.minecraft.world.phys.Vec3(x, y, z);
+        setField(sp, net.minecraft.world.entity.Entity.class, "position", v);
+        sp.pillowPosRef = v;
+        sp.pillowPosX = x;
+        sp.pillowPosZ = z;
+        setField(sp, net.minecraft.world.entity.Entity.class, "blockPosition", net.minecraft.core.BlockPos.containing(x, y, z));
+        setField(sp, net.minecraft.world.entity.Entity.class, "chunkPosition", new ChunkPos(net.minecraft.util.Mth.floor(x) >> 4, net.minecraft.util.Mth.floor(z) >> 4));
+        setField(sp, net.minecraft.world.entity.Entity.class, "levelCallback", net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
+        setField(sp, net.minecraft.world.entity.LivingEntity.class, "attributes",
+                new net.minecraft.world.entity.ai.attributes.AttributeMap(net.minecraft.world.entity.player.Player.createAttributes().build()));
+        setField(sp, net.minecraft.world.entity.player.Player.class, "abilities", new net.minecraft.world.entity.player.Abilities());
+        net.minecraft.server.level.ServerPlayerGameMode gm =
+                (net.minecraft.server.level.ServerPlayerGameMode) UNSAFE.allocateInstance(net.minecraft.server.level.ServerPlayerGameMode.class);
+        setField(gm, net.minecraft.server.level.ServerPlayerGameMode.class, "level", level);
+        setField(gm, net.minecraft.server.level.ServerPlayerGameMode.class, "player", sp);
+        setField(gm, net.minecraft.server.level.ServerPlayerGameMode.class, "gameModeForPlayer", net.minecraft.world.level.GameType.SURVIVAL);
+        setField(sp, net.minecraft.server.level.ServerPlayer.class, "gameMode", gm);
+        return sp;
+    }
+
+    private static net.minecraft.world.level.block.state.BlockState makeSyntheticBlockState(net.minecraft.world.level.block.Block blk) throws Exception {
+        setField(blk, net.minecraft.world.level.block.Block.class, "builtInRegistryHolder",
+                net.minecraft.world.level.block.Blocks.STONE.builtInRegistryHolder());
+        net.minecraft.world.level.block.state.BlockState bs = new net.minecraft.world.level.block.state.BlockState(
+                blk, new net.minecraft.world.level.block.state.properties.Property<?>[0], new Comparable<?>[0]);
+        bs.initCache();
+        return bs;
+    }
+
+    private static final class CustomSigCondBlock extends net.minecraft.world.level.block.Block {
+        AtomicInteger calls;
+        int signal;
+        private CustomSigCondBlock() { super(Properties.of()); }
+        @Override
+        protected int getSignal(net.minecraft.world.level.block.state.BlockState s, net.minecraft.world.level.BlockGetter g,
+                net.minecraft.core.BlockPos p, net.minecraft.core.Direction d) {
+            calls.incrementAndGet();
+            return signal;
+        }
+    }
+
+    private static final class MutatingSigBlock extends net.minecraft.world.level.block.Block {
+        net.minecraft.world.level.Level targetLevel;
+        int signal;
+        private MutatingSigBlock() { super(Properties.of()); }
+        @Override
+        protected int getSignal(net.minecraft.world.level.block.state.BlockState s, net.minecraft.world.level.BlockGetter g,
+                net.minecraft.core.BlockPos p, net.minecraft.core.Direction d) {
+            ++targetLevel.pillowBlockChangeCount;
+            return signal;
+        }
+    }
+
     private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
         private StubLevel() { super(null, null, null, null, null, null, false, 0L, null, false, null, null, null, null, null); }
         @Override public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos p) { throw new UnsupportedOperationException("reached-fallback"); }
+    }
+
+    private static abstract class StubMcServer extends net.minecraft.server.MinecraftServer {
+        private StubMcServer() { super(null, null, null, null, null, null, null, null, null, null, null, false, null); }
+    }
+
+    private static final class StubMcServerImpl extends StubMcServer {
+        private StubMcServerImpl() {}
+        @Override protected boolean initServer() { return false; }
+        @Override public net.minecraft.server.permissions.LevelBasedPermissionSet operatorUserPermissions() { return null; }
+        @Override public net.minecraft.server.permissions.PermissionSet getFunctionCompilationPermissions() { return null; }
+        @Override public boolean shouldRconBroadcast() { return false; }
+        @Override protected net.minecraft.util.debugchart.SampleLogger getTickTimeLogger() { return null; }
+        @Override public boolean isTickTimeLoggingEnabled() { return false; }
+        @Override public net.minecraft.SystemReport fillServerSystemReport(net.minecraft.SystemReport r) { return r; }
+        @Override public boolean isDedicatedServer() { return true; }
+        @Override public int getRateLimitPacketsPerSecond() { return 0; }
+        @Override public boolean useNativeTransport() { return false; }
+        @Override public boolean isPublished() { return false; }
+        @Override public boolean shouldInformAdmins() { return false; }
+        @Override public boolean isSingleplayerOwner(net.minecraft.server.players.NameAndId profile) { return false; }
+        @Override public int getMaxPlayers() { return 0; }
+        @Override public int getChatSpamThresholdSeconds() { return 0; }
+        @Override public int getCommandSpamThresholdSeconds() { return 0; }
+        @Override public org.bukkit.command.CommandSender getBukkitSender(net.minecraft.commands.CommandSourceStack wrapper) { return null; }
     }
 
     private static byte[] randomBytes(long seed, int len) {
