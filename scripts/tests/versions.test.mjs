@@ -7,25 +7,27 @@ import { join } from 'node:path';
 import { getVersionConfig, listVersions, loadRegistry } from '../versions.mjs';
 import { scaffoldVersion } from '../scaffold-version.mjs';
 
-test('versions.json registry and 26.3 version descriptor are valid and consistent', () => {
+test('versions.json registry and active version descriptors are valid and consistent', () => {
   const reg = loadRegistry();
   assert.equal(reg.schemaVersion, 1);
   assert.equal(reg.defaultVersion, '26.3');
-  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['26.3']);
+  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['26.3', '26.4']);
 
-  const cfg = getVersionConfig('26.3');
-  assert.equal(cfg.descriptor.minecraft, '26.3');
-  assert.equal(cfg.descriptor.buildToolsRev, '26.3');
-  assert.equal(cfg.descriptor.java, 25);
-  assert.equal(cfg.descriptor.bootstrapJar, 'spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar');
-  assert.equal(cfg.descriptor.stockJar, 'spigot-26.3.jar');
-  assert.ok(existsSync(cfg.commonSrcDir));
-  assert.ok(existsSync(cfg.versionSrcDir));
-  assert.ok(existsSync(cfg.spigotPatchDir));
-  assert.ok(existsSync(cfg.vanillaPatchDir));
-  assert.ok(existsSync(cfg.apiPatchDir));
-  assert.ok(existsSync(cfg.manifestPath));
-  assert.ok(existsSync(cfg.coveragePath));
+  for (const ver of ['26.3', '26.4']) {
+    const cfg = getVersionConfig(ver);
+    assert.equal(cfg.descriptor.minecraft, ver);
+    assert.equal(cfg.descriptor.buildToolsRev, ver);
+    assert.equal(cfg.descriptor.java, 25);
+    assert.equal(cfg.descriptor.bootstrapJar, `spigot-${ver}-R0.1-SNAPSHOT-bootstrap.jar`);
+    assert.equal(cfg.descriptor.stockJar, `spigot-${ver}.jar`);
+    assert.ok(existsSync(cfg.commonSrcDir));
+    assert.ok(existsSync(cfg.versionSrcDir));
+    assert.ok(existsSync(cfg.spigotPatchDir));
+    assert.ok(existsSync(cfg.vanillaPatchDir));
+    assert.ok(existsSync(cfg.apiPatchDir));
+    assert.ok(existsSync(cfg.manifestPath));
+    assert.ok(existsSync(cfg.coveragePath));
+  }
   assert.throws(() => getVersionConfig('99.99'), /Unknown PillowMC version/);
 });
 
@@ -54,21 +56,21 @@ test('common/src/main/java contains only version-independent classes with zero e
   }
 });
 
-test('scaffoldVersion creates isolated 26.4 and backport targets cleanly', () => {
+test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'pillow-multi-ver-'));
   try {
     cpSync('versions.json', join(tmp, 'versions.json'));
-    cpSync('versions/26.3/version.json', join(tmp, 'versions/26.3/version.json'));
-    cpSync('versions/26.3/coverage.json', join(tmp, 'versions/26.3/coverage.json'));
-    cpSync('versions/26.3/patches', join(tmp, 'versions/26.3/patches'), { recursive: true });
-    cpSync('versions/26.3/src', join(tmp, 'versions/26.3/src'), { recursive: true });
+    cpSync('versions/26.4/version.json', join(tmp, 'versions/26.4/version.json'));
+    cpSync('versions/26.4/coverage.json', join(tmp, 'versions/26.4/coverage.json'));
+    cpSync('versions/26.4/patches', join(tmp, 'versions/26.4/patches'), { recursive: true });
+    cpSync('versions/26.4/src', join(tmp, 'versions/26.4/src'), { recursive: true });
 
-    const forward = scaffoldVersion({ version: '26.4', from: '26.3', java: 25, protocolVersion: 778, root: tmp });
-    assert.equal(forward.descriptor.minecraft, '26.4');
+    const forward = scaffoldVersion({ version: '26.5', from: '26.4', java: 25, protocolVersion: 779, root: tmp });
+    assert.equal(forward.descriptor.minecraft, '26.5');
     assert.equal(forward.descriptor.status, 'wip');
-    assert.equal(forward.descriptor.bootstrapJar, 'spigot-26.4-R0.1-SNAPSHOT-bootstrap.jar');
-    assert.ok(existsSync(join(tmp, 'versions/26.4/patches/vanilla/manifest.txt')));
-    assert.ok(existsSync(join(tmp, 'versions/26.4/src/main/java/org/spigotmc/PillowCommand.java')));
+    assert.equal(forward.descriptor.bootstrapJar, 'spigot-26.5-R0.1-SNAPSHOT-bootstrap.jar');
+    assert.ok(existsSync(join(tmp, 'versions/26.5/patches/vanilla/manifest.txt')));
+    assert.ok(existsSync(join(tmp, 'versions/26.5/src/main/java/org/spigotmc/PillowCommand.java')));
 
     const backport = scaffoldVersion({ version: '1.21.4', java: 21, protocolVersion: 769, root: tmp });
     assert.equal(backport.descriptor.java, 21);
@@ -76,9 +78,9 @@ test('scaffoldVersion creates isolated 26.4 and backport targets cleanly', () =>
     assert.equal(readFileSync(join(tmp, 'versions/1.21.4/patches/vanilla/manifest.txt'), 'utf8'), '');
 
     const updated = loadRegistry(tmp);
-    assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.4', '26.3', '26.4']);
-    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['26.3']);
-    assert.throws(() => scaffoldVersion({ version: '26.4', root: tmp }), /already exists/);
+    assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.4', '26.3', '26.4', '26.5']);
+    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['26.3', '26.4']);
+    assert.throws(() => scaffoldVersion({ version: '26.5', root: tmp }), /already exists/);
     assert.throws(() => scaffoldVersion({ version: 'bad-ver', root: tmp }), /Invalid Minecraft version/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -88,10 +90,11 @@ test('scaffoldVersion creates isolated 26.4 and backport targets cleanly', () =>
 test('audit-report.mjs --all --check passes cleanly across all active versions', () => {
   const out = execFileSync(process.execPath, ['scripts/audit-report.mjs', '--all', '--check', '--json'], { encoding: 'utf8' });
   const parsed = JSON.parse(out);
-  assert.equal(parsed.versions.length, 1);
-  assert.equal(parsed.versions[0].version, '26.3');
-  assert.equal(parsed.versions[0].summary.unmappedFiles, 0);
-  assert.equal(parsed.versions[0].summary.byKind.common, 8);
-  assert.equal(parsed.versions[0].summary.byKind.version, 6);
-  assert.equal(parsed.versions[0].summary.errors.length, 0);
+  assert.deepEqual(parsed.versions.map(v => v.version), ['26.3', '26.4']);
+  for (const v of parsed.versions) {
+    assert.equal(v.summary.unmappedFiles, 0);
+    assert.equal(v.summary.byKind.common, 8);
+    assert.equal(v.summary.byKind.version, 6);
+    assert.equal(v.summary.errors.length, 0);
+  }
 });

@@ -1,0 +1,143 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+index 400c43c..9ce660e 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
+@@ -29,32 +29,10 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+ 
+     @Override
+     public DensitySampler compileSampler(DensityFunction.CompileContext context) {
+-        CubicSpline cubicspline = this.spline;
+-
+-        Objects.requireNonNull(this.spline);
+-        CubicSpline cubicspline1 = cubicspline;
+-        byte b0 = 0;
+-        Object object;
+-
+-        //$FF: b0->value
+-        //0->net/minecraft/util/CubicSpline$Constant
+-        //1->net/minecraft/util/CubicSpline$Multipoint
+-        switch (cubicspline1.typeSwitch<invokedynamic>(cubicspline1, b0)) {
+-            case 0:
+-                CubicSpline.Constant<SplineFunction.Coordinate> cubicspline_constant = (CubicSpline.Constant)cubicspline1;
+-
+-                object = new ConstantFunction.Sampler(cubicspline_constant.value());
+-                break;
+-            case 1:
+-                CubicSpline.Multipoint<SplineFunction.Coordinate> cubicspline_multipoint = (CubicSpline.Multipoint)cubicspline1;
+-
+-                object = new SplineFunction.Sampler(context, cubicspline_multipoint);
+-                break;
+-            default:
+-                throw new MatchException((String)null, (Throwable)null);
+-        }
+-
+-        return (DensitySampler)object;
++        return switch (this.spline) {
++            case CubicSpline.Constant<SplineFunction.Coordinate> cubicspline_constant -> new ConstantFunction.Sampler(cubicspline_constant.value());
++            case CubicSpline.Multipoint<SplineFunction.Coordinate> cubicspline_multipoint -> new SplineFunction.Sampler(context, cubicspline_multipoint);
++        };
+     }
+ 
+     @Override
+@@ -117,27 +95,76 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+ 
+         private final CubicSpline.Multipoint<SplineFunction.SamplerCoordinate> spline;
+         private final int coordinateCount;
++        private final boolean yInvariant;
++        private final DensitySampler[] coordSamplers;
+ 
+         public Sampler(DensityFunction.CompileContext context, CubicSpline.Multipoint<SplineFunction.Coordinate> spline) {
+             Map<DensityFunction, SplineFunction.SamplerCoordinate> map = new HashMap();
++            boolean[] allYInv = { true };
+ 
+             this.spline = spline.mapCoordinates((splinefunction_coordinate) -> {
+                 return (SplineFunction.SamplerCoordinate) map.computeIfAbsent(splinefunction_coordinate.function(), (densityfunction) -> {
+                     int i = map.size();
+                     DensitySampler densitysampler = densityfunction.compileSampler(context);
++                    if (!densitysampler.isYInvariant()) {
++                        allYInv[0] = false;
++                    }
+ 
+                     return new SplineFunction.SamplerCoordinate(densitysampler, i, densityfunction.range());
+                 });
+             });
+             this.coordinateCount = map.size();
++            this.yInvariant = allYInv[0];
++            DensitySampler[] arr = new DensitySampler[this.coordinateCount];
++            for (SplineFunction.SamplerCoordinate sc : map.values()) {
++                arr[sc.index()] = sc.sampler();
++            }
++            this.coordSamplers = arr;
++        }
++
++        @Override
++        public boolean isYInvariant() {
++            return this.yInvariant;
++        }
++
++        @Override
++        public boolean isYInvariant(SamplerContext context) {
++            if (this.yInvariant) {
++                return true;
++            }
++            for (DensitySampler cs : this.coordSamplers) {
++                if (!cs.isYInvariant(context)) {
++                    return false;
++                }
++            }
++            return true;
+         }
+ 
+         @Override
+         public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            final int sizeY = volume.sizeY();
++            // PillowMC: 2D splines (offset, factor, jaggedness) depend only on (X, Z) — evaluate once per column instead of sizeY times!
++            if (sizeY > 1 && this.isYInvariant(context)) {
++                final int columns = volume.sizeX() * volume.sizeZ();
++                DensityVolume vol2d = new DensityVolume(volume.sizeX(), 1, volume.sizeZ(), volume.minBlockX(), volume.minBlockY(), volume.minBlockZ(), volume.stepBlockX(), 1, volume.stepBlockZ());
++                final float[] out = outputBuffer.rawValues();
++                try (SplineFunction.BufferSplineInput splineInput = new SplineFunction.BufferSplineInput(context, vol2d, this.coordinateCount, null)) {
++                    int outOff = 0;
++                    for (int c = 0; c < columns; ++c) {
++                        splineInput.index = c;
++                        float val = CubicSpline.Multipoint.sample(this.spline, splineInput);
++                        Arrays.fill(out, outOff, outOff + sizeY, val);
++                        outOff += sizeY;
++                    }
++                }
++                return;
++            }
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
+             try (SplineFunction.BufferSplineInput splinefunction_buffersplineinput = new SplineFunction.BufferSplineInput(context, volume, this.coordinateCount, outputBuffer)) {
+-                for (int i = 0; i < outputBuffer.size(); ++i) {
++                for (int i = 0; i < len; ++i) {
+                     splinefunction_buffersplineinput.index = i;
+-                    outputBuffer.set(i, CubicSpline.Multipoint.sample(this.spline, splinefunction_buffersplineinput));
++                    out[i] = CubicSpline.Multipoint.sample(this.spline, splinefunction_buffersplineinput);
+                 }
+             }
+ 
+@@ -161,11 +188,11 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+         private final SamplerContext context;
+         private final DensityVolume volume;
+         private final @Nullable DensityBuffer[] buffers;
+-        private final DensityBuffer outputBuffer;
++        private final @Nullable DensityBuffer outputBuffer;
+         private boolean usedOutputBuffer;
+         private int index;
+ 
+-        private BufferSplineInput(SamplerContext context, DensityVolume volume, int coordinateCount, DensityBuffer outputBuffer) {
++        private BufferSplineInput(SamplerContext context, DensityVolume volume, int coordinateCount, @Nullable DensityBuffer outputBuffer) {
+             this.context = context;
+             this.volume = volume;
+             this.buffers = new DensityBuffer[coordinateCount];
+@@ -177,7 +204,7 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+             DensityBuffer densitybuffer = this.buffers[coordinateIndex];
+ 
+             if (densitybuffer == null) {
+-                if (!this.usedOutputBuffer) {
++                if (!this.usedOutputBuffer && this.outputBuffer != null) {
+                     densitybuffer = this.outputBuffer;
+                     this.usedOutputBuffer = true;
+                 } else {

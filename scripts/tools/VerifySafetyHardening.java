@@ -439,15 +439,7 @@ public final class VerifySafetyHardening {
                 (net.minecraft.world.level.biome.Biome) UNSAFE.allocateInstance(net.minecraft.world.level.biome.Biome.class),
                 net.minecraft.core.RegistrationInfo.BUILT_IN);
         biomeReg.freeze();
-        net.minecraft.world.level.chunk.PalettedContainerFactory factory = new net.minecraft.world.level.chunk.PalettedContainerFactory(
-                net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY),
-                net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
-                null,
-                net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeReg.asHolderIdMap()),
-                plains,
-                null,
-                null
-        );
+        net.minecraft.world.level.chunk.PalettedContainerFactory factory = createPalettedContainerFactory(biomeReg, plains);
 
         Object fbai = fbaiCtor.newInstance();
         for (int i = 0; i < bombs.length; i++) {
@@ -1202,8 +1194,8 @@ public final class VerifySafetyHardening {
             check(sec.maybeHasLargeCollisionShape(), "oak fence must trigger largeCollisionShape");
             sec.setBlockState(7, 8, 9, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
             check(!sec.maybeHasLargeCollisionShape(), "removing oak fence must clear largeCollisionShape");
-            sec.setBlockState(2, 3, 4, net.minecraft.world.level.block.Blocks.CACTUS.defaultBlockState());
-            check(sec.maybeHasPathHazard(), "cactus must trigger pathHazard");
+            sec.setBlockState(2, 3, 4, net.minecraft.world.level.block.Blocks.MAGMA_BLOCK.defaultBlockState());
+            check(sec.maybeHasPathHazard(), "magma block must trigger pathHazard");
             sec.setBlockState(2, 3, 4, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
             sec.setBlockState(4, 5, 6, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
             check(sec.hasOnlyAir() && !sec.maybeHasPathHazard(), "emptying section to all air must clear pathHazard");
@@ -1352,12 +1344,13 @@ public final class VerifySafetyHardening {
         var liveStarts = fakeChunk.getAllStarts();
         var liveRefs = fakeChunk.getAllReferences();
         check(liveStarts.isEmpty() && liveRefs.isEmpty(), "fresh structure views must be empty");
-        fakeChunk.setStartForStructure(null, net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START);
-        check(liveStarts.containsKey(null) && liveStarts.get(null) == net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START,
+        net.minecraft.world.level.levelgen.structure.StructureStart sentinelStart = sentinelStructureStart();
+        fakeChunk.setStartForStructure(null, sentinelStart);
+        check(liveStarts.containsKey(null) && liveStarts.get(null) == sentinelStart,
                 "previously obtained getAllStarts() view must reflect subsequent mutations");
         fakeChunk.setAllStarts(java.util.Collections.emptyMap());
         check(liveStarts.isEmpty(), "setAllStarts(empty) must clear existing live view in-place");
-        fakeChunk.setStartForStructure(null, net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START);
+        fakeChunk.setStartForStructure(null, sentinelStart);
         check(liveStarts.containsKey(null), "setAllStarts(empty) must not detach live view from future mutations");
         fakeChunk.addReferenceForStructure(null, 42L);
         check(liveRefs.containsKey(null) && liveRefs.get(null).contains(42L),
@@ -1875,7 +1868,7 @@ public final class VerifySafetyHardening {
                 net.minecraft.core.Direction.class);
         multiCtor.setAccessible(true);
         Object multiUpdate = multiCtor.newInstance(dummyUpdater, customPos, net.minecraft.world.level.block.Blocks.STONE, null, null);
-        net.minecraft.world.level.Level stubLevel = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(StubLevel.class);
+        net.minecraft.world.level.Level stubLevel = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(stubLevelClass());
         Method runNextM = multiCls.getDeclaredMethod("runNext", net.minecraft.world.level.Level.class);
         runNextM.setAccessible(true);
         try {
@@ -1963,7 +1956,7 @@ public final class VerifySafetyHardening {
         check(!rw.pillowShouldSignal(), "RedstoneWireBlock pillowSetShouldSignal(false) failed");
         rw.pillowSetShouldSignal(true);
         check(rw.pillowShouldSignal(), "RedstoneWireBlock pillowSetShouldSignal(true) failed");
-        net.minecraft.world.level.Level stubLvl = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(StubLevel.class);
+        net.minecraft.world.level.Level stubLvl = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(stubLevelClass());
         check(stubLvl.pillowCalculateWireTargetStrength(net.minecraft.core.BlockPos.ZERO, rw) == -1,
                 "non-exact ServerLevel subclass must return -1 from pillowCalculateWireTargetStrength");
 
@@ -2932,13 +2925,67 @@ public final class VerifySafetyHardening {
         }
     }
 
-    private static final class StubLevel extends net.minecraft.server.level.ServerLevel {
-        private StubLevel() { super(null, null, null, null, null, null, false, 0L, null, false, null, null, null, null, null); }
-        @Override public net.minecraft.world.level.block.state.BlockState getBlockState(net.minecraft.core.BlockPos p) { throw new UnsupportedOperationException("reached-fallback"); }
+    private static net.minecraft.world.level.chunk.PalettedContainerFactory createPalettedContainerFactory(
+            net.minecraft.core.MappedRegistry<net.minecraft.world.level.biome.Biome> biomeReg,
+            net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> defaultBiome) throws Exception {
+        var ctor = net.minecraft.world.level.chunk.PalettedContainerFactory.class.getDeclaredConstructors()[0];
+        var blockStrategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+        var biomeStrategy = net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeReg.asHolderIdMap());
+        if (ctor.getParameterCount() == 7) {
+            return (net.minecraft.world.level.chunk.PalettedContainerFactory) ctor.newInstance(
+                    blockStrategy, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), null,
+                    biomeStrategy, defaultBiome, null, null);
+        }
+        Object noiseBiomeStrategy = net.minecraft.world.level.chunk.Strategy.class
+                .getMethod("createForNoiseBiomes", net.minecraft.core.IdMap.class)
+                .invoke(null, biomeReg.asHolderIdMap());
+        return (net.minecraft.world.level.chunk.PalettedContainerFactory) ctor.newInstance(
+                blockStrategy, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), null,
+                defaultBiome, noiseBiomeStrategy, null, biomeStrategy, null, null);
     }
 
-    private static abstract class StubMcServer extends net.minecraft.server.MinecraftServer {
-        private StubMcServer() { super(null, null, null, null, null, null, null, null, null, null, null, false, null); }
+    private static net.minecraft.world.level.levelgen.structure.StructureStart sentinelStructureStart() throws Exception {
+        try {
+            return (net.minecraft.world.level.levelgen.structure.StructureStart)
+                    net.minecraft.world.level.levelgen.structure.StructureStart.class.getField("INVALID_START").get(null);
+        } catch (NoSuchFieldException e) {
+            return (net.minecraft.world.level.levelgen.structure.StructureStart)
+                    UNSAFE.allocateInstance(net.minecraft.world.level.levelgen.structure.StructureStart.class);
+        }
+    }
+
+    private static volatile Class<?> STUB_LEVEL_CLASS;
+
+    private static Class<?> stubLevelClass() throws Exception {
+        Class<?> cls = STUB_LEVEL_CLASS;
+        if (cls != null) return cls;
+        var thisDesc = java.lang.constant.ClassDesc.of("net.minecraft.network", "VerifySafetyHardening$DynStubLevel");
+        var superDesc = java.lang.constant.ClassDesc.ofDescriptor(net.minecraft.server.level.ServerLevel.class.descriptorString());
+        var posDesc = java.lang.constant.ClassDesc.ofDescriptor(net.minecraft.core.BlockPos.class.descriptorString());
+        var stateDesc = java.lang.constant.ClassDesc.ofDescriptor(net.minecraft.world.level.block.state.BlockState.class.descriptorString());
+        var uoeDesc = java.lang.constant.ClassDesc.ofDescriptor(UnsupportedOperationException.class.descriptorString());
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(thisDesc, cb -> {
+            cb.withFlags(java.lang.reflect.AccessFlag.PUBLIC, java.lang.reflect.AccessFlag.FINAL);
+            cb.withSuperclass(superDesc);
+            cb.withMethodBody("getBlockState", java.lang.constant.MethodTypeDesc.of(stateDesc, posDesc),
+                    java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                        cob.new_(uoeDesc);
+                        cob.dup();
+                        cob.ldc("reached-fallback");
+                        cob.invokespecial(uoeDesc, "<init>",
+                                java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, java.lang.constant.ConstantDescs.CD_String));
+                        cob.athrow();
+                    });
+        });
+        cls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+        STUB_LEVEL_CLASS = cls;
+        return cls;
+    }
+
+    private static abstract class StubMcServer extends net.minecraft.server.dedicated.DedicatedServer {
+        private StubMcServer() { super(null, null, null, null, null, null, null, null, null, null, null, null); }
     }
 
     private static final class StubMcServerImpl extends StubMcServer {
@@ -2960,6 +3007,7 @@ public final class VerifySafetyHardening {
         @Override public int getChatSpamThresholdSeconds() { return 0; }
         @Override public int getCommandSpamThresholdSeconds() { return 0; }
         @Override public org.bukkit.command.CommandSender getBukkitSender(net.minecraft.commands.CommandSourceStack wrapper) { return null; }
+        @Override public int getScaledTrackingDistance(int baseRange) { return baseRange; }
     }
 
     private static byte[] randomBytes(long seed, int len) {

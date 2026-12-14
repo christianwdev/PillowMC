@@ -11,9 +11,10 @@
  *   node scripts/scaffold-version.mjs <version> [--from=26.3] [--java=25] [--protocol=778] [--root=<dir>]
  *   node scripts/scaffold-version.mjs --check-apply <version> --buildtools=<dir>
  */
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { getVersionConfig, loadRegistry, repoRoot } from './versions.mjs';
 
 export function scaffoldVersion({
@@ -86,7 +87,12 @@ export function checkPatchCompatibility(versionId, buildToolsDir, root = repoRoo
   const bt = resolve(buildToolsDir);
   const spigotSrv = join(bt, 'Spigot', 'Spigot-Server');
   const spigotApi = join(bt, 'Spigot', 'Spigot-API');
-  const results = { version: versionId, spigot: { clean: [], conflict: [] }, api: { clean: [], conflict: [] } };
+  const results = {
+    version: versionId,
+    spigot: { clean: [], conflict: [] },
+    api: { clean: [], conflict: [] },
+    vanilla: { clean: [], conflict: [], missing: [] }
+  };
 
   for (const [kind, dir, repo] of [
     ['spigot', cfg.spigotPatchDir, spigotSrv],
@@ -100,6 +106,43 @@ export function checkPatchCompatibility(versionId, buildToolsDir, root = repoRoo
       } catch {
         results[kind].conflict.push(f);
       }
+    }
+  }
+
+  const workDir = join(bt, 'work');
+  const decompileName = existsSync(workDir)
+    ? readdirSync(workDir).find(n => n.startsWith('decompile-'))
+    : null;
+  if (decompileName && existsSync(cfg.vanillaPatchDir)) {
+    const decompileDir = join(workDir, decompileName);
+    const scratch = mkdtempSync(join(tmpdir(), 'pillow-vanillacheck-'));
+    try {
+      for (const f of readdirSync(cfg.vanillaPatchDir).filter(x => x.endsWith('.patch')).sort()) {
+        const patchPath = join(cfg.vanillaPatchDir, f);
+        const text = readFileSync(patchPath, 'utf8');
+        const m = text.match(/^--- a\/src\/main\/java\/(.+)$/m);
+        if (!m) {
+          results.vanilla.conflict.push(f);
+          continue;
+        }
+        const rel = m[1].trim();
+        const src = join(decompileDir, rel);
+        if (!existsSync(src)) {
+          results.vanilla.missing.push(`${f} (${rel})`);
+          continue;
+        }
+        const dst = join(scratch, 'src', 'main', 'java', rel);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(src, dst);
+        try {
+          execFileSync('git', ['apply', '--check', '--ignore-whitespace', patchPath], { cwd: scratch, stdio: 'pipe' });
+          results.vanilla.clean.push(f);
+        } catch {
+          results.vanilla.conflict.push(f);
+        }
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
   return results;
@@ -120,10 +163,13 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.
     }
     const report = checkPatchCompatibility(ver, bt);
     console.log(`Patch compatibility dry-run [${ver}]:`);
-    console.log(`  Spigot: ${report.spigot.clean.length} clean, ${report.spigot.conflict.length} need rebase`);
-    console.log(`  API:    ${report.api.clean.length} clean, ${report.api.conflict.length} need rebase`);
+    console.log(`  Spigot:  ${report.spigot.clean.length} clean, ${report.spigot.conflict.length} need rebase`);
+    console.log(`  API:     ${report.api.clean.length} clean, ${report.api.conflict.length} need rebase`);
+    console.log(`  Vanilla: ${report.vanilla.clean.length} clean, ${report.vanilla.conflict.length} need rebase, ${report.vanilla.missing.length} missing`);
     if (report.spigot.conflict.length) console.log('  Spigot conflicts:', report.spigot.conflict.join(', '));
     if (report.api.conflict.length) console.log('  API conflicts:', report.api.conflict.join(', '));
+    if (report.vanilla.conflict.length) console.log('  Vanilla conflicts:', report.vanilla.conflict.join(', '));
+    if (report.vanilla.missing.length) console.log('  Vanilla missing:', report.vanilla.missing.join(', '));
   } else {
     const version = args.find(a => !a.startsWith('--'));
     if (!version) {

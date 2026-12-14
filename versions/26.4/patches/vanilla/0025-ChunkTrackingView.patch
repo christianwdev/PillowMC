@@ -1,0 +1,95 @@
+diff --git a/src/main/java/net/minecraft/server/level/ChunkTrackingView.java b/src/main/java/net/minecraft/server/level/ChunkTrackingView.java
+index 93190b2..77f8a57 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkTrackingView.java
++++ b/src/main/java/net/minecraft/server/level/ChunkTrackingView.java
+@@ -29,9 +29,89 @@ public interface ChunkTrackingView {
+                     ChunkTrackingView.Positioned chunktrackingview_positioned1 = (ChunkTrackingView.Positioned) to;
+ 
+                     if (chunktrackingview_positioned.squareIntersects(chunktrackingview_positioned1)) {
++                        int fcx = chunktrackingview_positioned.center.x();
++                        int fcz = chunktrackingview_positioned.center.z();
++                        int fvd = chunktrackingview_positioned.viewDistance;
++                        int tcx = chunktrackingview_positioned1.center.x();
++                        int tcz = chunktrackingview_positioned1.center.z();
++                        int tvd = chunktrackingview_positioned1.viewDistance;
+                         int i = Math.min(chunktrackingview_positioned.minX(), chunktrackingview_positioned1.minX());
+-                        int j = Math.min(chunktrackingview_positioned.minZ(), chunktrackingview_positioned1.minZ());
+                         int k = Math.max(chunktrackingview_positioned.maxX(), chunktrackingview_positioned1.maxX());
++
++                        if (fvd > 0 && tvd > 0 && fvd <= 1024 && tvd <= 1024
++                                && Math.abs((long) fcx) < 100_000_000L && Math.abs((long) fcz) < 100_000_000L
++                                && Math.abs((long) tcx) < 100_000_000L && Math.abs((long) tcz) < 100_000_000L) {
++                            // PillowMC: O(viewDistance) exact interval difference per X column (skips interior overlap while preserving exact ascending (x,z) callback order)
++                            long fvd2m1 = (long) fvd * (long) fvd - 1L;
++                            long tvd2m1 = (long) tvd * (long) tvd - 1L;
++                            for (int x = i; x <= k; ++x) {
++                                int fdx = Math.max(0, Math.abs(x - fcx) - 2);
++                                int fMin, fMax;
++                                if (fdx >= fvd) {
++                                    fMin = 1;
++                                    fMax = 0;
++                                } else {
++                                    long rem = fvd2m1 - (long) fdx * (long) fdx;
++                                    int r = (int) Math.sqrt((double) rem);
++                                    while ((long) (r + 1) * (long) (r + 1) <= rem) ++r;
++                                    while ((long) r * (long) r > rem) --r;
++                                    int span = r + 2;
++                                    fMin = fcz - span;
++                                    fMax = fcz + span;
++                                }
++
++                                int tdx = Math.max(0, Math.abs(x - tcx) - 2);
++                                int tMin, tMax;
++                                if (tdx >= tvd) {
++                                    tMin = 1;
++                                    tMax = 0;
++                                } else {
++                                    long rem = tvd2m1 - (long) tdx * (long) tdx;
++                                    int r = (int) Math.sqrt((double) rem);
++                                    while ((long) (r + 1) * (long) (r + 1) <= rem) ++r;
++                                    while ((long) r * (long) r > rem) --r;
++                                    int span = r + 2;
++                                    tMin = tcz - span;
++                                    tMax = tcz + span;
++                                }
++
++                                if (fMin > fMax) {
++                                    for (int z = tMin; z <= tMax; ++z) {
++                                        onEnter.accept(new ChunkPos(x, z));
++                                    }
++                                } else if (tMin > tMax) {
++                                    for (int z = fMin; z <= fMax; ++z) {
++                                        onLeave.accept(new ChunkPos(x, z));
++                                    }
++                                } else {
++                                    int ovMin = Math.max(fMin, tMin);
++                                    int ovMax = Math.min(fMax, tMax);
++                                    if (ovMin > ovMax) {
++                                        if (fMax < tMin) {
++                                            for (int z = fMin; z <= fMax; ++z) onLeave.accept(new ChunkPos(x, z));
++                                            for (int z = tMin; z <= tMax; ++z) onEnter.accept(new ChunkPos(x, z));
++                                        } else {
++                                            for (int z = tMin; z <= tMax; ++z) onEnter.accept(new ChunkPos(x, z));
++                                            for (int z = fMin; z <= fMax; ++z) onLeave.accept(new ChunkPos(x, z));
++                                        }
++                                    } else {
++                                        if (fMin < ovMin) {
++                                            for (int z = fMin; z < ovMin; ++z) onLeave.accept(new ChunkPos(x, z));
++                                        } else if (tMin < ovMin) {
++                                            for (int z = tMin; z < ovMin; ++z) onEnter.accept(new ChunkPos(x, z));
++                                        }
++                                        if (fMax > ovMax) {
++                                            for (int z = ovMax + 1; z <= fMax; ++z) onLeave.accept(new ChunkPos(x, z));
++                                        } else if (tMax > ovMax) {
++                                            for (int z = ovMax + 1; z <= tMax; ++z) onEnter.accept(new ChunkPos(x, z));
++                                        }
++                                    }
++                                }
++                            }
++                            return;
++                        }
++
++                        int j = Math.min(chunktrackingview_positioned.minZ(), chunktrackingview_positioned1.minZ());
+                         int l = Math.max(chunktrackingview_positioned.maxZ(), chunktrackingview_positioned1.maxZ());
+ 
+                         for (int i1 = i; i1 <= k; ++i1) {

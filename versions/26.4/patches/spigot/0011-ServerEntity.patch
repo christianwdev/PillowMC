@@ -1,0 +1,212 @@
+diff --git a/src/main/java/net/minecraft/server/level/ServerEntity.java b/src/main/java/net/minecraft/server/level/ServerEntity.java
+index 5bed6c637..577fac8a4 100644
+--- a/src/main/java/net/minecraft/server/level/ServerEntity.java
++++ b/src/main/java/net/minecraft/server/level/ServerEntity.java
+@@ -84,6 +84,7 @@ public class ServerEntity {
+     private boolean wasRiding;
+     private boolean wasOnGround;
+     private @Nullable List<SynchedEntityData.DataValue<?>> trackedDataValues;
++    private boolean trackedDataValuesDirty = true; // PillowMC: compute getNonDefaultValues() lazily in sendPairingData()
+     // CraftBukkit start
+     private final Set<ServerPlayerConnection> trackedPlayers;
+ 
+@@ -102,14 +103,19 @@ public class ServerEntity {
+         this.lastSentXRot = Mth.packDegrees(entity.getXRot());
+         this.lastSentYHeadRot = Mth.packDegrees(entity.getYHeadRot());
+         this.wasOnGround = entity.onGround();
+-        this.trackedDataValues = entity.getEntityData().getNonDefaultValues();
++        this.trackedDataValues = null;
++        this.trackedDataValuesDirty = true;
+     }
+ 
+     public void sendChanges() {
+         this.entity.updateDataBeforeSync();
++        if (this.trackedPlayers.isEmpty() && !(this.entity instanceof ServerPlayer)) {
++            this.sendChangesUntracked();
++            return;
++        }
+         List<Entity> list = this.entity.getPassengers();
+ 
+-        if (!list.equals(this.lastPassengers)) {
++        if (list != this.lastPassengers && !list.equals(this.lastPassengers)) {
+             this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundSetPassengersPacket(this.entity)); // CraftBukkit
+             this.lastPassengers = list;
+         }
+@@ -191,7 +197,8 @@ public class ServerEntity {
+                     if (this.entity instanceof AbstractArrow) {
+                         movementpacket = this.createMovePacket(positionpath, b0, b1, true, true);
+                     } else {
+-                        boolean flag1 = this.positionCodec.delta(vec3).lengthSqr() >= (double) 7.6293945E-6F;
++                        // PillowMC: avoid Vec3 allocation in positionCodec.delta(vec3).lengthSqr()
++                        boolean flag1 = vec3.distanceToSqr(this.positionCodec.getBase()) >= (double) 7.6293945E-6F;
+                         boolean flag2 = flag1 || this.tickCount % 60 == 0;
+ 
+                         movementpacket = this.createMovePacket(positionpath, b0, b1, flag2, flag);
+@@ -294,6 +301,108 @@ public class ServerEntity {
+ 
+     }
+ 
++    // PillowMC: zero-packet-allocation state sync for untracked non-player entities (preserves exact internal tracking state)
++    private void sendChangesUntracked() {
++        List<Entity> list = this.entity.getPassengers();
++        if (list != this.lastPassengers && !list.equals(this.lastPassengers)) {
++            this.lastPassengers = list;
++        }
++        if (this.entity instanceof ItemFrame itemframe) {
++            if (this.tickCount % 10 == 0) {
++                ItemStack itemstack = itemframe.getItem();
++                if (itemstack.getItem() instanceof MapItem) {
++                    MapId mapid = (MapId) itemstack.get(DataComponents.MAP_ID);
++                    MapItem.getSavedData(mapid, this.level);
++                }
++            }
++            this.clearDirtyEntityDataUntracked();
++        }
++        Vec3 vec3 = this.entity.trackingPosition();
++        this.interpolationTracker.updateTracking(vec3);
++        if (this.entity.syncPosition) {
++            this.tickCount = this.updateInterval.nextInterval(this.tickCount);
++            this.entity.syncPosition = false;
++        }
++        if (this.entity.needsSync || this.updateInterval.test(this.tickCount) || this.entity.getEntityData().isDirty()) {
++            byte b0 = Mth.packDegrees(this.entity.getYRot());
++            byte b1 = Mth.packDegrees(this.entity.getXRot());
++            boolean rotChanged = Math.abs(b0 - this.lastSentYRot) >= 1 || Math.abs(b1 - this.lastSentXRot) >= 1;
++            if (this.entity.isPassenger()) {
++                if (rotChanged) {
++                    this.lastSentYRot = b0;
++                    this.lastSentXRot = b1;
++                }
++                this.interpolationTracker.clear();
++                this.positionCodec.setBase(vec3);
++                this.clearDirtyEntityDataUntracked();
++                this.wasRiding = true;
++            } else if (this.entity instanceof AbstractMinecart minecart && minecart.getBehavior() instanceof NewMinecartBehavior newMinecartBehavior) {
++                this.clearDirtyEntityDataUntracked();
++                if (!newMinecartBehavior.lerpSteps.isEmpty()) {
++                    newMinecartBehavior.lerpSteps.clear();
++                }
++                this.lastSentYRot = b0;
++                this.lastSentXRot = b1;
++                this.positionCodec.setBase(this.entity.position());
++            } else {
++                ++this.teleportDelay;
++                this.interpolationTracker.clear();
++                boolean shouldPos;
++                if (this.entity instanceof AbstractArrow) {
++                    shouldPos = true;
++                    rotChanged = true;
++                } else {
++                    shouldPos = vec3.distanceToSqr(this.positionCodec.getBase()) >= (double) 7.6293945E-6F || this.tickCount % 60 == 0;
++                }
++                if (this.entity.needsSync || this.trackDelta || (this.entity instanceof LivingEntity living && living.isFallFlying())) {
++                    Vec3 delta = this.entity.getDeltaMovement();
++                    double d0 = delta.distanceToSqr(this.lastSentMovement);
++                    if (d0 > 1.0E-7D || d0 > 0.0D && delta.lengthSqr() == 0.0D) {
++                        this.lastSentMovement = delta;
++                    }
++                }
++                if (this.entity.getRequiresPrecisePosition() || this.teleportDelay > 400 || this.wasRiding || this.wasOnGround != this.entity.onGround()) {
++                    this.wasOnGround = this.entity.onGround();
++                    this.teleportDelay = 0;
++                    this.positionCodec.setBase(vec3);
++                    this.lastSentYRot = b0;
++                    this.lastSentXRot = b1;
++                } else {
++                    if (shouldPos) {
++                        this.positionCodec.setBase(vec3);
++                    }
++                    if (rotChanged) {
++                        this.lastSentYRot = b0;
++                        this.lastSentXRot = b1;
++                    }
++                }
++                this.clearDirtyEntityDataUntracked();
++                this.wasRiding = false;
++            }
++            byte b2 = Mth.packDegrees(this.entity.getYHeadRot());
++            if (Math.abs(b2 - this.lastSentYHeadRot) >= 1) {
++                this.lastSentYHeadRot = b2;
++            }
++            this.entity.needsSync = false;
++        }
++        ++this.tickCount;
++        if (this.entity.syncVelocity) {
++            this.entity.syncVelocity = false;
++        }
++    }
++
++    private void clearDirtyEntityDataUntracked() {
++        SynchedEntityData synchedentitydata = this.entity.getEntityData();
++        if (synchedentitydata.isDirty()) {
++            synchedentitydata.packDirty();
++            this.trackedDataValues = null;
++            this.trackedDataValuesDirty = true;
++        }
++        if (this.entity instanceof LivingEntity livingentity && livingentity.getAttributes().hasAttributesToSync()) {
++            livingentity.getAttributes().getAttributesToSync().clear();
++        }
++    }
++
+     private @Nullable MovementPacket<ClientGamePacketListener> createMovePacket(PositionPath position, byte yRotn, byte xRotn, boolean shouldSendPosition, boolean shouldSendRotation) {
+         if (!this.entity.getRequiresPrecisePosition() && this.teleportDelay <= 400 && !this.wasRiding && this.wasOnGround == this.entity.onGround()) {
+             if (shouldSendPosition) {
+@@ -330,7 +439,7 @@ public class ServerEntity {
+             Vec3 vec3 = this.entity.getDeltaMovement();
+             double d0 = vec3.distanceToSqr(this.lastSentMovement);
+             Vec3 vec31 = this.entity.trackingPosition();
+-            boolean flag1 = this.positionCodec.delta(vec31).lengthSqr() >= (double) 7.6293945E-6F;
++            boolean flag1 = vec31.distanceToSqr(this.positionCodec.getBase()) >= (double) 7.6293945E-6F;
+             boolean flag2 = flag1 || this.tickCount % 60 == 0;
+ 
+             if (flag2 || shouldSendRotation || d0 > 1.0E-7D) {
+@@ -372,6 +481,10 @@ public class ServerEntity {
+         Packet<ClientGamePacketListener> packet = this.entity.getAddEntityPacket(this);
+ 
+         broadcast.accept(packet);
++        if (this.trackedDataValuesDirty) {
++            this.trackedDataValues = this.entity.getEntityData().getNonDefaultValues();
++            this.trackedDataValuesDirty = false;
++        }
+         if (this.trackedDataValues != null) {
+             broadcast.accept(new ClientboundSetEntityDataPacket(this.entity.getId(), this.trackedDataValues));
+         }
+@@ -452,25 +565,28 @@ public class ServerEntity {
+         List<SynchedEntityData.DataValue<?>> list = synchedentitydata.packDirty();
+ 
+         if (list != null) {
+-            this.trackedDataValues = synchedentitydata.getNonDefaultValues();
++            this.trackedDataValues = null;
++            this.trackedDataValuesDirty = true;
+             this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundSetEntityDataPacket(this.entity.getId(), list));
+         }
+ 
+         Entity entity = this.entity;
+ 
+         if (entity instanceof LivingEntity livingentity) {
+-            Set<AttributeInstance> set = livingentity.getAttributes().getAttributesToSync();
++            if (livingentity.getAttributes().hasAttributesToSync()) {
++                Set<AttributeInstance> set = livingentity.getAttributes().getAttributesToSync();
+ 
+-            if (!set.isEmpty()) {
+-                // CraftBukkit start - Send scaled max health
+-                if (this.entity instanceof ServerPlayer) {
+-                    ((ServerPlayer) this.entity).getBukkitEntity().injectScaledMaxHealth(set, false);
++                if (!set.isEmpty()) {
++                    // CraftBukkit start - Send scaled max health
++                    if (this.entity instanceof ServerPlayer) {
++                        ((ServerPlayer) this.entity).getBukkitEntity().injectScaledMaxHealth(set, false);
++                    }
++                    // CraftBukkit end
++                    this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundUpdateAttributesPacket(this.entity.getId(), set));
+                 }
+-                // CraftBukkit end
+-                this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundUpdateAttributesPacket(this.entity.getId(), set));
+-            }
+ 
+-            set.clear();
++                set.clear();
++            }
+         }
+ 
+     }

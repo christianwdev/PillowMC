@@ -806,8 +806,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
 
         // 7. PoiManager find / take / findClosest / findClosestWithType parity
         var poiMgr = level.getPoiManager();
-        var poiType = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.POINT_OF_INTEREST_TYPE)
-                .getOrThrow(net.minecraft.world.entity.ai.village.poi.PoiTypes.ARMORER);
+        var poiType = resolvePoiType(level.registryAccess(), net.minecraft.world.entity.ai.village.poi.PoiTypes.ARMORER);
         BlockPos pA = new BlockPos(-10, 72, -10);
         BlockPos pB = new BlockPos(-6, 72, -10);
         BlockPos pC = new BlockPos(-26, 72, -10);
@@ -957,7 +956,10 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         }
         var nonInternedLogs = new net.minecraft.tags.TagKey<>(net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.withDefaultNamespace("logs"));
         check(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().is(net.minecraft.tags.BlockTags.LOGS), "bound datapack OAK_LOG is LOGS");
-        check(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().is(nonInternedLogs), "bound datapack non-interned TagKey");
+        boolean expectNonInterned = net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version() < 5100;
+        boolean gotNonInterned = net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().is(nonInternedLogs);
+        check(gotNonInterned == expectNonInterned, "bound datapack non-interned TagKey");
+        record(gotNonInterned ? 1 : 0);
         check(!net.minecraft.world.level.block.Blocks.STONE.builtInRegistryHolder().is(net.minecraft.tags.BlockTags.LOGS), "bound datapack STONE !LOGS");
         record(net.minecraft.world.level.block.Blocks.OAK_LOG.builtInRegistryHolder().tags().count() > 0 ? 1 : 0);
 
@@ -1073,8 +1075,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
 
         var nmsTemplate = ((org.bukkit.craftbukkit.structure.CraftStructure) bukkitStruct).getHandle();
         var savedTag = nmsTemplate.save(new net.minecraft.nbt.CompoundTag());
-        var reloaded = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate();
-        reloaded.load(level.holderLookup(net.minecraft.core.registries.Registries.BLOCK), savedTag);
+        var reloaded = loadStructureTemplate(level.holderLookup(net.minecraft.core.registries.Registries.BLOCK), savedTag);
         check(reloaded.palettes.size() == 1 && reloaded.palettes.get(0).blocks().size() == 48, "reloaded palette size");
         check(reloaded.palettes.get(0).blocks(net.minecraft.world.level.block.Blocks.CHEST).size() == 1, "palette block filter chest");
         check(reloaded.palettes.get(0).blocks(net.minecraft.world.level.block.Blocks.DIAMOND_BLOCK).isEmpty(), "palette block filter absent");
@@ -1111,8 +1112,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         var negSize = new net.minecraft.nbt.ListTag();
         negSize.add(net.minecraft.nbt.IntTag.valueOf(1)); negSize.add(net.minecraft.nbt.IntTag.valueOf(1)); negSize.add(net.minecraft.nbt.IntTag.valueOf(1));
         negTag.put("size", negSize);
-        var negTemplate = new net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate();
-        negTemplate.load(level.holderLookup(net.minecraft.core.registries.Registries.BLOCK), negTag);
+        var negTemplate = loadStructureTemplate(level.holderLookup(net.minecraft.core.registries.Registries.BLOCK), negTag);
         var negInfo = negTemplate.palettes.get(0).blocks().get(0);
         check(negInfo.pos().equals(new BlockPos(-700, 600, -800)), "negative/large coord palette parity: " + negInfo.pos());
         check(negInfo.state().is(net.minecraft.world.level.block.Blocks.GOLD_BLOCK), "negative/large coord state parity");
@@ -1666,5 +1666,35 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         getLogger().info("GAMEPLAY_OK trace=" + Long.toHexString(trace) + " physics=" + physics +
                 " redstone=" + redstone + " air=" + air);
         Bukkit.shutdown();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static net.minecraft.core.Holder<net.minecraft.world.entity.ai.village.poi.PoiType> resolvePoiType(
+            net.minecraft.core.RegistryAccess access, Object raw) {
+        if (raw instanceof net.minecraft.core.Holder<?> h) {
+            return (net.minecraft.core.Holder<net.minecraft.world.entity.ai.village.poi.PoiType>) h;
+        }
+        return access.lookupOrThrow(net.minecraft.core.registries.Registries.POINT_OF_INTEREST_TYPE)
+                .getOrThrow((net.minecraft.resources.ResourceKey<net.minecraft.world.entity.ai.village.poi.PoiType>) raw);
+    }
+
+    private static net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate loadStructureTemplate(
+            net.minecraft.core.HolderGetter<net.minecraft.world.level.block.Block> blocks,
+            net.minecraft.nbt.CompoundTag tag) {
+        try {
+            Class<net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate> cls =
+                    net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.class;
+            java.lang.reflect.Method loadM = cls.getMethod("load", net.minecraft.core.HolderGetter.class, net.minecraft.nbt.CompoundTag.class);
+            if (java.lang.reflect.Modifier.isStatic(loadM.getModifiers())) {
+                return (net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate) loadM.invoke(null, blocks, tag);
+            }
+            var ctor = cls.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            var tpl = ctor.newInstance();
+            loadM.invoke(tpl, blocks, tag);
+            return tpl;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 }

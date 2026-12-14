@@ -461,15 +461,22 @@ public final class VerifyGameplayPhysicsAudit {
         @Override public int getTicksFrozen() { return 0; }
         @Override public void setTicksFrozen(int ticks) {}
         @Override public boolean isInWaterOrRain() { return false; }
-        @Override protected void onInsideBlock(BlockState state) {
+        protected void onInsideBlock(BlockState state) {
             // Track via custom level or state hook; see ProbeBlockLevel
+        }
+        protected void onInsideBlock(BlockState state, java.util.function.BooleanSupplier isCancelled) {
+            // 26.4+ signature
         }
         void runApply() {
             super.applyEffectsFromBlocks();
         }
     }
 
-    private static class StubServerLevel extends ServerLevel {
+    public interface StubServerLevelHost {
+        StubServerLevelState stubState();
+    }
+
+    public static final class StubServerLevelState {
         RecipeManager stubRecipeManager;
         Map<BlockPos, BlockState> blocks;
         List<ServerPlayer> stubPlayers;
@@ -483,7 +490,6 @@ public final class VerifyGameplayPhysicsAudit {
         LevelChunk fixedChunk;
         int minY, maxY;
 
-        StubServerLevel() { super(null, null, null, null, null, null, false, 0, null, false, null, null, null, null, null); }
         void initFields() {
             this.blocks = new HashMap<>();
             this.stubPlayers = new ArrayList<>();
@@ -492,57 +498,166 @@ public final class VerifyGameplayPhysicsAudit {
             this.minY = -64;
             this.maxY = 319;
         }
-        @Override public long getGameTime() { return 1L; }
-        @Override public int getMinY() { return minY; }
-        @Override public int getMaxY() { return maxY; }
-        @Override public int getHeight() { return maxY - minY + 1; }
-        @Override public boolean isOutsideBuildHeight(int y) { return y < minY || y > maxY; }
-        @Override public CraftServer getCraftServer() { return STUB_SERVER; }
-        @Override public MinecraftServer getServer() { return STUB_CONSOLE; }
-        @Override public boolean isRaining() { return false; }
-        @Override public RecipeManager recipeAccess() { return stubRecipeManager; }
-        @Override public List<ServerPlayer> players() { return stubPlayers; }
-        @Override public boolean hasChunkAt(BlockPos pos) {
+        public long getGameTime() { return 1L; }
+        public int getMinY() { return minY; }
+        public int getMaxY() { return maxY; }
+        public int getHeight() { return maxY - minY + 1; }
+        public boolean isOutsideBuildHeight(int y) { return y < minY || y > maxY; }
+        public CraftServer getCraftServer() { return STUB_SERVER; }
+        public MinecraftServer getServer() { return STUB_CONSOLE; }
+        public boolean isRaining() { return false; }
+        public RecipeManager recipeAccess() { return stubRecipeManager; }
+        public List<ServerPlayer> players() { return stubPlayers; }
+        public boolean hasChunkAt(BlockPos pos) {
             if (chunkLoadedPred != null) return chunkLoadedPred.test(pos);
             return !denyUnloadedChunk.get();
         }
-        @Override public LevelChunk getChunk(int cx, int cz) {
+        public LevelChunk getChunk(int cx, int cz) {
             if (denyUnloadedChunk.get()) {
                 throw new AssertionError("Attempted to load unloaded chunk (" + cx + "," + cz + ")!");
             }
             return fixedChunk;
         }
-        @Override public BlockEntity getBlockEntity(BlockPos pos) {
+        public BlockEntity getBlockEntity(BlockPos pos) {
             if (beLookup != null) return beLookup.apply(pos);
             return null;
         }
-        @Override public BlockState getBlockState(BlockPos pos) {
+        public BlockState getBlockState(BlockPos pos) {
             if (denyUnloadedChunk.get()) {
                 throw new AssertionError("Attempted getBlockState on unloaded chunk at " + pos);
             }
             if (onGetBlockState != null) onGetBlockState.accept(pos);
             return blocks.getOrDefault(pos.immutable(), Blocks.AIR.defaultBlockState());
         }
-        @Override public boolean addFreshEntity(Entity entity) {
+        public boolean addFreshEntity(Entity entity) {
             if (onAddEntity != null) return onAddEntity.test(entity);
             return true;
         }
-        @Override public boolean setBlock(BlockPos pos, BlockState state, int flags) {
+        public boolean setBlock(BlockPos pos, BlockState state, int flags) {
             blocks.put(pos.immutable(), state);
             lastSetBlock.set(state);
             return true;
         }
-        @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
+        public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
             return setBlock(pos, state, flags);
         }
-        @Override public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {}
-        @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) {
+        public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {}
+        public void updateNeighbourForOutputSignal(BlockPos pos, Block block) {
             if (onComparatorUpdate != null) {
                 onComparatorUpdate.run();
             }
         }
-        @Override public void blockEntityChanged(BlockPos pos) {}
+        public void blockEntityChanged(BlockPos pos) {}
         @Override public String toString() { return "StubServerLevel"; }
+    }
+
+    private static volatile Class<?> STUB_SERVER_LEVEL_CLASS;
+    private static volatile Field STUB_STATE_FIELD;
+    private static volatile Class<?> STONE_LEVEL_CLASS;
+
+    private static Class<?> stubServerLevelClass() throws Exception {
+        Class<?> cls = STUB_SERVER_LEVEL_CLASS;
+        if (cls != null) return cls;
+        var thisDesc = java.lang.constant.ClassDesc.of("VerifyGameplayPhysicsAudit$DynStubServerLevel");
+        var superDesc = java.lang.constant.ClassDesc.ofDescriptor(ServerLevel.class.descriptorString());
+        var hostDesc = java.lang.constant.ClassDesc.ofDescriptor(StubServerLevelHost.class.descriptorString());
+        var stateDesc = java.lang.constant.ClassDesc.ofDescriptor(StubServerLevelState.class.descriptorString());
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(thisDesc, cb -> {
+            cb.withFlags(java.lang.reflect.AccessFlag.PUBLIC, java.lang.reflect.AccessFlag.FINAL);
+            cb.withSuperclass(superDesc);
+            cb.withInterfaceSymbols(hostDesc);
+            cb.withField("state", stateDesc, java.lang.classfile.ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("stubState", java.lang.constant.MethodTypeDesc.of(stateDesc),
+                    java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                        cob.aload(0);
+                        cob.getfield(thisDesc, "state", stateDesc);
+                        cob.areturn();
+                    });
+            for (Method m : StubServerLevelState.class.getDeclaredMethods()) {
+                if (m.isSynthetic() || m.isBridge() || !java.lang.reflect.Modifier.isPublic(m.getModifiers())) continue;
+                var retType = m.getReturnType();
+                var paramTypes = m.getParameterTypes();
+                var paramDescs = new java.lang.constant.ClassDesc[paramTypes.length];
+                for (int i = 0; i < paramTypes.length; i++) {
+                    paramDescs[i] = java.lang.constant.ClassDesc.ofDescriptor(paramTypes[i].descriptorString());
+                }
+                var mtd = java.lang.constant.MethodTypeDesc.of(
+                        java.lang.constant.ClassDesc.ofDescriptor(retType.descriptorString()), paramDescs);
+                cb.withMethodBody(m.getName(), mtd, java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                    cob.aload(0);
+                    cob.getfield(thisDesc, "state", stateDesc);
+                    int slot = 1;
+                    for (Class<?> pt : paramTypes) {
+                        if (pt == int.class || pt == boolean.class || pt == byte.class || pt == short.class || pt == char.class) {
+                            cob.iload(slot++);
+                        } else if (pt == long.class) {
+                            cob.lload(slot);
+                            slot += 2;
+                        } else if (pt == float.class) {
+                            cob.fload(slot++);
+                        } else if (pt == double.class) {
+                            cob.dload(slot);
+                            slot += 2;
+                        } else {
+                            cob.aload(slot++);
+                        }
+                    }
+                    cob.invokevirtual(stateDesc, m.getName(), mtd);
+                    if (retType == void.class) cob.return_();
+                    else if (retType == int.class || retType == boolean.class || retType == byte.class || retType == short.class || retType == char.class) cob.ireturn();
+                    else if (retType == long.class) cob.lreturn();
+                    else if (retType == float.class) cob.freturn();
+                    else if (retType == double.class) cob.dreturn();
+                    else cob.areturn();
+                });
+            }
+        });
+        cls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+        STUB_STATE_FIELD = cls.getField("state");
+        STUB_SERVER_LEVEL_CLASS = cls;
+        return cls;
+    }
+
+    private static ServerLevel allocateRawStubLevel() throws Exception {
+        Class<?> cls = stubServerLevelClass();
+        ServerLevel lvl = (ServerLevel) UNSAFE.allocateInstance(cls);
+        STUB_STATE_FIELD.set(lvl, new StubServerLevelState());
+        return lvl;
+    }
+
+    private static StubServerLevelState stub(ServerLevel lvl) {
+        return ((StubServerLevelHost) lvl).stubState();
+    }
+
+    public static BlockState stoneLevelGetBlockState(BlockPos pos) {
+        return Blocks.STONE.defaultBlockState();
+    }
+
+    private static Class<?> stoneLevelClass() throws Exception {
+        Class<?> cls = STONE_LEVEL_CLASS;
+        if (cls != null) return cls;
+        var thisDesc = java.lang.constant.ClassDesc.of("VerifyGameplayPhysicsAudit$DynStoneLevel");
+        var superDesc = java.lang.constant.ClassDesc.ofDescriptor(ServerLevel.class.descriptorString());
+        var ownerDesc = java.lang.constant.ClassDesc.ofDescriptor(VerifyGameplayPhysicsAudit.class.descriptorString());
+        var posDesc = java.lang.constant.ClassDesc.ofDescriptor(BlockPos.class.descriptorString());
+        var stateDesc = java.lang.constant.ClassDesc.ofDescriptor(BlockState.class.descriptorString());
+        var mtd = java.lang.constant.MethodTypeDesc.of(stateDesc, posDesc);
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(thisDesc, cb -> {
+            cb.withFlags(java.lang.reflect.AccessFlag.PUBLIC, java.lang.reflect.AccessFlag.FINAL);
+            cb.withSuperclass(superDesc);
+            cb.withMethodBody("getBlockState", mtd, java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                cob.aload(1);
+                cob.invokestatic(ownerDesc, "stoneLevelGetBlockState", mtd);
+                cob.areturn();
+            });
+        });
+        cls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+        STONE_LEVEL_CLASS = cls;
+        return cls;
     }
 
     private static RecipeManager newEmptyRecipeManager() {
@@ -560,10 +675,11 @@ public final class VerifyGameplayPhysicsAudit {
         return new RecipeManager(provider);
     }
 
-    private static StubServerLevel newStubLevel() throws Exception {
-        StubServerLevel lvl = (StubServerLevel) UNSAFE.allocateInstance(StubServerLevel.class);
-        lvl.initFields();
-        lvl.stubRecipeManager = newEmptyRecipeManager();
+    private static ServerLevel newStubLevel() throws Exception {
+        ServerLevel lvl = allocateRawStubLevel();
+        StubServerLevelState st = stub(lvl);
+        st.initFields();
+        st.stubRecipeManager = newEmptyRecipeManager();
         setSpigotConfig(lvl, newSpigotConfig());
         Field randomF = Level.class.getDeclaredField("random");
         randomF.setAccessible(true);
@@ -576,11 +692,6 @@ public final class VerifyGameplayPhysicsAudit {
         capTeF.setAccessible(true);
         capTeF.set(lvl, new HashMap<>());
         return lvl;
-    }
-
-    private static final class StoneLevel extends ServerLevel {
-        StoneLevel() { super(null, null, null, null, null, null, false, 0, null, false, null, null, null, null, null); }
-        @Override public BlockState getBlockState(BlockPos pos) { return Blocks.STONE.defaultBlockState(); }
     }
 
     @SuppressWarnings("unchecked")
@@ -915,8 +1026,8 @@ public final class VerifyGameplayPhysicsAudit {
         Field heightAccF = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("levelHeightAccessor");
         heightAccF.setAccessible(true);
 
-        StubServerLevel walkLevel = newStubLevel();
-        walkLevel.fixedChunk = fakeChunk;
+        ServerLevel walkLevel = newStubLevel();
+        stub(walkLevel).fixedChunk = fakeChunk;
         heightAccF.set(fakeChunk, walkLevel);
 
         // Place unique COBWEB blocks along X=(3,64,5), Y=(5,66,5), Z=(5,68,7), and zero-size target (9,64,10)
@@ -927,13 +1038,23 @@ public final class VerifyGameplayPhysicsAudit {
         sections[secY64].setBlockState(5, 66 & 15, 5, cobweb, false);
         sections[secY64].setBlockState(5, 68 & 15, 7, cobweb, false);
         sections[secY64].setBlockState(9, 64 & 15, 10, cobweb, false);
-        walkLevel.blocks.put(new BlockPos(3, 64, 5), cobweb);
-        walkLevel.blocks.put(new BlockPos(5, 66, 5), cobweb);
-        walkLevel.blocks.put(new BlockPos(5, 68, 7), cobweb);
-        walkLevel.blocks.put(new BlockPos(9, 64, 10), cobweb);
+        stub(walkLevel).blocks.put(new BlockPos(3, 64, 5), cobweb);
+        stub(walkLevel).blocks.put(new BlockPos(5, 66, 5), cobweb);
+        stub(walkLevel).blocks.put(new BlockPos(5, 68, 7), cobweb);
+        stub(walkLevel).blocks.put(new BlockPos(9, 64, 10), cobweb);
 
         // Entity subclass that tracks every block where entityInside / onInsideBlock triggered via makeStuckInBlock!
         ProbeEntity probe = (ProbeEntity) UNSAFE.allocateInstance(ProbeEntity.class);
+        Field supPosF = Entity.class.getDeclaredField("mainSupportingBlockPos");
+        supPosF.setAccessible(true);
+        supPosF.set(probe, Optional.empty());
+        Field fluidIntF = Entity.class.getDeclaredField("fluidInteraction");
+        fluidIntF.setAccessible(true);
+        try {
+            fluidIntF.set(probe, net.minecraft.world.entity.EntityFluidInteraction.class.getDeclaredConstructor().newInstance());
+        } catch (NoSuchMethodException ignored) {
+            fluidIntF.set(probe, net.minecraft.world.entity.EntityFluidInteraction.class.getDeclaredConstructor(java.util.Set.class).newInstance(java.util.Set.of()));
+        }
         Field movThisTick = Entity.class.getDeclaredField("movementThisTick");
         movThisTick.setAccessible(true);
         movThisTick.set(probe, new java.util.ArrayDeque<>());
@@ -1038,7 +1159,7 @@ public final class VerifyGameplayPhysicsAudit {
                 "Full stack-limited container must not overfill on merge");
 
         // Prepare stub Level with SpigotWorldConfig for real ejectItems / tryTakeInItemFromSlot calls
-        StubServerLevel level = newStubLevel();
+        ServerLevel level = newStubLevel();
 
         Method tryTake = HopperBlockEntity.class.getDeclaredMethod(
                 "tryTakeInItemFromSlot",
@@ -1109,9 +1230,9 @@ public final class VerifyGameplayPhysicsAudit {
                 @Override public InventoryHolder getOwner() { return () -> new CraftInventory(this); }
             };
             // Hook getAttachedContainer via StubServerLevel: actually ejectItems calls getAttachedContainer -> getContainerAt -> getBlockEntity
-            StubServerLevel pushLevel = newStubLevel();
-            pushLevel.beLookup = pos -> pos.equals(new BlockPos(0, 64, 0)) ? dstChest : null;
-            pushLevel.blocks.put(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState());
+            ServerLevel pushLevel = newStubLevel();
+            stub(pushLevel).beLookup = pos -> pos.equals(new BlockPos(0, 64, 0)) ? dstChest : null;
+            stub(pushLevel).blocks.put(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState());
             // Put 1 item in slot 0 of dstChest and override maxStackSize=1 so isFullContainer() is false (1 < 64)
             // yet addItem() rejects ALL stone!
             dstChest.setMaxStackSize(1);
@@ -1143,14 +1264,14 @@ public final class VerifyGameplayPhysicsAudit {
         // (or 1 stone) followed by destination rejection MUST NOT duplicate or grow the replacement!
         try {
             check(InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0, "Must start with 0 listeners");
-            StubServerLevel dupeLevel = newStubLevel();
+            ServerLevel dupeLevel = newStubLevel();
             ChestBlockEntity srcChest = new ChestBlockEntity(new BlockPos(0, 65, 0), Blocks.CHEST.defaultBlockState());
             srcChest.setLevel(dupeLevel);
             // Populate chest BEFORE installing comparator hook!
             srcChest.setItem(0, new ItemStack(Items.STONE, 8));
 
             AtomicBoolean replacedDuringRemove = new AtomicBoolean(false);
-            dupeLevel.onComparatorUpdate = () -> {
+            stub(dupeLevel).onComparatorUpdate = () -> {
                 if (replacedDuringRemove.compareAndSet(false, true)) {
                     srcChest.setItem(0, new ItemStack(Items.DIAMOND, 1));
                 }
@@ -1169,10 +1290,10 @@ public final class VerifyGameplayPhysicsAudit {
                     "Rollback after comparator replacement MUST NOT duplicate diamond to count 2! got=" + srcChest.getItem(0));
 
             // Same-item count change during removeItem() (7 remaining stone replaced with 1 stone -> must stay 1, NOT 2)
-            dupeLevel.onComparatorUpdate = null;
+            stub(dupeLevel).onComparatorUpdate = null;
             srcChest.setItem(0, new ItemStack(Items.STONE, 8));
             AtomicBoolean shrunkDuringRemove = new AtomicBoolean(false);
-            dupeLevel.onComparatorUpdate = () -> {
+            stub(dupeLevel).onComparatorUpdate = () -> {
                 if (shrunkDuringRemove.compareAndSet(false, true)) {
                     srcChest.setItem(0, new ItemStack(Items.STONE, 1));
                 }
@@ -1207,15 +1328,15 @@ public final class VerifyGameplayPhysicsAudit {
             HandlerList.unregisterAll();
         }
         try {
-            StubServerLevel cancelPushLevel = newStubLevel();
+            ServerLevel cancelPushLevel = newStubLevel();
             TestHopper cancelSrcPush = new TestHopper(new BlockPos(0, 65, 0));
             cancelSrcPush.setLevel(cancelPushLevel);
             ChestBlockEntity cancelDstChest = new ChestBlockEntity(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState()) {
                 @Override public InventoryHolder getOwner() { return () -> new CraftInventory(this); }
             };
             cancelDstChest.setLevel(cancelPushLevel);
-            cancelPushLevel.beLookup = pos -> pos.equals(new BlockPos(0, 64, 0)) ? cancelDstChest : null;
-            cancelPushLevel.blocks.put(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState());
+            stub(cancelPushLevel).beLookup = pos -> pos.equals(new BlockPos(0, 64, 0)) ? cancelDstChest : null;
+            stub(cancelPushLevel).blocks.put(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState());
             registerListener(InventoryMoveItemEvent.class, e -> {
                 cancelSrcPush.setItem(0, new ItemStack(Items.DIAMOND, 1));
                 e.setCancelled(true);
@@ -1276,12 +1397,12 @@ public final class VerifyGameplayPhysicsAudit {
             HandlerList.unregisterAll();
 
             // Comparator callback during ChestBlockEntity.removeItem() (0 listeners) replacing remaining 7 stone with new ItemStack(STONE, 7)
-            StubServerLevel sameCompLevel = newStubLevel();
+            ServerLevel sameCompLevel = newStubLevel();
             ChestBlockEntity sameCompChest = new ChestBlockEntity(new BlockPos(0, 65, 0), Blocks.CHEST.defaultBlockState());
             sameCompChest.setLevel(sameCompLevel);
             sameCompChest.setItem(0, new ItemStack(Items.STONE, 8));
             AtomicReference<ItemStack> compReplacement = new AtomicReference<>();
-            sameCompLevel.onComparatorUpdate = () -> {
+            stub(sameCompLevel).onComparatorUpdate = () -> {
                 if (compReplacement.get() == null) {
                     ItemStack rep = new ItemStack(Items.STONE, 7);
                     compReplacement.set(rep);
@@ -1299,7 +1420,7 @@ public final class VerifyGameplayPhysicsAudit {
                     "Comparator replacement rollback MUST NOT grow new ItemStack(STONE, 7) to 8! got=" + sameCompChest.getItem(0));
 
             // Push failed insertion & cancelled event with listener replacing remaining 7 stone with new ItemStack(STONE, 7)
-            StubServerLevel samePushLevel = newStubLevel();
+            ServerLevel samePushLevel = newStubLevel();
             TestHopper sameSrcPush = new TestHopper(new BlockPos(0, 65, 0));
             sameSrcPush.setLevel(samePushLevel);
             ChestBlockEntity sameDstChest = new ChestBlockEntity(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState()) {
@@ -1310,8 +1431,8 @@ public final class VerifyGameplayPhysicsAudit {
             for (int s = 0; s < 27; ++s) {
                 sameDstChest.setItem(s, new ItemStack(Items.DIRT, 1));
             }
-            samePushLevel.beLookup = pos -> pos.equals(new BlockPos(0, 64, 0)) ? sameDstChest : null;
-            samePushLevel.blocks.put(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState());
+            stub(samePushLevel).beLookup = pos -> pos.equals(new BlockPos(0, 64, 0)) ? sameDstChest : null;
+            stub(samePushLevel).blocks.put(new BlockPos(0, 64, 0), Blocks.CHEST.defaultBlockState());
             Method ejectItems = HopperBlockEntity.class.getDeclaredMethod("ejectItems", Level.class, BlockPos.class, HopperBlockEntity.class);
             ejectItems.setAccessible(true);
 
@@ -1346,7 +1467,7 @@ public final class VerifyGameplayPhysicsAudit {
 
         // 6a-5: Partial cancellation/rollback MUST call source.setChanged() so comparators/observers see the restored count!
         try {
-            StubServerLevel notifyLevel = newStubLevel();
+            ServerLevel notifyLevel = newStubLevel();
             ChestBlockEntity notifyChest = new ChestBlockEntity(new BlockPos(0, 65, 0), Blocks.CHEST.defaultBlockState()) {
                 @Override public InventoryHolder getOwner() { return () -> new CraftInventory(this); }
             };
@@ -1354,7 +1475,7 @@ public final class VerifyGameplayPhysicsAudit {
             notifyChest.setItem(0, new ItemStack(Items.STONE, 8));
 
             List<Integer> observedCounts = new ArrayList<>();
-            notifyLevel.onComparatorUpdate = () -> observedCounts.add(notifyChest.getItem(0).getCount());
+            stub(notifyLevel).onComparatorUpdate = () -> observedCounts.add(notifyChest.getItem(0).getCount());
 
             // Pull partial cancellation: removeItem() notifies count 7, then restoreUnmovedItems() grows back to 8 & calls setChanged()!
             TestHopper notifyDstHopper = new TestHopper(new BlockPos(0, 64, 0));
@@ -1411,13 +1532,13 @@ public final class VerifyGameplayPhysicsAudit {
             check(InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0, "Must start with 0 listeners");
             AtomicBoolean lateListenerFired = new AtomicBoolean(false);
             AtomicBoolean lateListenerRegistered = new AtomicBoolean(false);
-            StubServerLevel compLevel = newStubLevel();
+            ServerLevel compLevel = newStubLevel();
             // Real ChestBlockEntity (exact class ChestBlockEntity.class!) populated BEFORE installing hook!
             ChestBlockEntity chest = new ChestBlockEntity(new BlockPos(0, 65, 0), Blocks.CHEST.defaultBlockState());
             chest.setLevel(compLevel);
             chest.setItem(0, new ItemStack(Items.GOLD_INGOT, 3));
             // Install comparator hook AFTER chest.setItem(...) so setChanged() during setup does NOT pre-register!
-            compLevel.onComparatorUpdate = () -> {
+            stub(compLevel).onComparatorUpdate = () -> {
                 if (lateListenerRegistered.compareAndSet(false, true)) {
                     registerListener(InventoryMoveItemEvent.class, ev -> {
                         lateListenerFired.set(true);
@@ -1469,7 +1590,7 @@ public final class VerifyGameplayPhysicsAudit {
 
         // 6d: hopperCanLoadChunks=false must NOT load unloaded chunks
         level.spigotConfig.hopperCanLoadChunks = false;
-        level.denyUnloadedChunk.set(true);
+        stub(level).denyUnloadedChunk.set(true);
         TestHopper edgeHopper = new TestHopper(new BlockPos(1000, 64, 1000));
         check(!HopperBlockEntity.suckInItems(level, edgeHopper), "suckInItems must return false without loading unloaded chunk");
         check(HopperBlockEntity.getContainerAt(level, new BlockPos(1000, 65, 1000)) == null,
@@ -1480,15 +1601,15 @@ public final class VerifyGameplayPhysicsAudit {
                 .setValue(ChestBlock.FACING, Direction.NORTH);
         // ChestBlock.getContainer(..., allowChunkLoad=false) checks hasChunkAt(neighborPos) before reading neighbor!
         // Override hasChunkAt to return true ONLY for origin pos (15,64,0), false for neighbor (16,64,0)!
-        StubServerLevel borderChestLevel = newStubLevel();
-        borderChestLevel.chunkLoadedPred = pos -> (pos.getX() >> 4) == 0 && (pos.getZ() >> 4) == 0;
-        borderChestLevel.onGetBlockState = pos -> {
+        ServerLevel borderChestLevel = newStubLevel();
+        stub(borderChestLevel).chunkLoadedPred = pos -> (pos.getX() >> 4) == 0 && (pos.getZ() >> 4) == 0;
+        stub(borderChestLevel).onGetBlockState = pos -> {
             if ((pos.getX() >> 4) != 0) {
                 throw new AssertionError("ChestBlock loaded unloaded neighbor chunk at " + pos);
             }
         };
-        borderChestLevel.blocks.put(new BlockPos(15, 64, 0), leftChest);
-        borderChestLevel.beLookup = pos -> {
+        stub(borderChestLevel).blocks.put(new BlockPos(15, 64, 0), leftChest);
+        stub(borderChestLevel).beLookup = pos -> {
             if ((pos.getX() >> 4) != 0) {
                 throw new AssertionError("ChestBlock loaded neighbor BlockEntity in unloaded chunk at " + pos);
             }
@@ -1497,7 +1618,7 @@ public final class VerifyGameplayPhysicsAudit {
         Container unloadedNeighbor = ChestBlock.getContainer((ChestBlock) Blocks.CHEST, leftChest, borderChestLevel, new BlockPos(15, 64, 0), true, false);
         check(unloadedNeighbor == null,
                 "ChestBlock.getContainer(loadNeighborChunk=false) must return null without loading neighbor chunk, got " + unloadedNeighbor);
-        level.denyUnloadedChunk.set(false);
+        stub(level).denyUnloadedChunk.set(false);
 
         // 6e: HopperBatch positive merge control + maxStackSize=1 cap + release transfer
         BarrelBlockEntity limitedBarrel = new BarrelBlockEntity(BlockPos.ZERO, Blocks.BARREL.defaultBlockState());
@@ -1666,7 +1787,7 @@ public final class VerifyGameplayPhysicsAudit {
         Field itemsField = AbstractFurnaceBlockEntity.class.getDeclaredField("items");
         itemsField.setAccessible(true);
 
-        StubServerLevel level = newStubLevel();
+        ServerLevel level = newStubLevel();
         BlockPos pos = new BlockPos(0, 64, 0);
 
         ResourceKey<Recipe<?>> ironSmeltKey = ResourceKey.create(Registries.RECIPE, Identifier.fromNamespaceAndPath("pillow", "audit_iron_smelt"));
@@ -1681,7 +1802,7 @@ public final class VerifyGameplayPhysicsAudit {
                 return new org.bukkit.inventory.FurnaceRecipe(id, new org.bukkit.inventory.ItemStack(Material.IRON_INGOT), Material.RAW_IRON, 0.7F, 200);
             }
         };
-        level.stubRecipeManager.recipes.addRecipe(new RecipeHolder<>(ironSmeltKey, ironSmeltRecipe));
+        stub(level).stubRecipeManager.recipes.addRecipe(new RecipeHolder<>(ironSmeltKey, ironSmeltRecipe));
 
         // Case A: FurnaceSmeltEvent replaces input slot 0 with unrelated DIAMOND -> MUST NOT consume diamond or emit output!
         HandlerList.unregisterAll();
@@ -1859,8 +1980,8 @@ public final class VerifyGameplayPhysicsAudit {
         }));
 
         // Warm BOTH RecipeManager.createCheck() cache AND RecipeMap type index BEFORE removal!
-        StubServerLevel stubLevel = newStubLevel();
-        stubLevel.stubRecipeManager = mgr;
+        ServerLevel stubLevel = newStubLevel();
+        stub(stubLevel).stubRecipeManager = mgr;
         RecipeManager.CachedCheck<SingleRecipeInput, SmeltingRecipe> cachedCheck = RecipeManager.createCheck(RecipeType.SMELTING);
         SingleRecipeInput ironIn = new SingleRecipeInput(new ItemStack(Items.RAW_IRON));
         SingleRecipeInput goldIn = new SingleRecipeInput(new ItemStack(Items.RAW_GOLD));
@@ -1921,7 +2042,7 @@ public final class VerifyGameplayPhysicsAudit {
         brain.useDefaultActivity();
         check(brain.isActive(Activity.IDLE), "Brain should start in IDLE");
 
-        ServerLevel stubLevel = (ServerLevel) UNSAFE.allocateInstance(StubServerLevel.class);
+        ServerLevel stubLevel = allocateRawStubLevel();
         Method startNonRunning = Brain.class.getDeclaredMethod("startEachNonRunningBehavior", ServerLevel.class, LivingEntity.class);
         startNonRunning.setAccessible(true);
         startNonRunning.invoke(brain, stubLevel, null);
@@ -2481,7 +2602,7 @@ public final class VerifyGameplayPhysicsAudit {
 
     // 14. FireBlock.checkBurnOut preserves RNG draw when burnOdds == 0
     private static void verifyFireBlockRngParity() throws Exception {
-        Level stoneLevel = (Level) UNSAFE.allocateInstance(StoneLevel.class);
+        Level stoneLevel = (Level) UNSAFE.allocateInstance(stoneLevelClass());
         AtomicInteger rngDraws = new AtomicInteger();
         RandomSource countingRng = new net.minecraft.world.level.levelgen.LegacyRandomSource(12345L) {
             @Override public int nextInt(int bound) {
@@ -2500,8 +2621,8 @@ public final class VerifyGameplayPhysicsAudit {
     // 15. ServerExplosion: post-TNTPrimeEvent block replacement & ±30M world bounds check
     private static void verifyServerExplosionAuditFixes() throws Exception {
         // Part A: ±30M bounds check in calculateExplodedPositions()
-        StubServerLevel boundsLevel = newStubLevel();
-        boundsLevel.onGetBlockState = pos -> {
+        ServerLevel boundsLevel = newStubLevel();
+        stub(boundsLevel).onGetBlockState = pos -> {
             if (pos.getX() < -30000000 || pos.getX() >= 30000000 || pos.getZ() < -30000000 || pos.getZ() >= 30000000) {
                 throw new AssertionError("ServerExplosion queried block outside ±30M bounds: " + pos);
             }
@@ -2526,19 +2647,19 @@ public final class VerifyGameplayPhysicsAudit {
         HandlerList.unregisterAll();
         try {
             AtomicBoolean primedEntitySpawned = new AtomicBoolean(false);
-            StubServerLevel tntLevel = newStubLevel();
-            tntLevel.onAddEntity = entity -> {
+            ServerLevel tntLevel = newStubLevel();
+            stub(tntLevel).onAddEntity = entity -> {
                 primedEntitySpawned.set(true);
                 return true;
             };
             BlockPos tntPos = new BlockPos(0, 64, 0);
-            tntLevel.blocks.put(tntPos, Blocks.TNT.defaultBlockState());
+            stub(tntLevel).blocks.put(tntPos, Blocks.TNT.defaultBlockState());
 
             AtomicBoolean primeEventFired = new AtomicBoolean(false);
             registerListener(TNTPrimeEvent.class, e -> {
                 primeEventFired.set(true);
                 // Replace TNT with BEDROCK/OBSIDIAN/AIR during TNTPrimeEvent (without cancelling)!
-                tntLevel.blocks.put(tntPos, Blocks.AIR.defaultBlockState());
+                stub(tntLevel).blocks.put(tntPos, Blocks.AIR.defaultBlockState());
             });
 
             ServerExplosion tntExp = new ServerExplosion(
@@ -2563,8 +2684,8 @@ public final class VerifyGameplayPhysicsAudit {
         UUID srcUid = UUID.randomUUID();
         UUID dstUid = UUID.randomUUID();
 
-        StubServerLevel srcLevel = newStubLevel();
-        StubServerLevel dstLevel = newStubLevel();
+        ServerLevel srcLevel = newStubLevel();
+        ServerLevel dstLevel = newStubLevel();
 
         // Allocate StubCraftWorld via Unsafe to avoid CraftWorld constructor side effects
         StubCraftWorld srcW = (StubCraftWorld) UNSAFE.allocateInstance(StubCraftWorld.class);
@@ -2653,7 +2774,7 @@ public final class VerifyGameplayPhysicsAudit {
     private static void verifyBrewingStandItemsReplacement() throws Exception {
         HandlerList.unregisterAll();
         try {
-            StubServerLevel brewLevel = newStubLevel();
+            ServerLevel brewLevel = newStubLevel();
             BlockPos pos = new BlockPos(0, 64, 0);
             BlockState standState = Blocks.BREWING_STAND.defaultBlockState();
             BrewingStandBlockEntity stand = new BrewingStandBlockEntity(pos, standState) {
@@ -2691,7 +2812,7 @@ public final class VerifyGameplayPhysicsAudit {
 
             BrewingStandBlockEntity.serverTick(brewLevel, pos, standState, stand);
             check(eventFired.get(), "BrewingStandFuelEvent must fire");
-            BlockState updated = brewLevel.lastSetBlock.get();
+            BlockState updated = stub(brewLevel).lastSetBlock.get();
             check(updated != null, "BrewingStand must update HAS_BOTTLE block state");
             check(updated.getValue(BrewingStandBlock.HAS_BOTTLE[0])
                     && !updated.getValue(BrewingStandBlock.HAS_BOTTLE[1])
@@ -2708,21 +2829,14 @@ public final class VerifyGameplayPhysicsAudit {
         try {
             LevelHeightAccessor height = LevelHeightAccessor.create(-64, 384);
             RegionStorageInfo info = new RegionStorageInfo("audit", Level.OVERWORLD, "poi");
-            PoiManager poi = new PoiManager(
-                    info, tmpDir, null, true,
-                    RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY),
-                    new net.minecraft.world.level.chunk.storage.ChunkIOErrorReporter() {
-                        @Override public void reportChunkLoadFailure(Throwable t, RegionStorageInfo s, ChunkPos p) {}
-                        @Override public void reportChunkSaveFailure(Throwable t, RegionStorageInfo s, ChunkPos p) {}
-                    },
-                    height);
+            PoiManager poi = createPoiManagerCompat(info, tmpDir, height);
             try {
                 Field loadedChunksF = SectionStorage.class.getDeclaredField("loadedChunks");
                 loadedChunksF.setAccessible(true);
                 LongSet loaded = (LongSet) loadedChunksF.get(poi);
 
                 // Put a matching POI right at (0, 64, 0) in chunk (0, 0)
-                Holder<net.minecraft.world.entity.ai.village.poi.PoiType> home = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(PoiTypes.HOME);
+                Holder<net.minecraft.world.entity.ai.village.poi.PoiType> home = resolvePoiTypeCompat(PoiTypes.HOME);
                 poi.add(new BlockPos(0, 64, 0), home);
 
                 // Query radius=32 (j = 32/16 + 1 = 3 -> chunks [-3..+3] x [-3..+3]).
@@ -2753,9 +2867,35 @@ public final class VerifyGameplayPhysicsAudit {
         }
     }
 
+    private static PoiManager createPoiManagerCompat(RegionStorageInfo info, Path tmpDir, LevelHeightAccessor height) throws Exception {
+        RegistryAccess regAccess = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        for (Constructor<?> ctor : PoiManager.class.getConstructors()) {
+            if (ctor.getParameterCount() == 7) {
+                var reporter = new net.minecraft.world.level.chunk.storage.ChunkIOErrorReporter() {
+                    @Override public void reportChunkLoadFailure(Throwable t, RegionStorageInfo s, ChunkPos p) {}
+                    @Override public void reportChunkSaveFailure(Throwable t, RegionStorageInfo s, ChunkPos p) {}
+                };
+                return (PoiManager) ctor.newInstance(info, tmpDir, null, true, regAccess, reporter, height);
+            }
+            if (ctor.getParameterCount() == 6) {
+                return (PoiManager) ctor.newInstance(info, tmpDir, null, true, regAccess, newStubLevel());
+            }
+        }
+        throw new AssertionError("No matching PoiManager constructor found");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Holder<net.minecraft.world.entity.ai.village.poi.PoiType> resolvePoiTypeCompat(Object raw) {
+        if (raw instanceof Holder<?> h) {
+            return (Holder<net.minecraft.world.entity.ai.village.poi.PoiType>) h;
+        }
+        return BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(
+                (ResourceKey<net.minecraft.world.entity.ai.village.poi.PoiType>) raw);
+    }
+
     // 19. TemptGoal: apply the 10x cap only for finite visibility and the unit bound for empty equipment.
     private static void verifyTemptGoalRangeCap() throws Exception {
-        StubServerLevel level = newStubLevel();
+        ServerLevel level = newStubLevel();
 
         Mob mob = (Mob) UNSAFE.allocateInstance(net.minecraft.world.entity.animal.cow.Cow.class);
         Field posF = Entity.class.getDeclaredField("position");
@@ -2837,7 +2977,7 @@ public final class VerifyGameplayPhysicsAudit {
         bukkitEntF.setAccessible(true);
         bukkitEntF.set(player, cp);
 
-        level.stubPlayers.add(player);
+        stub(level).stubPlayers.add(player);
 
         AtomicInteger predicateCalls = new AtomicInteger();
         Constructor<TemptGoal> tgCtor = TemptGoal.class.getDeclaredConstructor(

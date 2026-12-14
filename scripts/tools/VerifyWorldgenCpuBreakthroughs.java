@@ -23,7 +23,6 @@ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
-import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
 import net.minecraft.world.level.levelgen.synth.NoiseStack;
 import net.minecraft.world.level.levelgen.synth.PerlinNoise;
 import net.minecraft.world.level.levelgen.synth.SmearedPerlinNoise;
@@ -69,7 +68,16 @@ public final class VerifyWorldgenCpuBreakthroughs {
             @Override public int domainAxes() { return 7; }
             @Override public MapCodec<? extends DensityFunction> codec() { throw new UnsupportedOperationException(); }
         };
-        DensitySampler sampler = new InterpolatedFunction(innerFn, 4, 8).compileSampler(null);
+        Class<?> interpCls;
+        try {
+            interpCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction");
+        } catch (ClassNotFoundException e) {
+            return; // Replaced by UpscaleFunction in 26.4+
+        }
+        DensityFunction interpFn = (DensityFunction) interpCls
+                .getConstructor(DensityFunction.class, int.class, int.class)
+                .newInstance(innerFn, 4, 8);
+        DensitySampler sampler = interpFn.compileSampler(null);
         DensityVolume vol = new DensityVolume(16, 64, 16, 64, -32, -48, 1, 1, 1);
         DensityBuffer buf = DensityBuffer.createUnpooled(vol.size());
         SamplerContext ctx = SamplerContext.builder().build();

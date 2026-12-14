@@ -1,0 +1,134 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index a04c11310..e383481ad 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -74,9 +74,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         Aquifer.FluidStatus aquifer_fluidstatus1 = new Aquifer.FluidStatus(i, settings.defaultFluid());
+         Aquifer.FluidStatus aquifer_fluidstatus2 = new Aquifer.FluidStatus(DimensionType.MIN_Y * 2, Blocks.AIR.defaultBlockState());
+ 
+-        return (j, k, l) -> {
+-            return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? aquifer_fluidstatus2 : (k < Math.min(-54, i) ? aquifer_fluidstatus : aquifer_fluidstatus1);
+-        };
++        return new LayeredFluidPicker(Math.min(-54, i), aquifer_fluidstatus, aquifer_fluidstatus1, aquifer_fluidstatus2);
++    }
++
++    record LayeredFluidPicker(int lavaBoundary, Aquifer.FluidStatus lava, Aquifer.FluidStatus fluid,
++                              Aquifer.FluidStatus air) implements Aquifer.FluidPicker {
++        @Override
++        public Aquifer.FluidStatus computeFluid(int x, int y, int z) {
++            return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? air : (y < lavaBoundary ? lava : fluid);
++        }
+     }
+ 
+     @Override
+@@ -160,24 +166,30 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+             return new NoiseColumn(noisesettings.minY(), 0);
+         } else {
+             DensityVolume densityvolume = new DensityVolume(1, noisesettings.height(), 1, blockX, noisesettings.minY(), blockZ);
+-
+             try (NoiseChunk noisechunk = this.createNoiseChunk(randomState, densityvolume, ContextMap.EMPTY)) {
+                 return noisechunk.prepareColumn(0, 0);
+             }
+         }
+     }
+ 
++    // PillowMC: IdleScratch-pooled CarvingMask across chunks
++    private static final net.minecraft.util.IdleScratch<CarvingMask> CARVING_MASK_SCRATCH =
++            new net.minecraft.util.IdleScratch<>(() -> new CarvingMask(-63, 319));
++
+     private @Nullable CarvingMask generateCarvingMask(ChunkAccess chunk, Blender blender, RandomState randomState, @Nullable WorldGenRegion carverBiomeRegion, NoiseBiomeResolver noiseBiomeResolver, LevelHeightAccessor heightAccessor, VerticalAnchor.Context verticalAnchorContext) {
+         if (SharedConstants.DEBUG_DISABLE_CARVERS) {
+             return null;
+         } else {
+-            WorldgenRandom worldgenrandom = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
+-            int i = 8;
++            // Carvers use the legacy 48-bit sequence and never share this generator.
++            SingleThreadedRandomSource carverRandom = new SingleThreadedRandomSource(0L);
++            long[] multipliers = new long[8];
++            int prepared = 0;
+             ChunkPos chunkpos = chunk.getPos();
+             int j = chunk.isUpgrading() ? 0 : 7;
+             int k = Math.max(verticalAnchorContext.minY(), heightAccessor.getMinY()) + 1;
+             int l = Math.min(verticalAnchorContext.maxY(), heightAccessor.getMaxY()) - j;
+-            CarvingMask carvingmask = new CarvingMask(k, l);
++            CarvingMask carvingmask = CARVING_MASK_SCRATCH.get();
++            carvingmask.reset(k, l);
+ 
+             for (int i1 = -8; i1 <= 8; ++i1) {
+                 for (int j1 = -8; j1 <= 8; ++j1) {
+@@ -200,9 +212,22 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                     for (Holder<WorldCarver> holder : iterable) {
+                         WorldCarver worldcarver = holder.value();
+ 
+-                        worldgenrandom.setLargeFeatureSeed(randomState.seed() + (long) k1, chunkpos1.x(), chunkpos1.z());
+-                        if (worldcarver.isStartChunk(worldgenrandom)) {
+-                            worldcarver.carve(verticalAnchorContext, worldgenrandom, chunk.getPos(), chunkpos1, carvingmask);
++                        // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
++                        // for this carver index in all 17 x 17 source chunks.
++                        long seed = randomState.seed() + (long) k1;
++                        int index = k1 * 2;
++                        if (k1 == prepared) {
++                            if (index == multipliers.length) {
++                                multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
++                            }
++                            carverRandom.setSeed(seed);
++                            multipliers[index] = carverRandom.nextLong();
++                            multipliers[index + 1] = carverRandom.nextLong();
++                            ++prepared;
++                        }
++                        carverRandom.setSeed((long) chunkpos1.x() * multipliers[index] ^ (long) chunkpos1.z() * multipliers[index + 1] ^ seed);
++                        if (worldcarver.isStartChunk(carverRandom)) {
++                            worldcarver.carve(verticalAnchorContext, carverRandom, chunk.getPos(), chunkpos1, carvingmask);
+                         }
+ 
+                         ++k1;
+@@ -216,7 +241,11 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                 carvingmask.applyFilter(carvingmask_filter);
+             }
+ 
+-            return carvingmask.isEmpty() ? null : carvingmask;
++            if (carvingmask.isEmpty()) {
++                carvingmask.reset(k, l);
++                return null;
++            }
++            return carvingmask;
+         }
+     }
+ 
+@@ -240,23 +269,27 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         ProfilerFiller profilerfiller = Profiler.get();
+         DensityVolume densityvolume = chunkVolume(chunk, noiseSettings);
+         ContextMap contextmap = chunkSamplerFields(chunk, blender, structureManager, densityvolume);
+-
+         ChunkAccess chunkaccess1;
+ 
+         try (NoiseChunk noisechunk = this.createNoiseChunk(randomState, densityvolume, contextmap)) {
+             Climate.Sampler climate_sampler = ((NoiseGeneratorSettings) this.settings.value()).noiseRouter().createClimateSampler(noisechunk.cachingSamplers());
+             NoiseBiomeResolver noisebiomeresolver = this.biomeSource.createResolver(climate_sampler);
+ 
+-            CarvingMask carvingmask;
+-
+-            try (Zone zone = profilerfiller.zone("generateCarvingMask")) {
+-                carvingmask = this.generateCarvingMask(chunk, blender, randomState, carverBiomeRegion, noisebiomeresolver, chunk.getHeightAccessorForGeneration(), randomState.verticalAnchors());
+-            }
++            CarvingMask carvingmask = null;
++            try {
++                try (Zone zone = profilerfiller.zone("generateCarvingMask")) {
++                    carvingmask = this.generateCarvingMask(chunk, blender, randomState, carverBiomeRegion, noisebiomeresolver, chunk.getHeightAccessorForGeneration(), randomState.verticalAnchors());
++                }
+ 
+-            ChunkTerrainBuilder chunkterrainbuilder = new ChunkTerrainBuilder(randomState, noisechunk.cachingSamplers(), noisechunk.volumeWithBlocks(), (MaterialRule) (this.settings.value()).materialRule().value(), chunk, possibleBiomes);
++                ChunkTerrainBuilder chunkterrainbuilder = new ChunkTerrainBuilder(randomState, noisechunk.cachingSamplers(), noisechunk.volumeWithBlocks(), (MaterialRule) (this.settings.value()).materialRule().value(), chunk, possibleBiomes);
+ 
+-            try (Zone zone1 = profilerfiller.zone("fillChunk")) {
+-                chunkterrainbuilder.fillChunk(chunk, noisechunk, carvingmask);
++                try (Zone zone1 = profilerfiller.zone("fillChunk")) {
++                    chunkterrainbuilder.fillChunk(chunk, noisechunk, carvingmask);
++                }
++            } finally {
++                if (carvingmask != null) {
++                    carvingmask.reset(0, 0);
++                }
+             }
+ 
+             chunkaccess1 = chunk;

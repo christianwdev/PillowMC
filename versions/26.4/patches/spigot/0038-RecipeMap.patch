@@ -1,0 +1,217 @@
+diff --git a/src/main/java/net/minecraft/world/item/crafting/RecipeMap.java b/src/main/java/net/minecraft/world/item/crafting/RecipeMap.java
+index 07462949e..d8bf24ad8 100644
+--- a/src/main/java/net/minecraft/world/item/crafting/RecipeMap.java
++++ b/src/main/java/net/minecraft/world/item/crafting/RecipeMap.java
+@@ -14,8 +14,16 @@ import org.jspecify.annotations.Nullable;
+ // CraftBukkit start
+ import com.google.common.collect.LinkedHashMultimap;
+ import com.google.common.collect.Maps;
++import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
++import java.util.ArrayList;
++import java.util.IdentityHashMap;
+ import java.util.Iterator;
+ import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Optional;
++import net.minecraft.core.Holder;
++import net.minecraft.world.item.Item;
++import net.minecraft.world.item.ItemStack;
+ // CraftBukkit end
+ 
+ public class RecipeMap {
+@@ -24,6 +32,30 @@ public class RecipeMap {
+     public static final RecipeMap EMPTY = new RecipeMap(ImmutableMultimap.of(), Maps.newLinkedHashMap());
+     public final Multimap<RecipeType<?>, RecipeHolder<?>> byType;
+     private final LinkedHashMap<ResourceKey<Recipe<?>>, RecipeHolder<?>> byKey;
++    // PillowMC: versioned reverse-priority & O(1) SingleItemRecipe item index preserving SPIGOT-4638 last-recipe priority
++    private static final Reference2ObjectOpenHashMap<Item, RecipeHolder<?>[]> EMPTY_ITEM_MAP = new Reference2ObjectOpenHashMap<>(0);
++    private int version;
++    private final IdentityHashMap<RecipeType<?>, TypeIndex> typeIndexes = new IdentityHashMap<>();
++
++    private static final class TypeIndex {
++        final int expectedSize;
++        final int tagEpoch;
++        final RecipeHolder<?>[] reverseAll;
++        final @Nullable Reference2ObjectOpenHashMap<Item, RecipeHolder<?>[]> bySingleItem;
++        final RecipeHolder<?>[] nonSingleItemReverse;
++        final boolean allStandardSingleItem;
++
++        TypeIndex(int expectedSize, int tagEpoch, RecipeHolder<?>[] reverseAll,
++                  @Nullable Reference2ObjectOpenHashMap<Item, RecipeHolder<?>[]> bySingleItem,
++                  RecipeHolder<?>[] nonSingleItemReverse, boolean allStandardSingleItem) {
++            this.expectedSize = expectedSize;
++            this.tagEpoch = tagEpoch;
++            this.reverseAll = reverseAll;
++            this.bySingleItem = bySingleItem;
++            this.nonSingleItemReverse = nonSingleItemReverse;
++            this.allStandardSingleItem = allStandardSingleItem;
++        }
++    }
+ 
+     private RecipeMap(Multimap<RecipeType<?>, RecipeHolder<?>> byType, LinkedHashMap<ResourceKey<Recipe<?>>, RecipeHolder<?>> byKey) {
+         // CraftBukkit end
+@@ -53,6 +85,8 @@ public class RecipeMap {
+         } else {
+             map.add(irecipe);
+             byKey.putFirst(irecipe.id(), irecipe); // CraftBukkit - ordered
++            ++this.version;
++            this.typeIndexes.remove(irecipe.value().getType());
+         }
+     }
+ 
+@@ -67,9 +101,155 @@ public class RecipeMap {
+             }
+         }
+         removed |= byKey.remove(mcKey) != null;
++        if (removed) {
++            ++this.version;
++            this.typeIndexes.clear();
++        }
+ 
+         return removed;
+     }
++
++    public int pillowVersion() {
++        return this.version;
++    }
++
++    public void invalidateCache() {
++        ++this.version;
++        this.typeIndexes.clear();
++    }
++
++    public void removeByKey(ResourceKey<Recipe<?>> mcKey) {
++        this.byKey.remove(mcKey);
++        this.invalidateCache();
++    }
++
++    private static boolean isStandardSingleItem(Recipe<?> r) {
++        Class<?> cls = r.getClass();
++        return cls == SmeltingRecipe.class || cls == BlastingRecipe.class || cls == SmokingRecipe.class
++                || cls == CampfireCookingRecipe.class || cls == StonecutterRecipe.class;
++    }
++
++    private TypeIndex getOrBuildIndex(RecipeType<?> type, boolean wantSingleItemIndex) {
++        int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++        Collection<RecipeHolder<?>> col = this.byType.get(type);
++        int size = col.size();
++        TypeIndex idx = this.typeIndexes.get(type);
++        if (idx != null && idx.expectedSize == size && idx.tagEpoch == epoch && (!wantSingleItemIndex || idx.bySingleItem != null)) {
++            return idx;
++        }
++        RecipeHolder<?>[] reverseAll = new RecipeHolder<?>[size];
++        int pos = size;
++        for (RecipeHolder<?> holder : col) {
++            reverseAll[--pos] = holder;
++        }
++        Reference2ObjectOpenHashMap<Item, RecipeHolder<?>[]> bySingleItem = null;
++        RecipeHolder<?>[] nonSingleReverse = new RecipeHolder<?>[0];
++        boolean allStdSingle = false;
++        if (wantSingleItemIndex) {
++            if (size == 0) {
++                bySingleItem = EMPTY_ITEM_MAP;
++                allStdSingle = true;
++            } else {
++                List<RecipeHolder<?>> nonSingleList = new ArrayList<>();
++                Reference2ObjectOpenHashMap<Item, ArrayList<RecipeHolder<?>>> itemBuckets = new Reference2ObjectOpenHashMap<>();
++                allStdSingle = true;
++                // Only verified standard SingleItemRecipe classes enter per-item buckets; custom subclasses interleave in exact reverse order
++                for (int i = 0; i < size; ++i) {
++                    RecipeHolder<?> h = reverseAll[i];
++                    Recipe<?> r = h.value();
++                    if (isStandardSingleItem(r)) {
++                        SingleItemRecipe sir = (SingleItemRecipe) r;
++                        if (sir.input().isExact()) {
++                            allStdSingle = false;
++                        }
++                    } else {
++                        allStdSingle = false;
++                        nonSingleList.add(h);
++                    }
++                }
++                nonSingleReverse = nonSingleList.toArray(new RecipeHolder<?>[0]);
++                // Populate per-item buckets in exact reverse registration order (preserving SPIGOT-4638)
++                for (int i = 0; i < size; ++i) {
++                    RecipeHolder<?> h = reverseAll[i];
++                    Recipe<?> r = h.value();
++                    if (isStandardSingleItem(r)) {
++                        SingleItemRecipe sir = (SingleItemRecipe) r;
++                        sir.input().items().forEach((itemHolder) -> {
++                            Item item = itemHolder.value();
++                            ArrayList<RecipeHolder<?>> list = itemBuckets.get(item);
++                            if (list == null) {
++                                list = new ArrayList<>(2);
++                                itemBuckets.put(item, list);
++                            }
++                            if (list.isEmpty() || list.get(list.size() - 1) != h) {
++                                list.add(h);
++                            }
++                        });
++                    }
++                }
++                if (!nonSingleList.isEmpty()) {
++                    // Rebuild each item bucket in exact reverseAll order including non-standard/non-SingleItemRecipe entries
++                    Reference2ObjectOpenHashMap<Item, RecipeHolder<?>[]> merged = new Reference2ObjectOpenHashMap<>(itemBuckets.size());
++                    itemBuckets.forEach((item, list) -> {
++                        ArrayList<RecipeHolder<?>> ordered = new ArrayList<>(list.size() + nonSingleList.size());
++                        for (int i = 0; i < size; ++i) {
++                            RecipeHolder<?> h = reverseAll[i];
++                            if (!isStandardSingleItem(h.value()) || list.contains(h)) {
++                                ordered.add(h);
++                            }
++                        }
++                        merged.put(item, ordered.toArray(new RecipeHolder<?>[0]));
++                    });
++                    bySingleItem = merged;
++                } else {
++                    Reference2ObjectOpenHashMap<Item, RecipeHolder<?>[]> frozen = new Reference2ObjectOpenHashMap<>(itemBuckets.size());
++                    itemBuckets.forEach((item, list) -> frozen.put(item, list.toArray(new RecipeHolder<?>[0])));
++                    bySingleItem = frozen;
++                }
++            }
++        }
++        idx = new TypeIndex(size, epoch, reverseAll, bySingleItem, nonSingleReverse, allStdSingle);
++        this.typeIndexes.put(type, idx);
++        return idx;
++    }
++
++    public boolean isAllStandardSingleItem(RecipeType<?> type) {
++        return this.getOrBuildIndex(type, true).allStandardSingleItem;
++    }
++
++    @SuppressWarnings("unchecked")
++    public <I extends RecipeInput, T extends Recipe<I>> Optional<RecipeHolder<T>> getLastRecipeFor(RecipeType<T> type, I container, Level level) {
++        if (container.isEmpty()) {
++            return Optional.empty();
++        }
++        if (container instanceof SingleRecipeInput sri) {
++            ItemStack stack = sri.item();
++            if (stack.isEmpty()) {
++                return Optional.empty();
++            }
++            TypeIndex idx = this.getOrBuildIndex(type, true);
++            RecipeHolder<?>[] candidates = idx.bySingleItem != null ? idx.bySingleItem.get(stack.getItem()) : idx.reverseAll;
++            if (candidates == null) {
++                candidates = idx.nonSingleItemReverse;
++            }
++            for (int i = 0, len = candidates.length; i < len; ++i) {
++                RecipeHolder<T> holder = (RecipeHolder<T>) candidates[i];
++                if (holder.value().matches(container, level)) {
++                    return Optional.of(holder);
++                }
++            }
++            return Optional.empty();
++        }
++        TypeIndex idx = this.getOrBuildIndex(type, false);
++        RecipeHolder<?>[] arr = idx.reverseAll;
++        for (int i = 0, len = arr.length; i < len; ++i) {
++            RecipeHolder<T> holder = (RecipeHolder<T>) arr[i];
++            if (holder.value().matches(container, level)) {
++                return Optional.of(holder);
++            }
++        }
++        return Optional.empty();
++    }
+     // CraftBukkit end
+ 
+     public <I extends RecipeInput, T extends Recipe<I>> Collection<RecipeHolder<T>> byType(RecipeType<T> type) {

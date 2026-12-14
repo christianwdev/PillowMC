@@ -1,0 +1,95 @@
+diff --git a/src/main/java/net/minecraft/core/NonNullList.java b/src/main/java/net/minecraft/core/NonNullList.java
+index 473a75d..f38dc95 100644
+--- a/src/main/java/net/minecraft/core/NonNullList.java
++++ b/src/main/java/net/minecraft/core/NonNullList.java
+@@ -11,13 +11,15 @@ public class NonNullList<E> extends AbstractList<E> {
+ 
+     private final List<E> list;
+     private final @Nullable E defaultValue;
++    // PillowMC: direct backing array for fixed-size NonNullList (eliminates megamorphic List.get / Arrays$ArrayList.get)
++    private final Object @Nullable [] backingArray;
+ 
+     public static <E> NonNullList<E> create() {
+-        return new NonNullList<E>(new ArrayList(), (Object) null);
++        return new NonNullList<E>(new ArrayList<E>(), (E) null);
+     }
+ 
+     public static <E> NonNullList<E> createWithCapacity(int capacity) {
+-        return new NonNullList<E>(new ArrayList(capacity), (Object) null);
++        return new NonNullList<E>(new ArrayList<E>(capacity), (E) null);
+     }
+ 
+     public static <E> NonNullList<E> withSize(int size, E defaultValue) {
+@@ -25,25 +27,45 @@ public class NonNullList<E> extends AbstractList<E> {
+         Object[] aobject = new Object[size];
+ 
+         Arrays.fill(aobject, defaultValue);
+-        return new NonNullList<E>(Arrays.asList(aobject), defaultValue);
++        return new NonNullList<E>(aobject, defaultValue);
+     }
+ 
+     @SafeVarargs
+     public static <E> NonNullList<E> of(E defaultValue, E... values) {
+-        return new NonNullList<E>(Arrays.asList(values), defaultValue);
++        return new NonNullList<E>((Object[]) values, defaultValue);
++    }
++
++    @SuppressWarnings("unchecked")
++    protected NonNullList(Object[] array, @Nullable E defaultValue) {
++        this.list = (List<E>) Arrays.asList(array);
++        this.defaultValue = defaultValue;
++        this.backingArray = array;
+     }
+ 
+     protected NonNullList(List<E> list, @Nullable E defaultValue) {
+         this.list = list;
+         this.defaultValue = defaultValue;
++        this.backingArray = null;
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public E get(int index) {
++        Object[] arr = this.backingArray;
++        if (arr != null) {
++            return (E) arr[index];
++        }
+         return (E) this.list.get(index);
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public E set(int index, E element) {
+         Objects.requireNonNull(element);
++        Object[] arr = this.backingArray;
++        if (arr != null) {
++            E prev = (E) arr[index];
++            arr[index] = element;
++            return prev;
++        }
+         return (E) this.list.set(index, element);
+     }
+ 
+@@ -57,15 +79,21 @@ public class NonNullList<E> extends AbstractList<E> {
+     }
+ 
+     public int size() {
+-        return this.list.size();
++        Object[] arr = this.backingArray;
++        return arr != null ? arr.length : this.list.size();
+     }
+ 
+     public void clear() {
+         if (this.defaultValue == null) {
+             super.clear();
+         } else {
+-            for (int i = 0; i < this.size(); ++i) {
+-                this.set(i, this.defaultValue);
++            Object[] arr = this.backingArray;
++            if (arr != null) {
++                Arrays.fill(arr, this.defaultValue);
++            } else {
++                for (int i = 0; i < this.size(); ++i) {
++                    this.set(i, this.defaultValue);
++                }
+             }
+         }
+ 

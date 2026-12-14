@@ -29,9 +29,15 @@ public final class VerifyChunkWrappers extends JavaPlugin {
         var level = world.getHandle();
         var chunk = level.getChunk(-1, 0);
         var forest = level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.FOREST);
-        for (boolean writable : new boolean[]{false, true}) {
-            var view = new ImposterProtoChunk(chunk, writable);
-            var twin = new ImposterProtoChunk(chunk, writable);
+        boolean hasWritableCtor = hasWritableImposterCtor();
+        boolean[] modes = hasWritableCtor ? new boolean[]{false, true} : new boolean[]{false};
+        boolean useQuartBiome = hasNoiseBiomeMethod(chunk.getClass());
+        int bx = useQuartBiome ? -1 : -4;
+        int by = useQuartBiome ? 25 : 100;
+        int bz = 0;
+        for (boolean writable : modes) {
+            var view = newImposterProtoChunk(chunk, writable);
+            var twin = newImposterProtoChunk(chunk, writable);
             if (view.getSections() != chunk.getSections() || view.getSkyLightSources() != chunk.getSkyLightSources())
                 throw new AssertionError("Detached sections or lighting");
             for (int i = 0; i < chunk.getSections().length; ++i) {
@@ -46,20 +52,62 @@ public final class VerifyChunkWrappers extends JavaPlugin {
             if (chunk.getBlockState(pos) != (writable ? changed : before)) throw new AssertionError("Block edit");
             if (writable) view.setBlockState(pos, before, 0);
 
-            var original = chunk.getNoiseBiome(-1, 25, 0);
+            var original = getBiomeCompat(chunk, useQuartBiome, bx, by, bz);
             var visible = new HashSet<Holder<Biome>>();
             view.collectBiomesInPalette(visible);
             if (visible.contains(forest) || visible.isEmpty()) throw new AssertionError("Unexpected starting palette");
-            view.setBiome(-1, 25, 0, forest);
+            view.setBiome(bx, by, bz, forest);
             var edited = new HashSet<Holder<Biome>>();
             view.collectBiomesInPalette(edited);
             visible.add(forest);
-            if (!visible.equals(edited) || view.getNoiseBiome(-1, 25, 0) != original
-                    || chunk.getNoiseBiome(-1, 25, 0) != original) throw new AssertionError("Biome delegation");
+            if (!visible.equals(edited) || getBiomeCompat(view, useQuartBiome, bx, by, bz) != original
+                    || getBiomeCompat(chunk, useQuartBiome, bx, by, bz) != original) throw new AssertionError("Biome delegation");
             var untouched = new HashSet<Holder<Biome>>();
             twin.collectBiomesInPalette(untouched);
             visible.remove(forest);
             if (!visible.equals(untouched)) throw new AssertionError("Shared placeholder palette");
+        }
+    }
+
+    private static boolean hasWritableImposterCtor() {
+        try {
+            ImposterProtoChunk.class.getConstructor(net.minecraft.world.level.chunk.LevelChunk.class, boolean.class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static ImposterProtoChunk newImposterProtoChunk(net.minecraft.world.level.chunk.LevelChunk chunk, boolean writable) {
+        try {
+            try {
+                return ImposterProtoChunk.class.getConstructor(net.minecraft.world.level.chunk.LevelChunk.class, boolean.class)
+                        .newInstance(chunk, writable);
+            } catch (NoSuchMethodException e) {
+                return ImposterProtoChunk.class.getConstructor(net.minecraft.world.level.chunk.LevelChunk.class)
+                        .newInstance(chunk);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static boolean hasNoiseBiomeMethod(Class<?> cls) {
+        try {
+            cls.getMethod("getNoiseBiome", int.class, int.class, int.class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Holder<Biome> getBiomeCompat(Object target, boolean useQuartBiome, int x, int y, int z) {
+        try {
+            String name = useQuartBiome ? "getNoiseBiome" : "getBiome";
+            return (Holder<Biome>) target.getClass().getMethod(name, int.class, int.class, int.class).invoke(target, x, y, z);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
         }
     }
 }

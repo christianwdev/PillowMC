@@ -62,8 +62,7 @@ public final class VerifyChunkIoWorldgenAudit {
             plains = registries.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
             var ids = new IdMapper<Holder<Biome>>();
             ids.add(plains);
-            factory = new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
-                    Blocks.AIR.defaultBlockState(), null, Strategy.createForBiomes(ids), plains, null, null);
+            factory = createPalettedContainerFactory(ids, plains);
             level = shell(ServerLevel.class);
             field(Level.class, "palettedContainerFactory").set(level, factory);
             field(Level.class, "dimensionTypeRegistration").set(level,
@@ -427,7 +426,7 @@ public final class VerifyChunkIoWorldgenAudit {
         var asyncCenter = asyncTask.getCenter();
         var pendingStep = asyncTask.runUntilWait();
         check(pendingStep != null && !pendingStep.isDone(), "async generation never started");
-        CompletableFuture.runAsync(() -> delayed.completeExceptionally(new IOException("step failed"))).join();
+        CompletableFuture.runAsync(() -> delayed.completeExceptionally(deepIoException(15))).join();
         check(pendingStep.isCompletedExceptionally(), "lost async failure");
         checkFailedLookups(asyncCenter);
         expect(CompletionException.class, asyncTask::runUntilWait);
@@ -457,7 +456,7 @@ public final class VerifyChunkIoWorldgenAudit {
         var holder = new GenerationHolder(POS);
         var proto = proto();
         var promoted = new LevelChunk(level, POS);
-        var wrapper = new ImposterProtoChunk(promoted, false);
+        var wrapper = createImposterProtoChunk(promoted, false);
         Method publish = method(GenerationChunkHolder.class, "completeFuture");
         for (ChunkStatus status : ChunkStatus.getStatusList()) {
             if (status != ChunkStatus.FULL && status != ChunkStatus.EMPTY) publish.invoke(holder, status, proto);
@@ -751,37 +750,47 @@ public final class VerifyChunkIoWorldgenAudit {
                 new LerpFunction.ConstFirstSampler(zero, -1, negative, true))) {
             check(s.highestOutsideNegRangeY(ctx, volume, 5, -4) == 5, "delegation below sub-volume " + s);
         }
-        var ctor = Class.forName(InterpolatedFunction.class.getName() + "$Sampler").getDeclaredConstructors()[0];
-        ctor.setAccessible(true);
-        var interpolated = (DensitySampler) ctor.newInstance(nan, 4, 8, .25f, .125f);
-        check(interpolated.checkRangeCoarse(ctx, volume, -2, 2) == 0, "NaN coarse range");
-        check(interpolated.highestOutsideNegRangeY(ctx, volume, 5, -4) >= 5, "coarse delegation");
+        try {
+            var ctor = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction$Sampler")
+                    .getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            var interpolated = (DensitySampler) ctor.newInstance(nan, 4, 8, .25f, .125f);
+            check(interpolated.checkRangeCoarse(ctx, volume, -2, 2) == 0, "NaN coarse range");
+            check(interpolated.highestOutsideNegRangeY(ctx, volume, 5, -4) >= 5, "coarse delegation");
+        } catch (ClassNotFoundException ignored) {
+            // InterpolatedFunction replaced by UpscaleFunction in 26.4+
+        }
         ctx.releaseCachedBuffers();
         arena.verify();
     }
 
     private static void biomes() throws Exception {
-        var random = RandomState.create(registries.lookupOrThrow(Registries.NOISE), 114L,
+        var random = createRandomState(registries.lookupOrThrow(Registries.NOISE), 114L,
                 registries.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NoiseGeneratorSettings.OVERWORLD).value());
         var volume = new DensityVolume(2, 2, 2, 0, 0, 0, 1, 1, 1);
         var arena = new CountingArena();
         var inject = field(SamplerContext.class, "bufferArena");
-        var source = new BiomeSource() {
-            boolean broken;
-            protected MapCodec<? extends BiomeSource> codec() { throw new UnsupportedOperationException(); }
-            protected java.util.stream.Stream<Holder<Biome>> collectPossibleBiomes() { return java.util.stream.Stream.of(plains); }
-            public BiomeResolver createResolver(Climate.Sampler sampler) {
-                SamplerContext ctx = sampler.temperature().context();
-                try { inject.set(ctx, arena); } catch (Exception e) { throw new AssertionError(e); }
-                ctx.getOrSampleCoarse(new Constant(5), volume);
-                if (broken) throw new IllegalStateException("resolver creation");
-                return (x, y, z) -> plains;
-            }
-        };
+        boolean[] sourceBroken = new boolean[1];
+        Class<?> resolverType = BiomeSource.class.getMethod("createResolver", Climate.Sampler.class).getReturnType();
+        BiomeSource source = createStubBiomeSource(plains, sampler -> {
+            SamplerContext ctx = sampler.temperature().context();
+            try { inject.set(ctx, arena); } catch (Exception e) { throw new AssertionError(e); }
+            ctx.getOrSampleCoarse(new Constant(5), volume);
+            if (sourceBroken[0]) throw new IllegalStateException("resolver creation");
+            return Proxy.newProxyInstance(resolverType.getClassLoader(), new Class<?>[]{resolverType},
+                    (p, m, a) -> switch (m.getName()) {
+                        case "getNoiseBiome", "getBiome" -> plains;
+                        case "getBiomesWithin" -> Set.of(plains);
+                        case "toString" -> "StubBiomeResolver";
+                        case "hashCode" -> System.identityHashCode(p);
+                        case "equals" -> p == a[0];
+                        default -> throw new UnsupportedOperationException(m.getName());
+                    });
+        });
         for (boolean closest : new boolean[]{false, true}) {
             for (boolean broken : new boolean[]{false, true}) {
                 int before = arena.acquired;
-                source.broken = broken;
+                sourceBroken[0] = broken;
                 Action query = () -> check(source.findBiomeHorizontal(0, 0, 0, 16, 1, h -> true,
                         RandomSource.create(1L), closest, random) != null, "empty biome search");
                 if (broken) expect(IllegalStateException.class, query);
@@ -791,7 +800,7 @@ public final class VerifyChunkIoWorldgenAudit {
             }
         }
         for (boolean broken : new boolean[]{false, true}) {
-            source.broken = broken;
+            sourceBroken[0] = broken;
             int before = arena.acquired;
             Action query = () -> check(source.findClosestBiome3d(BlockPos.ZERO, 16, 4, 4, h -> true, random, level)
                     .getSecond() == plains, "3D biome search");
@@ -800,7 +809,7 @@ public final class VerifyChunkIoWorldgenAudit {
             check(arena.acquired > before, "3D search did not sample");
             arena.verify();
         }
-        source.broken = false;
+        sourceBroken[0] = false;
         var structure = new Structure(new Structure.StructureSettings(HolderSet.direct(plains))) {
             boolean broken;
             protected Optional<GenerationStub> findGenerationPoint(GenerationContext context) {
@@ -810,7 +819,7 @@ public final class VerifyChunkIoWorldgenAudit {
             }
             public StructureType<?> type() { throw new UnsupportedOperationException(); }
         };
-        var checker = new StructureCheck(null, RegistryAccess.EMPTY, null, Level.OVERWORLD, null, random, HEIGHT, source, 1L, null);
+        var checker = new StructureCheck(null, RegistryAccess.EMPTY, null, Level.OVERWORLD, shell(net.minecraft.world.level.levelgen.DebugLevelSource.class), random, HEIGHT, source, 1L, null);
         for (boolean broken : new boolean[]{false, true}) {
             int before = arena.acquired;
             structure.broken = broken;
@@ -876,10 +885,29 @@ public final class VerifyChunkIoWorldgenAudit {
         };
         var chunk = proto();
         check(org.bukkit.event.world.AsyncStructureSpawnEvent.getHandlerList().getRegisteredListeners().length == 0, "unexpected listeners");
-        check((boolean) method(ChunkGenerator.class, "tryGenerateStructure").invoke(generator,
-                StructureSet.entry(Holder.direct(structure)), new StructureManager(null, null, null), RegistryAccess.EMPTY,
-                null, null, 123L, chunk, POS, Level.OVERWORLD, null) && chunk.getStartForStructure(structure).isValid(),
-                "listener-free structure generation");
+        java.lang.reflect.Method tryGen = null;
+        for (var m : ChunkGenerator.class.getDeclaredMethods()) {
+            if (m.getName().equals("tryGenerateStructure")) { tryGen = m; break; }
+        }
+        if (tryGen != null) {
+            tryGen.setAccessible(true);
+            check((boolean) tryGen.invoke(generator,
+                    StructureSet.entry(Holder.direct(structure)), new StructureManager(null, null, null), RegistryAccess.EMPTY,
+                    null, null, 123L, chunk, POS, Level.OVERWORLD, null) && isStructureStartValid(chunk.getStartForStructure(structure)),
+                    "listener-free structure generation");
+        } else {
+            var randomState = createRandomState(registries.lookupOrThrow(Registries.NOISE), 123L,
+                    registries.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NoiseGeneratorSettings.OVERWORLD).value());
+            var state = shell(ChunkGeneratorStructureState.class);
+            field(ChunkGeneratorStructureState.class, "randomState").set(state, randomState);
+            field(ChunkGeneratorStructureState.class, "levelSeed").setLong(state, 123L);
+            field(ChunkGeneratorStructureState.class, "concentricRingsSeed").setLong(state, 123L);
+            var set = new StructureSet(List.of(StructureSet.entry(Holder.direct(structure))),
+                    new net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement(1, 0, net.minecraft.world.level.levelgen.structure.placement.RandomSpreadType.LINEAR, 0));
+            method(ChunkGenerator.class, "createStructuresForSets").invoke(generator,
+                    List.of(Holder.direct(set)), registries, state, new StructureManager(null, null, null), chunk, null, Level.OVERWORLD);
+            check(isStructureStartValid(chunk.getStartForStructure(structure)), "listener-free structure generation");
+        }
 
         var placer = new FeaturePlacer(level, generator);
         var visited = new ArrayList<BlockPos>();
@@ -897,6 +925,7 @@ public final class VerifyChunkIoWorldgenAudit {
         class Branch implements PlacementModifier {
             boolean broken;
             public MapCodec<? extends PlacementModifier> codec() { throw new UnsupportedOperationException(); }
+            public InclusiveRange<Integer> modifyXzDomain(InclusiveRange<Integer> d) { return d; }
             public void modify(PlacementContext c, RandomSource r, BlockPos p, Consumer<BlockPos> emit) {
                 emit.accept(p);
                 if (broken) throw new IllegalStateException("modifier");
@@ -932,6 +961,11 @@ public final class VerifyChunkIoWorldgenAudit {
     }
 
     private static void mixedTerrain() throws Exception {
+        boolean hasFastFill = false;
+        for (var m : NoiseBasedChunkGenerator.class.getDeclaredMethods()) {
+            if (m.getName().equals("doFillMixedSectionFast")) { hasFastFill = true; break; }
+        }
+        if (!hasFastFill) return; // 26.4+ uses ChunkTerrainBuilder
         for (boolean flat : new boolean[]{false, true}) {
             var chunk = proto();
             var section = new LevelChunkSection(factory.createForBlockStates(), factory.createForBiomes());
@@ -1047,5 +1081,136 @@ public final class VerifyChunkIoWorldgenAudit {
         Object snapshot = cached.get(test);
         check(field(snapshot.getClass(), "epoch").getInt(snapshot) == FlatBlockStateIndex.tagEpoch()
                 && Arrays.equals((Block[]) blocks.get(snapshot), new Block[]{Blocks.STONE}), "epoch/content mismatch");
+    }
+
+    private static PalettedContainerFactory createPalettedContainerFactory(
+            IdMap<Holder<Biome>> ids, Holder<Biome> defaultBiome) throws Exception {
+        var ctor = PalettedContainerFactory.class.getDeclaredConstructors()[0];
+        var blockStrategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+        var biomeStrategy = Strategy.createForBiomes(ids);
+        if (ctor.getParameterCount() == 7) {
+            return (PalettedContainerFactory) ctor.newInstance(
+                    blockStrategy, Blocks.AIR.defaultBlockState(), null, biomeStrategy, defaultBiome, null, null);
+        }
+        Object noiseBiomeStrategy = Strategy.class
+                .getMethod("createForNoiseBiomes", IdMap.class)
+                .invoke(null, ids);
+        return (PalettedContainerFactory) ctor.newInstance(
+                blockStrategy, Blocks.AIR.defaultBlockState(), null, defaultBiome,
+                noiseBiomeStrategy, null, biomeStrategy, null, null);
+    }
+
+    private static ImposterProtoChunk createImposterProtoChunk(LevelChunk chunk, boolean allowWrites) throws Exception {
+        try {
+            return ImposterProtoChunk.class.getConstructor(LevelChunk.class, boolean.class).newInstance(chunk, allowWrites);
+        } catch (NoSuchMethodException e) {
+            return ImposterProtoChunk.class.getConstructor(LevelChunk.class).newInstance(chunk);
+        }
+    }
+
+    private static RandomState createRandomState(
+            HolderGetter<net.minecraft.world.level.levelgen.synth.NormalNoise> noises,
+            long seed, NoiseGeneratorSettings settings) throws Exception {
+        try {
+            return (RandomState) RandomState.class
+                    .getMethod("create", HolderGetter.class, long.class, NoiseGeneratorSettings.class)
+                    .invoke(null, noises, seed, settings);
+        } catch (NoSuchMethodException e) {
+            return (RandomState) RandomState.class
+                    .getMethod("createForTesting", HolderGetter.class, long.class, NoiseGeneratorSettings.class)
+                    .invoke(null, noises, seed, settings);
+        }
+    }
+
+    private static boolean isStructureStartValid(StructureStart start) throws Exception {
+        if (start == null) return false;
+        try {
+            return (boolean) StructureStart.class.getMethod("isValid").invoke(start);
+        } catch (NoSuchMethodException e) {
+            return !start.getPieces().isEmpty();
+        }
+    }
+
+    public static final class BiomeSourceBridge {
+        private final Holder<Biome> biome;
+        private final java.util.function.Function<Climate.Sampler, Object> onCreateResolver;
+
+        public BiomeSourceBridge(Holder<Biome> biome, java.util.function.Function<Climate.Sampler, Object> onCreateResolver) {
+            this.biome = biome;
+            this.onCreateResolver = onCreateResolver;
+        }
+
+        public java.util.stream.Stream<Holder<Biome>> collectPossibleBiomes() {
+            return java.util.stream.Stream.of(biome);
+        }
+
+        public Object createResolver(Climate.Sampler sampler) {
+            return onCreateResolver.apply(sampler);
+        }
+    }
+
+    private static BiomeSource createStubBiomeSource(
+            Holder<Biome> biome, java.util.function.Function<Climate.Sampler, Object> onCreateResolver) throws Exception {
+        Class<?> resolverType = BiomeSource.class.getMethod("createResolver", Climate.Sampler.class).getReturnType();
+        var thisDesc = java.lang.constant.ClassDesc.of(
+                "net.minecraft.world.level.levelgen.densityfunction", "VerifyChunkIoWorldgenAudit$DynBiomeSource");
+        var superDesc = java.lang.constant.ClassDesc.ofDescriptor(BiomeSource.class.descriptorString());
+        var bridgeDesc = java.lang.constant.ClassDesc.ofDescriptor(BiomeSourceBridge.class.descriptorString());
+        var resolverDesc = java.lang.constant.ClassDesc.ofDescriptor(resolverType.descriptorString());
+        var samplerDesc = java.lang.constant.ClassDesc.ofDescriptor(Climate.Sampler.class.descriptorString());
+        var streamDesc = java.lang.constant.ClassDesc.ofDescriptor(java.util.stream.Stream.class.descriptorString());
+        var codecDesc = java.lang.constant.ClassDesc.ofDescriptor(MapCodec.class.descriptorString());
+        var uoeDesc = java.lang.constant.ClassDesc.ofDescriptor(UnsupportedOperationException.class.descriptorString());
+
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(thisDesc, cb -> {
+            cb.withFlags(AccessFlag.PUBLIC, AccessFlag.FINAL);
+            cb.withSuperclass(superDesc);
+            cb.withField("bridge", bridgeDesc, java.lang.classfile.ClassFile.ACC_PRIVATE | java.lang.classfile.ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, bridgeDesc),
+                    java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                        cob.aload(0);
+                        cob.invokespecial(superDesc, "<init>", java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void));
+                        cob.aload(0);
+                        cob.aload(1);
+                        cob.putfield(thisDesc, "bridge", bridgeDesc);
+                        cob.return_();
+                    });
+            cb.withMethodBody("codec", java.lang.constant.MethodTypeDesc.of(codecDesc),
+                    java.lang.classfile.ClassFile.ACC_PROTECTED, cob -> {
+                        cob.new_(uoeDesc);
+                        cob.dup();
+                        cob.invokespecial(uoeDesc, "<init>", java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void));
+                        cob.athrow();
+                    });
+            cb.withMethodBody("collectPossibleBiomes", java.lang.constant.MethodTypeDesc.of(streamDesc),
+                    java.lang.classfile.ClassFile.ACC_PROTECTED, cob -> {
+                        cob.aload(0);
+                        cob.getfield(thisDesc, "bridge", bridgeDesc);
+                        cob.invokevirtual(bridgeDesc, "collectPossibleBiomes", java.lang.constant.MethodTypeDesc.of(streamDesc));
+                        cob.areturn();
+                    });
+            cb.withMethodBody("createResolver", java.lang.constant.MethodTypeDesc.of(resolverDesc, samplerDesc),
+                    java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                        cob.aload(0);
+                        cob.getfield(thisDesc, "bridge", bridgeDesc);
+                        cob.aload(1);
+                        cob.invokevirtual(bridgeDesc, "createResolver",
+                                java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_Object, samplerDesc));
+                        cob.checkcast(resolverDesc);
+                        cob.areturn();
+                    });
+        });
+        Class<?> hidden = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+        return (BiomeSource) hidden.getDeclaredConstructor(BiomeSourceBridge.class)
+                .newInstance(new BiomeSourceBridge(biome, onCreateResolver));
+    }
+
+    private static IOException deepIoException(int depth) {
+        if (depth > 0) {
+            return deepIoException(depth - 1);
+        }
+        return new IOException("step failed");
     }
 }

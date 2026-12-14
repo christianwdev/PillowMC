@@ -45,15 +45,31 @@ public final class VerifyFeaturePlacement {
     private static final class Branch implements PlacementModifier {
         public MapCodec<? extends PlacementModifier> codec() { throw new UnsupportedOperationException(); }
 
+        public net.minecraft.util.InclusiveRange<Integer> modifyXzDomain(net.minecraft.util.InclusiveRange<Integer> domain) {
+            return domain;
+        }
+
         public void modify(PlacementContext context, RandomSource random, BlockPos origin, Consumer<BlockPos> output) {
             int count = random.nextInt(4);
             for (int i = 0; i < count; ++i) output.accept(origin.offset(i, random.nextInt(7), -i));
         }
     }
 
+    private static WorldGenLevel placementLevel(PlacementContext context) {
+        try {
+            try {
+                return (WorldGenLevel) PlacementContext.class.getMethod("getLevel").invoke(context);
+            } catch (NoSuchMethodException e) {
+                return (WorldGenLevel) PlacementContext.class.getMethod("level").invoke(context);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private static boolean visit(PlacementContext context, List<PlacementModifier> path, int i,
                                  BlockPos pos, RandomSource random, Recorder recorder) {
-        if (i == path.size()) return recorder.place(context.getLevel(), context.generator(), random, pos);
+        if (i == path.size()) return recorder.place(placementLevel(context), context.generator(), random, pos);
         var children = new ArrayList<BlockPos>();
         path.get(i).modify(context, random, pos, children::add);
         boolean placed = false;

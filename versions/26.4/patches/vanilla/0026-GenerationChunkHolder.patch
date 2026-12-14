@@ -1,0 +1,267 @@
+diff --git a/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java b/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
+index 74b6b83..1ee03e2 100644
+--- a/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
++++ b/src/main/java/net/minecraft/server/level/GenerationChunkHolder.java
+@@ -5,7 +5,6 @@ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.concurrent.CompletableFuture;
+-import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicReference;
+ import java.util.concurrent.atomic.AtomicReferenceArray;
+ import net.minecraft.CrashReport;
+@@ -24,22 +23,26 @@ import org.jspecify.annotations.Nullable;
+ public abstract class GenerationChunkHolder {
+ 
+     private static final List<ChunkStatus> CHUNK_STATUSES = ChunkStatus.getStatusList();
+-    private static final ChunkResult<ChunkAccess> NOT_DONE_YET = ChunkResult.error("Not done yet");
+     public static final ChunkResult<ChunkAccess> UNLOADED_CHUNK = ChunkResult.error("Unloaded chunk");
+     public static final CompletableFuture<ChunkResult<ChunkAccess>> UNLOADED_CHUNK_FUTURE = CompletableFuture.completedFuture(GenerationChunkHolder.UNLOADED_CHUNK);
++    // PillowMC: shared immutable completed void future avoids 4 CompletableFuture allocations per ChunkHolder.
++    static final CompletableFuture<Void> COMPLETED_VOID_FUTURE = CompletableFuture.completedFuture(null);
+     protected final ChunkPos pos;
+     private volatile @Nullable ChunkStatus highestAllowedStatus;
+     private final AtomicReference<@Nullable ChunkStatus> startedWork = new AtomicReference();
+     private final AtomicReferenceArray<@Nullable CompletableFuture<ChunkResult<ChunkAccess>>> futures;
++    // PillowMC: direct acquire/release array of completed ChunkAccess per status avoids CompletableFuture.getNow()/reportJoin() overhead
++    private final AtomicReferenceArray<@Nullable ChunkAccess> completedChunks;
+     private final AtomicReference<@Nullable ChunkGenerationTask> task;
+-    private final AtomicInteger generationRefCount;
+-    private volatile CompletableFuture<Void> generationSaveSyncFuture;
++    // Both fields are guarded by this holder's monitor.
++    private int generationRefCount;
++    private CompletableFuture<Void> generationSaveSyncFuture;
+ 
+     public GenerationChunkHolder(ChunkPos pos) {
+         this.futures = new AtomicReferenceArray(GenerationChunkHolder.CHUNK_STATUSES.size());
++        this.completedChunks = new AtomicReferenceArray(GenerationChunkHolder.CHUNK_STATUSES.size());
+         this.task = new AtomicReference();
+-        this.generationRefCount = new AtomicInteger();
+-        this.generationSaveSyncFuture = CompletableFuture.completedFuture((Object) null);
++        this.generationSaveSyncFuture = GenerationChunkHolder.COMPLETED_VOID_FUTURE;
+         this.pos = pos;
+         if (!pos.isValid()) {
+             throw new IllegalStateException("Trying to create chunk out of reasonable bounds: " + String.valueOf(pos));
+@@ -67,27 +70,51 @@ public abstract class GenerationChunkHolder {
+     }
+ 
+     CompletableFuture<ChunkResult<ChunkAccess>> applyStep(ChunkStep step, GeneratingChunkMap chunkMap, StaticCache2D<GenerationChunkHolder> cache) {
+-        return this.isStatusDisallowed(step.targetStatus()) ? GenerationChunkHolder.UNLOADED_CHUNK_FUTURE : (this.acquireStatusBump(step.targetStatus()) ? chunkMap.applyStep(this, step, cache).handle((chunkaccess, throwable) -> {
+-            if (throwable != null) {
+-                ChunkAccess chunkaccess1 = this.getLatestChunk();
+-                CrashReport crashreport = CrashReport.forThrowable(throwable, "Exception chunk generation/loading");
+-                CrashReportCategory crashreportcategory = crashreport.addCategory("Chunk being loaded");
+-
+-                crashreportcategory.setDetail("Position", this.pos);
+-                crashreportcategory.setDetail("Target Status", step.targetStatus());
+-                if (chunkaccess1 != null) {
+-                    crashreportcategory.setDetail("Persisted Status", chunkaccess1.getPersistedStatus());
+-                    crashreportcategory.setDetail("Retrogen", chunkaccess1.getRetroGen());
+-                    crashreportcategory.setDetail("Has BlendingData", chunkaccess1.isOldNoiseGeneration());
++        ChunkStatus status = step.targetStatus();
++        if (this.isStatusDisallowed(status)) return UNLOADED_CHUNK_FUTURE;
++        if (!this.acquireStatusBump(status)) return this.getOrCreateFuture(status);
++        try {
++            return chunkMap.applyStep(this, step, cache).<ChunkResult<ChunkAccess>>thenApply(chunk -> {
++                this.completeFuture(status, chunk);
++                return ChunkResult.of(chunk);
++            }).whenComplete((result, failure) -> {
++                if (failure != null) {
++                    this.failStep(status, failure);
++                    ChunkAccess chunkaccess1 = this.getLatestChunk();
++                    CrashReport crashreport = CrashReport.forThrowable(failure, "Exception chunk generation/loading");
++                    CrashReportCategory crashreportcategory = crashreport.addCategory("Chunk being loaded");
++
++                    crashreportcategory.setDetail("Position", this.pos);
++                    crashreportcategory.setDetail("Target Status", status);
++                    if (chunkaccess1 != null) {
++                        crashreportcategory.setDetail("Persisted Status", chunkaccess1.getPersistedStatus());
++                        crashreportcategory.setDetail("Retrogen", chunkaccess1.getRetroGen());
++                        crashreportcategory.setDetail("Has BlendingData", chunkaccess1.isOldNoiseGeneration());
++                    }
++                    BlockableEventLoop.relayDelayCrash(crashreport);
+                 }
++            });
++        } catch (Throwable failure) {
++            this.failStep(status, failure);
++            throw failure;
++        }
++    }
+ 
+-                BlockableEventLoop.relayDelayCrash(crashreport);
+-            } else {
+-                this.completeFuture(step.targetStatus(), chunkaccess);
+-            }
++    private void failStep(ChunkStatus status, Throwable failure) {
++        // A neighbouring task may have joined the started step before it threw.
++        // Publish a terminal failure even if there were no waiters yet.
++        int index = status.getIndex();
++        var previous = this.futures.compareAndExchange(index, null, CompletableFuture.failedFuture(failure));
++        if (previous != null) previous.completeExceptionally(failure);
++    }
+ 
+-            return ChunkResult.of(chunkaccess);
+-        }) : this.getOrCreateFuture(step.targetStatus()));
++    void failTask(ChunkGenerationTask failed, Throwable failure) {
++        if (!this.task.compareAndSet(failed, null)) return;
++        ChunkStatus started = this.startedWork.get();
++        for (int i = started == null ? 0 : started.getIndex() + 1; i <= failed.targetStatus.getIndex(); i++) {
++            var pending = this.futures.get(i);
++            if (pending != null && pending.completeExceptionally(failure)) this.futures.compareAndSet(i, pending, null);
++        }
+     }
+ 
+     protected void updateHighestAllowedStatus(ChunkMap scheduler) {
+@@ -113,7 +140,7 @@ public abstract class GenerationChunkHolder {
+             CompletableFuture<ChunkResult<ChunkAccess>> completablefuture1 = (CompletableFuture) this.futures.get(i);
+ 
+             Objects.requireNonNull(completablefuture1);
+-            ChunkAccess chunkaccess = (ChunkAccess) ((ChunkResult) completablefuture1.getNow(GenerationChunkHolder.NOT_DONE_YET)).orElse((Object) null);
++            ChunkAccess chunkaccess = completedChunk(completablefuture1);
+ 
+             if (!(chunkaccess instanceof ProtoChunk)) {
+                 throw new IllegalStateException("Trying to replace a ProtoChunk, but found " + String.valueOf(chunkaccess));
+@@ -122,12 +149,13 @@ public abstract class GenerationChunkHolder {
+             if (!this.futures.compareAndSet(i, completablefuture1, completablefuture)) {
+                 throw new IllegalStateException("Future changed by other thread while trying to replace it");
+             }
++            this.completedChunks.setRelease(i, chunk);
+         }
+ 
+     }
+ 
+     void removeTask(ChunkGenerationTask task) {
+-        this.task.compareAndSet(task, (Object) null);
++        this.task.compareAndSet(task, null);
+     }
+ 
+     private void rescheduleChunkTask(ChunkMap scheduler, @Nullable ChunkStatus status) {
+@@ -157,7 +185,7 @@ public abstract class GenerationChunkHolder {
+             while (completablefuture == null) {
+                 CompletableFuture<ChunkResult<ChunkAccess>> completablefuture1 = new CompletableFuture();
+ 
+-                completablefuture = (CompletableFuture) this.futures.compareAndExchange(i, (Object) null, completablefuture1);
++                completablefuture = (CompletableFuture) this.futures.compareAndExchange(i, null, completablefuture1);
+                 if (completablefuture == null) {
+                     if (this.isStatusDisallowed(status)) {
+                         this.failAndClearPendingFuture(i, completablefuture1);
+@@ -187,7 +215,7 @@ public abstract class GenerationChunkHolder {
+     }
+ 
+     private void failAndClearPendingFuture(int index, CompletableFuture<ChunkResult<ChunkAccess>> previous) {
+-        if (previous.complete(GenerationChunkHolder.UNLOADED_CHUNK) && !this.futures.compareAndSet(index, previous, (Object) null)) {
++        if (previous.complete(GenerationChunkHolder.UNLOADED_CHUNK) && !this.futures.compareAndSet(index, previous, null)) {
+             throw new IllegalStateException("Nothing else should replace the future here");
+         }
+     }
+@@ -200,15 +228,22 @@ public abstract class GenerationChunkHolder {
+             CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.futures.get(i);
+ 
+             if (completablefuture == null) {
+-                if (this.futures.compareAndSet(i, (Object) null, CompletableFuture.completedFuture(chunkresult))) {
++                if (this.futures.compareAndSet(i, null, CompletableFuture.completedFuture(chunkresult))) {
++                    // Completing a future may synchronously run replaceProtoChunk.
++                    this.completedChunks.compareAndSet(i, null, chunk);
+                     return;
+                 }
+             } else {
+                 if (completablefuture.complete(chunkresult)) {
++                    // Completing a future may synchronously run replaceProtoChunk.
++                    this.completedChunks.compareAndSet(i, null, chunk);
+                     return;
+                 }
+ 
+-                if (((ChunkResult) completablefuture.getNow(GenerationChunkHolder.NOT_DONE_YET)).isSuccess()) {
++                if (completablefuture.isCompletedExceptionally()) {
++                    throw new IllegalStateException("Trying to complete a failed generation step " + status);
++                }
++                if (completablefuture.resultNow().isSuccess()) {
+                     throw new IllegalStateException("Trying to complete a future but found it to be completed successfully already");
+                 }
+ 
+@@ -238,6 +273,11 @@ public abstract class GenerationChunkHolder {
+     }
+ 
+     private boolean acquireStatusBump(ChunkStatus status) {
++        // Neighboring tasks repeatedly request the same dependencies. startedWork
++        // only advances, so an already started status needs no atomic write.
++        ChunkStatus started = this.startedWork.get();
++        if (started != null && !status.isAfter(started)) return false;
++
+         ChunkStatus chunkstatus1 = status == ChunkStatus.EMPTY ? null : status.getParent();
+         ChunkStatus chunkstatus2 = (ChunkStatus) this.startedWork.compareAndExchange(chunkstatus1, status);
+ 
+@@ -260,31 +300,46 @@ public abstract class GenerationChunkHolder {
+ 
+     protected abstract void addSaveDependency(CompletableFuture<?> sync);
+ 
+-    public void increaseGenerationRefCount() {
+-        if (this.generationRefCount.getAndIncrement() == 0) {
+-            this.generationSaveSyncFuture = new CompletableFuture();
++    // Serialize the first claim with the last release so each group of claims
++    // owns exactly one save dependency, even across a main/worker handoff.
++    public synchronized void increaseGenerationRefCount() {
++        if (this.generationRefCount++ == 0) {
++            this.generationSaveSyncFuture = new CompletableFuture<>();
+             this.addSaveDependency(this.generationSaveSyncFuture);
+         }
+-
+     }
+ 
+-    public void decreaseGenerationRefCount() {
+-        CompletableFuture<Void> completablefuture = this.generationSaveSyncFuture;
+-        int i = this.generationRefCount.decrementAndGet();
+-
+-        if (i == 0) {
+-            completablefuture.complete((Object) null);
++    public synchronized void decreaseGenerationRefCount() {
++        if (this.generationRefCount == 0) {
++            throw new IllegalStateException("More releases than claims. Count: -1");
+         }
+-
+-        if (i < 0) {
+-            throw new IllegalStateException("More releases than claims. Count: " + i);
++        if (--this.generationRefCount == 0) {
++            try {
++                // PillowMC: pack flat working sections on idle border ProtoChunks (TERRAIN/FEATURES/INITIALIZE_LIGHT/LIGHT)
++                // before completing the save dependency so border rings do not retain 8 KiB short[4096] staging arrays.
++                ChunkAccess latest = this.getLatestChunk();
++                if (latest != null && latest.getClass() == ProtoChunk.class && latest.hasFlatSections()) {
++                    latest.packFlatSections(false);
++                }
++            } finally {
++                this.generationSaveSyncFuture.complete(null);
++            }
+         }
+     }
+ 
+-    public @Nullable ChunkAccess getChunkIfPresentUnchecked(ChunkStatus status) {
+-        CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.futures.get(status.getIndex());
++    // Save and unload may inspect a step while it fails. Only read a terminal success.
++    private static @Nullable ChunkAccess completedChunk(@Nullable CompletableFuture<ChunkResult<ChunkAccess>> future) {
++        return future != null && future.state() == java.util.concurrent.Future.State.SUCCESS
++                ? future.resultNow().orElse(null) : null;
++    }
+ 
+-        return completablefuture == null ? null : (ChunkAccess) ((ChunkResult) completablefuture.getNow(GenerationChunkHolder.NOT_DONE_YET)).orElse((Object) null);
++    public @Nullable ChunkAccess getChunkIfPresentUnchecked(ChunkStatus status) {
++        int i = status.getIndex();
++        ChunkAccess cached = this.completedChunks.getAcquire(i);
++        if (cached != null) {
++            return cached;
++        }
++        return completedChunk(this.futures.get(i));
+     }
+ 
+     public @Nullable ChunkAccess getChunkIfPresent(ChunkStatus status) {
+@@ -304,9 +359,7 @@ public abstract class GenerationChunkHolder {
+     }
+ 
+     public @Nullable ChunkStatus getPersistedStatus() {
+-        CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) this.futures.get(ChunkStatus.EMPTY.getIndex());
+-        ChunkAccess chunkaccess = completablefuture == null ? null : (ChunkAccess) ((ChunkResult) completablefuture.getNow(GenerationChunkHolder.NOT_DONE_YET)).orElse((Object) null);
+-
++        ChunkAccess chunkaccess = this.getChunkIfPresentUnchecked(ChunkStatus.EMPTY);
+         return chunkaccess == null ? null : chunkaccess.getPersistedStatus();
+     }
+ 

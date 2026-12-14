@@ -898,7 +898,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         net.minecraft.world.level.chunk.ChunkAccess biomesMiss = level.getChunk(999, 999, net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES, false);
         net.minecraft.world.level.BlockGetter collHit = level.getChunkForCollisions(2, 1);
         net.minecraft.world.level.BlockGetter collMiss = level.getChunkForCollisions(999, 999);
-        boolean biomeExact = biomesHit != null && level.getNoiseBiome(8, 16, 4).equals(biomesHit.getNoiseBiome(8, 16, 4));
+        boolean biomeExact = biomesHit != null && getNoiseBiomeCompat(level, 8, 16, 4).equals(getNoiseBiomeCompat(biomesHit, 8, 16, 4));
         check(biomesHit != null && !(biomesHit instanceof net.minecraft.world.level.chunk.LevelChunk)
                 && collHit instanceof net.minecraft.world.level.chunk.LevelChunk
                 && biomesMiss == null && collMiss == null && biomeExact,
@@ -1708,6 +1708,18 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
 
         public static org.bukkit.event.HandlerList getHandlerList() {
             return HANDLERS;
+        }
+    }
+
+    private static Object getNoiseBiomeCompat(Object target, int qx, int qy, int qz) {
+        try {
+            try {
+                return target.getClass().getMethod("getNoiseBiome", int.class, int.class, int.class).invoke(target, qx, qy, qz);
+            } catch (NoSuchMethodException e) {
+                return target.getClass().getMethod("getBiome", int.class, int.class, int.class).invoke(target, qx << 2, qy << 2, qz << 2);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
         }
     }
 

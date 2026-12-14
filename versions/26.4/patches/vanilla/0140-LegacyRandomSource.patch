@@ -1,0 +1,87 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/LegacyRandomSource.java b/src/main/java/net/minecraft/world/level/levelgen/LegacyRandomSource.java
+index 602cdec..09f0a37 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/LegacyRandomSource.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/LegacyRandomSource.java
+@@ -1,7 +1,8 @@
+ package net.minecraft.world.level.levelgen;
+ 
+ import com.google.common.annotations.VisibleForTesting;
+-import java.util.concurrent.atomic.AtomicLong;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.util.ThreadingDetector;
+@@ -12,8 +13,18 @@ public class LegacyRandomSource implements BitRandomSource {
+     private static final long MODULUS_MASK = 281474976710655L;
+     private static final long MULTIPLIER = 25214903917L;
+     private static final long INCREMENT = 11L;
+-    private final AtomicLong seed = new AtomicLong();
+-    private final MarsagliaPolarGaussian gaussianSource = new MarsagliaPolarGaussian(this);
++    private static final VarHandle SEED_HANDLE;
++    static {
++        try {
++            SEED_HANDLE = MethodHandles.lookup().findVarHandle(LegacyRandomSource.class, "seed", long.class);
++        } catch (ReflectiveOperationException e) {
++            throw new ExceptionInInitializerError(e);
++        }
++    }
++    // PillowMC: inline volatile seed + VarHandle CAS & inline MarsagliaPolarGaussian fields (1 object instead of 3 while preserving exact vanilla CAS threading check)
++    private volatile long seed;
++    private double nextNextGaussian;
++    private boolean haveNextNextGaussian;
+ 
+     public LegacyRandomSource(long seed) {
+         this.setSeed(seed);
+@@ -31,28 +42,44 @@ public class LegacyRandomSource implements BitRandomSource {
+ 
+     @Override
+     public void setSeed(long seed) {
+-        if (!this.seed.compareAndSet(this.seed.get(), (seed ^ 25214903917L) & 281474976710655L)) {
++        if (!SEED_HANDLE.compareAndSet(this, this.seed, (seed ^ MULTIPLIER) & MODULUS_MASK)) {
+             throw ThreadingDetector.makeThreadingException("LegacyRandomSource", (Thread) null);
+         } else {
+-            this.gaussianSource.reset();
++            this.haveNextNextGaussian = false;
+         }
+     }
+ 
+     @Override
+     public int next(int bits) {
+-        long j = this.seed.get();
+-        long k = j * 25214903917L + 11L & 281474976710655L;
++        long j = this.seed;
++        long k = (j * MULTIPLIER + INCREMENT) & MODULUS_MASK;
+ 
+-        if (!this.seed.compareAndSet(j, k)) {
++        if (!SEED_HANDLE.compareAndSet(this, j, k)) {
+             throw ThreadingDetector.makeThreadingException("LegacyRandomSource", (Thread) null);
+         } else {
+-            return (int) (k >> 48 - bits);
++            return (int) (k >> (MODULUS_BITS - bits));
+         }
+     }
+ 
+     @Override
+     public double nextGaussian() {
+-        return this.gaussianSource.nextGaussian();
++        if (this.haveNextNextGaussian) {
++            this.haveNextNextGaussian = false;
++            return this.nextNextGaussian;
++        }
++        double d0;
++        double d1;
++        double d2;
++        do {
++            d0 = 2.0D * this.nextDouble() - 1.0D;
++            d1 = 2.0D * this.nextDouble() - 1.0D;
++            d2 = Mth.square(d0) + Mth.square(d1);
++        } while (d2 >= 1.0D || d2 == 0.0D);
++
++        double d3 = Math.sqrt(-2.0D * Math.log(d2) / d2);
++        this.nextNextGaussian = d1 * d3;
++        this.haveNextNextGaussian = true;
++        return d0 * d3;
+     }
+ 
+     public static class LegacyPositionalRandomFactory implements PositionalRandomFactory {

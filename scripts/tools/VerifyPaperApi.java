@@ -487,11 +487,12 @@ public final class VerifyPaperApi extends JavaPlugin {
         final int protoX = 520, protoZ = 520;
         check(!world.isChunkGenerated(protoX, protoZ), "proto test coord must be unused");
         CompoundTag protoTag = new CompoundTag();
-        protoTag.putInt("DataVersion", net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version());
+        int dataVersion = net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version();
+        protoTag.putInt("DataVersion", dataVersion);
         protoTag.putInt("xPos", protoX);
         protoTag.putInt("zPos", protoZ);
         protoTag.putInt("yPos", -4);
-        protoTag.putString("Status", "minecraft:structure_starts");
+        protoTag.putString(dataVersion >= 5100 ? "status" : "Status", "minecraft:structure_starts");
         ((CraftWorld) world).getHandle().getChunkSource().chunkMap.write(new ChunkPos(protoX, protoZ), protoTag).join();
         CompletableFuture<Chunk> protoNoGenFuture = world.getChunkAtAsync(protoX, protoZ, false);
 

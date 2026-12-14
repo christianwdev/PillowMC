@@ -83,15 +83,7 @@ public final class VerifyStreamingChunkNbt {
         Holder.Reference<Biome> taiga = registerBiome(biomeRegistry, "taiga");
         biomeRegistry.freeze();
 
-        PalettedContainerFactory factory = new PalettedContainerFactory(
-                net.minecraft.world.level.chunk.Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
-                Blocks.AIR.defaultBlockState(),
-                null,
-                net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
-                plains,
-                null,
-                null
-        );
+        PalettedContainerFactory factory = createPalettedContainerFactory(biomeRegistry, plains);
 
         verifyDirectRoundTrip(factory, plains, desert, ocean, taiga, ChunkStatus.FULL);
         verifyDirectRoundTrip(factory, plains, desert, ocean, taiga, ChunkStatus.FEATURES);
@@ -231,7 +223,7 @@ public final class VerifyStreamingChunkNbt {
         pdc.putString("pillow:owner", "chris");
         pdc.putInt("pillow:rev", 18);
 
-        return new SerializableChunkData(factory, pos, -4, 123456L, 7890L, status, null, null, UpgradeData.EMPTY,
+        return createSerializableChunkData(factory, pos, -4, 123456L, 7890L, status, null, null, UpgradeData.EMPTY,
                 heightmaps, packedTicks, postProc, true, sections, entities, blockEntities, structures, pdc);
     }
 
@@ -391,7 +383,7 @@ public final class VerifyStreamingChunkNbt {
         dos.writeByte(0); // end block_states
         dos.writeByte(1); dos.writeUTF("Y"); dos.writeByte(0);
         dos.writeByte(0); // end section
-        dos.writeByte(8); dos.writeUTF("Status"); dos.writeUTF("minecraft:full");
+        dos.writeByte(8); dos.writeUTF(curVer >= 5100 ? "status" : "Status"); dos.writeUTF("minecraft:full");
         dos.writeByte(3); dos.writeUTF("xPos"); dos.writeInt(2);
         dos.writeByte(3); dos.writeUTF("zPos"); dos.writeInt(3);
         dos.writeByte(3); dos.writeUTF("DataVersion"); dos.writeInt(curVer);
@@ -440,7 +432,7 @@ public final class VerifyStreamingChunkNbt {
         DataOutputStream negDos = new DataOutputStream(negBaos);
         negDos.writeByte(10); negDos.writeUTF("");
         negDos.writeByte(3); negDos.writeUTF("DataVersion"); negDos.writeInt(curVer);
-        negDos.writeByte(8); negDos.writeUTF("Status"); negDos.writeUTF("minecraft:full");
+        negDos.writeByte(8); negDos.writeUTF(curVer >= 5100 ? "status" : "Status"); negDos.writeUTF("minecraft:full");
         negDos.writeByte(7); negDos.writeUTF("unknown_bad_bytes"); negDos.writeInt(-5);
         negDos.writeByte(0);
         negDos.flush();
@@ -453,7 +445,7 @@ public final class VerifyStreamingChunkNbt {
         DataOutputStream dupDos = new DataOutputStream(dupBaos);
         dupDos.writeByte(10); dupDos.writeUTF("");
         dupDos.writeByte(3); dupDos.writeUTF("DataVersion"); dupDos.writeInt(curVer);
-        dupDos.writeByte(8); dupDos.writeUTF("Status"); dupDos.writeUTF("minecraft:full");
+        dupDos.writeByte(8); dupDos.writeUTF(curVer >= 5100 ? "status" : "Status"); dupDos.writeUTF("minecraft:full");
         dupDos.writeByte(10); dupDos.writeUTF("Heightmaps");
         dupDos.writeByte(12); dupDos.writeUTF("WORLD_SURFACE"); dupDos.writeInt(1); dupDos.writeLong(42L);
         dupDos.writeByte(3); dupDos.writeUTF("WORLD_SURFACE"); dupDos.writeInt(99); // replaces long[] with int -> must drop!
@@ -543,7 +535,7 @@ public final class VerifyStreamingChunkNbt {
                 for (int qy = 0; qy < 4; qy++)
                     for (int qz = 0; qz < 4; qz++)
                         for (int qx = 0; qx < 4; qx++)
-                            if (sa.chunkSection().getNoiseBiome(qx, qy, qz) != sb.chunkSection().getNoiseBiome(qx, qy, qz))
+                            if (getSectionBiomeCompat(sa.chunkSection(), qx, qy, qz) != getSectionBiomeCompat(sb.chunkSection(), qx, qy, qz))
                                 throw new AssertionError("biome mismatch at sec=" + sa.y());
             }
             assertDataLayerEqual("BlockLight", sa.blockLight(), sb.blockLight());
@@ -568,8 +560,8 @@ public final class VerifyStreamingChunkNbt {
         ProblemReporter child = root.forChild(new ProblemReporter.FieldPathElement("items"));
         ProblemReporter grandChild = child.forChild(new ProblemReporter.IndexedPathElement(2));
 
-        if (!root.isEmpty()) throw new AssertionError("Fresh root must be empty");
-        if (root.hasFatalProblems()) throw new AssertionError("Fresh root must not have fatal problems");
+        if (!collectorIsEmpty(root)) throw new AssertionError("Fresh root must be empty");
+        if (collectorHasFatalOrErrors(root)) throw new AssertionError("Fresh root must not have fatal problems");
         if (!root.getReport().isEmpty()) throw new AssertionError("Fresh root getReport must be empty");
         if (!root.getTreeReport().isEmpty()) throw new AssertionError("Fresh root getTreeReport must be empty");
         int[] visited = { 0 };
@@ -577,25 +569,129 @@ public final class VerifyStreamingChunkNbt {
         if (visited[0] != 0) throw new AssertionError("Fresh root forEach must visit 0");
 
         // Report via deeply nested child BEFORE root ever allocated a set
-        grandChild.report(() -> "missing tag");
-        if (root.isEmpty()) throw new AssertionError("Root must be non-empty after child report");
-        if (root.hasFatalProblems()) throw new AssertionError("Non-fatal problem should not mark fatal");
+        grandChild.report(makeProblem("missing tag", false));
+        if (collectorIsEmpty(root)) throw new AssertionError("Root must be non-empty after child report");
+        if (collectorHasFatalOrErrors(root)) throw new AssertionError("Non-fatal problem should not mark fatal");
         String rep = root.getReport();
-        if (!rep.contains("root.items[2]: missing tag")) {
+        if (!rep.contains("root.items[2]: missing tag") && !rep.contains("root.items[2]: WARNING: missing tag")) {
             throw new AssertionError("Unexpected getReport: " + rep);
         }
         String tree = root.getTreeReport();
-        if (!tree.contains("root.items[2]: missing tag")) {
+        if (!tree.contains("root.items[2]: missing tag") && !tree.contains("root.items[2]: WARNING: missing tag")) {
             throw new AssertionError("Unexpected getTreeReport: " + tree);
         }
 
         // Report a fatal problem on root
-        root.report(new ProblemReporter.Problem() {
-            @Override public String description() { return "corrupt"; }
-            @Override public boolean isFatal() { return true; }
-        });
-        if (!root.hasFatalProblems()) throw new AssertionError("Expected fatal problem");
+        root.report(makeProblem("corrupt", true));
+        if (!collectorHasFatalOrErrors(root)) throw new AssertionError("Expected fatal problem");
         root.forEach((p, prob) -> visited[0]++);
         if (visited[0] != 2) throw new AssertionError("Expected 2 problems visited, got " + visited[0]);
+    }
+
+    private static PalettedContainerFactory createPalettedContainerFactory(
+            MappedRegistry<Biome> biomeRegistry, Holder<Biome> defaultBiome) throws Exception {
+        try {
+            return (PalettedContainerFactory) PalettedContainerFactory.class
+                    .getMethod("create", net.minecraft.core.Registry.class)
+                    .invoke(null, biomeRegistry);
+        } catch (NoSuchMethodException ignored) {
+        }
+        var ctor = PalettedContainerFactory.class.getDeclaredConstructors()[0];
+        var blockStrategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+        var biomeStrategy = net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeRegistry.asHolderIdMap());
+        if (ctor.getParameterCount() == 7) {
+            return (PalettedContainerFactory) ctor.newInstance(
+                    blockStrategy, Blocks.AIR.defaultBlockState(), null, biomeStrategy, defaultBiome, null, null);
+        }
+        Object noiseBiomeStrategy = net.minecraft.world.level.chunk.Strategy.class
+                .getMethod("createForNoiseBiomes", net.minecraft.core.IdMap.class)
+                .invoke(null, biomeRegistry.asHolderIdMap());
+        return (PalettedContainerFactory) ctor.newInstance(
+                blockStrategy, Blocks.AIR.defaultBlockState(), null, defaultBiome,
+                noiseBiomeStrategy, null, biomeStrategy, null, null);
+    }
+
+    private static SerializableChunkData createSerializableChunkData(
+            PalettedContainerFactory factory, ChunkPos pos, int minSectionY, long lastUpdateTime, long inhabitedTime,
+            ChunkStatus status, Object blendingData, Object retroGen, UpgradeData upgradeData,
+            Map<Heightmap.Types, long[]> heightmaps, ChunkAccess.PackedTicks packedTicks, ShortList[] postProc,
+            boolean lightCorrect, List<SerializableChunkData.SectionData> sections,
+            List<CompoundTag> entities, List<CompoundTag> blockEntities, CompoundTag structures, CompoundTag pdc) {
+        try {
+            for (var ctor : SerializableChunkData.class.getConstructors()) {
+                int n = ctor.getParameterCount();
+                if (n == 18) {
+                    return (SerializableChunkData) ctor.newInstance(factory, pos, minSectionY, lastUpdateTime, inhabitedTime,
+                            status, blendingData, retroGen, upgradeData, heightmaps, packedTicks, postProc,
+                            lightCorrect, sections, entities, blockEntities, structures, pdc);
+                }
+                if (n == 19) {
+                    return (SerializableChunkData) ctor.newInstance(factory, pos, minSectionY, lastUpdateTime, inhabitedTime,
+                            status, blendingData, retroGen, upgradeData, heightmaps, packedTicks, postProc,
+                            lightCorrect, sections, null, entities, blockEntities, structures, pdc);
+                }
+            }
+            throw new AssertionError("No matching SerializableChunkData constructor found");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static volatile java.lang.reflect.Method SECTION_BIOME_METHOD;
+
+    private static Object getSectionBiomeCompat(LevelChunkSection section, int x, int y, int z) {
+        try {
+            java.lang.reflect.Method m = SECTION_BIOME_METHOD;
+            if (m == null) {
+                try {
+                    m = LevelChunkSection.class.getMethod("getNoiseBiome", int.class, int.class, int.class);
+                } catch (NoSuchMethodException e) {
+                    m = LevelChunkSection.class.getMethod("getBiome", int.class, int.class, int.class);
+                }
+                SECTION_BIOME_METHOD = m;
+            }
+            return m.invoke(section, x, y, z);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static boolean collectorIsEmpty(ProblemReporter.Collector root) {
+        try {
+            try {
+                return (boolean) ProblemReporter.Collector.class.getMethod("isEmpty").invoke(root);
+            } catch (NoSuchMethodException e) {
+                return !(boolean) ProblemReporter.Collector.class.getMethod("hasAnyProblems").invoke(root);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static boolean collectorHasFatalOrErrors(ProblemReporter.Collector root) {
+        try {
+            try {
+                return (boolean) ProblemReporter.Collector.class.getMethod("hasFatalProblems").invoke(root);
+            } catch (NoSuchMethodException e) {
+                return (boolean) ProblemReporter.Collector.class.getMethod("hasErrors").invoke(root);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static ProblemReporter.Problem makeProblem(String desc, boolean fatalOrError) {
+        return (ProblemReporter.Problem) java.lang.reflect.Proxy.newProxyInstance(
+                ProblemReporter.Problem.class.getClassLoader(),
+                new Class<?>[]{ProblemReporter.Problem.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "description" -> desc;
+                    case "isFatal", "isError" -> fatalOrError;
+                    case "descriptionWithLevel" -> (fatalOrError ? "ERROR: " : "WARNING: ") + desc;
+                    case "toString" -> desc;
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
     }
 }

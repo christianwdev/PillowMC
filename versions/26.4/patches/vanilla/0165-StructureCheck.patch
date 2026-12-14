@@ -1,0 +1,221 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java b/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
+index 786fb04..f6d99d1 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/StructureCheck.java
+@@ -44,7 +44,7 @@ public class StructureCheck {
+     private final ChunkGenerator chunkGenerator;
+     private final RandomState randomState;
+     private final LevelHeightAccessor heightAccessor;
+-    private final Climate.Sampler climateSampler;
++    private final Object cacheLock = new Object();
+     private final BiomeSource biomeSource;
+     private final long seed;
+     private final Long2ObjectMap<Object2IntMap<Structure>> loadedChunks = new Long2ObjectOpenHashMap();
+@@ -59,42 +59,71 @@ public class StructureCheck {
+         this.randomState = randomState;
+         this.heightAccessor = heightAccessor;
+         this.biomeSource = biomeSource;
+-        this.climateSampler = randomState.createClimateSampler(SamplerContext.builder().enableCaches().build());
+         this.seed = seed;
+     }
+ 
+     public StructureCheckResult checkStart(ChunkPos pos, Structure structure, StructurePlacement placement, boolean requireUnreferenced) {
+         long i = pos.pack();
+-        Object2IntMap<Structure> object2intmap = (Object2IntMap) this.loadedChunks.get(i);
++        Object2IntMap<Structure> object2intmap;
++        boolean knownEmptyInStorage;
++        synchronized (this.cacheLock) {
++            object2intmap = (Object2IntMap) this.loadedChunks.get(i);
++            if (object2intmap != null) {
++                return this.checkStructureInfo(object2intmap, structure, requireUnreferenced);
++            }
++            knownEmptyInStorage = this.chunksWithoutStartsInStorage.contains(i);
++        }
+ 
+-        if (object2intmap != null) {
+-            return this.checkStructureInfo(object2intmap, structure, requireUnreferenced);
+-        } else {
+-            if (!this.chunksWithoutStartsInStorage.contains(i)) {
+-                StructureCheckResult structurecheckresult = this.tryLoadFromStorage(pos, structure, requireUnreferenced);
++        if (!knownEmptyInStorage) {
++            StructureCheckResult structurecheckresult = this.tryLoadFromStorage(pos, structure, requireUnreferenced);
+ 
+-                if (structurecheckresult != null) {
+-                    return structurecheckresult;
+-                }
++            if (structurecheckresult != null) {
++                return structurecheckresult;
++            }
+ 
++            synchronized (this.cacheLock) {
++                Object2IntMap<Structure> raced = (Object2IntMap) this.loadedChunks.get(i);
++                if (raced != null) {
++                    return this.checkStructureInfo(raced, structure, requireUnreferenced);
++                }
+                 if (this.chunksWithoutStartsInStorage.size() >= 131072) {
+                     this.chunksWithoutStartsInStorage.clear();
+                 }
+ 
+                 this.chunksWithoutStartsInStorage.add(i);
+             }
++        }
+ 
+-            if (!placement.applyAdditionalChunkRestrictions(pos.x(), pos.z(), this.seed)) {
+-                return StructureCheckResult.START_NOT_PRESENT;
+-            } else {
+-                boolean flag1 = ((Long2BooleanMap) this.featureChecks.computeIfAbsent(structure, (structure1) -> {
+-                    return new Long2BooleanOpenHashMap();
+-                })).computeIfAbsent(i, (j) -> {
+-                    return this.canCreateStructure(pos, structure);
+-                });
+-
+-                return !flag1 ? StructureCheckResult.START_NOT_PRESENT : StructureCheckResult.CHUNK_LOAD_NEEDED;
++        if (!placement.applyAdditionalChunkRestrictions(pos.x(), pos.z(), this.seed)) {
++            return StructureCheckResult.START_NOT_PRESENT;
++        } else {
++            boolean cachedFound = false;
++            boolean cachedVal = false;
++            synchronized (this.cacheLock) {
++                Object2IntMap<Structure> raced = (Object2IntMap) this.loadedChunks.get(i);
++                if (raced != null) {
++                    return this.checkStructureInfo(raced, structure, requireUnreferenced);
++                }
++                Long2BooleanMap fc = this.featureChecks.get(structure);
++                if (fc != null && fc.containsKey(i)) {
++                    cachedFound = true;
++                    cachedVal = fc.get(i);
++                }
+             }
++            boolean flag1 = cachedFound ? cachedVal : this.canCreateStructure(pos, structure);
++            if (!cachedFound) {
++                synchronized (this.cacheLock) {
++                    Object2IntMap<Structure> raced = (Object2IntMap) this.loadedChunks.get(i);
++                    if (raced != null) {
++                        return this.checkStructureInfo(raced, structure, requireUnreferenced);
++                    }
++                    ((Long2BooleanMap) this.featureChecks.computeIfAbsent(structure, (structure1) -> {
++                        return new Long2BooleanOpenHashMap();
++                    })).put(i, flag1);
++                }
++            }
++
++            return !flag1 ? StructureCheckResult.START_NOT_PRESENT : StructureCheckResult.CHUNK_LOAD_NEEDED;
+         }
+     }
+ 
+@@ -102,7 +131,6 @@ public class StructureCheck {
+         HolderGetter.Provider holdergetter_provider = this.registryAccess;
+         ChunkGenerator chunkgenerator = this.chunkGenerator;
+         BiomeSource biomesource = this.biomeSource;
+-        Climate.Sampler climate_sampler = this.climateSampler;
+         RandomState randomstate = this.randomState;
+         StructureTemplateManager structuretemplatemanager = this.structureTemplateManager;
+         long i = this.seed;
+@@ -110,7 +138,13 @@ public class StructureCheck {
+         HolderSet holderset = structure.biomes();
+ 
+         Objects.requireNonNull(holderset);
+-        return structure.findValidGenerationPoint(new Structure.GenerationContext(holdergetter_provider, chunkgenerator, biomesource, climate_sampler, randomstate, structuretemplatemanager, i, pos, levelheightaccessor, holderset::contains)).isPresent();
++        SamplerContext context = SamplerContext.builder().enableCaches().build();
++        try {
++            Climate.Sampler climate_sampler = randomstate.createClimateSampler(context);
++            return structure.findValidGenerationPoint(new Structure.GenerationContext(holdergetter_provider, chunkgenerator, biomesource, climate_sampler, randomstate, structuretemplatemanager, i, pos, levelheightaccessor, holderset::contains)).isPresent();
++        } finally {
++            context.releaseCachedBuffers();
++        }
+     }
+ 
+     private @Nullable StructureCheckResult tryLoadFromStorage(ChunkPos pos, Structure structure, boolean requireUnreferenced) {
+@@ -131,8 +165,10 @@ public class StructureCheck {
+             if (object2intmap == null) {
+                 return null;
+             } else {
+-                this.storeFullResults(pos.pack(), object2intmap);
+-                return this.checkStructureInfo(object2intmap, structure, requireUnreferenced);
++                synchronized (this.cacheLock) {
++                    Object2IntMap<Structure> stored = this.storeFullResultsIfAbsentLocked(pos.pack(), object2intmap);
++                    return this.checkStructureInfo(stored, structure, requireUnreferenced);
++                }
+             }
+         }
+     }
+@@ -149,35 +185,60 @@ public class StructureCheck {
+ 
+     public void onStructureLoad(ChunkPos pos, Map<Structure, StructureStart> starts) {
+         long i = pos.pack();
+-        Object2IntMap<Structure> object2intmap = new Object2IntOpenHashMap();
+-
+-        starts.forEach((structure, structurestart) -> {
+-            object2intmap.put(structure, structurestart.getReferences());
+-        });
++        Object2IntMap<Structure> object2intmap;
++        if (starts.isEmpty()) {
++            object2intmap = Object2IntMaps.emptyMap();
++        } else {
++            object2intmap = new Object2IntOpenHashMap();
++            starts.forEach((structure, structurestart) -> {
++                object2intmap.put(structure, structurestart.getReferences());
++            });
++        }
+         this.storeFullResults(i, object2intmap);
+     }
+ 
+     private void storeFullResults(long posKey, Object2IntMap<Structure> starts) {
+-        this.loadedChunks.put(posKey, deduplicateEmptyMap(starts));
+-        this.featureChecks.values().forEach((long2booleanmap) -> {
+-            long2booleanmap.remove(posKey);
+-        });
++        synchronized (this.cacheLock) {
++            this.loadedChunks.put(posKey, deduplicateEmptyMap(starts));
++            if (!this.featureChecks.isEmpty()) {
++                this.featureChecks.values().forEach((long2booleanmap) -> {
++                    long2booleanmap.remove(posKey);
++                });
++            }
++            this.chunksWithoutStartsInStorage.remove(posKey);
++        }
++    }
++
++    private Object2IntMap<Structure> storeFullResultsIfAbsentLocked(long posKey, Object2IntMap<Structure> starts) {
++        Object2IntMap<Structure> existing = this.loadedChunks.get(posKey);
++        if (existing != null) {
++            return existing;
++        }
++        Object2IntMap<Structure> dedup = deduplicateEmptyMap(starts);
++        this.loadedChunks.put(posKey, dedup);
++        if (!this.featureChecks.isEmpty()) {
++            this.featureChecks.values().forEach((long2booleanmap) -> {
++                long2booleanmap.remove(posKey);
++            });
++        }
+         this.chunksWithoutStartsInStorage.remove(posKey);
++        return dedup;
+     }
+ 
+     public void incrementReference(ChunkPos chunkPos, Structure structure) {
+         long i = chunkPos.pack();
++        synchronized (this.cacheLock) {
++            this.loadedChunks.compute(i, (olong, object2intmap) -> {
++                if (object2intmap == null || object2intmap.isEmpty()) {
++                    object2intmap = new Object2IntOpenHashMap();
++                }
+ 
+-        this.loadedChunks.compute(i, (olong, object2intmap) -> {
+-            if (object2intmap == null || object2intmap.isEmpty()) {
+-                object2intmap = new Object2IntOpenHashMap();
+-            }
+-
+-            object2intmap.computeInt(structure, (structure1, integer) -> {
+-                return integer == null ? 1 : integer + 1;
++                object2intmap.computeInt(structure, (structure1, integer) -> {
++                    return integer == null ? 1 : integer + 1;
++                });
++                return object2intmap;
+             });
+-            return object2intmap;
+-        });
+-        this.chunksWithoutStartsInStorage.remove(i);
++            this.chunksWithoutStartsInStorage.remove(i);
++        }
+     }
+ }

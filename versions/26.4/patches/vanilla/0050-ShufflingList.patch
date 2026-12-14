@@ -1,0 +1,91 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/behavior/ShufflingList.java b/src/main/java/net/minecraft/world/entity/ai/behavior/ShufflingList.java
+index 08e942c..c55b069 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/behavior/ShufflingList.java
++++ b/src/main/java/net/minecraft/world/entity/ai/behavior/ShufflingList.java
+@@ -17,6 +17,7 @@ import net.minecraft.util.RandomSource;
+ 
+ public class ShufflingList<U> implements Iterable<U> {
+ 
++    private static final Comparator<ShufflingList.WeightedEntry<?>> WEIGHT_COMPARATOR = Comparator.comparingDouble(ShufflingList.WeightedEntry::getRandWeight);
+     protected final List<ShufflingList.WeightedEntry<U>> entries;
+     private final RandomSource random = RandomSource.create();
+ 
+@@ -40,10 +41,40 @@ public class ShufflingList<U> implements Iterable<U> {
+     }
+ 
+     public ShufflingList<U> shuffle() {
+-        this.entries.forEach((shufflinglist_weightedentry) -> {
+-            shufflinglist_weightedentry.setRandom(this.random.nextFloat());
+-        });
+-        this.entries.sort(Comparator.comparingDouble(ShufflingList.WeightedEntry::getRandWeight));
++        List<ShufflingList.WeightedEntry<U>> list = this.entries;
++        int n = list.size();
++        if (n <= 1) {
++            if (n == 1) {
++                list.get(0).setRandom(this.random.nextFloat());
++            }
++            return this;
++        }
++        RandomSource rng = this.random;
++        for (int i = 0; i < n; ++i) {
++            list.get(i).setRandom(rng.nextFloat());
++        }
++        if (n == 2) {
++            ShufflingList.WeightedEntry<U> a = list.get(0);
++            ShufflingList.WeightedEntry<U> b = list.get(1);
++            if (Double.compare(a.randWeight, b.randWeight) > 0) {
++                list.set(0, b);
++                list.set(1, a);
++            }
++        } else if (n <= 16) {
++            // Stable insertion sort avoids Comparator & TimSort scratch allocations for small behavior lists
++            for (int i = 1; i < n; ++i) {
++                ShufflingList.WeightedEntry<U> key = list.get(i);
++                double kw = key.randWeight;
++                int j = i - 1;
++                while (j >= 0 && Double.compare(list.get(j).randWeight, kw) > 0) {
++                    list.set(j + 1, list.get(j));
++                    --j;
++                }
++                list.set(j + 1, key);
++            }
++        } else {
++            list.sort(WEIGHT_COMPARATOR);
++        }
+         return this;
+     }
+ 
+@@ -75,7 +106,14 @@ public class ShufflingList<U> implements Iterable<U> {
+         }
+ 
+         private void setRandom(float random) {
+-            this.randWeight = -Math.pow((double) random, (double) (1.0F / (float) this.weight));
++            int w = this.weight;
++            if (w == 1) {
++                this.randWeight = -(double) random;
++            } else if (w == 2) {
++                this.randWeight = -Math.sqrt((double) random);
++            } else {
++                this.randWeight = -Math.pow((double) random, (double) (1.0F / (float) w));
++            }
+         }
+ 
+         public T getData() {
+@@ -93,13 +131,10 @@ public class ShufflingList<U> implements Iterable<U> {
+         public static <E> Codec<ShufflingList.WeightedEntry<E>> codec(final Codec<E> elementCodec) {
+             return new Codec<ShufflingList.WeightedEntry<E>>() {
+                 public <T> DataResult<Pair<ShufflingList.WeightedEntry<E>, T>> decode(DynamicOps<T> ops, T input) {
+-                    Dynamic<T> dynamic = new Dynamic(ops, input);
+-                    OptionalDynamic optionaldynamic = dynamic.get("data");
+-                    Codec codec1 = elementCodec;
+-
+-                    Objects.requireNonNull(elementCodec);
+-                    return optionaldynamic.flatMap(codec1::parse).map((object) -> {
+-                        return new ShufflingList.WeightedEntry(object, dynamic.get("weight").asInt(1));
++                    Dynamic<T> dynamic = new Dynamic<>(ops, input);
++                    OptionalDynamic<T> optionaldynamic = dynamic.get("data");
++                    return optionaldynamic.flatMap(elementCodec::parse).map((object) -> {
++                        return new ShufflingList.WeightedEntry<>(object, dynamic.get("weight").asInt(1));
+                     }).map((shufflinglist_weightedentry) -> {
+                         return Pair.of(shufflinglist_weightedentry, ops.empty());
+                     });

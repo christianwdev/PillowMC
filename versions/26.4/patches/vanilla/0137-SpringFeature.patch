@@ -1,0 +1,146 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/SpringFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/SpringFeature.java
+index c581b8b..6cd0cf5 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/SpringFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/SpringFeature.java
+@@ -27,68 +27,91 @@ public record SpringFeature(FluidState state, boolean requiresBlockBelow, int ro
+ 
+     @Override
+     public boolean place(WorldGenLevel level, ChunkGenerator chunkGenerator, RandomSource random, BlockPos origin) {
++        if (level.getClass() != net.minecraft.server.level.WorldGenRegion.class) {
++            return placeGeneric(level, origin);
++        }
++        // PillowMC: single MutableBlockPos and deduplicated neighbor reads on exact WorldGenRegion (6 lookups, 0 allocs).
++        int ox = origin.getX();
++        int oy = origin.getY();
++        int oz = origin.getZ();
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++
++        if (!level.getBlockState(mpos.set(ox, oy + 1, oz)).is(this.validBlocks)) {
++            return false;
++        }
++        BlockState belowState = null;
++        boolean belowValid = false;
++        if (this.requiresBlockBelow) {
++            belowState = level.getBlockState(mpos.set(ox, oy - 1, oz));
++            belowValid = belowState.is(this.validBlocks);
++            if (!belowValid) {
++                return false;
++            }
++        }
++        BlockState centerState = level.getBlockState(origin);
++        if (!centerState.isAir() && !centerState.is(this.validBlocks)) {
++            return false;
++        }
++
++        BlockState westState = level.getBlockState(mpos.set(ox - 1, oy, oz));
++        BlockState eastState = level.getBlockState(mpos.set(ox + 1, oy, oz));
++        BlockState northState = level.getBlockState(mpos.set(ox, oy, oz - 1));
++        BlockState southState = level.getBlockState(mpos.set(ox, oy, oz + 1));
++        if (belowState == null) {
++            belowState = level.getBlockState(mpos.set(ox, oy - 1, oz));
++            belowValid = belowState.is(this.validBlocks);
++        }
++
++        int rock = belowValid ? 1 : 0;
++        if (westState.is(this.validBlocks)) ++rock;
++        if (eastState.is(this.validBlocks)) ++rock;
++        if (northState.is(this.validBlocks)) ++rock;
++        if (southState.is(this.validBlocks)) ++rock;
++
++        int hole = belowState.isAir() ? 1 : 0;
++        if (westState.isAir()) ++hole;
++        if (eastState.isAir()) ++hole;
++        if (northState.isAir()) ++hole;
++        if (southState.isAir()) ++hole;
++
++        if (rock == this.rockCount && hole == this.holeCount) {
++            level.setBlock(origin, this.state.createLegacyBlock(), 2);
++            level.scheduleTick(origin, this.state.getType(), 0);
++            return true;
++        }
++        return false;
++    }
++
++    private boolean placeGeneric(WorldGenLevel level, BlockPos origin) {
+         if (!level.getBlockState(origin.above()).is(this.validBlocks)) {
+             return false;
+         } else if (this.requiresBlockBelow && !level.getBlockState(origin.below()).is(this.validBlocks)) {
+             return false;
+         } else {
+             BlockState blockstate = level.getBlockState(origin);
+-
+             if (!blockstate.isAir() && !blockstate.is(this.validBlocks)) {
+                 return false;
+             } else {
+-                int i = 0;
+-                int j = 0;
+-
+-                if (level.getBlockState(origin.west()).is(this.validBlocks)) {
+-                    ++j;
+-                }
+-
+-                if (level.getBlockState(origin.east()).is(this.validBlocks)) {
+-                    ++j;
+-                }
+-
+-                if (level.getBlockState(origin.north()).is(this.validBlocks)) {
+-                    ++j;
+-                }
+-
+-                if (level.getBlockState(origin.south()).is(this.validBlocks)) {
+-                    ++j;
+-                }
+-
+-                if (level.getBlockState(origin.below()).is(this.validBlocks)) {
+-                    ++j;
+-                }
+-
+-                int k = 0;
+-
+-                if (level.isEmptyBlock(origin.west())) {
+-                    ++k;
+-                }
+-
+-                if (level.isEmptyBlock(origin.east())) {
+-                    ++k;
+-                }
+-
+-                if (level.isEmptyBlock(origin.north())) {
+-                    ++k;
+-                }
+-
+-                if (level.isEmptyBlock(origin.south())) {
+-                    ++k;
+-                }
+-
+-                if (level.isEmptyBlock(origin.below())) {
+-                    ++k;
+-                }
+-
+-                if (j == this.rockCount && k == this.holeCount) {
++                int rock = 0;
++                if (level.getBlockState(origin.west()).is(this.validBlocks)) ++rock;
++                if (level.getBlockState(origin.east()).is(this.validBlocks)) ++rock;
++                if (level.getBlockState(origin.north()).is(this.validBlocks)) ++rock;
++                if (level.getBlockState(origin.south()).is(this.validBlocks)) ++rock;
++                if (level.getBlockState(origin.below()).is(this.validBlocks)) ++rock;
++
++                int hole = 0;
++                if (level.isEmptyBlock(origin.west())) ++hole;
++                if (level.isEmptyBlock(origin.east())) ++hole;
++                if (level.isEmptyBlock(origin.north())) ++hole;
++                if (level.isEmptyBlock(origin.south())) ++hole;
++                if (level.isEmptyBlock(origin.below())) ++hole;
++
++                if (rock == this.rockCount && hole == this.holeCount) {
+                     level.setBlock(origin, this.state.createLegacyBlock(), 2);
+                     level.scheduleTick(origin, this.state.getType(), 0);
+-                    ++i;
++                    return true;
+                 }
+-
+-                return i > 0;
++                return false;
+             }
+         }
+     }

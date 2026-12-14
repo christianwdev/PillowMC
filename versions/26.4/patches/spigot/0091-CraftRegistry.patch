@@ -1,0 +1,71 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftRegistry.java b/src/main/java/org/bukkit/craftbukkit/CraftRegistry.java
+index f0bc31bac..2069a1ea5 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftRegistry.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftRegistry.java
+@@ -98,10 +98,34 @@ public class CraftRegistry<B extends Keyed, M> implements Registry<B> {
+      * @param bukkitRegistry the bukkit registry to use
+      * @return the bukkit representation of the minecraft value
+      */
++    @SuppressWarnings("unchecked")
+     public static <B extends Keyed, M> B minecraftToBukkit(M minecraft, ResourceKey<net.minecraft.core.Registry<M>> registryKey, Registry<B> bukkitRegistry) {
+         Preconditions.checkArgument(minecraft != null);
+ 
+         net.minecraft.core.Registry<M> registry = CraftRegistry.getMinecraftRegistry(registryKey);
++        if (bukkitRegistry instanceof CraftRegistry<?, ?> rawCraft) {
++            CraftRegistry<B, M> craftReg = (CraftRegistry<B, M>) rawCraft;
++            if (craftReg.minecraftRegistry == registry) {
++                int id = registry.getId(minecraft);
++                java.util.concurrent.atomic.AtomicReferenceArray<B> arr = craftReg.reverseById;
++                if (id >= 0 && id < arr.length() && registry.byId(id) == minecraft) {
++                    B cached = arr.get(id);
++                    if (cached != null) {
++                        return cached;
++                    }
++                    B bukkit = craftReg.get(CraftNamespacedKey.fromMinecraft(registry.getResourceKey(minecraft)
++                            .orElseThrow(() -> new IllegalStateException(String.format("Cannot convert '%s' to bukkit representation, since it is not registered.", minecraft))).identifier()));
++                    Preconditions.checkArgument(bukkit != null);
++                    if (!arr.compareAndSet(id, null, bukkit)) {
++                        B winner = arr.get(id);
++                        if (winner != null) {
++                            return winner;
++                        }
++                    }
++                    return bukkit;
++                }
++            }
++        }
+         B bukkit = bukkitRegistry.get(CraftNamespacedKey.fromMinecraft(registry.getResourceKey(minecraft)
+                 .orElseThrow(() -> new IllegalStateException(String.format("Cannot convert '%s' to bukkit representation, since it is not registered.", minecraft))).identifier()));
+ 
+@@ -263,15 +287,17 @@ public class CraftRegistry<B extends Keyed, M> implements Registry<B> {
+     }
+ 
+     private final Class<? super B> bukkitClass;
+-    private final Map<NamespacedKey, B> cache = new HashMap<>();
++    private final Map<NamespacedKey, B> cache = new java.util.concurrent.ConcurrentHashMap<>();
+     private final net.minecraft.core.Registry<M> minecraftRegistry;
++    private final java.util.concurrent.atomic.AtomicReferenceArray<B> reverseById;
+     private final BiFunction<NamespacedKey, Holder<M>, B> minecraftToBukkit;
+     private final BiFunction<NamespacedKey, ApiVersion, NamespacedKey> updater;
+-    private boolean init;
++    private volatile boolean init;
+ 
+     public CraftRegistry(Class<? super B> bukkitClass, net.minecraft.core.Registry<M> minecraftRegistry, BiFunction<NamespacedKey, Holder<M>, B> minecraftToBukkit, BiFunction<NamespacedKey, ApiVersion, NamespacedKey> updater) {
+         this.bukkitClass = bukkitClass;
+         this.minecraftRegistry = minecraftRegistry;
++        this.reverseById = new java.util.concurrent.atomic.AtomicReferenceArray<>(minecraftRegistry.size());
+         this.minecraftToBukkit = minecraftToBukkit;
+         this.updater = updater;
+     }
+@@ -313,9 +339,8 @@ public class CraftRegistry<B extends Keyed, M> implements Registry<B> {
+             return null;
+         }
+ 
+-        cache.put(namespacedKey, bukkit);
+-
+-        return bukkit;
++        B existing = cache.putIfAbsent(namespacedKey, bukkit);
++        return existing != null ? existing : bukkit;
+     }
+ 
+     @NotNull

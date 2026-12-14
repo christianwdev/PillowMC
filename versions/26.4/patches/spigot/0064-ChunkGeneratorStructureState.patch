@@ -1,0 +1,49 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGeneratorStructureState.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGeneratorStructureState.java
+index be5e3caa2..05a3b0ae1 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/ChunkGeneratorStructureState.java
++++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGeneratorStructureState.java
+@@ -47,7 +47,8 @@ public class ChunkGeneratorStructureState {
+     private final long concentricRingsSeed;
+     private final Map<Structure, List<StructurePlacement>> placementsForStructure = new Object2ObjectOpenHashMap();
+     private final Map<ConcentricRingsStructurePlacement, CompletableFuture<List<ChunkPos>>> ringPositions = new Object2ObjectArrayMap();
+-    private boolean hasGeneratedPositions;
++    private volatile boolean hasGeneratedPositions;
++    private volatile @Nullable CompletableFuture<Void> allRingsFuture;
+     private final ChunkPos origin;
+     private final List<Holder<StructureSet>> possibleStructureSets;
+ 
+@@ -250,12 +251,32 @@ public class ChunkGeneratorStructureState {
+ 
+     public void ensureStructuresGenerated() {
+         if (!this.hasGeneratedPositions) {
+-            this.generatePositions();
+-            this.hasGeneratedPositions = true;
++            synchronized (this) {
++                if (!this.hasGeneratedPositions) {
++                    this.generatePositions();
++                    if (this.ringPositions.isEmpty()) {
++                        this.allRingsFuture = CompletableFuture.completedFuture(null);
++                    } else {
++                        this.allRingsFuture = CompletableFuture.allOf(this.ringPositions.values().toArray(CompletableFuture[]::new));
++                    }
++                    this.hasGeneratedPositions = true;
++                }
++            }
+         }
+ 
+     }
+ 
++    // PillowMC: non-blocking readiness future so parallel STRUCTURE_STARTS never park ForkJoinPool workers on ringPositions.join()
++    public CompletableFuture<Void> ensureStructuresGeneratedAsync() {
++        CompletableFuture<Void> f = this.allRingsFuture;
++        if (f != null) {
++            return f;
++        }
++        this.ensureStructuresGenerated();
++        f = this.allRingsFuture;
++        return f != null ? f : CompletableFuture.completedFuture(null);
++    }
++
+     public @Nullable List<ChunkPos> getRingPositionsFor(ConcentricRingsStructurePlacement placement) {
+         this.ensureStructuresGenerated();
+         CompletableFuture<List<ChunkPos>> completablefuture = (CompletableFuture) this.ringPositions.get(placement);

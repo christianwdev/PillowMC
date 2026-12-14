@@ -1,0 +1,81 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/FireBlock.java b/src/main/java/net/minecraft/world/level/block/FireBlock.java
+index 1a0607510..5cc4484aa 100644
+--- a/src/main/java/net/minecraft/world/level/block/FireBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/FireBlock.java
+@@ -236,23 +236,44 @@ public class FireBlock extends BaseFireBlock {
+         }
+     }
+ 
++    private static final Direction[] DIRECTIONS = Direction.values();
++
+     protected boolean isNearRain(Level level, BlockPos testPos) {
+-        return level.isRainingAt(testPos) || level.isRainingAt(testPos.west()) || level.isRainingAt(testPos.east()) || level.isRainingAt(testPos.north()) || level.isRainingAt(testPos.south());
++        if (!level.isRaining()) {
++            return false;
++        }
++        if (level.isRainingAt(testPos)) {
++            return true;
++        }
++        int x = testPos.getX(), y = testPos.getY(), z = testPos.getZ();
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        return level.isRainingAt(mpos.set(x - 1, y, z))
++                || level.isRainingAt(mpos.set(x + 1, y, z))
++                || level.isRainingAt(mpos.set(x, y, z - 1))
++                || level.isRainingAt(mpos.set(x, y, z + 1));
+     }
+ 
+     private int getBurnOdds(BlockState state) {
+-        return (Boolean) state.getValueOrElse(BlockStateProperties.WATERLOGGED, false) ? 0 : this.burnOdds.getInt(state.getBlock());
++        int odds = this.burnOdds.getInt(state.getBlock());
++        if (odds == 0) {
++            return 0;
++        }
++        return (Boolean) state.getValueOrElse(BlockStateProperties.WATERLOGGED, false) ? 0 : odds;
+     }
+ 
+     private int getIgniteOdds(BlockState state) {
+-        return (Boolean) state.getValueOrElse(BlockStateProperties.WATERLOGGED, false) ? 0 : this.igniteOdds.getInt(state.getBlock());
++        int odds = this.igniteOdds.getInt(state.getBlock());
++        if (odds == 0) {
++            return 0;
++        }
++        return (Boolean) state.getValueOrElse(BlockStateProperties.WATERLOGGED, false) ? 0 : odds;
+     }
+ 
+     private void checkBurnOut(Level level, BlockPos pos, int chance, RandomSource random, int age, BlockPos sourceposition) { // CraftBukkit add sourceposition
+-        int k = this.getBurnOdds(level.getBlockState(pos));
++        BlockState blockstate = level.getBlockState(pos);
++        int k = this.getBurnOdds(blockstate);
+ 
+         if (random.nextInt(chance) < k) {
+-            BlockState blockstate = level.getBlockState(pos);
+ 
+             // CraftBukkit start
+             org.bukkit.block.Block theBlock = level.getWorld().getBlockAt(pos.getX(), pos.getY(), pos.getZ());
+@@ -294,8 +315,10 @@ public class FireBlock extends BaseFireBlock {
+     }
+ 
+     private boolean isValidFireLocation(BlockGetter level, BlockPos pos) {
+-        for (Direction direction : Direction.values()) {
+-            if (this.canBurn(level.getBlockState(pos.relative(direction)))) {
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        for (Direction direction : DIRECTIONS) {
++            mpos.setWithOffset(pos, direction);
++            if (this.canBurn(level.getBlockState(mpos))) {
+                 return true;
+             }
+         }
+@@ -308,9 +331,11 @@ public class FireBlock extends BaseFireBlock {
+             return 0;
+         } else {
+             int i = 0;
++            BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+ 
+-            for (Direction direction : Direction.values()) {
+-                BlockState blockstate = level.getBlockState(pos.relative(direction));
++            for (Direction direction : DIRECTIONS) {
++                mpos.setWithOffset(pos, direction);
++                BlockState blockstate = level.getBlockState(mpos);
+ 
+                 i = Math.max(this.getIgniteOdds(blockstate), i);
+             }

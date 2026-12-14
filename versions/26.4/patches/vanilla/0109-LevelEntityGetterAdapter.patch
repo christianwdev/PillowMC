@@ -1,0 +1,112 @@
+diff --git a/src/main/java/net/minecraft/world/level/entity/LevelEntityGetterAdapter.java b/src/main/java/net/minecraft/world/level/entity/LevelEntityGetterAdapter.java
+index 2b8bdb2..3c36446 100644
+--- a/src/main/java/net/minecraft/world/level/entity/LevelEntityGetterAdapter.java
++++ b/src/main/java/net/minecraft/world/level/entity/LevelEntityGetterAdapter.java
+@@ -36,9 +36,106 @@ public class LevelEntityGetterAdapter<T extends EntityAccess> implements LevelEn
+         this.visibleEntities.getEntities(type, consumer);
+     }
+ 
++    private static final ClassValue<Boolean> PILLOW_OVERRIDES_GET_AABB = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != LevelEntityGetterAdapter.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("get", AABB.class, Consumer.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    private boolean delegatesToGetAabb() {
++        return this.getClass() != LevelEntityGetterAdapter.class && PILLOW_OVERRIDES_GET_AABB.get(this.getClass());
++    }
++
+     @Override
+     public void get(AABB bb, Consumer<T> output) {
+-        this.sectionStorage.getEntities(bb, AbortableIterationConsumer.forConsumer(output));
++        // PillowMC: zero-lambda direct section scan
++        this.sectionStorage.forEachEntity(bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ, output);
++    }
++
++    @Override
++    public boolean hasAnyHardCollidable() {
++        return this.delegatesToGetAabb() || this.sectionStorage.hasAnyHardCollidable();
++    }
++
++    @Override
++    public boolean hasAnyContainerEntity() {
++        return this.delegatesToGetAabb() || this.sectionStorage.hasAnyContainerEntity();
++    }
++
++    @Override
++    public void get(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, Consumer<T> output) {
++        if (this.delegatesToGetAabb()) {
++            this.get(new AABB(minX, minY, minZ, maxX, maxY, maxZ), output);
++            return;
++        }
++        this.sectionStorage.forEachEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++    }
++
++    @Override
++    public void getHardCollidable(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, Consumer<T> output) {
++        if (this.delegatesToGetAabb()) {
++            this.get(new AABB(minX, minY, minZ, maxX, maxY, maxZ), output);
++            return;
++        }
++        this.sectionStorage.forEachHardCollidableEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++    }
++
++    @Override
++    public void getContainerEntities(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, Consumer<T> output) {
++        if (this.delegatesToGetAabb()) {
++            this.get(new AABB(minX, minY, minZ, maxX, maxY, maxZ), output);
++            return;
++        }
++        this.sectionStorage.forEachContainerEntity(minX, minY, minZ, maxX, maxY, maxZ, output);
++    }
++
++    @Override
++    public boolean pillowSupportsFastCollection() {
++        return !this.delegatesToGetAabb();
++    }
++
++    @Override
++    public java.util.@org.jspecify.annotations.Nullable ArrayList<net.minecraft.world.entity.Entity> collectPushableEntities(
++            net.minecraft.server.level.@org.jspecify.annotations.Nullable ServerLevel serverLevel,
++            net.minecraft.world.entity.Entity pusher, boolean pusherVerified,
++            double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
++        return this.sectionStorage.collectPushableEntities(serverLevel, pusher, pusherVerified, minX, minY, minZ, maxX, maxY, maxZ);
++    }
++
++    @Override
++    public void collectMatchingEntities(
++            @org.jspecify.annotations.Nullable T except,
++            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
++            java.util.function.Predicate<? super T> selector,
++            java.util.List<T> out) {
++        if (this.delegatesToGetAabb()) {
++            this.get(new AABB(minX, minY, minZ, maxX, maxY, maxZ), (entity) -> {
++                if (entity != except && selector.test(entity)) {
++                    out.add(entity);
++                }
++            });
++            return;
++        }
++        this.sectionStorage.collectMatchingEntities(except, minX, minY, minZ, maxX, maxY, maxZ, selector, out);
++    }
++
++    @Override
++    public void getActivationEntities(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, int currentTick, Consumer<T> output) {
++        if (this.delegatesToGetAabb()) {
++            this.get(new AABB(minX, minY, minZ, maxX, maxY, maxZ), output);
++            return;
++        }
++        this.sectionStorage.forEachActivationEntity(minX, minY, minZ, maxX, maxY, maxZ, currentTick, output);
+     }
+ 
+     @Override

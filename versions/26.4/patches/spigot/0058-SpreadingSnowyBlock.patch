@@ -1,0 +1,84 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/SpreadingSnowyBlock.java b/src/main/java/net/minecraft/world/level/block/SpreadingSnowyBlock.java
+index 123c8bca4..6865bd57c 100644
+--- a/src/main/java/net/minecraft/world/level/block/SpreadingSnowyBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/SpreadingSnowyBlock.java
+@@ -23,49 +23,56 @@ public abstract class SpreadingSnowyBlock extends SnowyBlock {
+         this.baseBlock = baseBlock;
+     }
+ 
+-    private static boolean canStayAlive(BlockState state, LevelReader level, BlockPos pos) {
+-        BlockPos blockpos1 = pos.above();
+-        BlockState blockstate1 = level.getBlockState(blockpos1);
+-
+-        if (blockstate1.is(Blocks.SNOW) && (Integer) blockstate1.getValue(SnowLayerBlock.LAYERS) == 1) {
++    private static boolean canStayAliveWithAbove(BlockState state, BlockState aboveState) {
++        if (aboveState.is(Blocks.SNOW) && (Integer) aboveState.getValue(SnowLayerBlock.LAYERS) == 1) {
+             return true;
+-        } else if (blockstate1.getFluidState().isFull()) {
++        } else if (aboveState.getFluidState().isFull()) {
+             return false;
+         } else {
+-            int i = LightEngine.getLightDampeningInto(state, blockstate1, Direction.UP, blockstate1.getLightDampening());
++            int i = LightEngine.getLightDampeningInto(state, aboveState, Direction.UP, aboveState.getLightDampening());
+ 
+             return i < 15;
+         }
+     }
+ 
+-    private static boolean canPropagate(BlockState state, LevelReader level, BlockPos pos) {
+-        BlockPos blockpos1 = pos.above();
+-
+-        return canStayAlive(state, level, pos) && !level.getFluidState(blockpos1).is(FluidTags.WATER);
+-    }
+-
+     @Override
+     protected void randomTick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+-        Registry<Block> registry = level.registryAccess().lookupOrThrow(Registries.BLOCK);
+-        Optional<Block> optional = registry.getOptional(this.baseBlock);
++        Block base = this.baseBlock == Blocks.DIRT.builtInRegistryHolder().key()
++                ? Blocks.DIRT
++                : level.registryAccess().lookupOrThrow(Registries.BLOCK).getOptional(this.baseBlock).orElse(null);
++
++        if (base != null) {
++            BlockPos above = pos.above();
++            BlockState aboveState = level.getBlockState(above);
+ 
+-        if (!optional.isEmpty()) {
+-            if (!canStayAlive(state, level, pos)) {
++            if (!canStayAliveWithAbove(state, aboveState)) {
+                 // CraftBukkit start
+-                if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockFadeEvent(level, pos, ((Block) optional.get()).defaultBlockState()).isCancelled()) {
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockFadeEvent(level, pos, base.defaultBlockState()).isCancelled()) {
+                     return;
+                 }
+                 // CraftBukkit end
+-                level.setBlockAndUpdate(pos, ((Block) optional.get()).defaultBlockState());
++                level.setBlockAndUpdate(pos, base.defaultBlockState());
+             } else {
+-                if (level.getMaxLocalRawBrightness(pos.above()) >= 9) {
++                if (level.getMaxLocalRawBrightness(above) >= 9) {
+                     BlockState blockstate1 = this.defaultBlockState();
++                    BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++                    BlockPos.MutableBlockPos mAbove = new BlockPos.MutableBlockPos();
++                    int px = pos.getX();
++                    int py = pos.getY();
++                    int pz = pos.getZ();
+ 
+                     for (int i = 0; i < 4; ++i) {
+-                        BlockPos blockpos1 = pos.offset(random.nextInt(3) - 1, random.nextInt(5) - 3, random.nextInt(3) - 1);
++                        int tx = px + random.nextInt(3) - 1;
++                        int ty = py + random.nextInt(5) - 3;
++                        int tz = pz + random.nextInt(3) - 1;
++                        mpos.set(tx, ty, tz);
+ 
+-                        if (level.getBlockState(blockpos1).is((Block) optional.get()) && canPropagate(blockstate1, level, blockpos1)) {
+-                            level.setBlockAndUpdate(blockpos1, (BlockState) blockstate1.setValue(SpreadingSnowyBlock.SNOWY, isSnowySetting(level.getBlockState(blockpos1.above()))));
++                        if (level.getBlockState(mpos).is(base)) {
++                            mAbove.set(tx, ty + 1, tz);
++                            BlockState targetAbove = level.getBlockState(mAbove);
++                            if (canStayAliveWithAbove(blockstate1, targetAbove) && !targetAbove.getFluidState().is(FluidTags.WATER)) {
++                                level.setBlockAndUpdate(mpos.immutable(), (BlockState) blockstate1.setValue(SpreadingSnowyBlock.SNOWY, isSnowySetting(targetAbove)));
++                            }
+                         }
+                     }
+                 }

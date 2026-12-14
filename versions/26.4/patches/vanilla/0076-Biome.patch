@@ -1,0 +1,58 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/Biome.java b/src/main/java/net/minecraft/world/level/biome/Biome.java
+index f315821..027ca47 100644
+--- a/src/main/java/net/minecraft/world/level/biome/Biome.java
++++ b/src/main/java/net/minecraft/world/level/biome/Biome.java
+@@ -103,8 +103,9 @@ public final class Biome {
+     });
+ 
+     public static void validateRegistry(Registry<Biome> registry, Map<ResourceKey<?>, Exception> loadingErrors) {
+-        List<InnerPlacementError> list = new ArrayList();
+-        Set<Holder<PlacedFeature>> set = new ObjectOpenHashSet();
++        record InnerPlacementError(Holder<PlacedFeature> feature, int stepIndex, int featureIndex, InclusiveRange<Integer> domain) {}
++        List<InnerPlacementError> list = new ArrayList<>();
++        Set<Holder<PlacedFeature>> set = new ObjectOpenHashSet<>();
+ 
+         registry.listElements().forEach((holder_reference) -> {
+             List<HolderSet<PlacedFeature>> list1 = ((Biome) holder_reference.value()).generationSettings.features();
+@@ -112,17 +113,13 @@ public final class Biome {
+             for (int i = 0; i < list1.size(); ++i) {
+                 int j = 0;
+ 
+-                for (Holder<PlacedFeature> holder : (HolderSet) list1.get(i)) {
++                for (Holder<PlacedFeature> holder : list1.get(i)) {
+                     if (!set.add(holder)) {
+                         ++j;
+                     } else {
+                         InclusiveRange<Integer> inclusiverange = getFeaturePlacementDomainInChunk(holder);
+ 
+                         if (!Biome.ALLOWED_FEATURE_DOMAIN_XZ.contains(inclusiverange)) {
+-                            record InnerPlacementError(Holder<PlacedFeature> feature, int stepIndex, int featureIndex, InclusiveRange<Integer> domain) {
+-
+-                            }
+-
+                             list.add(new InnerPlacementError(holder, i, j, inclusiverange));
+                         }
+ 
+@@ -132,7 +129,7 @@ public final class Biome {
+             }
+ 
+             if (!list.isEmpty()) {
+-                String s = (String) list.stream().map((innerplacementerror) -> {
++                String s = list.stream().map((innerplacementerror) -> {
+                     String s1 = innerplacementerror.feature.getRegisteredName();
+ 
+                     return s1 + " (features[" + innerplacementerror.stepIndex + "][" + innerplacementerror.featureIndex + "]) has " + String.valueOf(innerplacementerror.domain);
+@@ -214,11 +211,10 @@ public final class Biome {
+         if (this.warmEnoughToRain(pos, level.getSeaLevel())) {
+             return false;
+         } else {
+-            if (level.isInsideBuildHeight(pos.getY()) && level.getBrightness(LightLayer.BLOCK, pos) < 10) {
++            if (level.isInsideBuildHeight(pos.getY())) {
+                 BlockState blockstate = level.getBlockState(pos);
+-                FluidState fluidstate = level.getFluidState(pos);
+ 
+-                if (fluidstate.isSourceOfType(Fluids.WATER) && blockstate.getBlock() instanceof LiquidBlock) {
++                if (blockstate.getBlock() instanceof LiquidBlock && blockstate.getFluidState().isSourceOfType(Fluids.WATER) && level.getBrightness(LightLayer.BLOCK, pos) < 10) {
+                     if (!checkNeighbors) {
+                         return true;
+                     }

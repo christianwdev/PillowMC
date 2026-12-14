@@ -89,18 +89,32 @@ public final class VerifyGeometry {
         return root;
     }
 
+    private static StructureTemplate loadStructureTemplate(CompoundTag tag) {
+        try {
+            var loadM = StructureTemplate.class.getMethod("load", net.minecraft.core.HolderGetter.class, CompoundTag.class);
+            if (java.lang.reflect.Modifier.isStatic(loadM.getModifiers())) {
+                return (StructureTemplate) loadM.invoke(null, BuiltInRegistries.BLOCK, tag);
+            }
+            var ctor = StructureTemplate.class.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            var template = ctor.newInstance();
+            loadM.invoke(template, BuiltInRegistries.BLOCK, tag);
+            return template;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private static CompoundTag roundTrip(CompoundTag tag) {
-        var template = new StructureTemplate();
-        template.load(BuiltInRegistries.BLOCK, tag);
-        var copy = new StructureTemplate();
-        copy.load(BuiltInRegistries.BLOCK, tag.copy());
+        var template = loadStructureTemplate(tag);
+        var copy = loadStructureTemplate(tag.copy());
         var blocks = template.palettes.getFirst().blocks();
         if (blocks.size() != 324) throw new AssertionError("Lost blocks");
         var last = blocks.getLast();
         last.nbt().putInt("test", 123);
         if (copy.palettes.getFirst().blocks().getLast().nbt().contains("test")) throw new AssertionError("Aliased NBT");
         var saved = template.save(new CompoundTag());
-        copy.load(BuiltInRegistries.BLOCK, saved.copy());
+        copy = loadStructureTemplate(saved.copy());
         if (!saved.equals(copy.save(new CompoundTag()))) throw new AssertionError("Round trip");
         return saved;
     }

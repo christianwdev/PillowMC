@@ -1,0 +1,128 @@
+diff --git a/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java b/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
+index 0eeb5c7..695ac6a 100644
+--- a/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
++++ b/src/main/java/net/minecraft/util/ClassInstanceMultiMap.java
+@@ -15,19 +15,25 @@ import java.util.stream.Stream;
+ 
+ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+ 
+-    private final Map<Class<?>, List<T>> byClass = new HashMap();
++    // PillowMC: lazy byClass map saves ~160 bytes per EntitySection & avoids entrySet() iteration when only baseClass is queried
++    private Map<Class<?>, List<T>> byClass;
++    private Map<Class<?>, List<T>> byClassViews;
+     private final Class<T> baseClass;
+-    private final List<T> allInstances = new ArrayList();
++    private final List<T> allInstances = new ArrayList<>();
++    private final List<T> unmodifiableAllInstances = Collections.unmodifiableList(this.allInstances);
+ 
+     public ClassInstanceMultiMap(Class<T> baseClass) {
+         this.baseClass = baseClass;
+-        this.byClass.put(baseClass, this.allInstances);
+     }
+ 
+     public boolean add(T instance) {
++        Map<Class<?>, List<T>> map = this.byClass;
++        if (map == null) {
++            return this.baseClass.isInstance(instance) && this.allInstances.add(instance);
++        }
+         boolean flag = false;
+ 
+-        for (Map.Entry<Class<?>, List<T>> map_entry : this.byClass.entrySet()) {
++        for (Map.Entry<Class<?>, List<T>> map_entry : map.entrySet()) {
+             if (((Class) map_entry.getKey()).isInstance(instance)) {
+                 flag |= ((List) map_entry.getValue()).add(instance);
+             }
+@@ -37,9 +43,13 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+     }
+ 
+     public boolean remove(Object object) {
++        Map<Class<?>, List<T>> map = this.byClass;
++        if (map == null) {
++            return this.baseClass.isInstance(object) && this.allInstances.remove(object);
++        }
+         boolean flag = false;
+ 
+-        for (Map.Entry<Class<?>, List<T>> map_entry : this.byClass.entrySet()) {
++        for (Map.Entry<Class<?>, List<T>> map_entry : map.entrySet()) {
+             if (((Class) map_entry.getKey()).isInstance(object)) {
+                 List<T> list = (List) map_entry.getValue();
+ 
+@@ -51,22 +61,70 @@ public class ClassInstanceMultiMap<T> extends AbstractCollection<T> {
+     }
+ 
+     public boolean contains(Object o) {
++        if (this.byClass == null) {
++            Class<?> cls = o.getClass();
++            if (!this.baseClass.isAssignableFrom(cls)) {
++                throw new IllegalArgumentException("Don't know how to search for " + String.valueOf(cls));
++            }
++            if (cls == this.baseClass) {
++                return this.allInstances.contains(o);
++            }
++            List<T> all = this.allInstances;
++            for (int i = 0, n = all.size(); i < n; ++i) {
++                T inst = all.get(i);
++                if (cls.isInstance(inst) && o.equals(inst)) {
++                    return true;
++                }
++            }
++            return false;
++        }
+         return this.find(o.getClass()).contains(o);
+     }
+ 
+     public <S> Collection<S> find(Class<S> index) {
++        return this.findRaw(index);
++    }
++
++    // PillowMC: allocation-free unmodifiable RandomAccess list lookup (avoids Stream + per-call wrapper churn while preventing external byClass desync)
++    @SuppressWarnings("unchecked")
++    public <S> List<S> findRaw(Class<S> index) {
++        if (index == this.baseClass) {
++            return (List<S>) this.unmodifiableAllInstances;
++        }
+         if (!this.baseClass.isAssignableFrom(index)) {
+             throw new IllegalArgumentException("Don't know how to search for " + String.valueOf(index));
+-        } else {
+-            List<? extends T> list = (List) this.byClass.computeIfAbsent(index, (oclass1) -> {
+-                Stream stream = this.allInstances.stream();
++        }
++        Map<Class<?>, List<T>> map = this.byClass;
++        if (map == null) {
++            map = new HashMap<>();
++            map.put(this.baseClass, this.allInstances);
++            this.byClass = map;
++            this.byClassViews = new HashMap<>();
++            this.byClassViews.put(this.baseClass, this.unmodifiableAllInstances);
++        }
++        List<T> view = this.byClassViews.get(index);
++        if (view == null) {
++            List<T> all = this.allInstances;
++            List<T> list = new java.util.ArrayList<>();
++            for (int i = 0, n = all.size(); i < n; ++i) {
++                T inst = all.get(i);
++                if (index.isInstance(inst)) {
++                    list.add(inst);
++                }
++            }
++            map.put(index, list);
++            view = Collections.unmodifiableList(list);
++            this.byClassViews.put(index, view);
++        }
++        return (List<S>) view;
++    }
+ 
+-                Objects.requireNonNull(oclass1);
+-                return (List) stream.filter(oclass1::isInstance).collect(Util.toMutableList());
+-            });
++    public List<T> getAllInstancesRaw() {
++        return this.unmodifiableAllInstances;
++    }
+ 
+-            return Collections.unmodifiableCollection(list);
+-        }
++    public java.util.ArrayList<T> getAllInstancesArrayList() {
++        return (java.util.ArrayList<T>) this.allInstances;
+     }
+ 
+     public Iterator<T> iterator() {

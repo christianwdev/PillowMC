@@ -1,0 +1,36 @@
+diff --git a/src/main/java/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java b/src/main/java/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java
+index eacf86e58..3c2f5b875 100644
+--- a/src/main/java/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java
++++ b/src/main/java/net/minecraft/world/level/redstone/DefaultRedstoneWireEvaluator.java
+@@ -25,8 +25,9 @@ public class DefaultRedstoneWireEvaluator extends RedstoneWireEvaluator {
+         int i = this.calculateTargetStrength(level, pos);
+ 
+         // CraftBukkit start
+-        int oldPower = state.getValue(RedstoneWireBlock.POWER);
+-        if (oldPower != i) {
++        int oldPower = state.pillowRedstonePower >= 0 ? state.pillowRedstonePower : state.getValue(RedstoneWireBlock.POWER);
++        if (oldPower != i && (!level.getCraftServer().isPrimaryThread()
++                || BlockRedstoneEvent.getHandlerList().getRegisteredListeners().length != 0)) {
+             BlockRedstoneEvent event = new BlockRedstoneEvent(CraftBlock.at(level, pos), oldPower, i);
+             level.getCraftServer().getPluginManager().callEvent(event);
+ 
+@@ -54,6 +55,19 @@ public class DefaultRedstoneWireEvaluator extends RedstoneWireEvaluator {
+     }
+ 
+     private int calculateTargetStrength(Level level, BlockPos pos) {
++        if (this.getClass() == DefaultRedstoneWireEvaluator.class
++                && this.wireBlock.getClass() == RedstoneWireBlock.class
++                && level.getClass() == net.minecraft.server.level.ServerLevel.class
++                && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)) {
++            int fused = level.pillowCalculateWireTargetStrength(pos, this.wireBlock);
++            if (fused >= 0) {
++                return fused;
++            }
++            if (fused <= -2) {
++                int i = -(fused + 2);
++                return i == 15 ? i : Math.max(i, this.getIncomingWireSignal(level, pos));
++            }
++        }
+         int i = this.getBlockSignal(level, pos);
+ 
+         return i == 15 ? i : Math.max(i, this.getIncomingWireSignal(level, pos));

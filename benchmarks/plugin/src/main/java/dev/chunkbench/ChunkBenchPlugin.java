@@ -757,7 +757,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                     for (int qy = minQy; qy < maxQy; qy++) {
                         for (int qz = 0; qz < 4; qz++) {
                             for (int qx = 0; qx < 4; qx++) {
-                                biomesDigest.update(chunk.getNoiseBiome(qx, qy, qz).getRegisteredName().getBytes(StandardCharsets.UTF_8));
+                                biomesDigest.update(getChunkBiomeAtQuart(chunk, qx, qy, qz).getRegisteredName().getBytes(StandardCharsets.UTF_8));
                                 biomesDigest.update((byte) 0);
                             }
                         }
@@ -862,7 +862,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                     for (int qy = minQy; qy < maxQy; qy++) {
                         for (int qz = 0; qz < 4; qz++) {
                             for (int qx = 0; qx < 4; qx++) {
-                                Holder<Biome> biome = chunk.getNoiseBiome(qx, qy, qz);
+                                Holder<Biome> biome = getChunkBiomeAtQuart(chunk, qx, qy, qz);
                                 byte[] keyBytes = biome.getRegisteredName().getBytes(StandardCharsets.UTF_8);
                                 md.update(keyBytes);
                                 md.update((byte) 0);
@@ -1581,7 +1581,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                             for (int qy = minQy; qy < maxQy; qy++) {
                                 for (int qz = 0; qz < 4; qz++) {
                                     for (int qx = 0; qx < 4; qx++) {
-                                        Holder<Biome> biome = chunk.getNoiseBiome(qx, qy, qz);
+                                        Holder<Biome> biome = getChunkBiomeAtQuart(chunk, qx, qy, qz);
                                         String key = biome.getRegisteredName();
                                         md.update(key.getBytes(StandardCharsets.UTF_8));
                                         md.update((byte) 0);
@@ -1940,7 +1940,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 if (tracker.isDone()) {
                     task.cancel();
                     if (sprint) {
-                        server.tickRateManager().stopSprinting();
+                        stopSprintingCompat(server);
                     }
                     double wallSec = (System.nanoTime() - t0) / 1e9;
                     double cpuSec = (totalCpuNanos() - cpu0) / 1e9;
@@ -2007,6 +2007,80 @@ public class ChunkBenchPlugin extends JavaPlugin {
             return sum;
         }
         return 0L;
+    }
+
+    private static final java.lang.invoke.MethodHandle CHUNK_BIOME_MH;
+    private static final boolean CHUNK_BIOME_IS_BLOCK_COORD;
+    private static final java.lang.invoke.MethodHandle SECTION_BIOME_MH;
+    private static final boolean SECTION_BIOME_IS_BLOCK_COORD;
+    static {
+        java.lang.invoke.MethodHandles.Lookup l = java.lang.invoke.MethodHandles.publicLookup();
+        java.lang.invoke.MethodHandle cmh;
+        boolean cBlock = false;
+        try {
+            cmh = l.findVirtual(net.minecraft.world.level.chunk.ChunkAccess.class, "getNoiseBiome", java.lang.invoke.MethodType.methodType(Holder.class, int.class, int.class, int.class));
+        } catch (ReflectiveOperationException e) {
+            try {
+                cmh = l.findVirtual(net.minecraft.world.level.chunk.ChunkAccess.class, "getBiome", java.lang.invoke.MethodType.methodType(Holder.class, int.class, int.class, int.class));
+                cBlock = true;
+            } catch (ReflectiveOperationException e2) {
+                throw new ExceptionInInitializerError(e2);
+            }
+        }
+        CHUNK_BIOME_MH = cmh;
+        CHUNK_BIOME_IS_BLOCK_COORD = cBlock;
+        java.lang.invoke.MethodHandle smh;
+        boolean sBlock = false;
+        try {
+            smh = l.findVirtual(net.minecraft.world.level.chunk.LevelChunkSection.class, "getNoiseBiome", java.lang.invoke.MethodType.methodType(Holder.class, int.class, int.class, int.class));
+        } catch (ReflectiveOperationException e) {
+            try {
+                smh = l.findVirtual(net.minecraft.world.level.chunk.LevelChunkSection.class, "getBiome", java.lang.invoke.MethodType.methodType(Holder.class, int.class, int.class, int.class));
+                sBlock = true;
+            } catch (ReflectiveOperationException e2) {
+                throw new ExceptionInInitializerError(e2);
+            }
+        }
+        SECTION_BIOME_MH = smh;
+        SECTION_BIOME_IS_BLOCK_COORD = sBlock;
+    }
+
+    @SuppressWarnings("unchecked")
+    static Holder<Biome> getChunkBiomeAtQuart(net.minecraft.world.level.chunk.ChunkAccess chunk, int qx, int qy, int qz) {
+        try {
+            return CHUNK_BIOME_IS_BLOCK_COORD
+                    ? (Holder<Biome>) CHUNK_BIOME_MH.invokeExact(chunk, qx << 2, qy << 2, qz << 2)
+                    : (Holder<Biome>) CHUNK_BIOME_MH.invokeExact(chunk, qx, qy, qz);
+        } catch (Throwable t) {
+            throw new RuntimeException(t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static Holder<Biome> getSectionBiomeAtQuart(net.minecraft.world.level.chunk.LevelChunkSection sec, int qx, int qy, int qz) {
+        try {
+            return SECTION_BIOME_IS_BLOCK_COORD
+                    ? (Holder<Biome>) SECTION_BIOME_MH.invokeExact(sec, qx << 2, qy << 2, qz << 2)
+                    : (Holder<Biome>) SECTION_BIOME_MH.invokeExact(sec, qx, qy, qz);
+        } catch (Throwable t) {
+            throw new RuntimeException(t);
+        }
+    }
+
+    private static void stopSprintingCompat(net.minecraft.server.MinecraftServer server) {
+        var mgr = server.tickRateManager();
+        try {
+            mgr.getClass().getMethod("stopSprinting").invoke(mgr);
+        } catch (NoSuchMethodException e) {
+            try {
+                mgr.getClass().getMethod("stopSprinting", net.minecraft.commands.CommandSourceStack.class)
+                        .invoke(mgr, server.createCommandSourceStack());
+            } catch (ReflectiveOperationException e2) {
+                throw new RuntimeException(e2);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private record GcSnapshot(long count, long timeMs) {

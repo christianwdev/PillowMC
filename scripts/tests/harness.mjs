@@ -13,9 +13,11 @@ export const read = file => readFileSync(file, 'utf8');
 export const dir = path => { mkdirSync(path, { recursive: true }); return path; };
 export const files = path => readdirSync(path, {recursive: true}).map(f => join(path, f));
 const windows = process.platform === 'win32';
-const activeVersion = getVersionConfig();
+const cliVersionArg = process.argv.find(a => a.startsWith('--version='));
+const activeVersion = getVersionConfig(cliVersionArg ? cliVersionArg.slice('--version='.length) : null);
 const local = at('.tools/jdk' + activeVersion.descriptor.java);
-const jdk = process.env.PILLOW_TEST_JDK || (existsSync(local) && filesIn(local)[0]) || process.env.JAVA_HOME;
+const local25 = at('.tools/jdk25');
+const jdk = process.env.PILLOW_TEST_JDK || (existsSync(local) && filesIn(local)[0]) || (existsSync(local25) && filesIn(local25)[0]) || process.env.JAVA_HOME;
 function filesIn(path) {
   return readdirSync(path, {withFileTypes:true}).filter(f => f.isDirectory()).map(f => join(path, f.name));
 }
@@ -117,7 +119,9 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
 
 export async function compile(withStock, sources) {
   const version = await run(scratch, bin('javac'), ['-version']);
-  assert.match(version, /javac 25\b/, 'Set PILLOW_TEST_JDK to JDK 25');
+  const match = version.match(/javac (\d+)\b/);
+  const minJava = activeVersion.descriptor.java || 25;
+  assert.ok(match && Number(match[1]) >= minJava, `Set PILLOW_TEST_JDK to JDK ${minJava}+ (got: ${version.trim()})`);
   for (const [name, jar] of Object.entries(withStock ? {pillow:candidate, stock} : {pillow:candidate})) {
     const digest = hash(jar);
     console.log('  ' + jar + ' SHA-256 ' + digest);

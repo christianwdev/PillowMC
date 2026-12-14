@@ -420,19 +420,19 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
             world.getBlockAt(x, by, bz + 2).setType(Material.STONE, false);
         }
         world.getBlockAt(bx, by, bz + 1).setType(Material.STONE, false);
-        nmsLevel.setBlock(new BlockPos(bx + 1, by, bz + 1), Fluids.WATER.getSource(false).createLegacyBlock(), 2);
+        nmsLevel.setBlock(new BlockPos(bx + 1, by, bz + 1), fluidSourceCompat(Fluids.WATER, false).createLegacyBlock(), 2);
         for (int dx = 2; dx <= 7; dx++) {
             int lvl = 9 - dx; // 7, 6, 5, 4, 3, 2
-            nmsLevel.setBlock(new BlockPos(bx + dx, by, bz + 1), Fluids.WATER.getFlowing(lvl, false).createLegacyBlock(), 2);
+            nmsLevel.setBlock(new BlockPos(bx + dx, by, bz + 1), fluidFlowingCompat(Fluids.WATER, lvl, false).createLegacyBlock(), 2);
         }
 
         // Build waterfall against solid wall at (bx+2, by..by+3, bz+5) with explicit falling water (FALLING=true)
         for (int dy = 0; dy <= 3; dy++) {
             world.getBlockAt(bx + 2, by + dy, bz + 4).setType(Material.STONE, false);
         }
-        nmsLevel.setBlock(new BlockPos(bx + 2, by + 3, bz + 5), Fluids.WATER.getSource(false).createLegacyBlock(), 2);
+        nmsLevel.setBlock(new BlockPos(bx + 2, by + 3, bz + 5), fluidSourceCompat(Fluids.WATER, false).createLegacyBlock(), 2);
         for (int dy = 0; dy <= 2; dy++) {
-            nmsLevel.setBlock(new BlockPos(bx + 2, by + dy, bz + 5), Fluids.WATER.getFlowing(8, true).createLegacyBlock(), 2);
+            nmsLevel.setBlock(new BlockPos(bx + 2, by + dy, bz + 5), fluidFlowingCompat(Fluids.WATER, 8, true).createLegacyBlock(), 2);
         }
 
         // Build lava pool at (bx+6..8, by, bz+5..7)
@@ -518,5 +518,27 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
                 Bukkit.shutdown();
             }
         }, 2L);
+    }
+
+    private static net.minecraft.world.level.material.FluidState fluidSourceCompat(
+            net.minecraft.world.level.material.FlowingFluid fluid, boolean falling) throws Exception {
+        try {
+            return (net.minecraft.world.level.material.FluidState) net.minecraft.world.level.material.FlowingFluid.class
+                    .getMethod("getSource", boolean.class).invoke(fluid, falling);
+        } catch (NoSuchMethodException e) {
+            return (net.minecraft.world.level.material.FluidState) net.minecraft.world.level.material.FlowingFluid.class
+                    .getMethod("getSource").invoke(fluid);
+        }
+    }
+
+    private static net.minecraft.world.level.material.FluidState fluidFlowingCompat(
+            net.minecraft.world.level.material.FlowingFluid fluid, int level, boolean falling) throws Exception {
+        try {
+            return (net.minecraft.world.level.material.FluidState) net.minecraft.world.level.material.FlowingFluid.class
+                    .getMethod("getFlowing", int.class, boolean.class).invoke(fluid, level, falling);
+        } catch (NoSuchMethodException e) {
+            return (net.minecraft.world.level.material.FluidState) net.minecraft.world.level.material.FlowingFluid.class
+                    .getMethod("getFlowing", int.class).invoke(fluid, level);
+        }
     }
 }

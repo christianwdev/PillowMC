@@ -111,10 +111,10 @@ public final class VerifyTerrainKernels {
     private record Shift(float amount) implements DensitySampler {
         public float sampleValue(SamplerContext c, int x, int y, int z) { return amount * ((x * 37 + z) & 15); }
         public void sampleVolume(SamplerContext c, DensityBuffer output, DensityVolume volume) {
-            int index = 0;
-            for (int z = 0; z < volume.sizeZ(); z++) for (int x = 0; x < volume.sizeX(); x++)
+            float[] raw = output.rawValues();
+            for (int x = 0; x < volume.sizeX(); x++) for (int z = 0; z < volume.sizeZ(); z++)
                 for (int y = 0; y < volume.sizeY(); y++)
-                    output.rawValues()[index++] = sampleValue(c, volume.blockX(x), volume.blockY(y), volume.blockZ(z));
+                    raw[volume.indexUnchecked(x, y, z)] = sampleValue(c, volume.blockX(x), volume.blockY(y), volume.blockZ(z));
         }
     }
 
@@ -129,10 +129,9 @@ public final class VerifyTerrainKernels {
                 var volume = new DensityVolume(side, height, side, -73, 9, 37, 2, 1, 3);
                 var out = DensityBuffer.createUnpooled(volume.size());
                 sampler.sampleVolume(context, out, volume);
-                int index = 0;
-                for (int z = 0; z < side; z++) for (int x = 0; x < side; x++) for (int y = 0; y < height; y++) {
+                for (int x = 0; x < side; x++) for (int z = 0; z < side; z++) for (int y = 0; y < height; y++) {
                     float expected = sampler.sampleValue(context, volume.blockX(x), volume.blockY(y), volume.blockZ(z));
-                    if (Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(out.get(index++)))
+                    if (Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(out.get(volume.indexUnchecked(x, y, z))))
                         throw new AssertionError("Shifted column mismatch at side " + side + ", height " + height);
                 }
             }
@@ -173,11 +172,10 @@ public final class VerifyTerrainKernels {
                     DensityBuffer output = DensityBuffer.createUnpooled(volume.size());
                     output.fill(0.25F);
                     noise.addToVolume(output, volume, 0.031, scale, -0.37F);
-                    int i = 0;
-                    for (int z = 0; z < 7; z++) for (int x = 0; x < 5; x++) for (int y = 0; y < height; y++) {
+                    for (int x = 0; x < 5; x++) for (int z = 0; z < 7; z++) for (int y = 0; y < height; y++) {
                         float expected = 0.25F + -0.37F * noise.get(volume.blockX(x) * 0.031,
                                 volume.blockY(y) * scale, volume.blockZ(z) * 0.031);
-                        if (Float.floatToRawIntBits(output.get(i++)) != Float.floatToRawIntBits(expected)) {
+                        if (Float.floatToRawIntBits(output.get(volume.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)) {
                             throw new AssertionError("Noise mismatch at " + x + "," + y + "," + z + " scale " + scale);
                         }
                         samples++;

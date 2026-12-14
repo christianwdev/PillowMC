@@ -1024,7 +1024,7 @@ public final class RuntimeBenchSuite {
                         for (int bz = 0; bz < 4; bz++) {
                             for (int bx = 0; bx < 4; bx++) {
                                 intBuf.clear();
-                                intBuf.putInt(biomeRegistry.getId(tmpSec.getNoiseBiome(bx, by, bz).value()));
+                                intBuf.putInt(biomeRegistry.getId(ChunkBenchPlugin.getSectionBiomeAtQuart(tmpSec, bx, by, bz).value()));
                                 mdChunk.update(intBuf.array(), 0, 4);
                             }
                         }
