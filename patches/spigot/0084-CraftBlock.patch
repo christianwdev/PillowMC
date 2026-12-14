@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
-index 3d34730dd..6c553883f 100644
+index 3d34730dd..915e24a55 100644
 --- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
 +++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
 @@ -64,6 +64,11 @@ import org.bukkit.util.Vector;
@@ -14,7 +14,7 @@ index 3d34730dd..6c553883f 100644
  
      public CraftBlock(LevelAccessor world, BlockPos position) {
          this.world = world;
-@@ -74,7 +79,82 @@ public class CraftBlock implements Block {
+@@ -74,7 +79,111 @@ public class CraftBlock implements Block {
          return new CraftBlock(world, position);
      }
  
@@ -82,6 +82,35 @@ index 3d34730dd..6c553883f 100644
 +                if (cached != null && states != null && this.cachedVersion == ver && states.pillowModVersion == this.cachedStatesVersion) {
 +                    return cached;
 +                }
++                // PillowMC: single chunk+section lookup on cache miss via getFullChunkFast (preserves UNKNOWN ticket renewal & generating-read semantics)
++                int y = this.position.getY();
++                if (!level.isOutsideBuildHeight(y) && !level.isDebug() && level.isInValidBounds(this.position)) {
++                    int x = this.position.getX();
++                    int z = this.position.getZ();
++                    net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getFullChunkFast(x >> 4, z >> 4);
++                    if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class
++                            && !level.captureTreeGeneration && !level.captureBlockStates) {
++                        net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(level.getSectionIndex(y));
++                        if (section.getFlatIdsOrNull() == null) {
++                            net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> secStates = section.getStates();
++                            long statesVer = secStates.pillowModVersion;
++                            net.minecraft.world.level.block.state.BlockState fresh = section.hasOnlyAir()
++                                    ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                                    : section.getBlockState(x & 15, y & 15, z & 15);
++                            if (!level.captureTreeGeneration && !level.captureBlockStates
++                                    && level.pillowBlockChangeCount == ver && secStates.pillowModVersion == statesVer) {
++                                this.cachedState = fresh;
++                                this.cachedVersion = ver;
++                                this.cachedStates = secStates;
++                                this.cachedStatesVersion = statesVer;
++                            } else {
++                                this.cachedState = null;
++                                this.cachedStates = null;
++                            }
++                            return fresh;
++                        }
++                    }
++                }
 +                net.minecraft.world.level.block.state.BlockState fresh = level.getBlockState(this.position);
 +                if (!level.captureTreeGeneration && !level.captureBlockStates && level.pillowBlockChangeCount == ver) {
 +                    this.seedValidatedCache(level, fresh, ver);
@@ -97,7 +126,7 @@ index 3d34730dd..6c553883f 100644
          return world.getBlockState(position);
      }
  
-@@ -156,7 +236,7 @@ public class CraftBlock implements Block {
+@@ -156,7 +265,7 @@ public class CraftBlock implements Block {
  
      @Override
      public byte getData() {
@@ -106,7 +135,7 @@ index 3d34730dd..6c553883f 100644
          return CraftMagicNumbers.toLegacyData(blockData);
      }
  
-@@ -173,6 +253,14 @@ public class CraftBlock implements Block {
+@@ -173,6 +282,14 @@ public class CraftBlock implements Block {
      @Override
      public void setType(Material type, boolean applyPhysics) {
          Preconditions.checkArgument(type != null, "Material cannot be null");
@@ -121,7 +150,7 @@ index 3d34730dd..6c553883f 100644
          setBlockData(type.createBlockData(), applyPhysics);
      }
  
-@@ -222,7 +310,7 @@ public class CraftBlock implements Block {
+@@ -222,7 +339,7 @@ public class CraftBlock implements Block {
  
      @Override
      public Material getType() {

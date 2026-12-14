@@ -893,6 +893,142 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 .append(',').append(entA1).append(',').append(entB1)
                 .append(',').append(penSup1.get().toShortString()).append(',').append(penSup2.get().toShortString()).append('\n');
 
+        // 16. Wave O: non-generating ChunkStatus.FULL/BIOMES parity, ServerLevel.getNoiseBiome fast path, CraftBlock.getNMS single-lookup miss & invalidation, and redstone power parity
+        net.minecraft.world.level.chunk.ChunkAccess biomesHit = level.getChunk(2, 1, net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES, false);
+        net.minecraft.world.level.chunk.ChunkAccess biomesMiss = level.getChunk(999, 999, net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES, false);
+        net.minecraft.world.level.BlockGetter collHit = level.getChunkForCollisions(2, 1);
+        net.minecraft.world.level.BlockGetter collMiss = level.getChunkForCollisions(999, 999);
+        boolean biomeExact = biomesHit != null && level.getNoiseBiome(8, 16, 4).equals(biomesHit.getNoiseBiome(8, 16, 4));
+        check(biomesHit != null && !(biomesHit instanceof net.minecraft.world.level.chunk.LevelChunk)
+                && collHit instanceof net.minecraft.world.level.chunk.LevelChunk
+                && biomesMiss == null && collMiss == null && biomeExact,
+                "Wave O non-generating getChunk/getNoiseBiome parity mismatch");
+        Block cbTest = world.getBlockAt(36, 70, 20);
+        cbTest.setType(Material.IRON_BLOCK, false);
+        org.bukkit.block.Block freshRel = world.getBlockAt(35, 70, 20).getRelative(org.bukkit.block.BlockFace.EAST);
+        Material m1 = freshRel.getType();
+        Material m2 = freshRel.getType(); // cached hit
+        cbTest.setType(Material.GOLD_BLOCK, false);
+        Material m3 = freshRel.getType(); // invalidated miss -> fresh read
+        cbTest.setType(Material.AIR, false);
+        check(m1 == Material.IRON_BLOCK && m2 == Material.IRON_BLOCK && m3 == Material.GOLD_BLOCK,
+                "Wave O CraftBlock.getNMS single-lookup mismatch: " + m1 + "," + m2 + "," + m3);
+        // Fresh CraftBlock read after UNKNOWN ticket purge must renew UNKNOWN ticket (exact parity with level.getBlockState)
+        net.minecraft.server.level.ServerChunkCache waveOScc = level.getChunkSource();
+        world.setChunkForceLoaded(2, 1, true);
+        level.getChunk(2, 1);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        // Evict (2, 1) from Stock Spigot's 4-entry lastChunk[] cache without touching PillowMC's fastFullChunks[(2,1)]
+        for (int ox = 205; ox <= 208; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        boolean hadUnknownBeforeCb = hasUnknownTicket(waveOScc.ticketStorage, ChunkPos.pack(2, 1));
+        Material freshAfterPurge = world.getBlockAt(36, 70, 20).getType();
+        boolean hadUnknownAfterCb = hasUnknownTicket(waveOScc.ticketStorage, ChunkPos.pack(2, 1));
+        check(!hadUnknownBeforeCb && hadUnknownAfterCb && freshAfterPurge == Material.AIR,
+                "Wave O CraftBlock UNKNOWN ticket renewal mismatch: " + hadUnknownBeforeCb + "," + hadUnknownAfterCb + "," + freshAfterPurge);
+        // Demotion via DistanceManager.runAllUpdates must invalidate fast FULL cache even without ServerChunkCache.clearCache()
+        // Warm both L1 (lastFastChunk) and L2 (fastFullChunks) explicitly, evict Stock's 4-entry lastChunk[], and assert residency before demotion
+        net.minecraft.world.level.chunk.LevelChunk demoteLoaded =
+                (net.minecraft.world.level.chunk.LevelChunk) waveOScc.getChunk(18, 18, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
+        check(demoteLoaded != null, "Wave O demotion test chunk (18, 18) failed to load");
+        // First evict lastChunk[] so getChunkNow(18, 18) misses lastChunk[] and populates both L1 and L2 fast caches on PillowMC
+        for (int ox = 209; ox <= 212; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        check(waveOScc.getChunkNow(18, 18) == demoteLoaded, "Wave O demotion warm-up getChunkNow(18, 18) mismatch");
+        // Evict Stock Spigot's 4-entry lastChunk[] again while leaving PillowMC's L1/L2 fast caches populated
+        for (int ox = 213; ox <= 216; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        try {
+            java.lang.reflect.Field lastFastField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("lastFastChunk");
+            java.lang.reflect.Field fastChunksField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullChunks");
+            java.lang.reflect.Field fastPosField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullChunkPos");
+            java.lang.reflect.Field fastGenField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullChunkGen");
+            java.lang.reflect.Field fastEpochField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullCacheEpoch");
+            lastFastField.setAccessible(true);
+            fastChunksField.setAccessible(true);
+            fastPosField.setAccessible(true);
+            fastGenField.setAccessible(true);
+            fastEpochField.setAccessible(true);
+            Object[] fastChunks = (Object[]) fastChunksField.get(waveOScc);
+            long[] fastPos = (long[]) fastPosField.get(waveOScc);
+            int[] fastGen = (int[]) fastGenField.get(waveOScc);
+            int fastEpoch = fastEpochField.getInt(waveOScc);
+            int side = (int) Math.sqrt(fastChunks.length);
+            int mask = side - 1;
+            int bits = Integer.numberOfTrailingZeros(side);
+            int slot18 = (18 & mask) | ((18 & mask) << bits);
+            check(lastFastField.get(waveOScc) == demoteLoaded
+                    && fastChunks[slot18] == demoteLoaded
+                    && fastPos[slot18] == ChunkPos.pack(18, 18)
+                    && fastGen[slot18] == fastEpoch,
+                    "Wave O demotion test must have (18, 18) resident in both L1 and L2 fast caches before runAllUpdates");
+        } catch (NoSuchFieldException ignored) {
+            // Stock Spigot does not have L1/L2 fast FULL chunk caches
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        final boolean[] unloadSawChunk = new boolean[1];
+        Listener unloadProbe = new Listener() {
+            @EventHandler
+            public void onUnload(org.bukkit.event.world.ChunkUnloadEvent event) {
+                if (event.getChunk().getX() == 18 && event.getChunk().getZ() == 18) {
+                    unloadSawChunk[0] = waveOScc.hasChunk(18, 18);
+                }
+            }
+        };
+        getServer().getPluginManager().registerEvents(unloadProbe, this);
+        try {
+            waveOScc.chunkMap.getDistanceManager().runAllUpdates(waveOScc.chunkMap);
+        } finally {
+            org.bukkit.event.HandlerList.unregisterAll(unloadProbe);
+        }
+        net.minecraft.world.level.chunk.ChunkAccess afterDemoteGet =
+                waveOScc.getChunk(18, 18, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        net.minecraft.world.level.chunk.LevelChunk afterDemoteNow = waveOScc.getChunkNow(18, 18);
+        check(unloadSawChunk[0] && afterDemoteGet == null && afterDemoteNow == null,
+                "Wave O demotion fast-cache invalidation mismatch: saw=" + unloadSawChunk[0]
+                        + ", get=" + (afterDemoteGet != null) + ", now=" + (afterDemoteNow != null));
+        // Validate cached redstone wire power via signal consumer (ownSignal/getSignal) + reflective pillowRedstonePower check on PillowMC
+        int wirePowerSum = 0;
+        java.lang.reflect.Field powerField = null;
+        try {
+            powerField = net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.class.getDeclaredField("pillowRedstonePower");
+            powerField.setAccessible(true);
+            byte stonePower = powerField.getByte(net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+            check(stonePower == -1, "Non-wire pillowRedstonePower must be -1: " + stonePower);
+        } catch (NoSuchFieldException ignored) {
+            // Stock Spigot does not have pillowRedstonePower
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        BlockPos sigPos = new BlockPos(36, 70, 20);
+        for (int p = 0; p <= 15; p++) {
+            net.minecraft.world.level.block.state.BlockState ws = net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, p);
+            int upSig = ws.getSignal(level, sigPos, net.minecraft.core.Direction.UP);
+            check(upSig == p, "Wave O RedstoneWireBlock.getSignal(UP) mismatch for power " + p + ": " + upSig);
+            if (powerField != null) {
+                try {
+                    byte cachedP = powerField.getByte(ws);
+                    check(cachedP == p, "Wave O pillowRedstonePower mismatch for power " + p + ": " + cachedP);
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            wirePowerSum += upSig;
+        }
+        check(wirePowerSum == 120, "Wave O wire power sum mismatch: " + wirePowerSum);
+        out.append("WAVEO=").append(biomeExact).append(',').append(m1).append(',').append(m3)
+                .append(',').append(hadUnknownAfterCb).append(',').append(unloadSawChunk[0])
+                .append(',').append(afterDemoteGet == null).append(',').append(afterDemoteNow == null)
+                .append(',').append(wirePowerSum).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 
