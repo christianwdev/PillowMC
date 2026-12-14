@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/BlockCollisions.java b/src/main/java/net/minecraft/world/level/BlockCollisions.java
-index f0d08dd..f9c85f1 100644
+index f0d08dd..b10e2ae 100644
 --- a/src/main/java/net/minecraft/world/level/BlockCollisions.java
 +++ b/src/main/java/net/minecraft/world/level/BlockCollisions.java
 @@ -1,18 +1,29 @@
@@ -33,7 +33,7 @@ index f0d08dd..f9c85f1 100644
  import net.minecraft.world.phys.shapes.Shapes;
  import net.minecraft.world.phys.shapes.VoxelShape;
  import org.jspecify.annotations.Nullable;
-@@ -20,24 +31,58 @@ import org.jspecify.annotations.Nullable;
+@@ -20,36 +31,136 @@ import org.jspecify.annotations.Nullable;
  public class BlockCollisions<T> extends AbstractIterator<T> {
  
      private final AABB box;
@@ -43,8 +43,10 @@ index f0d08dd..f9c85f1 100644
 +    private final @Nullable Entity lazySource;
 +    private final boolean canUseStaticShape;
 +    // Walk the Cursor3D order (X, then Y, then Z) without two divisions per block.
-+    private final int minX, minY, minZ, width, height, depth;
-+    private int x = -1, y, z, remaining;
++    private final int minX, minY, minZ;
++    private final long width, height, depth;
++    private final boolean hasMinXPad, hasMaxXPad, hasMinYPad, hasMaxYPad, hasMinZPad, hasMaxZPad;
++    private long x = -1L, y, z;
      private final BlockPos.MutableBlockPos pos;
 -    private final VoxelShape entityShape;
 +    private @Nullable VoxelShape entityShape;
@@ -84,6 +86,38 @@ index f0d08dd..f9c85f1 100644
 +        this(collisionGetter, context, null, box, onlySuffocatingBlocks, resultProvider);
 +    }
 +
++    private static long paddedMinLong(double v) {
++        if (Double.isNaN(v)) {
++            return 0L;
++        }
++        double fl = Math.floor(v - 1.0E-7D);
++        if (fl <= (double) Integer.MIN_VALUE) {
++            return (long) Integer.MIN_VALUE - 1L;
++        }
++        if (fl > (double) Integer.MAX_VALUE) {
++            return (long) Integer.MAX_VALUE + 1L;
++        }
++        return (long) fl - 1L;
++    }
++
++    private static long paddedMaxLong(double v) {
++        if (Double.isNaN(v)) {
++            return -1L;
++        }
++        double fl = Math.floor(v + 1.0E-7D);
++        if (fl >= (double) Integer.MAX_VALUE) {
++            return (long) Integer.MAX_VALUE + 1L;
++        }
++        if (fl < (double) Integer.MIN_VALUE) {
++            return (long) Integer.MIN_VALUE - 1L;
++        }
++        return (long) fl + 1L;
++    }
++
++    private static boolean isInvalidPaddedRange(long padMin, long padMax) {
++        return padMin > (long) Integer.MAX_VALUE || padMax < (long) Integer.MIN_VALUE || padMin > padMax;
++    }
++
 +    private BlockCollisions(CollisionGetter collisionGetter, @Nullable CollisionContext context, @Nullable Entity lazySource, AABB box, boolean onlySuffocatingBlocks, BiFunction<BlockPos.MutableBlockPos, VoxelShape, T> resultProvider) {
          this.context = context;
 +        this.lazySource = lazySource;
@@ -97,22 +131,58 @@ index f0d08dd..f9c85f1 100644
          this.collisionGetter = collisionGetter;
          this.box = box;
          this.onlySuffocatingBlocks = onlySuffocatingBlocks;
-@@ -49,7 +94,13 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
-         int i1 = Mth.floor(box.minZ - 1.0E-7D) - 1;
-         int j1 = Mth.floor(box.maxZ + 1.0E-7D) + 1;
+         this.resultProvider = resultProvider;
+-        int i = Mth.floor(box.minX - 1.0E-7D) - 1;
+-        int j = Mth.floor(box.maxX + 1.0E-7D) + 1;
+-        int k = Mth.floor(box.minY - 1.0E-7D) - 1;
+-        int l = Mth.floor(box.maxY + 1.0E-7D) + 1;
+-        int i1 = Mth.floor(box.minZ - 1.0E-7D) - 1;
+-        int j1 = Mth.floor(box.maxZ + 1.0E-7D) + 1;
++        long padMinX = paddedMinLong(box.minX);
++        long padMaxX = paddedMaxLong(box.maxX);
++        long padMinY = paddedMinLong(box.minY);
++        long padMaxY = paddedMaxLong(box.maxY);
++        long padMinZ = paddedMinLong(box.minZ);
++        long padMaxZ = paddedMaxLong(box.maxZ);
  
 -        this.cursor = new Cursor3D(i, k, i1, j, l, j1);
-+        this.minX = i;
-+        this.minY = k;
-+        this.minZ = i1;
-+        this.width = j - i + 1;
-+        this.height = l - k + 1;
-+        this.depth = j1 - i1 + 1;
-+        this.remaining = this.width * this.height * this.depth;
++        if (isInvalidPaddedRange(padMinX, padMaxX) || isInvalidPaddedRange(padMinY, padMaxY) || isInvalidPaddedRange(padMinZ, padMaxZ)) {
++            this.minX = 0;
++            this.minY = 0;
++            this.minZ = 0;
++            this.width = 0L;
++            this.height = 0L;
++            this.depth = 0L;
++            this.hasMinXPad = false;
++            this.hasMaxXPad = false;
++            this.hasMinYPad = false;
++            this.hasMaxYPad = false;
++            this.hasMinZPad = false;
++            this.hasMaxZPad = false;
++        } else {
++            int i = (int) Math.max((long) Integer.MIN_VALUE, padMinX);
++            int j = (int) Math.min((long) Integer.MAX_VALUE, padMaxX);
++            int k = (int) Math.max((long) Integer.MIN_VALUE, padMinY);
++            int l = (int) Math.min((long) Integer.MAX_VALUE, padMaxY);
++            int i1 = (int) Math.max((long) Integer.MIN_VALUE, padMinZ);
++            int j1 = (int) Math.min((long) Integer.MAX_VALUE, padMaxZ);
++            this.minX = i;
++            this.minY = k;
++            this.minZ = i1;
++            this.width = (long) j - (long) i + 1L;
++            this.height = (long) l - (long) k + 1L;
++            this.depth = (long) j1 - (long) i1 + 1L;
++            this.hasMinXPad = padMinX >= (long) Integer.MIN_VALUE;
++            this.hasMaxXPad = padMaxX <= (long) Integer.MAX_VALUE;
++            this.hasMinYPad = padMinY >= (long) Integer.MIN_VALUE;
++            this.hasMaxYPad = padMaxY <= (long) Integer.MAX_VALUE;
++            this.hasMinZPad = padMinZ >= (long) Integer.MIN_VALUE;
++            this.hasMaxZPad = padMaxZ <= (long) Integer.MAX_VALUE;
++        }
      }
  
      private @Nullable BlockGetter getChunk(int x, int z) {
-@@ -64,17 +115,30 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -64,17 +175,30 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
  
              this.cachedBlockGetter = blockgetter;
              this.cachedBlockGetterPos = i1;
@@ -124,31 +194,32 @@ index f0d08dd..f9c85f1 100644
      }
  
      protected T computeNext() {
-         while (true) {
+-        while (true) {
 -            if (this.cursor.advance()) {
 -                int i = this.cursor.nextX();
 -                int j = this.cursor.nextY();
 -                int k = this.cursor.nextZ();
 -                int l = this.cursor.getNextType();
-+            if (this.remaining != 0) {
-+                --this.remaining;
-+                if (++this.x == this.width) {
-+                    this.x = 0;
-+                    if (++this.y == this.height) {
-+                        this.y = 0;
-+                        ++this.z;
++        while (this.z < this.depth) {
++            if (++this.x == this.width) {
++                this.x = 0L;
++                if (++this.y == this.height) {
++                    this.y = 0L;
++                    if (++this.z == this.depth) {
++                        break;
 +                    }
 +                }
-+                int i = this.minX + this.x;
-+                int j = this.minY + this.y;
-+                int k = this.minZ + this.z;
-+                int l = (this.x == 0 || this.x == this.width - 1 ? 1 : 0)
-+                      + (this.y == 0 || this.y == this.height - 1 ? 1 : 0)
-+                      + (this.z == 0 || this.z == this.depth - 1 ? 1 : 0);
++            }
++            int i = (int) ((long) this.minX + this.x);
++            int j = (int) ((long) this.minY + this.y);
++            int k = (int) ((long) this.minZ + this.z);
++            int l = ((this.hasMinXPad && this.x == 0L) || (this.hasMaxXPad && this.x == this.width - 1L) ? 1 : 0)
++                  + ((this.hasMinYPad && this.y == 0L) || (this.hasMaxYPad && this.y == this.height - 1L) ? 1 : 0)
++                  + ((this.hasMinZPad && this.z == 0L) || (this.hasMaxZPad && this.z == this.depth - 1L) ? 1 : 0);
  
                  if (l == 3) {
                      continue;
-@@ -86,26 +150,70 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
+@@ -86,33 +210,1136 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
                      continue;
                  }
  
@@ -173,22 +244,22 @@ index f0d08dd..f9c85f1 100644
 +                    this.pos.set(i, j, k);
 +                    blockstate = blockgetter.getBlockState(this.pos);
 +                }
-+
-+                if (blockstate.isAir()) {
-+                    continue;
-+                }
-+
-+                if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
-+                    continue;
-+                }
  
 -                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos) || l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
-+                this.pos.set(i, j, k);
-+                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos)) {
++                if (blockstate.isAir()) {
                      continue;
                  }
  
 -                VoxelShape voxelshape = this.context.getCollisionShape(blockstate, this.collisionGetter, this.pos);
++                if (l == 1 && !blockstate.hasLargeCollisionShape() || l == 2 && !blockstate.is(Blocks.MOVING_PISTON)) {
++                    continue;
++                }
++
++                this.pos.set(i, j, k);
++                if (this.onlySuffocatingBlocks && !blockstate.isSuffocating(blockgetter, this.pos)) {
++                    continue;
++                }
++
 +                VoxelShape voxelshape = this.canUseStaticShape ? blockstate.pillowStaticCollisionShape : null;
 +                if (voxelshape == null) {
 +                    CollisionContext ctx = this.context;
@@ -226,10 +297,10 @@ index f0d08dd..f9c85f1 100644
                      continue;
                  }
  
-@@ -115,4 +223,1025 @@ public class BlockCollisions<T> extends AbstractIterator<T> {
-             return (T) this.endOfData();
-         }
-     }
+                 return (T) this.resultProvider.apply(this.pos, voxelshape1);
++        }
++        return (T) this.endOfData();
++    }
 +
 +    private T contact(VoxelShape localShape) {
 +        // Only our private support query ignores the shape. All public callbacks get world coordinates.
@@ -307,12 +378,21 @@ index f0d08dd..f9c85f1 100644
 +        final boolean canUseStatic = context != null
 +                ? isStandardCollisionContext(context)
 +                : (alwaysCollideWithFluids || !(source instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart));
-+        final int minX = Mth.floor(box.minX - 1.0E-7D) - 1;
-+        final int maxX = Mth.floor(box.maxX + 1.0E-7D) + 1;
-+        final int minY = Mth.floor(box.minY - 1.0E-7D) - 1;
-+        final int maxY = Mth.floor(box.maxY + 1.0E-7D) + 1;
-+        final int minZ = Mth.floor(box.minZ - 1.0E-7D) - 1;
-+        final int maxZ = Mth.floor(box.maxZ + 1.0E-7D) + 1;
++        final long padMinX = paddedMinLong(box.minX);
++        final long padMaxX = paddedMaxLong(box.maxX);
++        final long padMinY = paddedMinLong(box.minY);
++        final long padMaxY = paddedMaxLong(box.maxY);
++        final long padMinZ = paddedMinLong(box.minZ);
++        final long padMaxZ = paddedMaxLong(box.maxZ);
++        if (isInvalidPaddedRange(padMinX, padMaxX) || isInvalidPaddedRange(padMinY, padMaxY) || isInvalidPaddedRange(padMinZ, padMaxZ)) {
++            return false;
++        }
++        final int minX = (int) Math.max((long) Integer.MIN_VALUE, padMinX);
++        final int maxX = (int) Math.min((long) Integer.MAX_VALUE, padMaxX);
++        final int minY = (int) Math.max((long) Integer.MIN_VALUE, padMinY);
++        final int maxY = (int) Math.min((long) Integer.MAX_VALUE, padMaxY);
++        final int minZ = (int) Math.max((long) Integer.MIN_VALUE, padMinZ);
++        final int maxZ = (int) Math.min((long) Integer.MAX_VALUE, padMaxZ);
 +
 +        BlockGetter cachedGetter = null;
 +        long cachedPos = ChunkPos.INVALID_CHUNK_POS;
@@ -321,12 +401,15 @@ index f0d08dd..f9c85f1 100644
 +        int cachedSecIdx = Integer.MIN_VALUE;
 +        VoxelShape entityShape = null;
 +
-+        for (int k = minZ; k <= maxZ; ++k) {
-+            int zEdge = (k == minZ || k == maxZ) ? 1 : 0;
-+            for (int j = minY; j <= maxY; ++j) {
-+                int yzEdge = zEdge + ((j == minY || j == maxY) ? 1 : 0);
-+                for (int i = minX; i <= maxX; ++i) {
-+                    int l = yzEdge + ((i == minX || i == maxX) ? 1 : 0);
++        for (long kl = minZ; kl <= maxZ; ++kl) {
++            int k = (int) kl;
++            int zEdge = (kl == padMinZ || kl == padMaxZ) ? 1 : 0;
++            for (long jl = minY; jl <= maxY; ++jl) {
++                int j = (int) jl;
++                int yzEdge = zEdge + ((jl == padMinY || jl == padMaxY) ? 1 : 0);
++                for (long il = minX; il <= maxX; ++il) {
++                    int i = (int) il;
++                    int l = yzEdge + ((il == padMinX || il == padMaxX) ? 1 : 0);
 +                    if (l == 3) {
 +                        continue;
 +                    }
@@ -341,7 +424,7 @@ index f0d08dd..f9c85f1 100644
 +                        cachedSecIdx = Integer.MIN_VALUE;
 +                    }
 +                    if (cachedGetter == null) {
-+                        i = Math.min(maxX, (cx << 4) | 15);
++                        il = Math.min((long) maxX, (long) ((cx << 4) | 15));
 +                        continue;
 +                    }
 +                    final BlockState blockstate;
@@ -353,7 +436,7 @@ index f0d08dd..f9c85f1 100644
 +                            cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
 +                        }
 +                        if (cachedSec == null || cachedSec.hasOnlyAir()) {
-+                            i = Math.min(maxX, (cx << 4) | 15);
++                            il = Math.min((long) maxX, (long) ((cx << 4) | 15));
 +                            continue;
 +                        }
 +                        blockstate = cachedSec.getBlockState(i & 15, j & 15, k & 15);
@@ -441,12 +524,21 @@ index f0d08dd..f9c85f1 100644
 +        final Vec3 srcPos = source.position();
 +        final double px = srcPos.x, py = srcPos.y, pz = srcPos.z;
 +
-+        final int minX = Mth.floor(bMinX - 1.0E-7D) - 1;
-+        final int maxX = Mth.floor(bMaxX + 1.0E-7D) + 1;
-+        final int minY = Mth.floor(bMinY - 1.0E-7D) - 1;
-+        final int maxY = Mth.floor(bMaxY + 1.0E-7D) + 1;
-+        final int minZ = Mth.floor(bMinZ - 1.0E-7D) - 1;
-+        final int maxZ = Mth.floor(bMaxZ + 1.0E-7D) + 1;
++        final long padMinX = paddedMinLong(bMinX);
++        final long padMaxX = paddedMaxLong(bMaxX);
++        final long padMinY = paddedMinLong(bMinY);
++        final long padMaxY = paddedMaxLong(bMaxY);
++        final long padMinZ = paddedMinLong(bMinZ);
++        final long padMaxZ = paddedMaxLong(bMaxZ);
++        if (isInvalidPaddedRange(padMinX, padMaxX) || isInvalidPaddedRange(padMinY, padMaxY) || isInvalidPaddedRange(padMinZ, padMaxZ)) {
++            return Optional.empty();
++        }
++        final int minX = (int) Math.max((long) Integer.MIN_VALUE, padMinX);
++        final int maxX = (int) Math.min((long) Integer.MAX_VALUE, padMaxX);
++        final int minY = (int) Math.max((long) Integer.MIN_VALUE, padMinY);
++        final int maxY = (int) Math.min((long) Integer.MAX_VALUE, padMaxY);
++        final int minZ = (int) Math.max((long) Integer.MIN_VALUE, padMinZ);
++        final int maxZ = (int) Math.min((long) Integer.MAX_VALUE, padMaxZ);
 +
 +        boolean found = false;
 +        int bestX = 0, bestY = 0, bestZ = 0;
@@ -454,7 +546,9 @@ index f0d08dd..f9c85f1 100644
 +        VoxelShape entityShape = null;
 +
 +        // PillowMC: single-chunk, single-section fast path skips the entire l>=1 outer shell (~90% of blocks!)
-+        if ((minX >> 4) == (maxX >> 4) && (minZ >> 4) == (maxZ >> 4) && (minY >> 4) == (maxY >> 4)) {
++        // Clipped padding and inclusive int loops at MAX_VALUE require the long-coordinate scan below.
++        if ((padMinX >> 4) == (padMaxX >> 4) && (padMinZ >> 4) == (padMaxZ >> 4) && (padMinY >> 4) == (padMaxY >> 4)
++                && maxX < Integer.MAX_VALUE && maxY < Integer.MAX_VALUE && maxZ < Integer.MAX_VALUE) {
 +            BlockGetter bg = level.getChunkForCollisions(minX >> 4, minZ >> 4);
 +            if (bg == null) {
 +                return Optional.empty();
@@ -609,12 +703,15 @@ index f0d08dd..f9c85f1 100644
 +        net.minecraft.world.level.chunk.LevelChunkSection cachedSec = null;
 +        int cachedSecIdx = Integer.MIN_VALUE;
 +
-+        for (int k = minZ; k <= maxZ; ++k) {
-+            int zEdge = (k == minZ || k == maxZ) ? 1 : 0;
-+            for (int j = minY; j <= maxY; ++j) {
-+                int yzEdge = zEdge + ((j == minY || j == maxY) ? 1 : 0);
-+                for (int i = minX; i <= maxX; ++i) {
-+                    int l = yzEdge + ((i == minX || i == maxX) ? 1 : 0);
++        for (long kl = minZ; kl <= maxZ; ++kl) {
++            int k = (int) kl;
++            int zEdge = (kl == padMinZ || kl == padMaxZ) ? 1 : 0;
++            for (long jl = minY; jl <= maxY; ++jl) {
++                int j = (int) jl;
++                int yzEdge = zEdge + ((jl == padMinY || jl == padMaxY) ? 1 : 0);
++                for (long il = minX; il <= maxX; ++il) {
++                    int i = (int) il;
++                    int l = yzEdge + ((il == padMinX || il == padMaxX) ? 1 : 0);
 +                    if (l == 3) {
 +                        continue;
 +                    }
@@ -629,7 +726,7 @@ index f0d08dd..f9c85f1 100644
 +                        cachedSecIdx = Integer.MIN_VALUE;
 +                    }
 +                    if (cachedGetter == null) {
-+                        i = Math.min(maxX, (cx << 4) | 15);
++                        il = Math.min((long) maxX, (long) ((cx << 4) | 15));
 +                        continue;
 +                    }
 +                    final BlockState blockstate;
@@ -641,7 +738,7 @@ index f0d08dd..f9c85f1 100644
 +                            cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
 +                        }
 +                        if (cachedSec == null || cachedSec.hasOnlyAir()) {
-+                            i = Math.min(maxX, (cx << 4) | 15);
++                            il = Math.min((long) maxX, (long) ((cx << 4) | 15));
 +                            continue;
 +                        }
 +                        if (l != 0 && !cachedSec.maybeHasLargeCollisionShape()) {
@@ -667,9 +764,9 @@ index f0d08dd..f9c85f1 100644
 +                        voxelshape = context.getCollisionShape(blockstate, level, pos);
 +                    }
 +                    if (voxelshape == Shapes.block()) {
-+                        if (!(bMinX < (double) (i + 1) && bMaxX > (double) i
-+                                && bMinY < (double) (j + 1) && bMaxY > (double) j
-+                                && bMinZ < (double) (k + 1) && bMaxZ > (double) k)) {
++                        if (!(bMinX < (double) i + 1.0D && bMaxX > (double) i
++                                && bMinY < (double) j + 1.0D && bMaxY > (double) j
++                                && bMinZ < (double) k + 1.0D && bMaxZ > (double) k)) {
 +                            continue;
 +                        }
 +                    } else {
@@ -826,7 +923,7 @@ index f0d08dd..f9c85f1 100644
 +                    }
 +                    out.add(f);
 +                }
-+            }
+             }
 +        }
 +    }
 +
@@ -854,18 +951,29 @@ index f0d08dd..f9c85f1 100644
 +            }
 +        }
 +
-+        final int minX = Mth.floor(sMinX - 1.0E-7D) - 1;
-+        final int maxX = Mth.floor(sMaxX + 1.0E-7D) + 1;
-+        final int minY = Mth.floor(sMinY - 1.0E-7D) - 1;
-+        final int maxY = Mth.floor(sMaxY + 1.0E-7D) + 1;
-+        final int minZ = Mth.floor(sMinZ - 1.0E-7D) - 1;
-+        final int maxZ = Mth.floor(sMaxZ + 1.0E-7D) + 1;
++        final long padMinX = paddedMinLong(sMinX);
++        final long padMaxX = paddedMaxLong(sMaxX);
++        final long padMinY = paddedMinLong(sMinY);
++        final long padMaxY = paddedMaxLong(sMaxY);
++        final long padMinZ = paddedMinLong(sMinZ);
++        final long padMaxZ = paddedMaxLong(sMaxZ);
++        if (isInvalidPaddedRange(padMinX, padMaxX) || isInvalidPaddedRange(padMinY, padMaxY) || isInvalidPaddedRange(padMinZ, padMaxZ)) {
++            return;
++        }
++        final int minX = (int) Math.max((long) Integer.MIN_VALUE, padMinX);
++        final int maxX = (int) Math.min((long) Integer.MAX_VALUE, padMaxX);
++        final int minY = (int) Math.max((long) Integer.MIN_VALUE, padMinY);
++        final int maxY = (int) Math.min((long) Integer.MAX_VALUE, padMaxY);
++        final int minZ = (int) Math.max((long) Integer.MIN_VALUE, padMinZ);
++        final int maxZ = (int) Math.min((long) Integer.MAX_VALUE, padMaxZ);
 +
 +        BlockPos.MutableBlockPos pos = scratch.pos;
 +        VoxelShape entityShape = null;
 +
 +        // PillowMC: single-chunk, single-section fast path skips the entire l>=1 outer shell (~80% of swept blocks!)
-+        if ((minX >> 4) == (maxX >> 4) && (minZ >> 4) == (maxZ >> 4) && (minY >> 4) == (maxY >> 4)) {
++        // Clipped padding and inclusive int loops at MAX_VALUE require the long-coordinate scan below.
++        if ((padMinX >> 4) == (padMaxX >> 4) && (padMinZ >> 4) == (padMaxZ >> 4) && (padMinY >> 4) == (padMaxY >> 4)
++                && maxX < Integer.MAX_VALUE && maxY < Integer.MAX_VALUE && maxZ < Integer.MAX_VALUE) {
 +            BlockGetter bg = level.getChunkForCollisions(minX >> 4, minZ >> 4);
 +            if (bg == null) {
 +                return;
@@ -1016,19 +1124,23 @@ index f0d08dd..f9c85f1 100644
 +                }
 +            }
 +        }
-+
+ 
+-            return (T) this.endOfData();
 +        BlockGetter cachedGetter = null;
 +        long cachedPos = ChunkPos.INVALID_CHUNK_POS;
 +        net.minecraft.world.level.chunk.LevelChunk cachedChunk = null;
 +        net.minecraft.world.level.chunk.LevelChunkSection cachedSec = null;
 +        int cachedSecIdx = Integer.MIN_VALUE;
 +
-+        for (int k = minZ; k <= maxZ; ++k) {
-+            int zEdge = (k == minZ || k == maxZ) ? 1 : 0;
-+            for (int j = minY; j <= maxY; ++j) {
-+                int yzEdge = zEdge + ((j == minY || j == maxY) ? 1 : 0);
-+                for (int i = minX; i <= maxX; ++i) {
-+                    int l = yzEdge + ((i == minX || i == maxX) ? 1 : 0);
++        for (long kl = minZ; kl <= maxZ; ++kl) {
++            int k = (int) kl;
++            int zEdge = (kl == padMinZ || kl == padMaxZ) ? 1 : 0;
++            for (long jl = minY; jl <= maxY; ++jl) {
++                int j = (int) jl;
++                int yzEdge = zEdge + ((jl == padMinY || jl == padMaxY) ? 1 : 0);
++                for (long il = minX; il <= maxX; ++il) {
++                    int i = (int) il;
++                    int l = yzEdge + ((il == padMinX || il == padMaxX) ? 1 : 0);
 +                    if (l == 3) {
 +                        continue;
 +                    }
@@ -1043,7 +1155,7 @@ index f0d08dd..f9c85f1 100644
 +                        cachedSecIdx = Integer.MIN_VALUE;
 +                    }
 +                    if (cachedGetter == null) {
-+                        i = Math.min(maxX, (cx << 4) | 15);
++                        il = Math.min((long) maxX, (long) ((cx << 4) | 15));
 +                        continue;
 +                    }
 +                    final BlockState blockstate;
@@ -1055,7 +1167,7 @@ index f0d08dd..f9c85f1 100644
 +                            cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
 +                        }
 +                        if (cachedSec == null || cachedSec.hasOnlyAir()) {
-+                            i = Math.min(maxX, (cx << 4) | 15);
++                            il = Math.min((long) maxX, (long) ((cx << 4) | 15));
 +                            continue;
 +                        }
 +                        if (l != 0 && !cachedSec.maybeHasLargeCollisionShape()) {
@@ -1081,9 +1193,9 @@ index f0d08dd..f9c85f1 100644
 +                        voxelshape = context.getCollisionShape(blockstate, level, pos);
 +                    }
 +                    if (voxelshape == Shapes.block()) {
-+                        if (sMinX < (double) (i + 1) && sMaxX > (double) i
-+                                && sMinY < (double) (j + 1) && sMaxY > (double) j
-+                                && sMinZ < (double) (k + 1) && sMaxZ > (double) k) {
++                        if (sMinX < (double) i + 1.0D && sMaxX > (double) i
++                                && sMinY < (double) j + 1.0D && sMaxY > (double) j
++                                && sMinZ < (double) k + 1.0D && sMaxZ > (double) k) {
 +                            int off = scratch.boxDoubles;
 +                            scratch.ensureBoxCapacity(off + 6);
 +                            double[] b = scratch.boxes;
@@ -1248,7 +1360,7 @@ index f0d08dd..f9c85f1 100644
 +                    }
 +                }
 +            }
-+        }
+         }
 +        return distance;
-+    }
+     }
  }

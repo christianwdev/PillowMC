@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java b/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
-index 7e66659..96262c1 100644
+index 7e66659..441d405 100644
 --- a/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
 +++ b/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
 @@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.doubles.DoubleList;
@@ -10,7 +10,7 @@ index 7e66659..96262c1 100644
  import net.minecraft.core.AxisCycle;
  import net.minecraft.core.BlockPos;
  import net.minecraft.core.Direction;
-@@ -21,12 +22,279 @@ import org.jspecify.annotations.Nullable;
+@@ -21,12 +22,310 @@ import org.jspecify.annotations.Nullable;
  public abstract class VoxelShape {
  
      protected final DiscreteVoxelShape shape;
@@ -103,10 +103,17 @@ index 7e66659..96262c1 100644
 +        return this.testMovedIntersectsBounds(ox, oy, oz, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
 +    }
 +
++    private static boolean overlapsBeyondEpsilon(double aMin, double aMax, double bMin, double bMax) {
++        double lo = Math.max(aMin, bMin);
++        double hi = Math.min(aMax, bMax);
++        return lo < hi - 1.0E-7D && lo + 1.0E-7D < hi;
++    }
++
 +    public final int testMovedIntersectsBounds(double ox, double oy, double oz,
 +                                               double bMinX, double bMinY, double bMinZ,
 +                                               double bMaxX, double bMaxY, double bMaxZ) {
-+        if (bMaxX - bMinX < 1.0E-7D || bMaxY - bMinY < 1.0E-7D || bMaxZ - bMinZ < 1.0E-7D) {
++        // Matches Shapes.create(box): any NaN or sub-epsilon axis yields Shapes.empty() -> disjoint.
++        if (!(bMaxX - bMinX >= 1.0E-7D && bMaxY - bMinY >= 1.0E-7D && bMaxZ - bMinZ >= 1.0E-7D)) {
 +            return -1;
 +        }
 +        CollisionBox bounds = this.collisionBounds();
@@ -114,10 +121,21 @@ index 7e66659..96262c1 100644
 +        if (kind == 1) {
 +            return -1;
 +        }
-+        if (bMinX + 1.0E-7D >= ox + bounds.maxX || bMaxX - 1.0E-7D <= ox + bounds.minX
-+                || bMinY + 1.0E-7D >= oy + bounds.maxY || bMaxY - 1.0E-7D <= oy + bounds.minY
-+                || bMinZ + 1.0E-7D >= oz + bounds.maxZ || bMaxZ - 1.0E-7D <= oz + bounds.minZ) {
++        double minX = ox + bounds.minX;
++        double maxX = ox + bounds.maxX;
++        double minY = oy + bounds.minY;
++        double maxY = oy + bounds.maxY;
++        double minZ = oz + bounds.minZ;
++        double maxZ = oz + bounds.maxZ;
++        if (bMinX >= maxX || bMaxX <= minX
++                || bMinY >= maxY || bMaxY <= minY
++                || bMinZ >= maxZ || bMaxZ <= minZ) {
 +            return -1;
++        }
++        if (!(overlapsBeyondEpsilon(bMinX, bMaxX, minX, maxX)
++                && overlapsBeyondEpsilon(bMinY, bMaxY, minY, maxY)
++                && overlapsBeyondEpsilon(bMinZ, bMaxZ, minZ, maxZ))) {
++            return 0;
 +        }
 +        if (kind == 2) {
 +            return 1;
@@ -132,12 +150,12 @@ index 7e66659..96262c1 100644
 +                double x1 = ox + multi[i + 3];
 +                double y1 = oy + multi[i + 4];
 +                double z1 = oz + multi[i + 5];
-+                if (bMinX + 1.0E-7D < x1 && bMaxX - 1.0E-7D > x0
-+                        && bMinY + 1.0E-7D < y1 && bMaxY - 1.0E-7D > y0
-+                        && bMinZ + 1.0E-7D < z1 && bMaxZ - 1.0E-7D > z0) {
++                if (overlapsBeyondEpsilon(bMinX, bMaxX, x0, x1)
++                        && overlapsBeyondEpsilon(bMinY, bMaxY, y0, y1)
++                        && overlapsBeyondEpsilon(bMinZ, bMaxZ, z0, z1)) {
 +                    return 1;
 +                }
-+                if (bMinX < x1 && bMaxX > x0 && bMinY < y1 && bMaxY > y0 && bMinZ < z1 && bMaxZ > z0) {
++                if (!(bMinX >= x1 || bMaxX <= x0 || bMinY >= y1 || bMaxY <= y0 || bMinZ >= z1 || bMaxZ <= z0)) {
 +                    nearAny = true;
 +                }
 +            }
@@ -155,9 +173,9 @@ index 7e66659..96262c1 100644
 +        if (kind == 1) {
 +            return false;
 +        }
-+        if (px < ox + bounds.minX || px >= ox + bounds.maxX
-+                || py < oy + bounds.minY || py >= oy + bounds.maxY
-+                || pz < oz + bounds.minZ || pz >= oz + bounds.maxZ) {
++        if (!(px >= ox + bounds.minX && px < ox + bounds.maxX
++                && py >= oy + bounds.minY && py < oy + bounds.maxY
++                && pz >= oz + bounds.minZ && pz < oz + bounds.maxZ)) {
 +            return false;
 +        }
 +        if (kind == 2) {
@@ -196,6 +214,9 @@ index 7e66659..96262c1 100644
 +                                           double bMinX, double bMinY, double bMinZ,
 +                                           double bMaxX, double bMaxY, double bMaxZ,
 +                                           double[] dst, int off) {
++        if (!(bMaxX - bMinX >= 1.0E-7D && bMaxY - bMinY >= 1.0E-7D && bMaxZ - bMinZ >= 1.0E-7D)) {
++            return -1;
++        }
 +        CollisionBox bounds = this.collisionBounds();
 +        byte kind = bounds.kind;
 +        if (kind == 1) {
@@ -203,20 +224,25 @@ index 7e66659..96262c1 100644
 +        }
 +        double minX = ox + bounds.minX;
 +        double maxX = ox + bounds.maxX;
-+        if (bMinX + 1.0E-7D >= maxX || bMaxX - 1.0E-7D <= minX) {
++        if (bMinX >= maxX || bMaxX <= minX) {
 +            return -1;
 +        }
 +        double minY = oy + bounds.minY;
 +        double maxY = oy + bounds.maxY;
-+        if (bMinY + 1.0E-7D >= maxY || bMaxY - 1.0E-7D <= minY) {
++        if (bMinY >= maxY || bMaxY <= minY) {
 +            return -1;
 +        }
 +        double minZ = oz + bounds.minZ;
 +        double maxZ = oz + bounds.maxZ;
-+        if (bMinZ + 1.0E-7D >= maxZ || bMaxZ - 1.0E-7D <= minZ) {
++        if (bMinZ >= maxZ || bMaxZ <= minZ) {
 +            return -1;
 +        }
-+        if (kind == 2) {
++        if (!(overlapsBeyondEpsilon(bMinX, bMaxX, minX, maxX)
++                && overlapsBeyondEpsilon(bMinY, bMaxY, minY, maxY)
++                && overlapsBeyondEpsilon(bMinZ, bMaxZ, minZ, maxZ))) {
++            return 0;
++        }
++        if (kind == 2 && bounds.singleGridCell) {
 +            dst[off] = minX;
 +            dst[off + 1] = minY;
 +            dst[off + 2] = minZ;
@@ -243,10 +269,15 @@ index 7e66659..96262c1 100644
 +        if (k2 == 1) {
 +            return -1;
 +        }
-+        if (bounds.maxX <= second.minX + 1.0E-7D || second.maxX <= bounds.minX + 1.0E-7D
-+                || bounds.maxY <= second.minY + 1.0E-7D || second.maxY <= bounds.minY + 1.0E-7D
-+                || bounds.maxZ <= second.minZ + 1.0E-7D || second.maxZ <= bounds.minZ + 1.0E-7D) {
++        if (bounds.maxX <= second.minX || second.maxX <= bounds.minX
++                || bounds.maxY <= second.minY || second.maxY <= bounds.minY
++                || bounds.maxZ <= second.minZ || second.maxZ <= bounds.minZ) {
 +            return -1;
++        }
++        if (!(overlapsBeyondEpsilon(bounds.minX, bounds.maxX, second.minX, second.maxX)
++                && overlapsBeyondEpsilon(bounds.minY, bounds.maxY, second.minY, second.maxY)
++                && overlapsBeyondEpsilon(bounds.minZ, bounds.maxZ, second.minZ, second.maxZ))) {
++            return 0;
 +        }
 +        if (k1 == 2 && k2 == 2) {
 +            return 1;
@@ -255,14 +286,14 @@ index 7e66659..96262c1 100644
 +            double[] multi = second.multiBoxes;
 +            boolean nearAny = false;
 +            for (int i = 0; i < multi.length; i += 6) {
-+                if (bounds.maxX > multi[i] + 1.0E-7D && multi[i + 3] > bounds.minX + 1.0E-7D
-+                        && bounds.maxY > multi[i + 1] + 1.0E-7D && multi[i + 4] > bounds.minY + 1.0E-7D
-+                        && bounds.maxZ > multi[i + 2] + 1.0E-7D && multi[i + 5] > bounds.minZ + 1.0E-7D) {
++                if (overlapsBeyondEpsilon(bounds.minX, bounds.maxX, multi[i], multi[i + 3])
++                        && overlapsBeyondEpsilon(bounds.minY, bounds.maxY, multi[i + 1], multi[i + 4])
++                        && overlapsBeyondEpsilon(bounds.minZ, bounds.maxZ, multi[i + 2], multi[i + 5])) {
 +                    return 1;
 +                }
-+                if (bounds.maxX > multi[i] && multi[i + 3] > bounds.minX
-+                        && bounds.maxY > multi[i + 1] && multi[i + 4] > bounds.minY
-+                        && bounds.maxZ > multi[i + 2] && multi[i + 5] > bounds.minZ) {
++                if (!(bounds.maxX <= multi[i] || multi[i + 3] <= bounds.minX
++                        || bounds.maxY <= multi[i + 1] || multi[i + 4] <= bounds.minY
++                        || bounds.maxZ <= multi[i + 2] || multi[i + 5] <= bounds.minZ)) {
 +                    nearAny = true;
 +                }
 +            }
@@ -272,14 +303,14 @@ index 7e66659..96262c1 100644
 +            double[] multi = bounds.multiBoxes;
 +            boolean nearAny = false;
 +            for (int i = 0; i < multi.length; i += 6) {
-+                if (multi[i + 3] > second.minX + 1.0E-7D && second.maxX > multi[i] + 1.0E-7D
-+                        && multi[i + 4] > second.minY + 1.0E-7D && second.maxY > multi[i + 1] + 1.0E-7D
-+                        && multi[i + 5] > second.minZ + 1.0E-7D && second.maxZ > multi[i + 2] + 1.0E-7D) {
++                if (overlapsBeyondEpsilon(multi[i], multi[i + 3], second.minX, second.maxX)
++                        && overlapsBeyondEpsilon(multi[i + 1], multi[i + 4], second.minY, second.maxY)
++                        && overlapsBeyondEpsilon(multi[i + 2], multi[i + 5], second.minZ, second.maxZ)) {
 +                    return 1;
 +                }
-+                if (multi[i + 3] > second.minX && second.maxX > multi[i]
-+                        && multi[i + 4] > second.minY && second.maxY > multi[i + 1]
-+                        && multi[i + 5] > second.minZ && second.maxZ > multi[i + 2]) {
++                if (!(multi[i + 3] <= second.minX || second.maxX <= multi[i]
++                        || multi[i + 4] <= second.minY || second.maxY <= multi[i + 1]
++                        || multi[i + 5] <= second.minZ || second.maxZ <= multi[i + 2])) {
 +                    nearAny = true;
 +                }
 +            }
@@ -291,7 +322,7 @@ index 7e66659..96262c1 100644
      public double min(Direction.Axis axis) {
          int i = this.shape.firstFull(axis);
  
-@@ -65,12 +333,41 @@ public abstract class VoxelShape {
+@@ -65,12 +364,41 @@ public abstract class VoxelShape {
          return this.move(delta.x, delta.y, delta.z);
      }
  
@@ -334,7 +365,7 @@ index 7e66659..96262c1 100644
      }
  
      public VoxelShape optimize() {
-@@ -128,9 +425,20 @@ public abstract class VoxelShape {
+@@ -128,9 +456,20 @@ public abstract class VoxelShape {
      }
  
      protected int findIndex(Direction.Axis axis, double coord) {
@@ -358,7 +389,7 @@ index 7e66659..96262c1 100644
      }
  
      public @Nullable BlockHitResult clip(Vec3 from, Vec3 to, BlockPos pos) {
-@@ -144,7 +452,17 @@ public abstract class VoxelShape {
+@@ -144,7 +483,17 @@ public abstract class VoxelShape {
              } else {
                  Vec3 vec33 = from.add(vec32.scale(0.001D));
  
@@ -377,7 +408,7 @@ index 7e66659..96262c1 100644
              }
          }
      }
-@@ -170,25 +488,30 @@ public abstract class VoxelShape {
+@@ -170,25 +519,30 @@ public abstract class VoxelShape {
          }
      }
  
@@ -424,7 +455,7 @@ index 7e66659..96262c1 100644
      }
  
      private VoxelShape calculateFace(Direction direction) {
-@@ -222,6 +545,60 @@ public abstract class VoxelShape {
+@@ -222,6 +576,60 @@ public abstract class VoxelShape {
      }
  
      public double collide(Direction.Axis axis, AABB moving, double distance) {

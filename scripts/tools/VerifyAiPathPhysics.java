@@ -242,9 +242,13 @@ public final class VerifyAiPathPhysics {
         sel.tick();
 
         // External mutation via getAvailableGoals().iterator().remove() MUST invalidate any internal cache!
+        // Stop g2 before removing so Stock Spigot does not leak its lockedFlags entry (still-running
+        // direct-removal lockedFlags cleanup is verified separately in VerifyGameplayPhysicsAudit).
         Iterator<WrappedGoal> it = sel.getAvailableGoals().iterator();
         while (it.hasNext()) {
-            if (it.next().getGoal() == g2) {
+            WrappedGoal wg = it.next();
+            if (wg.getGoal() == g2) {
+                wg.stop();
                 it.remove();
                 break;
             }

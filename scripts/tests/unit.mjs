@@ -24,7 +24,8 @@ const tests = {
   RegionFlush: /Verified 19 region flushes/,
   WorldgenScaling: /WORLDGEN_SCALING_OK/,
   WorldgenCpuBreakthroughs: /WORLDGEN_CPU_OK [0-9a-f]{64}/,
-  StreamingChunkNbt: /STREAMING_CHUNK_NBT_OK/
+  StreamingChunkNbt: /STREAMING_CHUNK_NBT_OK/,
+  GameplayPhysicsAudit: /GAMEPLAY_PHYSICS_AUDIT_OK 19_suites_passed/
 };
 
 export function verifier(name) {
