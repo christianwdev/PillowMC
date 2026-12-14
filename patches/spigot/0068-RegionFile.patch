@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..00bfa192c 100644
+index 8ea795818..750419ffd 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,21 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
@@ -779,16 +779,14 @@ index 8ea795818..00bfa192c 100644
          ((java.nio.Buffer) this.header).position(0); // CraftBukkit - decompile error
 -        this.file.write(this.header, 0L);
 +        writeFully(this.file, this.header, 0L);
-     }
- 
--    private int getOffset(ChunkPos pos) {
--        return this.offsets.get(getOffsetIndex(pos));
++    }
++
 +    private void checkSlot(int slot) throws IOException {
 +        if (this.corruptSlots.get(slot)) throw new IOException("Corrupt region slot " + slot + " in " + this.path);
      }
  
--    public boolean hasChunk(ChunkPos pos) {
--        return this.getOffset(pos) != 0;
+-    private int getOffset(ChunkPos pos) {
+-        return this.offsets.get(getOffsetIndex(pos));
 +    private int getOffset(ChunkPos pos) throws IOException {
 +        int slot = getOffsetIndex(pos);
 +        this.checkSlot(slot);
@@ -803,8 +801,10 @@ index 8ea795818..00bfa192c 100644
 +        } finally {
 +            this.rwLock.readLock().unlock();
 +        }
-+    }
-+
+     }
+ 
+-    public boolean hasChunk(ChunkPos pos) {
+-        return this.getOffset(pos) != 0;
 +    // PillowMC: non-blocking absence probe (returns true only if lock acquired immediately and offset == 0).
 +    boolean tryIsChunkAbsent(ChunkPos pos) {
 +        if (!this.rwLock.readLock().tryLock()) {
@@ -863,7 +863,7 @@ index 8ea795818..00bfa192c 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +715,910 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +715,932 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -897,8 +897,7 @@ index 8ea795818..00bfa192c 100644
 +            scratch.release();
 +        }
 +    }
- 
--        void run() throws IOException;
++
 +    public boolean writePrecompressed(ChunkPos pos, byte[] precompressed) throws IOException {
 +        if (this.version != RegionFileVersion.VERSION_DEFLATE) {
 +            return false;
@@ -988,7 +987,8 @@ index 8ea795818..00bfa192c 100644
 +            }
 +            this.writeHeader();
 +            committed = true;
-+
+ 
+-        void run() throws IOException;
 +            // Phase 3: release superseded sectors only after header publication succeeds
 +            for (int idx = 0; idx < count; ++idx) {
 +                int oldP = oldPacked[idx];
@@ -1030,15 +1030,16 @@ index 8ea795818..00bfa192c 100644
 +        private final java.util.concurrent.atomic.AtomicInteger lifecycle = new java.util.concurrent.atomic.AtomicInteger(STATE_IDLE);
 +        private final FastByteArrayDataOutput nbtOut = new FastByteArrayDataOutput(32768);
 +        private final NbtIo.StringFallbackDataOutput fallbackOut = new NbtIo.StringFallbackDataOutput(this.nbtOut);
-+        private static final int DEFLATE_LEVEL = Integer.getInteger("pillowmc.deflateLevel", Deflater.DEFAULT_COMPRESSION);
-+        private static final int LEVEL = DEFLATE_LEVEL >= 0 && DEFLATE_LEVEL <= 9
-+                ? DEFLATE_LEVEL : Deflater.DEFAULT_COMPRESSION;
 +        private static final int MAX_RETAINED_SCRATCH = 256 * 1024;
-+        private final @Nullable ChunkDeflater nativeWriter = ChunkDeflater.create(LEVEL);
++        private @Nullable ChunkDeflater nativeWriter;
++        private int nativeWriterLevel = Integer.MIN_VALUE;
++        private boolean nativeWriterAdaptive;
 +        // PillowMC: lazy pure-Java FastDeflater (used by default when libdeflate is absent or declines >128 KiB records).
 +        private net.minecraft.util.@Nullable FastDeflater fastWriter;
++        private int fastWriterLevel = Integer.MIN_VALUE;
 +        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate/FastDeflater is active).
 +        private @Nullable Deflater deflater;
++        private int deflaterLevel = Integer.MIN_VALUE;
 +        private byte[] outBuf = new byte[16384];
 +
 +        boolean acquire() {
@@ -1071,8 +1072,10 @@ index 8ea795818..00bfa192c 100644
 +        }
 +
 +        private void closeNative() {
-+            if (this.nativeWriter != null) {
-+                this.nativeWriter.close();
++            ChunkDeflater nw = this.nativeWriter;
++            if (nw != null) {
++                this.nativeWriter = null;
++                nw.close();
 +            }
 +            Deflater def = this.deflater;
 +            if (def != null) {
@@ -1104,11 +1107,25 @@ index 8ea795818..00bfa192c 100644
 +            int rawLen = this.nbtOut.size();
 +            byte[] rawBuf = this.nbtOut.backingArray();
 +
-+            byte[] result = this.nativeWriter == null ? null : this.nativeWriter.compress(rawBuf, rawLen);
++            int cfgLevel = org.spigotmc.PillowConfig.chunkDeflateLevel();
++            boolean cfgAdaptive = org.spigotmc.PillowConfig.adaptiveChunkDeflate();
++            ChunkDeflater nw = this.nativeWriter;
++            if (nw != null && (this.nativeWriterLevel != cfgLevel || this.nativeWriterAdaptive != cfgAdaptive)) {
++                this.nativeWriter = null;
++                nw.close();
++                nw = null;
++            }
++            if (nw == null && net.minecraft.util.NativeDeflater.available()) {
++                this.nativeWriterLevel = cfgLevel;
++                this.nativeWriterAdaptive = cfgAdaptive;
++                this.nativeWriter = nw = ChunkDeflater.create(cfgLevel);
++            }
++            byte[] result = nw == null ? null : nw.compress(rawBuf, rawLen);
 +            if (result == null && net.minecraft.util.FastDeflater.isEnabled() && rawLen <= net.minecraft.util.FastDeflater.MAX_INPUT_SIZE) {
 +                net.minecraft.util.FastDeflater fw = this.fastWriter;
-+                if (fw == null) {
-+                    this.fastWriter = fw = new net.minecraft.util.FastDeflater(LEVEL);
++                if (fw == null || this.fastWriterLevel != cfgLevel) {
++                    this.fastWriterLevel = cfgLevel;
++                    this.fastWriter = fw = new net.minecraft.util.FastDeflater(cfgLevel);
 +                }
 +                int needed = Math.addExact(5, net.minecraft.util.FastDeflater.maxCompressedSize(rawLen));
 +                byte[] work;
@@ -1136,9 +1153,14 @@ index 8ea795818..00bfa192c 100644
 +        }
 +
 +        private byte[] compressJdk(byte[] rawBuf, int rawLen) throws IOException {
++            int cfgLevel = org.spigotmc.PillowConfig.chunkDeflateLevel();
 +            Deflater def = this.deflater;
-+            if (def == null) {
-+                this.deflater = def = new Deflater(LEVEL);
++            if (def == null || this.deflaterLevel != cfgLevel) {
++                if (def != null) {
++                    def.end();
++                }
++                this.deflaterLevel = cfgLevel;
++                this.deflater = def = new Deflater(cfgLevel);
 +            }
 +            try {
 +                def.setInput(rawBuf, 0, rawLen);

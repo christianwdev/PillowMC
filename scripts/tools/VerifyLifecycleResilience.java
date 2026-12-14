@@ -163,8 +163,16 @@ public final class VerifyLifecycleResilience extends JavaPlugin implements Liste
             callbackOnMain.set(Bukkit.isPrimaryThread());
         });
 
-        // Start a live pregen job on tempWorld!
-        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow pregen " + tempName + " 0 0 256");
+        // Verify pillow.yml was initialized alongside spigot.yml and /pillow status|aot|reload|help succeed cleanly
+        java.io.File pillowYml = org.spigotmc.PillowConfig.getConfigFile();
+        check(pillowYml != null && pillowYml.isFile(), "pillow.yml must exist on live server startup");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow status"), "/pillow status failed");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow aot"), "/pillow aot failed");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow reload"), "/pillow reload failed");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow help"), "/pillow help failed");
+
+        // Start a live pregen job on tempWorld! (syntax: /pillow pregen <cx> <cz> <radius> [world])
+        Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow pregen 0 0 256 " + tempName);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
             try {
@@ -174,6 +182,8 @@ public final class VerifyLifecycleResilience extends JavaPlugin implements Liste
                 check(liveTp.get(5, TimeUnit.SECONDS), "live mob cross-world teleportAsync must succeed");
                 check(livePig.getWorld().equals(tempWorld), "live mob did not arrive in tempWorld");
 
+                Field activeJobF = PillowCommand.class.getDeclaredField("ACTIVE_JOB");
+                activeJobF.setAccessible(true);
                 // Unload tempWorld WHILE pregen & async loads are active!
                 boolean unloaded = Bukkit.unloadWorld(tempWorld, true);
                 check(unloaded, "Bukkit.unloadWorld(tempWorld, true) returned false");
@@ -181,8 +191,6 @@ public final class VerifyLifecycleResilience extends JavaPlugin implements Liste
                         "chunk/world unload must bump pillowBlockChangeCount to invalidate retained CraftBlocks");
 
                 // Verify pregen job was cancelled and cleared by world unload
-                Field activeJobF = PillowCommand.class.getDeclaredField("ACTIVE_JOB");
-                activeJobF.setAccessible(true);
                 Object activeJob = ((AtomicReference<?>) activeJobF.get(null)).get();
                 check(activeJob == null, "unloadWorld must cancel and clear active pregen job on that world");
 
@@ -194,7 +202,8 @@ public final class VerifyLifecycleResilience extends JavaPlugin implements Liste
                 check(!Files.exists(tempWorldFolder), "temp world folder still exists after delete (possible FD leak!)");
 
                 // 5. Start a large pregen job on main world RIGHT before /stop -> must shut down cleanly without deadlock!
-                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow pregen " + mainWorld.getName() + " 0 0 1024");
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow pregen 0 0 1024 " + mainWorld.getName());
+                check(((AtomicReference<?>) activeJobF.get(null)).get() != null, "large pregen job must be active before /stop");
                 getLogger().info("LIFECYCLE_RESILIENCE_OK scans=" + offThreadScans.get()
                         + " callbackMain=" + callbackOnMain.get());
                 Bukkit.shutdown();

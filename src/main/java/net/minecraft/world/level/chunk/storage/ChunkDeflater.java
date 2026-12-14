@@ -19,7 +19,7 @@ final class ChunkDeflater implements AutoCloseable {
 
     static @Nullable ChunkDeflater create(int level) {
         if (!NativeDeflater.available()) return null;
-        boolean adaptive = level == Deflater.DEFAULT_COMPRESSION && Boolean.getBoolean("pillowmc.adaptiveDeflate");
+        boolean adaptive = level == Deflater.DEFAULT_COMPRESSION && org.spigotmc.PillowConfig.adaptiveChunkDeflate();
         int primary = level == Deflater.DEFAULT_COMPRESSION ? (adaptive ? 4 : 6) : level;
         Arena arena = Arena.ofShared();
         try {

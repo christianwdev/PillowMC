@@ -12,14 +12,24 @@ import org.jspecify.annotations.Nullable;
 /** One bounded workspace shared by the connections on a Netty event loop. */
 final class PacketDeflater {
     private static final int LIMIT = 128 * 1024;
-    private static final int FAST_LEVEL = Integer.getInteger("pillowmc.packetDeflateLevel", FastDeflater.DEFAULT_LEVEL);
     private static final ThreadLocal<PacketDeflater> LOCAL = ThreadLocal.withInitial(PacketDeflater::create);
     private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
 
     private static final class FastScratch {
-        final FastDeflater deflater = new FastDeflater(FAST_LEVEL);
+        private int level = -1;
+        private @Nullable FastDeflater deflater;
         final byte[] outBuf = new byte[FastDeflater.maxCompressedSize(LIMIT)];
         byte @Nullable [] inBuf;
+
+        FastDeflater deflater() {
+            int target = org.spigotmc.PillowConfig.packetDeflateLevel();
+            FastDeflater def = this.deflater;
+            if (def == null || this.level != target) {
+                this.level = target;
+                this.deflater = def = new FastDeflater(target);
+            }
+            return def;
+        }
 
         byte[] inputScratch() {
             byte[] buf = this.inBuf;
@@ -71,15 +81,16 @@ final class PacketDeflater {
     static boolean tryEncodeFast(ByteBuf in, ByteBuf out, int length) {
         if (length < 0 || length > LIMIT) return false;
         FastScratch scratch = FAST_LOCAL.get();
+        FastDeflater deflater = scratch.deflater();
         int written;
         if (in.hasArray()) {
-            written = scratch.deflater.compressZlib(
+            written = deflater.compressZlib(
                     in.array(), in.arrayOffset() + in.readerIndex(), length,
                     scratch.outBuf, 0, scratch.outBuf.length);
         } else {
             byte[] inBuf = scratch.inputScratch();
             in.getBytes(in.readerIndex(), inBuf, 0, length);
-            written = scratch.deflater.compressZlib(
+            written = deflater.compressZlib(
                     inBuf, 0, length,
                     scratch.outBuf, 0, scratch.outBuf.length);
         }

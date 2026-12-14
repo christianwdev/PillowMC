@@ -1,0 +1,143 @@
+name: Build and publish PillowMC release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v26.3-b1)'
+        required: true
+        default: 'v26.3-dev'
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Verify patch & audit integrity before building
+        run: |
+          node scripts/test.mjs --audit
+          node scripts/audit-report.mjs --check
+          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs benchmarks/capacity/metrics.test.mjs
+      - name: Restore stock Spigot 26.3 BuildTools cache
+        id: cache-spigot
+        uses: actions/cache@v4
+        with:
+          path: |
+            buildtools
+            ~/.m2/repository
+          key: spigot-26.3-buildtools-win-v1
+      - name: Build stock Spigot 26.3
+        if: steps.cache-spigot.outputs.cache-hit != 'true'
+        run: |
+          New-Item -ItemType Directory -Force buildtools | Out-Null
+          Set-Location buildtools
+          Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
+          java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
+      - name: Reset cached Spigot working trees
+        if: steps.cache-spigot.outputs.cache-hit == 'true'
+        run: |
+          git -C buildtools/Spigot/Spigot-Server reset --hard HEAD
+          git -C buildtools/Spigot/Spigot-Server clean -fd
+          git -C buildtools/Spigot/Spigot-API reset --hard HEAD
+          git -C buildtools/Spigot/Spigot-API clean -fd
+      - name: Apply patches and package PillowMC 26.3
+        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools
+      - name: Stage release artifacts and SHA-256 checksums
+        id: stage
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          $fullSha = (git rev-parse HEAD).Trim()
+          $jarSrc = (Resolve-Path 'buildtools/Spigot/Spigot-Server/target/spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar').Path
+          $dist = 'dist'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          $jarName = "pillowmc-26.3-$tag.jar"
+          $jarDst = Join-Path $dist $jarName
+          Copy-Item -LiteralPath $jarSrc -Destination $jarDst -Force
+          $hash = (Get-FileHash -LiteralPath $jarDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = (Get-Item -LiteralPath $jarDst).Length
+          Set-Content -LiteralPath "$jarDst.sha256" -Value "$hash  $jarName" -Encoding ASCII
+          Copy-Item -LiteralPath 'scripts/pillow-aot.sh' -Destination (Join-Path $dist 'pillow-aot.sh') -Force
+          Copy-Item -LiteralPath 'scripts/pillow-aot.ps1' -Destination (Join-Path $dist 'pillow-aot.ps1') -Force
+          $meta = [ordered]@{
+            tag = $tag
+            minecraft = '26.3'
+            java = '25+'
+            commit = $shortSha
+            fullCommit = $fullSha
+            date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            jar = $jarName
+            sha256 = $hash
+            bytes = $sizeBytes
+          }
+          ($meta | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath (Join-Path $dist 'release-meta.json') -Encoding UTF8
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "jar_name=$jarName" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "short_sha=$shortSha" >> $env:GITHUB_OUTPUT
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.stage.outputs.tag }}'
+          $jarName = '${{ steps.stage.outputs.jar_name }}'
+          $sha256 = '${{ steps.stage.outputs.sha256 }}'
+          $shortSha = '${{ steps.stage.outputs.short_sha }}'
+          $notes = @"
+## PillowMC 26.3 ($tag)
+
+- **Minecraft**: 26.3 (drop-in Spigot replacement with Paper async APIs)
+- **Java**: JDK 25+ required (`-XX:+UseCompactObjectHeaders` recommended)
+- **Commit**: `$shortSha`
+- **SHA-256 (`$jarName`)**: ``$sha256``
+
+### Quick start (Standard)
+```bash
+java -XX:+UseCompactObjectHeaders -Xms512M -Xmx4G -jar $jarName --nogui
+```
+
+### Optional Java 25 AOT Cache (~31% faster startup)
+```bash
+# Linux / macOS
+chmod +x pillow-aot.sh
+./pillow-aot.sh --jar $jarName --accept-eula
+
+# Windows (PowerShell)
+.\pillow-aot.ps1 -Jar $jarName -AcceptEula
+```
+*(Do not combine `-XX:AOTCache` with `--add-modules=jdk.incubator.vector` on JDK 25.)*
+"@
+          $notesFile = 'dist/RELEASE_NOTES.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
+          $flags = @('release', 'create', $tag, "dist/$jarName", "dist/$jarName.sha256", 'dist/pillow-aot.sh', 'dist/pillow-aot.ps1', 'dist/release-meta.json', '--title', "PillowMC 26.3 ($tag)", '--notes-file', $notesFile)
+          if ('${{ inputs.prerelease }}' -eq 'true' -or $tag -match '-(alpha|beta|rc|dev)') {
+            $flags += '--prerelease'
+          }
+          gh @flags

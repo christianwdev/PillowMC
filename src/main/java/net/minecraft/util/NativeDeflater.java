@@ -39,8 +39,8 @@ public final class NativeDeflater {
     }
 
     private static @Nullable Bindings load() {
-        String path = System.getProperty("pillowmc.libdeflate");
-        if (path == null) return null;
+        String path = org.spigotmc.PillowConfig.libdeflatePath();
+        if (path == null || path.isEmpty()) return null;
         try {
             if (!NativeDeflater.class.getModule().isNativeAccessEnabled() || ADDRESS.byteSize() != 8) {
                 throw new IllegalStateException("Requires a 64-bit JVM with --enable-native-access=ALL-UNNAMED");
@@ -63,6 +63,7 @@ public final class NativeDeflater {
                 linker.downcallHandle(lib.findOrThrow("libdeflate_free_decompressor"),
                     FunctionDescriptor.ofVoid(ADDRESS)));
             LogUtils.getLogger().info("Loaded libdeflate for Anvil chunk I/O from {}", file);
+            org.spigotmc.PillowConfig.markLibdeflateLoaded();
             return bindings;
         } catch (RuntimeException | LinkageError failure) {
             LogUtils.getLogger().warn("Cannot load libdeflate, using JDK compression", failure);

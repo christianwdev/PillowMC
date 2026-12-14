@@ -120,7 +120,8 @@ public final class VerifySafetyHardening {
             testDataLayerAndVoxelShapeGuards();
             testSchedulerTorchWalkUtf8RegisteredListener();
             testWaveRBreakthroughs();
-            System.out.println("SAFETY_HARDENING_OK 9_suites_passed");
+            testPillowConfigContract();
+            System.out.println("SAFETY_HARDENING_OK 10_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -861,6 +862,13 @@ public final class VerifySafetyHardening {
         // Mutating mapFrom must CoW without affecting patch1 or mapRestored
         mapFrom.set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 64);
         check(Integer.valueOf(16).equals(mapRestored.get(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE)), "PatchedDataComponentMap CoW failed!");
+        boolean entrySetReadOnly = false;
+        try {
+            patch1.entrySet().clear();
+        } catch (UnsupportedOperationException uoe) {
+            entrySetReadOnly = true;
+        }
+        check(entrySetReadOnly, "DataComponentPatch.entrySet() must be unmodifiable to protect CoW maps");
 
         // 9c. Climate.RTree dropped flatBounds + out-of-int-range coordinate fallback
         Class<?> rtreeClass = Class.forName("net.minecraft.world.level.biome.Climate$RTree");
@@ -920,6 +928,116 @@ public final class VerifySafetyHardening {
                 check((boolean) batchM.invoke(rf, List.of(p0), List.of(smallPayload)),
                         "slot must resume batching after external .mcc cleanup");
             }
+        } finally {
+            try (var stream = Files.walk(dir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    // 10. PillowConfig (pillow.yml) defaults, reload, -Dpillowmc.* override precedence, invalid YAML resilience, clamping.
+    private static void testPillowConfigContract() throws Exception {
+        Path dir = Files.createTempDirectory("pillow-config-test");
+        Path cfg = dir.resolve("pillow.yml");
+        try {
+            org.spigotmc.PillowConfig.init(cfg.toFile());
+            check(Files.isRegularFile(cfg), "PillowConfig.init must create pillow.yml");
+            check(org.spigotmc.PillowConfig.fastDeflate(), "default fastDeflate must be true");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "default packetDeflateLevel mismatch");
+            check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "default chunkDeflateLevel mismatch");
+            check(!org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "default adaptiveChunkDeflate must be false");
+            check(!org.spigotmc.PillowConfig.nativePackets(), "default nativePackets must be false");
+            check(org.spigotmc.PillowConfig.libdeflatePath() == null, "default libdeflatePath must be null");
+            check(!org.spigotmc.PillowConfig.serialFeatures(), "default serialFeatures must be false");
+            check(org.spigotmc.PillowConfig.parallelLighting(), "default parallelLighting must be true");
+            check(org.spigotmc.PillowConfig.tickPacketBatching(), "default tickPacketBatching must be true");
+            check(org.spigotmc.PillowConfig.pregenMaxInFlightTiles() == 0, "default pregenMaxInFlightTiles must be 0 (auto)");
+
+            // Edit pillow.yml and reload
+            String customYaml = ""
+                    + "config-version: 1\n"
+                    + "settings:\n"
+                    + "  compression:\n"
+                    + "    fast-deflate: false\n"
+                    + "    packet-deflate-level: 3\n"
+                    + "    chunk-deflate-level: 4\n"
+                    + "    adaptive-chunk-deflate: true\n"
+                    + "    native-packets: true\n"
+                    + "  worldgen:\n"
+                    + "    serial-features: true\n"
+                    + "    parallel-lighting: false\n"
+                    + "  networking:\n"
+                    + "    tick-packet-batching: false\n"
+                    + "  pregen:\n"
+                    + "    max-in-flight-tiles: 5\n";
+            Files.writeString(cfg, customYaml);
+            check(org.spigotmc.PillowConfig.reload(), "PillowConfig.reload must succeed on valid YAML");
+            check(!org.spigotmc.PillowConfig.fastDeflate(), "reloaded fastDeflate must be false");
+            check(!net.minecraft.util.FastDeflater.isEnabled(), "FastDeflater.isEnabled must reflect PillowConfig");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == 3, "reloaded packetDeflateLevel must be 3");
+            check(org.spigotmc.PillowConfig.chunkDeflateLevel() == 4, "reloaded chunkDeflateLevel must be 4");
+            check(org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "reloaded adaptiveChunkDeflate must be true");
+            check(org.spigotmc.PillowConfig.nativePackets(), "reloaded nativePackets must be true");
+            check(!org.spigotmc.PillowConfig.serialFeatures(), "serialFeatures must stay latched at startup across reload");
+            check(!org.spigotmc.PillowConfig.parallelLighting(), "reloaded parallelLighting must be false");
+            check(!org.spigotmc.PillowConfig.tickPacketBatching(), "reloaded tickPacketBatching must be false");
+            check(org.spigotmc.PillowConfig.resolvePregenMaxInFlight() == 5, "reloaded pregen max-in-flight must be 5");
+
+            // System property (-Dpillowmc.*) must take precedence over pillow.yml, including empty libdeflate override
+            Files.writeString(cfg, "settings:\n  compression:\n    packet-deflate-level: 0\n    libdeflate-path: /tmp/libdeflate.so\n");
+            check(org.spigotmc.PillowConfig.reload(), "reload with packet-deflate-level: 0 must succeed");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == 0, "packet-deflate-level 0 must be preserved");
+            check("/tmp/libdeflate.so".equals(org.spigotmc.PillowConfig.libdeflatePath()), "libdeflate-path should load from pillow.yml");
+            System.setProperty("pillowmc.libdeflate", "");
+            try {
+                check(org.spigotmc.PillowConfig.libdeflatePath() == null, "explicit empty -Dpillowmc.libdeflate= must override YAML to null");
+            } finally {
+                System.clearProperty("pillowmc.libdeflate");
+            }
+            System.setProperty("pillowmc.fastDeflate", "true");
+            try {
+                check(org.spigotmc.PillowConfig.fastDeflate(), "-Dpillowmc.fastDeflate=true must override pillow.yml");
+            } finally {
+                System.clearProperty("pillowmc.fastDeflate");
+            }
+            check(org.spigotmc.PillowConfig.fastDeflate(), "clearing system property must restore pillow.yml value");
+
+            // Malformed YAML during reload (including empty key causing IllegalArgumentException) must return false and preserve previous settings
+            Files.writeString(cfg, "settings:\n  compression:\n    fast-deflate: [unclosed\n");
+            java.io.PrintStream origErr = System.err;
+            boolean badReload;
+            boolean badEmptyKeyReload;
+            try {
+                System.setErr(new java.io.PrintStream(java.io.OutputStream.nullOutputStream()));
+                badReload = org.spigotmc.PillowConfig.reload();
+                Files.writeString(cfg, "\"\": 1\n");
+                badEmptyKeyReload = org.spigotmc.PillowConfig.reload();
+            } finally {
+                System.setErr(origErr);
+            }
+            check(!badReload, "PillowConfig.reload must return false on malformed YAML");
+            check(!badEmptyKeyReload, "PillowConfig.reload must return false on empty YAML key without throwing");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == 0, "failed reload must preserve previous packetDeflateLevel");
+
+            // Out-of-range clamping check
+            Files.writeString(cfg, ""
+                    + "settings:\n"
+                    + "  compression:\n"
+                    + "    packet-deflate-level: 99\n"
+                    + "    chunk-deflate-level: 42\n"
+                    + "  pregen:\n"
+                    + "    max-in-flight-tiles: 50\n");
+            check(org.spigotmc.PillowConfig.reload(), "reload with out-of-range ints must clamp cleanly");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "out-of-range packet level must fallback");
+            check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "out-of-range chunk level must fallback");
+            check(org.spigotmc.PillowConfig.pregenMaxInFlightTiles() == 16, "pregen max-in-flight must clamp to 16");
+
+            // Restore clean defaults before returning
+            Files.deleteIfExists(cfg);
+            org.spigotmc.PillowConfig.init(cfg.toFile());
+            check(org.spigotmc.PillowConfig.fastDeflate(), "restored defaults mismatch");
         } finally {
             try (var stream = Files.walk(dir)) {
                 stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {

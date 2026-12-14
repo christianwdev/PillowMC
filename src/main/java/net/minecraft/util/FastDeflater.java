@@ -28,8 +28,6 @@ public final class FastDeflater {
     public static final int DEFAULT_LEVEL = 6;
     public static final int MAX_INPUT_SIZE = 16 * 1024 * 1024;
 
-    private static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("pillowmc.fastDeflate"));
-
     private static final VarHandle SHORT_LE = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
     private static final VarHandle INT_LE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
     private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
@@ -153,7 +151,7 @@ public final class FastDeflater {
     }
 
     public static boolean isEnabled() {
-        return ENABLED;
+        return org.spigotmc.PillowConfig.fastDeflate();
     }
 
     /**
