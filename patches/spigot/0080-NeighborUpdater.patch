@@ -1,8 +1,41 @@
 diff --git a/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java
-index 3b58cdad3..cbc5fc52a 100644
+index 3b58cdad3..58f8404df 100644
 --- a/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java
 +++ b/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java
-@@ -63,6 +63,14 @@ public interface NeighborUpdater {
+@@ -42,7 +42,31 @@ public interface NeighborUpdater {
+     }
+ 
+     static void executeShapeUpdate(LevelAccessor level, Direction direction, BlockPos pos, BlockPos neighborPos, BlockState neighborState, @Block.UpdateFlags int updateFlags, int updateLimit) {
+-        BlockState blockstate1 = level.getBlockState(pos);
++        BlockState blockstate1 = null;
++        boolean exactServerLevel = level.getClass() == ServerLevel.class;
++        if (exactServerLevel && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)) {
++            ServerLevel sl = (ServerLevel) level;
++            if (!sl.captureTreeGeneration && !sl.captureBlockStates && !sl.isDebug()
++                    && sl.isInValidBounds(pos) && Thread.currentThread() == sl.thread) {
++                int bx = pos.getX();
++                int by = pos.getY();
++                int bz = pos.getZ();
++                net.minecraft.world.level.chunk.LevelChunk chunk = sl.getChunkSource().getFullChunkFast(bx >> 4, bz >> 4);
++                if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class) {
++                    net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                    blockstate1 = section.hasOnlyAir()
++                            ? Blocks.AIR.defaultBlockState()
++                            : section.getBlockState(bx & 15, by & 15, bz & 15);
++                }
++            }
++        }
++        if (blockstate1 == null) {
++            blockstate1 = level.getBlockState(pos);
++        }
++
++        if (exactServerLevel && blockstate1.getClass() == BlockState.class && !blockstate1.pillowOverridesUpdateShape()) {
++            return;
++        }
+ 
+         if ((updateFlags & 128) == 0 || !blockstate1.is(Blocks.REDSTONE_WIRE)) {
+             try {
+@@ -63,6 +87,14 @@ public interface NeighborUpdater {
      }
  
      static void executeUpdate(Level level, BlockState state, BlockPos pos, Block changedBlock, @Nullable Orientation orientation, boolean movedByPiston) {
@@ -17,7 +50,7 @@ index 3b58cdad3..cbc5fc52a 100644
          try {
              // CraftBukkit start
              // BUKKIT-4923: Ignore Block Physics in Chunk population.
-@@ -70,13 +78,28 @@ public interface NeighborUpdater {
+@@ -70,13 +102,28 @@ public interface NeighborUpdater {
                  return;
              }
  

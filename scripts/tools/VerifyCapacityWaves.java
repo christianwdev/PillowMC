@@ -1029,6 +1029,379 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 .append(',').append(afterDemoteGet == null).append(',').append(afterDemoteNow == null)
                 .append(',').append(wirePowerSum).append('\n');
 
+        // 17. Wave P: updateShape flag parity, StructureManager fast loaded lookup, Entity.setBoundingBox/bb-reflection parity, Connection tick-batch FIFO ordering
+        // 17a. updateShape override classification + live fence shape update parity
+        try {
+            java.lang.reflect.Method overridesShape = net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.class.getDeclaredMethod("pillowOverridesUpdateShape");
+            boolean stoneUpd = (Boolean) overridesShape.invoke(net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+            boolean airUpd = (Boolean) overridesShape.invoke(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            boolean fenceUpd = (Boolean) overridesShape.invoke(net.minecraft.world.level.block.Blocks.OAK_FENCE.defaultBlockState());
+            boolean wireUpd = (Boolean) overridesShape.invoke(net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState());
+            check(!stoneUpd && !airUpd && fenceUpd && wireUpd,
+                    "Wave P pillowOverridesUpdateShape classification mismatch: " + stoneUpd + "," + airUpd + "," + fenceUpd + "," + wireUpd);
+        } catch (NoSuchMethodException ignored) {
+            // Stock Spigot does not have pillowOverridesUpdateShape
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        Block fenceBlk = world.getBlockAt(38, 70, 20);
+        Block adjStone = world.getBlockAt(39, 70, 20);
+        fenceBlk.setType(Material.OAK_FENCE, true);
+        boolean fenceEastBefore = level.getBlockState(new BlockPos(38, 70, 20)).getValue(net.minecraft.world.level.block.FenceBlock.EAST);
+        adjStone.setType(Material.STONE, true);
+        boolean fenceEastAfter = level.getBlockState(new BlockPos(38, 70, 20)).getValue(net.minecraft.world.level.block.FenceBlock.EAST);
+        fenceBlk.setType(Material.AIR, false);
+        adjStone.setType(Material.AIR, false);
+        check(!fenceEastBefore && fenceEastAfter, "Wave P live fence shape update mismatch: " + fenceEastBefore + "," + fenceEastAfter);
+
+        // 17b. StructureManager.getAllStructuresAt & NaturalSpawner.isInNetherFortressBounds ticket & unloading parity
+        int structRefLevel = net.minecraft.server.level.ChunkLevel.byStatus(net.minecraft.world.level.chunk.status.ChunkStatus.STRUCTURE_REFERENCES);
+        int fullLevel = net.minecraft.server.level.ChunkLevel.byStatus(net.minecraft.world.level.chunk.status.ChunkStatus.FULL);
+        world.setChunkForceLoaded(2, 1, true);
+        waveOScc.getChunkNow(2, 1); // warm L1/L2 on PillowMC
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        for (int ox = 217; ox <= 220; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        boolean hadRefBefore = hasUnknownTicketAtLevel(waveOScc.ticketStorage, ChunkPos.pack(2, 1), structRefLevel);
+        int structCountLoaded = level.structureManager().getAllStructuresAt(new BlockPos(36, 70, 20)).size();
+        boolean hadRefAfter = hasUnknownTicketAtLevel(waveOScc.ticketStorage, ChunkPos.pack(2, 1), structRefLevel);
+        check(!hadRefBefore && hadRefAfter,
+                "Wave P StructureManager STRUCTURE_REFERENCES UNKNOWN ticket renewal mismatch: " + hadRefBefore + "," + hadRefAfter);
+        // Verify NaturalSpawner.isInNetherFortressBounds renews FULL UNKNOWN ticket after purge + eviction
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        for (int ox = 221; ox <= 224; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        boolean hadFullBeforeFort = hasUnknownTicketAtLevel(waveOScc.ticketStorage, ChunkPos.pack(2, 1), fullLevel);
+        world.getBlockAt(36, 69, 20).setType(Material.NETHER_BRICKS, false);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        for (int ox = 225; ox <= 228; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        boolean hadFullBeforeFort2 = hasUnknownTicketAtLevel(waveOScc.ticketStorage, ChunkPos.pack(2, 1), fullLevel);
+        boolean fortressStone = net.minecraft.world.level.NaturalSpawner.isInNetherFortressBounds(
+                new BlockPos(36, 70, 20), level, net.minecraft.world.entity.MobCategory.MONSTER, level.structureManager());
+        boolean hadFullAfterFort = hasUnknownTicketAtLevel(waveOScc.ticketStorage, ChunkPos.pack(2, 1), fullLevel);
+        world.getBlockAt(36, 69, 20).setType(Material.AIR, false);
+        check(!hadFullBeforeFort && !hadFullBeforeFort2 && hadFullAfterFort,
+                "Wave P NaturalSpawner.isInNetherFortressBounds FULL UNKNOWN ticket renewal mismatch: "
+                        + hadFullBeforeFort + "," + hadFullBeforeFort2 + "," + hadFullAfterFort);
+        // Verify StructureManager.getAllStructuresAt inside ChunkUnloadEvent does NOT add an UNKNOWN ticket to an unloading chunk
+        net.minecraft.world.level.chunk.LevelChunk unloadStructChunk =
+                (net.minecraft.world.level.chunk.LevelChunk) waveOScc.getChunk(19, 19, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
+        check(unloadStructChunk != null, "Wave P chunk (19, 19) failed to load");
+        for (int ox = 229; ox <= 232; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        waveOScc.getChunkNow(19, 19); // warm L1/L2
+        for (int ox = 233; ox <= 236; ox++) {
+            waveOScc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        waveOScc.ticketStorage.purgeStaleTickets(waveOScc.chunkMap);
+        final boolean[] unloadStructNoTicket = new boolean[1];
+        Listener structUnloadProbe = new Listener() {
+            @EventHandler
+            public void onUnload(org.bukkit.event.world.ChunkUnloadEvent event) {
+                if (event.getChunk().getX() == 19 && event.getChunk().getZ() == 19) {
+                    level.structureManager().getAllStructuresAt(new BlockPos(19 * 16 + 4, 70, 19 * 16 + 4));
+                    unloadStructNoTicket[0] = !hasUnknownTicket(waveOScc.ticketStorage, ChunkPos.pack(19, 19));
+                }
+            }
+        };
+        getServer().getPluginManager().registerEvents(structUnloadProbe, this);
+        try {
+            waveOScc.chunkMap.getDistanceManager().runAllUpdates(waveOScc.chunkMap);
+        } finally {
+            org.bukkit.event.HandlerList.unregisterAll(structUnloadProbe);
+        }
+        check(unloadStructNoTicket[0], "Wave P StructureManager must not add UNKNOWN ticket to unloading chunk");
+
+        // 17c. Entity.setBoundingBox clamping + direct LivingEntity.pushEntities (collectPushableEntities) & ActivationRange (forEachActivationEntity)
+        org.bukkit.entity.Pig bbPigA = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 38.5D, 64.0D, 22.5D), org.bukkit.entity.EntityType.PIG);
+        org.bukkit.entity.Pig bbPigB = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 42.5D, 64.0D, 22.5D), org.bukkit.entity.EntityType.PIG);
+        net.minecraft.world.entity.LivingEntity nmsBbA = (net.minecraft.world.entity.LivingEntity) ((org.bukkit.craftbukkit.entity.CraftEntity) bbPigA).getHandle();
+        net.minecraft.world.entity.LivingEntity nmsBbB = (net.minecraft.world.entity.LivingEntity) ((org.bukkit.craftbukkit.entity.CraftEntity) bbPigB).getHandle();
+        nmsBbA.setBoundingBox(new net.minecraft.world.phys.AABB(10.0D, 64.0D, 10.0D, 110.0D, 164.0D, 110.0D));
+        net.minecraft.world.phys.AABB clampedBb = nmsBbA.getBoundingBox();
+        boolean clampOk = clampedBb.maxX == 74.0D && clampedBb.maxY == 128.0D && clampedBb.maxZ == 74.0D;
+        nmsBbA.setBoundingBox(new net.minecraft.world.phys.AABB(38.0D, 64.0D, 22.0D, 39.0D, 65.0D, 23.0D));
+        nmsBbA.setDeltaMovement(0.0D, 0.0D, 0.0D);
+        // Overwrite nmsBbB.bb directly via reflection to overlap nmsBbA without calling setBoundingBox
+        try {
+            java.lang.reflect.Field bbField = net.minecraft.world.entity.Entity.class.getDeclaredField("bb");
+            bbField.setAccessible(true);
+            bbField.set(nmsBbB, new net.minecraft.world.phys.AABB(38.2D, 64.0D, 22.2D, 38.8D, 65.0D, 22.8D));
+            java.lang.reflect.Method pushEntitiesMethod = net.minecraft.world.entity.LivingEntity.class.getDeclaredMethod("pushEntities");
+            pushEntitiesMethod.setAccessible(true);
+            pushEntitiesMethod.invoke(nmsBbA);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        boolean pushHitB = nmsBbA.getDeltaMovement().lengthSqr() > 0.0D;
+        // Also exercise EntitySection.forEachActivationEntity directly (with reflectively overwritten nmsBbB.bb)
+        boolean activationHitB = false;
+        try {
+            java.lang.reflect.Field secStorageField = net.minecraft.world.level.entity.PersistentEntitySectionManager.class.getDeclaredField("sectionStorage");
+            secStorageField.setAccessible(true);
+            net.minecraft.world.level.entity.EntitySectionStorage<?> secStorage =
+                    (net.minecraft.world.level.entity.EntitySectionStorage<?>) secStorageField.get(level.entityManager);
+            long secKey = net.minecraft.core.SectionPos.asLong(nmsBbA.blockPosition());
+            net.minecraft.world.level.entity.EntitySection<?> sec = secStorage.getSection(secKey);
+            check(sec != null, "Wave P EntitySection for bbPigA missing");
+            final boolean[] foundB = new boolean[1];
+            int probeTick = net.minecraft.server.MinecraftServer.currentTick + 1000;
+            nmsBbB.activatedTick = Integer.MIN_VALUE;
+            try {
+                java.lang.reflect.Method actMethod = net.minecraft.world.level.entity.EntitySection.class.getDeclaredMethod(
+                        "forEachActivationEntity", double.class, double.class, double.class, double.class, double.class, double.class, int.class, java.util.function.Consumer.class);
+                actMethod.invoke(sec, 38.0D, 64.0D, 22.0D, 39.0D, 65.0D, 23.0D, probeTick, (java.util.function.Consumer<Object>) (e) -> {
+                    if (e == nmsBbB) {
+                        foundB[0] = true;
+                        nmsBbB.activatedTick = probeTick;
+                    }
+                });
+            } catch (NoSuchMethodException ignored) {
+                // Stock Spigot does not have forEachActivationEntity; run equivalent section AABB query for parity
+                sec.getEntities(new net.minecraft.world.phys.AABB(38.0D, 64.0D, 22.0D, 39.0D, 65.0D, 23.0D), (e) -> {
+                    if (e == nmsBbB) {
+                        foundB[0] = true;
+                        nmsBbB.activatedTick = probeTick;
+                    }
+                    return net.minecraft.util.Continuation.CONTINUE;
+                });
+            }
+            activationHitB = foundB[0] && nmsBbB.activatedTick == probeTick;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        bbPigA.remove();
+        bbPigB.remove();
+        check(clampOk && pushHitB && activationHitB,
+                "Wave P Entity.setBoundingBox/collectPushableEntities/forEachActivationEntity parity mismatch: clamp="
+                        + clampOk + ", pushHit=" + pushHitB + ", actHit=" + activationHitB);
+
+        // 17d. Connection tick-batching: sequential FIFO + pending async listener barrier + explicit resume flush + cross-thread producer + non-owner flush + overflow disconnect + EmbeddedChannel
+        io.netty.channel.DefaultEventLoop connLoop = new io.netty.channel.DefaultEventLoop();
+        io.netty.channel.local.LocalChannel localCh = new io.netty.channel.local.LocalChannel();
+        final java.util.concurrent.CopyOnWriteArrayList<Long> sentIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.concurrent.atomic.AtomicInteger flushCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger flushesAtListener = new java.util.concurrent.atomic.AtomicInteger(-1);
+        final java.util.concurrent.atomic.AtomicBoolean listenerDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean saw74BeforeListener = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<io.netty.channel.ChannelPromise> promise73 = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.CountDownLatch wrote73 = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch listenerFired = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch allSeqSent = new java.util.concurrent.CountDownLatch(76);
+        final java.util.concurrent.CountDownLatch crossThreadSent = new java.util.concurrent.CountDownLatch(2);
+        final java.util.concurrent.CountDownLatch nonOwnerSent = new java.util.concurrent.CountDownLatch(1);
+        int wavePConnCount = 0;
+        try {
+            localCh.pipeline().addLast("capture", new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                @Override
+                public void write(io.netty.channel.ChannelHandlerContext ctx, Object msg, io.netty.channel.ChannelPromise promise) {
+                    if (msg instanceof net.minecraft.network.protocol.common.ClientboundKeepAlivePacket ka) {
+                        long id = ka.getId();
+                        if ((id == 74L || id == 75L) && !listenerDone.get()) {
+                            saw74BeforeListener.set(true);
+                        }
+                        sentIds.add(id);
+                        if (id < 76L) {
+                            allSeqSent.countDown();
+                        } else if (id == 100L || id == 101L) {
+                            crossThreadSent.countDown();
+                        } else if (id == 102L) {
+                            nonOwnerSent.countDown();
+                        }
+                        if (id == 73L) {
+                            // Hold promise deterministically until 74..75 are published and drain task has run
+                            promise73.set(promise);
+                            wrote73.countDown();
+                            return;
+                        }
+                    }
+                    promise.trySuccess();
+                }
+
+                @Override
+                public void flush(io.netty.channel.ChannelHandlerContext ctx) {
+                    flushCalls.incrementAndGet();
+                }
+            });
+            connLoop.register(localCh).syncUninterruptibly();
+            net.minecraft.network.Connection testConn = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
+            testConn.channel = localCh;
+            java.lang.reflect.Method setSusp = null;
+            java.lang.reflect.Method resumeAndFlush = null;
+            try {
+                setSusp = net.minecraft.network.Connection.class.getDeclaredMethod("setTickFlushSuspended", boolean.class);
+                resumeAndFlush = net.minecraft.network.Connection.class.getDeclaredMethod("resumeTickFlushAndFlush");
+            } catch (NoSuchMethodException ignored) {
+                // Stock Spigot does not have tick-batching helpers
+            }
+            if (setSusp != null) {
+                setSusp.invoke(testConn, true);
+            }
+            for (int pi = 0; pi < 70; pi++) {
+                testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(pi), null, false);
+            }
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(70), null, true);
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(71), null, false);
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(72), null, false);
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(73), (f) -> {
+                flushesAtListener.set(flushCalls.get());
+                listenerDone.set(true);
+                listenerFired.countDown();
+            }, true);
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(74), null, false);
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(75), null, false);
+            // Publish 74..75 while 73's promise is deterministically held pending
+            if (resumeAndFlush != null) {
+                resumeAndFlush.invoke(testConn);
+            } else {
+                testConn.flushChannel();
+            }
+            check(wrote73.await(5, java.util.concurrent.TimeUnit.SECONDS), "Wave P packet 73 write timed out");
+            connLoop.submit(() -> {}).syncUninterruptibly();
+            if (setSusp != null) {
+                check(!listenerDone.get() && !saw74BeforeListener.get() && sentIds.size() == 74,
+                        "Wave P pending listener barrier failed to hold 74..75: done=" + listenerDone.get()
+                                + ", early74=" + saw74BeforeListener.get() + ", size=" + sentIds.size());
+            }
+            // Now deterministically release 73's promise on the event loop
+            connLoop.execute(() -> promise73.get().trySuccess());
+            boolean gotListener = listenerFired.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            boolean gotAll = allSeqSent.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            connLoop.submit(() -> {}).syncUninterruptibly();
+            // On PillowMC, 74..75 must not be written before 73's listener finishes, and resume must flush after 73's listener
+            check(gotAll && gotListener && sentIds.size() == 76 && flushesAtListener.get() >= 1
+                    && (setSusp == null ? flushCalls.get() >= 2 : (flushCalls.get() > flushesAtListener.get() && !saw74BeforeListener.get())),
+                    "Wave P Connection sequential batch mismatch: all=" + gotAll + ", listener=" + gotListener
+                            + ", count=" + sentIds.size() + ", flushesAtListener=" + flushesAtListener.get()
+                            + ", flushesFinal=" + flushCalls.get() + ", saw74Early=" + saw74BeforeListener.get());
+            for (int pi = 0; pi < 76; pi++) {
+                check(sentIds.get(pi) == (long) pi, "Wave P Connection FIFO order mismatch at " + pi + ": " + sentIds.get(pi));
+            }
+
+            // Competing off-thread producer (H1): main thread buffers 100 (flush=false), worker sends 101 (flush=true) -> must arrive [100, 101]
+            if (setSusp != null) {
+                setSusp.invoke(testConn, true);
+            }
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(100), null, false);
+            Thread otherProducer = new Thread(() -> {
+                testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(101), null, true);
+            }, "WaveP-Producer");
+            otherProducer.start();
+            otherProducer.join(5000L);
+            check(!otherProducer.isAlive() && crossThreadSent.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "Wave P cross-thread producer delivery timed out");
+            connLoop.submit(() -> {}).syncUninterruptibly();
+            check(sentIds.size() == 78 && sentIds.get(76) == 100L && sentIds.get(77) == 101L,
+                    "Wave P cross-thread FIFO mismatch: " + sentIds.subList(76, sentIds.size()));
+
+            // Non-owner flush (H1): main thread (still suspended) buffers 102 (flush=false), worker calls flushChannel()
+            int flushesBeforeNonOwner = flushCalls.get();
+            testConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(102), null, false);
+            Thread otherFlusher = new Thread(testConn::flushChannel, "WaveP-Flusher");
+            otherFlusher.start();
+            otherFlusher.join(5000L);
+            check(!otherFlusher.isAlive() && nonOwnerSent.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "Wave P non-owner flush delivery timed out");
+            connLoop.submit(() -> {}).syncUninterruptibly();
+            check(sentIds.size() == 79 && sentIds.get(78) == 102L && flushCalls.get() > flushesBeforeNonOwner,
+                    "Wave P non-owner flush mismatch: size=" + sentIds.size() + ", flushes=" + flushesBeforeNonOwner + "->" + flushCalls.get());
+            if (resumeAndFlush != null) {
+                resumeAndFlush.invoke(testConn);
+            }
+            wavePConnCount = sentIds.size();
+
+            // Overflow-drain disconnect test (M3): 64 flush=false packets drain without flushing; disconnect() must flush before close
+            io.netty.channel.local.LocalChannel discCh = new io.netty.channel.local.LocalChannel();
+            final java.util.concurrent.CountDownLatch drained64 = new java.util.concurrent.CountDownLatch(64);
+            final java.util.concurrent.atomic.AtomicInteger discFlushes = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicBoolean flushedBeforeClose = new java.util.concurrent.atomic.AtomicBoolean();
+            try {
+                discCh.pipeline().addLast("discCapture", new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                    @Override
+                    public void write(io.netty.channel.ChannelHandlerContext ctx, Object msg, io.netty.channel.ChannelPromise promise) {
+                        if (msg instanceof net.minecraft.network.protocol.common.ClientboundKeepAlivePacket) {
+                            drained64.countDown();
+                        }
+                        promise.trySuccess();
+                    }
+
+                    @Override
+                    public void flush(io.netty.channel.ChannelHandlerContext ctx) {
+                        discFlushes.incrementAndGet();
+                    }
+
+                    @Override
+                    public void close(io.netty.channel.ChannelHandlerContext ctx, io.netty.channel.ChannelPromise promise) throws Exception {
+                        flushedBeforeClose.set(discFlushes.get() >= 1);
+                        super.close(ctx, promise);
+                    }
+                });
+                connLoop.register(discCh).syncUninterruptibly();
+                net.minecraft.network.Connection discConn = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
+                discConn.channel = discCh;
+                if (setSusp != null) {
+                    setSusp.invoke(discConn, true);
+                }
+                for (int pi = 0; pi < 64; pi++) {
+                    discConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(pi), null, false);
+                }
+                check(drained64.await(5, java.util.concurrent.TimeUnit.SECONDS), "Wave P 64-packet overflow drain timed out");
+                connLoop.submit(() -> {}).syncUninterruptibly();
+                discConn.disconnect(net.minecraft.network.chat.Component.literal("wave-p-close"));
+                discCh.closeFuture().syncUninterruptibly();
+                if (setSusp != null) {
+                    check(flushedBeforeClose.get(), "Wave P M3 disconnect must flush already-drained 64-packet batch before close");
+                }
+            } finally {
+                if (discCh.isOpen()) {
+                    discCh.close().syncUninterruptibly();
+                }
+            }
+
+            // Same-thread EmbeddedChannel test
+            io.netty.channel.embedded.EmbeddedChannel embCh = new io.netty.channel.embedded.EmbeddedChannel();
+            try {
+                net.minecraft.network.Connection embConn = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
+                embConn.channel = embCh;
+                if (setSusp != null) {
+                    setSusp.invoke(embConn, true);
+                }
+                embConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(200), null, false);
+                embConn.send(new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(201), null, false);
+                if (resumeAndFlush != null) {
+                    resumeAndFlush.invoke(embConn);
+                } else {
+                    embConn.flushChannel();
+                }
+                embCh.runPendingTasks();
+                Object e0 = embCh.readOutbound();
+                Object e1 = embCh.readOutbound();
+                check(e0 instanceof net.minecraft.network.protocol.common.ClientboundKeepAlivePacket k0 && k0.getId() == 200L
+                        && e1 instanceof net.minecraft.network.protocol.common.ClientboundKeepAlivePacket k1 && k1.getId() == 201L,
+                        "Wave P EmbeddedChannel order mismatch: " + e0 + ", " + e1);
+            } finally {
+                embCh.finishAndReleaseAll();
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Wave P Connection test failed", e);
+        } finally {
+            localCh.close().syncUninterruptibly();
+            connLoop.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
+        }
+        out.append("WAVEP=").append(fenceEastAfter).append(',').append(structCountLoaded).append(',').append(hadRefAfter)
+                .append(',').append(fortressStone).append(',').append(hadFullAfterFort).append(',').append(unloadStructNoTicket[0])
+                .append(',').append(clampOk).append(',').append(pushHitB).append(',').append(activationHitB)
+                .append(',').append(wavePConnCount).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 
@@ -1039,6 +1412,16 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         List<net.minecraft.server.level.Ticket> list = ts.getTickets(chunkKey);
         for (net.minecraft.server.level.Ticket t : list) {
             if (t.getType() == net.minecraft.server.level.TicketType.UNKNOWN) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasUnknownTicketAtLevel(net.minecraft.world.level.TicketStorage ts, long chunkKey, int ticketLevel) {
+        List<net.minecraft.server.level.Ticket> list = ts.getTickets(chunkKey);
+        for (net.minecraft.server.level.Ticket t : list) {
+            if (t.getType() == net.minecraft.server.level.TicketType.UNKNOWN && t.getTicketLevel() == ticketLevel) {
                 return true;
             }
         }

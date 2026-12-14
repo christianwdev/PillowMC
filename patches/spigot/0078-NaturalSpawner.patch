@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/NaturalSpawner.java b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
-index 1e079a08a..6e53c6f8e 100644
+index 1e079a08a..b953cde96 100644
 --- a/src/main/java/net/minecraft/world/level/NaturalSpawner.java
 +++ b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
 @@ -26,6 +26,7 @@ import net.minecraft.util.profiling.Profiler;
@@ -213,11 +213,11 @@ index 1e079a08a..6e53c6f8e 100644
 +                if (dx * dx + dy * dy + dz * dz < 576.0D) {
 +                    return false;
 +                }
-+            }
+             }
 +            ChunkPos curChunkPos = chunk.getPos();
 +            if ((pos.getX() >> 4) == curChunkPos.x() && (pos.getZ() >> 4) == curChunkPos.z()) {
 +                return true;
-             }
++            }
 +            return level.canSpawnEntitiesInChunk(ChunkPos.containing(pos));
          }
      }
@@ -246,7 +246,7 @@ index 1e079a08a..6e53c6f8e 100644
      }
  
      private static boolean canSpawnMobAt(ServerLevel level, StructureManager structureManager, ChunkGenerator generator, MobCategory mobCategory, MobSpawnSettings.SpawnerData spawnerData, BlockPos pos) {
-@@ -313,13 +411,26 @@ public final class NaturalSpawner {
+@@ -313,13 +411,44 @@ public final class NaturalSpawner {
      }
  
      public static boolean isInNetherFortressBounds(BlockPos pos, ServerLevel level, MobCategory category, StructureManager structureManager) {
@@ -254,7 +254,25 @@ index 1e079a08a..6e53c6f8e 100644
 -            Structure structure = (Structure) structureManager.registryAccess().lookupOrThrow(Registries.STRUCTURE).getValue(BuiltinStructures.FORTRESS);
 +        if (category == MobCategory.MONSTER) {
 +            boolean isNetherBricks;
-+            if (pos instanceof BlockPos.MutableBlockPos mpos) {
++            if (level.getClass() == ServerLevel.class
++                    && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)
++                    && Thread.currentThread() == level.thread
++                    && !level.captureBlockStates && !level.captureTreeGeneration && !level.isDebug()) {
++                int bx = pos.getX();
++                int by = pos.getY() - 1;
++                int bz = pos.getZ();
++                if (by >= level.getMinY() && by <= level.getMaxY()) {
++                    LevelChunk lc = level.getChunkSource().getFullChunkFast(bx >> 4, bz >> 4);
++                    if (lc != null && lc.getClass() == LevelChunk.class) {
++                        net.minecraft.world.level.chunk.LevelChunkSection section = lc.getSection(level.getSectionIndex(by));
++                        isNetherBricks = !section.hasOnlyAir() && section.getBlockState(bx & 15, by & 15, bz & 15).is(Blocks.NETHER_BRICKS);
++                    } else {
++                        isNetherBricks = level.getBlockState(pos.below()).is(Blocks.NETHER_BRICKS);
++                    }
++                } else {
++                    isNetherBricks = false;
++                }
++            } else if (pos instanceof BlockPos.MutableBlockPos mpos) {
 +                int y = mpos.getY();
 +                mpos.setY(y - 1);
 +                try {
@@ -278,7 +296,7 @@ index 1e079a08a..6e53c6f8e 100644
      }
  
      private static BlockPos getRandomPosWithin(Level level, LevelChunk chunk) {
-@@ -440,6 +551,8 @@ public final class NaturalSpawner {
+@@ -440,6 +569,8 @@ public final class NaturalSpawner {
          private @Nullable BlockPos lastCheckedPos;
          private @Nullable EntityType<?> lastCheckedType;
          private double lastCharge;
