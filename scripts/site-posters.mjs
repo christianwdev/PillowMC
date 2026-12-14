@@ -92,7 +92,7 @@ export function posters(data) {
   poster({id:'compression', title:'Chunk packet compression', metric:'Packets per second  ·  Higher is better',
     host:'Minecraft 26.3   /   Intel Core i5-12600K   /   Java 25',
     caption:'One logical CPU  ·  Median of three starts  ·  13,500 timed packets  ·  225 captured Spigot packets',
-    note:'Pure-Java FastDeflater default: 2.98x faster (+2.88% bytes, 11.8 heap B/pkt). Optional libdeflate: 3.64x faster (+0.03% bytes).',
+    note:'Pure-Java FastDeflater HT4 default: 3.79x faster (+3.30% bytes, 11.8 heap B/pkt) — beats optional libdeflate (3.68x, +0.03% bytes).',
     labels:{pillow:'PillowMC FastDeflate', native:'PillowMC + libdeflate', jdk:'PillowMC JDK', stock:'Stock Spigot'},
     values:data.compression.rate, digits:0});
 }

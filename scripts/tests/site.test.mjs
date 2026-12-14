@@ -276,8 +276,9 @@ test('Compression chart checks inputs, rotations, byte counts and excludes warmu
   const fastData = JSON.parse(readFileSync('benchmarks/results/compression_i5_12600k.json', 'utf8'));
   const fastSeries = compressionSeries(fastData);
   assert.equal(fastSeries.bytes.jdk, fastSeries.bytes.stock);
-  assert.ok(fastSeries.rate.pillow > fastSeries.rate.stock * 2.5);
-  assert.ok(fastSeries.rate.native > fastSeries.rate.pillow);
+  assert.ok(fastSeries.rate.pillow > fastSeries.rate.stock * 3.5);
+  assert.ok(fastSeries.rate.native > fastSeries.rate.stock * 3.5);
+  assert.ok(fastSeries.bytes.native < fastSeries.bytes.pillow);
   assert.ok(fastSeries.heap.pillow < 20 && fastSeries.heap.stock > 40000);
   for (const row of fastData.samples) row.passes[0].ns = 1;
   assert.deepEqual(compressionSeries(fastData), fastSeries);

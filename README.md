@@ -93,7 +93,7 @@ The [balanced survival benchmark](benchmarks/capacity/README.md#balanced-surviva
 | [Redstone](benchmarks/tracking/README.md#redstone-and-plugin-events) · 12-block wire with event listeners | 419.66 µs/pulse | 496.36 µs/pulse |
 | [Plugin event dispatch](benchmarks/tracking/README.md#plugin-event-dispatch) · 8 listeners (`callEvent`) | 30.58 ns/call | 52.29 ns/call |
 | [Chunk packets](benchmarks/packets/README.md) · encoding on one CPU | 137,486 packets/s | 103,074 packets/s |
-| [Packet compression](benchmarks/packets/README.md#packet-compression) · pure-Java `FastDeflater` default (i5-12600K, 1 CPU) | 3,306 packets/s (11.8 B/pkt) | 1,110 packets/s (42,410 B/pkt) |
+| [Packet compression](benchmarks/packets/README.md#packet-compression) · pure-Java `FastDeflater` HT4 default (i5-12600K, 1 CPU) | 4,257 packets/s (11.8 B/pkt) | 1,124 packets/s (42,410 B/pkt) |
 | [Process memory](benchmarks/memory/README.md#standard-process-memory-in-mib) · standard launch | 1,007.79 MiB | 1,098.38 MiB |
 | [Process memory](benchmarks/memory/README.md#small-linux-servers) · two CPUs, 512 MiB heap limit | 473.30 MiB | 541.82 MiB |
 | [Live Java heap](benchmarks/memory/README.md#live-java-heap-with-1024-target-chunks) · after collection | 161.10 MiB | 223.94 MiB |

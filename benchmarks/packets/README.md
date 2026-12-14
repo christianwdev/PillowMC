@@ -53,12 +53,12 @@ Every run compresses identical bytes from **stock Spigot** on the same 225 chunk
 
 | Encoder | Packets/s | Speedup vs Spigot | Heap bytes/packet | Output bytes/packet |
 | --- | ---: | ---: | ---: | ---: |
-| Stock Spigot | 1,110 | 1.00× | 42,410.2 | 5,844.4 |
-| PillowMC JDK fallback (`fast-deflate: false`) | 1,119 | 1.01× | 64.6 | 5,844.4 |
-| **PillowMC default (pure-Java `FastDeflater`)** | **3,306** | **2.98×** | **11.8** | **6,013.0** |
-| PillowMC + optional `libdeflate` | **4,043** | **3.64×** | **11.9** | **5,846.2** |
+| Stock Spigot | 1,124 | 1.00× | 42,410.2 | 5,844.4 |
+| PillowMC JDK fallback (`fast-deflate: false`) | 1,125 | 1.00× | 64.6 | 5,844.4 |
+| **PillowMC default (pure-Java `FastDeflater` HT4)** | **4,257** | **3.79×** | **11.8** | **6,037.0** |
+| PillowMC + optional `libdeflate` | **4,136** | **3.68×** | **11.9** | **5,846.2** |
 
-PillowMC’s default pure-Java custom **`FastDeflater`** requires zero native libraries, compresses **2.98× faster** than Stock Spigot, and cuts encoding-thread heap allocation by **99.97%** (11.8 vs 42,410.2 B/packet, using an idle-evicted scratch buffer) at +2.88% wire bytes. Administrators who require byte-identical JDK zlib output can set `settings.compression.fast-deflate: false` in `pillow.yml` (or `-Dpillowmc.fastDeflate=false`) to keep exact Spigot bytes with 64.6 B/packet heap allocation.
+PillowMC’s default pure-Java custom **`FastDeflater`** (4-way cache-line bucketed HT4 matchfinder with zero `prev[]` pointer chasing) requires zero native libraries, compresses **3.79× faster** than Stock Spigot (outperforming native C `libdeflate` over Java FFM at 4,136 packets/s), and cuts encoding-thread heap allocation by **99.97%** (11.8 vs 42,410.2 B/packet, using an idle-evicted scratch buffer) at +3.30% wire bytes. On a live Raspberry Pi 4 (ARM64 Cortex-A72, `-Xmx512M`), `FastDeflater` HT4 similarly hit **~934–987 packets/s** (`3.0–3.15×` Stock JDK zlib's `313 packets/s`), matching/exceeding native ARM64 `libdeflate.so.0` (`937 packets/s`). Administrators who require byte-identical JDK zlib output can set `settings.compression.fast-deflate: false` in `pillow.yml` (or `-Dpillowmc.fastDeflate=false`) to keep exact Spigot bytes with 64.6 B/packet heap allocation.
 
 ### Earlier 9900X archive (pre-`FastDeflater`, 3 encoders)
 
