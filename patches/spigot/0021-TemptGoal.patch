@@ -1,21 +1,51 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java b/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
-index 272491f4a..bf41758c3 100644
+index 272491f4a..73121ec57 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
-@@ -65,7 +65,11 @@ public class TemptGoal extends Goal {
+@@ -36,6 +36,8 @@ public class TemptGoal extends Goal {
+     private int calmDown;
+     private boolean isRunning;
+     private final Predicate<ItemStack> items;
++    private final Predicate<LivingEntity> cachedShouldFollow = this::shouldFollow;
++    private final boolean pillowPureItemPredicate;
+     private final boolean canScare;
+     private final double stopDistance;
+ 
+@@ -47,10 +49,18 @@ public class TemptGoal extends Goal {
+         this((Mob) mob, speedModifier, items, canScare, stopDistance);
+     }
+ 
++    private static boolean isTrustedVanillaEntityClass(Class<?> cls) {
++        return cls.getClassLoader() == TemptGoal.class.getClassLoader()
++                && cls.getName().startsWith("net.minecraft.world.entity.");
++    }
++
+     private TemptGoal(Mob mob, double speedModifier, Predicate<ItemStack> items, boolean canScare, double stopDistance) {
+         this.mob = mob;
+         this.speedModifier = speedModifier;
+         this.items = items;
++        this.pillowPureItemPredicate = isTrustedVanillaEntityClass(this.getClass())
++                && isTrustedVanillaEntityClass(items.getClass())
++                && isTrustedVanillaEntityClass(mob.getClass());
+         this.canScare = canScare;
+         this.stopDistance = stopDistance;
+         this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+@@ -65,7 +75,13 @@ public class TemptGoal extends Goal {
              --this.calmDown;
              return false;
          } else {
 -            this.player = getServerLevel((Entity) this.mob).getNearestPlayer(this.targetingConditions.range(this.mob.getAttributeValue(Attributes.TEMPT_RANGE)), this.mob);
-+            // PillowMC: check distance before shouldFollow() item-tag tests (exact parity with TargetingConditions.test)
++            // PillowMC: check distance before shouldFollow() item-tag tests for pure vanilla item predicates (exact Vanilla fallback for arbitrary/plugin predicates)
 +            net.minecraft.server.level.ServerLevel serverLevel = getServerLevel((Entity) this.mob);
 +            double range = this.mob.getAttributeValue(Attributes.TEMPT_RANGE);
 +            this.targetingConditions.range(range);
-+            this.player = findNearestTemptingPlayer(serverLevel, range);
++            this.player = this.pillowPureItemPredicate
++                    ? findNearestTemptingPlayer(serverLevel, range)
++                    : serverLevel.getNearestPlayer(this.targetingConditions, this.mob);
              // CraftBukkit start
              if (this.player != null) {
                  EntityTargetLivingEntityEvent event = CraftEventFactory.callEntityTargetLivingEvent(this.mob, this.player, EntityTargetEvent.TargetReason.TEMPT);
-@@ -79,6 +83,57 @@ public class TemptGoal extends Goal {
+@@ -79,6 +95,67 @@ public class TemptGoal extends Goal {
          }
      }
  
@@ -30,6 +60,16 @@ index 272491f4a..bf41758c3 100644
 +        double mz = this.mob.getZ();
 +        double unitMax = range > 0.0D ? Math.max(range, 2.0D) : Double.POSITIVE_INFINITY;
 +        double unitMaxSqr = unitMax * unitMax;
++        if (n > 8
++                && serverLevel.getClass() == net.minecraft.server.level.ServerLevel.class
++                && serverLevel.canUseStandardPlayerGridForDespawn()
++                && !net.minecraft.world.item.component.MobVisibility.ANY_OUTSIDE_UNIT_RANGE
++                && !net.minecraft.world.item.component.MobVisibility.ANY_NON_FINITE
++                && range > 0.0D && range <= 64.0D
++                && Double.isFinite(mx) && Double.isFinite(my) && Double.isFinite(mz)
++                && Math.abs(mx) < 3.0E7D && Math.abs(mz) < 3.0E7D) {
++            return serverLevel.findNearestTemptingPlayerInGrid(this.mob, mx, my, mz, range, unitMax, unitMaxSqr, this.cachedShouldFollow);
++        }
 +        double wideMax = range > 0.0D ? Math.max(range * 10.0D, 2.0D) : Double.POSITIVE_INFINITY;
 +        double wideMaxSqr = wideMax * wideMax;
 +        double bestDist = -1.0D;

@@ -596,6 +596,95 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 .append(',').append(wpTx2).append(',').append(grassSup).append(',').append(pushCountGrass)
                 .append(',').append(pushCountSameBlock).append(',').append(pushCountLadderFresh).append('\n');
 
+        // 13. Wave L: 5-bit HashMapPalette PalettedContainer.get parity, active HopperBatch Barrel snapshot copy parity, PersistentEntitySectionManager visibility aliasing/invalidation, ChunkMap spawning boundary
+        net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> pc5 =
+                new net.minecraft.world.level.chunk.PalettedContainer<>(
+                        Blocks.AIR.defaultBlockState(),
+                        net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY));
+        net.minecraft.world.level.block.state.BlockState[] states5 = new net.minecraft.world.level.block.state.BlockState[] {
+                Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.DIRT.defaultBlockState(),
+                Blocks.COBBLESTONE.defaultBlockState(), Blocks.OAK_PLANKS.defaultBlockState(), Blocks.SAND.defaultBlockState(),
+                Blocks.GRAVEL.defaultBlockState(), Blocks.GOLD_ORE.defaultBlockState(), Blocks.IRON_ORE.defaultBlockState(),
+                Blocks.COAL_ORE.defaultBlockState(), Blocks.OAK_LOG.defaultBlockState(), Blocks.GLASS.defaultBlockState(),
+                Blocks.LAPIS_ORE.defaultBlockState(), Blocks.SANDSTONE.defaultBlockState(), Blocks.CLAY.defaultBlockState(),
+                Blocks.GOLD_BLOCK.defaultBlockState(), Blocks.IRON_BLOCK.defaultBlockState(), Blocks.BRICKS.defaultBlockState(),
+                Blocks.OBSIDIAN.defaultBlockState(), Blocks.DIAMOND_BLOCK.defaultBlockState()
+        };
+        for (int idx = 0; idx < states5.length; idx++) {
+            pc5.set(idx & 15, idx >> 4, 0, states5[idx]);
+        }
+        int pc5Matches = 0;
+        for (int idx = 0; idx < states5.length; idx++) {
+            if (pc5.get(idx & 15, idx >> 4, 0) == states5[idx]) pc5Matches++;
+        }
+        check(pc5Matches == states5.length, "5-bit HashMapPalette read mismatch: " + pc5Matches);
+        // Active HopperBatch snapshot: unregister InventoryMoveItemEvent listener (all earlier moveTrace tests are done) so HopperBatch activates,
+        // build 44 hopper->barrel pairs in already force-loaded chunk (2, 1), tick via level.tickBlockEntities() so batch forms with moved > 0, then snapshot mid-batch
+        org.bukkit.event.HandlerList.unregisterAll((org.bukkit.plugin.Plugin) this);
+        int batchCount = 44;
+        for (int i = 0; i < batchCount; i++) {
+            int bx = 34 + (i % 11);
+            int bz = 18 + (i / 11);
+            world.getBlockAt(bx, 127, bz).setType(Material.BARREL, false);
+            world.getBlockAt(bx, 128, bz).setType(Material.HOPPER, false);
+            ((Hopper) world.getBlockAt(bx, 128, bz).getState()).getInventory().setItem(0, new ItemStack(Material.IRON_INGOT, 32));
+            ((org.bukkit.block.Barrel) world.getBlockAt(bx, 127, bz).getState()).getInventory().setItem(13, new ItemStack(Material.GOLD_INGOT, 9));
+        }
+        for (int t = 0; t < 24; t++) {
+            level.tickBlockEntities();
+        }
+        int midIdx = 20;
+        int midBx = 34 + (midIdx % 11);
+        int midBz = 18 + (midIdx / 11);
+        // On PillowMC, assert that HopperBatch actually formed before taking mid-batch snapshots
+        try {
+            java.lang.reflect.Field batchField = HopperBlockEntity.class.getDeclaredField("batch");
+            batchField.setAccessible(true);
+            Object activeBatch = batchField.get(level.getBlockEntity(new BlockPos(midBx, 128, midBz)));
+            check(activeBatch != null, "Expected active HopperBatch to form on PillowMC before mid-batch snapshot");
+        } catch (NoSuchFieldException ignored) {
+            // Stock Spigot does not have HopperBatch
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        Hopper hopSnap = (Hopper) world.getBlockAt(midBx, 128, midBz).getState();
+        org.bukkit.block.Barrel dstSnap = (org.bukkit.block.Barrel) world.getBlockAt(midBx, 127, midBz).getState();
+        int snapHop0 = hopSnap.getSnapshotInventory().getItem(0) != null ? hopSnap.getSnapshotInventory().getItem(0).getAmount() : 0;
+        int snapDst0 = dstSnap.getSnapshotInventory().getItem(0) != null ? dstSnap.getSnapshotInventory().getItem(0).getAmount() : 0;
+        int snapDst13 = dstSnap.getSnapshotInventory().getItem(13) != null ? dstSnap.getSnapshotInventory().getItem(13).getAmount() : 0;
+        boolean snapDst5Empty = dstSnap.getSnapshotInventory().getItem(5) == null;
+        check(snapDst13 == 9 && snapDst5Empty && snapHop0 + snapDst0 == 32 && snapDst0 > 0,
+                "Active-batch hopper/barrel snapshot mismatch: hop0=" + snapHop0 + " dst0=" + snapDst0 + " dst13=" + snapDst13);
+        for (int i = 0; i < batchCount; i++) {
+            int bx = 34 + (i % 11);
+            int bz = 18 + (i / 11);
+            world.getBlockAt(bx, 128, bz).setType(Material.AIR, false);
+            world.getBlockAt(bx, 127, bz).setType(Material.AIR, false);
+        }
+        // PersistentEntitySectionManager.canPositionTick: repeated hit, 32-chunk aliasing (220 vs 252), and status transition
+        ChunkPos aliasA = new ChunkPos(220, 0);
+        ChunkPos aliasB = new ChunkPos(252, 0);
+        level.entityManager.updateChunkStatus(aliasA, net.minecraft.server.level.FullChunkStatus.ENTITY_TICKING);
+        boolean visA1 = level.entityManager.canPositionTick(aliasA);
+        boolean visA2 = level.entityManager.canPositionTick(aliasA);
+        boolean visB1 = level.entityManager.canPositionTick(aliasB);
+        boolean visA3 = level.entityManager.canPositionTick(aliasA);
+        level.entityManager.updateChunkStatus(aliasA, net.minecraft.server.level.FullChunkStatus.FULL);
+        boolean visAAfter = level.entityManager.canPositionTick(aliasA);
+        level.entityManager.updateChunkStatus(aliasA, net.minecraft.server.level.FullChunkStatus.INACCESSIBLE);
+        check(visA1 && visA2 && visA3 && !visB1 && !visAAfter,
+                "Visibility cache alias/repeat/transition mismatch: " + visA1 + "," + visA2 + "," + visA3 + "," + visB1 + "," + visAAfter);
+        // ChunkMap.getPlayersCloseForSpawning (ordered) & LocalMobCapCalculator (unordered) extreme-coord boundary check (Integer.MIN_VALUE must not overflow)
+        ChunkPos minCoordPos = new ChunkPos(Integer.MIN_VALUE, Integer.MIN_VALUE);
+        int minCoordPlayers = level.getChunkSource().chunkMap.getPlayersCloseForSpawning(minCoordPos).size();
+        net.minecraft.world.level.LocalMobCapCalculator capCalc = new net.minecraft.world.level.LocalMobCapCalculator(level.getChunkSource().chunkMap);
+        capCalc.addMob(minCoordPos, net.minecraft.world.entity.MobCategory.MONSTER);
+        boolean minCoordCanSpawn = capCalc.canSpawn(net.minecraft.world.entity.MobCategory.MONSTER, minCoordPos);
+        out.append("WAVEL=").append(pc5Matches).append(',').append(snapHop0).append(',').append(snapDst13)
+                .append(',').append(snapDst5Empty).append(',').append(snapDst0)
+                .append(',').append(visA1).append(',').append(visB1).append(',').append(visA3).append(',').append(visAAfter)
+                .append(',').append(minCoordPlayers).append(',').append(minCoordCanSpawn).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 

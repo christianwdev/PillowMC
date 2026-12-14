@@ -161,7 +161,7 @@ public final class HopperBatch {
             }
             for (int i = start; i < size; i++) {
                 ItemStack stack = src.get(i);
-                if (stack.isEmpty()) {
+                if (stack == ItemStack.EMPTY || stack.isEmpty()) {
                     continue;
                 }
                 int count = stack.getCount();

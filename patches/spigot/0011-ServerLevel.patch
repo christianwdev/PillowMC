@@ -1,11 +1,145 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
-index 1575ea979..80254b5ba 100644
+index 1575ea979..bf095a5a0 100644
 --- a/src/main/java/net/minecraft/server/level/ServerLevel.java
 +++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
-@@ -224,6 +224,290 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -223,7 +223,526 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private static final int EMPTY_TIME_NO_TICK = 300;
      private static final int MAX_SCHEDULED_TICKS_PER_TICK = 65536;
      private static final AtomicInteger ENTITY_COUNTER = new AtomicInteger();
-     private final List<ServerPlayer> players = Lists.newArrayList();
+-    private final List<ServerPlayer> players = Lists.newArrayList();
++    private final List<ServerPlayer> players = new TrackedPlayerList();
++    private boolean pillowInternalPlayerListOp;
++    private boolean pillowPlayersExternallyMutated;
++
++    // PillowMC: detect direct external mutations of the exposed players() list so spatial grid & cached playerMap verification fall back cleanly
++    private final class TrackedPlayerList extends java.util.ArrayList<ServerPlayer> {
++        private void noteMutation() {
++            if (!ServerLevel.this.pillowInternalPlayerListOp) {
++                ServerLevel.this.pillowPlayersExternallyMutated = true;
++                ++ServerLevel.this.pillowPlayerPosGen;
++            }
++        }
++
++        @Override
++        public ServerPlayer set(int index, ServerPlayer element) {
++            this.noteMutation();
++            return super.set(index, element);
++        }
++
++        @Override
++        public boolean add(ServerPlayer e) {
++            this.noteMutation();
++            return super.add(e);
++        }
++
++        @Override
++        public void add(int index, ServerPlayer element) {
++            this.noteMutation();
++            super.add(index, element);
++        }
++
++        @Override
++        public boolean addAll(Collection<? extends ServerPlayer> c) {
++            this.noteMutation();
++            return super.addAll(c);
++        }
++
++        @Override
++        public boolean addAll(int index, Collection<? extends ServerPlayer> c) {
++            this.noteMutation();
++            return super.addAll(index, c);
++        }
++
++        @Override
++        public ServerPlayer remove(int index) {
++            this.noteMutation();
++            return super.remove(index);
++        }
++
++        @Override
++        public boolean remove(Object o) {
++            this.noteMutation();
++            return super.remove(o);
++        }
++
++        @Override
++        public boolean removeAll(Collection<?> c) {
++            this.noteMutation();
++            return super.removeAll(c);
++        }
++
++        @Override
++        public boolean retainAll(Collection<?> c) {
++            this.noteMutation();
++            return super.retainAll(c);
++        }
++
++        @Override
++        public void clear() {
++            this.noteMutation();
++            super.clear();
++        }
++
++        @Override
++        protected void removeRange(int fromIndex, int toIndex) {
++            this.noteMutation();
++            super.removeRange(fromIndex, toIndex);
++        }
++
++        @Override
++        public boolean removeIf(Predicate<? super ServerPlayer> filter) {
++            this.noteMutation();
++            return super.removeIf(filter);
++        }
++
++        @Override
++        public void replaceAll(java.util.function.UnaryOperator<ServerPlayer> operator) {
++            this.noteMutation();
++            super.replaceAll(operator);
++        }
++
++        @Override
++        public void sort(java.util.Comparator<? super ServerPlayer> c) {
++            this.noteMutation();
++            super.sort(c);
++        }
++
++        @Override
++        public void addFirst(ServerPlayer element) {
++            this.noteMutation();
++            super.addFirst(element);
++        }
++
++        @Override
++        public void addLast(ServerPlayer element) {
++            this.noteMutation();
++            super.addLast(element);
++        }
++
++        @Override
++        public ServerPlayer removeFirst() {
++            this.noteMutation();
++            return super.removeFirst();
++        }
++
++        @Override
++        public ServerPlayer removeLast() {
++            this.noteMutation();
++            return super.removeLast();
++        }
++
++        @Override
++        public List<ServerPlayer> subList(int fromIndex, int toIndex) {
++            this.noteMutation();
++            return super.subList(fromIndex, toIndex);
++        }
++
++        @Override
++        public List<ServerPlayer> reversed() {
++            this.noteMutation();
++            return super.reversed();
++        }
++    }
 +    // PillowMC: coarse 64x64 (coord >> 6) spatial player grid for O(local) PlayerSensor queries on high-player servers
 +    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer>> pillowPlayerGrid = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
 +    private final it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap pillowPlayerGridCell = new it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap();
@@ -25,7 +159,8 @@ index 1575ea979..80254b5ba 100644
 +    }
 +
 +    public boolean canUseStandardPlayerGridForDespawn() {
-+        return this.pillowNonStandardPlayerCount == 0
++        return !this.pillowPlayersExternallyMutated
++                && this.pillowNonStandardPlayerCount == 0
 +                && !this.pillowHasNonFinitePlayer
 +                && this.pillowPlayerGridCell.size() == this.players.size();
 +    }
@@ -290,10 +425,112 @@ index 1575ea979..80254b5ba 100644
 +        }
 +        return this.getNearestPlayer(x, y, z, -1.0D, false);
 +    }
++
++    // PillowMC: O(local) spatial-grid collection for ChunkMap.getPlayersCloseForSpawning (zero-builder ImmutableList for 0/1/2 players)
++    public List<ServerPlayer> collectPlayersCloseForSpawningFromGrid(ChunkPos pos) {
++        int centerBlockX = SectionPos.sectionToBlockCoord(pos.x(), 8);
++        int centerBlockZ = SectionPos.sectionToBlockCoord(pos.z(), 8);
++        double centerX = (double) centerBlockX;
++        double centerZ = (double) centerBlockZ;
++        int minGx = (centerBlockX - 129) >> 6;
++        int maxGx = (centerBlockX + 129) >> 6;
++        int minGz = (centerBlockZ - 129) >> 6;
++        int maxGz = (centerBlockZ + 129) >> 6;
++        ServerPlayer first = null;
++        ServerPlayer second = null;
++        com.google.common.collect.ImmutableList.Builder<ServerPlayer> builder = null;
++        for (int gx = minGx; gx <= maxGx; ++gx) {
++            for (int gz = minGz; gz <= maxGz; ++gz) {
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx, gz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer sp = bucket.get(i);
++                    if (!sp.isSpectator()) {
++                        double dx = centerX - sp.getX();
++                        double dz = centerZ - sp.getZ();
++                        if (dx * dx + dz * dz < 16384.0D) {
++                            if (first == null) {
++                                first = sp;
++                            } else if (second == null) {
++                                second = sp;
++                            } else {
++                                if (builder == null) {
++                                    builder = com.google.common.collect.ImmutableList.builderWithExpectedSize(8);
++                                    builder.add(first);
++                                    builder.add(second);
++                                }
++                                builder.add(sp);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        if (builder != null) {
++            return builder.build();
++        }
++        if (second != null) {
++            return com.google.common.collect.ImmutableList.of(first, second);
++        }
++        if (first != null) {
++            return com.google.common.collect.ImmutableList.of(first);
++        }
++        return com.google.common.collect.ImmutableList.of();
++    }
++
++    // PillowMC: O(local) 64x64 spatial-grid search for TemptGoal.findNearestTemptingPlayer (called only for pure vanilla item predicates)
++    public @Nullable ServerPlayer findNearestTemptingPlayerInGrid(Mob mob, double mx, double my, double mz, double range, double unitMax, double unitMaxSqr, Predicate<LivingEntity> shouldFollow) {
++        int minGx = Mth.floor(mx - unitMax - 1.0E-4D) >> 6;
++        int maxGx = Mth.floor(mx + unitMax + 1.0E-4D) >> 6;
++        int minGz = Mth.floor(mz - unitMax - 1.0E-4D) >> 6;
++        int maxGz = Mth.floor(mz + unitMax + 1.0E-4D) >> 6;
++        double bestDist = -1.0D;
++        int bestIdx = Integer.MAX_VALUE;
++        ServerPlayer best = null;
++        for (int gx = minGx; gx <= maxGx; ++gx) {
++            for (int gz = minGz; gz <= maxGz; ++gz) {
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx, gz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer candidate = bucket.get(i);
++                    if (!candidate.canBeSeenByAnyone()) {
++                        continue;
++                    }
++                    double dx = candidate.getX() - mx;
++                    double dy = candidate.getY() - my;
++                    double dz = candidate.getZ() - mz;
++                    double d2 = dx * dx + dy * dy + dz * dz;
++                    if (d2 > unitMaxSqr) {
++                        continue;
++                    }
++                    int idx = candidate.pillowListIndex;
++                    if (bestDist != -1.0D && (d2 > bestDist || (d2 == bestDist && idx >= bestIdx))) {
++                        continue;
++                    }
++                    if (!shouldFollow.test(candidate)) {
++                        continue;
++                    }
++                    double vis = candidate.getVisibilityPercent(this, mob);
++                    double eff = Math.max(range * vis, 2.0D);
++                    if (d2 > eff * eff) {
++                        continue;
++                    }
++                    bestDist = d2;
++                    bestIdx = idx;
++                    best = candidate;
++                }
++            }
++        }
++        return best;
++    }
      private final ServerChunkCache chunkSource;
      private final MinecraftServer server;
      public final PrimaryLevelData serverLevelData; // CraftBukkit - type
-@@ -232,6 +516,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -232,6 +751,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private EnvironmentAttributeSystem environmentAttributes;
      public final PersistentEntitySectionManager<Entity> entityManager;
      private final GameEventDispatcher gameEventDispatcher;
@@ -304,7 +541,7 @@ index 1575ea979..80254b5ba 100644
      public boolean noSave;
      private final SleepStatus sleepStatus;
      private int emptyTime;
-@@ -239,8 +527,130 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -239,8 +762,130 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final LevelTicks<Block> blockTicks = new LevelTicks<Block>(this::isPositionTickingWithEntitiesLoaded);
      private final LevelTicks<Fluid> fluidTicks = new LevelTicks<Fluid>(this::isPositionTickingWithEntitiesLoaded);
      private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
@@ -436,7 +673,7 @@ index 1575ea979..80254b5ba 100644
      protected final Raids raids;
      private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet();
      private final List<BlockEventData> blockEventsToReschedule = new ArrayList(64);
-@@ -618,9 +1028,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -618,9 +1263,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          profilerfiller.push("iceandsnow");
  
@@ -469,7 +706,7 @@ index 1575ea979..80254b5ba 100644
              }
          }
  
-@@ -634,24 +1066,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -634,24 +1301,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  if (levelchunksection.isRandomlyTicking()) {
                      int j1 = chunk.getSectionYFromSectionIndex(i1);
                      int k1 = SectionPos.sectionToBlockCoord(j1);
@@ -518,7 +755,7 @@ index 1575ea979..80254b5ba 100644
                      }
                  }
              }
-@@ -701,7 +1142,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -701,7 +1377,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @VisibleForTesting
      public void tickPrecipitation(BlockPos pos) {
@@ -537,7 +774,7 @@ index 1575ea979..80254b5ba 100644
          BlockPos blockpos2 = blockpos1.below();
          Biome biome = (Biome) this.getBiome(blockpos1).value();
  
-@@ -1298,6 +1749,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1298,6 +1984,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
          // Spigot End
          levelChunk.clearAllBlockEntities();
@@ -545,7 +782,7 @@ index 1575ea979..80254b5ba 100644
          levelChunk.unregisterTickContainerFromLevel(this);
          this.debugSynchronizers.dropChunk(levelChunk.getPos());
      }
-@@ -1439,41 +1891,83 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1439,41 +2126,83 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          this.getChunkSource().blockChanged(pos);
          this.pathTypesByPosCache.invalidate(pos);
@@ -655,7 +892,7 @@ index 1575ea979..80254b5ba 100644
              }
  
          }
-@@ -1675,14 +2169,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1675,14 +2404,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      public <T extends ParticleOptions> int sendParticlesSource(ServerPlayer sender, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double xSpeed, double ySpeed, double zSpeed, ClientboundLevelParticlesPacket.RandomizationType randomizationType) {
          // CraftBukkit end
@@ -687,7 +924,7 @@ index 1575ea979..80254b5ba 100644
                  ++j;
              }
          }
-@@ -1691,9 +2199,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1691,9 +2434,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      public <T extends ParticleOptions> boolean sendParticles(ServerPlayer player, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double speed) {
@@ -711,7 +948,7 @@ index 1575ea979..80254b5ba 100644
      }
  
      private boolean sendParticles(ServerPlayer player, boolean overrideLimiter, double x, double y, double z, Packet<?> packet) {
-@@ -1701,8 +2220,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1701,8 +2455,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              return false;
          } else {
              BlockPos blockpos = player.blockPosition();
@@ -725,7 +962,7 @@ index 1575ea979..80254b5ba 100644
                  player.connection.send(packet);
                  return true;
              } else {
-@@ -1773,9 +2296,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1773,9 +2531,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @Override
      public WorldBorder getWorldBorder() {
@@ -740,15 +977,22 @@ index 1575ea979..80254b5ba 100644
          return worldborder;
      }
  
-@@ -2255,6 +2783,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2254,7 +3017,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             org.spigotmc.AsyncCatcher.catchOp("entity register"); // Spigot
              ServerLevel.this.getChunkSource().addEntity(entity);
              if (entity instanceof ServerPlayer serverplayer) {
-                 ServerLevel.this.players.add(serverplayer);
+-                ServerLevel.this.players.add(serverplayer);
++                ServerLevel.this.pillowInternalPlayerListOp = true;
++                try {
++                    ServerLevel.this.players.add(serverplayer);
++                } finally {
++                    ServerLevel.this.pillowInternalPlayerListOp = false;
++                }
 +                ServerLevel.this.addPlayerToSpatialGrid(serverplayer);
                  if (serverplayer.isReceivingWaypoints()) {
                      ServerLevel.this.getWaypointManager().addPlayer(serverplayer);
                  }
-@@ -2276,6 +2805,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2276,6 +3045,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  }
  
                  ServerLevel.this.navigatingMobs.add(mob);
@@ -757,15 +1001,22 @@ index 1575ea979..80254b5ba 100644
              }
  
              if (entity instanceof EnderDragon enderdragon) {
-@@ -2323,6 +2854,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2322,7 +3093,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             // Spigot End
              ServerLevel.this.getChunkSource().removeEntity(entity);
              if (entity instanceof ServerPlayer serverplayer) {
-                 ServerLevel.this.players.remove(serverplayer);
+-                ServerLevel.this.players.remove(serverplayer);
++                ServerLevel.this.pillowInternalPlayerListOp = true;
++                try {
++                    ServerLevel.this.players.remove(serverplayer);
++                } finally {
++                    ServerLevel.this.pillowInternalPlayerListOp = false;
++                }
 +                ServerLevel.this.removePlayerFromSpatialGrid(serverplayer);
                  ServerLevel.this.getWaypointManager().removePlayer(serverplayer);
                  ServerLevel.this.updateSleepingPlayerList();
              }
-@@ -2335,6 +2867,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2335,6 +3112,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  }
  
                  ServerLevel.this.navigatingMobs.remove(mob);

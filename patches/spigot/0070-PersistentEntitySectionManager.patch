@@ -1,20 +1,23 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-index 8aec71e0c..1e553e76f 100644
+index 8aec71e0c..441af1d38 100644
 --- a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
 +++ b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-@@ -47,6 +47,11 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -47,6 +47,14 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      private final EntityLookup<T> visibleEntityStorage = new EntityLookup<T>();
      private final EntitySectionStorage<T> sectionStorage;
      private final LevelEntityGetter<T> entityGetter;
 +    // PillowMC: dense groups repeatedly check the same few chunk visibilities.
 +    // Keep the cache local to the owning thread. The visibility map is authoritative.
 +    private final Thread visibilityOwner = Thread.currentThread();
-+    private final long[] visibilityKeys = new long[64];
-+    private final Visibility[] visibilityCache = new Visibility[64];
++    private static final int VISIBILITY_CACHE_BITS = 5;
++    private static final int VISIBILITY_CACHE_MASK = (1 << VISIBILITY_CACHE_BITS) - 1;
++    private static final int VISIBILITY_CACHE_SIZE = 1 << (VISIBILITY_CACHE_BITS * 2);
++    private final long[] visibilityKeys = new long[VISIBILITY_CACHE_SIZE];
++    private final Visibility[] visibilityCache = new Visibility[VISIBILITY_CACHE_SIZE];
      private final Long2ObjectMap<Visibility> chunkVisibility = new Long2ObjectOpenHashMap();
      private final Long2ObjectMap<PersistentEntitySectionManager.ChunkLoadStatus> chunkLoadStatuses = new Long2ObjectOpenHashMap();
      private final LongSet chunksToUnload = new LongOpenHashSet();
-@@ -128,7 +133,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -128,7 +136,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public boolean isTicking(ChunkPos pos) {
@@ -23,7 +26,7 @@ index 8aec71e0c..1e553e76f 100644
      }
  
      public void addLegacyChunkEntities(Stream<T> entities) {
-@@ -170,6 +175,8 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -170,6 +178,8 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      public void updateChunkStatus(ChunkPos pos, Visibility chunkStatus) {
          long i = pos.pack();
  
@@ -32,12 +35,12 @@ index 8aec71e0c..1e553e76f 100644
          if (chunkStatus == Visibility.HIDDEN) {
              this.chunkVisibility.remove(i);
              this.chunksToUnload.add(i);
-@@ -380,12 +387,28 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -380,12 +390,28 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return this.entityGetter;
      }
  
 +    private static int visibilitySlot(long key) {
-+        return ((int) key * 31 + (int) (key >>> 32)) & 63;
++        return ((int) key & VISIBILITY_CACHE_MASK) | (((int) (key >>> 32) & VISIBILITY_CACHE_MASK) << VISIBILITY_CACHE_BITS);
 +    }
 +
 +    private boolean tickingAt(long key) {
