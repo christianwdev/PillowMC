@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
-index 1575ea979..bd86c7a0c 100644
+index 1575ea979..746995845 100644
 --- a/src/main/java/net/minecraft/server/level/ServerLevel.java
 +++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
-@@ -224,6 +224,265 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -224,6 +224,269 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private static final int MAX_SCHEDULED_TICKS_PER_TICK = 65536;
      private static final AtomicInteger ENTITY_COUNTER = new AtomicInteger();
      private final List<ServerPlayer> players = Lists.newArrayList();
@@ -13,6 +13,8 @@ index 1575ea979..bd86c7a0c 100644
 +    // PillowMC: track custom ServerPlayer subclasses or non-finite player positions so Mob.checkDespawn fast path preserves exact Vanilla distance semantics
 +    private int pillowNonStandardPlayerCount;
 +    private boolean pillowHasNonFinitePlayer;
++    // PillowMC: monotonic generation incremented on any player add/remove/move/gamemode change for NaturalSpawner nearPlayers cache validation
++    public long pillowPlayerPosGen;
 +    {
 +        this.pillowPlayerGridCell.defaultReturnValue(Long.MIN_VALUE);
 +        this.pillowPlayerListIndex.defaultReturnValue(Integer.MAX_VALUE);
@@ -29,6 +31,7 @@ index 1575ea979..bd86c7a0c 100644
 +    }
 +
 +    private void addPlayerToSpatialGrid(ServerPlayer player) {
++        ++this.pillowPlayerPosGen;
 +        int id = player.getId();
 +        long cell = ChunkPos.pack(player.getBlockX() >> 6, player.getBlockZ() >> 6);
 +        long prev = this.pillowPlayerGridCell.put(id, cell);
@@ -61,6 +64,7 @@ index 1575ea979..bd86c7a0c 100644
 +    }
 +
 +    private void removePlayerFromSpatialGrid(ServerPlayer player) {
++        ++this.pillowPlayerPosGen;
 +        int id = player.getId();
 +        long prev = this.pillowPlayerGridCell.remove(id);
 +        if (prev != Long.MIN_VALUE) {
@@ -268,7 +272,7 @@ index 1575ea979..bd86c7a0c 100644
      private final ServerChunkCache chunkSource;
      private final MinecraftServer server;
      public final PrimaryLevelData serverLevelData; // CraftBukkit - type
-@@ -232,6 +491,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -232,6 +495,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private EnvironmentAttributeSystem environmentAttributes;
      public final PersistentEntitySectionManager<Entity> entityManager;
      private final GameEventDispatcher gameEventDispatcher;
@@ -279,7 +283,7 @@ index 1575ea979..bd86c7a0c 100644
      public boolean noSave;
      private final SleepStatus sleepStatus;
      private int emptyTime;
-@@ -239,8 +502,130 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -239,8 +506,130 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final LevelTicks<Block> blockTicks = new LevelTicks<Block>(this::isPositionTickingWithEntitiesLoaded);
      private final LevelTicks<Fluid> fluidTicks = new LevelTicks<Fluid>(this::isPositionTickingWithEntitiesLoaded);
      private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
@@ -411,7 +415,7 @@ index 1575ea979..bd86c7a0c 100644
      protected final Raids raids;
      private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet();
      private final List<BlockEventData> blockEventsToReschedule = new ArrayList(64);
-@@ -618,9 +1003,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -618,9 +1007,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          profilerfiller.push("iceandsnow");
  
@@ -444,7 +448,7 @@ index 1575ea979..bd86c7a0c 100644
              }
          }
  
-@@ -634,24 +1041,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -634,24 +1045,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  if (levelchunksection.isRandomlyTicking()) {
                      int j1 = chunk.getSectionYFromSectionIndex(i1);
                      int k1 = SectionPos.sectionToBlockCoord(j1);
@@ -493,7 +497,7 @@ index 1575ea979..bd86c7a0c 100644
                      }
                  }
              }
-@@ -701,7 +1117,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -701,7 +1121,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @VisibleForTesting
      public void tickPrecipitation(BlockPos pos) {
@@ -512,7 +516,7 @@ index 1575ea979..bd86c7a0c 100644
          BlockPos blockpos2 = blockpos1.below();
          Biome biome = (Biome) this.getBiome(blockpos1).value();
  
-@@ -1298,6 +1724,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1298,6 +1728,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
          // Spigot End
          levelChunk.clearAllBlockEntities();
@@ -520,7 +524,7 @@ index 1575ea979..bd86c7a0c 100644
          levelChunk.unregisterTickContainerFromLevel(this);
          this.debugSynchronizers.dropChunk(levelChunk.getPos());
      }
-@@ -1439,41 +1866,83 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1439,41 +1870,83 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          this.getChunkSource().blockChanged(pos);
          this.pathTypesByPosCache.invalidate(pos);
@@ -630,7 +634,7 @@ index 1575ea979..bd86c7a0c 100644
              }
  
          }
-@@ -1675,14 +2144,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1675,14 +2148,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      public <T extends ParticleOptions> int sendParticlesSource(ServerPlayer sender, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double xSpeed, double ySpeed, double zSpeed, ClientboundLevelParticlesPacket.RandomizationType randomizationType) {
          // CraftBukkit end
@@ -662,7 +666,7 @@ index 1575ea979..bd86c7a0c 100644
                  ++j;
              }
          }
-@@ -1691,9 +2174,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1691,9 +2178,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      public <T extends ParticleOptions> boolean sendParticles(ServerPlayer player, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double speed) {
@@ -686,7 +690,7 @@ index 1575ea979..bd86c7a0c 100644
      }
  
      private boolean sendParticles(ServerPlayer player, boolean overrideLimiter, double x, double y, double z, Packet<?> packet) {
-@@ -1701,8 +2195,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1701,8 +2199,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              return false;
          } else {
              BlockPos blockpos = player.blockPosition();
@@ -700,7 +704,7 @@ index 1575ea979..bd86c7a0c 100644
                  player.connection.send(packet);
                  return true;
              } else {
-@@ -1773,9 +2271,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1773,9 +2275,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @Override
      public WorldBorder getWorldBorder() {
@@ -715,7 +719,7 @@ index 1575ea979..bd86c7a0c 100644
          return worldborder;
      }
  
-@@ -2255,6 +2758,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2255,6 +2762,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              ServerLevel.this.getChunkSource().addEntity(entity);
              if (entity instanceof ServerPlayer serverplayer) {
                  ServerLevel.this.players.add(serverplayer);
@@ -723,7 +727,7 @@ index 1575ea979..bd86c7a0c 100644
                  if (serverplayer.isReceivingWaypoints()) {
                      ServerLevel.this.getWaypointManager().addPlayer(serverplayer);
                  }
-@@ -2276,6 +2780,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2276,6 +2784,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  }
  
                  ServerLevel.this.navigatingMobs.add(mob);
@@ -732,7 +736,7 @@ index 1575ea979..bd86c7a0c 100644
              }
  
              if (entity instanceof EnderDragon enderdragon) {
-@@ -2323,6 +2829,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2323,6 +2833,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              ServerLevel.this.getChunkSource().removeEntity(entity);
              if (entity instanceof ServerPlayer serverplayer) {
                  ServerLevel.this.players.remove(serverplayer);
@@ -740,7 +744,7 @@ index 1575ea979..bd86c7a0c 100644
                  ServerLevel.this.getWaypointManager().removePlayer(serverplayer);
                  ServerLevel.this.updateSleepingPlayerList();
              }
-@@ -2335,6 +2842,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2335,6 +2846,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  }
  
                  ServerLevel.this.navigatingMobs.remove(mob);

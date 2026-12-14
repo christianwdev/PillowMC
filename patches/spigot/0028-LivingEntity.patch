@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/LivingEntity.java b/src/main/java/net/minecraft/world/entity/LivingEntity.java
-index cf0d645de..95d9dbef2 100644
+index cf0d645de..b806577e4 100644
 --- a/src/main/java/net/minecraft/world/entity/LivingEntity.java
 +++ b/src/main/java/net/minecraft/world/entity/LivingEntity.java
 @@ -251,6 +251,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
@@ -10,7 +10,18 @@ index cf0d645de..95d9dbef2 100644
      private final LivingEntity.SwingState swingState = new LivingEntity.SwingState();
      private boolean discardFriction = false;
      public int removeArrowTime;
-@@ -563,7 +564,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -312,6 +313,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     public final org.bukkit.craftbukkit.attribute.CraftAttributeMap craftAttributes;
+     public boolean collides = true;
+     public Set<UUID> collidableExemptions = new HashSet<>();
++    // PillowMC: direct primitive mirror of DATA_HEALTH_ID synced by SynchedEntityData (skips array lookup + Float unboxing on mob isAlive()/getHealth())
++    // Intentionally uninitialized here so LivingEntity.<init> does not overwrite values defined during super() -> defineSynchedData()
++    public float pillowSyncedHealth;
++    public boolean pillowSyncedHealthValid;
+     public boolean bukkitPickUpLoot;
+     public int invulnerableDuration = 20;
+ 
+@@ -563,7 +568,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
  
      @Override
      protected float getBlockSpeedFactor() {
@@ -23,7 +34,7 @@ index cf0d645de..95d9dbef2 100644
      }
  
      private static float computeModifiedFriction(float friction, float modifier) {
-@@ -575,6 +580,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -575,6 +584,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
      }
  
      protected void removeFrost() {
@@ -33,7 +44,7 @@ index cf0d645de..95d9dbef2 100644
          AttributeInstance attributeinstance = this.getAttribute(Attributes.MOVEMENT_SPEED);
  
          if (attributeinstance != null) {
-@@ -586,20 +594,18 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -586,20 +598,18 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
      }
  
      protected void tryAddFrost() {
@@ -62,7 +73,7 @@ index cf0d645de..95d9dbef2 100644
          }
  
      }
-@@ -992,6 +998,19 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -992,6 +1002,19 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
          Level level = this.level();
  
          if (level instanceof ServerLevel serverlevel) {
@@ -82,7 +93,7 @@ index cf0d645de..95d9dbef2 100644
              Iterator<Holder<MobEffect>> iterator = this.activeEffects.keySet().iterator();
  
              isTickingEffects = true; // CraftBukkit
-@@ -1104,6 +1123,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -1104,6 +1127,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
          if (targetingEntity != null) {
              for (EquipmentSlot equipmentslot : EquipmentSlot.VALUES) {
                  ItemStack itemstack = this.getItemBySlot(equipmentslot);
@@ -92,7 +103,7 @@ index cf0d645de..95d9dbef2 100644
                  MobVisibility mobvisibility = (MobVisibility) itemstack.get(DataComponents.MOB_VISIBILITY);
  
                  if (mobvisibility != null) {
-@@ -1187,11 +1209,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -1187,11 +1213,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
      }
  
      public boolean hasEffect(Holder<MobEffect> effect) {
@@ -106,7 +117,7 @@ index cf0d645de..95d9dbef2 100644
      }
  
      public float getEffectBlendFactor(Holder<MobEffect> effect, float partialTicks) {
-@@ -1439,8 +1461,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -1439,11 +1465,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
  
      public float getHealth() {
          // CraftBukkit start - Use unscaled health
@@ -119,8 +130,12 @@ index cf0d645de..95d9dbef2 100644
 +            return (float) sp.getBukkitEntity().getHealth();
          }
          // CraftBukkit end
-         return (Float) this.entityData.get(LivingEntity.DATA_HEALTH_ID);
-@@ -2175,6 +2200,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+-        return (Float) this.entityData.get(LivingEntity.DATA_HEALTH_ID);
++        return this.pillowSyncedHealthValid ? this.pillowSyncedHealth : (Float) this.entityData.get(LivingEntity.DATA_HEALTH_ID);
+     }
+ 
+     public void setHealth(float health) {
+@@ -2175,6 +2204,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
          } else {
              BlockPos blockpos = this.blockPosition();
              BlockState blockstate = this.getInBlockState();
@@ -130,7 +145,7 @@ index cf0d645de..95d9dbef2 100644
  
              if (this.isFallFlying() && blockstate.is(BlockTags.CAN_GLIDE_THROUGH)) {
                  return false;
-@@ -3069,8 +3097,12 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3069,8 +3101,12 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
          return flag && this.hasEffect(MobEffects.SLOW_FALLING) ? Math.min(this.getGravity(), 0.01D) : this.getGravity();
      }
  
@@ -144,7 +159,7 @@ index cf0d645de..95d9dbef2 100644
              this.travelInFluid(input);
          } else if (this.isFallFlying()) {
              this.travelFallFlying(input);
-@@ -3110,15 +3142,22 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3110,15 +3146,22 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
      }
  
      private void travelInAir(Vec3 input) {
@@ -170,7 +185,7 @@ index cf0d645de..95d9dbef2 100644
              if (this.getY() > (double) this.level().getMinY()) {
                  d0 = -0.1D;
              } else {
-@@ -3620,7 +3659,46 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3620,7 +3663,46 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
  
      }
  
@@ -217,7 +232,7 @@ index cf0d645de..95d9dbef2 100644
          Map<EquipmentSlot, ItemStack> map1 = null;
  
          for (EquipmentSlot equipmentslot : EquipmentSlot.VALUES) {
-@@ -3642,32 +3720,36 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3642,32 +3724,36 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
          }
  
          if (map1 != null) {
@@ -272,7 +287,7 @@ index cf0d645de..95d9dbef2 100644
      }
  
      public boolean equipmentHasChanged(ItemStack previous, ItemStack current) {
-@@ -3682,12 +3764,25 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3682,12 +3768,25 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
              ((ServerLevel) this.level()).getChunkSource().sendToTrackingPlayers(this, new ClientboundEntityEventPacket(this, (byte) 55));
              changedItems.remove(EquipmentSlot.MAINHAND);
              changedItems.remove(EquipmentSlot.OFFHAND);
@@ -300,7 +315,7 @@ index cf0d645de..95d9dbef2 100644
      private void handleEquipmentChanges(Map<EquipmentSlot, ItemStack> changedItems) {
          List<Pair<EquipmentSlot, ItemStack>> list = Lists.newArrayListWithCapacity(changedItems.size());
  
-@@ -3696,6 +3791,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3696,6 +3795,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
  
              list.add(Pair.of(equipmentslot, itemstack1));
              this.lastEquipmentItems.put(equipmentslot, itemstack1);
@@ -308,7 +323,7 @@ index cf0d645de..95d9dbef2 100644
          });
          this.updatePlayersWithNewEquipment((ServerLevel) this.level(), list);
      }
-@@ -3760,7 +3856,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3760,7 +3860,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
              d1 = 0.0D;
          }
  
@@ -319,7 +334,7 @@ index cf0d645de..95d9dbef2 100644
          ProfilerFiller profilerfiller = Profiler.get();
  
          profilerfiller.push("ai");
-@@ -3814,7 +3912,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3814,7 +3916,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
          }
  
          AABB aabb = this.getBoundingBox();
@@ -328,7 +343,7 @@ index cf0d645de..95d9dbef2 100644
  
          if (this.hasEffect(MobEffects.SLOW_FALLING) || this.hasEffect(MobEffects.LEVITATION)) {
              this.resetFallDistance();
-@@ -3851,8 +3949,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -3851,8 +3953,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
  
          if (level instanceof ServerLevel serverlevel) {
              profilerfiller.push("freezing");
@@ -340,7 +355,7 @@ index cf0d645de..95d9dbef2 100644
              }
  
              this.removeFrost();
-@@ -4097,6 +4196,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -4097,6 +4200,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
  
      @Override
      public boolean isPushable() {
@@ -350,7 +365,7 @@ index cf0d645de..95d9dbef2 100644
          if (!this.isAlwaysTicking()) {
              Level level = this.level();
  
-@@ -4109,13 +4211,53 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+@@ -4109,13 +4215,53 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
              }
          }
  

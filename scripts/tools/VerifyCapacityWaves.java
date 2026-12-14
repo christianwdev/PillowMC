@@ -377,10 +377,189 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         }
         out.append("BOUNDARY=").append(sup1).append(',').append(blockedX).append('\n');
 
+        // 11. Wave J: LivingEntity health sync (define/set/equiv-accessor/heal/damage/zero), PalettedContainer+LinearPalette shrink & negative-size read, ServerChunkCache post-purge ticket renewal, mounted vehicle & Entity chunkPos mirror
+        org.bukkit.entity.Pig hpPig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 170.5, 130.0, 42.5), EntityType.PIG);
+        Pig nmsHpPig = ((org.bukkit.craftbukkit.entity.CraftPig) hpPig).getHandle();
+        float h0 = nmsHpPig.getHealth();
+        nmsHpPig.setHealth(6.5F);
+        float h1 = nmsHpPig.getHealth();
+        // Equivalent EntityDataAccessor (same numeric ID, distinct instance) must update health mirror
+        net.minecraft.network.syncher.EntityDataAccessor<Float> equivHealth =
+                new net.minecraft.network.syncher.EntityDataAccessor<>(
+                        net.minecraft.world.entity.LivingEntity.DATA_HEALTH_ID.id(),
+                        net.minecraft.network.syncher.EntityDataSerializers.FLOAT);
+        nmsHpPig.getEntityData().set(equivHealth, 4.25F);
+        float hEq = nmsHpPig.getHealth();
+        check(hEq == 4.25F, "Equivalent health accessor mismatch: " + hEq);
+        nmsHpPig.heal(2.0F);
+        float h2 = nmsHpPig.getHealth();
+        nmsHpPig.hurtServer(level, level.damageSources().generic(), 1.5F);
+        float hDmg = nmsHpPig.getHealth();
+        nmsHpPig.setHealth(0.0F);
+        float h3 = nmsHpPig.getHealth();
+        boolean alive3 = nmsHpPig.isAlive();
+        nmsHpPig.setPos(195.5, 130.0, 75.5);
+        long movedChunk = nmsHpPig.chunkPosition().pack();
+        try {
+            java.lang.reflect.Field packedField = net.minecraft.world.entity.Entity.class.getField("pillowChunkPosPacked");
+            check(packedField.getLong(nmsHpPig) == movedChunk, "pillowChunkPosPacked mismatch after setPos");
+        } catch (NoSuchFieldException ignored) {
+            // Stock Spigot does not declare pillowChunkPosPacked
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+        // Mounted vehicle tracking parity (Pig riding a Boat inside force-loaded chunk (0, 0) so ChunkMap tracks it)
+        world.setChunkForceLoaded(0, 0, true);
+        level.getChunk(0, 0);
+        level.entityManager.tick();
+        org.bukkit.entity.Boat riderBoat = (org.bukkit.entity.Boat) world.spawnEntity(new Location(world, 8.5, 130.0, 8.5), EntityType.OAK_BOAT);
+        org.bukkit.entity.Pig riderPig = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 8.5, 130.0, 8.5), EntityType.PIG);
+        net.minecraft.world.entity.Entity nmsBoat = ((org.bukkit.craftbukkit.entity.CraftEntity) riderBoat).getHandle();
+        net.minecraft.world.entity.Entity nmsRider = ((org.bukkit.craftbukkit.entity.CraftEntity) riderPig).getHandle();
+        boolean mounted = nmsRider.startRiding(nmsBoat, true, false);
+        int indirectCount = 0;
+        for (net.minecraft.world.entity.Entity ignoredRider : nmsBoat.getIndirectPassengers()) {
+            indirectCount++;
+        }
+        check(mounted && indirectCount == 1, "Pig must mount Boat and appear in getIndirectPassengers: mounted=" + mounted + " count=" + indirectCount);
+        Object boatTracker = level.getChunkSource().chunkMap.entityMap.get(nmsBoat.getId());
+        check(boatTracker != null, "Boat must have an active ChunkMap.TrackedEntity");
+        int mountedRange;
+        try {
+            java.lang.reflect.Method effRangeMethod = boatTracker.getClass().getDeclaredMethod("getEffectiveRange");
+            effRangeMethod.setAccessible(true);
+            mountedRange = (Integer) effRangeMethod.invoke(boatTracker);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+        check(mountedRange > 0, "Mounted Boat getEffectiveRange() must be positive: " + mountedRange);
+        nmsBoat.setPos(35.5, 130.0, 35.5);
+        long boatChunk = nmsBoat.chunkPosition().pack();
+        riderPig.remove();
+        riderBoat.remove();
+        hpPig.remove();
+        // PalettedContainer 4-bit fast read after LinearPalette shrink (5 -> 2 states) and negative size
+        net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> pc4 =
+                new net.minecraft.world.level.chunk.PalettedContainer<>(
+                        Blocks.AIR.defaultBlockState(),
+                        net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY));
+        pc4.set(0, 0, 0, Blocks.AIR.defaultBlockState());
+        pc4.set(1, 0, 0, Blocks.STONE.defaultBlockState());
+        pc4.set(2, 0, 0, Blocks.DIRT.defaultBlockState());
+        pc4.set(3, 0, 0, Blocks.SAND.defaultBlockState());
+        pc4.set(4, 0, 0, Blocks.OAK_PLANKS.defaultBlockState());
+        io.netty.buffer.ByteBuf rawBuf = io.netty.buffer.Unpooled.buffer();
+        net.minecraft.network.FriendlyByteBuf fbuf = new net.minecraft.network.FriendlyByteBuf(rawBuf);
+        pc4.write(fbuf);
+        // Overwrite palette in-place via FriendlyByteBuf read with 2 entries, then check pc4.get(x, 0, 0) fast path
+        io.netty.buffer.ByteBuf shrinkBuf = io.netty.buffer.Unpooled.buffer();
+        net.minecraft.network.FriendlyByteBuf sfbuf = new net.minecraft.network.FriendlyByteBuf(shrinkBuf);
+        sfbuf.writeByte(4); // bits
+        sfbuf.writeVarInt(2); // palette size = 2
+        sfbuf.writeVarInt(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(Blocks.AIR.defaultBlockState()));
+        sfbuf.writeVarInt(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(Blocks.COBBLESTONE.defaultBlockState()));
+        // 4096 entries * 4 bits = 256 longs: set slot 0 -> id 0, slot 1 -> id 1, slot 2 -> stale id 2
+        long[] words = new long[256];
+        words[0] = (0L) | (1L << 4) | (2L << 8);
+        sfbuf.writeFixedSizeLongArray(words);
+        pc4.read(sfbuf);
+        boolean shrinkValid = pc4.get(0, 0, 0) == Blocks.AIR.defaultBlockState()
+                && pc4.get(1, 0, 0) == Blocks.COBBLESTONE.defaultBlockState();
+        boolean shrinkThrows = false;
+        try {
+            pc4.get(2, 0, 0);
+        } catch (net.minecraft.world.level.chunk.MissingPaletteEntryException expected) {
+            shrinkThrows = true;
+        }
+        // Negative palette size must also clear previous entries so fast read rejects index 0
+        io.netty.buffer.ByteBuf negBuf = io.netty.buffer.Unpooled.buffer();
+        net.minecraft.network.FriendlyByteBuf nfbuf = new net.minecraft.network.FriendlyByteBuf(negBuf);
+        nfbuf.writeByte(4);
+        nfbuf.writeVarInt(-1);
+        nfbuf.writeFixedSizeLongArray(new long[256]);
+        pc4.read(nfbuf);
+        boolean negThrows = false;
+        try {
+            pc4.get(0, 0, 0);
+        } catch (net.minecraft.world.level.chunk.MissingPaletteEntryException expected) {
+            negThrows = true;
+        }
+        rawBuf.release();
+        shrinkBuf.release();
+        negBuf.release();
+        // ServerChunkCache getChunk + double purgeStaleTickets (ticksLeft 1->0->-1 removes UNKNOWN) + evict 4-entry cache + getChunkNow + ticket renewal parity
+        // Force-load (0, 0) so expiring UNKNOWN does not mark the chunk currentlyUnloading (MC 26.3 has no permanent spawn chunks)
+        world.setChunkForceLoaded(0, 0, true);
+        net.minecraft.server.level.ServerChunkCache scc = level.getChunkSource();
+        long c00Key = ChunkPos.pack(0, 0);
+        net.minecraft.world.level.chunk.LevelChunk c00a = (net.minecraft.world.level.chunk.LevelChunk) scc.getChunk(0, 0, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
+        boolean hasUnknown1 = hasUnknownTicket(scc.ticketStorage, c00Key);
+        check(hasUnknown1, "UNKNOWN ticket must be present after generating getChunk");
+        scc.ticketStorage.purgeStaleTickets(scc.chunkMap);
+        scc.ticketStorage.purgeStaleTickets(scc.chunkMap);
+        boolean hasUnknownAfterPurge = hasUnknownTicket(scc.ticketStorage, c00Key);
+        check(!hasUnknownAfterPurge, "UNKNOWN ticket must expire after two purges");
+        net.minecraft.world.level.chunk.LevelChunk c00b = scc.getChunkNow(0, 0);
+        boolean hasUnknownAfterNow = hasUnknownTicket(scc.ticketStorage, c00Key);
+        check(!hasUnknownAfterNow, "getChunkNow must not add UNKNOWN ticket");
+        // Evict (0, 0) from the 4-entry lastChunk[] cache using 4 untouched unloaded chunks (guaranteed 4 misses -> 4 shifts)
+        for (int ox = 201; ox <= 204; ox++) {
+            scc.getChunk(ox, 200, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+        }
+        try {
+            java.lang.reflect.Field lastPosField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("lastChunkPos");
+            lastPosField.setAccessible(true);
+            long[] lastPos = (long[]) lastPosField.get(scc);
+            for (long p : lastPos) {
+                check(p != c00Key, "(0, 0) must be evicted from 4-entry lastChunkPos[] before renewal");
+            }
+            try {
+                java.lang.reflect.Field fastPosField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullChunkPos");
+                java.lang.reflect.Field fastChunksField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullChunks");
+                java.lang.reflect.Field fastGenField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullChunkGen");
+                java.lang.reflect.Field fastEpochField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("fastFullCacheEpoch");
+                fastPosField.setAccessible(true);
+                fastChunksField.setAccessible(true);
+                fastGenField.setAccessible(true);
+                fastEpochField.setAccessible(true);
+                long[] fastPos = (long[]) fastPosField.get(scc);
+                Object[] fastChunks = (Object[]) fastChunksField.get(scc);
+                int[] fastGen = (int[]) fastGenField.get(scc);
+                int fastEpoch = fastEpochField.getInt(scc);
+                check(fastPos[0] == c00Key && fastChunks[0] == c00a && fastGen[0] == fastEpoch,
+                        "(0, 0) must remain resident in fastFullChunks[0] across purge and 4-entry eviction");
+            } catch (NoSuchFieldException ignored) {
+                // Stock Spigot does not have fastFullChunks
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+        net.minecraft.world.level.chunk.LevelChunk c00c = (net.minecraft.world.level.chunk.LevelChunk) scc.getChunk(0, 0, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
+        boolean hasUnknownRenewed = hasUnknownTicket(scc.ticketStorage, c00Key);
+        check(hasUnknownRenewed, "UNKNOWN ticket must be renewed on generating getChunk after expiry");
+        world.setChunkForceLoaded(0, 0, false);
+        boolean c00Same = (c00a != null && c00a == c00b && c00a == c00c);
+        out.append("WAVEJ=").append(h0).append(',').append(h1).append(',').append(hEq).append(',').append(h2)
+                .append(',').append(hDmg).append(',').append(h3).append(',').append(alive3)
+                .append(',').append(movedChunk).append(',').append(indirectCount).append(',').append(mountedRange).append(',').append(boatChunk)
+                .append(',').append(shrinkValid).append(',').append(shrinkThrows).append(',').append(negThrows)
+                .append(',').append(c00Same).append(',').append(hasUnknown1).append(',').append(hasUnknownAfterPurge)
+                .append(',').append(hasUnknownAfterNow).append(',').append(hasUnknownRenewed).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 
         return sha256(out.toString());
+    }
+
+    private static boolean hasUnknownTicket(net.minecraft.world.level.TicketStorage ts, long chunkKey) {
+        List<net.minecraft.server.level.Ticket> list = ts.getTickets(chunkKey);
+        for (net.minecraft.server.level.Ticket t : list) {
+            if (t.getType() == net.minecraft.server.level.TicketType.UNKNOWN) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void setupHopperPair(CraftWorld world, ServerLevel level, int x, int y, int z, Material destMat, ItemStack item) {
