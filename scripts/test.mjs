@@ -24,7 +24,17 @@ add('flight', 'CompressedFlight', cwd => flight(cwd, 10, 14, 12, 20, 256));
 add('native', 'NativeFlight', cwd => flight(cwd, 10, 14, 12, 20, 256, [...nativeArgs, '-Dpillowmc.nativePackets=true']));
 for (const suite of ['terrain','lighting','plugins']) add('parity', suite, cwd => parity(cwd, suite));
 
-const selected = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+let jobs = Number(process.env.PILLOW_TEST_JOBS || 1);
+const selected = [];
+for (const arg of rawArgs) {
+  if (arg.startsWith('--jobs=')) {
+    jobs = Number(arg.slice('--jobs='.length));
+  } else {
+    selected.push(arg);
+  }
+}
+assert.ok(Number.isInteger(jobs) && jobs >= 1, 'Invalid --jobs value: ' + jobs);
 const sources = audit(cases);
 if (selected.length === 1 && selected[0] === '--audit') process.exit(0);
 const names = [...cases.keys()];
@@ -60,24 +70,56 @@ async function check(name, action) {
   return result.status === 'passed';
 }
 
+async function runPool(items, concurrency, fn) {
+  if (concurrency <= 1 || items.length <= 1) {
+    for (const item of items) await fn(item);
+    return;
+  }
+  let next = 0;
+  const workers = Array.from({length: Math.min(concurrency, items.length)}, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+}
+
 const withStock = plan.some(name => cases.get(name).group === 'parity');
 if (await check('Compile', () => {
   report.sha256 = hash(candidate);
   if (withStock) report.stock = {path:stock, sha256:hash(stock)};
   return compile(withStock, sources);
 })) {
-  for (const name of plan) {
+  const runCase = async name => {
     const { group, action } = cases.get(name);
     if (group === 'native' && !native && !selected.length) {
       console.log('SKIPPED', name, '(set PILLOW_LIBDEFLATE)');
       results.push({name, status:'skipped'});
-      continue;
+      return;
     }
     await check(name, async cwd => {
       if (group === 'native') assert.ok(native, 'Set PILLOW_LIBDEFLATE to a libdeflate library');
       await action(cwd);
       prune(cwd);
     });
+  };
+  if (jobs > 1) {
+    // Run pure unit tests at full concurrency, server/parity tests at <=2, and keep timing-sensitive flight/tracking sequential.
+    const fast = [];
+    const medium = [];
+    const serial = [];
+    for (const name of plan) {
+      const { group } = cases.get(name);
+      if (group === 'unit' || (group === 'native' && name !== 'NativeFlight')) fast.push(name);
+      else if (group === 'flight' || name === 'NativeFlight' || name === 'StockTracking') serial.push(name);
+      else medium.push(name);
+    }
+    await runPool(fast, jobs, runCase);
+    await runPool(medium, Math.min(jobs, 2), runCase);
+    for (const name of serial) await runCase(name);
+  } else {
+    for (const name of plan) await runCase(name);
   }
   prune(join(scratch, 'pillow'));
   prune(join(scratch, 'stock'));

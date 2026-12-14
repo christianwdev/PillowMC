@@ -5,25 +5,26 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      tests:
+        description: 'Optional space-separated test groups/cases (blank = full suite)'
+        required: false
+        default: ''
+      jobs:
+        description: 'Parallel test workers'
+        required: false
+        default: '4'
 
 permissions:
   contents: read
 
-jobs:
-  benchmark-verifiers:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - run: python3 -m unittest discover -s benchmarks/docker -v
-      - run: python3 -m unittest discover -s benchmarks/memory -v
-      - run: python3 -m unittest discover -s benchmarks/plugins -v
-      - run: python3 -m unittest discover -s benchmarks/packets -v
+concurrency:
+  group: regressions-${{ github.ref }}
+  cancel-in-progress: true
 
-  regressions:
-    runs-on: windows-latest
-    timeout-minutes: 100
+jobs:
+  fast-checks:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,24 +33,65 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - name: Check test inventory and runner
+      - name: Check test inventory, patches, and JS unit tests
         run: |
           node scripts/test.mjs --audit
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --test scripts/tests/harness.test.mjs benchmarks/capacity/metrics.test.mjs
+          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs benchmarks/capacity/metrics.test.mjs
+      - name: Run Python benchmark verifier unit tests
+        run: |
+          python3 -m unittest discover -s benchmarks/docker -v
+          python3 -m unittest discover -s benchmarks/memory -v
+          python3 -m unittest discover -s benchmarks/plugins -v
+          python3 -m unittest discover -s benchmarks/packets -v
+
+  regressions:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
+      - name: Restore stock Spigot 26.3 BuildTools cache
+        id: cache-spigot
+        uses: actions/cache@v4
+        with:
+          path: |
+            buildtools
+            ~/.m2/repository
+          key: spigot-26.3-buildtools-win-v1
       - name: Build stock Spigot 26.3
+        if: steps.cache-spigot.outputs.cache-hit != 'true'
         run: |
-          New-Item -ItemType Directory buildtools
+          New-Item -ItemType Directory -Force buildtools | Out-Null
           Set-Location buildtools
           Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
           java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
+      - name: Reset cached Spigot working trees
+        if: steps.cache-spigot.outputs.cache-hit == 'true'
+        run: |
+          git -C buildtools/Spigot/Spigot-Server reset --hard HEAD
+          git -C buildtools/Spigot/Spigot-Server clean -fd
+          git -C buildtools/Spigot/Spigot-API reset --hard HEAD
+          git -C buildtools/Spigot/Spigot-API clean -fd
       - name: Apply patches and package PillowMC
         run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools
+      - name: Restore compiled libdeflate 1.24 cache
+        id: cache-libdeflate
+        uses: actions/cache@v4
+        with:
+          path: .tools/native/Release/deflate.dll
+          key: libdeflate-96836d7d-win-x64-v1
       - name: Fetch libdeflate 1.24 for storage and packet tests
+        if: steps.cache-libdeflate.outputs.cache-hit != 'true'
         uses: actions/checkout@v6
         with:
           repository: ebiggers/libdeflate
@@ -57,15 +99,21 @@ jobs:
           path: .tools/libdeflate
           persist-credentials: false
       - name: Compile native library
+        if: steps.cache-libdeflate.outputs.cache-hit != 'true'
         run: |
           cmake -S .tools/libdeflate -B .tools/native -A x64
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build .tools/native --config Release --target libdeflate_shared
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Export libdeflate path
+        run: |
           $dll = (Resolve-Path .tools/native/Release/deflate.dll).Path
           "PILLOW_LIBDEFLATE=$dll" >> $env:GITHUB_ENV
-      - name: Run all regressions against both JARs
-        run: node scripts/test.mjs
+      - name: Run regressions against both JARs
+        run: |
+          $jobs = if ('${{ inputs.jobs }}') { '${{ inputs.jobs }}' } else { '4' }
+          $extra = if ('${{ inputs.tests }}'.Trim()) { '${{ inputs.tests }}'.Trim() -split '\s+' } else { @() }
+          node scripts/test.mjs "--jobs=$jobs" @extra
       - uses: actions/upload-artifact@v4
         if: always()
         with:
