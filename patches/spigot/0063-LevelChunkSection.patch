@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6971ac60d..69d796a5b 100644
+index 6971ac60d..50a36cedc 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 @@ -12,14 +12,317 @@ import net.minecraft.world.level.material.FluidState;
@@ -384,7 +384,7 @@ index 6971ac60d..69d796a5b 100644
      }
  
      public void acquire() {
-@@ -60,12 +413,59 @@ public class LevelChunkSection {
+@@ -60,12 +413,88 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
@@ -436,6 +436,7 @@ index 6971ac60d..69d796a5b 100644
 +            }
          } else {
 -            blockstate1 = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++            int prevVer = this.states.pillowModVersion;
 +            if (checkThreading) {
 +                blockstate1 = this.states.getAndSet(sectionX, sectionY, sectionZ, state);
 +            } else {
@@ -445,10 +446,38 @@ index 6971ac60d..69d796a5b 100644
 +            if (blockstate1 == state) {
 +                return blockstate1;
 +            }
++            // PillowMC: preserve palette-level capability caches across single standard-container edits when outcome is guaranteed unchanged
++            int newVer = this.states.pillowModVersion;
++            if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1) {
++                if (this.cachedSignalState != 0 && this.cachedSignalStatesVer == prevVer) {
++                    if (SIGNAL_PREDICATE.test(state)) {
++                        this.cachedSignalState = 2;
++                        this.cachedSignalStatesVer = newVer;
++                    } else if (this.cachedSignalState == 1) {
++                        this.cachedSignalStatesVer = newVer;
++                    }
++                }
++                if (this.cachedDirectSignalState != 0 && this.cachedDirectSignalStatesVer == prevVer) {
++                    if (DIRECT_SIGNAL_PREDICATE.test(state)) {
++                        this.cachedDirectSignalState = 2;
++                        this.cachedDirectSignalStatesVer = newVer;
++                    } else if (this.cachedDirectSignalState == 1) {
++                        this.cachedDirectSignalStatesVer = newVer;
++                    }
++                }
++                if (this.cachedLargeCollisionState != 0 && this.cachedLargeCollisionStatesVer == prevVer) {
++                    if (LARGE_COLLISION_PREDICATE.test(state)) {
++                        this.cachedLargeCollisionState = 2;
++                        this.cachedLargeCollisionStatesVer = newVer;
++                    } else if (this.cachedLargeCollisionState == 1) {
++                        this.cachedLargeCollisionStatesVer = newVer;
++                    }
++                }
++            }
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +503,126 @@ public class LevelChunkSection {
+@@ -103,6 +532,126 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -575,7 +604,7 @@ index 6971ac60d..69d796a5b 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,6 +644,10 @@ public class LevelChunkSection {
+@@ -124,6 +673,10 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
@@ -586,7 +615,7 @@ index 6971ac60d..69d796a5b 100644
          class InnerBlockCounter implements PalettedContainer.CountConsumer<BlockState> {
  
              public int nonEmptyBlockCount;
-@@ -166,6 +690,9 @@ public class LevelChunkSection {
+@@ -166,6 +719,9 @@ public class LevelChunkSection {
      }
  
      public PalettedContainer<BlockState> getStates() {
@@ -596,7 +625,7 @@ index 6971ac60d..69d796a5b 100644
          return this.states;
      }
  
-@@ -174,6 +701,15 @@ public class LevelChunkSection {
+@@ -174,6 +730,15 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
@@ -612,7 +641,7 @@ index 6971ac60d..69d796a5b 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -191,6 +727,9 @@ public class LevelChunkSection {
+@@ -191,6 +756,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -622,7 +651,7 @@ index 6971ac60d..69d796a5b 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -198,10 +737,28 @@ public class LevelChunkSection {
+@@ -198,10 +766,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {
@@ -651,7 +680,7 @@ index 6971ac60d..69d796a5b 100644
          return this.states.maybeHas(predicate);
      }
  
-@@ -217,7 +774,6 @@ public class LevelChunkSection {
+@@ -217,7 +803,6 @@ public class LevelChunkSection {
  
      public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
          PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();

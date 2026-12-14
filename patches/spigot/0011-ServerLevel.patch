@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
-index 1575ea979..85f1d5e91 100644
+index 1575ea979..4641837d2 100644
 --- a/src/main/java/net/minecraft/server/level/ServerLevel.java
 +++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
 @@ -224,6 +224,123 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -137,13 +137,14 @@ index 1575ea979..85f1d5e91 100644
      public boolean noSave;
      private final SleepStatus sleepStatus;
      private int emptyTime;
-@@ -239,8 +360,109 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -239,8 +360,130 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final LevelTicks<Block> blockTicks = new LevelTicks<Block>(this::isPositionTickingWithEntitiesLoaded);
      private final LevelTicks<Fluid> fluidTicks = new LevelTicks<Fluid>(this::isPositionTickingWithEntitiesLoaded);
      private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
 -    private final Set<Mob> navigatingMobs = new ObjectOpenHashSet();
 +    private final Set<Mob> navigatingMobs = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
-+    // PillowMC: 128x128 spatial region buckets for active-path navigations avoid scanning distant mobs in sendBlockUpdated()
++    // PillowMC: 2-tier spatial buckets for active-path navigations (16x16 short chunks + 32x32 medium regions)
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ObjectArrayList<PathNavigation>> shortActivePathByChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
 +    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ObjectArrayList<PathNavigation>> activePathByRegion = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
 +    private final ObjectArrayList<PathNavigation> longActivePathNavigations = new ObjectArrayList<>();
 +    private int activePathNavigationCount;
@@ -154,20 +155,22 @@ index 1575ea979..85f1d5e91 100644
 +        return mob.pillowNavigatingTracked && mob.level() == this;
 +    }
 +
-+    public void pillowAddActiveNavigation(PathNavigation nav, long bucketKey) {
++    public void pillowAddActiveNavigation(PathNavigation nav, byte tier, long bucketKey) {
 +        if (nav.pillowActiveIdx < 0) {
-+            if (bucketKey == Long.MIN_VALUE) {
-+                nav.pillowActiveInLongList = true;
++            if (tier == 3) {
++                nav.pillowActiveTier = 3;
 +                nav.pillowActiveBucketKey = Long.MIN_VALUE;
 +                nav.pillowActiveIdx = this.longActivePathNavigations.size();
 +                this.longActivePathNavigations.add(nav);
 +            } else {
-+                ObjectArrayList<PathNavigation> bucket = this.activePathByRegion.get(bucketKey);
++                it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ObjectArrayList<PathNavigation>> map =
++                        tier == 1 ? this.shortActivePathByChunk : this.activePathByRegion;
++                ObjectArrayList<PathNavigation> bucket = map.get(bucketKey);
 +                if (bucket == null) {
 +                    bucket = new ObjectArrayList<>(8);
-+                    this.activePathByRegion.put(bucketKey, bucket);
++                    map.put(bucketKey, bucket);
 +                }
-+                nav.pillowActiveInLongList = false;
++                nav.pillowActiveTier = tier;
 +                nav.pillowActiveBucketKey = bucketKey;
 +                nav.pillowActiveIdx = bucket.size();
 +                bucket.add(nav);
@@ -179,9 +182,15 @@ index 1575ea979..85f1d5e91 100644
 +    public void pillowRemoveActiveNavigation(PathNavigation nav) {
 +        int idx = nav.pillowActiveIdx;
 +        if (idx >= 0) {
-+            ObjectArrayList<PathNavigation> bucket = nav.pillowActiveInLongList
-+                    ? this.longActivePathNavigations
-+                    : this.activePathByRegion.get(nav.pillowActiveBucketKey);
++            byte tier = nav.pillowActiveTier;
++            ObjectArrayList<PathNavigation> bucket;
++            if (tier == 3) {
++                bucket = this.longActivePathNavigations;
++            } else if (tier == 1) {
++                bucket = this.shortActivePathByChunk.get(nav.pillowActiveBucketKey);
++            } else {
++                bucket = this.activePathByRegion.get(nav.pillowActiveBucketKey);
++            }
 +            if (bucket != null) {
 +                int last = bucket.size() - 1;
 +                if (idx != last) {
@@ -190,27 +199,39 @@ index 1575ea979..85f1d5e91 100644
 +                    moved.pillowActiveIdx = idx;
 +                }
 +                bucket.remove(last);
-+                if (!nav.pillowActiveInLongList && bucket.isEmpty()) {
-+                    this.activePathByRegion.remove(nav.pillowActiveBucketKey);
++                if (tier != 3 && bucket.isEmpty()) {
++                    (tier == 1 ? this.shortActivePathByChunk : this.activePathByRegion).remove(nav.pillowActiveBucketKey);
 +                }
 +            }
 +            nav.pillowActiveIdx = -1;
 +            nav.pillowActiveBucketKey = Long.MIN_VALUE;
-+            nav.pillowActiveInLongList = false;
++            nav.pillowActiveTier = 0;
 +            --this.activePathNavigationCount;
 +        }
 +    }
 +
-+    private @Nullable List<PathNavigation> scanActiveNavBucket(ObjectArrayList<PathNavigation> bucket, BlockPos pos, @Nullable List<PathNavigation> list) {
-+        for (int i = bucket.size() - 1; i >= 0; --i) {
-+            PathNavigation pathnavigation = bucket.get(i);
++    private @Nullable List<PathNavigation> scanActiveNavBucket(ObjectArrayList<PathNavigation> bucket, BlockPos pos, double px, double py, double pz, @Nullable List<PathNavigation> list) {
++        int n = bucket.size();
++        Object[] elems = bucket.elements();
++        boolean snapshotted = false;
++        for (int i = n - 1; i >= 0; --i) {
++            PathNavigation pathnavigation = (PathNavigation) elems[i];
 +            Mob mob = pathnavigation.pillowGetMob();
 +            if (!mob.pillowNavigatingTracked || mob.level() != this) {
 +                this.pillowRemoveActiveNavigation(pathnavigation);
 +                continue;
 +            }
-+            PathNavigation activeNav = (!mob.isPassenger() && mob.pillowUsesStandardGetNavigation()) ? mob.pillowOwnNavigation() : mob.getNavigation();
-+            if (activeNav == pathnavigation && pathnavigation.shouldRecomputePath(pos)) {
++            PathNavigation activeNav;
++            if (!mob.isPassenger() && mob.pillowUsesStandardGetNavigation()) {
++                activeNav = mob.pillowOwnNavigation();
++            } else {
++                if (!snapshotted) {
++                    elems = java.util.Arrays.copyOf(elems, i + 1);
++                    snapshotted = true;
++                }
++                activeNav = mob.getNavigation();
++            }
++            if (activeNav == pathnavigation && pathnavigation.shouldRecomputePathAt(px, py, pz)) {
 +                if (list == null) {
 +                    list = new ObjectArrayList<>(4);
 +                }
@@ -248,7 +269,7 @@ index 1575ea979..85f1d5e91 100644
      protected final Raids raids;
      private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet();
      private final List<BlockEventData> blockEventsToReschedule = new ArrayList(64);
-@@ -618,9 +840,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -618,9 +861,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          profilerfiller.push("iceandsnow");
  
@@ -281,7 +302,7 @@ index 1575ea979..85f1d5e91 100644
              }
          }
  
-@@ -634,24 +878,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -634,24 +899,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  if (levelchunksection.isRandomlyTicking()) {
                      int j1 = chunk.getSectionYFromSectionIndex(i1);
                      int k1 = SectionPos.sectionToBlockCoord(j1);
@@ -330,7 +351,7 @@ index 1575ea979..85f1d5e91 100644
                      }
                  }
              }
-@@ -701,7 +954,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -701,7 +975,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @VisibleForTesting
      public void tickPrecipitation(BlockPos pos) {
@@ -349,7 +370,7 @@ index 1575ea979..85f1d5e91 100644
          BlockPos blockpos2 = blockpos1.below();
          Biome biome = (Biome) this.getBiome(blockpos1).value();
  
-@@ -1298,6 +1561,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1298,6 +1582,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
          // Spigot End
          levelChunk.clearAllBlockEntities();
@@ -357,7 +378,7 @@ index 1575ea979..85f1d5e91 100644
          levelChunk.unregisterTickContainerFromLevel(this);
          this.debugSynchronizers.dropChunk(levelChunk.getPos());
      }
-@@ -1439,41 +1703,68 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1439,41 +1724,83 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          this.getChunkSource().blockChanged(pos);
          this.pathTypesByPosCache.invalidate(pos);
@@ -390,6 +411,23 @@ index 1575ea979..85f1d5e91 100644
 -                    sendBlockUpdated(pos, old, current, updateFlags);
 -                    return;
 +            List<PathNavigation> list = null;
++            double px = (double) pos.getX() + 0.5D;
++            double py = (double) pos.getY() + 0.5D;
++            double pz = (double) pos.getZ() + 0.5D;
++            if (!this.shortActivePathByChunk.isEmpty()) {
++                int cx = pos.getX() >> 4;
++                int cz = pos.getZ() >> 4;
++                for (int dx = -1; dx <= 1; ++dx) {
++                    for (int dz = -1; dz <= 1; ++dz) {
++                        ObjectArrayList<PathNavigation> bucket = this.shortActivePathByChunk.get(ChunkPos.pack(cx + dx, cz + dz));
++                        if (bucket != null) {
++                            list = this.scanActiveNavBucket(bucket, pos, px, py, pz, list);
++                        }
++                    }
+                 }
+-                // CraftBukkit end
+-                PathNavigation pathnavigation = mob.getNavigation();
++            }
 +            if (!this.activePathByRegion.isEmpty()) {
 +                int rx = pos.getX() >> 5;
 +                int rz = pos.getZ() >> 5;
@@ -397,15 +435,13 @@ index 1575ea979..85f1d5e91 100644
 +                    for (int dz = -1; dz <= 1; ++dz) {
 +                        ObjectArrayList<PathNavigation> bucket = this.activePathByRegion.get(ChunkPos.pack(rx + dx, rz + dz));
 +                        if (bucket != null) {
-+                            list = this.scanActiveNavBucket(bucket, pos, list);
++                            list = this.scanActiveNavBucket(bucket, pos, px, py, pz, list);
 +                        }
 +                    }
-                 }
--                // CraftBukkit end
--                PathNavigation pathnavigation = mob.getNavigation();
++                }
 +            }
 +            if (!this.longActivePathNavigations.isEmpty()) {
-+                list = this.scanActiveNavBucket(this.longActivePathNavigations, pos, list);
++                list = this.scanActiveNavBucket(this.longActivePathNavigations, pos, px, py, pz, list);
 +            }
 +            if (!this.customNavigatingMobs.isEmpty()) {
 +                // CraftBukkit start - fix SPIGOT-6362
@@ -452,7 +488,7 @@ index 1575ea979..85f1d5e91 100644
              }
  
          }
-@@ -1675,14 +1966,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1675,14 +2002,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      public <T extends ParticleOptions> int sendParticlesSource(ServerPlayer sender, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double xSpeed, double ySpeed, double zSpeed, ClientboundLevelParticlesPacket.RandomizationType randomizationType) {
          // CraftBukkit end
@@ -484,7 +520,7 @@ index 1575ea979..85f1d5e91 100644
                  ++j;
              }
          }
-@@ -1691,9 +1996,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1691,9 +2032,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      public <T extends ParticleOptions> boolean sendParticles(ServerPlayer player, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double speed) {
@@ -508,7 +544,7 @@ index 1575ea979..85f1d5e91 100644
      }
  
      private boolean sendParticles(ServerPlayer player, boolean overrideLimiter, double x, double y, double z, Packet<?> packet) {
-@@ -1701,8 +2017,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1701,8 +2053,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              return false;
          } else {
              BlockPos blockpos = player.blockPosition();
@@ -522,7 +558,7 @@ index 1575ea979..85f1d5e91 100644
                  player.connection.send(packet);
                  return true;
              } else {
-@@ -1773,9 +2093,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1773,9 +2129,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @Override
      public WorldBorder getWorldBorder() {
@@ -537,7 +573,7 @@ index 1575ea979..85f1d5e91 100644
          return worldborder;
      }
  
-@@ -2255,6 +2580,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2255,6 +2616,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              ServerLevel.this.getChunkSource().addEntity(entity);
              if (entity instanceof ServerPlayer serverplayer) {
                  ServerLevel.this.players.add(serverplayer);
@@ -545,7 +581,7 @@ index 1575ea979..85f1d5e91 100644
                  if (serverplayer.isReceivingWaypoints()) {
                      ServerLevel.this.getWaypointManager().addPlayer(serverplayer);
                  }
-@@ -2276,6 +2602,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2276,6 +2638,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  }
  
                  ServerLevel.this.navigatingMobs.add(mob);
@@ -554,7 +590,7 @@ index 1575ea979..85f1d5e91 100644
              }
  
              if (entity instanceof EnderDragon enderdragon) {
-@@ -2323,6 +2651,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2323,6 +2687,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              ServerLevel.this.getChunkSource().removeEntity(entity);
              if (entity instanceof ServerPlayer serverplayer) {
                  ServerLevel.this.players.remove(serverplayer);
@@ -562,7 +598,7 @@ index 1575ea979..85f1d5e91 100644
                  ServerLevel.this.getWaypointManager().removePlayer(serverplayer);
                  ServerLevel.this.updateSleepingPlayerList();
              }
-@@ -2335,6 +2664,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2335,6 +2700,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  }
  
                  ServerLevel.this.navigatingMobs.remove(mob);

@@ -1,0 +1,93 @@
+diff --git a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 79c215b..554fe40 100644
+--- a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -103,13 +103,38 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     }
+ 
++    private static void executeNeighborWithSection(Level level, BlockPos pos, Block sourceBlock, @Nullable Orientation orientation) {
++        long ver = level.pillowBlockChangeCount;
++        if (level.getClass() == net.minecraft.server.level.ServerLevel.class
++                && !level.captureTreeGeneration && !level.captureBlockStates
++                && !level.isDebug()
++                && level.isInValidBounds(pos)
++                && Thread.currentThread() == level.thread) {
++            net.minecraft.server.level.ServerLevel sl = (net.minecraft.server.level.ServerLevel) level;
++            net.minecraft.world.level.chunk.LevelChunk chunk = sl.getChunkSource().getFullChunkFast(pos.getX() >> 4, pos.getZ() >> 4);
++            if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class) {
++                int by = pos.getY();
++                net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                if (section.getFlatIdsOrNull() == null) {
++                    net.minecraft.world.level.chunk.PalettedContainer<BlockState> states = section.getStates();
++                    int statesVer = states.pillowModVersion;
++                    BlockState blockstate = section.hasOnlyAir()
++                            ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                            : section.getBlockState(pos.getX() & 15, by & 15, pos.getZ() & 15);
++                    NeighborUpdater.executeUpdate(level, blockstate, ver, states, statesVer, pos, sourceBlock, orientation, false);
++                    return;
++                }
++            }
++        }
++        BlockState blockstate = level.getBlockState(pos);
++        NeighborUpdater.executeUpdate(level, blockstate, ver, pos, sourceBlock, orientation, false);
++    }
++
+     private static record SimpleNeighborUpdate(BlockPos pos, Block block, @Nullable Orientation orientation) implements CollectingNeighborUpdater.NeighborUpdates {
+ 
+         @Override
+         public boolean runNext(Level level) {
+-            BlockState blockstate = level.getBlockState(this.pos);
+-
+-            NeighborUpdater.executeUpdate(level, blockstate, this.pos, this.block, this.orientation, false);
++            executeNeighborWithSection(level, this.pos, this.block, this.orientation);
+             return false;
+         }
+ 
+@@ -156,7 +181,32 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         public boolean runNext(Level level) {
+             Direction direction = NeighborUpdater.UPDATE_ORDER[this.idx++];
+             BlockPos blockpos = this.sourcePos.relative(direction);
+-            BlockState blockstate = level.getBlockState(blockpos);
++            long ver = level.pillowBlockChangeCount;
++            net.minecraft.world.level.chunk.PalettedContainer<BlockState> states = null;
++            int statesVer = 0;
++            BlockState blockstate = null;
++            if (level.getClass() == net.minecraft.server.level.ServerLevel.class
++                    && !level.captureTreeGeneration && !level.captureBlockStates
++                    && !level.isDebug()
++                    && level.isInValidBounds(blockpos)
++                    && Thread.currentThread() == level.thread) {
++                net.minecraft.server.level.ServerLevel sl = (net.minecraft.server.level.ServerLevel) level;
++                net.minecraft.world.level.chunk.LevelChunk chunk = sl.getChunkSource().getFullChunkFast(blockpos.getX() >> 4, blockpos.getZ() >> 4);
++                if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class) {
++                    int by = blockpos.getY();
++                    net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                    if (section.getFlatIdsOrNull() == null) {
++                        states = section.getStates();
++                        statesVer = states.pillowModVersion;
++                        blockstate = section.hasOnlyAir()
++                                ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                                : section.getBlockState(blockpos.getX() & 15, by & 15, blockpos.getZ() & 15);
++                    }
++                }
++            }
++            if (blockstate == null) {
++                blockstate = level.getBlockState(blockpos);
++            }
+             Orientation orientation = null;
+ 
+             if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
+@@ -167,7 +217,11 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+                 orientation = this.orientation.withFront(direction);
+             }
+ 
+-            NeighborUpdater.executeUpdate(level, blockstate, blockpos, this.sourceBlock, orientation, false);
++            if (states != null) {
++                NeighborUpdater.executeUpdate(level, blockstate, ver, states, statesVer, blockpos, this.sourceBlock, orientation, false);
++            } else {
++                NeighborUpdater.executeUpdate(level, blockstate, ver, blockpos, this.sourceBlock, orientation, false);
++            }
+             if (this.idx < NeighborUpdater.UPDATE_ORDER.length && NeighborUpdater.UPDATE_ORDER[this.idx] == this.skipDirection) {
+                 ++this.idx;
+             }

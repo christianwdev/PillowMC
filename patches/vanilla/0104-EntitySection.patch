@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/EntitySection.java b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
-index b28825e..6fafeab 100644
+index b28825e..33427f3 100644
 --- a/src/main/java/net/minecraft/world/level/entity/EntitySection.java
 +++ b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
-@@ -15,22 +15,263 @@ public class EntitySection<T extends EntityAccess> {
+@@ -15,22 +15,342 @@ public class EntitySection<T extends EntityAccess> {
      private static final Logger LOGGER = LogUtils.getLogger();
      private final ClassInstanceMultiMap<T> storage;
      private Visibility chunkStatus;
@@ -10,8 +10,10 @@ index b28825e..6fafeab 100644
 +    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> hardCollidables;
 +    // PillowMC: per-section list of Container entities (MinecartChest/MinecartHopper/ChestBoat) for O(1) hopper skip
 +    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> containerEntities;
-+    // PillowMC: per-section list of potentially pushable entities (skips items/XP/holograms/ArmorStands/displays in pushEntities)
-+    private java.util.@org.jspecify.annotations.Nullable ArrayList<net.minecraft.world.entity.Entity> pushables;
++    // PillowMC: per-section copy-on-write array of potentially pushable entities (skips items/XP/holograms/ArmorStands/displays; immutable during active scans)
++    private net.minecraft.world.entity.Entity @org.jspecify.annotations.Nullable [] pushables;
++    private int pushablesSize;
++    private int pushablesScanDepth;
 +    // PillowMC: tick stamp when all entities in this section are already activated (skips redundant overlapping player scans)
 +    private int pillowAllActivatedTick = Integer.MIN_VALUE;
 +    private @org.jspecify.annotations.Nullable EntitySectionStorage<T> owner;
@@ -50,11 +52,78 @@ index b28825e..6fafeab 100644
 +    }
 +
 +    public boolean hasOtherPushable(net.minecraft.world.entity.Entity pusher) {
-+        java.util.ArrayList<net.minecraft.world.entity.Entity> list = this.pushables;
-+        if (list == null || list.isEmpty()) {
++        int sz = this.pushablesSize;
++        if (sz == 0) {
 +            return false;
 +        }
-+        return list.size() > 1 || list.get(0) != pusher;
++        return sz > 1 || this.pushables[0] != pusher;
++    }
++
++    private void addPushable(net.minecraft.world.entity.Entity e) {
++        net.minecraft.world.entity.Entity[] arr = this.pushables;
++        int sz = this.pushablesSize;
++        if (arr == null) {
++            arr = new net.minecraft.world.entity.Entity[4];
++            arr[0] = e;
++            this.pushables = arr;
++            this.pushablesSize = 1;
++            return;
++        }
++        if (this.pushablesScanDepth > 0) {
++            int newCap = sz == arr.length ? Math.max(4, arr.length << 1) : arr.length;
++            net.minecraft.world.entity.Entity[] copy = java.util.Arrays.copyOf(arr, newCap);
++            copy[sz] = e;
++            this.pushables = copy;
++            this.pushablesSize = sz + 1;
++            return;
++        }
++        if (sz == arr.length) {
++            arr = java.util.Arrays.copyOf(arr, Math.max(4, arr.length << 1));
++            this.pushables = arr;
++        }
++        arr[sz] = e;
++        this.pushablesSize = sz + 1;
++    }
++
++    private void removePushable(net.minecraft.world.entity.Entity e) {
++        net.minecraft.world.entity.Entity[] arr = this.pushables;
++        int sz = this.pushablesSize;
++        if (arr == null || sz == 0) {
++            return;
++        }
++        int idx = -1;
++        for (int i = 0; i < sz; ++i) {
++            if (arr[i] == e || arr[i].equals(e)) {
++                idx = i;
++                break;
++            }
++        }
++        if (idx < 0) {
++            return;
++        }
++        int newSize = sz - 1;
++        if (newSize == 0) {
++            this.pushables = null;
++            this.pushablesSize = 0;
++            return;
++        }
++        if (this.pushablesScanDepth > 0) {
++            net.minecraft.world.entity.Entity[] copy = new net.minecraft.world.entity.Entity[Math.max(4, newSize)];
++            if (idx > 0) {
++                System.arraycopy(arr, 0, copy, 0, idx);
++            }
++            if (idx < newSize) {
++                System.arraycopy(arr, idx + 1, copy, idx, newSize - idx);
++            }
++            this.pushables = copy;
++            this.pushablesSize = newSize;
++            return;
++        }
++        if (idx < newSize) {
++            System.arraycopy(arr, idx + 1, arr, idx, newSize - idx);
++        }
++        arr[newSize] = null;
++        this.pushablesSize = newSize;
 +    }
 +
      public void add(T entity) {
@@ -84,10 +153,7 @@ index b28825e..6fafeab 100644
 +                }
 +            }
 +            if (pushable != null) {
-+                if (this.pushables == null) {
-+                    this.pushables = new java.util.ArrayList<>(4);
-+                }
-+                this.pushables.add(pushable);
++                this.addPushable(pushable);
 +            }
 +        }
      }
@@ -116,11 +182,9 @@ index b28825e..6fafeab 100644
 +                    }
 +                }
 +            }
-+            if (this.pushables != null && entity instanceof net.minecraft.world.entity.Entity e
++            if (this.pushablesSize > 0 && entity instanceof net.minecraft.world.entity.Entity e
 +                    && (e.pillowPushableFlags & net.minecraft.world.entity.Entity.PILLOW_MAY_BE_PUSHABLE) != 0) {
-+                if (this.pushables.remove(e) && this.pushables.isEmpty()) {
-+                    this.pushables = null;
-+                }
++                this.removePushable(e);
 +            }
 +        }
 +        return removed;
@@ -136,52 +200,59 @@ index b28825e..6fafeab 100644
 +        }
 +    }
 +
-+    // PillowMC: monomorphic pushable-entity collection (scans only pushables list; skips items/XP/holograms/ArmorStands & ClassValue lookups)
++    // PillowMC: monomorphic pushable-entity collection (copy-on-write array during active scan; zero allocation on normal ticks)
 +    public java.util.ArrayList<net.minecraft.world.entity.Entity> collectPushableEntities(
 +            net.minecraft.world.entity.Entity pusher, boolean pusherVerified,
 +            boolean chunkEntityTicking, long sectionChunkKey,
 +            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
 +            java.util.@org.jspecify.annotations.Nullable ArrayList<net.minecraft.world.entity.Entity> out) {
-+        java.util.ArrayList<net.minecraft.world.entity.Entity> list = this.pushables;
-+        if (list == null) {
++        net.minecraft.world.entity.Entity[] elems = this.pushables;
++        int n = this.pushablesSize;
++        if (elems == null || n == 0 || (n == 1 && elems[0] == pusher)) {
 +            return out;
 +        }
-+        int n = list.size();
-+        if (n == 0 || (n == 1 && list.get(0) == pusher)) {
-+            return out;
-+        }
-+        for (int i = 0; i < n; ++i) {
-+            net.minecraft.world.entity.Entity entity = list.get(i);
-+            if (entity == pusher || !entity.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
-+                continue;
-+            }
-+            if (entity.isSpectator()) {
-+                continue;
-+            }
-+            if (chunkEntityTicking && (entity.pillowPushableFlags & net.minecraft.world.entity.Entity.PILLOW_STANDARD_LIVING_PUSHABLE) != 0) {
-+                net.minecraft.world.entity.LivingEntity le = (net.minecraft.world.entity.LivingEntity) entity;
-+                if (le.chunkPosition().pack() == sectionChunkKey && le.collidableExemptions.isEmpty()) {
-+                    if (!le.collides || !le.isAlive() || le.onClimbable()) {
++        ++this.pushablesScanDepth;
++        try {
++            for (int i = 0; i < n; ++i) {
++                net.minecraft.world.entity.Entity entity = elems[i];
++                if (entity == pusher) {
++                    continue;
++                }
++                AABB box = entity.getBoundingBox();
++                if (!(box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY)) {
++                    continue;
++                }
++                byte flags = entity.pillowPushableFlags;
++                if ((flags & net.minecraft.world.entity.Entity.PILLOW_NEVER_SPECTATOR) == 0 && entity.isSpectator()) {
++                    continue;
++                }
++                if (chunkEntityTicking && (flags & net.minecraft.world.entity.Entity.PILLOW_STANDARD_LIVING_PUSHABLE) != 0) {
++                    net.minecraft.world.entity.LivingEntity le = (net.minecraft.world.entity.LivingEntity) entity;
++                    if (le.chunkPosition().pack() == sectionChunkKey && le.collidableExemptions.isEmpty()) {
++                        if (!le.collides || !le.isAlive() || le.onClimbable()) {
++                            continue;
++                        }
++                    } else if (!entity.canCollideWithBukkit(pusher)) {
 +                        continue;
 +                    }
 +                } else if (!entity.canCollideWithBukkit(pusher)) {
 +                    continue;
 +                }
-+            } else if (!entity.canCollideWithBukkit(pusher)) {
-+                continue;
++                if (!pusherVerified && !pusher.canCollideWithBukkit(entity)) {
++                    continue;
++                }
++                if (out == null) {
++                    out = new java.util.ArrayList<>(4);
++                }
++                out.add(entity);
 +            }
-+            if (!pusherVerified && !pusher.canCollideWithBukkit(entity)) {
-+                continue;
-+            }
-+            if (out == null) {
-+                out = new java.util.ArrayList<>(4);
-+            }
-+            out.add(entity);
++        } finally {
++            --this.pushablesScanDepth;
 +        }
 +        return out;
 +    }
 +
-+    // PillowMC: monomorphic entity-predicate collection (eliminates Consumer lambda & bridge dispatch in Level.collectEntities)
++    // PillowMC: monomorphic entity-predicate collection (eliminates Consumer lambda & megamorphic isSpectator in Level.collectEntities)
 +    public void collectMatchingEntities(
 +            @org.jspecify.annotations.Nullable T except,
 +            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
@@ -191,17 +262,25 @@ index b28825e..6fafeab 100644
 +        if (selector == net.minecraft.world.entity.EntitySelector.NO_SPECTATORS) {
 +            for (int i = 0, n = list.size(); i < n; ++i) {
 +                T t0 = list.get(i);
-+                if (t0 != except && t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)
-+                        && (!(t0 instanceof net.minecraft.world.entity.Entity e) || !e.isSpectator())) {
-+                    out.add(t0);
++                if (t0 != except) {
++                    AABB box = t0.getBoundingBox();
++                    if (box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY
++                            && (!(t0 instanceof net.minecraft.world.entity.Entity e)
++                                || (e.pillowPushableFlags & net.minecraft.world.entity.Entity.PILLOW_NEVER_SPECTATOR) != 0
++                                || !e.isSpectator())) {
++                        out.add(t0);
++                    }
 +                }
 +            }
 +            return;
 +        }
 +        for (int i = 0, n = list.size(); i < n; ++i) {
 +            T t0 = list.get(i);
-+            if (t0 != except && t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ) && selector.test(t0)) {
-+                out.add(t0);
++            if (t0 != except) {
++                AABB box = t0.getBoundingBox();
++                if (box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY && selector.test(t0)) {
++                    out.add(t0);
++                }
 +            }
 +        }
 +    }
@@ -269,7 +348,7 @@ index b28825e..6fafeab 100644
              if (t0.getBoundingBox().intersects(bb) && entities.accept(t0).shouldAbort()) {
                  return Continuation.ABORT;
              }
-@@ -40,12 +281,13 @@ public class EntitySection<T extends EntityAccess> {
+@@ -40,12 +360,13 @@ public class EntitySection<T extends EntityAccess> {
      }
  
      public <U extends T> Continuation getEntities(EntityTypeTest<T, U> type, AABB bb, AbortableIterationConsumer<? super U> consumer) {

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
-index d25ba80cc..1494e03d1 100644
+index d25ba80cc..cb018b8c8 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
 +++ b/src/main/java/net/minecraft/world/entity/Entity.java
 @@ -359,6 +359,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
@@ -335,7 +335,7 @@ index d25ba80cc..1494e03d1 100644
          }
      }
  
-@@ -1601,122 +1685,376 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1601,122 +1685,394 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
      // CraftBukkit end
  
@@ -423,9 +423,17 @@ index d25ba80cc..1494e03d1 100644
 -                        }
 +    public static final byte PILLOW_MAY_BE_PUSHABLE = 1;
 +    public static final byte PILLOW_STANDARD_LIVING_PUSHABLE = 2;
++    public static final byte PILLOW_NEVER_SPECTATOR = 4;
 +    private static final ClassValue<Byte> PILLOW_PUSHABLE_FLAGS = new ClassValue<>() {
 +        @Override
 +        protected Byte computeValue(Class<?> type) {
++            byte baseFlags = 0;
++            try {
++                if (type.getMethod("isSpectator").getDeclaringClass() == Entity.class) {
++                    baseFlags |= PILLOW_NEVER_SPECTATOR;
++                }
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++            }
 +            boolean mayBePushable = false;
 +            try {
 +                boolean sawArmorStand = false;
@@ -452,21 +460,31 @@ index d25ba80cc..1494e03d1 100644
 -
 -                if (i <= 0) {
 -                    this.checkInsideBlocks(entity_movement.to(), entity_movement.to(), effectCollector, longset, 1);
-+                if (sawArmorStand) {
-+                    return (byte) 0;
++                if (sawArmorStand || !mayBePushable) {
++                    return baseFlags;
 +                }
-+                if (!mayBePushable) {
-+                    return (byte) 0;
-+                }
-+                byte flags = PILLOW_MAY_BE_PUSHABLE;
++                byte flags = (byte) (baseFlags | PILLOW_MAY_BE_PUSHABLE);
 +                if (LivingEntity.class.isAssignableFrom(type)
++                        && !net.minecraft.server.level.ServerPlayer.class.isAssignableFrom(type)
++                        && (baseFlags & PILLOW_NEVER_SPECTATOR) != 0
 +                        && !LivingEntity.pillowOverridesCanCollideWithBukkit(type)
 +                        && LivingEntity.pillowHasStandardIsPushable(type)) {
-+                    flags |= PILLOW_STANDARD_LIVING_PUSHABLE;
++                    try {
++                        if (type.getMethod("chunkPosition").getDeclaringClass() == Entity.class
++                                && type.getMethod("blockPosition").getDeclaringClass() == Entity.class
++                                && type.getMethod("isAlive").getDeclaringClass() == LivingEntity.class
++                                && type.getMethod("getHealth").getDeclaringClass() == LivingEntity.class
++                                && type.getMethod("isRemoved").getDeclaringClass() == Entity.class
++                                && type.getMethod("onClimbable").getDeclaringClass() == LivingEntity.class
++                                && type.getMethod("getInBlockState").getDeclaringClass() == Entity.class) {
++                            flags |= PILLOW_STANDARD_LIVING_PUSHABLE;
++                        }
++                    } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++                    }
                  }
 +                return flags;
 +            } catch (LinkageError | SecurityException ignored) {
-+                return PILLOW_MAY_BE_PUSHABLE;
++                return (byte) (baseFlags | PILLOW_MAY_BE_PUSHABLE);
              }
 -
 -            longset.clear();
@@ -618,13 +636,13 @@ index d25ba80cc..1494e03d1 100644
 +                    } catch (Throwable throwable) {
 +                        CrashReport crashreport = CrashReport.forThrowable(throwable, "Colliding entity with block");
 +                        CrashReportCategory crashreportcategory = crashreport.addCategory("Block being collided with");
++
++                        CrashReportCategory.populateBlockDetails(crashreportcategory, self.level(), blockpos, blockstate);
++                        CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
  
 -                if (blockstate.isAir()) {
 -                    if (flag2) {
 -                        this.debugBlockIntersection((ServerLevel) this.level(), blockpos.immutable(), false, false);
-+                        CrashReportCategory.populateBlockDetails(crashreportcategory, self.level(), blockpos, blockstate);
-+                        CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
-+
 +                        self.fillCrashReportCategory(crashreportcategory1);
 +                        throw new ReportedException(crashreport);
                      }
@@ -689,7 +707,10 @@ index d25ba80cc..1494e03d1 100644
 +            this.inUse = false;
 +        }
 +    }
-+
+ 
+-                        return true;
+-                    } else {
+-                        return true;
 +    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
 +        if (this.isAffectedByBlocks()) {
 +            LongSet longset = this.visitedBlocks;
@@ -701,10 +722,7 @@ index d25ba80cc..1494e03d1 100644
 +                double curX = fromPos.x, curY = fromPos.y, curZ = fromPos.z;
 +                double dx = toPos.x - curX, dy = toPos.y - curY, dz = toPos.z - curZ;
 +                int i = 16;
- 
--                        return true;
--                    } else {
--                        return true;
++
 +                if (entity_movement.axisDependentOriginalMovement != null && (dx * dx + dy * dy + dz * dz) > 0.0D) {
 +                    List<Direction.Axis> axes = Direction.axisStepOrder(entity_movement.axisDependentOriginalMovement);
 +                    for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
@@ -801,7 +819,7 @@ index d25ba80cc..1494e03d1 100644
      }
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
-@@ -1945,9 +2283,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1945,9 +2301,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      private boolean isInRain() {
@@ -820,7 +838,7 @@ index d25ba80cc..1494e03d1 100644
      }
  
      public boolean isInWaterOrRain() {
-@@ -2202,7 +2548,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2202,7 +2566,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      public final Vec3 oldPosition() {
@@ -831,7 +849,7 @@ index d25ba80cc..1494e03d1 100644
      }
  
      public float distanceTo(Entity entity) {
-@@ -2795,14 +3143,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2795,14 +3161,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          if (this.noPhysics) {
              return false;
          } else {
@@ -945,7 +963,7 @@ index d25ba80cc..1494e03d1 100644
          }
      }
  
-@@ -3139,6 +3578,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3139,6 +3596,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  this.passengers = ImmutableList.copyOf(list);
              }
  
@@ -955,7 +973,7 @@ index d25ba80cc..1494e03d1 100644
          }
      }
  
-@@ -3465,7 +3907,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3465,7 +3925,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      public void updateDynamicGameEventListener(BiConsumer<DynamicGameEventListener<?>, ServerLevel> action) {}
  
      public @Nullable PlayerTeam getTeam() {
@@ -965,7 +983,7 @@ index d25ba80cc..1494e03d1 100644
      }
  
      public final boolean isAlliedTo(@Nullable Entity other) {
-@@ -3513,7 +3956,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3513,7 +3974,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
  
      public void setAirSupply(int supply) {
          // CraftBukkit start
@@ -980,13 +998,13 @@ index d25ba80cc..1494e03d1 100644
          // Suppress during worldgen
          if (this.valid) {
              event.getEntity().getServer().getPluginManager().callEvent(event);
-@@ -4727,8 +5176,20 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4727,8 +5194,20 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
              if (i != this.blockPosition.getX() || j != this.blockPosition.getY() || k != this.blockPosition.getZ()) {
                  this.blockPosition = new BlockPos(i, j, k);
                  this.inBlockState = null;
 +                if (this instanceof Mob mob && mob.pillowNavigatingTracked) {
 +                    net.minecraft.world.entity.ai.navigation.PathNavigation registered = mob.pillowRegisteredNav;
-+                    if (registered != null && registered.pillowActiveIdx >= 0 && !registered.pillowActiveInLongList) {
++                    if (registered != null && registered.pillowActiveIdx >= 0 && registered.pillowActiveTier != 3) {
 +                        registered.pillowCheckBucketDistance();
 +                    }
 +                }
@@ -1001,7 +1019,7 @@ index d25ba80cc..1494e03d1 100644
                  }
              }
  
-@@ -5058,14 +5519,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -5058,14 +5537,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          return passengerBox;
      }
  
