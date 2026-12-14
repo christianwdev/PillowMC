@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java
-index f683a7f..d362edf 100644
+index f683a7f..9c454d2 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java
-@@ -3,79 +3,120 @@ package net.minecraft.world.entity.ai.attributes;
+@@ -3,79 +3,156 @@ package net.minecraft.world.entity.ai.attributes;
  import com.google.common.collect.Multimap;
  import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
  import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
@@ -31,6 +31,11 @@ index f683a7f..d362edf 100644
 +    private @Nullable Set<AttributeInstance> attributesToUpdate;
      private final AttributeSupplier supplier;
 +    private final Consumer<AttributeInstance> onDirtyCallback = this::onAttributeModified;
++    // PillowMC: direct caches for waypoint transmit/receive range queried O(players^2) per tick in ServerWaypointManager
++    private @Nullable AttributeInstance pillowWaypointTransmit;
++    private @Nullable AttributeInstance pillowWaypointReceive;
++    private double pillowDefaultWaypointTransmit = Double.NaN;
++    private double pillowDefaultWaypointReceive = Double.NaN;
  
      public AttributeMap(AttributeSupplier supplier) {
          this.supplier = supplier;
@@ -102,6 +107,11 @@ index f683a7f..d362edf 100644
 +                this.attributes = new Object2ObjectOpenHashMap<>(4);
 +            }
 +            this.attributes.put(attribute, created);
++            if (attribute == Attributes.WAYPOINT_TRANSMIT_RANGE || Attributes.WAYPOINT_TRANSMIT_RANGE.equals(attribute)) {
++                this.pillowWaypointTransmit = created;
++            } else if (attribute == Attributes.WAYPOINT_RECEIVE_RANGE || Attributes.WAYPOINT_RECEIVE_RANGE.equals(attribute)) {
++                this.pillowWaypointReceive = created;
++            }
 +        }
 +        return created;
      }
@@ -120,6 +130,32 @@ index f683a7f..d362edf 100644
  
      public double getValue(Holder<Attribute> attribute) {
 -        AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(attribute);
++        if (attribute == Attributes.WAYPOINT_TRANSMIT_RANGE) {
++            AttributeInstance inst = this.pillowWaypointTransmit;
++            if (inst != null) {
++                return inst.getValue();
++            }
++            double def = this.pillowDefaultWaypointTransmit;
++            if (!Double.isNaN(def)) {
++                return def;
++            }
++            double val = this.supplier.getValue(attribute);
++            this.pillowDefaultWaypointTransmit = val;
++            return val;
++        }
++        if (attribute == Attributes.WAYPOINT_RECEIVE_RANGE) {
++            AttributeInstance inst = this.pillowWaypointReceive;
++            if (inst != null) {
++                return inst.getValue();
++            }
++            double def = this.pillowDefaultWaypointReceive;
++            if (!Double.isNaN(def)) {
++                return def;
++            }
++            double val = this.supplier.getValue(attribute);
++            this.pillowDefaultWaypointReceive = val;
++            return val;
++        }
 +        AttributeInstance attributeinstance = this.attributes == null ? null : this.attributes.get(attribute);
  
          return attributeinstance != null ? attributeinstance.getValue() : this.supplier.getValue(attribute);
@@ -138,7 +174,7 @@ index f683a7f..d362edf 100644
  
          return attributeinstance != null ? attributeinstance.getModifier(id).amount() : this.supplier.getModifierValue(attribute, id);
      }
-@@ -93,6 +134,9 @@ public class AttributeMap {
+@@ -93,6 +170,9 @@ public class AttributeMap {
      }
  
      public void removeAttributeModifiers(Multimap<Holder<Attribute>, AttributeModifier> modifiers) {
@@ -148,7 +184,7 @@ index f683a7f..d362edf 100644
          modifiers.asMap().forEach((holder, collection) -> {
              AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(holder);
  
-@@ -106,6 +150,9 @@ public class AttributeMap {
+@@ -106,6 +186,9 @@ public class AttributeMap {
      }
  
      public void assignAllValues(AttributeMap other) {
@@ -158,7 +194,7 @@ index f683a7f..d362edf 100644
          other.attributes.values().forEach((attributeinstance) -> {
              AttributeInstance attributeinstance1 = this.getInstance(attributeinstance.getAttribute());
  
-@@ -117,6 +164,9 @@ public class AttributeMap {
+@@ -117,6 +200,9 @@ public class AttributeMap {
      }
  
      public void assignBaseValues(AttributeMap other) {
@@ -168,7 +204,7 @@ index f683a7f..d362edf 100644
          other.attributes.values().forEach((attributeinstance) -> {
              AttributeInstance attributeinstance1 = this.getInstance(attributeinstance.getAttribute());
  
-@@ -128,6 +178,9 @@ public class AttributeMap {
+@@ -128,6 +214,9 @@ public class AttributeMap {
      }
  
      public void assignPermanentModifiers(AttributeMap other) {
@@ -178,7 +214,7 @@ index f683a7f..d362edf 100644
          other.attributes.values().forEach((attributeinstance) -> {
              AttributeInstance attributeinstance1 = this.getInstance(attributeinstance.getAttribute());
  
-@@ -142,7 +195,7 @@ public class AttributeMap {
+@@ -142,7 +231,7 @@ public class AttributeMap {
          if (!this.supplier.hasAttribute(attribute)) {
              return false;
          } else {
@@ -187,7 +223,7 @@ index f683a7f..d362edf 100644
  
              if (attributeinstance != null) {
                  attributeinstance.setBaseValue(this.supplier.getBaseValue(attribute));
-@@ -153,6 +206,9 @@ public class AttributeMap {
+@@ -153,6 +242,9 @@ public class AttributeMap {
      }
  
      public List<AttributeInstance.Packed> pack() {

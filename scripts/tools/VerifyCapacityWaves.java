@@ -546,6 +546,56 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 .append(',').append(c00Same).append(',').append(hasUnknown1).append(',').append(hasUnknownAfterPurge)
                 .append(',').append(hasUnknownAfterNow).append(',').append(hasUnknownRenewed).append('\n');
 
+        // 12. Wave K: AttributeMap waypoint range cache (default/modified/reset), BlockCollisions Shapes.empty() (short grass) + pushable climbable parity
+        net.minecraft.world.entity.ai.attributes.AttributeSupplier wpSupplier =
+                net.minecraft.world.entity.player.Player.createAttributes().build();
+        net.minecraft.world.entity.ai.attributes.AttributeMap wpMap = new net.minecraft.world.entity.ai.attributes.AttributeMap(wpSupplier);
+        double wpTx0 = wpMap.getValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE);
+        double wpRx0 = wpMap.getValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_RECEIVE_RANGE);
+        wpMap.getInstance(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE).setBaseValue(123.5D);
+        wpMap.getInstance(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_RECEIVE_RANGE).setBaseValue(456.25D);
+        double wpTx1 = wpMap.getValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE);
+        double wpRx1 = wpMap.getValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_RECEIVE_RANGE);
+        wpMap.resetBaseValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE);
+        double wpTx2 = wpMap.getValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE);
+        check(wpTx1 == 123.5D && wpRx1 == 456.25D && wpTx2 == wpTx0, "AttributeMap waypoint range cache mismatch");
+        // Shapes.empty() (short grass) on solid stone floor must not block movement or alter supporting block
+        for (int x = 176; x <= 180; x++) {
+            for (int z = 40; z <= 44; z++) {
+                world.getBlockAt(x, 127, z).setType(Material.GRASS_BLOCK, false);
+                world.getBlockAt(x, 128, z).setType(Material.SHORT_GRASS, false);
+                world.getBlockAt(x, 129, z).setType(Material.AIR, false);
+            }
+        }
+        org.bukkit.entity.Pig grassPig1 = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 178.5, 128.0, 42.5), EntityType.PIG);
+        org.bukkit.entity.Pig grassPig2 = (org.bukkit.entity.Pig) world.spawnEntity(new Location(world, 178.6, 128.0, 42.5), EntityType.PIG);
+        Pig nmsGrass1 = ((org.bukkit.craftbukkit.entity.CraftPig) grassPig1).getHandle();
+        Pig nmsGrass2 = ((org.bukkit.craftbukkit.entity.CraftPig) grassPig2).getHandle();
+        nmsGrass1.move(net.minecraft.world.entity.MoverType.SELF, new net.minecraft.world.phys.Vec3(0.4, -0.1, 0.2));
+        BlockPos grassSup = nmsGrass1.mainSupportingBlockPos.orElse(null);
+        check(grassSup != null && grassSup.getY() == 127, "Supporting block through SHORT_GRASS must be y=127: " + grassSup);
+        // Pushable check with cached non-climbable inBlockState, same-block replacement (stale cache parity), and fresh ladder lookup across block boundary
+        int pushCountGrass = level.getPushableEntities(nmsGrass1, nmsGrass1.getBoundingBox().inflate(1.0)).size();
+        check(pushCountGrass == 1, "Pig in short grass must be pushable: " + pushCountGrass);
+        world.getBlockAt(178, 128, 42).setType(Material.LADDER, false);
+        nmsGrass2.setPos(178.5, 128.0, 42.5);
+        int pushCountSameBlock = level.getPushableEntities(nmsGrass1, nmsGrass1.getBoundingBox().inflate(1.0)).size();
+        nmsGrass2.setPos(179.5, 128.0, 42.5);
+        nmsGrass2.setPos(178.5, 128.0, 42.5);
+        int pushCountLadderFresh = level.getPushableEntities(nmsGrass1, nmsGrass1.getBoundingBox().inflate(1.0)).size();
+        check(pushCountLadderFresh == 0, "Pig on ladder after fresh block lookup must not be pushable: " + pushCountLadderFresh);
+        grassPig1.remove();
+        grassPig2.remove();
+        for (int x = 176; x <= 180; x++) {
+            for (int z = 40; z <= 44; z++) {
+                world.getBlockAt(x, 128, z).setType(Material.AIR, false);
+                world.getBlockAt(x, 127, z).setType(Material.AIR, false);
+            }
+        }
+        out.append("WAVEK=").append(wpTx0).append(',').append(wpRx0).append(',').append(wpTx1).append(',').append(wpRx1)
+                .append(',').append(wpTx2).append(',').append(grassSup).append(',').append(pushCountGrass)
+                .append(',').append(pushCountSameBlock).append(',').append(pushCountLadderFresh).append('\n');
+
         out.append("MOVES=").append(moveTrace).append('\n');
         out.append("PHYSICS=").append(physicsTrace).append('\n');
 
