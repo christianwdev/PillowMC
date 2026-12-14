@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index cf4ff2c..6ca1265 100644
+index cf4ff2c..23631a2 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
-@@ -53,11 +53,618 @@ public class Climate {
+@@ -53,11 +53,689 @@ public class Climate {
      protected static final class RTree<T> {
  
          private static final int CHILDREN_PER_NODE = 19;
@@ -18,8 +18,8 @@ index cf4ff2c..6ca1265 100644
          private final Climate.RTree.Node<T> root;
 -        private final ThreadLocal<@Nullable Climate.RTree.Leaf<T>> lastResult = new ThreadLocal();
 +        private final ThreadLocal<Climate.RTree.@Nullable Leaf<T>> lastResult = new ThreadLocal();
-+        // PillowMC: flat BFS-ordered primitive arrays; compact int[12] bounds (48 bytes = 1 cache line, ordered [t4,t0,t1,t2,t3,t5]) halve L1/L2 footprint!
-+        private final long[] flatBounds;       // fallback 12 longs per node: min0,max0, ..., min5,max5
++        // PillowMC: flat BFS-ordered primitive arrays; compact int[12] bounds (48 bytes = 1 cache line, ordered [t4,t0,t1,t2,t3,t5]) halve L1/L2 footprint and drop redundant long[] flatBounds!
++        private final long @Nullable [] flatBounds;   // allocated only when node bounds exceed int range; 12 longs per node: min0,max0, ..., min5,max5
 +        private final int @Nullable [] flatBoundsInt; // 12 ints per node in exact check order: t4, t0, t1, t2, t3, t5
 +        private final long[] flatOffsetSq;     // precomputed distance^2 for dimension 6 (target=0)
 +        private final int[] flatChildStart;    // >=0: first child index; <0: leaf (~leafIndex)
@@ -38,8 +38,24 @@ index cf4ff2c..6ca1265 100644
 +            queue.add(root);
 +            int qHead = 0;
 +            int leafCount = 0;
++            boolean fitsInt = true;
++            boolean safePrepared = true;
 +            while (qHead < queue.size()) {
 +                Climate.RTree.Node<T> n = queue.get(qHead++);
++                Climate.Parameter[] ps = n.parameterSpace;
++                for (int d = 0; d < 6; ++d) {
++                    long lo = ps[d].min();
++                    long hi = ps[d].max();
++                    if (lo < -1_000_000_000L || hi > 1_000_000_000L) {
++                        fitsInt = false;
++                    }
++                    if (lo < -PREPARED_SAFE_BOUND || hi > PREPARED_SAFE_BOUND) {
++                        safePrepared = false;
++                    }
++                }
++                if (ps[6].min() < -PREPARED_SAFE_BOUND || ps[6].max() > PREPARED_SAFE_BOUND) {
++                    safePrepared = false;
++                }
 +                if (n instanceof Climate.RTree.SubTree<T> st) {
 +                    for (Climate.RTree.Node<T> ch : st.children) {
 +                        queue.add(ch);
@@ -49,7 +65,10 @@ index cf4ff2c..6ca1265 100644
 +                }
 +            }
 +            int nodeCount = queue.size();
-+            this.flatBounds = new long[nodeCount * 12];
++            final int[] bi = fitsInt ? new int[nodeCount * 12] : null;
++            final long[] bl = fitsInt ? null : new long[nodeCount * 12];
++            this.flatBoundsInt = bi;
++            this.flatBounds = bl;
 +            this.flatOffsetSq = new long[nodeCount];
 +            this.flatChildStart = new int[nodeCount];
 +            this.flatChildEnd = new int[nodeCount];
@@ -60,26 +79,29 @@ index cf4ff2c..6ca1265 100644
 +            int nextLeaf = 0;
 +            long minD4 = Long.MAX_VALUE;
 +            long maxD4 = Long.MIN_VALUE;
-+            boolean fitsInt = true;
-+            boolean safePrepared = true;
 +            for (int idx = 0; idx < nodeCount; ++idx) {
 +                Climate.RTree.Node<T> n = queue.get(idx);
 +                int base = idx * 12;
 +                Climate.Parameter[] ps = n.parameterSpace;
-+                for (int d = 0; d < 6; ++d) {
-+                    long lo = ps[d].min();
-+                    long hi = ps[d].max();
-+                    this.flatBounds[base + (d << 1)] = lo;
-+                    this.flatBounds[base + (d << 1) + 1] = hi;
-+                    if (lo < -1_000_000_000L || hi > 1_000_000_000L) {
-+                        fitsInt = false;
++                if (bi != null) {
++                    // Exact pruning order: t4, t0, t1, t2, t3, t5 -> fits in 48 bytes (1 cache line per node!)
++                    bi[base]      = (int) ps[4].min();
++                    bi[base + 1]  = (int) ps[4].max();
++                    bi[base + 2]  = (int) ps[0].min();
++                    bi[base + 3]  = (int) ps[0].max();
++                    bi[base + 4]  = (int) ps[1].min();
++                    bi[base + 5]  = (int) ps[1].max();
++                    bi[base + 6]  = (int) ps[2].min();
++                    bi[base + 7]  = (int) ps[2].max();
++                    bi[base + 8]  = (int) ps[3].min();
++                    bi[base + 9]  = (int) ps[3].max();
++                    bi[base + 10] = (int) ps[5].min();
++                    bi[base + 11] = (int) ps[5].max();
++                } else {
++                    for (int d = 0; d < 6; ++d) {
++                        bl[base + (d << 1)] = ps[d].min();
++                        bl[base + (d << 1) + 1] = ps[d].max();
 +                    }
-+                    if (lo < -PREPARED_SAFE_BOUND || hi > PREPARED_SAFE_BOUND) {
-+                        safePrepared = false;
-+                    }
-+                }
-+                if (ps[6].min() < -PREPARED_SAFE_BOUND || ps[6].max() > PREPARED_SAFE_BOUND) {
-+                    safePrepared = false;
 +                }
 +                long offD = ps[6].distance(0L);
 +                this.flatOffsetSq[idx] = offD * offD;
@@ -97,28 +119,6 @@ index cf4ff2c..6ca1265 100644
 +                    if (ps[4].max() > maxD4) maxD4 = ps[4].max();
 +                    nextLeaf++;
 +                }
-+            }
-+            if (fitsInt) {
-+                int[] bi = new int[nodeCount * 12];
-+                for (int idx = 0; idx < nodeCount; ++idx) {
-+                    int b = idx * 12;
-+                    // Exact pruning order: t4, t0, t1, t2, t3, t5 -> fits in 48 bytes (1 cache line per node!)
-+                    bi[b]      = (int) this.flatBounds[b + 8];
-+                    bi[b + 1]  = (int) this.flatBounds[b + 9];
-+                    bi[b + 2]  = (int) this.flatBounds[b];
-+                    bi[b + 3]  = (int) this.flatBounds[b + 1];
-+                    bi[b + 4]  = (int) this.flatBounds[b + 2];
-+                    bi[b + 5]  = (int) this.flatBounds[b + 3];
-+                    bi[b + 6]  = (int) this.flatBounds[b + 4];
-+                    bi[b + 7]  = (int) this.flatBounds[b + 5];
-+                    bi[b + 8]  = (int) this.flatBounds[b + 6];
-+                    bi[b + 9]  = (int) this.flatBounds[b + 7];
-+                    bi[b + 10] = (int) this.flatBounds[b + 10];
-+                    bi[b + 11] = (int) this.flatBounds[b + 11];
-+                }
-+                this.flatBoundsInt = bi;
-+            } else {
-+                this.flatBoundsInt = null;
 +            }
 +            this.globalMinDepth = minD4;
 +            this.globalMaxDepth = maxD4;
@@ -388,11 +388,19 @@ index cf4ff2c..6ca1265 100644
 +        }
 +
 +        public boolean isLeafAtGlobalMinDepth(int nodeIdx) {
-+            return nodeIdx >= 0 && this.flatBounds[nodeIdx * 12 + 8] == this.globalMinDepth;
++            if (nodeIdx < 0) {
++                return false;
++            }
++            long lo = this.flatBoundsInt != null ? this.flatBoundsInt[nodeIdx * 12] : this.flatBounds[nodeIdx * 12 + 8];
++            return lo == this.globalMinDepth;
 +        }
 +
 +        public boolean isLeafAtGlobalMaxDepth(int nodeIdx) {
-+            return nodeIdx >= 0 && this.flatBounds[nodeIdx * 12 + 9] == this.globalMaxDepth;
++            if (nodeIdx < 0) {
++                return false;
++            }
++            long hi = this.flatBoundsInt != null ? this.flatBoundsInt[nodeIdx * 12 + 1] : this.flatBounds[nodeIdx * 12 + 9];
++            return hi == this.globalMaxDepth;
 +        }
 +
 +        @SuppressWarnings("unchecked")
@@ -456,7 +464,9 @@ index cf4ff2c..6ca1265 100644
 +            }
 +
 +            if (bestNode >= 0) {
-+                bestDist = nodeDistFull(this.flatBounds, this.flatOffsetSq, bestNode, t0, t1, t2, t3, t4, t5);
++                bestDist = bi != null
++                        ? nodeDistFullIntAsLong(bi, this.flatOffsetSq, bestNode, t0, t1, t2, t3, t4, t5)
++                        : nodeDistFull(this.flatBounds, this.flatOffsetSq, bestNode, t0, t1, t2, t3, t4, t5);
 +                if (bestDist == 0L) {
 +                    return (T) this.flatLeaves[~this.flatChildStart[bestNode]];
 +                }
@@ -477,7 +487,9 @@ index cf4ff2c..6ca1265 100644
 +            }
 +            SearchState st = SEARCH_STATE.get();
 +            st.bestDist = bestDist;
-+            int found = this.searchFlatNode(0, t0, t1, t2, t3, t4, t5, bestNode, st);
++            int found = bi != null
++                    ? this.searchFlatNodeIntAsLong(0, t0, t1, t2, t3, t4, t5, bestNode, st)
++                    : this.searchFlatNode(0, t0, t1, t2, t3, t4, t5, bestNode, st);
 +            lastArr[0] = found;
 +            return (T) this.flatLeaves[~this.flatChildStart[found]];
 +        }
@@ -561,6 +573,65 @@ index cf4ff2c..6ca1265 100644
 +            return bestNode;
 +        }
 +
++        private static long nodeDistFullIntAsLong(int[] bounds, long[] offsetSq, int idx, long t0, long t1, long t2, long t3, long t4, long t5) {
++            int b = idx * 12;
++            long d;
++            long sum = offsetSq[idx];
++            d = Math.max(Math.max(t4 - bounds[b + 1], bounds[b] - t4), 0L); sum += d * d;
++            d = Math.max(Math.max(t0 - bounds[b + 3], bounds[b + 2] - t0), 0L); sum += d * d;
++            d = Math.max(Math.max(t1 - bounds[b + 5], bounds[b + 4] - t1), 0L); sum += d * d;
++            d = Math.max(Math.max(t2 - bounds[b + 7], bounds[b + 6] - t2), 0L); sum += d * d;
++            d = Math.max(Math.max(t3 - bounds[b + 9], bounds[b + 8] - t3), 0L); sum += d * d;
++            d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L); sum += d * d;
++            return sum;
++        }
++
++        private int searchFlatNodeIntAsLong(int nodeIdx, long t0, long t1, long t2, long t3, long t4, long t5, int bestNode, SearchState st) {
++            int start = this.flatChildStart[nodeIdx];
++            if (start < 0) {
++                return nodeIdx;
++            }
++            final int end = this.flatChildEnd[nodeIdx];
++            final int[] bounds = this.flatBoundsInt;
++            final long[] offSq = this.flatOffsetSq;
++            final int[] childStart = this.flatChildStart;
++            long bestDist = st.bestDist;
++
++            for (int c = start; c < end; ++c) {
++                int b = c * 12;
++                long sum = offSq[c];
++                if (sum >= bestDist) continue;
++                long d = Math.max(Math.max(t4 - bounds[b + 1], bounds[b] - t4), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t0 - bounds[b + 3], bounds[b + 2] - t0), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t1 - bounds[b + 5], bounds[b + 4] - t1), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t2 - bounds[b + 7], bounds[b + 6] - t2), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t3 - bounds[b + 9], bounds[b + 8] - t3), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++                d = Math.max(Math.max(t5 - bounds[b + 11], bounds[b + 10] - t5), 0L);
++                sum += d * d;
++                if (sum >= bestDist) continue;
++
++                if (childStart[c] < 0) {
++                    bestDist = sum;
++                    st.bestDist = sum;
++                    bestNode = c;
++                } else {
++                    bestNode = this.searchFlatNodeIntAsLong(c, t0, t1, t2, t3, t4, t5, bestNode, st);
++                    bestDist = st.bestDist;
++                }
++            }
++            return bestNode;
++        }
++
 +        private static long nodeDistFull(long[] bounds, long[] offsetSq, int idx, long t0, long t1, long t2, long t3, long t4, long t5) {
 +            int b = idx * 12;
 +            long d;
@@ -622,7 +693,7 @@ index cf4ff2c..6ca1265 100644
          }
  
          public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
-@@ -185,7 +792,7 @@ public class Climate {
+@@ -185,7 +863,7 @@ public class Climate {
                  List<Climate.Parameter> list1 = Lists.newArrayList();
  
                  for (int j = 0; j < 7; ++j) {
@@ -631,7 +702,7 @@ index cf4ff2c..6ca1265 100644
                  }
  
                  for (Climate.RTree.Node<T> climate_rtree_node : children) {
-@@ -290,7 +897,7 @@ public class Climate {
+@@ -290,7 +968,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -640,7 +711,7 @@ index cf4ff2c..6ca1265 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -338,7 +945,55 @@ public class Climate {
+@@ -338,7 +1016,55 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {

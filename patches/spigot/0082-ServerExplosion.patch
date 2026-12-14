@@ -1,15 +1,17 @@
 diff --git a/src/main/java/net/minecraft/world/level/ServerExplosion.java b/src/main/java/net/minecraft/world/level/ServerExplosion.java
-index a7ef813dc..c1ee5b11f 100644
+index a7ef813dc..b53e17982 100644
 --- a/src/main/java/net/minecraft/world/level/ServerExplosion.java
 +++ b/src/main/java/net/minecraft/world/level/ServerExplosion.java
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,8 @@
  package net.minecraft.world.level;
  
 +import it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap;
++import it.unimi.dsi.fastutil.longs.LongIterator;
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
  import it.unimi.dsi.fastutil.objects.ObjectArrayList;
  import java.util.ArrayList;
  import java.util.HashMap;
-@@ -8,6 +9,8 @@ import java.util.List;
+@@ -8,6 +11,8 @@ import java.util.List;
  import java.util.Map;
  import java.util.Optional;
  import java.util.Set;
@@ -18,7 +20,7 @@ index a7ef813dc..c1ee5b11f 100644
  import net.minecraft.core.BlockPos;
  import net.minecraft.core.Holder;
  import net.minecraft.server.level.ServerLevel;
-@@ -124,10 +127,11 @@ public class ServerExplosion implements Explosion {
+@@ -124,10 +129,11 @@ public class ServerExplosion implements Explosion {
          return this.center;
      }
  
@@ -33,7 +35,7 @@ index a7ef813dc..c1ee5b11f 100644
          for (int j = 0; j < 16; ++j) {
              for (int k = 0; k < 16; ++k) {
                  for (int l = 0; l < 16; ++l) {
-@@ -137,43 +141,139 @@ public class ServerExplosion implements Explosion {
+@@ -137,43 +143,154 @@ public class ServerExplosion implements Explosion {
                          double d2 = (double) ((float) l / 15.0F * 2.0F - 1.0F);
                          double d3 = Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2);
  
@@ -65,8 +67,12 @@ index a7ef813dc..c1ee5b11f 100644
  
 -                            Optional<Float> optional = this.damageCalculator.getBlockExplosionResistance(this, this.level, blockpos, blockstate, fluidstate);
 +    private List<BlockPos> calculateExplodedPositions() {
-+        Set<BlockPos> set = new HashSet<>();
-+        boolean defaultCalc = this.damageCalculator.getClass() == ExplosionDamageCalculator.class;
++        int minY = this.level.getMinY();
++        int maxY = this.level.getMaxY();
++        boolean packSafe = minY >= -2048 && maxY <= 2047;
++        LongOpenHashSet affected = packSafe ? new LongOpenHashSet(256) : null;
++        Set<BlockPos> set = packSafe ? null : new HashSet<>();
++        boolean defaultCalc = this.damageCalculator.getClass() == ExplosionDamageCalculator.class && packSafe;
 +        Long2FloatOpenHashMap resistanceCache = defaultCalc ? new Long2FloatOpenHashMap(256) : null;
 +        if (resistanceCache != null) {
 +            resistanceCache.defaultReturnValue(Float.NaN);
@@ -74,8 +80,6 @@ index a7ef813dc..c1ee5b11f 100644
 +        double cx = this.center.x;
 +        double cy = this.center.y;
 +        double cz = this.center.z;
-+        int minY = this.level.getMinY();
-+        int maxY = this.level.getMaxY();
 +        int lastChunkX = Integer.MIN_VALUE;
 +        int lastChunkZ = Integer.MIN_VALUE;
 +        LevelChunk lastChunk = null;
@@ -91,6 +95,7 @@ index a7ef813dc..c1ee5b11f 100644
 +            double d5 = cy;
 +            double d6 = cz;
 +            int prevX = Integer.MIN_VALUE, prevY = Integer.MIN_VALUE, prevZ = Integer.MIN_VALUE;
++            long prevPacked = 0L;
 +            float prevRes = Float.NaN;
 +            BlockState prevState = null;
 +            FluidState prevFluid = null;
@@ -114,8 +119,8 @@ index a7ef813dc..c1ee5b11f 100644
 +                        prevX = bx;
 +                        prevY = by;
 +                        prevZ = bz;
-+                        long packed = BlockPos.asLong(bx, by, bz);
-+                        res = resistanceCache.get(packed);
++                        prevPacked = BlockPos.asLong(bx, by, bz);
++                        res = resistanceCache.get(prevPacked);
 +                        if (Float.isNaN(res)) {
 +                            mpos.set(bx, by, bz);
 +                            BlockState bs;
@@ -140,19 +145,15 @@ index a7ef813dc..c1ee5b11f 100644
 +                            } else {
 +                                res = Math.max(bs.getBlock().getExplosionResistance(), fs.getExplosionResistance());
                              }
--
--                            d4 += d0 * (double) 0.3F;
--                            d5 += d1 * (double) 0.3F;
--                            d6 += d2 * (double) 0.3F;
-+                            resistanceCache.put(packed, res);
-                         }
++                            resistanceCache.put(prevPacked, res);
++                        }
 +                        prevRes = res;
 +                    }
 +                    if (res >= 0.0F) {
 +                        f -= (res + 0.3F) * 0.3F;
 +                    }
 +                    if (f > 0.0F) {
-+                        set.add(new BlockPos(bx, by, bz));
++                        affected.add(prevPacked);
 +                    }
 +                } else {
 +                    BlockPos blockpos = new BlockPos(bx, by, bz);
@@ -183,9 +184,16 @@ index a7ef813dc..c1ee5b11f 100644
 +                    if (optional.isPresent()) {
 +                        f -= ((Float) optional.get() + 0.3F) * 0.3F;
 +                    }
-+
+ 
+-                            d4 += d0 * (double) 0.3F;
+-                            d5 += d1 * (double) 0.3F;
+-                            d6 += d2 * (double) 0.3F;
 +                    if (f > 0.0F && this.damageCalculator.shouldBlockExplode(this, this.level, blockpos, blockstate, f)) {
-+                        set.add(blockpos);
++                        if (affected != null) {
++                            affected.add(BlockPos.asLong(bx, by, bz));
++                        } else {
++                            set.add(blockpos);
+                         }
                      }
                  }
 +
@@ -196,11 +204,19 @@ index a7ef813dc..c1ee5b11f 100644
          }
  
 -        return new ObjectArrayList(set);
++        if (affected != null) {
++            ObjectArrayList<BlockPos> result = new ObjectArrayList<>(affected.size());
++            LongIterator it = affected.iterator();
++            while (it.hasNext()) {
++                result.add(BlockPos.of(it.nextLong()));
++            }
++            return result;
++        }
 +        return new ObjectArrayList<>(set);
      }
  
      private void hurtEntities() {
-@@ -279,21 +379,28 @@ public class ServerExplosion implements Explosion {
+@@ -279,21 +396,28 @@ public class ServerExplosion implements Explosion {
      }
  
      private void interactWithBlocks(List<BlockPos> targetBlocks) {
@@ -234,7 +250,7 @@ index a7ef813dc..c1ee5b11f 100644
              // CraftBukkit start - TNTPrimeEvent
              BlockState blockstate = this.level.getBlockState(blockpos);
              Block block = blockstate.getBlock();
-@@ -303,11 +410,12 @@ public class ServerExplosion implements Explosion {
+@@ -303,11 +427,12 @@ public class ServerExplosion implements Explosion {
                      this.level.sendBlockUpdated(blockpos, Blocks.AIR.defaultBlockState(), blockstate, 3); // Update the block on the client
                      continue;
                  }
@@ -249,7 +265,7 @@ index a7ef813dc..c1ee5b11f 100644
              });
          }
  
-@@ -349,10 +457,15 @@ public class ServerExplosion implements Explosion {
+@@ -349,10 +474,15 @@ public class ServerExplosion implements Explosion {
              // CraftBukkit start - handle KEEP effect
          } else {
              Util.shuffle(list, this.level.random); // CraftBukkit - Copy from calculateExplodedPositions
@@ -268,7 +284,7 @@ index a7ef813dc..c1ee5b11f 100644
          }
          // CraftBukkit end
  
-@@ -363,16 +476,25 @@ public class ServerExplosion implements Explosion {
+@@ -363,16 +493,25 @@ public class ServerExplosion implements Explosion {
          return list.size();
      }
  

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-index af78b8849..d5466d06d 100644
+index af78b8849..502a9f62c 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 @@ -1,4 +1,3 @@
@@ -7,7 +7,7 @@ index af78b8849..d5466d06d 100644
  package net.minecraft.world.level.chunk;
  
  import java.util.Arrays;
-@@ -12,8 +11,71 @@ public class DataLayer {
+@@ -12,8 +11,104 @@ public class DataLayer {
      public static final int LAYER_SIZE = 128;
      public static final int SIZE = 2048;
      private static final int NIBBLE_SIZE = 4;
@@ -53,6 +53,39 @@ index af78b8849..d5466d06d 100644
 +        return layer;
 +    }
 +
++    /**
++     * PillowMC: builds a compact DataLayer from a caller-owned reusable scratch buffer without retaining {@code scratch}.
++     * Falls back to {@code Arrays.copyOf(scratch, SIZE)} when neither row-indexing nor prefix/suffix trimming saves >= 256 bytes.
++     */
++    public static DataLayer fromStorageCopy(byte[] scratch) {
++        if (scratch.length != SIZE) {
++            throw (IllegalArgumentException) Util.pauseInIde(new IllegalArgumentException("DataLayer should be 2048 bytes not: " + scratch.length));
++        }
++        int lo = 1, hi = SIZE;
++        while (lo < SIZE && scratch[lo] == scratch[0]) ++lo;
++        while (hi > lo && scratch[hi - 1] == scratch[SIZE - 1]) --hi;
++        int trimmedSize = hi - lo <= SIZE - 256 ? hi - lo : SIZE;
++        int limit = (trimmedSize - ROWS - 256) / 8;
++        if (limit > 0) {
++            byte[] indexed = indexRows(scratch, limit);
++            if (indexed != null) {
++                DataLayer layer = new DataLayer(0);
++                layer.start = INDEXED;
++                layer.data = indexed;
++                return layer;
++            }
++        }
++        if (trimmedSize < SIZE) {
++            DataLayer layer = new DataLayer(0);
++            layer.start = (short) lo;
++            layer.prefix = scratch[0];
++            layer.suffix = scratch[SIZE - 1];
++            layer.data = Arrays.copyOfRange(scratch, lo, hi);
++            return layer;
++        }
++        return new DataLayer(Arrays.copyOf(scratch, SIZE));
++    }
++
 +    private static byte @Nullable [] indexRows(byte[] bytes, int limit) {
 +        // First half maps a hash slot to a source row. The rest records each
 +        // row's ID and the first source row of each ID. No retained input arrays.
@@ -80,7 +113,7 @@ index af78b8849..d5466d06d 100644
  
      public DataLayer() {
          this(0);
-@@ -44,14 +106,19 @@ public class DataLayer {
+@@ -44,14 +139,19 @@ public class DataLayer {
      }
  
      private int get(int index) {
@@ -106,7 +139,7 @@ index af78b8849..d5466d06d 100644
      }
  
      private void set(int index, int val) {
-@@ -77,6 +144,118 @@ public class DataLayer {
+@@ -77,6 +177,126 @@ public class DataLayer {
          this.data = null;
      }
  
@@ -189,12 +222,20 @@ index af78b8849..d5466d06d 100644
 +            }
 +            return changed;
 +        }
++        if (this.data == null && this.defaultValue == 0) {
++            if (src.length != SIZE) {
++                // Compact backing arrays are immutable (getData() expands before any write); publish metadata before volatile data.
++                this.start = other.start;
++                this.prefix = other.prefix;
++                this.suffix = other.suffix;
++                this.data = src;
++            } else {
++                this.data = src.clone();
++            }
++            return true;
++        }
 +        if (src.length != SIZE) {
 +            src = other.copyData();
-+        }
-+        if (this.data == null && this.defaultValue == 0) {
-+            this.data = src.clone();
-+            return true;
 +        }
 +        byte[] dst = this.getData();
 +        boolean changed = false;
@@ -225,7 +266,7 @@ index af78b8849..d5466d06d 100644
      private static byte packFilled(int value) {
          byte b0 = (byte) value;
  
-@@ -87,19 +266,42 @@ public class DataLayer {
+@@ -87,19 +307,42 @@ public class DataLayer {
          return b0;
      }
  

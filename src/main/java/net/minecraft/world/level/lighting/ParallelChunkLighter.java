@@ -730,10 +730,11 @@ public final class ParallelChunkLighter {
         }
         final int[] dirtySlots = ws.dirtySlots;
         final byte[][] secBufs = ws.secBufs;
+        final byte[] packBuf = ws.packBuf;
         for (int i = 0, dc = ws.dirtyCount; i < dc; ++i) {
             int slot = dirtySlots[i];
             byte[] src = secBufs[slot];
-            DataLayer dl = packNibbleLayer(src);
+            DataLayer dl = packNibbleLayer(src, packBuf);
             if (dl != null) {
                 int cidx = slot / lightSecCount;
                 int lsy = slot - cidx * lightSecCount;
@@ -745,7 +746,7 @@ public final class ParallelChunkLighter {
         return count;
     }
 
-    private static @Nullable DataLayer packNibbleLayer(byte[] src) {
+    private static @Nullable DataLayer packNibbleLayer(byte[] src, byte[] packBuf) {
         int first = src[0] & 15;
         boolean uniform = true;
         for (int i = 1; i < 4096; ++i) {
@@ -757,11 +758,10 @@ public final class ParallelChunkLighter {
         if (uniform) {
             return first == 0 ? null : new DataLayer(first);
         }
-        byte[] packed = new byte[2048];
         for (int i = 0, j = 0; i < 2048; ++i, j += 2) {
-            packed[i] = (byte) ((src[j] & 15) | ((src[j + 1] & 15) << 4));
+            packBuf[i] = (byte) ((src[j] & 15) | ((src[j + 1] & 15) << 4));
         }
-        return new DataLayer(packed);
+        return DataLayer.fromStorageCopy(packBuf);
     }
 
     // The diagnostic verifier also calls this path on the server thread.
@@ -1765,12 +1765,12 @@ public final class ParallelChunkLighter {
                         layers[lsy] = new DataLayer(first);
                     }
                 } else {
-                    byte[] packed = new byte[2048];
+                    byte[] packBuf = ws.packBuf;
                     for (int i = 0; i < 2048; ++i) {
                         int j = i << 1;
-                        packed[i] = (byte) ((src[j] & 15) | ((src[j + 1] & 15) << 4));
+                        packBuf[i] = (byte) ((src[j] & 15) | ((src[j + 1] & 15) << 4));
                     }
-                    layers[lsy] = new DataLayer(packed);
+                    layers[lsy] = DataLayer.fromStorageCopy(packBuf);
                 }
             }
         }
@@ -1861,6 +1861,7 @@ public final class ParallelChunkLighter {
         final int[] southEdgeH = new int[16];
         final int[] westEdgeH = new int[16];
         final int[] eastEdgeH = new int[16];
+        final byte[] packBuf = new byte[2048];
         long[] outKeys = new long[64];
         DataLayer[] outLayers = new DataLayer[64];
 

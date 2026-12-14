@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..a4ccb8539 100644
+index 8ea795818..00bfa192c 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,21 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
@@ -35,7 +35,7 @@ index 8ea795818..a4ccb8539 100644
  import net.minecraft.util.Util;
  import net.minecraft.util.profiling.jfr.JvmProfiler;
  import net.minecraft.world.level.ChunkPos;
-@@ -39,7 +49,49 @@ public class RegionFile implements AutoCloseable {
+@@ -39,7 +49,51 @@ public class RegionFile implements AutoCloseable {
      private static final int EXTERNAL_STREAM_FLAG = 128;
      private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
      private static final int CHUNK_NOT_PRESENT = 0;
@@ -78,6 +78,8 @@ index 8ea795818..a4ccb8539 100644
      private final RegionStorageInfo info;
 +    private int[] extendedCounts;
 +    private final java.util.BitSet corruptSlots = new java.util.BitSet();
++    // PillowMC: tracks slots that may have an external .mcc file on disk (existing 1-sector slots loaded from disk or external writes).
++    private final java.util.BitSet mayBeExternalSlots = new java.util.BitSet();
 +
 +    static NbtAccounter chunkAccounter() {
 +        return NbtAccounter.create(512L << 20);
@@ -85,7 +87,7 @@ index 8ea795818..a4ccb8539 100644
      private final Path path;
      private final FileChannel file;
      private final Path externalFileDir;
-@@ -74,49 +126,105 @@ public class RegionFile implements AutoCloseable {
+@@ -74,49 +128,108 @@ public class RegionFile implements AutoCloseable {
                  this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
              }
  
@@ -153,6 +155,9 @@ index 8ea795818..a4ccb8539 100644
 +            if (packed == 0) continue;
 +            int sector = getSectorNumber(packed);
 +            int count = getNumSectors(packed);
++            if (count == 1) {
++                this.mayBeExternalSlots.set(slot);
++            }
 +            long start = (long) sector * SECTOR_BYTES;
 +            if (sector < 2 || count == 0 || start >= length) {
 +                this.corruptSlots.set(slot);
@@ -165,13 +170,13 @@ index 8ea795818..a4ccb8539 100644
 +                if (bytes < 5 || bytes > MAX_CHUNK_BYTES || bytes > length - start) {
 +                    this.corruptSlots.set(slot);
 +                    continue;
-+                }
+                 }
 +                count = Math.max(255, sizeToSectors((int) bytes));
 +                if (count > 255) {
 +                    if (this.extendedCounts == null) this.extendedCounts = new int[1024];
 +                    this.extendedCounts[slot] = count;
-                 }
-             }
++                }
++            }
 +            if (start + (long) (count - 1) * SECTOR_BYTES >= length) {
 +                this.corruptSlots.set(slot);
 +                continue;
@@ -191,7 +196,7 @@ index 8ea795818..a4ccb8539 100644
 +                int sector = getSectorNumber(packed);
 +                int next = overlaps.nextSetBit(sector);
 +                if (next >= 0 && next < sector + this.allocationSize(slot, packed)) this.corruptSlots.set(slot);
-+            }
+             }
 +        }
 +        if (!this.corruptSlots.isEmpty()) {
 +            LOGGER.warn("Quarantined corrupt slots {} in {}", this.corruptSlots, this.path);
@@ -228,7 +233,7 @@ index 8ea795818..a4ccb8539 100644
      }
  
      public Path getPath() {
-@@ -130,60 +238,162 @@ public class RegionFile implements AutoCloseable {
+@@ -130,60 +243,162 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -409,9 +414,9 @@ index 8ea795818..a4ccb8539 100644
 +            return NbtIo.read(scratch.dataInput, chunkAccounter());
 +        } finally {
 +            scratch.release();
-         }
-     }
- 
++        }
++    }
++
 +    /**
 +     * PillowMC: inflate a precompressed chunk record directly into SerializableChunkData (or fallback CompoundTag).
 +     */
@@ -425,9 +430,9 @@ index 8ea795818..a4ccb8539 100644
 +            return decodeDirectOrFallback(scratch.dataInput, levelHeight, containerFactory, targetVersion);
 +        } finally {
 +            scratch.release();
-+        }
-+    }
-+
+         }
+     }
+ 
 +    public @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
 +        RecordData record = this.readRecord(pos, null);
 +        return record == null ? null : this.openStream(pos, record);
@@ -436,7 +441,7 @@ index 8ea795818..a4ccb8539 100644
      private static int getTimestamp() {
          return (int) (Util.getEpochMillis() / 1000L);
      }
-@@ -193,46 +403,27 @@ public class RegionFile implements AutoCloseable {
+@@ -193,46 +408,27 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static byte getExternalChunkVersion(byte version) {
@@ -496,7 +501,7 @@ index 8ea795818..a4ccb8539 100644
      private int packSectorOffset(int index, int size) {
          return index << 8 | size;
      }
-@@ -246,117 +437,130 @@ public class RegionFile implements AutoCloseable {
+@@ -246,117 +442,147 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static int sizeToSectors(int size) {
@@ -640,7 +645,12 @@ index 8ea795818..a4ccb8539 100644
 +            if (this.closed) throw CLOSED_SENTINEL;
 +            int slot = getOffsetIndex(pos);
 +            int old = this.getOffset(pos);
-+            if (old == 0 && data == null) return;
++            if (old == 0 && data == null) {
++                if (this.mayBeExternalSlots.get(slot) && deleteObsolete(this.getExternalChunkPath(pos))) {
++                    this.mayBeExternalSlots.clear(slot);
++                }
++                return;
++            }
 +            int timestamp = this.timestamps.get(slot);
 +            int count = data == null ? 0 : sizeToSectors(data.remaining());
 +            boolean external = count >= EXTERNAL_CHUNK_THRESHOLD;
@@ -685,8 +695,12 @@ index 8ea795818..a4ccb8539 100644
 +                if (installed) {
 +                    try {
 +                        if (backup == null) Files.deleteIfExists(destination);
-+                        else moveReplacing(backup, destination);
++                        else {
++                            moveReplacing(backup, destination);
++                            this.mayBeExternalSlots.set(slot);
++                        }
 +                    } catch (IOException restoreFailure) {
++                        this.mayBeExternalSlots.set(slot);
 +                        failure.addSuppressed(restoreFailure);
 +                    }
 +                } else if (backup != null) {
@@ -696,7 +710,13 @@ index 8ea795818..a4ccb8539 100644
 +            }
 +            this.freePrevious(slot, old);
 +            if (backup != null) deleteObsolete(backup);
-+            if (!external && getNumSectors(old) == 1) deleteObsolete(this.getExternalChunkPath(pos));
++            if (external) {
++                this.mayBeExternalSlots.set(slot);
++            } else if (this.mayBeExternalSlots.get(slot)) {
++                if (deleteObsolete(this.getExternalChunkPath(pos))) {
++                    this.mayBeExternalSlots.clear(slot);
++                }
++            }
 +        } finally {
 +            this.rwLock.writeLock().unlock();
          }
@@ -708,17 +728,19 @@ index 8ea795818..a4ccb8539 100644
 -        regionfile_commitop.run();
 -        if (k != 0) {
 -            this.usedSectors.free(k, l);
-+    private static void deleteObsolete(Path path) {
++    private static boolean deleteObsolete(Path path) {
 +        try {
 +            Files.deleteIfExists(path);
++            return true;
 +        } catch (IOException error) {
 +            LOGGER.warn("Unable to remove obsolete external chunk {}", path, error);
++            return false;
          }
 -
      }
  
      private ByteBuffer createExternalStub() {
-@@ -368,30 +572,63 @@ public class RegionFile implements AutoCloseable {
+@@ -368,30 +594,63 @@ public class RegionFile implements AutoCloseable {
          return bytebuffer;
      }
  
@@ -796,7 +818,7 @@ index 8ea795818..a4ccb8539 100644
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,21 +636,29 @@ public class RegionFile implements AutoCloseable {
+@@ -399,21 +658,29 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -833,7 +855,7 @@ index 8ea795818..a4ccb8539 100644
  
          if (i != j) {
              ByteBuffer bytebuffer = RegionFile.PADDING_BUFFER.duplicate();
-@@ -421,7 +666,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +688,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -841,7 +863,7 @@ index 8ea795818..a4ccb8539 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +693,910 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +715,910 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -875,7 +897,8 @@ index 8ea795818..a4ccb8539 100644
 +            scratch.release();
 +        }
 +    }
-+
+ 
+-        void run() throws IOException;
 +    public boolean writePrecompressed(ChunkPos pos, byte[] precompressed) throws IOException {
 +        if (this.version != RegionFileVersion.VERSION_DEFLATE) {
 +            return false;
@@ -936,7 +959,7 @@ index 8ea795818..a4ccb8539 100644
 +                }
 +                int curPacked = this.getOffset(pos);
 +                // Exclude slots that may hold an external 1-sector .mcc stub so .mcc deletion runs through single-chunk write()
-+                if (curPacked != 0 && getNumSectors(curPacked) == 1) {
++                if (this.mayBeExternalSlots.get(slot)) {
 +                    return false;
 +                }
 +                slots[idx] = slot;
@@ -1231,8 +1254,7 @@ index 8ea795818..a4ccb8539 100644
 +                this.buf = Arrays.copyOf(this.buf, next);
 +            }
 +        }
- 
--        void run() throws IOException;
++
 +        @Override
 +        public void write(int b) {
 +            ensure(1);

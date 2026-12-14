@@ -119,7 +119,8 @@ public final class VerifySafetyHardening {
             testChunkWorldgenLockRejectionCascade();
             testDataLayerAndVoxelShapeGuards();
             testSchedulerTorchWalkUtf8RegisteredListener();
-            System.out.println("SAFETY_HARDENING_OK 8_suites_passed");
+            testWaveRBreakthroughs();
+            System.out.println("SAFETY_HARDENING_OK 9_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -810,6 +811,137 @@ public final class VerifySafetyHardening {
         execF.setAccessible(true);
         execF.set(reg, (EventExecutor) (l, e) -> origExec.execute(l, e));
         check(!(boolean) matchM.invoke(reg), "reflectively wrapped executor must invalidate pillowDirectExecutor match");
+    }
+
+    // 9. Wave R RAM + Storage + CPU breakthroughs: DataLayer.fromStorageCopy + compact mergeMaxFrom,
+    //    DataComponentPatch.Builder post-build CoW + PatchedDataComponentMap zero-copy,
+    //    Climate.RTree flatBounds removal + out-of-int-range fallback, RegionFile 1-sector batching + .mcc exclusion.
+    private static void testWaveRBreakthroughs() throws Exception {
+        // 9a. DataLayer.fromStorageCopy: must NOT retain scratch, must compact sky-like rows, must survive mergeMaxFrom + set()
+        byte[] scratch = new byte[DataLayer.SIZE];
+        for (int row = 0; row < 256; row++) {
+            byte fill = (row < 160) ? (byte) 0xFF : (row < 192 ? (byte) 0x5A : (byte) 0x00);
+            Arrays.fill(scratch, row * 8, row * 8 + 8, fill);
+        }
+        byte[] expected = scratch.clone();
+        DataLayer compact = DataLayer.fromStorageCopy(scratch);
+        // Clobber scratch immediately to prove zero retention
+        Arrays.fill(scratch, (byte) 0x33);
+        check(Arrays.equals(compact.copyData(), expected), "DataLayer.fromStorageCopy retained or corrupted caller scratch");
+        Field dlDataF = DataLayer.class.getDeclaredField("data");
+        dlDataF.setAccessible(true);
+        byte[] backing = (byte[]) dlDataF.get(compact);
+        check(backing != null && backing.length < DataLayer.SIZE, "DataLayer.fromStorageCopy should compact repetitive light layer");
+        DataLayer merged = new DataLayer(0);
+        check(merged.mergeMaxFrom(compact), "mergeMaxFrom(compact) into empty layer should report change");
+        check(dlDataF.get(merged) == backing, "mergeMaxFrom into empty layer should share immutable compact array");
+        merged.set(3, 5, 7, 12);
+        check(merged.get(3, 5, 7) == 12, "set() on compact merged DataLayer failed");
+        check(compact.get(3, 5, 7) != 12, "mutating merged DataLayer must not mutate source compact DataLayer");
+
+        // 9b. DataComponentPatch.Builder CoW after build() + PatchedDataComponentMap zero-copy fromPatch/restorePatch
+        var prototype = net.minecraft.core.component.DataComponentMap.EMPTY;
+        var builder = net.minecraft.core.component.DataComponentPatch.builder();
+        builder.set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 16);
+        var patch1 = builder.build();
+        var mapFrom = net.minecraft.core.component.PatchedDataComponentMap.fromPatch(prototype, patch1);
+        var mapRestored = new net.minecraft.core.component.PatchedDataComponentMap(prototype);
+        mapRestored.restorePatch(patch1);
+        // Now mutate the SAME builder after build()
+        builder.set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 32);
+        builder.set(net.minecraft.core.component.DataComponents.DAMAGE, 7);
+        var patch2 = builder.build();
+        check(Integer.valueOf(16).equals(mapFrom.get(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE)), "fromPatch mutated by post-build Builder.set!");
+        check(!mapFrom.has(net.minecraft.core.component.DataComponents.DAMAGE), "fromPatch leaked post-build Builder addition!");
+        check(Integer.valueOf(16).equals(mapRestored.get(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE)), "restorePatch mutated by post-build Builder.set!");
+        check(!mapRestored.has(net.minecraft.core.component.DataComponents.DAMAGE), "restorePatch leaked post-build Builder addition!");
+        var map2 = net.minecraft.core.component.PatchedDataComponentMap.fromPatch(prototype, patch2);
+        check(Integer.valueOf(32).equals(map2.get(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE)), "patch2 missing updated MAX_STACK_SIZE");
+        check(Integer.valueOf(7).equals(map2.get(net.minecraft.core.component.DataComponents.DAMAGE)), "patch2 missing DAMAGE");
+        // Mutating mapFrom must CoW without affecting patch1 or mapRestored
+        mapFrom.set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 64);
+        check(Integer.valueOf(16).equals(mapRestored.get(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE)), "PatchedDataComponentMap CoW failed!");
+
+        // 9c. Climate.RTree dropped flatBounds + out-of-int-range coordinate fallback
+        Class<?> rtreeClass = Class.forName("net.minecraft.world.level.biome.Climate$RTree");
+        var pZero = net.minecraft.world.level.biome.Climate.Parameter.point(0.0f);
+        var pLow = net.minecraft.world.level.biome.Climate.Parameter.span(-1.0f, -0.5f);
+        var pHigh = net.minecraft.world.level.biome.Climate.Parameter.span(0.5f, 1.0f);
+        var ptA = new net.minecraft.world.level.biome.Climate.ParameterPoint(pLow, pZero, pZero, pZero, pLow, pZero, 0L);
+        var ptB = new net.minecraft.world.level.biome.Climate.ParameterPoint(pHigh, pZero, pZero, pZero, pHigh, pZero, 0L);
+        Method createRTree = rtreeClass.getDeclaredMethod("create", List.class);
+        createRTree.setAccessible(true);
+        Object rtree = createRTree.invoke(null, List.of(
+                com.mojang.datafixers.util.Pair.of(ptA, "A"),
+                com.mojang.datafixers.util.Pair.of(ptB, "B")));
+        Field flatBoundsF = rtreeClass.getDeclaredField("flatBounds");
+        flatBoundsF.setAccessible(true);
+        check(flatBoundsF.get(rtree) == null, "int-range Climate.RTree must not retain redundant long[] flatBounds");
+        Method searchFastM = rtreeClass.getDeclaredMethod("searchFast", long.class, long.class, long.class, long.class, long.class, long.class);
+        searchFastM.setAccessible(true);
+        // Normal int-range query
+        check("A".equals(searchFastM.invoke(rtree, -8000L, 0L, 0L, 0L, -8000L, 0L)), "Climate.RTree normal int-range search failed");
+        check("B".equals(searchFastM.invoke(rtree, 8000L, 0L, 0L, 0L, 8000L, 0L)), "Climate.RTree normal int-range search B failed");
+        // Extreme out-of-int-range (> 1e9) query must safely use flatBoundsInt-as-long without NPE
+        check("A".equals(searchFastM.invoke(rtree, -2_000_000_000L, 0L, 0L, 0L, -2_000_000_000L, 0L)), "Climate.RTree extreme negative query failed");
+        check("B".equals(searchFastM.invoke(rtree, 2_000_000_000L, 0L, 0L, 0L, 2_000_000_000L, 0L)), "Climate.RTree extreme positive query failed");
+
+        // 9d. RegionFile mayBeExternalSlots: 1-sector internal chunks batch cleanly; external .mcc chunks bypass batch & delete .mcc on shrink
+        Path dir = Files.createTempDirectory("pillow-waver-region");
+        try {
+            RegionStorageInfo info = new RegionStorageInfo("waver", Level.OVERWORLD, "region");
+            Path mca = dir.resolve("r.0.0.mca");
+            Method batchM = RegionFile.class.getDeclaredMethod("writePrecompressedBatch", List.class, List.class);
+            batchM.setAccessible(true);
+            try (RegionFile rf = new RegionFile(info, mca, dir, false)) {
+                ChunkPos p0 = new ChunkPos(0, 0);
+                ChunkPos p1 = new ChunkPos(1, 0);
+                byte[] smallPayload = makePrecompressedChunkPayload(128);
+                check((boolean) batchM.invoke(rf, List.of(p0, p1), List.of(smallPayload, smallPayload)),
+                        "fresh 1-sector chunks must batch in writePrecompressedBatch");
+                // Re-writing those same 1-sector internal chunks must STILL batch!
+                check((boolean) batchM.invoke(rf, List.of(p0, p1), List.of(smallPayload, smallPayload)),
+                        "existing 1-sector non-external chunks must continue batching");
+
+                // Write an external (> 1 MiB) chunk to p0 via normal write()
+                Method writeM = RegionFile.class.getDeclaredMethod("write", ChunkPos.class, java.nio.ByteBuffer.class);
+                writeM.setAccessible(true);
+                byte[] huge = new byte[256 * 4096 + 64];
+                huge[0] = 0; huge[1] = 0; huge[2] = 0; huge[3] = 1; huge[4] = 2; // length+version header (irrelevant for external)
+                writeM.invoke(rf, p0, java.nio.ByteBuffer.wrap(huge));
+                Path mcc = dir.resolve("c.0.0.mcc");
+                check(Files.isRegularFile(mcc), "expected external c.0.0.mcc file");
+                // Batch touching p0 MUST return false while mayBeExternalSlots is set
+                check(!(boolean) batchM.invoke(rf, List.of(p0), List.of(smallPayload)),
+                        "writePrecompressedBatch must reject slot with external .mcc file");
+                // Overwriting p0 with small internal payload via normal write() must delete .mcc AND re-enable batching
+                writeM.invoke(rf, p0, java.nio.ByteBuffer.wrap(smallPayload));
+                check(!Files.exists(mcc), "overwriting external chunk with internal chunk must delete c.0.0.mcc");
+                check((boolean) batchM.invoke(rf, List.of(p0), List.of(smallPayload)),
+                        "slot must resume batching after external .mcc cleanup");
+            }
+        } finally {
+            try (var stream = Files.walk(dir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    private static byte[] makePrecompressedChunkPayload(int rawLen) {
+        byte[] raw = new byte[rawLen];
+        Arrays.fill(raw, (byte) 0x42);
+        byte[] compressed = deflateZlib(raw);
+        byte[] framed = new byte[5 + compressed.length];
+        int lenField = compressed.length + 1;
+        framed[0] = (byte) (lenField >>> 24);
+        framed[1] = (byte) (lenField >>> 16);
+        framed[2] = (byte) (lenField >>> 8);
+        framed[3] = (byte) lenField;
+        framed[4] = 2; // VERSION_DEFLATE
+        System.arraycopy(compressed, 0, framed, 5, compressed.length);
+        return framed;
     }
 
     private static byte[] deflateZlib(byte[] input) {
