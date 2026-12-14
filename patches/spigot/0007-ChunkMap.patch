@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 1ddf32a20..9745c48c6 100644
+index 1ddf32a20..307df0414 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -3,7 +3,6 @@ package net.minecraft.server.level;
@@ -733,7 +733,7 @@ index 1ddf32a20..9745c48c6 100644
              this.updatePlayerPos(player);
              if (!flag1) {
                  this.distanceManager.addPlayer(SectionPos.of((EntityAccess) player), player);
-@@ -1181,15 +1487,68 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1181,13 +1487,66 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              SectionPos sectionpos = player.getLastSectionPos();
  
              this.playerMap.removePlayer(player);
@@ -748,10 +748,10 @@ index 1ddf32a20..9745c48c6 100644
 +                    this.removeTrackedPlayerFromChunk(player, chunkpos.pack());
 +                });
 +            }
-         }
- 
-     }
- 
++        }
++
++    }
++
 +    private void addTrackedPlayerToChunk(ServerPlayer player, long chunkKey) {
 +        ObjectArrayList<ServerPlayer> list = this.trackedPlayersByChunk.get(chunkKey);
 +        if (list == null) {
@@ -760,9 +760,9 @@ index 1ddf32a20..9745c48c6 100644
 +            list.add(player);
 +        } else if (!list.contains(player)) {
 +            list.add(player);
-+        }
+         }
 +    }
-+
+ 
 +    private void removeTrackedPlayerFromChunk(ServerPlayer player, long chunkKey) {
 +        ObjectArrayList<ServerPlayer> list = this.trackedPlayersByChunk.get(chunkKey);
 +        if (list != null) {
@@ -797,11 +797,9 @@ index 1ddf32a20..9745c48c6 100644
 +                this.playerTrackedEntities.remove(conn);
 +            }
 +        }
-+    }
-+
-     private void updatePlayerPos(ServerPlayer player) {
-         SectionPos sectionpos = SectionPos.of((EntityAccess) player);
+     }
  
+     private void updatePlayerPos(ServerPlayer player) {
 @@ -1197,17 +1556,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
@@ -1761,10 +1759,10 @@ index 1ddf32a20..9745c48c6 100644
 -                } else {
 -                    this.removePlayer(player);
 +                    ChunkMap.this.level.debugSynchronizers().startTrackingEntity(player, entity);
-+                }
+                 }
 +            }
 +        }
-+
+ 
 +        private void updatePlayerFast(ServerPlayer player, double px, double pz, int viewDistBlocks, ChunkTrackingView view, ServerPlayerConnection conn, net.minecraft.server.network.PlayerChunkSender chunkSender, org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer) {
 +            Vec3 target = this.entity.position();
 +            double dx = px - target.x;
@@ -1774,7 +1772,7 @@ index 1ddf32a20..9745c48c6 100644
 +            if (d1 > d0 * d0) {
 +                if (!this.seenBy.isEmpty()) {
 +                    this.removePlayerFast(player, true);
-                 }
++                }
 +                return;
 +            }
 +            ChunkPos eChunk = this.entity.chunkPosition();
@@ -1791,7 +1789,7 @@ index 1ddf32a20..9745c48c6 100644
 +                    if (this.seenBy.size() == 1) {
 +                        ChunkMap.this.level.debugSynchronizers().registerEntity(this.entity);
 +                    }
- 
++
 +                    ChunkMap.this.level.debugSynchronizers().startTrackingEntity(player, this.entity);
 +                }
 +            } else if (!this.seenBy.isEmpty()) {
@@ -1893,7 +1891,7 @@ index 1ddf32a20..9745c48c6 100644
              return this.scaledRange(i);
          }
  
-@@ -1675,4 +2798,75 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1675,4 +2798,189 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          }
      }
@@ -1929,8 +1927,50 @@ index 1ddf32a20..9745c48c6 100644
 +            }
 +        }
 +
++        private Long2ObjectLinkedOpenHashMap<ChunkHolder> snapshotOffThread() {
++            this.rwLock.readLock().lock();
++            try {
++                Long2ObjectLinkedOpenHashMap<ChunkHolder> snap = new Long2ObjectLinkedOpenHashMap<>(super.size());
++                ObjectIterator<Long2ObjectMap.Entry<ChunkHolder>> it = super.long2ObjectEntrySet().fastIterator();
++                while (it.hasNext()) {
++                    Long2ObjectMap.Entry<ChunkHolder> e = it.next();
++                    snap.put(e.getLongKey(), e.getValue());
++                }
++                return snap;
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
 +        @Override
 +        public ChunkHolder get(long k) {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.get(k);
++            }
++            this.rwLock.readLock().lock();
++            try {
++                return super.get(k);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
++        public ChunkHolder getOrDefault(long k, ChunkHolder defaultValue) {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.getOrDefault(k, defaultValue);
++            }
++            this.rwLock.readLock().lock();
++            try {
++                return super.getOrDefault(k, defaultValue);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
++        @SuppressWarnings("deprecation")
++        public ChunkHolder get(Object k) {
 +            if (Thread.currentThread() == this.mainThread) {
 +                return super.get(k);
 +            }
@@ -1956,6 +1996,33 @@ index 1ddf32a20..9745c48c6 100644
 +        }
 +
 +        @Override
++        @SuppressWarnings("deprecation")
++        public boolean containsKey(Object k) {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.containsKey(k);
++            }
++            this.rwLock.readLock().lock();
++            try {
++                return super.containsKey(k);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
++        public boolean containsValue(Object v) {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.containsValue(v);
++            }
++            this.rwLock.readLock().lock();
++            try {
++                return super.containsValue(v);
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
 +        public int size() {
 +            if (Thread.currentThread() == this.mainThread) {
 +                return super.size();
@@ -1966,6 +2033,51 @@ index 1ddf32a20..9745c48c6 100644
 +            } finally {
 +                this.rwLock.readLock().unlock();
 +            }
++        }
++
++        @Override
++        public boolean isEmpty() {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.isEmpty();
++            }
++            this.rwLock.readLock().lock();
++            try {
++                return super.isEmpty();
++            } finally {
++                this.rwLock.readLock().unlock();
++            }
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectCollection<ChunkHolder> values() {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.values();
++            }
++            return this.snapshotOffThread().values();
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.longs.LongSortedSet keySet() {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.keySet();
++            }
++            return this.snapshotOffThread().keySet();
++        }
++
++        @Override
++        public FastSortedEntrySet<ChunkHolder> long2ObjectEntrySet() {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.long2ObjectEntrySet();
++            }
++            return this.snapshotOffThread().long2ObjectEntrySet();
++        }
++
++        @Override
++        public Long2ObjectLinkedOpenHashMap<ChunkHolder> clone() {
++            if (Thread.currentThread() == this.mainThread) {
++                return super.clone();
++            }
++            return this.snapshotOffThread();
 +        }
 +    }
  }

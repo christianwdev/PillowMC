@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/Connection.java b/src/main/java/net/minecraft/network/Connection.java
-index d27c588db..421252284 100644
+index d27c588db..0b26753dd 100644
 --- a/src/main/java/net/minecraft/network/Connection.java
 +++ b/src/main/java/net/minecraft/network/Connection.java
 @@ -27,7 +27,10 @@ import java.net.SocketAddress;
@@ -54,21 +54,25 @@ index d27c588db..421252284 100644
          this.disconnect((Component) Component.translatable("disconnect.endOfStream"));
      }
  
-@@ -240,7 +270,12 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -240,7 +270,16 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
                  });
              }
  
 -            syncAfterConfigurationChange(this.channel.writeAndFlush(unconfiguredpipelinehandler_inboundconfigurationtask));
 +            final UnconfiguredPipelineHandler.InboundConfigurationTask finalTask = unconfiguredpipelinehandler_inboundconfigurationtask;
-+            this.drainOutboundBeforePipelineChange();
-+            if (this.deferPipelineActionIfBlocked(() -> this.channel.writeAndFlush(finalTask))) {
++            final java.util.concurrent.atomic.AtomicReference<ChannelFuture> cfRef = new java.util.concurrent.atomic.AtomicReference<>();
++            if (this.deferOrDrainBeforePipelineChange(() -> cfRef.set(this.channel.writeAndFlush(finalTask)))) {
++                ChannelFuture cf = cfRef.get();
++                if (cf != null) {
++                    syncAfterConfigurationChange(cf);
++                }
 +                return;
 +            }
 +            syncAfterConfigurationChange(this.channel.writeAndFlush(finalTask));
          }
      }
  
-@@ -260,10 +295,15 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -260,10 +299,19 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              }
  
              boolean flag = protocol.id() == ConnectionProtocol.LOGIN;
@@ -79,15 +83,19 @@ index d27c588db..421252284 100644
 -            })));
 +            });
 +
-+            this.drainOutboundBeforePipelineChange();
-+            if (this.deferPipelineActionIfBlocked(() -> this.channel.writeAndFlush(finalTask))) {
++            final java.util.concurrent.atomic.AtomicReference<ChannelFuture> cfRef = new java.util.concurrent.atomic.AtomicReference<>();
++            if (this.deferOrDrainBeforePipelineChange(() -> cfRef.set(this.channel.writeAndFlush(finalTask)))) {
++                ChannelFuture cf = cfRef.get();
++                if (cf != null) {
++                    syncAfterConfigurationChange(cf);
++                }
 +                return;
 +            }
 +            syncAfterConfigurationChange(this.channel.writeAndFlush(finalTask));
          }
      }
  
-@@ -302,6 +342,74 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -302,6 +350,74 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
      }
  
@@ -162,7 +170,7 @@ index d27c588db..421252284 100644
      public void send(Packet<?> packet) {
          this.send(packet, (ChannelFutureListener) null);
      }
-@@ -332,14 +440,360 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -332,14 +448,423 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
      }
  
@@ -206,22 +214,18 @@ index d27c588db..421252284 100644
 +        }
 +
 +        QueuedPacket(Runnable pipelineAction) {
++            this(pipelineAction, null);
++        }
++
++        QueuedPacket(Runnable pipelineAction, @Nullable CompletableFuture<Void> barrierFuture) {
 +            this.packet = null;
 +            this.batch = null;
 +            this.batchCount = 0;
 +            this.listener = null;
-+            this.barrierFuture = null;
++            this.barrierFuture = barrierFuture;
 +            this.pipelineAction = pipelineAction;
 +            this.flush = false;
 +        }
-+    }
-+
-+    private boolean deferPipelineActionIfBlocked(Runnable action) {
-+        if (this.channel != null && this.channel.eventLoop().inEventLoop() && (this.awaitingListenerBarrier || this.drainingOutbound) && !this.inListenerCallback) {
-+            this.outboundQueue.add(new QueuedPacket(action));
-+            return true;
-+        }
-+        return false;
 +    }
 +
 +    private void failPendingWrites(Throwable cause) {
@@ -229,8 +233,12 @@ index d27c588db..421252284 100644
 +        while ((qp = this.outboundQueue.poll()) != null) {
 +            if (qp.barrierFuture != null) {
 +                qp.barrierFuture.completeExceptionally(cause);
-+            } else if (qp.listener != null) {
-+                this.channel.newFailedFuture(cause).addListener(qp.listener);
++            } else if (qp.listener != null && this.channel != null) {
++                try {
++                    this.channel.newFailedFuture(cause).addListener(qp.listener);
++                } catch (RejectedExecutionException ignored) {
++                    // Event loop already shut down; continue draining so all barrierFutures fail cleanly
++                }
 +            }
 +        }
 +    }
@@ -272,7 +280,14 @@ index d27c588db..421252284 100644
 +                            this.eventLoopUnflushed = false;
 +                            shouldFlush = false;
 +                        }
++                        if (qp.barrierFuture != null) {
++                            activeBarrier = qp.barrierFuture;
++                        }
 +                        qp.pipelineAction.run();
++                        if (activeBarrier != null) {
++                            activeBarrier.complete(null);
++                            activeBarrier = null;
++                        }
 +                        continue;
 +                    }
 +                    if (qp.barrierFuture != null) {
@@ -306,6 +321,7 @@ index d27c588db..421252284 100644
 +                            // Ordered barrier for flushed listener callbacks (e.g. setupCompression / disconnect):
 +                            // writeAndFlush has already flushed the socket, so future will complete without deadlock.
 +                            this.awaitingListenerBarrier = true;
++                            this.releaseDeferredPipelineBarriers();
 +                            final ChannelFutureListener listener = qp.listener;
 +                            future.addListener((ChannelFutureListener) (f) -> {
 +                                this.inListenerCallback = true;
@@ -378,11 +394,22 @@ index d27c588db..421252284 100644
 +        }
 +    }
 +
++    private void releaseDeferredPipelineBarriers() {
++        for (QueuedPacket queued : this.outboundQueue) {
++            if (queued.pipelineAction != null && queued.barrierFuture != null) {
++                queued.barrierFuture.complete(null);
++            }
++        }
++    }
++
 +    private void abortOutbound(Throwable failure) {
 +        try {
++            this.drainScheduled.set(false);
 +            this.failPendingWrites(failure);
 +        } finally {
-+            this.channel.close();
++            if (this.channel != null) {
++                this.channel.close();
++            }
 +        }
 +    }
 +
@@ -398,24 +425,66 @@ index d27c588db..421252284 100644
 +        }
 +    }
 +
-+    private void drainOutboundBeforePipelineChange() {
++    /**
++     * Atomically either executes/defers {@code action} in FIFO order behind queued outbound writes (returning true)
++     * or drains pending outbound writes so the caller may mutate the pipeline immediately (returning false).
++     */
++    private boolean deferOrDrainBeforePipelineChange(Runnable action) {
 +        if (this.channel == null) {
-+            return;
++            return false;
++        }
++        if (this.channel.eventLoop().inEventLoop()) {
++            if (this.hasTickBatch) {
++                synchronized (this.tickBatchLock) {
++                    this.publishTickBatchLocked(false);
++                }
++            }
++            if ((this.awaitingListenerBarrier || this.drainingOutbound) && !this.inListenerCallback) {
++                this.outboundQueue.add(new QueuedPacket(action));
++                return true;
++            }
++            // Never drain packets queued AFTER the packet whose listener is currently mutating the pipeline.
++            if (!this.drainingOutbound && !this.inListenerCallback && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
++                this.drainOutboundQueue();
++            }
++            // drainOutboundQueue() may have paused on a newly-established listener barrier; recheck before returning.
++            if ((this.awaitingListenerBarrier || !this.outboundQueue.isEmpty()) && !this.inListenerCallback) {
++                this.outboundQueue.add(new QueuedPacket(action));
++                return true;
++            }
++            return false;
++        }
++        // Off-event-loop while a flushed listener barrier is pending (e.g. stalled TCP peer):
++        // enqueue in exact FIFO order without blocking the server main thread.
++        if (this.awaitingListenerBarrier) {
++            if (this.hasTickBatch) {
++                synchronized (this.tickBatchLock) {
++                    this.publishTickBatchLocked(false);
++                    this.outboundQueue.add(new QueuedPacket(action));
++                    this.outboundWriteGen.incrementAndGet();
++                }
++            } else {
++                this.outboundQueue.add(new QueuedPacket(action));
++                this.outboundWriteGen.incrementAndGet();
++            }
++            this.scheduleDrain();
++            return true;
 +        }
 +        if (this.hasTickBatch) {
 +            synchronized (this.tickBatchLock) {
 +                this.publishTickBatchLocked(false);
 +            }
 +        }
-+        if (this.channel.eventLoop().inEventLoop()) {
-+            // Never drain packets queued AFTER the packet whose listener is currently mutating the pipeline.
-+            if (!this.drainingOutbound && !this.inListenerCallback && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
-+                this.drainOutboundQueue();
-+            }
-+        } else if ((this.drainScheduled.get() || !this.outboundQueue.isEmpty() || this.awaitingListenerBarrier
++        if ((this.drainScheduled.get() || !this.outboundQueue.isEmpty()
 +                || this.outboundWriteGen.get() != this.eventLoopFlushedGen) && this.channel.isRegistered() && this.channel.isOpen()) {
 +            CompletableFuture<Void> barrier = new CompletableFuture<>();
-+            this.outboundQueue.add(new QueuedPacket(barrier));
++            this.outboundQueue.add(new QueuedPacket(action, barrier));
++            this.outboundWriteGen.incrementAndGet();
++            // Dekker check: if event loop just entered awaitingListenerBarrier before seeing our entry, do not block.
++            if (this.awaitingListenerBarrier) {
++                this.scheduleDrain();
++                return true;
++            }
 +            ChannelFutureListener onClose = ignored -> barrier.completeExceptionally(new ClosedChannelException());
 +            ChannelFuture close = this.channel.closeFuture();
 +            close.addListener(onClose);
@@ -434,7 +503,9 @@ index d27c588db..421252284 100644
 +            } finally {
 +                close.removeListener(onClose);
 +            }
++            return true;
 +        }
++        return false;
 +    }
 +
      private void sendPacket(Packet<?> packet, @Nullable ChannelFutureListener listener, boolean flush) {
@@ -527,7 +598,7 @@ index d27c588db..421252284 100644
          }
  
      }
-@@ -367,18 +821,43 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -367,18 +892,43 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      private void flush() {
@@ -576,7 +647,7 @@ index d27c588db..421252284 100644
              synchronized (this.pendingActions) {
                  Consumer<Connection> consumer;
  
-@@ -398,12 +877,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -398,12 +948,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              tickablepacketlistener.tick();
          }
  
@@ -599,7 +670,7 @@ index d27c588db..421252284 100644
          }
  
          if (this.tickCount++ % 20 == 0) {
-@@ -444,8 +929,29 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -444,8 +1000,33 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
  
          if (this.isConnected()) {
@@ -611,8 +682,12 @@ index d27c588db..421252284 100644
 +            }
              this.disconnectionDetails = details;
 +            if (this.channel.eventLoop().inEventLoop()) {
-+                if (!this.drainingOutbound && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
++                if (!this.drainingOutbound && !this.inListenerCallback && !this.awaitingListenerBarrier && !this.outboundQueue.isEmpty()) {
 +                    this.drainOutboundQueue();
++                }
++                if ((this.drainingOutbound || this.awaitingListenerBarrier || !this.outboundQueue.isEmpty()) && !this.inListenerCallback) {
++                    this.outboundQueue.add(CLOSE_SENTINEL);
++                    return;
 +                }
 +                if (this.eventLoopUnflushed) {
 +                    this.channel.flush();
@@ -630,12 +705,11 @@ index d27c588db..421252284 100644
          }
  
      }
-@@ -562,6 +1068,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -562,6 +1143,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setEncryptionKey(Cipher decryptCipher, Cipher encryptCipher) {
-+        this.drainOutboundBeforePipelineChange();
-+        if (this.deferPipelineActionIfBlocked(() -> this.applyEncryptionKey(decryptCipher, encryptCipher))) {
++        if (this.deferOrDrainBeforePipelineChange(() -> this.applyEncryptionKey(decryptCipher, encryptCipher))) {
 +            return;
 +        }
 +        this.applyEncryptionKey(decryptCipher, encryptCipher);
@@ -645,12 +719,11 @@ index d27c588db..421252284 100644
          this.channel.pipeline().addBefore("splitter", "decrypt", new CipherDecoder(decryptCipher));
          this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encryptCipher));
      }
-@@ -590,6 +1104,14 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -590,6 +1178,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setupCompression(int threshold, boolean validateDecompressed) {
-+        this.drainOutboundBeforePipelineChange();
-+        if (this.deferPipelineActionIfBlocked(() -> this.applyCompression(threshold, validateDecompressed))) {
++        if (this.deferOrDrainBeforePipelineChange(() -> this.applyCompression(threshold, validateDecompressed))) {
 +            return;
 +        }
 +        this.applyCompression(threshold, validateDecompressed);
@@ -660,7 +733,7 @@ index d27c588db..421252284 100644
          if (threshold >= 0) {
              ChannelHandler channelhandler = this.channel.pipeline().get("decompress");
  
-@@ -638,6 +1160,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -638,6 +1233,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
                      packetlistener1.onDisconnect(disconnectiondetails);
                  }
                  this.pendingActions.clear(); // Free up packet queue.

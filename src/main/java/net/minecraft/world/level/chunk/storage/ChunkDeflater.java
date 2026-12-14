@@ -2,6 +2,8 @@ package net.minecraft.world.level.chunk.storage;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Cleaner;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.Deflater;
 import net.minecraft.util.NativeDeflater;
 import org.jspecify.annotations.Nullable;
@@ -9,7 +11,8 @@ import org.jspecify.annotations.Nullable;
 import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 
 /** Optional libdeflate zlib writer. One workspace per region compression thread. */
-final class ChunkDeflater {
+final class ChunkDeflater implements AutoCloseable {
+    private static final Cleaner CLEANER = Cleaner.create();
     private static final int LIMIT = 128 * 1024;
     private static final int HEADER = 5;
     private static final int SECTOR = 4096;
@@ -18,14 +21,28 @@ final class ChunkDeflater {
         if (!NativeDeflater.available()) return null;
         boolean adaptive = level == Deflater.DEFAULT_COMPRESSION && Boolean.getBoolean("pillowmc.adaptiveDeflate");
         int primary = level == Deflater.DEFAULT_COMPRESSION ? (adaptive ? 4 : 6) : level;
-        Arena arena = Arena.ofAuto();
-        NativeDeflater handle = NativeDeflater.create(arena, primary);
-        if (handle == null) return null;
-        NativeDeflater retry = adaptive ? NativeDeflater.create(arena, 6) : null;
-        if (adaptive && retry == null) return null;
-        return new ChunkDeflater(arena, handle, retry);
+        Arena arena = Arena.ofShared();
+        try {
+            NativeDeflater handle = NativeDeflater.create(arena, primary);
+            if (handle == null) {
+                arena.close();
+                return null;
+            }
+            NativeDeflater retry = adaptive ? NativeDeflater.create(arena, 6) : null;
+            if (adaptive && retry == null) {
+                arena.close();
+                return null;
+            }
+            return new ChunkDeflater(arena, handle, retry);
+        } catch (Throwable failure) {
+            arena.close();
+            throw failure;
+        }
     }
 
+    private final Arena arena;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final Cleaner.Cleanable cleanable;
     private final NativeDeflater compressor;
     private final @Nullable NativeDeflater retryCompressor;
     private final MemorySegment input;
@@ -35,12 +52,24 @@ final class ChunkDeflater {
     private ChunkDeflater(Arena arena, NativeDeflater handle, @Nullable NativeDeflater retry) {
         // Keep the compressor and both buffers alive for the same lifetime. Ordinary
         // downcalls avoid pinning the Java heap during compression and delaying GC.
-        compressor = handle;
-        retryCompressor = retry;
-        input = arena.allocate(LIMIT);
-        output = arena.allocate(LIMIT);
-        retryOutput = retry == null ? MemorySegment.NULL : arena.allocate(LIMIT);
+        this.arena = arena;
+        this.compressor = handle;
+        this.retryCompressor = retry;
+        this.input = arena.allocate(LIMIT);
+        this.output = arena.allocate(LIMIT);
+        this.retryOutput = retry == null ? MemorySegment.NULL : arena.allocate(LIMIT);
+        AtomicBoolean closedFlag = this.closed;
+        this.cleanable = CLEANER.register(this, () -> {
+            if (closedFlag.compareAndSet(false, true)) {
+                arena.close();
+            }
+        });
         if (retry != null) com.mojang.logging.LogUtils.getLogger().debug("Adaptive Anvil compression enabled for this writer");
+    }
+
+    @Override
+    public void close() {
+        this.cleanable.clean();
     }
 
     // The length field and compression ID also consume space in the last sector.
@@ -53,7 +82,7 @@ final class ChunkDeflater {
 
     /** Returns space for the Anvil header followed by a zlib stream, or null for JDK fallback. */
     byte @Nullable [] compress(byte[] source, int length) {
-        if (length > LIMIT) return null;
+        if (length > LIMIT || this.closed.get()) return null;
         MemorySegment.copy(source, 0, input, JAVA_BYTE, 0, length);
         long size = compressor.compress(input, length, output);
         MemorySegment best = output;
@@ -71,33 +100,62 @@ final class ChunkDeflater {
     }
 
     /** Optional libdeflate zlib reader. One workspace per region decompression thread. */
-    static final class ChunkInflater {
+    static final class ChunkInflater implements AutoCloseable {
         private static final int IN_LIMIT = 64 * 1024;
         private static final int OUT_LIMIT = 256 * 1024;
 
         static @Nullable ChunkInflater create() {
             if (!NativeDeflater.available()) return null;
-            Arena arena = Arena.ofAuto();
-            NativeDeflater.Inflater handle = NativeDeflater.Inflater.create(arena);
-            if (handle == null) return null;
-            return new ChunkInflater(arena, handle);
+            Arena arena = Arena.ofShared();
+            try {
+                NativeDeflater.Inflater handle = NativeDeflater.Inflater.create(arena);
+                if (handle == null) {
+                    arena.close();
+                    return null;
+                }
+                return new ChunkInflater(arena, handle);
+            } catch (Throwable failure) {
+                arena.close();
+                throw failure;
+            }
         }
 
+        private final Arena arena;
+        private final AtomicBoolean closed = new AtomicBoolean();
+        private final Cleaner.Cleanable cleanable;
         private final NativeDeflater.Inflater decompressor;
         private final MemorySegment input;
         private final MemorySegment output;
         private final MemorySegment actualOutSize;
 
         private ChunkInflater(Arena arena, NativeDeflater.Inflater handle) {
+            this.arena = arena;
             this.decompressor = handle;
             this.input = arena.allocate(IN_LIMIT);
             this.output = arena.allocate(OUT_LIMIT);
             this.actualOutSize = arena.allocate(8L, 8L);
+            AtomicBoolean closedFlag = this.closed;
+            this.cleanable = CLEANER.register(this, () -> {
+                if (closedFlag.compareAndSet(false, true)) {
+                    arena.close();
+                }
+            });
+        }
+
+        @Override
+        public void close() {
+            if (this.closed.compareAndSet(false, true)) {
+                this.cleanable.clean();
+                try {
+                    this.arena.close();
+                } catch (IllegalStateException ignored) {
+                }
+            }
         }
 
         /** Decompresses into off-heap output; returns inflated byte length or -1 for JDK Inflater fallback. */
         int decompress(byte[] src, int off, int len) {
-            if (len < 0 || len > IN_LIMIT) return -1;
+            if (len < 0 || len > IN_LIMIT || this.closed.get()) return -1;
             MemorySegment.copy(src, off, input, JAVA_BYTE, 0, len);
             long size = decompressor.decompress(input, len, output, actualOutSize);
             if (size < 0L || size > OUT_LIMIT) return -1;

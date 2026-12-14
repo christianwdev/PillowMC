@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..b00cedb83 100644
+index 8ea795818..a4ccb8539 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,21 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
@@ -35,15 +35,35 @@ index 8ea795818..b00cedb83 100644
  import net.minecraft.util.Util;
  import net.minecraft.util.profiling.jfr.JvmProfiler;
  import net.minecraft.world.level.ChunkPos;
-@@ -39,7 +49,29 @@ public class RegionFile implements AutoCloseable {
+@@ -39,7 +49,49 @@ public class RegionFile implements AutoCloseable {
      private static final int EXTERNAL_STREAM_FLAG = 128;
      private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
      private static final int CHUNK_NOT_PRESENT = 0;
 +
 +    // Fork optimization: thread-local reusable buffers + Inflater/Deflater for zero-allocation parallel compression/decompression
-+    // PillowMC: use 30-second idle epoch to avoid churning native Inflater/Deflater/ChunkDeflater handles between sporadic saves.
-+    private static final net.minecraft.util.IdleScratch<ReadScratch> READ_SCRATCH = new net.minecraft.util.IdleScratch<>(ReadScratch::new, 6);
-+    private static final net.minecraft.util.IdleScratch<WriteScratch> WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(WriteScratch::new, 6);
++    // PillowMC: IdleScratch ticks once per second; use 60-second idle retention and deterministic native cleanup on eviction.
++    private static final net.minecraft.util.IdleScratch<ReadScratch> READ_SCRATCH = new net.minecraft.util.IdleScratch<>(ReadScratch::new, 60, ReadScratch::evict);
++    private static final net.minecraft.util.IdleScratch<WriteScratch> WRITE_SCRATCH = new net.minecraft.util.IdleScratch<>(WriteScratch::new, 60, WriteScratch::evict);
++
++    private static ReadScratch acquireReadScratch() {
++        ReadScratch scratch = READ_SCRATCH.get();
++        if (!scratch.acquire()) {
++            scratch = new ReadScratch();
++            scratch.acquire();
++            READ_SCRATCH.set(scratch);
++        }
++        return scratch;
++    }
++
++    private static WriteScratch acquireWriteScratch() {
++        WriteScratch scratch = WRITE_SCRATCH.get();
++        if (!scratch.acquire()) {
++            scratch = new WriteScratch();
++            scratch.acquire();
++            WRITE_SCRATCH.set(scratch);
++        }
++        return scratch;
++    }
 +    static final IOException CLOSED_SENTINEL = new IOException("RegionFile closed") {
 +        @Override
 +        public Throwable fillInStackTrace() {
@@ -65,7 +85,7 @@ index 8ea795818..b00cedb83 100644
      private final Path path;
      private final FileChannel file;
      private final Path externalFileDir;
-@@ -74,49 +106,105 @@ public class RegionFile implements AutoCloseable {
+@@ -74,49 +126,105 @@ public class RegionFile implements AutoCloseable {
                  this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
              }
  
@@ -208,7 +228,7 @@ index 8ea795818..b00cedb83 100644
      }
  
      public Path getPath() {
-@@ -130,60 +218,162 @@ public class RegionFile implements AutoCloseable {
+@@ -130,60 +238,162 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -318,7 +338,7 @@ index 8ea795818..b00cedb83 100644
 +    }
 +
 +    public @Nullable CompoundTag readChunkNbt(ChunkPos pos) throws IOException {
-+        ReadScratch scratch = READ_SCRATCH.get();
++        ReadScratch scratch = acquireReadScratch();
 +        try {
 +            RecordData record = this.readRecord(pos, scratch);
 +            if (record == null) return null;
@@ -332,7 +352,7 @@ index 8ea795818..b00cedb83 100644
 +    }
 +
 +    public void scanChunkNbt(ChunkPos pos, net.minecraft.nbt.StreamTagVisitor scanner) throws IOException {
-+        ReadScratch scratch = READ_SCRATCH.get();
++        ReadScratch scratch = acquireReadScratch();
 +        try {
 +            RecordData record = this.readRecord(pos, scratch);
 +            if (record == null) return;
@@ -345,13 +365,13 @@ index 8ea795818..b00cedb83 100644
              }
 +        } finally {
 +            scratch.release();
-         }
-     }
- 
++        }
++    }
++
 +    public record DirectReadResult(@Nullable SerializableChunkData direct, @Nullable CompoundTag fallback) {}
 +
 +    public @Nullable DirectReadResult readChunkDirect(ChunkPos pos, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) throws IOException {
-+        ReadScratch scratch = READ_SCRATCH.get();
++        ReadScratch scratch = acquireReadScratch();
 +        try {
 +            RecordData record = this.readRecord(pos, scratch);
 +            if (record == null) return null;
@@ -383,15 +403,15 @@ index 8ea795818..b00cedb83 100644
 +        if (precompressed.length < 5) {
 +            throw new IOException("Truncated precompressed chunk buffer: " + precompressed.length);
 +        }
-+        ReadScratch scratch = READ_SCRATCH.get();
++        ReadScratch scratch = acquireReadScratch();
 +        try {
 +            scratch.prepareDeflate(precompressed, precompressed.length - 5);
 +            return NbtIo.read(scratch.dataInput, chunkAccounter());
 +        } finally {
 +            scratch.release();
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /**
 +     * PillowMC: inflate a precompressed chunk record directly into SerializableChunkData (or fallback CompoundTag).
 +     */
@@ -399,7 +419,7 @@ index 8ea795818..b00cedb83 100644
 +        if (precompressed.length < 5) {
 +            throw new IOException("Truncated precompressed chunk buffer: " + precompressed.length);
 +        }
-+        ReadScratch scratch = READ_SCRATCH.get();
++        ReadScratch scratch = acquireReadScratch();
 +        try {
 +            scratch.prepareDeflate(precompressed, precompressed.length - 5);
 +            return decodeDirectOrFallback(scratch.dataInput, levelHeight, containerFactory, targetVersion);
@@ -416,7 +436,7 @@ index 8ea795818..b00cedb83 100644
      private static int getTimestamp() {
          return (int) (Util.getEpochMillis() / 1000L);
      }
-@@ -193,46 +383,27 @@ public class RegionFile implements AutoCloseable {
+@@ -193,46 +403,27 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static byte getExternalChunkVersion(byte version) {
@@ -476,7 +496,7 @@ index 8ea795818..b00cedb83 100644
      private int packSectorOffset(int index, int size) {
          return index << 8 | size;
      }
-@@ -246,117 +417,130 @@ public class RegionFile implements AutoCloseable {
+@@ -246,117 +437,130 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static int sizeToSectors(int size) {
@@ -698,7 +718,7 @@ index 8ea795818..b00cedb83 100644
      }
  
      private ByteBuffer createExternalStub() {
-@@ -368,30 +552,63 @@ public class RegionFile implements AutoCloseable {
+@@ -368,30 +572,63 @@ public class RegionFile implements AutoCloseable {
          return bytebuffer;
      }
  
@@ -737,22 +757,22 @@ index 8ea795818..b00cedb83 100644
          ((java.nio.Buffer) this.header).position(0); // CraftBukkit - decompile error
 -        this.file.write(this.header, 0L);
 +        writeFully(this.file, this.header, 0L);
-+    }
-+
-+    private void checkSlot(int slot) throws IOException {
-+        if (this.corruptSlots.get(slot)) throw new IOException("Corrupt region slot " + slot + " in " + this.path);
      }
  
 -    private int getOffset(ChunkPos pos) {
 -        return this.offsets.get(getOffsetIndex(pos));
-+    private int getOffset(ChunkPos pos) throws IOException {
-+        int slot = getOffsetIndex(pos);
-+        this.checkSlot(slot);
-+        return this.offsets.get(slot);
++    private void checkSlot(int slot) throws IOException {
++        if (this.corruptSlots.get(slot)) throw new IOException("Corrupt region slot " + slot + " in " + this.path);
      }
  
 -    public boolean hasChunk(ChunkPos pos) {
 -        return this.getOffset(pos) != 0;
++    private int getOffset(ChunkPos pos) throws IOException {
++        int slot = getOffsetIndex(pos);
++        this.checkSlot(slot);
++        return this.offsets.get(slot);
++    }
++
 +    public boolean hasChunk(ChunkPos pos) throws IOException {
 +        this.rwLock.readLock().lock();
 +        try {
@@ -776,7 +796,7 @@ index 8ea795818..b00cedb83 100644
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,21 +616,29 @@ public class RegionFile implements AutoCloseable {
+@@ -399,21 +636,29 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -813,7 +833,7 @@ index 8ea795818..b00cedb83 100644
  
          if (i != j) {
              ByteBuffer bytebuffer = RegionFile.PADDING_BUFFER.duplicate();
-@@ -421,7 +646,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +666,6 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
@@ -821,7 +841,7 @@ index 8ea795818..b00cedb83 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +673,797 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +693,910 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -830,10 +850,13 @@ index 8ea795818..b00cedb83 100644
 +        if (tag == null || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
 +            return null;
 +        }
++        WriteScratch scratch = acquireWriteScratch();
 +        try {
-+            return WRITE_SCRATCH.get().compressDeflate(tag, RegionFileVersion.VERSION_DEFLATE.getId());
++            return scratch.compressDeflate(tag, RegionFileVersion.VERSION_DEFLATE.getId());
 +        } catch (IOException e) {
 +            return null;
++        } finally {
++            scratch.release();
 +        }
 +    }
 +
@@ -845,7 +868,12 @@ index 8ea795818..b00cedb83 100644
 +        if (snapshot == null || RegionFileVersion.getSelected() != RegionFileVersion.VERSION_DEFLATE) {
 +            return null;
 +        }
-+        return WRITE_SCRATCH.get().compressDeflateDirect(snapshot, disposable, RegionFileVersion.VERSION_DEFLATE.getId());
++        WriteScratch scratch = acquireWriteScratch();
++        try {
++            return scratch.compressDeflateDirect(snapshot, disposable, RegionFileVersion.VERSION_DEFLATE.getId());
++        } finally {
++            scratch.release();
++        }
 +    }
 +
 +    public boolean writePrecompressed(ChunkPos pos, byte[] precompressed) throws IOException {
@@ -972,6 +1000,11 @@ index 8ea795818..b00cedb83 100644
 +    }
 +
 +    private static final class WriteScratch {
++        private static final int STATE_IDLE = 0;
++        private static final int STATE_IN_USE = 1;
++        private static final int STATE_EVICT_PENDING = 2;
++        private static final int STATE_CLOSED = 3;
++        private final java.util.concurrent.atomic.AtomicInteger lifecycle = new java.util.concurrent.atomic.AtomicInteger(STATE_IDLE);
 +        private final FastByteArrayDataOutput nbtOut = new FastByteArrayDataOutput(32768);
 +        private final NbtIo.StringFallbackDataOutput fallbackOut = new NbtIo.StringFallbackDataOutput(this.nbtOut);
 +        private static final int DEFLATE_LEVEL = Integer.getInteger("pillowmc.deflateLevel", Deflater.DEFAULT_COMPRESSION);
@@ -984,6 +1017,46 @@ index 8ea795818..b00cedb83 100644
 +        // PillowMC: allocate JDK Deflater lazily (avoids ~256 KB native zlib stream when libdeflate/FastDeflater is active).
 +        private @Nullable Deflater deflater;
 +        private byte[] outBuf = new byte[16384];
++
++        boolean acquire() {
++            return this.lifecycle.compareAndSet(STATE_IDLE, STATE_IN_USE);
++        }
++
++        void release() {
++            if (!this.lifecycle.compareAndSet(STATE_IN_USE, STATE_IDLE)) {
++                if (this.lifecycle.compareAndSet(STATE_EVICT_PENDING, STATE_CLOSED)) {
++                    this.closeNative();
++                }
++            }
++        }
++
++        void evict() {
++            while (true) {
++                int s = this.lifecycle.get();
++                if (s == STATE_CLOSED || s == STATE_EVICT_PENDING) return;
++                if (s == STATE_IDLE) {
++                    if (this.lifecycle.compareAndSet(STATE_IDLE, STATE_CLOSED)) {
++                        this.closeNative();
++                        return;
++                    }
++                } else if (s == STATE_IN_USE) {
++                    if (this.lifecycle.compareAndSet(STATE_IN_USE, STATE_EVICT_PENDING)) {
++                        return;
++                    }
++                }
++            }
++        }
++
++        private void closeNative() {
++            if (this.nativeWriter != null) {
++                this.nativeWriter.close();
++            }
++            Deflater def = this.deflater;
++            if (def != null) {
++                this.deflater = null;
++                def.end();
++            }
++        }
 +
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
 +            this.nbtOut.reset();
@@ -1082,8 +1155,7 @@ index 8ea795818..b00cedb83 100644
 +        FastByteArrayDataOutput(int initialCapacity) {
 +            this.buf = new byte[initialCapacity];
 +        }
- 
--        void run() throws IOException;
++
 +        void reset() {
 +            this.count = 0;
 +        }
@@ -1109,6 +1181,9 @@ index 8ea795818..b00cedb83 100644
 +
 +        void writeLongArrayPayload(long[] data) {
 +            int len = data.length;
++            if (len > (Integer.MAX_VALUE - 12) >>> 3) {
++                throw new OutOfMemoryError("Long array payload too large: " + len);
++            }
 +            int byteLen = len << 3;
 +            ensure(4 + byteLen);
 +            int p = this.count;
@@ -1126,6 +1201,9 @@ index 8ea795818..b00cedb83 100644
 +
 +        void writeByteArrayPayload(byte[] data) {
 +            int len = data.length;
++            if (len > Integer.MAX_VALUE - 12) {
++                throw new OutOfMemoryError("Byte array payload too large: " + len);
++            }
 +            ensure(4 + len);
 +            int p = this.count;
 +            byte[] b = this.buf;
@@ -1138,13 +1216,23 @@ index 8ea795818..b00cedb83 100644
 +        }
 +
 +        private void ensure(int extra) {
-+            int needed = this.count + extra;
++            if (extra < 0) {
++                throw new OutOfMemoryError("Negative buffer expansion: " + extra);
++            }
++            long neededLong = (long) this.count + (long) extra;
++            if (neededLong > Integer.MAX_VALUE - 8) {
++                throw new OutOfMemoryError("Buffer size overflow: " + neededLong);
++            }
++            int needed = (int) neededLong;
 +            if (needed > this.buf.length) {
-+                int next = Math.max(needed, this.buf.length << 1);
++                int maxBuf = Integer.MAX_VALUE - 8;
++                int doubled = this.buf.length << 1;
++                int next = (doubled > 0 && doubled <= maxBuf && doubled >= needed) ? doubled : needed;
 +                this.buf = Arrays.copyOf(this.buf, next);
 +            }
 +        }
-+
+ 
+-        void run() throws IOException;
 +        @Override
 +        public void write(int b) {
 +            ensure(1);
@@ -1243,6 +1331,9 @@ index 8ea795818..b00cedb83 100644
 +        @Override
 +        public void writeChars(String s) {
 +            int len = s.length();
++            if (len > (Integer.MAX_VALUE - 8) >>> 1) {
++                throw new OutOfMemoryError("String too large for writeChars: " + len);
++            }
 +            ensure(len << 1);
 +            int p = this.count;
 +            byte[] b = this.buf;
@@ -1318,12 +1409,49 @@ index 8ea795818..b00cedb83 100644
 +    }
 +
 +    private static final class ReadScratch {
++        private static final int STATE_IDLE = 0;
++        private static final int STATE_IN_USE = 1;
++        private static final int STATE_EVICT_PENDING = 2;
++        private static final int STATE_CLOSED = 3;
++        private final java.util.concurrent.atomic.AtomicInteger lifecycle = new java.util.concurrent.atomic.AtomicInteger(STATE_IDLE);
 +        byte[] compressedBuf = new byte[32768];
 +        byte[] inflatedBuf = new byte[131072];
 +        // PillowMC: optional libdeflate native decompressor with lazy JDK Inflater fallback
 +        private final ChunkDeflater.@Nullable ChunkInflater nativeReader = ChunkDeflater.ChunkInflater.create();
 +        private @Nullable Inflater inflater;
 +        final FastByteArrayDataInput dataInput = new FastByteArrayDataInput();
++
++        boolean acquire() {
++            return this.lifecycle.compareAndSet(STATE_IDLE, STATE_IN_USE);
++        }
++
++        void evict() {
++            while (true) {
++                int s = this.lifecycle.get();
++                if (s == STATE_CLOSED || s == STATE_EVICT_PENDING) return;
++                if (s == STATE_IDLE) {
++                    if (this.lifecycle.compareAndSet(STATE_IDLE, STATE_CLOSED)) {
++                        this.closeNative();
++                        return;
++                    }
++                } else if (s == STATE_IN_USE) {
++                    if (this.lifecycle.compareAndSet(STATE_IN_USE, STATE_EVICT_PENDING)) {
++                        return;
++                    }
++                }
++            }
++        }
++
++        private void closeNative() {
++            if (this.nativeReader != null) {
++                this.nativeReader.close();
++            }
++            Inflater inf = this.inflater;
++            if (inf != null) {
++                this.inflater = null;
++                inf.end();
++            }
++        }
 +
 +        boolean prepare(RecordData record) throws IOException {
 +            if (record.version == 2) {
@@ -1345,6 +1473,11 @@ index 8ea795818..b00cedb83 100644
 +            if (this.compressedBuf.length > MAX_RETAINED_READ) this.compressedBuf = new byte[32768];
 +            if (this.inflatedBuf.length > MAX_RETAINED_READ) this.inflatedBuf = new byte[131072];
 +            this.dataInput.reset(this.compressedBuf, 0, 0);
++            if (!this.lifecycle.compareAndSet(STATE_IN_USE, STATE_IDLE)) {
++                if (this.lifecycle.compareAndSet(STATE_EVICT_PENDING, STATE_CLOSED)) {
++                    this.closeNative();
++                }
++            }
 +        }
 +
 +        byte[] ensureCompressed(int size) {

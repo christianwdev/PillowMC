@@ -170,6 +170,14 @@ public class PillowCommand extends Command {
         }
     }
 
+    public static void cancelAllOnShutdown() {
+        PregenJob job = ACTIVE_JOB.get();
+        if (job != null) {
+            job.cancelled = true;
+            job.releaseTickets();
+        }
+    }
+
     public static void trackPregenWrite(ServerLevel level, ChunkPos pos, CompletableFuture<?> write) {
         PregenJob job = ACTIVE_JOB.get();
         if (job != null && job.level == level && pos.x() >= job.minCx && pos.x() <= job.maxCx
@@ -253,9 +261,23 @@ public class PillowCommand extends Command {
             return new Tile(x, z, Math.min(maxCx, x + TILE_SIZE - 1), Math.min(maxCz, z + TILE_SIZE - 1));
         }
 
-        private static void runOnMainNext(Runnable r) {
+        private void runOnMainNext(Runnable r) {
             MinecraftServer srv = MinecraftServer.getServer();
-            srv.schedule(new TickTask(srv.getTickCount(), r));
+            if (srv == null || !srv.isRunning() || srv.isStopped()) {
+                this.cancelled = true;
+                if (srv != null && srv.isSameThread()) {
+                    cancelAllOnShutdown();
+                }
+                return;
+            }
+            try {
+                srv.schedule(new TickTask(srv.getTickCount(), r));
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                this.cancelled = true;
+                if (srv.isSameThread()) {
+                    cancelAllOnShutdown();
+                }
+            }
         }
 
         void start() {
@@ -275,7 +297,7 @@ public class PillowCommand extends Command {
             }
         }
 
-        private void releaseTickets() {
+        private synchronized void releaseTickets() {
             if (finished) return;
             ServerChunkCache cache = level.getChunkSource();
             try {
@@ -299,11 +321,12 @@ public class PillowCommand extends Command {
             }
         }
 
-        private void pump() {
+        private synchronized void pump() {
             if (cancelled || finished) return;
             ServerChunkCache cache = level.getChunkSource();
             try {
-                if (cache == null || cache.isClosed() || level.getServer().getLevel(level.dimension()) != level) {
+                MinecraftServer srv = level.getServer();
+                if (cache == null || cache.isClosed() || (srv != null && (!srv.isRunning() || srv.isStopped() || srv.getLevel(level.dimension()) != level))) {
                     cancelPregenOnUnload(level);
                     return;
                 }
@@ -321,6 +344,11 @@ public class PillowCommand extends Command {
                 // Propagate arrivals and departures together, retaining shared generation dependencies.
                 cache.pollTask();
                 cache.chunkMap.drainUnloads(inFlightTiles::isEmpty);
+                // Re-check after pollTask/drainUnloads since ChunkLoad/UnloadEvent listeners may cancel pregen or unload the world
+                if (cancelled || finished || cache.isClosed() || (srv != null && (!srv.isRunning() || srv.isStopped()))) {
+                    cancelPregenOnUnload(level);
+                    return;
+                }
                 for (int i = firstNew; i < inFlightTiles.size(); ++i) {
                     Tile tile = inFlightTiles.get(i);
                     tile.awaitFull(cache).whenComplete((result, error) ->
@@ -346,8 +374,13 @@ public class PillowCommand extends Command {
             }
         }
 
-        private void onTileComplete(Tile tile, Throwable error) {
+        private synchronized void onTileComplete(Tile tile, Throwable error) {
             if (cancelled || finished) return;
+            MinecraftServer srv = level.getServer();
+            if ((srv != null && (!srv.isRunning() || srv.isStopped())) || level.getChunkSource().isClosed()) {
+                cancelPregenOnUnload(level);
+                return;
+            }
             if (error != null) {
                 fail(error);
                 return;
@@ -366,14 +399,39 @@ public class PillowCommand extends Command {
         }
 
         private void finishAndFlush() {
+            if (cancelled || finished) return;
             level.getChunkSource().save(true);
-            // IOWorker.synchronize only observes writes still queued at flush time.
-            CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new)).join();
-            if (writeFailure.get() != null) {
-                fail(writeFailure.get());
+            // IOWorker.synchronize only observes writes still queued at flush time; await any remaining tracked writes.
+            CompletableFuture<?>[] pendingWrites = writes.toArray(CompletableFuture[]::new);
+            if (pendingWrites.length == 0) {
+                completeAfterFlush(null);
                 return;
             }
-            if (cancelled) return;
+            CompletableFuture<Void> allWrites = CompletableFuture.allOf(pendingWrites);
+            MinecraftServer srv = MinecraftServer.getServer();
+            if (srv == null) {
+                // Unit-test harness without a live MinecraftServer loop: await completion synchronously.
+                Throwable flushErr = null;
+                try {
+                    allWrites.join();
+                } catch (java.util.concurrent.CompletionException ce) {
+                    flushErr = ce.getCause() != null ? ce.getCause() : ce;
+                }
+                completeAfterFlush(flushErr);
+                return;
+            }
+            allWrites.whenComplete((ignored, err) ->
+                    runOnMainNext(() -> completeAfterFlush(err)));
+        }
+
+        private synchronized void completeAfterFlush(Throwable flushError) {
+            if (cancelled || finished) return;
+            Throwable failure = writeFailure.get();
+            if (failure == null) failure = flushError;
+            if (failure != null) {
+                fail(failure);
+                return;
+            }
             this.finalWallSec = (System.nanoTime() - this.startNs) / 1e9;
             this.finished = true;
             ACTIVE_JOB.compareAndSet(this, null);

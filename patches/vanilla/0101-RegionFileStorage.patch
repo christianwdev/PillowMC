@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index afd0252..eda97e4 100644
+index afd0252..5aa4133 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -2,7 +2,6 @@ package net.minecraft.world.level.chunk.storage;
@@ -31,7 +31,7 @@ index afd0252..eda97e4 100644
  import net.minecraft.world.level.ChunkPos;
  import org.jspecify.annotations.Nullable;
  
-@@ -27,6 +31,7 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -27,9 +31,11 @@ public final class RegionFileStorage implements AutoCloseable {
      public static final String ANVIL_EXTENSION = ".mca";
      private static final int MAX_CACHE_SIZE = 256;
      public final Long2ObjectLinkedOpenHashMap<Optional<RegionFile>> regionCache = new Long2ObjectLinkedOpenHashMap();
@@ -39,7 +39,11 @@ index afd0252..eda97e4 100644
      private final RegionStorageInfo info;
      private final Path folder;
      private final boolean sync;
-@@ -46,122 +51,270 @@ public final class RegionFileStorage implements AutoCloseable {
++    private volatile boolean closed;
+ 
+     public RegionFileStorage(RegionStorageInfo info, Path folder, boolean sync) {
+         this.folder = folder;
+@@ -46,122 +52,299 @@ public final class RegionFileStorage implements AutoCloseable {
  
      private @Nullable RegionFile getRegionFile(ChunkPos pos, boolean create) throws IOException {
          long i = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
@@ -51,6 +55,9 @@ index afd0252..eda97e4 100644
 +        // Fork optimization: concurrent shared read-lock fast path on cache hits
 +        this.cacheLock.readLock().lock();
 +        try {
++            if (this.closed) {
++                throw new IOException("RegionFileStorage closed");
+             }
 +            Optional<RegionFile> cached = this.regionCache.get(i);
 +            if (cached != null) {
 +                if (cached.isPresent()) {
@@ -59,21 +66,24 @@ index afd0252..eda97e4 100644
 +                if (!create) {
 +                    return null;
 +                }
-             }
++            }
 +        } finally {
 +            this.cacheLock.readLock().unlock();
 +        }
- 
--            if (!create) {
++
 +        this.cacheLock.writeLock().lock();
 +        try {
++            if (this.closed) {
++                throw new IOException("RegionFileStorage closed");
++            }
 +            Optional<RegionFile> optional = this.regionCache.getAndMoveToFirst(i);
 +
 +            if (optional != null) {
 +                if (optional.isPresent()) {
 +                    return optional.get();
 +                }
-+
+ 
+-            if (!create) {
 +                if (!create) {
 +                    return null;
 +                }
@@ -105,17 +115,36 @@ index afd0252..eda97e4 100644
 -            FileUtil.createDirectoriesSafe(this.folder);
 -            RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
 +    boolean hasRegionFile(int regionX, int regionZ) throws IOException {
-+        return this.getRegionFile(ChunkPos.minFromRegion(regionX, regionZ), false) != null;
++        if (this.closed) {
++            return false;
++        }
++        long key = ChunkPos.pack(regionX, regionZ);
++        this.cacheLock.readLock().lock();
++        try {
++            if (this.closed) {
++                return false;
++            }
++            Optional<RegionFile> cached = this.regionCache.get(key);
++            if (cached != null) {
++                return cached.isPresent();
++            }
++        } finally {
++            this.cacheLock.readLock().unlock();
++        }
++        return Files.isRegularFile(this.folder.resolve("r." + regionX + "." + regionZ + ".mca"));
 +    }
  
 -            this.cache(i, Optional.of(regionfile));
 -            return regionfile;
 +    // PillowMC: truly non-blocking O(1) check whether a chunk is already known absent in cache/header (zero disk I/O or lock waits).
 +    public boolean isDefinitelyAbsent(ChunkPos pos) {
-+        if (!this.cacheLock.readLock().tryLock()) {
++        if (this.closed || !this.cacheLock.readLock().tryLock()) {
 +            return false;
 +        }
 +        try {
++            if (this.closed) {
++                return false;
++            }
 +            Optional<RegionFile> cached = this.regionCache.get(ChunkPos.pack(pos.getRegionX(), pos.getRegionZ()));
 +            if (cached == null) {
 +                return false;
@@ -296,6 +325,7 @@ index afd0252..eda97e4 100644
 -                    exceptioncollector.add(ioexception);
 +        this.cacheLock.writeLock().lock();
 +        try {
++            this.closed = true;
 +            ExceptionCollector<IOException> exceptioncollector = new ExceptionCollector<IOException>();
 +            ObjectIterator<Optional<RegionFile>> objectiterator = this.regionCache.values().iterator();
 +
@@ -330,6 +360,9 @@ index afd0252..eda97e4 100644
 -                ((RegionFile) optional.get()).flush();
 +        this.cacheLock.readLock().lock();
 +        try {
++            if (this.closed) {
++                return;
++            }
 +            // Keep the read lock until every force(true) finishes, so no
 +            // region can be evicted or closed underneath an outstanding flush.
 +            List<RegionFile> files = new ArrayList<>(this.regionCache.size());
@@ -351,11 +384,11 @@ index afd0252..eda97e4 100644
 +                flushStripe(files, 0, workers, errors);
 +            } finally {
 +                CompletableFuture.allOf(pending.toArray(CompletableFuture[]::new)).join();
-+            }
+             }
 +            ExceptionCollector<IOException> failures = new ExceptionCollector<>();
 +            for (IOException error : errors) {
 +                if (error != null) failures.add(error);
-             }
++            }
 +            failures.throwIfPresent();
 +        } finally {
 +            this.cacheLock.readLock().unlock();

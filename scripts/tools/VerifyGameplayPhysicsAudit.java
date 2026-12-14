@@ -922,10 +922,15 @@ public final class VerifyGameplayPhysicsAudit {
         // Place unique COBWEB blocks along X=(3,64,5), Y=(5,66,5), Z=(5,68,7), and zero-size target (9,64,10)
         // COBWEB has entityInside & full block shape!
         int secY64 = fakeChunk.getSectionIndex(64);
-        sections[secY64].setBlockState(3, 64 & 15, 5, Blocks.COBWEB.defaultBlockState(), false);
-        sections[secY64].setBlockState(5, 66 & 15, 5, Blocks.COBWEB.defaultBlockState(), false);
-        sections[secY64].setBlockState(5, 68 & 15, 7, Blocks.COBWEB.defaultBlockState(), false);
-        sections[secY64].setBlockState(9, 64 & 15, 10, Blocks.COBWEB.defaultBlockState(), false);
+        BlockState cobweb = Blocks.COBWEB.defaultBlockState();
+        sections[secY64].setBlockState(3, 64 & 15, 5, cobweb, false);
+        sections[secY64].setBlockState(5, 66 & 15, 5, cobweb, false);
+        sections[secY64].setBlockState(5, 68 & 15, 7, cobweb, false);
+        sections[secY64].setBlockState(9, 64 & 15, 10, cobweb, false);
+        walkLevel.blocks.put(new BlockPos(3, 64, 5), cobweb);
+        walkLevel.blocks.put(new BlockPos(5, 66, 5), cobweb);
+        walkLevel.blocks.put(new BlockPos(5, 68, 7), cobweb);
+        walkLevel.blocks.put(new BlockPos(9, 64, 10), cobweb);
 
         // Entity subclass that tracks every block where entityInside / onInsideBlock triggered via makeStuckInBlock!
         ProbeEntity probe = (ProbeEntity) UNSAFE.allocateInstance(ProbeEntity.class);

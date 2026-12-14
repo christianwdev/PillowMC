@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
-index 14dbe6a89..395797831 100644
+index 14dbe6a89..d3bd47214 100644
 --- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
 +++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
 @@ -8,6 +8,7 @@ import com.google.common.collect.Lists;
@@ -20,7 +20,7 @@ index 14dbe6a89..395797831 100644
  
      public CraftEntity(final CraftServer server, final Entity entity) {
          this.server = server;
-@@ -232,18 +234,96 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+@@ -232,18 +234,114 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
          return teleport(destination.getLocation(), cause);
      }
  
@@ -41,13 +41,17 @@ index 14dbe6a89..395797831 100644
 +            if (mcServer.isStopped()) {
 +                return CompletableFuture.completedFuture(Boolean.FALSE);
 +            }
-+            return CompletableFuture.supplyAsync(() -> {
-+                if (entity.isRemoved()) {
-+                    return CompletableFuture.completedFuture(Boolean.FALSE);
-+                }
-+                locationClone.setWorld(getWorld());
-+                return this.teleportAsyncWithWorld(locationClone, cause, mcServer);
-+            }, mcServer::executeIfPossible).thenCompose(f -> f);
++            try {
++                return CompletableFuture.supplyAsync(() -> {
++                    if (entity.isRemoved()) {
++                        return CompletableFuture.completedFuture(Boolean.FALSE);
++                    }
++                    locationClone.setWorld(getWorld());
++                    return this.teleportAsyncWithWorld(locationClone, cause, mcServer);
++                }, mcServer::executeIfPossible).thenCompose(f -> f);
++            } catch (java.util.concurrent.RejectedExecutionException rejected) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
 +        }
 +        if (initialWorld == null) {
 +            locationClone.setWorld(getWorld());
@@ -71,12 +75,23 @@ index 14dbe6a89..395797831 100644
 +            }
 +            return CompletableFuture.completedFuture(this.performTeleportAsyncMainThread(locationClone, cause));
 +        }
-+        return chunkFuture.thenApplyAsync(chunk -> {
++        return chunkFuture.thenCompose(chunk -> {
 +            if (chunk == null) {
-+                return Boolean.FALSE;
++                return CompletableFuture.completedFuture(Boolean.FALSE);
 +            }
-+            return this.performTeleportAsyncMainThread(locationClone, cause);
-+        }, mcServer::executeIfPossible);
++            if (mcServer.isSameThread()) {
++                // Run inline before ServerChunkCache releases the ASYNC_LOAD ticket in its finally block.
++                return CompletableFuture.completedFuture(this.performTeleportAsyncMainThread(locationClone, cause));
++            }
++            if (mcServer.isStopped()) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++            try {
++                return CompletableFuture.supplyAsync(() -> this.performTeleportAsyncMainThread(locationClone, cause), mcServer::executeIfPossible);
++            } catch (java.util.concurrent.RejectedExecutionException rejected) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++        });
 +    }
 +
 +    private boolean performTeleportAsyncMainThread(Location locationClone, TeleportCause cause) {
@@ -84,17 +99,20 @@ index 14dbe6a89..395797831 100644
 +        if (targetWorld == null || server.getWorld(targetWorld.getUID()) == null) {
 +            return false;
 +        }
-+        if (targetWorld instanceof CraftWorld cw && cw.getHandle().getChunkSource().isClosed()) {
++        if (!(targetWorld instanceof CraftWorld cw) || cw.getHandle().getChunkSource().isClosed()) {
 +            return false;
 +        }
 +        if (!(this instanceof CraftPlayer) && !targetWorld.equals(getWorld())) {
++            if (this instanceof CraftLivingEntity living && living.getHealth() == 0) {
++                return false;
++            }
 +            if (entity.isVehicle() || entity.isRemoved()) {
 +                return false;
 +            }
 +            entity.stopRiding();
 +            Preconditions.checkState(!entity.generation, "Cannot teleport entity to an other world during world generation");
 +            return entity.teleport(new TeleportTransition(
-+                    ((CraftWorld) targetWorld).getHandle(),
++                    cw.getHandle(),
 +                    CraftLocation.toVec3D(locationClone),
 +                    Vec3.ZERO,
 +                    locationClone.getYaw(),
@@ -124,7 +142,7 @@ index 14dbe6a89..395797831 100644
      }
  
      @Override
-@@ -459,8 +539,15 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+@@ -459,8 +557,15 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
          return CraftSound.minecraftToBukkit(getHandle().getSwimHighSpeedSplashSound0());
      }
  
@@ -140,7 +158,7 @@ index 14dbe6a89..395797831 100644
      }
  
      @Override
-@@ -771,12 +858,25 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+@@ -771,12 +876,25 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
  
      @Override
      public CraftPersistentDataContainer getPersistentDataContainer() {
@@ -168,7 +186,7 @@ index 14dbe6a89..395797831 100644
      }
  
      @Override
-@@ -831,13 +931,13 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+@@ -831,13 +949,13 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
      }
  
      public void storeBukkitValues(ValueOutput output) {

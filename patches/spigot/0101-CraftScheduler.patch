@@ -1,8 +1,8 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
-index 02615fda9..ab16d488b 100644
+index 02615fda9..eddbd985f 100644
 --- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
 +++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
-@@ -71,18 +71,135 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -71,18 +71,263 @@ public class CraftScheduler implements BukkitScheduler {
       */
      private final AtomicReference<CraftTask> tail = new AtomicReference<CraftTask>(head);
      /**
@@ -11,15 +11,9 @@ index 02615fda9..ab16d488b 100644
       */
 -    private final PriorityQueue<CraftTask> pending = new PriorityQueue<CraftTask>(10,
 -            new Comparator<CraftTask>() {
--                @Override
--                public int compare(final CraftTask o1, final CraftTask o2) {
--                    int value = Long.compare(o1.getNextRun(), o2.getNextRun());
--
--                    // If the tasks should run on the same tick they should be run FIFO
--                    return value != 0 ? value : Long.compare(o1.getCreatedAt(), o2.getCreatedAt());
 +    private final TaskMinHeap pending = new TaskMinHeap(16);
 +
-+    private static final class TaskMinHeap {
++    private static final class TaskMinHeap extends java.util.AbstractQueue<CraftTask> {
 +        private CraftTask[] heap;
 +        private int size;
 +
@@ -27,25 +21,43 @@ index 02615fda9..ab16d488b 100644
 +            this.heap = new CraftTask[initialCapacity];
 +        }
 +
-+        boolean isEmpty() {
++        @Override
++        public int size() {
++            return this.size;
++        }
++
++        @Override
++        public boolean isEmpty() {
 +            return this.size == 0;
 +        }
 +
-+        CraftTask peek() {
++        @Override
++        public CraftTask peek() {
 +            return this.size == 0 ? null : this.heap[0];
 +        }
 +
-+        void add(CraftTask task) {
++        @Override
++        public boolean offer(CraftTask task) {
++            if (task == null) {
++                throw new NullPointerException();
++            }
 +            if (this.size == this.heap.length) {
 +                this.heap = java.util.Arrays.copyOf(this.heap, this.heap.length << 1);
 +            }
 +            int idx = this.size++;
 +            siftUp(idx, task);
++            return true;
 +        }
 +
-+        CraftTask remove() {
++        @Override
++        public boolean add(CraftTask task) {
++            return offer(task);
++        }
++
++        @Override
++        public CraftTask poll() {
 +            if (this.size == 0) {
-+                throw new java.util.NoSuchElementException();
++                return null;
 +            }
 +            CraftTask result = this.heap[0];
 +            result.heapIndex = -1;
@@ -54,8 +66,117 @@ index 02615fda9..ab16d488b 100644
 +            this.heap[lastIdx] = null;
 +            if (lastIdx > 0) {
 +                siftDown(0, moved);
++            } else if (this.heap.length > 1024) {
++                this.heap = new CraftTask[16];
 +            }
 +            return result;
++        }
++
++        @Override
++        public CraftTask remove() {
++            CraftTask result = poll();
++            if (result == null) {
++                throw new java.util.NoSuchElementException();
++            }
++            return result;
++        }
++
++        @Override
++        public boolean contains(Object o) {
++            if (!(o instanceof CraftTask task)) {
++                return false;
++            }
++            int idx = task.heapIndex;
++            return idx >= 0 && idx < this.size && this.heap[idx] == task;
++        }
++
++        @Override
++        public boolean remove(Object o) {
++            return o instanceof CraftTask task && removeTask(task);
++        }
++
++        @Override
++        public java.util.Iterator<CraftTask> iterator() {
++            return new java.util.Iterator<CraftTask>() {
++                private int cursor;
++                private int lastRet = -1;
++                private java.util.ArrayDeque<CraftTask> forgetMeNot;
++                private CraftTask lastRetElt;
++
++                @Override
++                public boolean hasNext() {
++                    return this.cursor < TaskMinHeap.this.size
++                            || (this.forgetMeNot != null && !this.forgetMeNot.isEmpty());
++                }
++
+                 @Override
+-                public int compare(final CraftTask o1, final CraftTask o2) {
+-                    int value = Long.compare(o1.getNextRun(), o2.getNextRun());
++                public CraftTask next() {
++                    if (this.cursor < TaskMinHeap.this.size) {
++                        this.lastRet = this.cursor;
++                        return TaskMinHeap.this.heap[this.cursor++];
++                    }
++                    if (this.forgetMeNot != null) {
++                        this.lastRet = -1;
++                        this.lastRetElt = this.forgetMeNot.poll();
++                        if (this.lastRetElt != null) {
++                            return this.lastRetElt;
++                        }
++                    }
++                    throw new java.util.NoSuchElementException();
++                }
++
++                @Override
++                public void remove() {
++                    if (this.lastRet != -1) {
++                        CraftTask target = TaskMinHeap.this.heap[this.lastRet];
++                        int removedAt = this.lastRet;
++                        this.lastRet = -1;
++                        CraftTask moved = removeAtAndReturnSiftedUp(target, removedAt);
++                        if (moved == null) {
++                            this.cursor--;
++                        } else {
++                            if (this.forgetMeNot == null) {
++                                this.forgetMeNot = new java.util.ArrayDeque<>();
++                            }
++                            this.forgetMeNot.add(moved);
++                        }
++                    } else if (this.lastRetElt != null) {
++                        removeTask(this.lastRetElt);
++                        this.lastRetElt = null;
++                    } else {
++                        throw new IllegalStateException();
++                    }
++                }
++            };
++        }
+ 
+-                    // If the tasks should run on the same tick they should be run FIFO
+-                    return value != 0 ? value : Long.compare(o1.getCreatedAt(), o2.getCreatedAt());
++        private CraftTask removeAtAndReturnSiftedUp(CraftTask task, int idx) {
++            if (idx < 0 || idx >= this.size || this.heap[idx] != task) {
++                return null;
++            }
++            task.heapIndex = -1;
++            int lastIdx = --this.size;
++            CraftTask moved = this.heap[lastIdx];
++            this.heap[lastIdx] = null;
++            if (idx == lastIdx) {
++                if (this.size == 0 && this.heap.length > 1024) {
++                    this.heap = new CraftTask[16];
++                }
++                return null;
++            }
++            siftDown(idx, moved);
++            if (this.heap[idx] == moved) {
++                siftUp(idx, moved);
++                if (this.heap[idx] != moved) {
++                    return moved;
+                 }
+-            });
++            }
++            return null;
 +        }
 +
 +        boolean removeTask(CraftTask task) {
@@ -72,6 +193,8 @@ index 02615fda9..ab16d488b 100644
 +                if (this.heap[idx] == moved) {
 +                    siftUp(idx, moved);
 +                }
++            } else if (this.size == 0 && this.heap.length > 1024) {
++                this.heap = new CraftTask[16];
 +            }
 +            return true;
 +        }
@@ -97,8 +220,12 @@ index 02615fda9..ab16d488b 100644
 +            }
 +            if (write != this.size) {
 +                this.size = write;
-+                for (int i = (this.size >>> 1) - 1; i >= 0; i--) {
-+                    siftDown(i, this.heap[i]);
++                if (this.size == 0 && this.heap.length > 1024) {
++                    this.heap = new CraftTask[16];
++                } else {
++                    for (int i = (this.size >>> 1) - 1; i >= 0; i--) {
++                        siftDown(i, this.heap[i]);
++                    }
 +                }
 +            }
 +        }
@@ -130,8 +257,7 @@ index 02615fda9..ab16d488b 100644
 +                }
 +                if (compareTasks(task, child) <= 0) {
 +                    break;
-                 }
--            });
++                }
 +                this.heap[idx] = child;
 +                child.heapIndex = idx;
 +                idx = childIdx;
@@ -148,7 +274,7 @@ index 02615fda9..ab16d488b 100644
      /**
       * Main thread logic only
       */
-@@ -246,33 +363,13 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -246,33 +491,13 @@ public class CraftScheduler implements BukkitScheduler {
          if (task != null) {
              task.cancel0();
          }
@@ -188,7 +314,7 @@ index 02615fda9..ab16d488b 100644
                  return;
              }
              if (taskPending.getTaskId() == taskId) {
-@@ -281,6 +378,26 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -281,6 +506,26 @@ public class CraftScheduler implements BukkitScheduler {
          }
      }
  
@@ -215,7 +341,7 @@ index 02615fda9..ab16d488b 100644
      @Override
      public void cancelTasks(final Plugin plugin) {
          Preconditions.checkArgument(plugin != null, "Cannot cancel tasks of null plugin");
-@@ -288,21 +405,27 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -288,21 +533,27 @@ public class CraftScheduler implements BukkitScheduler {
                  new Runnable() {
                      @Override
                      public void run() {
@@ -241,11 +367,11 @@ index 02615fda9..ab16d488b 100644
 +                                t.inTemp = false;
 +                                if (t.isSync()) {
 +                                    runners.remove(t.getTaskId(), t);
-+                                }
+                                 }
 +                            } else {
 +                                if (write != i) {
 +                                    tempList.set(write, t);
-                                 }
++                                }
 +                                write++;
                              }
                          }
@@ -255,7 +381,7 @@ index 02615fda9..ab16d488b 100644
                      }
                  });
          handle(task, 0L);
-@@ -410,10 +533,10 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -410,10 +661,10 @@ public class CraftScheduler implements BukkitScheduler {
              }
              if (task.isSync()) {
                  currentTask = task;
@@ -268,7 +394,7 @@ index 02615fda9..ab16d488b 100644
                  } catch (final Throwable throwable) {
                      task.getOwner().getLogger().log(
                              Level.WARNING,
-@@ -423,6 +546,7 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -423,6 +674,7 @@ public class CraftScheduler implements BukkitScheduler {
                                  task.getOwner().getDescription().getFullName()),
                              throwable);
                  } finally {
@@ -276,7 +402,7 @@ index 02615fda9..ab16d488b 100644
                      currentTask = null;
                  }
                  parsePending();
-@@ -435,12 +559,17 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -435,12 +687,17 @@ public class CraftScheduler implements BukkitScheduler {
              final long period = task.getPeriod(); // State consistency
              if (period > 0) {
                  task.setNextRun(currentTick + period);
@@ -295,7 +421,7 @@ index 02615fda9..ab16d488b 100644
          temp.clear();
          debugHead = debugHead.getNextHead(currentTick);
      }
-@@ -479,7 +608,11 @@ public class CraftScheduler implements BukkitScheduler {
+@@ -479,7 +736,11 @@ public class CraftScheduler implements BukkitScheduler {
          CraftTask lastTask = head;
          for (; task != null; task = (lastTask = task).getNext()) {
              if (task.getTaskId() == -1) {

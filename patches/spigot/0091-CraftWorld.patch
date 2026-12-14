@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 24b42220e..fbe3f7dfd 100644
+index 24b42220e..d012597ba 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 @@ -20,6 +20,7 @@ import java.util.Objects;
@@ -18,7 +18,7 @@ index 24b42220e..fbe3f7dfd 100644
      private WorldBorder worldBorder;
      private Environment environment;
      private final CraftServer server = (CraftServer) Bukkit.getServer();
-@@ -238,6 +240,32 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -238,6 +240,39 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          return getChunkAt(block.getX() >> 4, block.getZ() >> 4);
      }
  
@@ -37,13 +37,20 @@ index 24b42220e..fbe3f7dfd 100644
 +            cb.accept(future.getNow(null));
 +            return;
 +        }
-+        if (!mcServer.isStopped()) {
-+            future.thenAcceptAsync(chunk -> {
-+                if (mcServer.isSameThread()) {
-+                    cb.accept(chunk);
++        future.thenAccept(chunk -> {
++            if (mcServer.isSameThread()) {
++                cb.accept(chunk);
++            } else if (!mcServer.isStopped()) {
++                try {
++                    mcServer.executeIfPossible(() -> {
++                        if (mcServer.isSameThread()) {
++                            cb.accept(chunk);
++                        }
++                    });
++                } catch (java.util.concurrent.RejectedExecutionException ignored) {
 +                }
-+            }, mcServer::executeIfPossible);
-+        }
++            }
++        });
 +        // When the server has already stopped and the caller is off-thread, never invoke cb off the primary thread.
 +    }
 +    // PillowMC end
@@ -51,7 +58,7 @@ index 24b42220e..fbe3f7dfd 100644
      @Override
      public boolean isChunkLoaded(int x, int z) {
          return world.getChunkSource().isChunkLoaded(x, z);
-@@ -255,7 +283,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -255,7 +290,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      @Override
      public Chunk[] getLoadedChunks() {
          Long2ObjectLinkedOpenHashMap<ChunkHolder> chunks = world.getChunkSource().chunkMap.visibleChunkMap;
@@ -67,7 +74,7 @@ index 24b42220e..fbe3f7dfd 100644
      }
  
      @Override
-@@ -371,10 +406,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -371,10 +413,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
              return Collections.emptySet();
          }
  
@@ -86,7 +93,7 @@ index 24b42220e..fbe3f7dfd 100644
      }
  
      @Override
-@@ -911,17 +950,47 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -911,17 +957,47 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          Preconditions.checkArgument(boundingBox != null, "BoundingBox cannot be null");
  
          AABB bb = new AABB(boundingBox.getMinX(), boundingBox.getMinY(), boundingBox.getMinZ(), boundingBox.getMaxX(), boundingBox.getMaxY(), boundingBox.getMaxZ());
@@ -142,7 +149,7 @@ index 24b42220e..fbe3f7dfd 100644
      }
  
      @Override
-@@ -1218,13 +1287,23 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -1218,13 +1294,23 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          int distance;
          radius *= radius;
  

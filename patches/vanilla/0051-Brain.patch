@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ai/Brain.java b/src/main/java/net/minecraft/world/entity/ai/Brain.java
-index 4729d49..479d2b1 100644
+index 4729d49..481f8d7 100644
 --- a/src/main/java/net/minecraft/world/entity/ai/Brain.java
 +++ b/src/main/java/net/minecraft/world/entity/ai/Brain.java
 @@ -10,6 +10,8 @@ import com.mojang.datafixers.util.Pair;
@@ -11,7 +11,7 @@ index 4729d49..479d2b1 100644
  import java.util.Collection;
  import java.util.List;
  import java.util.Map;
-@@ -38,16 +40,29 @@ import org.jspecify.annotations.Nullable;
+@@ -38,16 +40,77 @@ import org.jspecify.annotations.Nullable;
  public class Brain<E extends LivingEntity> {
  
      private static final int SCHEDULE_UPDATE_DELAY = 20;
@@ -27,7 +27,55 @@ index 4729d49..479d2b1 100644
 +    private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = new Reference2ObjectOpenHashMap<>();
 +    private final Map<Activity, Set<MemoryModuleType<?>>> activityMemoriesToEraseWhenStopped = new Reference2ObjectOpenHashMap<>();
 +    private Set<Activity> coreActivities = new ReferenceOpenHashSet<>();
-+    private final Set<Activity> activeActivities = new ReferenceOpenHashSet<>();
++    private final Set<Activity> activeActivities = new ReferenceOpenHashSet<>() {
++        @Override
++        public boolean add(Activity activity) {
++            boolean changed = super.add(activity);
++            if (changed) {
++                Brain.this.activeBehaviorsCache = null;
++            }
++            return changed;
++        }
++
++        @Override
++        public boolean remove(Object o) {
++            boolean changed = super.remove(o);
++            if (changed) {
++                Brain.this.activeBehaviorsCache = null;
++            }
++            return changed;
++        }
++
++        @Override
++        public void clear() {
++            if (!this.isEmpty()) {
++                super.clear();
++                Brain.this.activeBehaviorsCache = null;
++            }
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectIterator<Activity> iterator() {
++            it.unimi.dsi.fastutil.objects.ObjectIterator<Activity> delegate = super.iterator();
++            return new it.unimi.dsi.fastutil.objects.ObjectIterator<>() {
++                @Override
++                public boolean hasNext() {
++                    return delegate.hasNext();
++                }
++
++                @Override
++                public Activity next() {
++                    return delegate.next();
++                }
++
++                @Override
++                public void remove() {
++                    delegate.remove();
++                    Brain.this.activeBehaviorsCache = null;
++                }
++            };
++        }
++    };
      private Activity defaultActivity;
      private long lastScheduleUpdate;
 +    // PillowMC: O(1) dense array lookup by MemoryModuleType.pillowId (capped at 256 to prevent sparse custom-type amplification)
@@ -46,7 +94,7 @@ index 4729d49..479d2b1 100644
  
      public static <E extends LivingEntity> Brain.Provider<E> provider(Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
          return new Brain.Provider<E>(ImmutableList.of(), sensorTypes, (livingentity) -> {
-@@ -98,7 +113,159 @@ public class Brain<E extends LivingEntity> {
+@@ -98,7 +161,159 @@ public class Brain<E extends LivingEntity> {
      }
  
      private void registerMemory(MemoryModuleType<?> memoryType) {
@@ -207,7 +255,7 @@ index 4729d49..479d2b1 100644
      }
  
      public Brain() {
-@@ -138,8 +305,14 @@ public class Brain<E extends LivingEntity> {
+@@ -138,8 +353,14 @@ public class Brain<E extends LivingEntity> {
          return new Brain.Packed(memorymap_builder.build());
      }
  
@@ -223,7 +271,7 @@ index 4729d49..479d2b1 100644
      }
  
      private <T> MemorySlot<T> getMemorySlot(MemoryModuleType<T> memoryType) {
-@@ -158,6 +331,16 @@ public class Brain<E extends LivingEntity> {
+@@ -158,6 +379,16 @@ public class Brain<E extends LivingEntity> {
  
      public void clearMemories() {
          this.memories.values().forEach(MemorySlot::clear);
@@ -240,7 +288,7 @@ index 4729d49..479d2b1 100644
      }
  
      public <U> void eraseMemory(MemoryModuleType<U> type) {
-@@ -165,6 +348,7 @@ public class Brain<E extends LivingEntity> {
+@@ -165,6 +396,7 @@ public class Brain<E extends LivingEntity> {
  
          if (memoryslot != null) {
              memoryslot.clear();
@@ -248,7 +296,7 @@ index 4729d49..479d2b1 100644
          }
  
      }
-@@ -178,7 +362,7 @@ public class Brain<E extends LivingEntity> {
+@@ -178,7 +410,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      public <U> void setMemory(MemoryModuleType<U> type, Optional<? extends U> optionalValue) {
@@ -257,7 +305,7 @@ index 4729d49..479d2b1 100644
      }
  
      private <U> void setMemoryInternal(MemoryMap.Value<U> value) {
-@@ -192,6 +376,16 @@ public class Brain<E extends LivingEntity> {
+@@ -192,6 +424,16 @@ public class Brain<E extends LivingEntity> {
  
      }
  
@@ -274,7 +322,7 @@ index 4729d49..479d2b1 100644
      private <U> void setMemoryInternal(MemoryModuleType<U> type, U value, long tileToLive) {
          MemorySlot<U> memoryslot = this.<U>getMemorySlotIfPresent(type);
  
-@@ -202,8 +396,13 @@ public class Brain<E extends LivingEntity> {
+@@ -202,8 +444,13 @@ public class Brain<E extends LivingEntity> {
  
              if (value == null) {
                  memoryslot.clear();
@@ -288,7 +336,7 @@ index 4729d49..479d2b1 100644
              }
          }
  
-@@ -219,21 +418,23 @@ public class Brain<E extends LivingEntity> {
+@@ -219,21 +466,23 @@ public class Brain<E extends LivingEntity> {
  
              if (value == null) {
                  memoryslot.clear();
@@ -314,7 +362,7 @@ index 4729d49..479d2b1 100644
      }
  
      public <U> long getTimeUntilExpiry(MemoryModuleType<U> type) {
-@@ -247,7 +448,7 @@ public class Brain<E extends LivingEntity> {
+@@ -247,7 +496,7 @@ public class Brain<E extends LivingEntity> {
      }
  
      private static <U> void callVisitor(Brain.Visitor visitor, MemoryModuleType<U> memoryModuleType, MemorySlot<?> slot) {
@@ -323,7 +371,7 @@ index 4729d49..479d2b1 100644
      }
  
      public <U> boolean isMemoryValue(MemoryModuleType<U> memoryType, U value) {
-@@ -325,6 +526,9 @@ public class Brain<E extends LivingEntity> {
+@@ -325,6 +574,9 @@ public class Brain<E extends LivingEntity> {
              this.activeActivities.clear();
              this.activeActivities.addAll(this.coreActivities);
              this.activeActivities.add(activity);
@@ -333,7 +381,7 @@ index 4729d49..479d2b1 100644
          }
      }
  
-@@ -391,12 +595,20 @@ public class Brain<E extends LivingEntity> {
+@@ -391,12 +643,20 @@ public class Brain<E extends LivingEntity> {
                  return Sets.newLinkedHashSet();
              })).add(behaviorcontrol);
          }
@@ -354,7 +402,7 @@ index 4729d49..479d2b1 100644
      }
  
      public boolean isActive(Activity activity) {
-@@ -410,59 +622,172 @@ public class Brain<E extends LivingEntity> {
+@@ -410,59 +670,219 @@ public class Brain<E extends LivingEntity> {
          this.tickEachRunningBehavior(level, body);
      }
  
@@ -402,14 +450,37 @@ index 4729d49..479d2b1 100644
 -        for (BehaviorControl<? super E> behaviorcontrol : this.getRunningBehaviors()) {
 -            behaviorcontrol.doStop(level, body, i);
 +        BehaviorControl<? super E>[] all = this.getAllBehaviorsArray();
++        BehaviorControl<? super E> first = null;
++        BehaviorControl<? super E> second = null;
++        ObjectArrayList<BehaviorControl<? super E>> more = null;
 +        for (int idx = 0, n = all.length; idx < n; ++idx) {
 +            BehaviorControl<? super E> behaviorcontrol = all[idx];
 +            if (behaviorcontrol.getStatus() == Behavior.Status.RUNNING) {
-+                behaviorcontrol.doStop(level, body, i);
++                if (first == null) {
++                    first = behaviorcontrol;
++                } else if (second == null) {
++                    second = behaviorcontrol;
++                } else {
++                    if (more == null) {
++                        more = new ObjectArrayList<>(4);
++                        more.add(first);
++                        more.add(second);
++                    }
++                    more.add(behaviorcontrol);
++                }
 +            }
          }
- 
-     }
++        if (more != null) {
++            for (int idx = 0, n = more.size(); idx < n; ++idx) {
++                more.get(idx).doStop(level, body, i);
++            }
++        } else if (first != null) {
++            first.doStop(level, body, i);
++            if (second != null) {
++                second.doStop(level, body, i);
++            }
++        }
++    }
  
 +    @SuppressWarnings("unchecked")
 +    private BehaviorControl<? super E>[] getAllBehaviorsArray() {
@@ -453,8 +524,8 @@ index 4729d49..479d2b1 100644
 +            this.activeBehaviorActivities = tmpActs.toArray(new Activity[0]);
 +        }
 +        return arr;
-+    }
-+
+     }
+ 
      private void startEachNonRunningBehavior(ServerLevel level, E body) {
          long i = level.getGameTime();
 +        BehaviorControl<? super E>[] active = this.getActiveBehaviorsArray();
@@ -528,10 +599,34 @@ index 4729d49..479d2b1 100644
 -        for (BehaviorControl<? super E> behaviorcontrol : this.getRunningBehaviors()) {
 -            behaviorcontrol.tickOrStop(level, body, i);
 +        BehaviorControl<? super E>[] all = this.getAllBehaviorsArray();
++        BehaviorControl<? super E> first = null;
++        BehaviorControl<? super E> second = null;
++        ObjectArrayList<BehaviorControl<? super E>> more = null;
 +        for (int idx = 0, n = all.length; idx < n; ++idx) {
 +            BehaviorControl<? super E> behaviorcontrol = all[idx];
 +            if (behaviorcontrol.getStatus() == Behavior.Status.RUNNING) {
-+                behaviorcontrol.tickOrStop(level, body, i);
++                if (first == null) {
++                    first = behaviorcontrol;
++                } else if (second == null) {
++                    second = behaviorcontrol;
++                } else {
++                    if (more == null) {
++                        more = new ObjectArrayList<>(4);
++                        more.add(first);
++                        more.add(second);
++                    }
++                    more.add(behaviorcontrol);
++                }
++            }
++        }
++        if (more != null) {
++            for (int idx = 0, n = more.size(); idx < n; ++idx) {
++                more.get(idx).tickOrStop(level, body, i);
++            }
++        } else if (first != null) {
++            first.tickOrStop(level, body, i);
++            if (second != null) {
++                second.tickOrStop(level, body, i);
 +            }
          }
 -

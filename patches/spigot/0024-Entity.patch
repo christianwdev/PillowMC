@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
-index d25ba80cc..4ec67fbd2 100644
+index d25ba80cc..2c82a896d 100644
 --- a/src/main/java/net/minecraft/world/entity/Entity.java
 +++ b/src/main/java/net/minecraft/world/entity/Entity.java
 @@ -214,9 +214,16 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
@@ -368,7 +368,7 @@ index d25ba80cc..4ec67fbd2 100644
          }
      }
  
-@@ -1601,122 +1694,434 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1601,122 +1694,436 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
      // CraftBukkit end
  
@@ -615,7 +615,7 @@ index d25ba80cc..4ec67fbd2 100644
 +            int y = blockpos.getY();
 +            if (curLevel.isOutsideBuildHeight(y)) {
 +                blockstate = Blocks.VOID_AIR.defaultBlockState();
-+            } else {
++            } else if (curLevel.getClass() == ServerLevel.class && !curLevel.isDebug() && !curLevel.captureBlockStates && !curLevel.captureTreeGeneration) {
 +                int x = blockpos.getX();
 +                int z = blockpos.getZ();
 +                long ckey = ChunkPos.pack(x >> 4, z >> 4);
@@ -638,6 +638,8 @@ index d25ba80cc..4ec67fbd2 100644
 +                } else {
 +                    blockstate = this.cachedSec.getBlockState(x & 15, y & 15, z & 15);
                  }
++            } else {
++                blockstate = curLevel.getBlockState(blockpos);
              }
  
 -            flag1 = false;
@@ -892,7 +894,7 @@ index d25ba80cc..4ec67fbd2 100644
      }
  
      private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
-@@ -1945,9 +2350,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -1945,9 +2352,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      private boolean isInRain() {
@@ -911,7 +913,7 @@ index d25ba80cc..4ec67fbd2 100644
      }
  
      public boolean isInWaterOrRain() {
-@@ -2202,7 +2615,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2202,7 +2617,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      }
  
      public final Vec3 oldPosition() {
@@ -922,7 +924,7 @@ index d25ba80cc..4ec67fbd2 100644
      }
  
      public float distanceTo(Entity entity) {
-@@ -2795,14 +3210,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -2795,14 +3212,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          if (this.noPhysics) {
              return false;
          } else {
@@ -1036,7 +1038,7 @@ index d25ba80cc..4ec67fbd2 100644
          }
      }
  
-@@ -3139,6 +3645,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3139,6 +3647,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  this.passengers = ImmutableList.copyOf(list);
              }
  
@@ -1046,7 +1048,7 @@ index d25ba80cc..4ec67fbd2 100644
          }
      }
  
-@@ -3465,7 +3974,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3465,7 +3976,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      public void updateDynamicGameEventListener(BiConsumer<DynamicGameEventListener<?>, ServerLevel> action) {}
  
      public @Nullable PlayerTeam getTeam() {
@@ -1056,22 +1058,20 @@ index d25ba80cc..4ec67fbd2 100644
      }
  
      public final boolean isAlliedTo(@Nullable Entity other) {
-@@ -3513,7 +4023,13 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3513,6 +4025,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
  
      public void setAirSupply(int supply) {
          // CraftBukkit start
--        EntityAirChangeEvent event = new EntityAirChangeEvent(this.getBukkitEntity(), supply);
-+        org.bukkit.entity.Entity wrapper = this.getBukkitEntity();
-+        if (this.valid && wrapper.getServer().isPrimaryThread()
++        org.bukkit.craftbukkit.CraftServer craftServer = this.level().getCraftServer();
++        if (this.valid && craftServer != null && craftServer.isPrimaryThread()
 +                && EntityAirChangeEvent.getHandlerList().getRegisteredListeners().length == 0) {
 +            this.entityData.set(Entity.DATA_AIR_SUPPLY_ID, supply);
 +            return;
 +        }
-+        EntityAirChangeEvent event = new EntityAirChangeEvent(wrapper, supply);
+         EntityAirChangeEvent event = new EntityAirChangeEvent(this.getBukkitEntity(), supply);
          // Suppress during worldgen
          if (this.valid) {
-             event.getEntity().getServer().getPluginManager().callEvent(event);
-@@ -3868,8 +4384,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -3868,8 +4386,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
              entity2.restoreFrom(this);
              this.removeAfterChangingDimensions();
              // CraftBukkit start - Forward the CraftEntity to the new entity
@@ -1086,7 +1086,7 @@ index d25ba80cc..4ec67fbd2 100644
              // CraftBukkit end
              entity2.teleportSetPosition(PositionMoveRotation.of(this), PositionMoveRotation.of(transition), transition.relatives());
              if (this.inWorld) newLevel.addDuringTeleport(entity2); // CraftBukkit - Don't spawn the new entity if the current entity isn't spawned
-@@ -4280,18 +4800,35 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4280,18 +4802,35 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
                  maxX = bb.maxX,
                  maxY = bb.maxY,
                  maxZ = bb.maxZ;
@@ -1134,7 +1134,7 @@ index d25ba80cc..4ec67fbd2 100644
          // CraftBukkit end
      }
  
-@@ -4635,6 +5172,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4635,6 +5174,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          return this.inBlockState;
      }
  
@@ -1145,7 +1145,7 @@ index d25ba80cc..4ec67fbd2 100644
      public ChunkPos chunkPosition() {
          return this.chunkPosition;
      }
-@@ -4720,6 +5261,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4720,6 +5263,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
      public final void setPosRaw(double x, double y, double z) {
          if (this.position.x != x || this.position.y != y || this.position.z != z) {
              this.position = new Vec3(x, y, z);
@@ -1158,7 +1158,7 @@ index d25ba80cc..4ec67fbd2 100644
              int i = Mth.floor(x);
              int j = Mth.floor(y);
              int k = Mth.floor(z);
-@@ -4727,8 +5274,21 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -4727,8 +5276,21 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
              if (i != this.blockPosition.getX() || j != this.blockPosition.getY() || k != this.blockPosition.getZ()) {
                  this.blockPosition = new BlockPos(i, j, k);
                  this.inBlockState = null;
@@ -1180,7 +1180,7 @@ index d25ba80cc..4ec67fbd2 100644
                  }
              }
  
-@@ -5058,14 +5618,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+@@ -5058,14 +5620,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
          return passengerBox;
      }
  

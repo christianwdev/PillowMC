@@ -552,7 +552,7 @@ public final class ParallelChunkLighter {
 
     // Outward 3x3 BFS from centerChunk's own sources (no center-distance pruning, no floating-gap shortcut needed).
     private static void drainSelfSourceQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
-        final boolean[] needsLightSec = ws.needsLightSec;
+        final int[] colTopSec = ws.colTopSec;
         final byte[] secFill = ws.secFill;
         final byte[][] secBufs = ws.secBufs;
         final LevelChunkSection[] sections = ws.sections;
@@ -624,7 +624,7 @@ public final class ParallelChunkLighter {
                     toCidx = (nz >> 4) * 3 + (nx >> 4);
                     toLsy = ny >> 4;
                     toSlot = toCidx * lightSecCount + toLsy;
-                    if (toCidx == 4 && !needsLightSec[toSlot]) {
+                    if (toLsy >= colTopSec[toCidx]) {
                         continue;
                     }
                 }

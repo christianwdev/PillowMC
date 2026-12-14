@@ -947,7 +947,7 @@ public final class FastChunkDeserializer {
                     }
                     case "PostProcessing" -> {
                         if (tagId != TAG_LIST) return null;
-                        postProcessing = readPostProcessingDirect(input);
+                        postProcessing = readPostProcessingDirect(input, accounter);
                         if (postProcessing == null) return null;
                     }
                     case "block_ticks" -> {
@@ -1050,14 +1050,14 @@ public final class FastChunkDeserializer {
             Map<String, Holder<Biome>> biomeLookup) throws IOException {
         byte elemType = input.readByte();
         int count = input.readInt();
-        if (count < 0 || count > input.remaining()) return null;
+        if (count < 0 || count > 256 || count > input.remaining()) return null;
         if (count == 0) {
             return new ArrayList<>(0);
         }
         if (elemType != TAG_COMPOUND) {
             return null;
         }
-        List<SerializableChunkData.SectionData> list = new ArrayList<>(count);
+        List<SerializableChunkData.SectionData> list = new ArrayList<>(Math.min(count, 32));
         for (int i = 0; i < count; ++i) {
             int secY = 0;
             boolean hasBs = false;
@@ -1310,10 +1310,12 @@ public final class FastChunkDeserializer {
         return PalettedContainer.unpackDirect(strategy, palette, rawData);
     }
 
-    private static ShortList @Nullable [] readPostProcessingDirect(RegionFile.FastByteArrayDataInput input) throws IOException {
+    private static ShortList @Nullable [] readPostProcessingDirect(RegionFile.FastByteArrayDataInput input, NbtAccounter accounter) throws IOException {
         byte outerType = input.readByte();
         int outerLen = input.readInt();
         if (outerLen < 0 || outerLen > input.remaining() / 5) return null;
+        accounter.accountBytes(36L);
+        accounter.accountBytes(4L, outerLen);
         if (outerLen == 0) {
             return new ShortList[0];
         }
@@ -1325,13 +1327,16 @@ public final class FastChunkDeserializer {
             byte innerType = input.readByte();
             int innerLen = input.readInt();
             if (innerLen < 0) return null;
+            accounter.accountBytes(36L);
+            accounter.accountBytes(4L, innerLen);
             if (innerLen == 0) {
                 continue;
             }
             if (innerType != TAG_SHORT || innerLen > (input.remaining() >>> 1)) {
                 return null;
             }
-            ShortList sl = new ShortArrayList(innerLen);
+            accounter.accountBytes(10L, innerLen);
+            ShortList sl = new ShortArrayList(Math.min(innerLen, 64));
             for (int j = 0; j < innerLen; ++j) {
                 sl.add(input.readShort());
             }
@@ -1343,14 +1348,15 @@ public final class FastChunkDeserializer {
     private static <T> @Nullable List<SavedTick<T>> readTickListDirect(RegionFile.FastByteArrayDataInput input, Map<String, T> lookup) throws IOException {
         byte elemType = input.readByte();
         int count = input.readInt();
-        if (count < 0 || count > input.remaining()) return null;
+        // Each SavedTick compound requires at least 47 wire bytes (6 tagged fields + TAG_END)
+        if (count < 0 || (long) count * 47L > input.remaining()) return null;
         if (count == 0) {
             return List.of();
         }
         if (elemType != TAG_COMPOUND) {
             return null;
         }
-        List<SavedTick<T>> list = new ArrayList<>(count);
+        List<SavedTick<T>> list = new ArrayList<>(Math.min(count, 64));
         for (int i = 0; i < count; ++i) {
             T typeVal = null;
             int x = 0, y = 0, z = 0, delay = 0, prioVal = 0;
@@ -1418,7 +1424,9 @@ public final class FastChunkDeserializer {
             }
             return List.of();
         }
-        List<CompoundTag> list = new ArrayList<>(count);
+        accounter.accountBytes(36L);
+        accounter.accountBytes(4L, count);
+        List<CompoundTag> list = new ArrayList<>(Math.min(count, 64));
         accounter.pushDepth(); // account for enclosing ListTag + root depth
         accounter.pushDepth();
         try {

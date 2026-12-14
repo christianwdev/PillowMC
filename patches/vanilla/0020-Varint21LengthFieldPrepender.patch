@@ -1,35 +1,45 @@
 diff --git a/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java b/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java
-index 7861052..4eeda9e 100644
+index 7861052..6c79f12 100644
 --- a/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java
 +++ b/src/main/java/net/minecraft/network/Varint21LengthFieldPrepender.java
-@@ -1,28 +1,72 @@
+@@ -1,8 +1,10 @@
  package net.minecraft.network;
  
  import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.CompositeByteBuf;
  import io.netty.channel.ChannelHandler.Sharable;
  import io.netty.channel.ChannelHandlerContext;
-+import io.netty.channel.ChannelOutboundHandlerAdapter;
 +import io.netty.channel.ChannelPromise;
  import io.netty.handler.codec.EncoderException;
--import io.netty.handler.codec.MessageToByteEncoder;
+ import io.netty.handler.codec.MessageToByteEncoder;
  
- @Sharable
--public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf> {
-+public class Varint21LengthFieldPrepender extends ChannelOutboundHandlerAdapter {
+@@ -10,14 +12,16 @@ import io.netty.handler.codec.MessageToByteEncoder;
+ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf> {
  
      public static final int MAX_VARINT21_BYTES = 3;
 +    private static final int INLINE_COPY_THRESHOLD = 64;
  
      public Varint21LengthFieldPrepender() {}
  
--    protected void encode(ChannelHandlerContext ctx, ByteBuf msg, ByteBuf out) {
--        int i = msg.readableBytes();
--        int j = VarInt.getByteSize(i);
++    @Override
+     protected void encode(ChannelHandlerContext ctx, ByteBuf msg, ByteBuf out) {
+         int i = msg.readableBytes();
+         int j = VarInt.getByteSize(i);
+ 
+-        if (j > 3) {
++        if (j > MAX_VARINT21_BYTES) {
+             throw new EncoderException("Packet too large: size " + i + " is over 8");
+         } else {
+             out.ensureWritable(j + i);
+@@ -25,4 +29,58 @@ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf>
+             out.writeBytes(msg, msg.readerIndex(), i);
+         }
+     }
++
 +    @Override
 +    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
-+        if (!(msg instanceof ByteBuf buf)) {
-+            ctx.write(msg, promise);
++        if (this.getClass() != Varint21LengthFieldPrepender.class || !(msg instanceof ByteBuf buf)) {
++            super.write(ctx, msg, promise);
 +            return;
 +        }
 +        int len = buf.readableBytes();
@@ -58,13 +68,7 @@ index 7861052..4eeda9e 100644
 +            ctx.write(framed, promise);
 +            return;
 +        }
- 
--        if (j > 3) {
--            throw new EncoderException("Packet too large: size " + i + " is over 8");
--        } else {
--            out.ensureWritable(j + i);
--            VarInt.write(out, i);
--            out.writeBytes(msg, msg.readerIndex(), i);
++
 +        ByteBuf header = null;
 +        CompositeByteBuf composite = null;
 +        try {
@@ -82,7 +86,7 @@ index 7861052..4eeda9e 100644
 +                buf.release();
 +            }
 +            throw t;
-         }
++        }
 +        ctx.write(composite, promise);
-     }
++    }
  }
