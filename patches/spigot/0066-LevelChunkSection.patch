@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6971ac60d..230fa7cbb 100644
+index 6971ac60d..7376c896e 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -12,14 +12,360 @@ import net.minecraft.world.level.material.FluidState;
+@@ -12,14 +12,426 @@ import net.minecraft.world.level.material.FluidState;
  public class LevelChunkSection {
  
      public static final int BIOME_CONTAINER_BITS = 2;
@@ -41,27 +41,90 @@ index 6971ac60d..230fa7cbb 100644
 +    private boolean allowFlatStaging;
 +    private boolean flatHasEmissive;
 +    private volatile short @org.jspecify.annotations.Nullable [] cachedEmissiveOffsets;
-+    // PillowMC: cached palette-level WalkNodeEvaluator neighbor-hazard check (0 = unknown, 1 = hazard-free, 2 = maybe-has-hazard)
-+    private byte cachedPathHazardState;
-+    private int cachedPathHazardEpoch;
-+    private long cachedPathHazardStatesVer;
-+    // PillowMC: cached palette-level redstone signal checks (0 = unknown, 1 = none, 2 = maybe-has)
-+    private byte cachedDirectSignalState;
-+    private long cachedDirectSignalStatesVer;
-+    private byte cachedSignalState;
-+    private long cachedSignalStatesVer;
-+    // PillowMC: cached palette-level large-collision / moving-piston check (0 = unknown, 1 = none, 2 = maybe-has)
-+    private byte cachedLargeCollisionState;
-+    private long cachedLargeCollisionStatesVer;
-+    private byte cachedComparatorState;
-+    private long cachedComparatorStatesVer;
-+    // PillowMC: exact per-section block counts synchronized with states.pillowModVersion (eliminates PalettedContainer.maybeHas scans on air/block toggles)
++    // PillowMC: single atomic 64-bit word packing 16-bit tagEpoch (bits 48..63) + 37-bit states.pillowModVersion (bits 11..47) + 11 capability/valid bits (bits 0..10).
++    // Eliminates 56 bytes per section AND guarantees concurrent readers (e.g. WorldGenRegion generateSpawn) can never publish
++    // a stale version-N or old-tagEpoch capability result under a newer version/epoch header.
++    // Bit layout of low 11 bits:
++    //   [0..1] pathHazard (0=unknown, 1=none, 2=maybe) | [2..3] directSignal | [4..5] signal | [6..7] largeCollision | [8..9] comparator | [10] specialCountsValid
++    private static final int SHIFT_PATH_HAZARD = 0;
++    private static final int SHIFT_DIRECT_SIGNAL = 2;
++    private static final int SHIFT_SIGNAL = 4;
++    private static final int SHIFT_LARGE_COLLISION = 6;
++    private static final int SHIFT_COMPARATOR = 8;
++    private static final int BIT_SPECIAL_VALID = 1 << 10;
++    private static final int MASK_ALL_2BIT = 0x3FF;
++    private static final int MASK_ALL_BITS = 0x7FF;
++    private static final int VER_SHIFT = 11;
++    private static final int EPOCH_BITS = 16;
++    private static final int VER_BITS = 64 - VER_SHIFT - EPOCH_BITS; // 37 bits (>137 billion edits/section)
++    private static final long VER_MASK = (1L << VER_BITS) - 1L;
++    private static final long EPOCH_MASK = (1L << EPOCH_BITS) - 1L;
++    private static final java.lang.invoke.VarHandle CACHE_META_VH;
++    static {
++        try {
++            CACHE_META_VH = java.lang.invoke.MethodHandles.lookup()
++                    .findVarHandle(LevelChunkSection.class, "cachedStateMeta", long.class);
++        } catch (ReflectiveOperationException ex) {
++            throw new ExceptionInInitializerError(ex);
++        }
++    }
++    private volatile long cachedStateMeta;
++    // PillowMC: exact per-section block counts synchronized with cachedStateMeta (eliminates PalettedContainer.maybeHas scans on air/block toggles)
 +    private short signalBlockCount;
 +    private short directSignalBlockCount;
 +    private short largeCollisionBlockCount;
 +    private short comparatorBlockCount;
-+    private long specialCountsStatesVer;
-+    private boolean specialCountsValid;
++
++    private static long makeKey(long statesVer, int epoch) {
++        return (((long) epoch & EPOCH_MASK) << VER_BITS) | (statesVer & VER_MASK);
++    }
++
++    private static long packMeta(long statesVer, int bits) {
++        return (makeKey(statesVer, FlatBlockStateIndex.tagEpoch()) << VER_SHIFT) | (bits & (long) MASK_ALL_BITS);
++    }
++
++    private int readCacheBits(long statesVer, int epoch) {
++        long meta = this.cachedStateMeta;
++        return (meta != 0L && (meta >>> VER_SHIFT) == makeKey(statesVer, epoch)) ? (int) (meta & MASK_ALL_BITS) : 0;
++    }
++
++    private void publishCache2Bit(long statesVer, int epoch, int shift, boolean has) {
++        if (this.states.pillowModVersion != statesVer || FlatBlockStateIndex.tagEpoch() != epoch) {
++            return;
++        }
++        long key = makeKey(statesVer, epoch);
++        long setVal = (has ? 2L : 1L) << shift;
++        long mask = 3L << shift;
++        for (int attempt = 0; attempt < 2; ++attempt) {
++            long cur = this.cachedStateMeta;
++            long curKey = cur >>> VER_SHIFT;
++            long next;
++            if (cur != 0L && curKey == key) {
++                next = (cur & ~mask) | setVal;
++            } else if (cur == 0L || curKey < key) {
++                next = (key << VER_SHIFT) | setVal;
++            } else {
++                return;
++            }
++            if (CACHE_META_VH.compareAndSet(this, cur, next)) {
++                if (this.states.pillowModVersion != statesVer || FlatBlockStateIndex.tagEpoch() != epoch) {
++                    CACHE_META_VH.compareAndSet(this, next, 0L);
++                }
++                return;
++            }
++        }
++    }
++
++    private void clearPathHazardBit() {
++        long mask = ~(3L << SHIFT_PATH_HAZARD);
++        while (true) {
++            long cur = this.cachedStateMeta;
++            long next = cur & mask;
++            if (cur == next || CACHE_META_VH.compareAndSet(this, cur, next)) {
++                return;
++            }
++        }
++    }
 +
 +    // All direct writers must record the state before overwriting the cell.
 +    public void setFlatId(short[] cells, int index, short stateId) {
@@ -123,14 +186,13 @@ index 6971ac60d..230fa7cbb 100644
 +        }
 +        int epoch = FlatBlockStateIndex.tagEpoch();
 +        long statesVer = this.states.pillowModVersion;
-+        byte st = this.cachedPathHazardState;
-+        if (st != 0 && this.cachedPathHazardEpoch == epoch && this.cachedPathHazardStatesVer == statesVer) {
++        int bits = this.readCacheBits(statesVer, epoch);
++        int st = (bits >>> SHIFT_PATH_HAZARD) & 3;
++        if (st != 0) {
 +            return st == 2;
 +        }
 +        boolean has = this.states.maybeHas(net.minecraft.world.level.pathfinder.WalkNodeEvaluator.NEIGHBOR_HAZARD_PREDICATE);
-+        this.cachedPathHazardEpoch = epoch;
-+        this.cachedPathHazardStatesVer = statesVer;
-+        this.cachedPathHazardState = has ? (byte) 2 : (byte) 1;
++        this.publishCache2Bit(statesVer, epoch, SHIFT_PATH_HAZARD, has);
 +        return has;
 +    }
 +
@@ -141,17 +203,18 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
++        int epoch = FlatBlockStateIndex.tagEpoch();
 +        long statesVer = this.states.pillowModVersion;
-+        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++        int bits = this.readCacheBits(statesVer, epoch);
++        if ((bits & BIT_SPECIAL_VALID) != 0) {
 +            return this.directSignalBlockCount > 0;
 +        }
-+        byte st = this.cachedDirectSignalState;
-+        if (st != 0 && this.cachedDirectSignalStatesVer == statesVer) {
++        int st = (bits >>> SHIFT_DIRECT_SIGNAL) & 3;
++        if (st != 0) {
 +            return st == 2;
 +        }
 +        boolean has = this.states.maybeHas(DIRECT_SIGNAL_PREDICATE);
-+        this.cachedDirectSignalStatesVer = statesVer;
-+        this.cachedDirectSignalState = has ? (byte) 2 : (byte) 1;
++        this.publishCache2Bit(statesVer, epoch, SHIFT_DIRECT_SIGNAL, has);
 +        return has;
 +    }
 +
@@ -162,17 +225,18 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
++        int epoch = FlatBlockStateIndex.tagEpoch();
 +        long statesVer = this.states.pillowModVersion;
-+        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++        int bits = this.readCacheBits(statesVer, epoch);
++        if ((bits & BIT_SPECIAL_VALID) != 0) {
 +            return this.signalBlockCount > 0;
 +        }
-+        byte st = this.cachedSignalState;
-+        if (st != 0 && this.cachedSignalStatesVer == statesVer) {
++        int st = (bits >>> SHIFT_SIGNAL) & 3;
++        if (st != 0) {
 +            return st == 2;
 +        }
 +        boolean has = this.states.maybeHas(SIGNAL_PREDICATE);
-+        this.cachedSignalStatesVer = statesVer;
-+        this.cachedSignalState = has ? (byte) 2 : (byte) 1;
++        this.publishCache2Bit(statesVer, epoch, SHIFT_SIGNAL, has);
 +        return has;
 +    }
 +
@@ -183,17 +247,18 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
++        int epoch = FlatBlockStateIndex.tagEpoch();
 +        long statesVer = this.states.pillowModVersion;
-+        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++        int bits = this.readCacheBits(statesVer, epoch);
++        if ((bits & BIT_SPECIAL_VALID) != 0) {
 +            return this.largeCollisionBlockCount > 0;
 +        }
-+        byte st = this.cachedLargeCollisionState;
-+        if (st != 0 && this.cachedLargeCollisionStatesVer == statesVer) {
++        int st = (bits >>> SHIFT_LARGE_COLLISION) & 3;
++        if (st != 0) {
 +            return st == 2;
 +        }
 +        boolean has = this.states.maybeHas(LARGE_COLLISION_PREDICATE);
-+        this.cachedLargeCollisionStatesVer = statesVer;
-+        this.cachedLargeCollisionState = has ? (byte) 2 : (byte) 1;
++        this.publishCache2Bit(statesVer, epoch, SHIFT_LARGE_COLLISION, has);
 +        return has;
 +    }
 +
@@ -204,17 +269,18 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.flatIds != null) {
 +            return true;
 +        }
++        int epoch = FlatBlockStateIndex.tagEpoch();
 +        long statesVer = this.states.pillowModVersion;
-+        if (this.specialCountsValid && this.specialCountsStatesVer == statesVer) {
++        int bits = this.readCacheBits(statesVer, epoch);
++        if ((bits & BIT_SPECIAL_VALID) != 0) {
 +            return this.comparatorBlockCount > 0;
 +        }
-+        byte st = this.cachedComparatorState;
-+        if (st != 0 && this.cachedComparatorStatesVer == statesVer) {
++        int st = (bits >>> SHIFT_COMPARATOR) & 3;
++        if (st != 0) {
 +            return st == 2;
 +        }
 +        boolean has = this.states.maybeHas(COMPARATOR_PREDICATE);
-+        this.cachedComparatorStatesVer = statesVer;
-+        this.cachedComparatorState = has ? (byte) 2 : (byte) 1;
++        this.publishCache2Bit(statesVer, epoch, SHIFT_COMPARATOR, has);
 +        return has;
 +    }
 +
@@ -305,7 +371,7 @@ index 6971ac60d..230fa7cbb 100644
 +    }
 +
 +    public void finishFastFlatFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid, boolean hasEmissive) {
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        this.nonEmptyBlockCount = (short) nonEmpty;
 +        this.fluidCount = (short) fluid;
 +        this.tickingBlockCount = (short) tickingBlock;
@@ -328,7 +394,7 @@ index 6971ac60d..230fa7cbb 100644
 +            return;
 +        }
 +        this.states.packFromFlatIds(flat, FlatBlockStateIndex.byIdTable(), this.flatPalette);
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        this.flatPalette = null;
 +        this.flatIds = null;
 +        this.cachedEmissiveOffsets = null;
@@ -363,15 +429,14 @@ index 6971ac60d..230fa7cbb 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -37,14 +383,72 @@ public class LevelChunkSection {
+@@ -37,14 +449,70 @@ public class LevelChunkSection {
      public LevelChunkSection(PalettedContainerFactory containerFactory) {
          this.states = containerFactory.createForBlockStates();
          this.biomes = containerFactory.createForBiomes();
 +        if (this.states.getClass() == PalettedContainer.class) {
 +            BlockState single = this.states.getSingleValue();
 +            if (single != null && single.isAir()) {
-+                this.specialCountsStatesVer = this.states.pillowModVersion;
-+                this.specialCountsValid = true;
++                this.cachedStateMeta = packMeta(this.states.pillowModVersion, BIT_SPECIAL_VALID);
 +            }
 +        }
      }
@@ -405,8 +470,7 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
-+        this.cachedPathHazardState = 0;
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -438,14 +502,14 @@ index 6971ac60d..230fa7cbb 100644
      }
  
      public void acquire() {
-@@ -60,12 +464,120 @@ public class LevelChunkSection {
+@@ -60,12 +528,114 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
-+        this.cachedPathHazardState = 0;
++        this.clearPathHazardBit();
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            BlockState single = this.states.getSingleValue();
@@ -498,19 +562,20 @@ index 6971ac60d..230fa7cbb 100644
 +            }
 +
 +            long newVer = this.states.pillowModVersion;
++            int epoch = FlatBlockStateIndex.tagEpoch();
 +            if (blockstate1 == state) {
 +                if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1L) {
-+                    if (this.specialCountsValid && this.specialCountsStatesVer == prevVer) this.specialCountsStatesVer = newVer;
-+                    if (this.cachedSignalState != 0 && this.cachedSignalStatesVer == prevVer) this.cachedSignalStatesVer = newVer;
-+                    if (this.cachedDirectSignalState != 0 && this.cachedDirectSignalStatesVer == prevVer) this.cachedDirectSignalStatesVer = newVer;
-+                    if (this.cachedLargeCollisionState != 0 && this.cachedLargeCollisionStatesVer == prevVer) this.cachedLargeCollisionStatesVer = newVer;
-+                    if (this.cachedComparatorState != 0 && this.cachedComparatorStatesVer == prevVer) this.cachedComparatorStatesVer = newVer;
++                    int prevBits = this.readCacheBits(prevVer, epoch);
++                    if (prevBits != 0) {
++                        this.cachedStateMeta = (makeKey(newVer, epoch) << VER_SHIFT) | (prevBits & (long) MASK_ALL_BITS);
++                    }
 +                }
 +                return blockstate1;
 +            }
 +            // PillowMC: maintain exact per-section counts or preserve palette-level capability caches across single standard-container edits
 +            if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1L) {
-+                if (this.specialCountsValid && this.specialCountsStatesVer == prevVer) {
++                int bits = this.readCacheBits(prevVer, epoch);
++                if ((bits & BIT_SPECIAL_VALID) != 0) {
 +                    if (!blockstate1.isAir()) {
 +                        if (blockstate1.pillowMayEmitSignal()) --this.signalBlockCount;
 +                        if (blockstate1.pillowMayEmitDirectSignal()) --this.directSignalBlockCount;
@@ -523,47 +588,40 @@ index 6971ac60d..230fa7cbb 100644
 +                        if (state.hasLargeCollisionShape() || state.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON)) ++this.largeCollisionBlockCount;
 +                        if (state.is(net.minecraft.world.level.block.Blocks.COMPARATOR)) ++this.comparatorBlockCount;
 +                    }
-+                    this.specialCountsStatesVer = newVer;
++                    this.cachedStateMeta = (makeKey(newVer, epoch) << VER_SHIFT) | BIT_SPECIAL_VALID;
++                } else if ((bits & MASK_ALL_2BIT) != 0) {
++                    int nextBits = 0;
++                    int sig = (bits >>> SHIFT_SIGNAL) & 3;
++                    if (sig != 0) {
++                        if (SIGNAL_PREDICATE.test(state)) nextBits |= 2 << SHIFT_SIGNAL;
++                        else if (sig == 1) nextBits |= 1 << SHIFT_SIGNAL;
++                    }
++                    int dsig = (bits >>> SHIFT_DIRECT_SIGNAL) & 3;
++                    if (dsig != 0) {
++                        if (DIRECT_SIGNAL_PREDICATE.test(state)) nextBits |= 2 << SHIFT_DIRECT_SIGNAL;
++                        else if (dsig == 1) nextBits |= 1 << SHIFT_DIRECT_SIGNAL;
++                    }
++                    int lcol = (bits >>> SHIFT_LARGE_COLLISION) & 3;
++                    if (lcol != 0) {
++                        if (LARGE_COLLISION_PREDICATE.test(state)) nextBits |= 2 << SHIFT_LARGE_COLLISION;
++                        else if (lcol == 1) nextBits |= 1 << SHIFT_LARGE_COLLISION;
++                    }
++                    int comp = (bits >>> SHIFT_COMPARATOR) & 3;
++                    if (comp != 0) {
++                        if (COMPARATOR_PREDICATE.test(state)) nextBits |= 2 << SHIFT_COMPARATOR;
++                        else if (comp == 1) nextBits |= 1 << SHIFT_COMPARATOR;
++                    }
++                    this.cachedStateMeta = nextBits != 0 ? ((makeKey(newVer, epoch) << VER_SHIFT) | nextBits) : 0L;
 +                } else {
-+                    this.specialCountsValid = false;
-+                    if (this.cachedSignalState != 0 && this.cachedSignalStatesVer == prevVer) {
-+                        if (SIGNAL_PREDICATE.test(state)) {
-+                            this.cachedSignalState = 2;
-+                            this.cachedSignalStatesVer = newVer;
-+                        } else if (this.cachedSignalState == 1) {
-+                            this.cachedSignalStatesVer = newVer;
-+                        }
-+                    }
-+                    if (this.cachedDirectSignalState != 0 && this.cachedDirectSignalStatesVer == prevVer) {
-+                        if (DIRECT_SIGNAL_PREDICATE.test(state)) {
-+                            this.cachedDirectSignalState = 2;
-+                            this.cachedDirectSignalStatesVer = newVer;
-+                        } else if (this.cachedDirectSignalState == 1) {
-+                            this.cachedDirectSignalStatesVer = newVer;
-+                        }
-+                    }
-+                    if (this.cachedLargeCollisionState != 0 && this.cachedLargeCollisionStatesVer == prevVer) {
-+                        if (LARGE_COLLISION_PREDICATE.test(state)) {
-+                            this.cachedLargeCollisionState = 2;
-+                            this.cachedLargeCollisionStatesVer = newVer;
-+                        } else if (this.cachedLargeCollisionState == 1) {
-+                            this.cachedLargeCollisionStatesVer = newVer;
-+                        }
-+                    }
-+                    if (this.cachedComparatorState != 0 && this.cachedComparatorStatesVer == prevVer) {
-+                        if (COMPARATOR_PREDICATE.test(state)) {
-+                            this.cachedComparatorState = 2;
-+                            this.cachedComparatorStatesVer = newVer;
-+                        } else if (this.cachedComparatorState == 1) {
-+                            this.cachedComparatorStatesVer = newVer;
-+                        }
-+                    }
++                    this.cachedStateMeta = 0L;
 +                }
++            } else {
++                this.cachedStateMeta = 0L;
 +            }
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +615,146 @@ public class LevelChunkSection {
+@@ -103,6 +673,142 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -572,7 +630,7 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
-+        this.cachedPathHazardState = 0;
++        this.cachedStateMeta = 0L;
 +        int id = FlatBlockStateIndex.idOf(state);
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging && id >= 0) flat = this.materializeFlatIfDifferent(state);
@@ -613,10 +671,9 @@ index 6971ac60d..230fa7cbb 100644
 +                this.largeCollisionBlockCount = (state.hasLargeCollisionShape() || state.is(net.minecraft.world.level.block.Blocks.MOVING_PISTON)) ? (short) 4096 : 0;
 +                this.comparatorBlockCount = state.is(net.minecraft.world.level.block.Blocks.COMPARATOR) ? (short) 4096 : 0;
 +            }
-+            this.specialCountsStatesVer = this.states.pillowModVersion;
-+            this.specialCountsValid = true;
++            this.cachedStateMeta = packMeta(this.states.pillowModVersion, BIT_SPECIAL_VALID);
 +        } else {
-+            this.specialCountsValid = false;
++            this.cachedStateMeta = 0L;
 +        }
 +    }
 +
@@ -630,8 +687,7 @@ index 6971ac60d..230fa7cbb 100644
 +    }
 +
 +    public void finishFastAirFill(int nonEmpty, int fluid, int tickingBlock, int tickingFluid) {
-+        this.cachedPathHazardState = 0;
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        this.nonEmptyBlockCount = (short) nonEmpty;
 +        this.fluidCount = (short) fluid;
 +        this.tickingBlockCount = (short) tickingBlock;
@@ -643,8 +699,7 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
-+        this.cachedPathHazardState = 0;
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -670,8 +725,7 @@ index 6971ac60d..230fa7cbb 100644
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
-+        this.cachedPathHazardState = 0;
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        short[] flat = this.flatIds;
 +        if (flat == null && this.allowFlatStaging) {
 +            flat = this.materializeFlatIfDifferent(state);
@@ -710,11 +764,11 @@ index 6971ac60d..230fa7cbb 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,12 +776,20 @@ public class LevelChunkSection {
+@@ -124,12 +830,20 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
-+        this.cachedPathHazardState = 0;
++        this.cachedStateMeta = 0L;
 +        if (this.flatIds != null) {
 +            this.packFlatStates(false);
 +        }
@@ -731,7 +785,7 @@ index 6971ac60d..230fa7cbb 100644
  
              InnerBlockCounter() {
                  Objects.requireNonNull(LevelChunkSection.this);
-@@ -142,6 +802,18 @@ public class LevelChunkSection {
+@@ -142,6 +856,18 @@ public class LevelChunkSection {
                      if (state.isRandomlyTicking()) {
                          this.tickingBlockCount += count;
                      }
@@ -750,7 +804,7 @@ index 6971ac60d..230fa7cbb 100644
  
                      FluidState fluidstate = state.getFluidState();
  
-@@ -158,14 +830,28 @@ public class LevelChunkSection {
+@@ -158,14 +884,27 @@ public class LevelChunkSection {
  
          InnerBlockCounter innerblockcounter = new InnerBlockCounter();
  
@@ -765,10 +819,9 @@ index 6971ac60d..230fa7cbb 100644
 +        this.largeCollisionBlockCount = (short) innerblockcounter.largeCollisionBlockCount;
 +        this.comparatorBlockCount = (short) innerblockcounter.comparatorBlockCount;
 +        if (this.states.getClass() == PalettedContainer.class && this.states.pillowModVersion == statesVer) {
-+            this.specialCountsStatesVer = statesVer;
-+            this.specialCountsValid = true;
++            this.cachedStateMeta = packMeta(statesVer, BIT_SPECIAL_VALID);
 +        } else {
-+            this.specialCountsValid = false;
++            this.cachedStateMeta = 0L;
 +        }
      }
  
@@ -779,15 +832,14 @@ index 6971ac60d..230fa7cbb 100644
          return this.states;
      }
  
-@@ -174,6 +860,16 @@ public class LevelChunkSection {
+@@ -174,6 +913,15 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
 +        if (this.cachedEmissiveOffsets != null) {
 +            this.cachedEmissiveOffsets = null;
 +        }
-+        this.cachedPathHazardState = 0;
-+        this.specialCountsValid = false;
++        this.cachedStateMeta = 0L;
 +        if (this.flatIds != null) {
 +            this.flatIds = null;
 +            this.flatPalette = null;
@@ -796,7 +848,7 @@ index 6971ac60d..230fa7cbb 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -191,6 +887,9 @@ public class LevelChunkSection {
+@@ -191,6 +939,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -806,7 +858,7 @@ index 6971ac60d..230fa7cbb 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -198,10 +897,28 @@ public class LevelChunkSection {
+@@ -198,10 +949,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {
@@ -835,7 +887,7 @@ index 6971ac60d..230fa7cbb 100644
          return this.states.maybeHas(predicate);
      }
  
-@@ -217,7 +934,6 @@ public class LevelChunkSection {
+@@ -217,7 +986,6 @@ public class LevelChunkSection {
  
      public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
          PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();

@@ -46,7 +46,7 @@ Keep `-XX:AOTCache` and `--add-modules=jdk.incubator.vector` as separate launch 
 
 ## Configuration and commands
 
-PillowMC creates `pillow.yml` alongside `spigot.yml` with strict-parity defaults for compression (`fast-deflate`, `packet-deflate-level`, `chunk-deflate-level`, `adaptive-chunk-deflate`, `native-packets`, `libdeflate-path`), worldgen (`parallel-lighting`, startup-only `serial-features`), networking (`tick-packet-batching`), and pregeneration (`max-in-flight-tiles`). Explicit `-Dpillowmc.*` JVM properties always take precedence over `pillow.yml`.
+PillowMC creates `pillow.yml` alongside `spigot.yml` with strict-parity defaults for compression (`fast-deflate`, `packet-deflate-level`, `chunk-deflate-level`, `adaptive-chunk-deflate`, `native-packets`, `libdeflate-path`), worldgen (`parallel-lighting`, startup-only `serial-features`), networking (`tick-packet-batching`), storage (`auto-truncate-regions`), and pregeneration (`max-in-flight-tiles`). Explicit `-Dpillowmc.*` JVM properties always take precedence over `pillow.yml`.
 
 Run `/pillow` (alias `/pillowmc`) from the console or as an operator:
 
@@ -55,6 +55,7 @@ Run `/pillow` (alias `/pillowmc`) from the console or as an operator:
 | `/pillow status` | `pillowmc.status` | Inspect live TPS, MSPT, heap/non-heap memory, GC, loaded chunks/entities, runtime flags, and active `pillow.yml` settings. |
 | `/pillow reload` | `pillowmc.reload` | Safely hot-reload `pillow.yml` without restarting (keeps prior settings on YAML syntax errors). |
 | `/pillow aot` | `pillowmc.status` | Inspect Java 25 AOT Cache launch status and setup commands. |
+| `/pillow compact [world]` | `pillowmc.compact` | Crash-safely defragment Anvil `.mca` region files asynchronously without blocking live chunk reads or saves. |
 | `/pillow pregen 0 0 1024 world` | `pillowmc.pregen` | Generate a square centered at `(0, 0)` with a 1,024-block radius in `world`. |
 | `/pillow pregen status` / `cancel` | `pillowmc.pregen` | Check or cancel the active pregeneration job and release its temporary chunk tickets. |
 

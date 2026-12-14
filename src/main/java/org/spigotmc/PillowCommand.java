@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.TickTask;
@@ -36,11 +37,12 @@ import org.bukkit.craftbukkit.CraftWorld;
 public class PillowCommand extends Command {
 
     private static final AtomicReference<PregenJob> ACTIVE_JOB = new AtomicReference<>();
+    private static final AtomicBoolean COMPACTING = new AtomicBoolean(false);
 
     public PillowCommand(String name) {
         super(name);
-        this.description = "PillowMC diagnostics, configuration reload, AOT status, and async world pregeneration";
-        this.usageMessage = "/pillow <status | reload | aot | pregen <centerX> <centerZ> <radiusBlocks> [world] | pregen status | pregen cancel>";
+        this.description = "PillowMC diagnostics, configuration reload, AOT status, region compaction, and async world pregeneration";
+        this.usageMessage = "/pillow <status | reload | aot | compact [world] | pregen <centerX> <centerZ> <radiusBlocks> [world] | pregen status | pregen cancel>";
         this.setAliases(List.of("pillowmc"));
     }
 
@@ -58,7 +60,8 @@ public class PillowCommand extends Command {
             if (!sender.hasPermission("pillowmc.admin")
                     && !sender.hasPermission("pillowmc.pregen")
                     && !sender.hasPermission("pillowmc.status")
-                    && !sender.hasPermission("pillowmc.reload")) {
+                    && !sender.hasPermission("pillowmc.reload")
+                    && !sender.hasPermission("pillowmc.compact")) {
                 sender.sendMessage(ChatColor.RED + "I'm sorry, but you do not have permission to perform this command.");
                 return true;
             }
@@ -66,6 +69,7 @@ public class PillowCommand extends Command {
             sender.sendMessage(ChatColor.YELLOW + "  /pillow status" + ChatColor.GRAY + " - Server TPS, MSPT, memory, GC, worlds, and active config");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow reload" + ChatColor.GRAY + " - Reload pillow.yml without restarting");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow aot" + ChatColor.GRAY + " - Inspect Java 25 AOT Cache status and setup commands");
+            sender.sendMessage(ChatColor.YELLOW + "  /pillow compact [world]" + ChatColor.GRAY + " - Defragment Anvil .mca region files asynchronously");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow pregen <centerX> <centerZ> <radiusBlocks> [world]" + ChatColor.GRAY + " - Start async pregen");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow pregen status | cancel" + ChatColor.GRAY + " - Inspect or stop active pregen");
             return true;
@@ -84,6 +88,11 @@ public class PillowCommand extends Command {
         if (sub.equals("aot")) {
             if (!requireSubPermission(sender, "pillowmc.status")) return true;
             executeAot(sender);
+            return true;
+        }
+        if (sub.equals("compact")) {
+            if (!requireSubPermission(sender, "pillowmc.compact")) return true;
+            executeCompact(sender, args);
             return true;
         }
         if (!sub.equals("pregen")) {
@@ -165,19 +174,35 @@ public class PillowCommand extends Command {
         List<String> out = new ArrayList<>();
         if (args.length == 1) {
             String prefix = args[0].toLowerCase(Locale.ROOT);
-            for (String opt : List.of("status", "reload", "aot", "pregen", "help")) {
-                if (opt.startsWith(prefix)) {
-                    out.add(opt);
+            boolean admin = sender.hasPermission("pillowmc.admin");
+            boolean canStatus = admin || sender.hasPermission("pillowmc.status");
+            boolean canReload = admin || sender.hasPermission("pillowmc.reload");
+            boolean canCompact = admin || sender.hasPermission("pillowmc.compact");
+            boolean canPregen = admin || sender.hasPermission("pillowmc.pregen");
+            if (canStatus && "status".startsWith(prefix)) out.add("status");
+            if (canReload && "reload".startsWith(prefix)) out.add("reload");
+            if (canStatus && "aot".startsWith(prefix)) out.add("aot");
+            if (canCompact && "compact".startsWith(prefix)) out.add("compact");
+            if (canPregen && "pregen".startsWith(prefix)) out.add("pregen");
+            if ((canStatus || canReload || canCompact || canPregen) && "help".startsWith(prefix)) out.add("help");
+        } else if (args.length == 2 && args[0].equalsIgnoreCase("compact")
+                && (sender.hasPermission("pillowmc.compact") || sender.hasPermission("pillowmc.admin"))) {
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            for (World world : Bukkit.getWorlds()) {
+                if (world.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                    out.add(world.getName());
                 }
             }
-        } else if (args.length == 2 && args[0].equalsIgnoreCase("pregen")) {
+        } else if (args.length == 2 && args[0].equalsIgnoreCase("pregen")
+                && (sender.hasPermission("pillowmc.pregen") || sender.hasPermission("pillowmc.admin"))) {
             String prefix = args[1].toLowerCase(Locale.ROOT);
             for (String opt : List.of("status", "cancel", "0")) {
                 if (opt.startsWith(prefix)) {
                     out.add(opt);
                 }
             }
-        } else if (args.length == 5 && args[0].equalsIgnoreCase("pregen")) {
+        } else if (args.length == 5 && args[0].equalsIgnoreCase("pregen")
+                && (sender.hasPermission("pillowmc.pregen") || sender.hasPermission("pillowmc.admin"))) {
             String prefix = args[4].toLowerCase(Locale.ROOT);
             for (World world : Bukkit.getWorlds()) {
                 if (world.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
@@ -258,12 +283,13 @@ public class PillowCommand extends Command {
                 vectorApi ? "on" : "off",
                 libdeflateStatus));
         sender.sendMessage(String.format(Locale.ROOT,
-                "%s  Config: fastDeflate=%s (pktLvl=%d, chunkLvl=%d, adaptive=%s, nativePkt=%s) | parallelLight=%s | serialFeat=%s | tickBatch=%s | pregenTiles=%d",
+                "%s  Config: fastDeflate=%s (pktLvl=%d, chunkLvl=%d, adaptive=%s, nativePkt=%s) | parallelLight=%s | serialFeat=%s | tickBatch=%s | autoTruncate=%s | pregenTiles=%d",
                 ChatColor.GRAY,
                 FastDeflater.isEnabled(), PillowConfig.packetDeflateLevel(), PillowConfig.chunkDeflateLevel(),
                 PillowConfig.adaptiveChunkDeflate(), PillowConfig.nativePackets(),
                 PillowConfig.parallelLighting(), PillowConfig.serialFeatures(),
-                PillowConfig.tickPacketBatching(), PillowConfig.resolvePregenMaxInFlight()));
+                PillowConfig.tickPacketBatching(), PillowConfig.autoTruncateRegions(),
+                PillowConfig.resolvePregenMaxInFlight()));
 
         PregenJob job = ACTIVE_JOB.get();
         if (job != null) {
@@ -280,11 +306,11 @@ public class PillowCommand extends Command {
         String newLib = PillowConfig.libdeflatePath();
         boolean libChanged = !java.util.Objects.equals(prevLib, newLib);
         sender.sendMessage(String.format(Locale.ROOT,
-                "%s[PillowMC] Reloaded pillow.yml (fastDeflate=%s, pktLvl=%d, chunkLvl=%d, parallelLight=%s, tickBatch=%s, pregenTiles=%d).",
+                "%s[PillowMC] Reloaded pillow.yml (fastDeflate=%s, pktLvl=%d, chunkLvl=%d, parallelLight=%s, tickBatch=%s, autoTruncate=%s, pregenTiles=%d).",
                 ChatColor.GREEN,
                 FastDeflater.isEnabled(), PillowConfig.packetDeflateLevel(), PillowConfig.chunkDeflateLevel(),
                 PillowConfig.parallelLighting(), PillowConfig.tickPacketBatching(),
-                PillowConfig.resolvePregenMaxInFlight()));
+                PillowConfig.autoTruncateRegions(), PillowConfig.resolvePregenMaxInFlight()));
         if (libChanged) {
             sender.sendMessage(ChatColor.YELLOW + "[PillowMC] Note: settings.compression.libdeflate-path changes require a server restart.");
         }
@@ -315,6 +341,77 @@ public class PillowCommand extends Command {
         sender.sendMessage(ChatColor.GRAY + "  Linux/macOS: ./scripts/pillow-aot.sh --jar pillow.jar --accept-eula");
         sender.sendMessage(ChatColor.GRAY + "  Windows:     .\\scripts\\pillow-aot.ps1 -Jar pillow.jar -AcceptEula");
         sender.sendMessage(ChatColor.GRAY + "  Note: Rebuild pillow.aot after updating PillowMC or Java; do not combine with jdk.incubator.vector.");
+    }
+
+    private static void executeCompact(CommandSender sender, String[] args) {
+        if (args.length > 2) {
+            sender.sendMessage(ChatColor.RED + "Usage: /pillow compact [world]");
+            return;
+        }
+        World bukkitWorld;
+        if (args.length == 2) {
+            bukkitWorld = Bukkit.getWorld(args[1]);
+            if (bukkitWorld == null) {
+                sender.sendMessage(ChatColor.RED + "[PillowMC] Unknown world: " + args[1]);
+                return;
+            }
+        } else {
+            List<World> worlds = Bukkit.getWorlds();
+            if (worlds.isEmpty()) {
+                sender.sendMessage(ChatColor.RED + "[PillowMC] No loaded worlds.");
+                return;
+            }
+            bukkitWorld = worlds.get(0);
+        }
+        if (!(bukkitWorld instanceof CraftWorld cw)) {
+            sender.sendMessage(ChatColor.RED + "[PillowMC] Cannot compact non-CraftWorld: " + bukkitWorld.getName());
+            return;
+        }
+        if (!COMPACTING.compareAndSet(false, true)) {
+            sender.sendMessage(ChatColor.RED + "[PillowMC] A region compaction job is already running.");
+            return;
+        }
+        try {
+            String worldName = bukkitWorld.getName();
+            long startNs = System.nanoTime();
+            sender.sendMessage(ChatColor.AQUA + "[PillowMC] Compacting Anvil region files for " + worldName + " asynchronously...");
+            cw.getHandle().getChunkSource().chunkMap.compactRegions().whenComplete((summary, error) -> {
+                COMPACTING.set(false);
+                double elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0;
+                String message;
+                if (error != null) {
+                    Bukkit.getLogger().log(java.util.logging.Level.WARNING, "[PillowMC] Region compaction failed for " + worldName, error);
+                    message = ChatColor.RED + "[PillowMC] Region compaction failed for " + worldName + " (check server log).";
+                } else {
+                    long saved = Math.max(0L, summary.bytesBefore() - summary.bytesAfter());
+                    double beforeMiB = summary.bytesBefore() / (1024.0 * 1024.0);
+                    double afterMiB = summary.bytesAfter() / (1024.0 * 1024.0);
+                    double savedMiB = saved / (1024.0 * 1024.0);
+                    double pct = summary.bytesBefore() > 0L ? (100.0 * saved / summary.bytesBefore()) : 0.0;
+                    message = String.format(Locale.ROOT,
+                            "%s[PillowMC] Compacted %s: %d/%d region files (%d chunks, %d skipped), reclaimed %.2f MiB (%.2f -> %.2f MiB, -%.1f%%) in %.2fs.",
+                            ChatColor.GREEN, worldName, summary.compactedFiles(), summary.scannedFiles(),
+                            summary.liveChunks(), summary.skippedFiles(), savedMiB, beforeMiB, afterMiB, pct, elapsedSec);
+                }
+                if (!(sender instanceof org.bukkit.command.ConsoleCommandSender)) {
+                    Bukkit.getLogger().info(ChatColor.stripColor(message));
+                }
+                MinecraftServer srv = MinecraftServer.getServer();
+                if (srv != null && srv.isRunning() && !srv.isStopped()) {
+                    try {
+                        srv.execute(() -> sender.sendMessage(message));
+                        return;
+                    } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                    }
+                }
+                if (sender instanceof org.bukkit.command.ConsoleCommandSender) {
+                    Bukkit.getLogger().info(ChatColor.stripColor(message));
+                }
+            });
+        } catch (Throwable t) {
+            COMPACTING.set(false);
+            throw t;
+        }
     }
 
     private static boolean hasJvmArg(List<String> args, String needle) {

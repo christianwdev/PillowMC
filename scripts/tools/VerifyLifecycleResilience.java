@@ -170,6 +170,7 @@ public final class VerifyLifecycleResilience extends JavaPlugin implements Liste
         check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow aot"), "/pillow aot failed");
         check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow reload"), "/pillow reload failed");
         check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow help"), "/pillow help failed");
+        check(Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow compact " + mainWorld.getName()), "/pillow compact failed");
 
         // Start a live pregen job on tempWorld! (syntax: /pillow pregen <cx> <cz> <radius> [world])
         Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "pillow pregen 0 0 256 " + tempName);

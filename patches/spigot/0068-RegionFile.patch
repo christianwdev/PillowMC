@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..750419ffd 100644
+index 8ea795818..4fb384041 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,21 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
@@ -35,7 +35,7 @@ index 8ea795818..750419ffd 100644
  import net.minecraft.util.Util;
  import net.minecraft.util.profiling.jfr.JvmProfiler;
  import net.minecraft.world.level.ChunkPos;
-@@ -39,7 +49,51 @@ public class RegionFile implements AutoCloseable {
+@@ -39,7 +49,53 @@ public class RegionFile implements AutoCloseable {
      private static final int EXTERNAL_STREAM_FLAG = 128;
      private static final int EXTERNAL_CHUNK_THRESHOLD = 256;
      private static final int CHUNK_NOT_PRESENT = 0;
@@ -76,8 +76,10 @@ index 8ea795818..750419ffd 100644
 +    private static final int MAX_CHUNK_BYTES = 128 << 20;
 +    private static final int MAX_RETAINED_READ = 1 << 20;
      private final RegionStorageInfo info;
++    private final boolean sync;
 +    private int[] extendedCounts;
 +    private final java.util.BitSet corruptSlots = new java.util.BitSet();
++    private boolean headerRepairFailed;
 +    // PillowMC: tracks slots that may have an external .mcc file on disk (existing 1-sector slots loaded from disk or external writes).
 +    private final java.util.BitSet mayBeExternalSlots = new java.util.BitSet();
 +
@@ -87,7 +89,15 @@ index 8ea795818..750419ffd 100644
      private final Path path;
      private final FileChannel file;
      private final Path externalFileDir;
-@@ -74,49 +128,108 @@ public class RegionFile implements AutoCloseable {
+@@ -58,6 +114,7 @@ public class RegionFile implements AutoCloseable {
+         this.header = ByteBuffer.allocateDirect(8192);
+         this.usedSectors = new RegionBitmap();
+         this.info = info;
++        this.sync = sync;
+         this.path = path;
+         this.version = version;
+         if (!Files.isDirectory(externalFileDir, new LinkOption[0])) {
+@@ -74,49 +131,108 @@ public class RegionFile implements AutoCloseable {
                  this.file = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
              }
  
@@ -180,7 +190,7 @@ index 8ea795818..750419ffd 100644
 +            if (start + (long) (count - 1) * SECTOR_BYTES >= length) {
 +                this.corruptSlots.set(slot);
 +                continue;
-+            }
+             }
 +            // Neither owner of an overlapping sector can be trusted. Keep the
 +            // union allocated so unrelated saves cannot overwrite either record.
 +            for (int bit = occupied.nextSetBit(sector); bit >= 0 && bit < sector + count; bit = occupied.nextSetBit(bit + 1)) {
@@ -196,7 +206,7 @@ index 8ea795818..750419ffd 100644
 +                int sector = getSectorNumber(packed);
 +                int next = overlaps.nextSetBit(sector);
 +                if (next >= 0 && next < sector + this.allocationSize(slot, packed)) this.corruptSlots.set(slot);
-             }
++            }
 +        }
 +        if (!this.corruptSlots.isEmpty()) {
 +            LOGGER.warn("Quarantined corrupt slots {} in {}", this.corruptSlots, this.path);
@@ -233,7 +243,7 @@ index 8ea795818..750419ffd 100644
      }
  
      public Path getPath() {
-@@ -130,60 +243,162 @@ public class RegionFile implements AutoCloseable {
+@@ -130,58 +246,160 @@ public class RegionFile implements AutoCloseable {
          return this.externalFileDir.resolve(s);
      }
  
@@ -396,7 +406,7 @@ index 8ea795818..750419ffd 100644
 +        SerializableChunkData direct = FastChunkDeserializer.readChunkDirect(input, levelHeight, containerFactory, targetVersion);
 +        if (direct != null) {
 +            return new DirectReadResult(direct, null);
-+        }
+         }
 +        input.pos = start;
 +        return new DirectReadResult(null, NbtIo.read(input, chunkAccounter()));
 +    }
@@ -430,18 +440,16 @@ index 8ea795818..750419ffd 100644
 +            return decodeDirectOrFallback(scratch.dataInput, levelHeight, containerFactory, targetVersion);
 +        } finally {
 +            scratch.release();
-         }
-     }
- 
++        }
++    }
++
 +    public @Nullable DataInputStream getChunkDataInputStream(ChunkPos pos) throws IOException {
 +        RecordData record = this.readRecord(pos, null);
 +        return record == null ? null : this.openStream(pos, record);
-+    }
-+
-     private static int getTimestamp() {
-         return (int) (Util.getEpochMillis() / 1000L);
      }
-@@ -193,46 +408,27 @@ public class RegionFile implements AutoCloseable {
+ 
+     private static int getTimestamp() {
+@@ -193,46 +411,27 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static byte getExternalChunkVersion(byte version) {
@@ -501,7 +509,7 @@ index 8ea795818..750419ffd 100644
      private int packSectorOffset(int index, int size) {
          return index << 8 | size;
      }
-@@ -246,117 +442,147 @@ public class RegionFile implements AutoCloseable {
+@@ -246,117 +445,154 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static int sizeToSectors(int size) {
@@ -591,6 +599,9 @@ index 8ea795818..750419ffd 100644
 +        this.rwLock.writeLock().lock();
 +        try {
 +            this.file.force(true);
++            if (!this.closed) {
++                this.truncateTrailingSectorsLocked();
++            }
 +        } finally {
 +            this.rwLock.writeLock().unlock();
 +        }
@@ -687,6 +698,7 @@ index 8ea795818..750419ffd 100644
 +                        this.writeHeader();
 +                        restored = true;
 +                    } catch (IOException | RuntimeException restoreFailure) {
++                        this.headerRepairFailed = true;
 +                        failure.addSuppressed(restoreFailure);
 +                    }
 +                }
@@ -709,6 +721,9 @@ index 8ea795818..750419ffd 100644
 +                throw failure;
 +            }
 +            this.freePrevious(slot, old);
++            if (old != 0 && this.sync) {
++                this.truncateTrailingSectorsLocked();
++            }
 +            if (backup != null) deleteObsolete(backup);
 +            if (external) {
 +                this.mayBeExternalSlots.set(slot);
@@ -740,7 +755,7 @@ index 8ea795818..750419ffd 100644
      }
  
      private ByteBuffer createExternalStub() {
-@@ -368,30 +594,63 @@ public class RegionFile implements AutoCloseable {
+@@ -368,30 +604,63 @@ public class RegionFile implements AutoCloseable {
          return bytebuffer;
      }
  
@@ -818,7 +833,7 @@ index 8ea795818..750419ffd 100644
      }
  
      private static int getOffsetIndex(ChunkPos pos) {
-@@ -399,21 +658,29 @@ public class RegionFile implements AutoCloseable {
+@@ -399,21 +668,31 @@ public class RegionFile implements AutoCloseable {
      }
  
      public void close() throws IOException {
@@ -831,7 +846,8 @@ index 8ea795818..750419ffd 100644
 +            }
 +            this.closed = true;
              try {
--                this.file.force(true);
+                 this.file.force(true);
++                this.truncateTrailingSectorsLocked();
 +                this.padToFullSector();
              } finally {
 -                this.file.close();
@@ -855,15 +871,208 @@ index 8ea795818..750419ffd 100644
  
          if (i != j) {
              ByteBuffer bytebuffer = RegionFile.PADDING_BUFFER.duplicate();
-@@ -421,7 +688,6 @@ public class RegionFile implements AutoCloseable {
+@@ -421,7 +700,200 @@ public class RegionFile implements AutoCloseable {
              ((java.nio.Buffer) bytebuffer).position(0); // CraftBukkit - decompile error
              this.file.write(bytebuffer, (long) (j - 1));
          }
--
++    }
++
++    /**
++     * PillowMC: reclaims trailing unused Anvil sectors after header publication & freeing old allocations.
++     * Never truncates if corrupt slots or a failed header repair quarantined sectors.
++     */
++    private void truncateTrailingSectorsLocked() {
++        if (!org.spigotmc.PillowConfig.autoTruncateRegions() || !this.corruptSlots.isEmpty() || this.headerRepairFailed) {
++            return;
++        }
++        try {
++            long currentSize = this.file.size();
++            if (currentSize <= 8192L) {
++                return;
++            }
++            int maxEnd = 2;
++            for (int slot = 0; slot < 1024; ++slot) {
++                int packed = this.offsets.get(slot);
++                if (packed != 0) {
++                    int end = getSectorNumber(packed) + this.allocationSize(slot, packed);
++                    if (end > maxEnd) {
++                        maxEnd = end;
++                    }
++                }
++            }
++            long targetBytes = (long) maxEnd * SECTOR_BYTES;
++            if (currentSize > targetBytes) {
++                this.file.truncate(targetBytes);
++            }
++        } catch (IOException error) {
++            // Trailing-sector truncation is strictly best-effort after durable header publication; never fail a committed write, flush, or close.
++            LOGGER.warn("Failed best-effort trailing-sector truncation for {}", this.path, error);
++        } catch (UnsupportedOperationException ignored) {
++            // Channel does not support truncate (e.g. virtual/test channel); safe to ignore.
++        }
++    }
++
++    public record CompactFileResult(boolean compacted, boolean skippedCorrupt, long bytesBefore, long bytesAfter, int liveChunks) {}
++
++    /**
++     * PillowMC: crash-safe offline/closed-handle defragmenter for a single Anvil .mca region file.
++     * Writes all valid live chunk payloads contiguously starting at sector 2 into a sibling temp file,
++     * fsyncs the temp file, and atomically replaces the original .mca. Corrupt or overlapping files are left untouched.
++     */
++    public static CompactFileResult compactFile(Path mcaPath) throws IOException {
++        if (!Files.isRegularFile(mcaPath)) {
++            return new CompactFileResult(false, false, 0L, 0L, 0);
++        }
++        long oldSize;
++        try {
++            oldSize = Files.size(mcaPath);
++        } catch (java.nio.file.NoSuchFileException missing) {
++            return new CompactFileResult(false, false, 0L, 0L, 0);
++        }
++        if (oldSize < 8192L) {
++            return new CompactFileResult(false, oldSize > 0L, oldSize, oldSize, 0);
++        }
++
++        int[] slotSectors = new int[1024];
++        int[] slotCounts = new int[1024];
++        int[] slotTimestamps = new int[1024];
++        int liveChunks = 0;
++        long totalLiveSectors = 2L;
+ 
++        try (FileChannel in = FileChannel.open(mcaPath, StandardOpenOption.READ)) {
++            oldSize = in.size();
++            if (oldSize < 8192L) {
++                return new CompactFileResult(false, oldSize > 0L, oldSize, oldSize, 0);
++            }
++            ByteBuffer hdr = ByteBuffer.allocate(8192);
++            if (readFully(in, hdr, 0L) != 8192) {
++                return new CompactFileResult(false, true, oldSize, oldSize, 0);
++            }
++            ((java.nio.Buffer) hdr).flip();
++            IntBuffer offBuf = hdr.asIntBuffer();
++            java.util.BitSet occupied = new java.util.BitSet();
++            ByteBuffer recHdr = ByteBuffer.allocate(CHUNK_HEADER_SIZE);
++            for (int slot = 0; slot < 1024; ++slot) {
++                int packed = offBuf.get(slot);
++                slotTimestamps[slot] = offBuf.get(1024 + slot);
++                if (packed == 0) {
++                    continue;
++                }
++                int sector = getSectorNumber(packed);
++                int count = getNumSectors(packed);
++                long start = (long) sector * SECTOR_BYTES;
++                if (sector < 2 || count == 0 || start >= oldSize) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                // Validate every live chunk's 5-byte record header (compression version, declared length, sector fit, and EOF bounds)
++                // so truncated, oversized, or corrupt ordinary records are never silently zero-padded or discarded.
++                recHdr.clear();
++                if (readFully(in, recHdr, start) != CHUNK_HEADER_SIZE) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                int declaredLen = recHdr.getInt(0);
++                byte verByte = recHdr.get(4);
++                boolean external = isExternalStreamChunk(verByte);
++                RegionFileVersion compression = RegionFileVersion.fromId(getExternalChunkVersion(verByte));
++                long totalRecordBytes = 4L + (long) declaredLen;
++                if (compression == null || compression == RegionFileVersion.VERSION_CUSTOM
++                        || declaredLen < 1 || (external && declaredLen != 1)
++                        || totalRecordBytes > MAX_CHUNK_BYTES || totalRecordBytes > oldSize - start) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                if (count == 255) {
++                    count = Math.max(255, sizeToSectors((int) totalRecordBytes));
++                } else if (totalRecordBytes > (long) count * SECTOR_BYTES) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                if (start + (long) (count - 1) * SECTOR_BYTES >= oldSize) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                int existing = occupied.nextSetBit(sector);
++                if (existing >= 0 && existing < sector + count) {
++                    return new CompactFileResult(false, true, oldSize, oldSize, 0);
++                }
++                occupied.set(sector, sector + count);
++                slotSectors[slot] = sector;
++                slotCounts[slot] = count;
++                liveChunks++;
++                totalLiveSectors += count;
++            }
++
++            if (totalLiveSectors > 0xffffffL) {
++                return new CompactFileResult(false, true, oldSize, oldSize, liveChunks);
++            }
++            long targetBytes = totalLiveSectors * SECTOR_BYTES;
++            if (oldSize <= targetBytes) {
++                return new CompactFileResult(false, false, oldSize, oldSize, liveChunks);
++            }
++
++            Path parentDir = mcaPath.toAbsolutePath().getParent();
++            Path tmp = Files.createTempFile(parentDir, mcaPath.getFileName().toString() + ".", ".compact.tmp");
++            boolean replaced = false;
++            try {
++                ByteBuffer newHeader = ByteBuffer.allocate(8192);
++                IntBuffer newOffs = newHeader.asIntBuffer();
++                ByteBuffer copyBuf = ByteBuffer.allocate(65536);
++                int nextSector = 2;
++                try (FileChannel out = FileChannel.open(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
++                    for (int slot = 0; slot < 1024; ++slot) {
++                        newOffs.put(1024 + slot, slotTimestamps[slot]);
++                        int oldSec = slotSectors[slot];
++                        int count = slotCounts[slot];
++                        if (oldSec == 0) {
++                            continue;
++                        }
++                        int newSec = nextSector;
++                        nextSector += count;
++                        newOffs.put(slot, (newSec << 8) | Math.min(255, count));
++
++                        long srcPos = (long) oldSec * SECTOR_BYTES;
++                        long dstPos = (long) newSec * SECTOR_BYTES;
++                        long remaining = Math.min((long) count * SECTOR_BYTES, oldSize - srcPos);
++                        while (remaining > 0L) {
++                            int step = (int) Math.min(remaining, copyBuf.capacity());
++                            copyBuf.clear().limit(step);
++                            if (readFully(in, copyBuf, srcPos) != step) {
++                                throw new EOFException("Short read during region compaction of " + mcaPath);
++                            }
++                            copyBuf.flip();
++                            writeFully(out, copyBuf, dstPos);
++                            srcPos += step;
++                            dstPos += step;
++                            remaining -= step;
++                        }
++                    }
++                    newHeader.clear();
++                    writeFully(out, newHeader, 0L);
++                    if (out.size() < targetBytes) {
++                        ByteBuffer pad = PADDING_BUFFER.duplicate();
++                        ((java.nio.Buffer) pad).position(0);
++                        writeFully(out, pad, targetBytes - 1L);
++                    }
++                    out.force(true);
++                }
++                // Close source read channel BEFORE replacing mcaPath (required on Windows!)
++                in.close();
++                // Fail closed if the filesystem does not support atomic move (never risk losing the original .mca on interrupted non-atomic replace).
++                Files.move(tmp, mcaPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++                replaced = true;
++                return new CompactFileResult(true, false, oldSize, targetBytes, liveChunks);
++            } finally {
++                if (!replaced) {
++                    try {
++                        Files.deleteIfExists(tmp);
++                    } catch (IOException ignored) {
++                    }
++                }
++            }
++        } catch (java.nio.file.NoSuchFileException missing) {
++            return new CompactFileResult(false, false, 0L, 0L, 0);
++        }
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +715,932 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +921,938 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -987,14 +1196,18 @@ index 8ea795818..750419ffd 100644
 +            }
 +            this.writeHeader();
 +            committed = true;
- 
--        void run() throws IOException;
++
 +            // Phase 3: release superseded sectors only after header publication succeeds
++            boolean freedAny = false;
 +            for (int idx = 0; idx < count; ++idx) {
 +                int oldP = oldPacked[idx];
 +                if (oldP != 0) {
 +                    this.freePrevious(slots[idx], oldP);
++                    freedAny = true;
 +                }
++            }
++            if (freedAny && this.sync) {
++                this.truncateTrailingSectorsLocked();
 +            }
 +            return true;
 +        } finally {
@@ -1008,7 +1221,8 @@ index 8ea795818..750419ffd 100644
 +                    try {
 +                        this.writeHeader();
 +                        safeToFreeNew = true;
-+                    } catch (IOException restoreFailure) {
++                    } catch (IOException | RuntimeException restoreFailure) {
++                        this.headerRepairFailed = true;
 +                        RegionFile.LOGGER.error("Failed to restore region header after batch write failure in {}; retaining {} newly allocated ranges", this.path, allocated, restoreFailure);
 +                    }
 +                }
@@ -1083,7 +1297,8 @@ index 8ea795818..750419ffd 100644
 +                def.end();
 +            }
 +        }
-+
+ 
+-        void run() throws IOException;
 +        byte[] compressDeflate(CompoundTag tag, int versionId) throws IOException {
 +            this.nbtOut.reset();
 +            try {

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
-index 8ce68741b..5ef02228a 100644
+index 8ce68741b..0e24f0b9d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 @@ -71,21 +71,27 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
@@ -216,7 +216,7 @@ index 8ce68741b..5ef02228a 100644
          this.skyLightSources.fillFrom(this);
      }
  
-@@ -534,4 +622,107 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+@@ -534,4 +622,129 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
              return "chunk@" + String.valueOf(this.pos);
          }
      }
@@ -231,7 +231,26 @@ index 8ce68741b..5ef02228a 100644
 +            super(0);
 +        }
 +
++        private void ensureStockTableBeforeSecondInsert() {
++            if (this.n < 32 && this.size >= 1) {
++                super.rehash(32);
++            }
++        }
++
++        @Override
++        protected void rehash(int newN) {
++            // Keep empty & single-BE chunks at tiny arrays, promote straight to stock Object2ObjectOpenHashMap's
++            // initial 32-slot table before a 2nd insert, and clamp shrink requests to 32 (no-op if already 32)
++            // so removals never thrash or reverse stock iteration order.
++            int target = newN < 32 ? 32 : newN;
++            if (target == this.n) {
++                return;
++            }
++            super.rehash(target);
++        }
++
 +        private void noteKey(@Nullable BlockPos k) {
++            this.ensureStockTableBeforeSecondInsert();
 +            if (k != null) {
 +                if (k.getClass() != BlockPos.class) {
 +                    // Conservative fallback: a mutable/custom BlockPos key could mutate coordinates later with a colliding hashCode.
@@ -279,6 +298,9 @@ index 8ce68741b..5ef02228a 100644
 +        @Override
 +        public void putAll(Map<? extends BlockPos, ? extends BlockEntity> m) {
 +            if (m != null && !m.isEmpty()) {
++                if (this.n < 32 && this.size + m.size() >= 2) {
++                    super.rehash(32);
++                }
 +                for (BlockPos k : m.keySet()) {
 +                    this.noteKey(k);
 +                }

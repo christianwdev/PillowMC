@@ -121,7 +121,8 @@ public final class VerifySafetyHardening {
             testSchedulerTorchWalkUtf8RegisteredListener();
             testWaveRBreakthroughs();
             testPillowConfigContract();
-            System.out.println("SAFETY_HARDENING_OK 10_suites_passed");
+            testWaveSStorageAndSectionCache();
+            System.out.println("SAFETY_HARDENING_OK 11_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -1045,6 +1046,189 @@ public final class VerifySafetyHardening {
                 });
             }
         }
+    }
+
+    // 11. Wave S: RegionFile automatic trailing-sector truncation, crash-safe RegionFile.compactFile defragmentation,
+    //     corrupt .mca protection, live RegionFileStorage.compactRegion, and consolidated LevelChunkSection cache parity.
+    private static void testWaveSStorageAndSectionCache() throws Exception {
+        Path dir = Files.createTempDirectory("pillow-waves-storage");
+        try {
+            RegionStorageInfo info = new RegionStorageInfo("waves", Level.OVERWORLD, "region");
+            Path mca = dir.resolve("r.0.0.mca");
+
+            // 11a. Automatic trailing-sector truncation:
+            //  - sync=true (DSYNC): shrinks immediately after clear()
+            //  - sync=false: defers shrink until flush()/close() (after file.force(true)) for power-loss safety
+            Method writeM = RegionFile.class.getDeclaredMethod("write", ChunkPos.class, java.nio.ByteBuffer.class);
+            writeM.setAccessible(true);
+            byte[] smallA = makePrecompressedChunkPayload(128);
+            byte[] bigB = new byte[8 * 4096];
+            new Random(12345L).nextBytes(bigB);
+            byte[] bigPayload = makePrecompressedChunkPayloadFromRaw(bigB);
+            try (RegionFile rf = new RegionFile(info, mca, dir, true)) {
+                writeM.invoke(rf, new ChunkPos(0, 0), java.nio.ByteBuffer.wrap(smallA));
+                writeM.invoke(rf, new ChunkPos(1, 0), java.nio.ByteBuffer.wrap(bigPayload));
+                long peakSize = Files.size(mca);
+                check(peakSize >= 10 * 4096L, "expected >= 10 sectors before clear, got " + peakSize);
+                rf.clear(new ChunkPos(1, 0));
+                long truncatedSize = Files.size(mca);
+                check(truncatedSize == 3 * 4096L, "sync=true trailing truncation should shrink immediately to 12288B, got " + truncatedSize);
+            }
+            Path mcaUnsync = dir.resolve("r.1.0.mca");
+            try (RegionFile rf = new RegionFile(info, mcaUnsync, dir, false)) {
+                writeM.invoke(rf, new ChunkPos(0, 0), java.nio.ByteBuffer.wrap(smallA));
+                writeM.invoke(rf, new ChunkPos(1, 0), java.nio.ByteBuffer.wrap(bigPayload));
+                rf.clear(new ChunkPos(1, 0));
+                check(Files.size(mcaUnsync) >= 10 * 4096L, "sync=false must not truncate before flush/close");
+                rf.flush();
+                check(Files.size(mcaUnsync) == 3 * 4096L, "sync=false flush() must safely truncate to 12288B, got " + Files.size(mcaUnsync));
+            }
+            Files.deleteIfExists(mcaUnsync);
+
+            // 11b. Internal hole fragmentation -> RegionFile.compactFile packs contiguously & preserves exact chunk NBT + timestamps!
+            Files.deleteIfExists(mca);
+            try (RegionFileStorage storage = new RegionFileStorage(info, dir, false)) {
+                CompoundTag tagA = new CompoundTag();
+                tagA.putString("id", "chunkA");
+                tagA.putByteArray("pad", randomBytes(1, 20000)); // ~5 sectors
+                CompoundTag tagB = new CompoundTag();
+                tagB.putString("id", "chunkB");
+                tagB.putByteArray("pad", randomBytes(2, 20000)); // ~5 sectors
+                CompoundTag tagC = new CompoundTag();
+                tagC.putString("id", "chunkC");
+                tagC.putByteArray("pad", randomBytes(3, 500));   // 1 sector at tail
+
+                storage.write(new ChunkPos(0, 0), tagA);
+                storage.write(new ChunkPos(1, 0), tagB);
+                storage.write(new ChunkPos(2, 0), tagC);
+                // Clear A and B -> leaves a ~10-sector internal hole before C!
+                storage.write(new ChunkPos(0, 0), null);
+                storage.write(new ChunkPos(1, 0), null);
+            }
+            long fragmentedSize = Files.size(mca);
+            check(fragmentedSize >= 10 * 4096L, "expected internal hole >= 10 sectors before compact, got " + fragmentedSize);
+
+            RegionFile.CompactFileResult res = RegionFile.compactFile(mca);
+            check(res.compacted() && !res.skippedCorrupt(), "expected successful compaction: " + res);
+            check(res.liveChunks() == 1, "expected 1 live chunk, got " + res.liveChunks());
+            check(res.bytesAfter() == 3 * 4096L && Files.size(mca) == 3 * 4096L,
+                    "expected compacted size 12288B, got " + res.bytesAfter() + " / " + Files.size(mca));
+
+            // Second compact call must be a fast no-op
+            RegionFile.CompactFileResult noop = RegionFile.compactFile(mca);
+            check(!noop.compacted() && !noop.skippedCorrupt() && noop.bytesBefore() == 3 * 4096L, "already-compact file should no-op");
+
+            // Read back chunkC and verify exact payload integrity
+            try (RegionFileStorage storage = new RegionFileStorage(info, dir, false)) {
+                CompoundTag readC = storage.read(new ChunkPos(2, 0));
+                check(readC != null && "chunkC".equals(readC.getStringOr("id", "")), "compacted chunkC payload mismatch");
+                check(storage.read(new ChunkPos(0, 0)) == null, "cleared chunkA resurrected after compact!");
+            }
+
+            // 11c. Corrupt .mca (overlapping sector header), truncated header, missing file, and IOWorker.compactRegions() interleaving
+            Path corruptMca = dir.resolve("r.9.9.mca");
+            byte[] bad = new byte[4 * 4096];
+            // Slot 0 -> sector 2, count 2; Slot 1 -> sector 3, count 1 (overlaps!)
+            bad[0] = 0; bad[1] = 0; bad[2] = 2; bad[3] = 2;
+            bad[4] = 0; bad[5] = 0; bad[6] = 3; bad[7] = 1;
+            Files.write(corruptMca, bad);
+            RegionFile.CompactFileResult skipped = RegionFile.compactFile(corruptMca);
+            check(!skipped.compacted() && skipped.skippedCorrupt(), "corrupt overlapping .mca must be skipped untouched");
+            check(Arrays.equals(Files.readAllBytes(corruptMca), bad), "corrupt .mca was modified!");
+
+            Path truncMca = dir.resolve("r.8.8.mca");
+            Files.write(truncMca, new byte[128]);
+            RegionFile.CompactFileResult truncRes = RegionFile.compactFile(truncMca);
+            check(!truncRes.compacted() && truncRes.skippedCorrupt(), "truncated <8192B .mca must report skippedCorrupt=true");
+
+            // Ordinary 1-sector record whose declared payload length extends past EOF must be skipped untouched as corrupt!
+            Path truncRecordMca = dir.resolve("r.7.7.mca");
+            byte[] truncRec = new byte[3 * 4096];
+            truncRec[0] = 0; truncRec[1] = 0; truncRec[2] = 2; truncRec[3] = 1; // slot 0 -> sector 2, count 1
+            // Declared length at sector 2 (byte 8192) = 5000 (> 4096 allocated & > remaining EOF), compression = 2 (DEFLATE)
+            truncRec[8192] = 0; truncRec[8193] = 0; truncRec[8194] = (byte) (5000 >> 8); truncRec[8195] = (byte) (5000 & 0xFF);
+            truncRec[8196] = 2;
+            Files.write(truncRecordMca, truncRec);
+            RegionFile.CompactFileResult truncRecRes = RegionFile.compactFile(truncRecordMca);
+            check(!truncRecRes.compacted() && truncRecRes.skippedCorrupt(), "oversized/truncated ordinary record must be skipped corrupt");
+            check(Arrays.equals(Files.readAllBytes(truncRecordMca), truncRec), "corrupt ordinary record .mca was modified!");
+
+            RegionFile.CompactFileResult missingRes = RegionFile.compactFile(dir.resolve("r.77.77.mca"));
+            check(!missingRes.compacted() && !missingRes.skippedCorrupt(), "missing .mca must return non-corrupt no-op");
+
+            // Non-canonical filename r.+0.0.mca AND malformed r.mca must be ignored without failing IOWorker.compactRegions()
+            Files.write(dir.resolve("r.+0.0.mca"), new byte[128]);
+            Files.write(dir.resolve("r.mca"), new byte[128]);
+            try (net.minecraft.world.level.chunk.storage.IOWorker worker =
+                         new net.minecraft.world.level.chunk.storage.IOWorker(info, dir, false) {}) {
+                CompoundTag liveTag = new CompoundTag();
+                liveTag.putString("id", "interleaved");
+                var compactFuture = worker.compactRegions();
+                var storeFuture = worker.store(new ChunkPos(64, 0), liveTag);
+                RegionFileStorage.CompactSummary sum = compactFuture.join();
+                storeFuture.join();
+                // Expect 4 pre-existing canonical region files (r.0.0, r.9.9, r.8.8, r.7.7) + optionally r.2.0 if created before listRegionCoords;
+                // r.+0.0.mca and r.mca must be ignored, and all 3 corrupt files must be counted as skipped.
+                check((sum.scannedFiles() == 4 || sum.scannedFiles() == 5) && sum.skippedFiles() == 3,
+                        "expected 4-5 canonical regions (3 skipped corrupt), got " + sum);
+                Optional<CompoundTag> readBack = worker.loadAsync(new ChunkPos(64, 0)).join();
+                check(readBack.isPresent() && "interleaved".equals(readBack.get().getStringOr("id", "")),
+                        "interleaved store during compactRegions lost or corrupted chunk");
+            }
+
+            // 11d. Consolidated LevelChunkSection cache bitfield parity
+            var strategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(
+                    net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+            var states = new net.minecraft.world.level.chunk.PalettedContainer<>(
+                    net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), strategy);
+            var sec = new net.minecraft.world.level.chunk.LevelChunkSection(states, null);
+            check(!sec.maybeHasSignal() && !sec.maybeHasDirectSignal() && !sec.maybeHasComparator()
+                            && !sec.maybeHasLargeCollisionShape() && !sec.maybeHasPathHazard(),
+                    "empty air section must report false for all special capabilities");
+            sec.setBlockState(1, 2, 3, net.minecraft.world.level.block.Blocks.REDSTONE_TORCH.defaultBlockState());
+            check(sec.maybeHasSignal() && sec.maybeHasDirectSignal(), "redstone torch must trigger signal & directSignal");
+            check(!sec.maybeHasComparator(), "redstone torch must not trigger comparator");
+            sec.setBlockState(1, 2, 3, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            check(!sec.maybeHasSignal() && !sec.maybeHasDirectSignal(), "removing redstone torch must clear exact counts");
+            sec.setBlockState(4, 5, 6, net.minecraft.world.level.block.Blocks.COMPARATOR.defaultBlockState());
+            check(sec.maybeHasComparator() && sec.maybeHasSignal(), "comparator must trigger comparator & signal");
+            sec.setBlockState(4, 5, 6, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+            check(!sec.maybeHasComparator() && !sec.maybeHasSignal(), "replacing comparator with stone must clear counts");
+            sec.setBlockState(7, 8, 9, net.minecraft.world.level.block.Blocks.OAK_FENCE.defaultBlockState());
+            check(sec.maybeHasLargeCollisionShape(), "oak fence must trigger largeCollisionShape");
+            sec.setBlockState(7, 8, 9, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            check(!sec.maybeHasLargeCollisionShape(), "removing oak fence must clear largeCollisionShape");
+            sec.setBlockState(2, 3, 4, net.minecraft.world.level.block.Blocks.CACTUS.defaultBlockState());
+            check(sec.maybeHasPathHazard(), "cactus must trigger pathHazard");
+            sec.setBlockState(2, 3, 4, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            sec.setBlockState(4, 5, 6, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+            check(sec.hasOnlyAir() && !sec.maybeHasPathHazard(), "emptying section to all air must clear pathHazard");
+        } finally {
+            try (var stream = Files.walk(dir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    private static byte[] randomBytes(long seed, int len) {
+        byte[] b = new byte[len];
+        new Random(seed).nextBytes(b);
+        return b;
+    }
+
+    private static byte[] makePrecompressedChunkPayloadFromRaw(byte[] raw) {
+        byte[] compressed = deflateZlib(raw);
+        byte[] framed = new byte[5 + compressed.length];
+        int lenField = compressed.length + 1;
+        framed[0] = (byte) (lenField >>> 24);
+        framed[1] = (byte) (lenField >>> 16);
+        framed[2] = (byte) (lenField >>> 8);
+        framed[3] = (byte) lenField;
+        framed[4] = 2; // VERSION_DEFLATE
+        System.arraycopy(compressed, 0, framed, 5, compressed.length);
+        return framed;
     }
 
     private static byte[] makePrecompressedChunkPayload(int rawLen) {

@@ -1,8 +1,13 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index 3f69cb4..3385ca6 100644
+index 3f69cb4..316863d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-@@ -10,7 +10,12 @@ import java.util.Map;
+@@ -6,11 +6,17 @@ import java.io.IOException;
+ import java.nio.file.Path;
+ import java.util.BitSet;
+ import java.util.LinkedHashMap;
++import java.util.List;
+ import java.util.Map;
  import java.util.Optional;
  import java.util.SequencedMap;
  import java.util.concurrent.CompletableFuture;
@@ -15,7 +20,7 @@ index 3f69cb4..3385ca6 100644
  import java.util.function.Function;
  import java.util.function.Supplier;
  import net.minecraft.nbt.CompoundTag;
-@@ -33,10 +38,27 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -33,10 +39,27 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return null;
      };
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -43,7 +48,7 @@ index 3f69cb4..3385ca6 100644
      private final Long2ObjectLinkedOpenHashMap<CompletableFuture<BitSet>> regionCacheForBlender = new Long2ObjectLinkedOpenHashMap();
      private static final int REGION_CACHE_SIZE = 1024;
  
-@@ -80,12 +102,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -80,12 +103,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          long k = ChunkPos.pack(regionX, regionZ);
  
          synchronized (this.regionCacheForBlender) {
@@ -58,7 +63,7 @@ index 3f69cb4..3385ca6 100644
                      this.regionCacheForBlender.removeLast();
                  }
              }
-@@ -94,35 +116,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -94,35 +117,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          }
      }
  
@@ -159,7 +164,7 @@ index 3f69cb4..3385ca6 100644
      }
  
      private boolean isOldChunk(CompoundTag tag) {
-@@ -136,43 +201,177 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -136,43 +202,177 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
      }
  
      public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
@@ -228,15 +233,15 @@ index 3f69cb4..3385ca6 100644
 +        }
 +        return this.loadFromDiskAsync(pos);
 +    }
- 
--            if (ioworker_pendingstore != null) {
--                return Optional.ofNullable(ioworker_pendingstore.copyData());
--            } else {
++
 +    private CompletableFuture<Optional<CompoundTag>> loadFromDiskAsync(ChunkPos pos) {
 +        if (this.shutdownRequested.get() || this.storage.isDefinitelyAbsent(pos)) {
 +            return EMPTY_OPTIONAL_FUTURE;
 +        }
-+
+ 
+-            if (ioworker_pendingstore != null) {
+-                return Optional.ofNullable(ioworker_pendingstore.copyData());
+-            } else {
 +        // Dispatch disk read + zlib inflate + NBT decode onto multi-threaded reader pool
 +        int phase = this.activeReads.register();
 +        if (phase < 0 || this.shutdownRequested.get()) {
@@ -263,7 +268,7 @@ index 3f69cb4..3385ca6 100644
 +                    future.completeExceptionally(exception);
 +                } finally {
 +                    this.activeReads.arriveAndDeregister();
-+                }
+                 }
 +            });
 +        } catch (RuntimeException | Error ex) {
 +            this.activeReads.arriveAndDeregister();
@@ -284,7 +289,7 @@ index 3f69cb4..3385ca6 100644
 +            return pending.handle((write, ex) -> {
 +                if (ex != null) {
 +                    return this.loadChunkDirectFromDiskAsync(pos, levelHeight, containerFactory, targetVersion);
-                 }
++                }
 +                return CompletableFuture.supplyAsync(() -> {
 +                    if (write.data != null) {
 +                        return Optional.of(new RegionFile.DirectReadResult(null, write.data.copy()));
@@ -358,7 +363,7 @@ index 3f69cb4..3385ca6 100644
          }).thenCompose(Function.identity());
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,56 +393,141 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,56 +394,141 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
@@ -534,7 +539,7 @@ index 3f69cb4..3385ca6 100644
          }
      }
  
-@@ -253,26 +537,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -253,26 +538,25 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
@@ -573,22 +578,132 @@ index 3f69cb4..3385ca6 100644
          }
      }
  
-@@ -293,26 +576,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
-         private Priority() {}
+@@ -286,33 +570,137 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+         return this.storage.info();
+     }
+ 
+-    private static enum Priority {
++    private static final class CompactAcc {
++        int scanned;
++        int compacted;
++        int skipped;
++        int liveChunks;
++        long bytesBefore;
++        long bytesAfter;
+ 
+-        FOREGROUND, BACKGROUND, SHUTDOWN;
++        RegionFileStorage.CompactSummary toSummary() {
++            return new RegionFileStorage.CompactSummary(this.scanned, this.compacted, this.skipped, this.liveChunks, this.bytesBefore, this.bytesAfter);
++        }
++    }
+ 
+-        private Priority() {}
++    /**
++     * PillowMC: asynchronously flushes pending writes and compacts every fragmented .mca region file one-by-one
++     * at BACKGROUND priority on the serialized IOWorker executor so live chunk reads and saves interleave smoothly
++     * without ever starving storePendingChunk() or stalling /save-all and shutdown.
++     */
++    public CompletableFuture<RegionFileStorage.CompactSummary> compactRegions() {
++        if (this.shutdownRequested.get()) {
++            return CompletableFuture.failedFuture(new IllegalStateException("IOWorker is closing"));
++        }
++        CompletableFuture<RegionFileStorage.CompactSummary> result = new CompletableFuture<>();
++        this.synchronize(true).whenComplete((ignored, syncError) -> {
++            if (syncError != null) {
++                result.completeExceptionally(syncError);
++                return;
++            }
++            if (this.shutdownRequested.get()) {
++                result.completeExceptionally(new IllegalStateException("IOWorker is closing"));
++                return;
++            }
++            StrictQueue.RunnableWithPriority listTask = new StrictQueue.RunnableWithPriority(IOWorker.Priority.BACKGROUND.ordinal(), () -> {
++                if (this.shutdownRequested.get()) {
++                    result.completeExceptionally(new IllegalStateException("IOWorker is closing"));
++                    this.tellStorePending();
++                    return;
++                }
++                List<long[]> coords;
++                try {
++                    coords = this.storage.listRegionCoords();
++                } catch (Throwable ex) {
++                    result.completeExceptionally(ex);
++                    this.tellStorePending();
++                    return;
++                }
++                this.scheduleCompactStep(coords, 0, new CompactAcc(), result);
++                this.tellStorePending();
++            });
++            if (!this.consecutiveExecutor.trySchedule(listTask)) {
++                result.completeExceptionally(new java.util.concurrent.RejectedExecutionException("IOWorker is closed"));
++            }
++        });
++        return result;
      }
  
 -    private static class PendingStore {
--
++    private void scheduleCompactStep(List<long[]> coords, int idx, CompactAcc acc, CompletableFuture<RegionFileStorage.CompactSummary> result) {
++        if (this.shutdownRequested.get()) {
++            result.completeExceptionally(new IllegalStateException("IOWorker is closing"));
++            return;
++        }
++        if (idx >= coords.size()) {
++            result.complete(acc.toSummary());
++            return;
++        }
++        long[] pair = coords.get(idx);
++        int rx = (int) pair[0];
++        int rz = (int) pair[1];
++        StrictQueue.RunnableWithPriority step = new StrictQueue.RunnableWithPriority(IOWorker.Priority.BACKGROUND.ordinal(), () -> {
++            if (this.shutdownRequested.get()) {
++                result.completeExceptionally(new IllegalStateException("IOWorker is closing"));
++                this.tellStorePending();
++                return;
++            }
++            try {
++                RegionFile.CompactFileResult res = this.storage.compactRegion(rx, rz);
++                acc.scanned++;
++                if (res.compacted()) acc.compacted++;
++                if (res.skippedCorrupt()) acc.skipped++;
++                acc.liveChunks += res.liveChunks();
++                acc.bytesBefore += res.bytesBefore();
++                acc.bytesAfter += res.bytesAfter();
++            } catch (IOException ex) {
++                if (this.shutdownRequested.get()) {
++                    result.completeExceptionally(new IllegalStateException("IOWorker is closing", ex));
++                    this.tellStorePending();
++                    return;
++                }
++                IOWorker.LOGGER.warn("Skipping region [{}, {}] during online compaction", rx, rz, ex);
++                acc.scanned++;
++                acc.skipped++;
++            } catch (Throwable ex) {
++                result.completeExceptionally(ex);
++                this.tellStorePending();
++                return;
++            }
++            this.scheduleCompactStep(coords, idx + 1, acc, result);
++            this.tellStorePending();
++        });
++        if (!this.consecutiveExecutor.trySchedule(step)) {
++            result.completeExceptionally(new java.util.concurrent.RejectedExecutionException("IOWorker is closed"));
++        }
++    }
+ 
 -        private @Nullable CompoundTag data;
 -        private final CompletableFuture<Void> result = new CompletableFuture();
--
++    private static enum Priority {
+ 
 -        public PendingStore(@Nullable CompoundTag data) {
 -            this.data = data;
 -        }
--
++        FOREGROUND, BACKGROUND, SHUTDOWN;
+ 
 -        private @Nullable CompoundTag copyData() {
 -            CompoundTag compoundtag = this.data;
--
++        private Priority() {}
++    }
+ 
 -            return compoundtag == null ? null : compoundtag.copy();
 +    private record PendingStore(@Nullable CompoundTag data, byte @Nullable [] precompressed, CompletableFuture<Void> result) {
 +        @Nullable

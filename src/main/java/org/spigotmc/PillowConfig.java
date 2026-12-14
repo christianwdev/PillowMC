@@ -40,6 +40,7 @@ public final class PillowConfig {
     private static volatile boolean cfgSerialFeaturesLatched = false;
     private static volatile boolean cfgParallelLighting = true;
     private static volatile boolean cfgTickPacketBatching = true;
+    private static volatile boolean cfgAutoTruncateRegions = true;
     private static volatile int cfgPregenMaxInFlightTiles = 0;
     private static volatile boolean libdeflateLoaded = false;
 
@@ -106,6 +107,7 @@ public final class PillowConfig {
         boolean parallelLightingVal = getBoolean(yaml, "settings.worldgen.parallel-lighting", true);
 
         boolean tickBatchingVal = getBoolean(yaml, "settings.networking.tick-packet-batching", true);
+        boolean autoTruncateVal = getBoolean(yaml, "settings.storage.auto-truncate-regions", true);
         int pregenTilesVal = clampPregenTiles(getInt(yaml, "settings.pregen.max-in-flight-tiles", 0));
 
         // Publish validated snapshot atomically per field.
@@ -122,6 +124,7 @@ public final class PillowConfig {
         }
         cfgParallelLighting = parallelLightingVal;
         cfgTickPacketBatching = tickBatchingVal;
+        cfgAutoTruncateRegions = autoTruncateVal;
         cfgPregenMaxInFlightTiles = pregenTilesVal;
         config = yaml;
 
@@ -261,6 +264,14 @@ public final class PillowConfig {
             return !"false".equalsIgnoreCase(prop);
         }
         return cfgTickPacketBatching;
+    }
+
+    public static boolean autoTruncateRegions() {
+        String prop = System.getProperty("pillowmc.autoTruncateRegions");
+        if (prop != null) {
+            return !"false".equalsIgnoreCase(prop);
+        }
+        return cfgAutoTruncateRegions;
     }
 
     public static int pregenMaxInFlightTiles() {
