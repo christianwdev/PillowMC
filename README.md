@@ -100,6 +100,22 @@ The [balanced survival benchmark](benchmarks/capacity/README.md#balanced-surviva
 
 The memory tests loaded 1,024 target chunks from the same saved world. Process memory includes the JVM and native allocations. The [memory study](benchmarks/memory/README.md) also covers Vanilla, Paper, Calcite and the effects of JVM settings on startup, generation and tick latency. [Packet compression](benchmarks/packets/README.md#packet-compression) was measured separately from encoding.
 
+### Latest Wave V verification · Intel Core i5-12600K & Raspberry Pi 4 ARM64
+
+All eight suites below were measured on the same signed-off Wave V build (`SHA-256 d622a784...`, 345 audited files, 55 Java verifiers) with exact trace/checksum parity verified against Stock Spigot 26.3 (`SHA-256 131caf7e...`):
+
+| Workload (Host) | PillowMC Wave V | Baseline / Stock Spigot | Improvement |
+| --- | ---: | ---: | ---: |
+| [41-plugin / 40-player survival](benchmarks/results/capacity_full_balanced_wave_v_i5_12600k.json) (i5-12600K, 3 rounds) | **18.45 TPS** mean (18.88 peak · 39.7 ms CPU) | 10.17 TPS (M21) · 13.58 TPS (Waves A–E) | **+81.4%** vs M21 |
+| [41-plugin / 32-player survival](benchmarks/results/capacity_full_balanced_32p_wave_v_i5_12600k.json) (i5-12600K, 3 rounds) | **20.00 / 20.00 / 19.92 TPS** (32.7 ms CPU) | — | **20.00 TPS** (2/3 rounds) |
+| [100-player walking swarm](benchmarks/results/capacity_swarm_100_wave_v_i5_12600k.json.gz) (i5-12600K, 3 rounds) | **20.000 / 20.000 / 19.996 TPS** (1.11 s view p50) | 71,000+ chunks delivered | **20.000 TPS** |
+| [48-player tracking + queries](benchmarks/results/tracking_48_wave_v_i5_12600k.json) (i5-12600K, 4 rounds) | **385.3 µs/tick** · 1.15 KiB/tick · **4.75 ms** tick50 | 6,112 µs/tick · 20.06 MiB/tick · 14.04 ms tick50 | **15.86×** tracking · **-99.994%** alloc |
+| [640 active mobs](benchmarks/results/mob_contacts_wave_v_i5_12600k.json) (i5-12600K, 4 rounds) | **2.77 ms** tick50 · **3.75 ms** p95 · 0.37 MiB/tick | 7.26 ms tick50 · 10.26 ms p95 · 3.60 MiB/tick | **2.62×** tick50 · **-89.6%** alloc |
+| [Redstone wires](benchmarks/results/wires_wave_v_i5_12600k.json) (i5-12600K, 2,048 pulses, 4 rounds) | **498.7 ms** (no listeners) · **678.2 ms** (listeners) | 1,072.0 ms · 1,294.4 ms | **2.15×** / **1.91×** faster |
+| [Plugin event dispatch](benchmarks/results/events_wave_v_i5_12600k.json) (i5-12600K, 4 rounds, `c97dee11`) | **11.81 ms** (2M single) · **17.29 ms** (500k multi) | 20.16 ms · 35.58 ms | **1.71×** / **2.06×** faster |
+| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 625-chunk gen / 1,024-chunk RAM | **36.37 s** (17.19 c/s) · **506.2 MiB** peak (`-Xmx1G`) | 147.86 s (4.23 c/s) · 808.7 MiB peak (`-Xmx1G`) | **4.07×** gen · **-37.4%** peak RSS |
+| [Raspberry Pi 4 ARM64](benchmarks/results/pi4_wave_v_arm64.json) · 1,024-chunk RAM (`-Xmx512M` SerialGC) | **397.7 MiB** @ 1,024ch · **542.4 MiB** peak (0 swap) | 574.4 MiB @ 1,024ch · 778.3 MiB peak | **-30.3%** peak RSS |
+
 ### Hopper ticking
 
 [![Median tick times for synchronized transfers at 10,000, 50,000 and 100,000 active hoppers.](benchmarks/art/pillowmc-hoppers.png)](https://christianwdev.github.io/PillowMC/#hoppers)

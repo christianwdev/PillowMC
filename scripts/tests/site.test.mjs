@@ -12,14 +12,14 @@ test('Every benchmark and resource has one direct link in the main navigation', 
   const sections = [...html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
   const links = [...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(sections, ['downloads','aot','generation','hoppers','memory','packets','compression',
-    'tracking','mobs','wires','events','plugins','estimate','method']);
+    'tracking','mobs','wires','events','latest','plugins','estimate','method']);
   assert.ok(html.includes('<title>PillowMC</title>') && html.includes('<h1>PillowMC</h1>'));
   assert.match(html, /href="#downloads">.*Download 26\.3/);
   assert.match(html, /href="#generation">Explore benchmarks/);
   assert.equal(new Set(sections).size, sections.length);
   assert.deepEqual(links.sort(), sections.sort());
   const icons = [...nav.matchAll(/<a href="#([^"]+)"><img src="([^"]+)" alt="">([^<]+)<\/a>/g)];
-  assert.deepEqual(icons.map(m => m[1]).sort(), ['compression','events','generation','hoppers','memory','mobs','packets','tracking','wires']);
+  assert.deepEqual(icons.map(m => m[1]).sort(), ['compression','events','generation','hoppers','latest','memory','mobs','packets','tracking','wires']);
   for (const [, id, icon, label] of icons) {
     const section = html.split('<section id="' + id + '"')[1].split('</section>')[0];
     assert.ok(section.includes('<h2><img src="' + icon + '" alt="">' + label + '</h2>'), id);
@@ -705,4 +705,46 @@ test('Packet chart checks rotations, CPU masks, payload, build identity and elap
     change(copy);
     assert.throws(() => packetSeries(copy));
   }
+});
+
+test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build hashes and parity', () => {
+  const expectedPillow = 'd622a78464c5f34c6271bdeaab8be992dfa0ce31b397ca1dd0b610220f0de683';
+  const expectedStock = '131caf7e2d013c88a14508f856f73939bce2599effc72c8635e1c6d6b65305d0';
+  const load = name => JSON.parse(readFileSync(`benchmarks/results/${name}`, 'utf8'));
+
+  const cap40 = load('capacity_full_balanced_wave_v_i5_12600k.json');
+  const cap32 = load('capacity_full_balanced_32p_wave_v_i5_12600k.json');
+  const wires = load('wires_wave_v_i5_12600k.json');
+  const events = load('events_wave_v_i5_12600k.json');
+  const mobs = load('mob_contacts_wave_v_i5_12600k.json');
+  const track48 = load('tracking_48_wave_v_i5_12600k.json');
+  const pi4 = load('pi4_wave_v_arm64.json');
+
+  assert.equal(cap40.builds.pillow, expectedPillow);
+  assert.equal(cap32.builds.pillow, expectedPillow);
+  assert.equal(cap40.trials.length, 3);
+  assert.equal(cap32.trials.length, 3);
+  assert.ok(cap40.trials.every(t => t.metrics.tps > 18.0));
+  assert.ok(cap32.trials.filter(t => t.metrics.tps >= 19.99).length >= 2);
+
+  for (const d of [wires, events, mobs, track48]) {
+    assert.equal(d.builds.pillow, expectedPillow);
+    assert.equal(d.builds.stock, expectedStock);
+  }
+  assert.equal(events.checksum, 'c97dee11');
+  assert.equal(events.samples.length, 8);
+  assert.equal(wires.samples.length, 16);
+  assert.equal(mobs.samples.length, 8);
+  assert.equal(track48.samples.length, 8);
+  assert.equal(pi4.builds.pillow_sha256, expectedPillow);
+  assert.equal(pi4.builds.stock_sha256, expectedStock);
+  assert.ok(pi4.generation_625_chunks.pillow_wave_v_vector.cps > 17.0);
+  assert.ok(pi4.memory_1024_chunks_1g_g1gc.pillow_wave_v.peak_rss_mb < 520);
+  assert.ok(pi4.memory_1024_chunks_512m_serialgc.pillow_wave_v.peak_rss_mb < 560);
+
+  const html = readFileSync('site/index.html', 'utf8');
+  assert.ok(html.includes('id="latest"'));
+  assert.ok(html.includes('345 changed source files'));
+  assert.ok(html.includes('18.45 TPS mean'));
+  assert.ok(html.includes('15.86× tracking'));
 });
