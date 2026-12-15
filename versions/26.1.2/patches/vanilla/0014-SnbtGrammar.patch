@@ -1,0 +1,108 @@
+diff --git a/src/main/java/net/minecraft/nbt/SnbtGrammar.java b/src/main/java/net/minecraft/nbt/SnbtGrammar.java
+index 87bc53e..19cc345 100644
+--- a/src/main/java/net/minecraft/nbt/SnbtGrammar.java
++++ b/src/main/java/net/minecraft/nbt/SnbtGrammar.java
+@@ -29,6 +29,7 @@ import net.minecraft.util.parsing.packrat.DelayedException;
+ import net.minecraft.util.parsing.packrat.Dictionary;
+ import net.minecraft.util.parsing.packrat.NamedRule;
+ import net.minecraft.util.parsing.packrat.ParseState;
++import net.minecraft.util.parsing.packrat.Rule;
+ import net.minecraft.util.parsing.packrat.Scope;
+ import net.minecraft.util.parsing.packrat.Term;
+ import net.minecraft.util.parsing.packrat.commands.Grammar;
+@@ -326,25 +327,21 @@ public class SnbtGrammar {
+ 
+         try {
+             String s2 = stringbuilder.toString();
+-            byte b0 = 0;
+             Object object;
+-
+-            //$FF: b0->value
+-            //0->FLOAT
+-            //1->DOUBLE
+-            switch (typeSuffix.enumSwitch<invokedynamic>(typeSuffix, b0)) {
+-                case -1:
+-                    object = convertDouble(ops, state, s2);
+-                    break;
+-                case 0:
+-                    object = convertFloat(ops, state, s2);
+-                    break;
+-                case 1:
+-                    object = convertDouble(ops, state, s2);
+-                    break;
+-                default:
+-                    state.errorCollector().store(state.mark(), SnbtGrammar.ERROR_EXPECTED_FLOAT_TYPE);
+-                    object = null;
++            if (typeSuffix == null) {
++                object = convertDouble(ops, state, s2);
++            } else {
++                switch (typeSuffix) {
++                    case FLOAT:
++                        object = convertFloat(ops, state, s2);
++                        break;
++                    case DOUBLE:
++                        object = convertDouble(ops, state, s2);
++                        break;
++                    default:
++                        state.errorCollector().store(state.mark(), SnbtGrammar.ERROR_EXPECTED_FLOAT_TYPE);
++                        object = null;
++                }
+             }
+ 
+             return (T)object;
+@@ -393,11 +390,26 @@ public class SnbtGrammar {
+         return s;
+     }
+ 
++    // PillowMC start - lazy shared immutable NBT top rule allocating fresh empty CompoundTag/ListTag per literal
++    private static final class PillowNbtRuleHolder {
++        static final Rule<StringReader, Tag> TOP_RULE = createParserInternal(NbtOps.INSTANCE, true).top().value();
++    }
++
++    public static Rule<StringReader, Tag> pillowSharedNbtTopRule() {
++        Rule<StringReader, Tag> delegate = PillowNbtRuleHolder.TOP_RULE;
++        return delegate::parse;
++    }
++
+     public static <T> Grammar<T> createParser(DynamicOps<T> ops) {
++        return createParserInternal(ops, false);
++    }
++
++    private static <T> Grammar<T> createParserInternal(DynamicOps<T> ops, boolean freshEmptyContainers) {
+         T t0 = (T) ops.createBoolean(true);
+         T t1 = (T) ops.createBoolean(false);
+-        T t2 = (T) ops.emptyMap();
+-        T t3 = (T) ops.emptyList();
++        T t2 = freshEmptyContainers ? null : (T) ops.emptyMap();
++        T t3 = freshEmptyContainers ? null : (T) ops.emptyList();
++    // PillowMC end
+         Dictionary<StringReader> dictionary = new Dictionary<StringReader>();
+         Atom<SnbtGrammar.Sign> atom = Atom.<SnbtGrammar.Sign>of("sign");
+ 
+@@ -604,7 +616,7 @@ public class SnbtGrammar {
+             List<Map.Entry<String, T>> list = (List) scope.getOrThrow(atom30);
+ 
+             if (list.isEmpty()) {
+-                return t2;
++                return freshEmptyContainers ? (T) ops.emptyMap() : t2;
+             } else {
+                 ImmutableMap.Builder<T, T> immutablemap_builder = ImmutableMap.builderWithExpectedSize(list.size());
+ 
+@@ -643,7 +655,7 @@ public class SnbtGrammar {
+             } else {
+                 List<T> list1 = (List) scope.getOrThrow(atom32);
+ 
+-                return list1.isEmpty() ? t3 : ops.createList(list1.stream());
++                return list1.isEmpty() ? (freshEmptyContainers ? (T) ops.emptyList() : t3) : ops.createList(list1.stream());
+             }
+         });
+         NamedRule<StringReader, T> namedrule4 = dictionary.putComplex(atom25, Term.alternative(Term.sequence(Term.positiveLookahead(SnbtGrammar.NUMBER_LOOKEAHEAD), Term.alternative(dictionary.namedWithAlias(atom10, atom25), dictionary.named(atom5))), Term.sequence(Term.positiveLookahead(StringReaderTerms.characters('"', '\'')), Term.cut(), dictionary.named(atom23)), Term.sequence(Term.positiveLookahead(StringReaderTerms.character('{')), Term.cut(), dictionary.namedWithAlias(atom31, atom25)), Term.sequence(Term.positiveLookahead(StringReaderTerms.character('[')), Term.cut(), dictionary.namedWithAlias(atom35, atom25)), dictionary.namedWithAlias(atom27, atom25)), (parsestate) -> {
+@@ -709,7 +721,7 @@ public class SnbtGrammar {
+ 
+             @Override
+             public <T> T create(DynamicOps<T> ops) {
+-                return (T) ops.createByteList(null.EMPTY_BUFFER);
++                return (T) ops.createByteList(EMPTY_BUFFER);
+             }
+ 
+             @Override
