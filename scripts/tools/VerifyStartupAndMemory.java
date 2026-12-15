@@ -1584,11 +1584,37 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         return probes.length * 3;
     }
 
+    private static int getCommandRootCount(Commands cmds) throws Exception {
+        com.mojang.brigadier.CommandDispatcher<?> dispatcher;
+        try {
+            Method m = Commands.class.getMethod("getDispatcher");
+            dispatcher = (com.mojang.brigadier.CommandDispatcher<?>) m.invoke(cmds);
+        } catch (NoSuchMethodException e) {
+            Field f = Commands.class.getField("dispatcher");
+            dispatcher = (com.mojang.brigadier.CommandDispatcher<?>) f.get(cmds);
+        }
+        return dispatcher.getRoot().getChildren().size();
+    }
+
+    private static Commands createVanillaDedicatedCommands(Object lookup, Object enabledFeatures) throws Exception {
+        try {
+            Method simple1 = CommandBuildContext.class.getMethod("simple", net.minecraft.world.flag.FeatureFlagSet.class);
+            CommandBuildContext ctx = (CommandBuildContext) simple1.invoke(null, enabledFeatures);
+            Method createVanilla = Commands.class.getMethod("createVanilla", Commands.CommandSelection.class, CommandBuildContext.class);
+            return (Commands) createVanilla.invoke(null, Commands.CommandSelection.DEDICATED, ctx);
+        } catch (NoSuchMethodException e) {
+            Method simple2 = CommandBuildContext.class.getMethod("simple", net.minecraft.core.HolderLookup.Provider.class, net.minecraft.world.flag.FeatureFlagSet.class);
+            CommandBuildContext ctx = (CommandBuildContext) simple2.invoke(null, lookup, enabledFeatures);
+            return Commands.class.getConstructor(Commands.CommandSelection.class, CommandBuildContext.class)
+                    .newInstance(Commands.CommandSelection.DEDICATED, ctx);
+        }
+    }
+
     // 10. ReloadableServerResources Real Parallel Composition Parity (single-thread executor deadlock check)
     private int verifyReloadableServerResources(MinecraftServer server) throws Exception {
         int recipes = server.getRecipeManager().getRecipes().size();
         int advancements = server.getAdvancements().getAllAdvancements().size();
-        int commands = server.getCommands().getDispatcher().getRoot().getChildren().size();
+        int commands = getCommandRootCount(server.getCommands());
         long blockTags = BuiltInRegistries.BLOCK.getTags().count();
         check(recipes > 1000, "Expected > 1000 recipes, got " + recipes);
         check(advancements > 1000, "Expected > 1000 advancements, got " + advancements);
@@ -1610,14 +1636,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             ).get(30, TimeUnit.SECONDS);
             check(reloaded.getRecipeManager() != null && reloaded.getCommands() != null && reloaded.getAdvancements() != null,
                     "ReloadableServerResources.loadResources() produced null subsystem");
-            int expectedVanillaCommands = new Commands(
-                    Commands.CommandSelection.DEDICATED,
-                    CommandBuildContext.simple(reloaded.fullRegistries().lookup(), server.getWorldData().enabledFeatures()))
-                    .getDispatcher().getRoot().getChildren().size();
-            check(reloaded.getCommands().getDispatcher().getRoot().getChildren().size() == expectedVanillaCommands,
+            int expectedVanillaCommands = getCommandRootCount(createVanillaDedicatedCommands(
+                    reloaded.fullRegistries().lookup(), server.getWorldData().enabledFeatures()));
+            int actualReloadedCommands = getCommandRootCount(reloaded.getCommands());
+            check(actualReloadedCommands == expectedVanillaCommands,
                     "Reloaded vanilla commands root count diverged: "
-                            + reloaded.getCommands().getDispatcher().getRoot().getChildren().size()
-                            + " vs " + expectedVanillaCommands);
+                            + actualReloadedCommands + " vs " + expectedVanillaCommands);
         } finally {
             singleExec.shutdownNow();
         }

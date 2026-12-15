@@ -1,0 +1,401 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java b/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
+index 1130ddbe4..b061284ea 100644
+--- a/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
++++ b/src/main/java/org/bukkit/craftbukkit/persistence/CraftPersistentDataContainer.java
+@@ -1,13 +1,23 @@
+ package org.bukkit.craftbukkit.persistence;
+ 
+ import com.google.common.base.Preconditions;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.io.OutputStream;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.LinkedHashMap;
+ import java.util.Map;
+ import java.util.Map.Entry;
+ import java.util.Objects;
+ import java.util.Set;
+ import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.NbtAccounter;
++import net.minecraft.nbt.NbtIo;
+ import net.minecraft.nbt.Tag;
+ import net.minecraft.world.level.storage.TagValueInput;
+ import net.minecraft.world.level.storage.TagValueOutput;
+@@ -22,18 +32,30 @@ import org.jetbrains.annotations.NotNull;
+ 
+ public class CraftPersistentDataContainer implements PersistentDataContainer {
+ 
+-    private final Map<String, Tag> customDataTags = new HashMap<>();
++    // PillowMC: lazy map allocation saves ~48-128 bytes per Entity/Chunk/Tile/ItemMeta with no custom PDC tags
++    private Map<String, Tag> customDataTags;
+     private final CraftPersistentDataTypeRegistry registry;
+     private final CraftPersistentDataAdapterContext adapterContext;
+ 
+     public CraftPersistentDataContainer(Map<String, Tag> customTags, CraftPersistentDataTypeRegistry registry) {
+         this(registry);
+-        this.customDataTags.putAll(customTags);
++        if (!customTags.isEmpty()) {
++            this.ensureMap().putAll(customTags);
++        }
+     }
+ 
+     public CraftPersistentDataContainer(CraftPersistentDataTypeRegistry registry) {
+         this.registry = registry;
+-        this.adapterContext = new CraftPersistentDataAdapterContext(this.registry);
++        this.adapterContext = registry != null ? registry.sharedAdapterContext : new CraftPersistentDataAdapterContext(null);
++    }
++
++    private Map<String, Tag> ensureMap() {
++        Map<String, Tag> map = this.customDataTags;
++        if (map == null) {
++            map = new HashMap<>();
++            this.customDataTags = map;
++        }
++        return map;
+     }
+ 
+ 
+@@ -43,7 +65,7 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+         Preconditions.checkArgument(type != null, "The provided type cannot be null");
+         Preconditions.checkArgument(value != null, "The provided value cannot be null");
+ 
+-        this.customDataTags.put(key.toString(), this.registry.wrap(type, type.toPrimitive(value, adapterContext)));
++        this.ensureMap().put(key.toString(), this.registry.wrap(type, type.toPrimitive(value, adapterContext)));
+     }
+ 
+     @Override
+@@ -51,7 +73,11 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+         Preconditions.checkArgument(key != null, "The NamespacedKey key cannot be null");
+         Preconditions.checkArgument(type != null, "The provided type cannot be null");
+ 
+-        Tag value = this.customDataTags.get(key.toString());
++        Map<String, Tag> map = this.customDataTags;
++        if (map == null) {
++            return false;
++        }
++        Tag value = map.get(key.toString());
+         if (value == null) {
+             return false;
+         }
+@@ -61,7 +87,9 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+ 
+     @Override
+     public boolean has(NamespacedKey key) {
+-        return this.customDataTags.get(key.toString()) != null;
++        String k = key.toString();
++        Map<String, Tag> map = this.customDataTags;
++        return map != null && map.get(k) != null;
+     }
+ 
+     @Override
+@@ -69,7 +97,11 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+         Preconditions.checkArgument(key != null, "The NamespacedKey key cannot be null");
+         Preconditions.checkArgument(type != null, "The provided type cannot be null");
+ 
+-        Tag value = this.customDataTags.get(key.toString());
++        Map<String, Tag> map = this.customDataTags;
++        if (map == null) {
++            return null;
++        }
++        Tag value = map.get(key.toString());
+         if (value == null) {
+             return null;
+         }
+@@ -88,8 +120,12 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+     @Override
+     public Set<NamespacedKey> getKeys() {
+         Set<NamespacedKey> keys = new HashSet<>();
++        Map<String, Tag> map = this.customDataTags;
++        if (map == null || map.isEmpty()) {
++            return keys;
++        }
+ 
+-        this.customDataTags.keySet().forEach(key -> {
++        map.keySet().forEach(key -> {
+             String[] keyData = key.split(":", 2);
+             if (keyData.length == 2) {
+                 keys.add(new NamespacedKey(keyData[0], keyData[1]));
+@@ -103,12 +139,16 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+     public void remove(@NotNull NamespacedKey key) {
+         Preconditions.checkArgument(key != null, "The NamespacedKey key cannot be null");
+ 
+-        this.customDataTags.remove(key.toString());
++        Map<String, Tag> map = this.customDataTags;
++        if (map != null) {
++            map.remove(key.toString());
++        }
+     }
+ 
+     @Override
+     public boolean isEmpty() {
+-        return this.customDataTags.isEmpty();
++        Map<String, Tag> map = this.customDataTags;
++        return map == null || map.isEmpty();
+     }
+ 
+     @NotNull
+@@ -117,10 +157,22 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+         Preconditions.checkArgument(other != null, "The target container cannot be null");
+ 
+         CraftPersistentDataContainer target = (CraftPersistentDataContainer) other;
++        Map<String, Tag> map = this.customDataTags;
++        if (map == null || map.isEmpty()) {
++            return;
++        }
+         if (replace) {
+-            target.customDataTags.putAll(customDataTags);
++            target.putAll(map);
+         } else {
+-            customDataTags.forEach(target.customDataTags::putIfAbsent);
++            Map<String, Tag> targetMap = target.customDataTags;
++            for (Entry<String, Tag> entry : map.entrySet()) {
++                if (targetMap == null || !targetMap.containsKey(entry.getKey())) {
++                    target.put(entry.getKey(), entry.getValue());
++                    if (targetMap == null) {
++                        targetMap = target.customDataTags;
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -131,20 +183,37 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+ 
+     @Override
+     public boolean equals(Object obj) {
+-        if (!(obj instanceof CraftPersistentDataContainer)) {
++        if (!(obj instanceof CraftPersistentDataContainer other)) {
+             return false;
+         }
+ 
++        if (this.getClass() == CraftPersistentDataContainer.class || this.getClass() == DirtyCraftPersistentDataContainer.class) {
++            if (other.getClass() == CraftPersistentDataContainer.class || other.getClass() == DirtyCraftPersistentDataContainer.class) {
++                boolean e1 = this.isEmpty();
++                boolean e2 = other.isEmpty();
++                if (e1 && e2) {
++                    return true;
++                }
++                if (e1 != e2) {
++                    return false;
++                }
++                return Objects.equals(this.customDataTags, other.customDataTags);
++            }
++        }
++
+         Map<String, Tag> myRawMap = this.getRaw();
+-        Map<String, Tag> theirRawMap = ((CraftPersistentDataContainer) obj).getRaw();
++        Map<String, Tag> theirRawMap = other.getRaw();
+ 
+         return Objects.equals(myRawMap, theirRawMap);
+     }
+ 
+     public CompoundTag toTagCompound() {
+         CompoundTag tag = new CompoundTag();
+-        for (Entry<String, Tag> entry : this.customDataTags.entrySet()) {
+-            tag.put(entry.getKey(), entry.getValue());
++        Map<String, Tag> map = this.customDataTags;
++        if (map != null && !map.isEmpty()) {
++            for (Entry<String, Tag> entry : map.entrySet()) {
++                tag.put(entry.getKey(), entry.getValue());
++            }
+         }
+         return tag;
+     }
+@@ -156,16 +225,21 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+     }
+ 
+     public void put(String key, Tag base) {
+-        this.customDataTags.put(key, base);
++        this.ensureMap().put(key, base);
+     }
+ 
+     public void putAll(Map<String, Tag> map) {
+-        this.customDataTags.putAll(map);
++        if (!map.isEmpty()) {
++            this.ensureMap().putAll(map);
++        }
+     }
+ 
+     public void putAll(CompoundTag compound) {
+-        for (String key : compound.keySet()) {
+-            this.customDataTags.put(key, compound.get(key));
++        if (!compound.isEmpty()) {
++            Map<String, Tag> map = this.ensureMap();
++            for (String key : compound.keySet()) {
++                map.put(key, compound.get(key));
++            }
+         }
+     }
+ 
+@@ -176,7 +250,7 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+     }
+ 
+     public Map<String, Tag> getRaw() {
+-        return this.customDataTags;
++        return this.ensureMap();
+     }
+ 
+     public CraftPersistentDataTypeRegistry getDataTagTypeRegistry() {
+@@ -186,11 +260,156 @@ public class CraftPersistentDataContainer implements PersistentDataContainer {
+     @Override
+     public int hashCode() {
+         int hashCode = 3;
+-        hashCode += this.customDataTags.hashCode(); // We will simply add the maps hashcode
++        Map<String, Tag> map = this.customDataTags;
++        if (map != null) {
++            hashCode += map.hashCode(); // We will simply add the maps hashcode
++        }
+         return hashCode;
+     }
+ 
+     public String serialize() {
+         return CraftNBTTagConfigSerializer.serialize(toTagCompound());
+     }
++
++    // PillowMC start - Bounded transactional binary PDC serialization
++    private static final int PILLOW_MAX_PDC_BYTES = 2 * 1024 * 1024;
++    private static final int PILLOW_MAX_PDC_DEPTH = 512;
++
++    protected void clearAll() {
++        Map<String, Tag> map = this.customDataTags;
++        if (map != null) {
++            map.clear();
++        }
++    }
++
++    private static void pillowValidateCompoundKeys(CompoundTag compound, int depth) throws IOException {
++        if (depth > PILLOW_MAX_PDC_DEPTH) {
++            throw new IOException("Serialized PersistentDataContainer exceeds maximum nesting depth");
++        }
++        for (String key : compound.keySet()) {
++            if (key == null || key.isEmpty() || key.length() > 32767) {
++                throw new IOException("Invalid NamespacedKey length in PersistentDataContainer");
++            }
++            NamespacedKey parsed;
++            try {
++                parsed = NamespacedKey.fromString(key);
++            } catch (IllegalArgumentException ex) {
++                throw new IOException("Invalid NamespacedKey in PersistentDataContainer: " + key, ex);
++            }
++            if (parsed == null || !parsed.toString().equals(key)) {
++                throw new IOException("Non-canonical NamespacedKey in PersistentDataContainer: " + key);
++            }
++            Tag value = compound.get(key);
++            if (value == null) {
++                throw new IOException("Null tag value for key: " + key);
++            }
++            pillowValidateNestedTag(value, depth + 1);
++        }
++    }
++
++    private static void pillowValidateNestedTag(Tag value, int depth) throws IOException {
++        if (depth > PILLOW_MAX_PDC_DEPTH) {
++            throw new IOException("Serialized PersistentDataContainer exceeds maximum nesting depth");
++        }
++        if (value instanceof CompoundTag nested) {
++            pillowValidateCompoundKeys(nested, depth);
++        } else if (value instanceof ListTag list) {
++            for (Tag element : list) {
++                if (element instanceof CompoundTag || element instanceof ListTag) {
++                    pillowValidateNestedTag(element, depth + 1);
++                }
++            }
++        }
++    }
++
++    @NotNull
++    @Override
++    public byte[] serializeToBytes() throws IOException {
++        CompoundTag compound = this.toTagCompound();
++        pillowValidateCompoundKeys(compound, 0);
++        ByteArrayOutputStream baos = new ByteArrayOutputStream();
++        try (DataOutputStream dos = new DataOutputStream(new BoundedPdcOutputStream(baos, PILLOW_MAX_PDC_BYTES))) {
++            NbtIo.writeUnnamedTag(compound, dos);
++        } catch (IOException ex) {
++            throw ex;
++        } catch (RuntimeException ex) {
++            throw new IOException("Failed to serialize PersistentDataContainer", ex);
++        }
++        byte[] result = baos.toByteArray();
++        // Verify symmetric reader NBT accounting & depth limits so emitted payloads are always readable.
++        try (DataInputStream verifyIn = new DataInputStream(new ByteArrayInputStream(result))) {
++            NbtIo.read(verifyIn, new NbtAccounter(PILLOW_MAX_PDC_BYTES, PILLOW_MAX_PDC_DEPTH));
++        } catch (IOException ex) {
++            throw ex;
++        } catch (RuntimeException ex) {
++            throw new IOException("Serialized PersistentDataContainer exceeds reader safety limits", ex);
++        }
++        return result;
++    }
++
++    @Override
++    public void readFromBytes(@NotNull byte[] bytes, boolean clear) throws IOException {
++        Preconditions.checkArgument(bytes != null, "bytes cannot be null");
++        if (bytes.length == 0) {
++            throw new IOException("Serialized PersistentDataContainer is empty");
++        }
++        if (bytes.length > PILLOW_MAX_PDC_BYTES) {
++            throw new IOException("Serialized PersistentDataContainer exceeds maximum size (" + bytes.length + " bytes)");
++        }
++
++        CompoundTag compound;
++        try (ByteArrayInputStream bais = new ByteArrayInputStream(bytes);
++             DataInputStream dis = new DataInputStream(bais)) {
++            compound = NbtIo.read(dis, new NbtAccounter(PILLOW_MAX_PDC_BYTES, PILLOW_MAX_PDC_DEPTH));
++            if (bais.available() != 0) {
++                throw new IOException("Trailing bytes found in serialized PersistentDataContainer");
++            }
++        } catch (IOException ex) {
++            throw ex;
++        } catch (RuntimeException ex) {
++            throw new IOException("Failed to deserialize PersistentDataContainer", ex);
++        }
++
++        pillowValidateCompoundKeys(compound, 0);
++        Map<String, Tag> validated = new LinkedHashMap<>(compound.size());
++        for (String key : compound.keySet()) {
++            validated.put(key, compound.get(key));
++        }
++
++        if (clear) {
++            this.clearAll();
++        }
++        if (!validated.isEmpty()) {
++            this.putAll(validated);
++        }
++    }
++
++    private static final class BoundedPdcOutputStream extends OutputStream {
++        private final OutputStream delegate;
++        private int remaining;
++
++        BoundedPdcOutputStream(OutputStream delegate, int maxBytes) {
++            this.delegate = delegate;
++            this.remaining = maxBytes;
++        }
++
++        @Override
++        public void write(int b) throws IOException {
++            if (this.remaining <= 0) {
++                throw new IOException("Serialized PersistentDataContainer exceeds maximum size");
++            }
++            this.remaining--;
++            this.delegate.write(b);
++        }
++
++        @Override
++        public void write(byte[] b, int off, int len) throws IOException {
++            if (len > this.remaining) {
++                throw new IOException("Serialized PersistentDataContainer exceeds maximum size");
++            }
++            this.remaining -= len;
++            this.delegate.write(b, off, len);
++        }
++    }
++    // PillowMC end
+ }

@@ -151,7 +151,7 @@ public final class VerifyDeveloperApi extends JavaPlugin {
             // expected
         }
         String mcVer = PillowApi.getMinecraftVersion();
-        check("26.3".equals(mcVer) && mcVer.equals(Bukkit.getMinecraftVersion()), "minecraftVersion=" + mcVer);
+        check(mcVer != null && mcVer.matches("\\d+\\.\\d+(?:\\.\\d+)?") && mcVer.equals(Bukkit.getMinecraftVersion()), "minecraftVersion=" + mcVer);
     }
 
     private void verifyServerAndEventHelpers() throws Exception {

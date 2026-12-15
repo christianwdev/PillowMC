@@ -1,0 +1,379 @@
+diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index c7024a0..78afd2d 100644
+--- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -6,17 +6,18 @@ import java.util.ArrayList;
+ import java.util.EnumMap;
+ import java.util.List;
+ import java.util.Map;
+-import java.util.Map.Entry;
+ import java.util.Optional;
+-import java.util.stream.Collectors;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.SectionPos;
+ import net.minecraft.core.registries.Registries;
+ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.network.FriendlyByteBuf;
++import net.minecraft.network.PacketListener;
++import net.minecraft.network.ProtocolInfo;
+ import net.minecraft.network.RegistryFriendlyByteBuf;
+ import net.minecraft.network.codec.ByteBufCodecs;
+ import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.Packet;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.BlockEntityType;
+ import net.minecraft.world.level.chunk.LevelChunk;
+@@ -40,21 +41,126 @@ public class ClientboundLevelChunkPacketData {
+     private final Map<Heightmap.Types, long[]> heightmaps;
+     private final byte[] buffer;
+     private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
++    // PillowMC start - shared wire-frame cache for multi-recipient chunk packets
++    private volatile @Nullable ClientboundLevelChunkWithLightPacket pillowShareOwner;
++    private volatile boolean pillowCacheDisabled;
++    private volatile @Nullable PillowWireCache pillowWireCache;
++    private volatile int pillowEncodeCount;
++    private volatile int pillowCompressCount;
+ 
+-    public ClientboundLevelChunkPacketData(LevelChunk levelChunk) {
+-        this.heightmaps = (Map) levelChunk.getHeightmaps().stream().filter((entry) -> {
+-            return ((Heightmap.Types) entry.getKey()).sendToClient();
+-        }).collect(Collectors.toMap(Entry::getKey, (entry) -> {
+-            return (long[]) ((Heightmap) entry.getValue()).getRawData().clone();
+-        }));
+-        this.buffer = new byte[calculateChunkSize(levelChunk)];
+-        extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk);
+-        this.blockEntitiesData = new ArrayList();
++    public static final class PillowCompressedFrame {
++        private final byte[] compressed;
++        private final int uncompressedLength;
++
++        private PillowCompressedFrame(byte[] compressed, int uncompressedLength) {
++            this.compressed = compressed;
++            this.uncompressedLength = uncompressedLength;
++        }
++
++        public int uncompressedLength() {
++            return this.uncompressedLength;
++        }
++
++        public int compressedLength() {
++            return this.compressed.length;
++        }
++
++        public void writeTo(ByteBuf dst) {
++            // Pass a read-only ByteBuffer view (hasArray()==false) so overridable writeBytes(byte[]) cannot steal the private array
++            dst.writeBytes(java.nio.ByteBuffer.wrap(this.compressed).asReadOnlyBuffer());
++        }
++    }
++
++    private record PillowLightSnapshot(long[] skyYMask, long[] blockYMask, long[] emptySkyYMask, long[] emptyBlockYMask, byte[][] skyUpdates, byte[][] blockUpdates) {
++        static PillowLightSnapshot capture(ClientboundLightUpdatePacketData light) {
++            long[] skyM = light.skyYMask().toLongArray();
++            long[] blockM = light.blockYMask().toLongArray();
++            long[] emptySkyM = light.emptySkyYMask().toLongArray();
++            long[] emptyBlockM = light.emptyBlockYMask().toLongArray();
++            List<byte[]> skyList = light.skyUpdates();
++            byte[][] skyCopy = new byte[skyList.size()][];
++            for (int i = 0; i < skyCopy.length; ++i) {
++                skyCopy[i] = skyList.get(i).clone();
++            }
++            List<byte[]> blockList = light.blockUpdates();
++            byte[][] blockCopy = new byte[blockList.size()][];
++            for (int i = 0; i < blockCopy.length; ++i) {
++                blockCopy[i] = blockList.get(i).clone();
++            }
++            return new PillowLightSnapshot(skyM, blockM, emptySkyM, emptyBlockM, skyCopy, blockCopy);
++        }
+ 
+-        for (Map.Entry<BlockPos, BlockEntity> map_entry : levelChunk.getBlockEntities().entrySet()) {
+-            this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create((BlockEntity) map_entry.getValue()));
++        boolean matches(ClientboundLightUpdatePacketData light) {
++            List<byte[]> skyList = light.skyUpdates();
++            if (skyList.size() != this.skyUpdates.length) {
++                return false;
++            }
++            List<byte[]> blockList = light.blockUpdates();
++            if (blockList.size() != this.blockUpdates.length) {
++                return false;
++            }
++            if (!java.util.Arrays.equals(this.skyYMask, light.skyYMask().toLongArray())
++                    || !java.util.Arrays.equals(this.blockYMask, light.blockYMask().toLongArray())
++                    || !java.util.Arrays.equals(this.emptySkyYMask, light.emptySkyYMask().toLongArray())
++                    || !java.util.Arrays.equals(this.emptyBlockYMask, light.emptyBlockYMask().toLongArray())) {
++                return false;
++            }
++            for (int i = 0; i < this.skyUpdates.length; ++i) {
++                if (!java.util.Arrays.equals(this.skyUpdates[i], skyList.get(i))) {
++                    return false;
++                }
++            }
++            for (int i = 0; i < this.blockUpdates.length; ++i) {
++                if (!java.util.Arrays.equals(this.blockUpdates[i], blockList.get(i))) {
++                    return false;
++                }
++            }
++            return true;
+         }
+ 
++        ClientboundLightUpdatePacketData toImmutableLightData() {
++            List<byte[]> sky = new ArrayList<>(this.skyUpdates.length);
++            for (byte[] arr : this.skyUpdates) {
++                sky.add(arr.clone());
++            }
++            List<byte[]> block = new ArrayList<>(this.blockUpdates.length);
++            for (byte[] arr : this.blockUpdates) {
++                block.add(arr.clone());
++            }
++            return new ClientboundLightUpdatePacketData(
++                    java.util.BitSet.valueOf(this.skyYMask),
++                    java.util.BitSet.valueOf(this.blockYMask),
++                    java.util.BitSet.valueOf(this.emptySkyYMask),
++                    java.util.BitSet.valueOf(this.emptyBlockYMask),
++                    sky,
++                    block);
++        }
++    }
++
++    private record PillowWireCache(ProtocolInfo<?> protocol, PillowLightSnapshot lightSnapshot, byte[] encoded, int compressedThreshold, @Nullable PillowCompressedFrame compressed) {
++    }
++    // PillowMC end
++
++    public ClientboundLevelChunkPacketData(LevelChunk levelChunk) {
++        // Fork optimization: direct EnumMap avoids Stream + Collectors.toMap HashMap allocations
++        EnumMap<Heightmap.Types, long[]> hm = new EnumMap<>(Heightmap.Types.class);
++        for (Map.Entry<Heightmap.Types, Heightmap> entry : levelChunk.getHeightmaps()) {
++            Heightmap.Types type = entry.getKey();
++            if (type.sendToClient()) {
++                hm.put(type, entry.getValue().getRawDataReadOnly().clone());
++            }
++        }
++        this.heightmaps = hm;
++        this.buffer = encodeSections(levelChunk);
++        Map<BlockPos, BlockEntity> blockEntities = levelChunk.getBlockEntities();
++        if (blockEntities.isEmpty()) {
++            this.blockEntitiesData = new ArrayList<>(0);
++        } else {
++            this.blockEntitiesData = new ArrayList<>(blockEntities.size());
++            for (BlockEntity be : blockEntities.values()) {
++                this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create(be));
++            }
++        }
+     }
+ 
+     private ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] buffer, List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData) {
+@@ -63,28 +169,44 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
+-    private static int calculateChunkSize(LevelChunk chunk) {
+-        int i = 0;
++    // Packet construction normally runs on the server thread. Bound the idle buffer
++    // per thread, lend it exclusively on re-entrancy, and release via IdleScratch when idle.
++    private static final class SectionBufSlot {
++        @Nullable FriendlyByteBuf buf;
++    }
++    private static final net.minecraft.util.IdleScratch<SectionBufSlot> SECTION_BUFFER = new net.minecraft.util.IdleScratch<>(SectionBufSlot::new);
+ 
+-        for (LevelChunkSection levelchunksection : chunk.getSections()) {
+-            i += levelchunksection.getSerializedSize();
++    private static byte[] encodeSections(LevelChunk chunk) {
++        SectionBufSlot slot = SECTION_BUFFER.get();
++        FriendlyByteBuf scratch = slot.buf;
++        if (scratch == null) {
++            scratch = new FriendlyByteBuf(Unpooled.buffer(32768));
++        } else {
++            slot.buf = null;
++            scratch.clear();
++        }
++        try {
++            writeSections(scratch, chunk);
++            byte[] bytes = new byte[scratch.readableBytes()];
++            scratch.readBytes(bytes);
++            return bytes;
++        } finally {
++            if (scratch.capacity() <= 65536 && slot.buf == null) {
++                slot.buf = scratch;
++            } else {
++                scratch.release();
++            }
+         }
+-
+-        return i;
+     }
+ 
+-    private ByteBuf getWriteBuffer() {
+-        ByteBuf bytebuf = Unpooled.wrappedBuffer(this.buffer);
+-
+-        bytebuf.writerIndex(0);
+-        return bytebuf;
++    private static void writeSections(FriendlyByteBuf buffer, LevelChunk chunk) {
++        for (LevelChunkSection section : chunk.getSections()) {
++            section.write(buffer);
++        }
+     }
+ 
+     public static void extractChunkData(FriendlyByteBuf buffer, LevelChunk chunk) {
+-        for (LevelChunkSection levelchunksection : chunk.getSections()) {
+-            levelchunksection.write(buffer);
+-        }
+-
++        writeSections(buffer, chunk);
+         if (buffer.writerIndex() != buffer.capacity()) {
+             int i = buffer.capacity();
+ 
+@@ -93,6 +215,9 @@ public class ClientboundLevelChunkPacketData {
+     }
+ 
+     public void forEachBlockEntityTag(int chunkX, int chunkZ, ClientboundLevelChunkPacketData.BlockEntityTagOutput output) {
++        // PillowMC start - invalidate shared wire cache if mutable block-entity CompoundTag escapes
++        this.invalidatePillowWireCache();
++        // PillowMC end
+         int k = 16 * chunkX;
+         int l = 16 * chunkZ;
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+@@ -102,19 +227,143 @@ public class ClientboundLevelChunkPacketData {
+             int j1 = l + SectionPos.sectionRelative(clientboundlevelchunkpacketdata_blockentityinfo.packedXZ);
+ 
+             blockpos_mutableblockpos.set(i1, clientboundlevelchunkpacketdata_blockentityinfo.y, j1);
+-            output.accept(blockpos_mutableblockpos, clientboundlevelchunkpacketdata_blockentityinfo.type, (CompoundTag) clientboundlevelchunkpacketdata_blockentityinfo.tag.orElse((Object) null));
++            output.accept(blockpos_mutableblockpos, clientboundlevelchunkpacketdata_blockentityinfo.type, clientboundlevelchunkpacketdata_blockentityinfo.tag.orElse(null));
+         }
+-
+     }
+ 
+     public FriendlyByteBuf getReadBuffer() {
++        // PillowMC start - invalidate shared wire cache if mutable section buffer escapes
++        this.invalidatePillowWireCache();
++        // PillowMC end
+         return new FriendlyByteBuf(Unpooled.wrappedBuffer(this.buffer));
+     }
+ 
+     public Map<Heightmap.Types, long[]> getHeightmaps() {
++        // PillowMC start - invalidate shared wire cache if mutable heightmap map escapes
++        this.invalidatePillowWireCache();
++        // PillowMC end
+         return this.heightmaps;
+     }
+ 
++    // PillowMC start - shared wire-frame cache for multi-recipient chunk packets
++    public void invalidatePillowWireCache() {
++        this.pillowCacheDisabled = true;
++        this.pillowWireCache = null;
++    }
++
++    public void markPillowShared(ClientboundLevelChunkWithLightPacket owner) {
++        if (!this.pillowCacheDisabled && this.pillowShareOwner == null) {
++            this.pillowShareOwner = owner;
++        }
++    }
++
++    public boolean isPillowShared(ClientboundLevelChunkWithLightPacket packet) {
++        return !this.pillowCacheDisabled && this.pillowShareOwner == packet;
++    }
++
++    public int getPillowEncodeCount() {
++        return this.pillowEncodeCount;
++    }
++
++    public int getPillowCompressCount() {
++        return this.pillowCompressCount;
++    }
++
++    @SuppressWarnings("unchecked")
++    public <T extends PacketListener> int writePillowEncoded(ProtocolInfo<T> protocol, ClientboundLevelChunkWithLightPacket packet, ByteBuf output) {
++        PillowWireCache cache = this.pillowWireCache;
++        if (!this.pillowCacheDisabled && cache != null && cache.protocol() == protocol && cache.lightSnapshot().matches(packet.lightData())) {
++            byte[] encoded = cache.encoded();
++            output.writeBytes(java.nio.ByteBuffer.wrap(encoded).asReadOnlyBuffer());
++            return encoded.length;
++        }
++        synchronized (this) {
++            if (this.pillowCacheDisabled) {
++                int before = output.writerIndex();
++                protocol.codec().encode(output, (Packet<T>) (Object) packet);
++                return output.writerIndex() - before;
++            }
++            cache = this.pillowWireCache;
++            if (cache != null && cache.protocol() == protocol && cache.lightSnapshot().matches(packet.lightData())) {
++                byte[] encoded = cache.encoded();
++                output.writeBytes(java.nio.ByteBuffer.wrap(encoded).asReadOnlyBuffer());
++                return encoded.length;
++            }
++            PillowLightSnapshot snapshot = PillowLightSnapshot.capture(packet.lightData());
++            ClientboundLevelChunkWithLightPacket snapshotPacket =
++                    new ClientboundLevelChunkWithLightPacket(packet.x(), packet.z(), this, snapshot.toImmutableLightData());
++            ByteBuf buf = Unpooled.buffer(Math.max(4096, this.buffer.length + 1024));
++            try {
++                protocol.codec().encode(buf, (Packet<T>) (Object) snapshotPacket);
++                byte[] encoded = new byte[buf.readableBytes()];
++                buf.readBytes(encoded);
++                this.pillowEncodeCount++;
++                if (!this.pillowCacheDisabled) {
++                    this.pillowWireCache = new PillowWireCache(protocol, snapshot, encoded, -1, null);
++                }
++                output.writeBytes(java.nio.ByteBuffer.wrap(encoded).asReadOnlyBuffer());
++                return encoded.length;
++            } finally {
++                buf.release();
++            }
++        }
++    }
++
++    @SuppressWarnings("unchecked")
++    public <T extends PacketListener> @Nullable PillowCompressedFrame getOrBuildPillowCompressed(ProtocolInfo<T> protocol, ClientboundLevelChunkWithLightPacket packet, int threshold) {
++        if (this.pillowCacheDisabled) {
++            return null;
++        }
++        PillowWireCache cache = this.pillowWireCache;
++        if (cache != null && cache.protocol() == protocol && cache.compressedThreshold() == threshold
++                && cache.compressed() != null && cache.lightSnapshot().matches(packet.lightData())) {
++            return cache.compressed();
++        }
++        synchronized (this) {
++            if (this.pillowCacheDisabled) {
++                return null;
++            }
++            cache = this.pillowWireCache;
++            if (cache != null && cache.protocol() == protocol && cache.compressedThreshold() == threshold
++                    && cache.compressed() != null && cache.lightSnapshot().matches(packet.lightData())) {
++                return cache.compressed();
++            }
++            PillowLightSnapshot snapshot;
++            byte[] encoded;
++            if (cache != null && cache.protocol() == protocol && cache.lightSnapshot().matches(packet.lightData())) {
++                snapshot = cache.lightSnapshot();
++                encoded = cache.encoded();
++            } else {
++                snapshot = PillowLightSnapshot.capture(packet.lightData());
++                ClientboundLevelChunkWithLightPacket snapshotPacket =
++                        new ClientboundLevelChunkWithLightPacket(packet.x(), packet.z(), this, snapshot.toImmutableLightData());
++                ByteBuf buf = Unpooled.buffer(Math.max(4096, this.buffer.length + 1024));
++                try {
++                    protocol.codec().encode(buf, (Packet<T>) (Object) snapshotPacket);
++                    encoded = new byte[buf.readableBytes()];
++                    buf.readBytes(encoded);
++                    this.pillowEncodeCount++;
++                } finally {
++                    buf.release();
++                }
++            }
++            byte[] compressed = net.minecraft.network.CompressionEncoder.encodeSharedToBytes(encoded, threshold);
++            if (compressed == null) {
++                if (!this.pillowCacheDisabled) {
++                    this.pillowWireCache = new PillowWireCache(protocol, snapshot, encoded, -1, null);
++                }
++                return null;
++            }
++            this.pillowCompressCount++;
++            PillowCompressedFrame frame = new PillowCompressedFrame(compressed, encoded.length);
++            if (!this.pillowCacheDisabled) {
++                this.pillowWireCache = new PillowWireCache(protocol, snapshot, encoded, threshold, frame);
++            }
++            return frame;
++        }
++    }
++    // PillowMC end
++
+     private static record BlockEntityInfo(byte packedXZ, short y, BlockEntityType<?> type, Optional<CompoundTag> tag) {
+ 
+         public static final StreamCodec<RegistryFriendlyByteBuf, ClientboundLevelChunkPacketData.BlockEntityInfo> STREAM_CODEC = StreamCodec.composite(ByteBufCodecs.BYTE, ClientboundLevelChunkPacketData.BlockEntityInfo::packedXZ, ByteBufCodecs.SHORT, ClientboundLevelChunkPacketData.BlockEntityInfo::y, ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE), ClientboundLevelChunkPacketData.BlockEntityInfo::type, ByteBufCodecs.OPTIONAL_COMPOUND_TAG, ClientboundLevelChunkPacketData.BlockEntityInfo::tag, ClientboundLevelChunkPacketData.BlockEntityInfo::new);

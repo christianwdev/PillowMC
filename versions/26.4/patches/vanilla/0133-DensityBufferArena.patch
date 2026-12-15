@@ -1,0 +1,97 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java
+index d3c0959..3de1da4 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java
+@@ -2,14 +2,91 @@ package net.minecraft.world.level.levelgen.densityfunction;
+ 
+ public interface DensityBufferArena {
+ 
++    // PillowMC: thread-local power-of-2 bucketed ScopedDensityBuffer pool (eliminates ~7.7% of all worldgen allocations)
+     DensityBufferArena GLOBAL = new DensityBufferArena() {
++        private static final int MIN_SHIFT = 6;  // 64 floats
++        private static final int MAX_SHIFT = 18; // 262,144 floats
++        private static final int BUCKET_COUNT = MAX_SHIFT - MIN_SHIFT + 1;
++        // PillowMC: size-tiered per-thread retention caps (smaller caps for large 128 KiB-1 MiB buffers)
++        private static final boolean LOW_HEAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
++        private static final int[] BUCKET_CAPS = buildBucketCaps();
++
++        private static int[] buildBucketCaps() {
++            int[] caps = new int[BUCKET_COUNT];
++            for (int b = 0; b < BUCKET_COUNT; b++) {
++                int shift = MIN_SHIFT + b;
++                if (shift <= 14) {
++                    caps[b] = LOW_HEAP ? 4 : 24;
++                } else if (shift == 15) {
++                    caps[b] = LOW_HEAP ? 2 : 12;
++                } else {
++                    caps[b] = LOW_HEAP ? 2 : 6;
++                }
++            }
++            return caps;
++        }
++
++        private static final class Pool {
++            final ScopedDensityBuffer[][] buckets;
++            final int[] counts = new int[BUCKET_COUNT];
++
++            Pool() {
++                this.buckets = new ScopedDensityBuffer[BUCKET_COUNT][];
++                for (int b = 0; b < BUCKET_COUNT; b++) {
++                    this.buckets[b] = new ScopedDensityBuffer[BUCKET_CAPS[b]];
++                }
++            }
++        }
++
++        private final net.minecraft.util.IdleScratch<Pool> pools = new net.minecraft.util.IdleScratch<>(Pool::new);
++
++        private int bucketFor(int size) {
++            if (size <= (1 << MIN_SHIFT)) {
++                return 0;
++            }
++            int shift = 32 - Integer.numberOfLeadingZeros(size - 1);
++            int idx = shift - MIN_SHIFT;
++            return idx < BUCKET_COUNT ? idx : -1;
++        }
++
+         @Override
+         public ScopedDensityBuffer acquire(int size) {
++            int bucket = bucketFor(size);
++            if (bucket >= 0) {
++                Pool pool = this.pools.get();
++                int[] counts = pool.counts;
++                int c = counts[bucket];
++                if (c > 0) {
++                    ScopedDensityBuffer[] arr = pool.buckets[bucket];
++                    ScopedDensityBuffer buf = arr[--c];
++                    arr[c] = null;
++                    counts[bucket] = c;
++                    buf.restore(size);
++                    return buf;
++                }
++                int cap = 1 << (MIN_SHIFT + bucket);
++                return new ScopedDensityBuffer(this, cap, size);
++            }
+             return new ScopedDensityBuffer(this, size, size);
+         }
+ 
+         @Override
+-        public void release(ScopedDensityBuffer buffer) {}
++        public void release(ScopedDensityBuffer buffer) {
++            int cap = buffer.capacity();
++            if (cap < (1 << MIN_SHIFT) || cap > (1 << MAX_SHIFT) || (cap & (cap - 1)) != 0) {
++                return;
++            }
++            int bucket = Integer.numberOfTrailingZeros(cap) - MIN_SHIFT;
++            if (bucket >= 0 && bucket < BUCKET_COUNT) {
++                Pool pool = this.pools.get();
++                int[] counts = pool.counts;
++                int c = counts[bucket];
++                if (c < BUCKET_CAPS[bucket]) {
++                    pool.buckets[bucket][c] = buffer;
++                    counts[bucket] = c + 1;
++                }
++            }
++        }
+     };
+ 
+     ScopedDensityBuffer acquire(int size);

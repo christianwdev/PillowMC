@@ -1,0 +1,72 @@
+diff --git a/src/main/java/net/minecraft/tags/TagLoader.java b/src/main/java/net/minecraft/tags/TagLoader.java
+index ffb1d8d..90a02b3 100644
+--- a/src/main/java/net/minecraft/tags/TagLoader.java
++++ b/src/main/java/net/minecraft/tags/TagLoader.java
+@@ -5,7 +5,7 @@ import com.mojang.datafixers.util.Either;
+ import com.mojang.logging.LogUtils;
+ import com.mojang.serialization.Dynamic;
+ import com.mojang.serialization.JsonOps;
+-import java.io.Reader;
++import java.io.InputStream;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.HashMap;
+@@ -54,9 +54,11 @@ public class TagLoader<T> {
+             Identifier identifier = (Identifier) map_entry.getKey();
+             Identifier identifier1 = filetoidconverter.fileToId(identifier);
+ 
+-            for (Resource resource : (List) map_entry.getValue()) {
+-                try (Reader reader = resource.openAsReader()) {
+-                    JsonElement jsonelement = StrictJsonParser.parse(reader);
++            for (Resource resource : map_entry.getValue()) {
++                // PillowMC start - parse UTF-8 tag stream with pooled StrictJsonParser scratch buffers
++                try (InputStream in = resource.open()) {
++                    JsonElement jsonelement = StrictJsonParser.parse(in);
++                // PillowMC end
+                     List<TagLoader.EntryWithSource> list = (List) map.computeIfAbsent(identifier1, (identifier2) -> {
+                         return new ArrayList();
+                     });
+@@ -105,7 +107,7 @@ public class TagLoader<T> {
+ 
+             @Override
+             public @Nullable T element(Identifier key, boolean required) {
+-                return (T) TagLoader.this.elementLookup.get(key, required).orElse((Object) null);
++                return TagLoader.this.elementLookup.get(key, required).orElse(null);
+             }
+ 
+             @Override
+@@ -133,9 +135,22 @@ public class TagLoader<T> {
+     }
+ 
+     public static List<Registry.PendingTags<?>> loadTagsForExistingRegistries(ResourceManager manager, RegistryAccess layer) {
+-        return (List) layer.registries().map((registryaccess_registryentry) -> {
+-            return loadPendingTags(manager, registryaccess_registryentry.value());
+-        }).flatMap(Optional::stream).collect(Collectors.toUnmodifiableList());
++        // PillowMC: load static registry tags in parallel across worker threads while preserving deterministic order.
++        List<RegistryAccess.RegistryEntry<?>> entries = layer.registries().toList();
++        if (entries.size() <= 1) {
++            return entries.stream().map((entry) -> loadPendingTags(manager, entry.value())).flatMap(Optional::stream).collect(Collectors.toUnmodifiableList());
++        }
++        java.util.concurrent.Executor executor = net.minecraft.util.Util.backgroundExecutor();
++        List<java.util.concurrent.CompletableFuture<Optional<? extends Registry.PendingTags<?>>>> futures = new ArrayList<>(entries.size());
++        for (RegistryAccess.RegistryEntry<?> entry : entries) {
++            Registry<?> reg = entry.value();
++            futures.add(java.util.concurrent.CompletableFuture.supplyAsync(() -> loadPendingTags(manager, reg), executor));
++        }
++        List<Registry.PendingTags<?>> result = new ArrayList<>(entries.size());
++        for (java.util.concurrent.CompletableFuture<Optional<? extends Registry.PendingTags<?>>> future : futures) {
++            future.join().ifPresent(result::add);
++        }
++        return List.copyOf(result);
+     }
+ 
+     public static <T> void loadTagsForRegistry(ResourceManager manager, WritableRegistry<T> registry) {
+@@ -156,7 +171,7 @@ public class TagLoader<T> {
+ 
+     private static <T> Optional<Registry.PendingTags<T>> loadPendingTags(ResourceManager manager, Registry<T> registry) {
+         ResourceKey<? extends Registry<T>> resourcekey = registry.key();
+-        TagLoader<Holder<T>> tagloader = new TagLoader<Holder<T>>(TagLoader.ElementLookup.fromFrozenRegistry(registry), Registries.tagsDirPath(resourcekey));
++        TagLoader<Holder<T>> tagloader = new TagLoader<Holder<T>>((TagLoader.ElementLookup<Holder<T>>) TagLoader.ElementLookup.fromFrozenRegistry(registry), Registries.tagsDirPath(resourcekey));
+         TagLoader.LoadResult<T> tagloader_loadresult = new TagLoader.LoadResult<T>(resourcekey, wrapTags(registry.key(), tagloader.build(tagloader.load(manager))));
+ 
+         return tagloader_loadresult.tags().isEmpty() ? Optional.empty() : Optional.of(registry.prepareTagReload(tagloader_loadresult));
