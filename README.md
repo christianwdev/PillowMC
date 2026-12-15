@@ -28,22 +28,24 @@ Pop-Location
 Copy `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar` to a separate server directory as `pillowmc-26.3.jar`. Start the server from that directory:
 
 ```sh
-java -XX:+UseCompactObjectHeaders -Xms512M -Xmx4G -jar pillowmc-26.3.jar --nogui
+java -Xmx4G -jar pillowmc-26.3.jar --nogui
 ```
 
-Adjust the heap to fit your host and leave room for the JVM and OS. See the [JVM, AOT & Raspberry Pi Tuning Wiki](https://christianwdev.github.io/PillowMC/wiki/tuning.html) for tested desktop, 512 MiB VPS, Raspberry Pi 4 ARM64, and Java 25 AOT Cache profiles.
+PillowMC 26.3 applies low-RAM and fast-boot tuning **automatically with zero extra flags**:
 
-To prepare a verified Java 25 AOT cache (`pillow.aot`) without touching your live world:
+- **AutoRAM (`PillowMemoryGovernor`)**: Configures HotSpot `MinHeapFreeRatio=5`, `MaxHeapFreeRatio=20`, adaptive `G1PeriodicGCInterval=2000` (auto-pauses under tick load), caps Netty allocator arenas, runs Linux glibc `malloc_trim(0)` on quiet ticks, and evicts spawn-prep scratch & JAR listing caches once ready. Omit `-Xms` so G1 can shrink freely when idle; explicit `-XX:` flags always win (`-Dpillowmc.autoMemory=false` disables).
+- **Zero-Config Auto-AOT (Linux & macOS)**: Automatically re-execs in-place via POSIX `execve()` (same PID, zero wrapper RAM) with direct classpath, `-XX:+UseCompactObjectHeaders`, `-XX:+UseStringDeduplication`, `-XX:TrimNativeHeapInterval=2000`, `MALLOC_ARENA_MAX=4`, and a hash-fingerprinted JDK 25 AOT cache (`bundler/pillow-<hash>.aot`) trained on first stop and loaded on every subsequent launch (`-Dpillowmc.autoAot=false` or `-Dpillowmc.noReexec=true` disables).
+- **Windows & manual AOT**: On Windows, add `-XX:+UseCompactObjectHeaders` for compact headers, or pre-train an explicit AOT cache without touching your live world:
 
 ```sh
-# Linux / macOS / Raspberry Pi
+# Linux / macOS / Raspberry Pi (optional pre-training outside live world)
 ./scripts/pillow-aot.sh --jar pillowmc-26.3.jar --accept-eula
 
 # Windows (PowerShell)
 .\scripts\pillow-aot.ps1 -Jar pillowmc-26.3.jar -AcceptEula
 ```
 
-Keep `-XX:AOTCache` and `--add-modules=jdk.incubator.vector` as separate launch choices on JDK 25.
+Keep `-XX:AOTCache` and `--add-modules=jdk.incubator.vector` as separate launch choices on JDK 25. See the [JVM, AOT & Raspberry Pi Tuning Wiki](https://christianwdev.github.io/PillowMC/wiki/tuning.html) for tested desktop, 512 MiB VPS, Raspberry Pi 4 ARM64, and Java 25 AOT Cache profiles.
 
 ## Configuration and commands
 
@@ -69,6 +71,20 @@ Grant `pillowmc.admin` to authorize all `/pillow` subcommands. [Estimate chunk c
 ## Benchmarks
 
 Explore interactive charts and standalone posters on the [PillowMC homepage](https://christianwdev.github.io/PillowMC/) and full methodology in the [Benchmarks Wiki](https://christianwdev.github.io/PillowMC/wiki/benchmarks.html).
+
+### Zero-Config AutoRAM, Boot & Swarm Verification (26.3 · Wave 4.1)
+
+Measured with plain `java -Xmx1G -jar pillowmc-26.3.jar --nogui` on Raspberry Pi 4 ARM64 (zero flags/scripts, Auto-AOT Pass 2) and `-Xmx3G` (no `-Xms`, no AOT) on Intel Core i5-12600K Windows (`SHA-256 60aaebf1...`, 360/360 audited files):
+
+| Workload (Host) | PillowMC 26.3 (Wave 4.1) | Reference Baseline | Improvement |
+| --- | ---: | ---: | ---: |
+| Raspberry Pi 4 ARM64 · Cold boot (`-Xmx1G`, zero flags) | **23.42 s** (Auto-AOT) | 51.50 s (Stock Spigot) | **−54.5% (2.20× faster)** |
+| Raspberry Pi 4 ARM64 · 1,024-chunk RAM (`-Xmx1G`, zero flags) | **323.8 MiB** idle · **435.4 MiB** loaded · **465.3 MiB** peak (0 swap) | 469.3 idle · 710.6 loaded · 1,046.2 peak (Stock Spigot) | **−55.5% peak RSS** |
+| i5-12600K · Live idle Java heap (`-Xmx2G`) | **69.1 MiB** live (**92.0 MiB** committed) | 133.6 MiB live (pre-Wave 1 PillowMC) | **−48.3% live heap** |
+| i5-12600K · Fresh-world boot & idle WS (`-Xmx3G`, no AOT) | **7.25 s** boot · **408.0 MiB** idle WS | 12.35 s boot · 660.8 MiB idle WS (pre-Wave 1) | **−41.3% boot · −38.3% idle** |
+| i5-12600K · 50-player swarm (`-Xmx3G`, 2 rounds) | **19.98 TPS** · **874 MiB** end WS · 917 MiB peak | 1,466 MiB end · 1,489 MiB peak (pre-Wave 1) | **−40.4% RAM** |
+| i5-12600K · 150-player swarm (`-Xmx3G`, 2 rounds) | **19.93 TPS** (39.4 ms) · **1,693 MiB** peak WS | 14.54 TPS (59.1 ms) · 3,260 MiB peak (pre-Wave 1) | **Full 20 TPS · −48.1% RAM** |
+| i5-12600K · 640 AI pigs (`-Xmx3G`, 2 rounds) | **7.40 ms/tick** | 12.00 ms/tick (pre-Wave 1) | **−38.3% tick time** |
 
 ### Latest Verification · AMD Ryzen 9 9900X & Raspberry Pi 4 ARM64
 

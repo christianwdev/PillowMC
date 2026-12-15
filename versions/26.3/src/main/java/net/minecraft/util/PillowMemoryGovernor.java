@@ -160,6 +160,7 @@ public final class PillowMemoryGovernor {
             return;
         }
         IdleScratch.evictAll();
+        net.minecraft.server.packs.FixedPathPackResources.pillowEvictJarListingCaches();
         requestNativeTrimAsync();
     }
 

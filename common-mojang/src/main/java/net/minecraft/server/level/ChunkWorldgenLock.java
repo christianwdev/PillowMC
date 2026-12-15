@@ -20,8 +20,8 @@ public final class ChunkWorldgenLock {
 
     private final ReentrantLock guard = new ReentrantLock();
     // 0 (absent) = unlocked, -1 = exclusive write lock, >0 = shared read lock count
-    private final Long2IntOpenHashMap lockState = new Long2IntOpenHashMap(4096);
-    private final Long2ObjectOpenHashMap<PendingTask> waiters = new Long2ObjectOpenHashMap<>(1024);
+    private final Long2IntOpenHashMap lockState = new Long2IntOpenHashMap(64);
+    private final Long2ObjectOpenHashMap<PendingTask> waiters = new Long2ObjectOpenHashMap<>(32);
 
     public ChunkWorldgenLock() {
         this.lockState.defaultReturnValue(0);

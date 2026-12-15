@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/network/PlayerChunkSender.java b/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
-index 1846a74..7694671 100644
+index 1846a74..c0ebf41 100644
 --- a/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
 +++ b/src/main/java/net/minecraft/server/network/PlayerChunkSender.java
 @@ -1,15 +1,11 @@
@@ -43,7 +43,7 @@ index 1846a74..7694671 100644
      private final boolean memoryConnection;
      private float desiredChunksPerTick = 9.0F;
      private float batchQuota;
-@@ -42,11 +55,138 @@ public class PlayerChunkSender {
+@@ -42,17 +55,148 @@ public class PlayerChunkSender {
      }
  
      public void markChunkPendingToSend(LevelChunk chunk) {
@@ -184,7 +184,23 @@ index 1846a74..7694671 100644
              player.connection.send(new ClientboundForgetLevelChunkPacket(pos));
          }
  
-@@ -75,6 +215,11 @@ public class PlayerChunkSender {
+     }
+ 
+     public void sendNextChunks(ServerPlayer player) {
++        this.sendNextChunks(player, null);
++    }
++
++    public void sendNextChunks(ServerPlayer player, java.util.@org.jspecify.annotations.Nullable IdentityHashMap<LevelChunk, ClientboundLevelChunkWithLightPacket> batchCache) {
+         if (this.unacknowledgedBatches < this.maxUnacknowledgedBatches) {
+             float f = Math.max(1.0F, this.desiredChunksPerTick);
+ 
+@@ -70,19 +214,34 @@ public class PlayerChunkSender {
+                         servergamepacketlistenerimpl.send(ClientboundChunkBatchStartPacket.INSTANCE);
+ 
+                         for (LevelChunk levelchunk : list) {
+-                            sendChunk(servergamepacketlistenerimpl, serverlevel, levelchunk);
++                            sendChunk(servergamepacketlistenerimpl, serverlevel, levelchunk, batchCache);
+                         }
  
                          servergamepacketlistenerimpl.send(new ClientboundChunkBatchFinishedPacket(list.size()));
                          this.batchQuota -= (float) list.size();
@@ -196,7 +212,27 @@ index 1846a74..7694671 100644
                      }
                  }
              }
-@@ -93,31 +238,42 @@ public class PlayerChunkSender {
+         }
+     }
+ 
+-    private static void sendChunk(ServerGamePacketListenerImpl connection, ServerLevel level, LevelChunk chunk) {
+-        connection.send(new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null));
++    private static void sendChunk(ServerGamePacketListenerImpl connection, ServerLevel level, LevelChunk chunk, java.util.@org.jspecify.annotations.Nullable IdentityHashMap<LevelChunk, ClientboundLevelChunkWithLightPacket> batchCache) {
++        ClientboundLevelChunkWithLightPacket packet;
++        if (batchCache != null) {
++            packet = batchCache.get(chunk);
++            if (packet == null) {
++                packet = new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
++                batchCache.put(chunk, packet);
++            }
++        } else {
++            packet = new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
++        }
++        connection.send(packet);
+         ChunkPos chunkpos = chunk.getPos();
+ 
+         if (SharedConstants.DEBUG_VERBOSE_SERVER_EVENTS) {
+@@ -93,31 +252,42 @@ public class PlayerChunkSender {
      }
  
      private List<LevelChunk> collectChunksToSend(ChunkMap chunkMap, ChunkPos playerPos) {
@@ -205,17 +241,12 @@ index 1846a74..7694671 100644
 -
 -        if (!this.memoryConnection && this.pendingChunks.size() > i) {
 -            Stream stream = this.pendingChunks.stream();
--
--            Objects.requireNonNull(playerPos);
--            LongStream longstream = ((List) stream.collect(Comparators.least(i, Comparator.comparingInt(playerPos::distanceSquared)))).stream().mapToLong(Long::longValue);
 +        int cap = this.memoryConnection ? this.pendingChunks.size()
 +                : Math.min(Mth.floor(this.batchQuota), this.pendingChunks.size());
 +        if (cap <= 0) return List.of();
  
--            Objects.requireNonNull(chunkMap);
--            list = longstream.mapToObj(chunkMap::getChunkToSend).filter(Objects::nonNull).toList();
--        } else {
--            LongStream longstream1 = this.pendingChunks.longStream();
+-            Objects.requireNonNull(playerPos);
+-            LongStream longstream = ((List) stream.collect(Comparators.least(i, Comparator.comparingInt(playerPos::distanceSquared)))).stream().mapToLong(Long::longValue);
 +        // Only ready chunks compete for the quota. A closer chunk waiting on
 +        // generation or lighting stays pending without blocking the whole batch.
 +        LevelChunk[] best = new LevelChunk[cap];
@@ -229,6 +260,11 @@ index 1846a74..7694671 100644
 +            LevelChunk chunk = chunkMap.getChunkToSend(key);
 +            if (chunk == null) continue;
  
+-            Objects.requireNonNull(chunkMap);
+-            list = longstream.mapToObj(chunkMap::getChunkToSend).filter(Objects::nonNull).toList();
+-        } else {
+-            LongStream longstream1 = this.pendingChunks.longStream();
+-
 -            Objects.requireNonNull(chunkMap);
 -            list = longstream1.mapToObj(chunkMap::getChunkToSend).filter(Objects::nonNull).sorted(Comparator.comparingInt((levelchunk) -> {
 -                return playerPos.distanceSquared(levelchunk.getPos());
@@ -259,7 +295,7 @@ index 1846a74..7694671 100644
      }
  
      public void onChunkBatchReceivedByClient(float desiredChunksPerTick) {
-@@ -135,6 +291,41 @@ public class PlayerChunkSender {
+@@ -135,6 +305,41 @@ public class PlayerChunkSender {
      }
  
      public boolean isPending(long pos) {

@@ -12,7 +12,7 @@ Start with the [source build](../README.md#build-from-source). Keep an unmodifie
 | [ChunkBench](../benchmarks/plugin) | Test plugin for world generation, plugin callbacks and runtime workloads |
 | [Standalone checks](../scripts/tools) | Checks for storage, palettes, noise, lighting and concurrency |
 
-The [pregenerator](../src/main/java/org/spigotmc/PillowCommand.java) processes a bounded set of tiles. Generation uses [spatial locks](../src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) to coordinate neighboring work. The [block state index](../src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) stores frequently used properties by state ID. The [noise kernel](../src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) is optional.
+The [pregenerator](../common-mojang/src/main/java/org/spigotmc/PillowCommand.java) processes a bounded set of tiles. Generation uses [spatial locks](../common-mojang/src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) to coordinate neighboring work. The [block state index](../common-mojang/src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) stores frequently used properties by state ID. The [noise kernel](../common/src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) is optional. On 26.3, [PillowMemoryGovernor](../versions/26.3/src/main/java/net/minecraft/util/PillowMemoryGovernor.java) applies zero-config HotSpot GC free-ratio/periodic-uncommit tuning, Netty arena caps, Linux glibc `malloc_trim(0)`, and post-spawn scratch/JAR-index eviction, while `org.bukkit.craftbukkit.bootstrap.Main` handles POSIX `execve()` in-place direct-classpath Auto-AOT on Linux/macOS.
 
 ### Terrain noise
 

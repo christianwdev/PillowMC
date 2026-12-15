@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index 3f69cb4..3c2a472 100644
+index 3f69cb4..5707c4d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 @@ -6,11 +6,17 @@ import java.io.IOException;
@@ -20,7 +20,7 @@ index 3f69cb4..3c2a472 100644
  import java.util.function.Function;
  import java.util.function.Supplier;
  import net.minecraft.nbt.CompoundTag;
-@@ -33,16 +39,42 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -33,16 +39,52 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return null;
      };
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -32,14 +32,24 @@ index 3f69cb4..3c2a472 100644
 +            ? 2 : Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L
 +            ? Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 2))
 +            : Math.min(12, Math.max(4, Runtime.getRuntime().availableProcessors() / 2));
-+    private static final ExecutorService PARALLEL_READ_POOL = Executors.newFixedThreadPool(
-+            PARALLEL_READ_THREADS,
-+            (r) -> {
-+                Thread t = new Thread(r, "ChunkIO-Reader-" + IO_READER_ID.getAndIncrement());
-+                t.setDaemon(true);
-+                return t;
-+            }
-+    );
++    private static final ExecutorService PARALLEL_READ_POOL = createParallelReadPool();
++
++    private static ExecutorService createParallelReadPool() {
++        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
++                PARALLEL_READ_THREADS,
++                PARALLEL_READ_THREADS,
++                30L,
++                java.util.concurrent.TimeUnit.SECONDS,
++                new java.util.concurrent.LinkedBlockingQueue<>(),
++                (r) -> {
++                    Thread t = new Thread(r, "ChunkIO-Reader-" + IO_READER_ID.getAndIncrement());
++                    t.setDaemon(true);
++                    return t;
++                }
++        );
++        exec.allowCoreThreadTimeOut(true);
++        return exec;
++    }
 +
      private final AtomicBoolean shutdownRequested = new AtomicBoolean();
      private final PriorityConsecutiveExecutor consecutiveExecutor;
@@ -63,7 +73,7 @@ index 3f69cb4..3c2a472 100644
      }
  
      public boolean isOldChunkAround(ChunkPos pos, int range) {
-@@ -80,12 +112,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -80,12 +122,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          long k = ChunkPos.pack(regionX, regionZ);
  
          synchronized (this.regionCacheForBlender) {
@@ -78,7 +88,7 @@ index 3f69cb4..3c2a472 100644
                      this.regionCacheForBlender.removeLast();
                  }
              }
-@@ -94,35 +126,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -94,35 +136,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          }
      }
  
@@ -179,7 +189,7 @@ index 3f69cb4..3c2a472 100644
      }
  
      private boolean isOldChunk(CompoundTag tag) {
-@@ -136,43 +211,177 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -136,43 +221,177 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
      }
  
      public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
@@ -378,7 +388,7 @@ index 3f69cb4..3c2a472 100644
          }).thenCompose(Function.identity());
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,56 +403,159 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,56 +413,159 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
@@ -572,7 +582,7 @@ index 3f69cb4..3c2a472 100644
          }
      }
  
-@@ -253,26 +565,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -253,26 +575,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
@@ -612,7 +622,7 @@ index 3f69cb4..3c2a472 100644
          }
      }
  
-@@ -286,33 +598,137 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -286,33 +608,137 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return this.storage.info();
      }
  

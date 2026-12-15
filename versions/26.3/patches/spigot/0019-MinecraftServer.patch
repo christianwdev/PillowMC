@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..8b5f0a2ca 100644
+index 4545f039c..c71dcbbbc 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -111,7 +111,68 @@ index 4545f039c..8b5f0a2ca 100644
          this.logTickMethodTime(i);
          profilerfiller.pop();
          SpigotTimings.serverTickTimer.stopTiming(); // Spigot
-@@ -1985,9 +2023,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1615,9 +1653,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         profilerfiller.popPush("send chunks");
+ 
+-        for (ServerPlayer serverplayer : this.playerList.getPlayers()) {
+-            serverplayer.connection.chunkSender.sendNextChunks(serverplayer);
+-            serverplayer.connection.resumeFlushing();
++        List<ServerPlayer> chunkSendPlayers = this.playerList.getPlayers();
++        java.util.IdentityHashMap<net.minecraft.world.level.chunk.LevelChunk, net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket> chunkPacketCache =
++                chunkSendPlayers.size() > 1 ? this.pillowChunkPacketBatchCache : null;
++        try {
++            for (ServerPlayer serverplayer : chunkSendPlayers) {
++                serverplayer.connection.chunkSender.sendNextChunks(serverplayer, chunkPacketCache);
++                serverplayer.connection.resumeFlushing();
++            }
++        } finally {
++            if (chunkPacketCache != null && !chunkPacketCache.isEmpty()) {
++                chunkPacketCache.clear();
++            }
+         }
+ 
+         profilerfiller.pop();
+@@ -1792,11 +1839,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.singleplayerProfile != null;
+     }
+ 
++    // PillowMC: batch-scoped immutable chunk packet cache (only populated within the 4-line send-chunks loop; zero cross-tick retention).
++    private final java.util.IdentityHashMap<net.minecraft.world.level.chunk.LevelChunk, net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket> pillowChunkPacketBatchCache = new java.util.IdentityHashMap<>(32);
++    // PillowMC: async RSA keypair pre-generation started right after EULA check so initializeKeyPair() finishes in 0 ms.
++    private static volatile @Nullable CompletableFuture<KeyPair> pillowPrecomputedKeyPair;
++
++    public static void pillowStartAsyncKeyPairGeneration() {
++        if (pillowPrecomputedKeyPair != null) {
++            return;
++        }
++        pillowPrecomputedKeyPair = CompletableFuture.supplyAsync(() -> {
++            try {
++                return Crypt.generateKeyPair();
++            } catch (CryptException cryptexception) {
++                throw new java.util.concurrent.CompletionException(cryptexception);
++            }
++        }, Util.backgroundExecutor());
++    }
++
+     protected void initializeKeyPair() {
+         MinecraftServer.LOGGER.info("Generating keypair");
+ 
+         try {
+-            this.keyPair = Crypt.generateKeyPair();
++            CompletableFuture<KeyPair> future = pillowPrecomputedKeyPair;
++            pillowPrecomputedKeyPair = null;
++            if (future != null) {
++                this.keyPair = future.join();
++            } else {
++                this.keyPair = Crypt.generateKeyPair();
++            }
++        } catch (java.util.concurrent.CompletionException completionexception) {
++            throw new IllegalStateException("Failed to generate key pair", completionexception.getCause() != null ? completionexception.getCause() : completionexception);
+         } catch (CryptException cryptexception) {
+             throw new IllegalStateException("Failed to generate key pair", cryptexception);
+         }
+@@ -1985,9 +2058,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return 29999984;
      }
  
