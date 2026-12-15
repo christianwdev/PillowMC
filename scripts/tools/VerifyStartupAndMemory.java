@@ -934,8 +934,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     List<Object> actualReloadedShrink = new ArrayList<>((Set<Object>) getListeners.invoke(shrinkTrigger, advShrinkReloaded));
                     check(actualReloadedShrink.equals(new ArrayList<>(vanillaShrinkRef)),
                             "Reloaded shrunk listener set diverged from Vanilla 16-bucket HashSet order");
-                    advShrink.stopListening();
-                    advShrinkReloaded.stopListening();
+                    stopListening.invoke(advShrink);
+                    stopListening.invoke(advShrinkReloaded);
                 } finally {
                     manager.advancements.remove(shrinkId);
                 }
