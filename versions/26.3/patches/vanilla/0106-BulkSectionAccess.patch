@@ -1,12 +1,14 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java b/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
-index 86f6335..e636468 100644
+index 86f6335..2c97498 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
-@@ -13,9 +13,12 @@ import org.jspecify.annotations.Nullable;
+@@ -12,33 +12,74 @@ import org.jspecify.annotations.Nullable;
+ 
  public class BulkSectionAccess implements AutoCloseable {
  
-     private final LevelAccessor level;
+-    private final LevelAccessor level;
 -    private final Long2ObjectMap<LevelChunkSection> acquiredSections = new Long2ObjectOpenHashMap();
++    private @Nullable LevelAccessor level;
 +    private @Nullable Long2ObjectMap<LevelChunkSection> acquiredSections;
 +    private final long[] inlineKeys = new long[4];
 +    private final LevelChunkSection[] inlineSections = new LevelChunkSection[4];
@@ -15,9 +17,25 @@ index 86f6335..e636468 100644
 -    private long lastSectionKey;
 +    private long lastSectionKey = Long.MAX_VALUE;
  
-     public BulkSectionAccess(LevelAccessor level) {
+-    public BulkSectionAccess(LevelAccessor level) {
++    public BulkSectionAccess(@Nullable LevelAccessor level) {
          this.level = level;
-@@ -27,18 +30,45 @@ public class BulkSectionAccess implements AutoCloseable {
+     }
+ 
++    // PillowMC start - reset reusable BulkSectionAccess safely, releasing any live section acquisitions first
++    public void reset(LevelAccessor level) {
++        if (this.inlineCount > 0 || (this.acquiredSections != null && !this.acquiredSections.isEmpty())) {
++            this.close();
++        }
++        this.level = level;
++        this.lastSection = null;
++        this.lastSectionKey = Long.MAX_VALUE;
++    }
++    // PillowMC end
++
+     public @Nullable LevelChunkSection getSection(BlockPos pos) {
+         int i = this.level.getSectionIndex(pos.getY());
+ 
          if (i >= 0 && i < this.level.getSectionsCount()) {
              long j = SectionPos.asLong(pos);
  
@@ -73,26 +91,35 @@ index 86f6335..e636468 100644
          } else {
              return null;
          }
-@@ -59,13 +89,17 @@ public class BulkSectionAccess implements AutoCloseable {
+@@ -59,13 +100,26 @@ public class BulkSectionAccess implements AutoCloseable {
      }
  
      public void close() {
 -        ObjectIterator objectiterator = this.acquiredSections.values().iterator();
 +        for (int idx = 0, cnt = this.inlineCount; idx < cnt; ++idx) {
-+            this.inlineSections[idx].release();
++            LevelChunkSection sec = this.inlineSections[idx];
++            this.inlineSections[idx] = null;
++            if (sec != null) {
++                sec.release();
++            }
 +        }
-+        if (this.acquiredSections != null) {
-+            ObjectIterator objectiterator = this.acquiredSections.values().iterator();
++        this.inlineCount = 0;
++        if (this.acquiredSections != null && !this.acquiredSections.isEmpty()) {
++            ObjectIterator<LevelChunkSection> objectiterator = this.acquiredSections.values().iterator();
  
 -        while (objectiterator.hasNext()) {
 -            LevelChunkSection levelchunksection = (LevelChunkSection) objectiterator.next();
 +            while (objectiterator.hasNext()) {
-+                LevelChunkSection levelchunksection = (LevelChunkSection) objectiterator.next();
++                LevelChunkSection levelchunksection = objectiterator.next();
  
 -            levelchunksection.release();
 +                levelchunksection.release();
 +            }
++            this.acquiredSections.clear();
          }
 -
++        this.lastSection = null;
++        this.lastSectionKey = Long.MAX_VALUE;
++        this.level = null;
      }
  }

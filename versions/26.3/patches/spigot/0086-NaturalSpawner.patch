@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/NaturalSpawner.java b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
-index 1e079a08a..0603dc7f3 100644
+index 1e079a08a..6e026d492 100644
 --- a/src/main/java/net/minecraft/world/level/NaturalSpawner.java
 +++ b/src/main/java/net/minecraft/world/level/NaturalSpawner.java
 @@ -26,6 +26,7 @@ import net.minecraft.util.profiling.Profiler;
@@ -81,15 +81,18 @@ index 1e079a08a..0603dc7f3 100644
              }
          }
  
-@@ -163,10 +196,14 @@ public final class NaturalSpawner {
+@@ -163,10 +196,16 @@ public final class NaturalSpawner {
      }
  
      public static void spawnCategoryForChunk(MobCategory mobCategory, ServerLevel level, LevelChunk chunk, NaturalSpawner.SpawnPredicate extraTest, NaturalSpawner.AfterSpawnCallback spawnCallback) {
+-        BlockPos blockpos = getRandomPosWithin(level, chunk);
 +        spawnCategoryForChunk(mobCategory, level, chunk, extraTest, spawnCallback, null, 0L);
 +    }
 +
++    private static final ThreadLocal<BlockPos.MutableBlockPos> PILLOW_SPAWN_POS = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
++
 +    private static void spawnCategoryForChunk(MobCategory mobCategory, ServerLevel level, LevelChunk chunk, NaturalSpawner.SpawnPredicate extraTest, NaturalSpawner.AfterSpawnCallback spawnCallback, @Nullable List<net.minecraft.server.level.ServerPlayer> nearPlayers, long nearPlayersGen) {
-         BlockPos blockpos = getRandomPosWithin(level, chunk);
++        BlockPos.MutableBlockPos blockpos = getRandomPosWithin(level, chunk, PILLOW_SPAWN_POS.get());
  
          if (blockpos.getY() >= level.getMinY() + 1) {
 -            spawnCategoryForPosition(mobCategory, level, chunk, blockpos, extraTest, spawnCallback);
@@ -97,7 +100,7 @@ index 1e079a08a..0603dc7f3 100644
          }
      }
  
-@@ -175,10 +212,14 @@ public final class NaturalSpawner {
+@@ -175,10 +214,14 @@ public final class NaturalSpawner {
          spawnCategoryForPosition(mobCategory, level, level.getChunk(start), start, (entitytype, serverlevel1, blockpos1, chunkaccess) -> {
              return true;
          }, (mob, chunkaccess) -> {
@@ -113,7 +116,7 @@ index 1e079a08a..0603dc7f3 100644
          StructureManager structuremanager = level.structureManager();
          ChunkGenerator chunkgenerator = level.getChunkSource().getGenerator();
          int i = start.getY();
-@@ -187,6 +228,10 @@ public final class NaturalSpawner {
+@@ -187,10 +230,16 @@ public final class NaturalSpawner {
          if (!blockstate.isRedstoneConductor(chunk, start)) {
              BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
              int j = 0;
@@ -121,10 +124,18 @@ index 1e079a08a..0603dc7f3 100644
 +            double chunkCenterX = (double) ((chunkPos.x() << 4) + 8);
 +            double chunkCenterZ = (double) ((chunkPos.z() << 4) + 8);
 +            boolean standardLevel = level.getClass() == ServerLevel.class;
++            int startX = start.getX();
++            int startZ = start.getZ();
  
              for (int k = 0; k < 3; ++k) {
-                 int l = start.getX();
-@@ -203,12 +248,54 @@ public final class NaturalSpawner {
+-                int l = start.getX();
+-                int i1 = start.getZ();
++                int l = startX;
++                int i1 = startZ;
+                 int j1 = 6;
+                 MobSpawnSettings.SpawnerData mobspawnsettings_spawnerdata = null;
+                 SpawnGroupData spawngroupdata = null;
+@@ -203,12 +252,54 @@ public final class NaturalSpawner {
                      blockpos_mutableblockpos.set(l, i, i1);
                      double d0 = (double) l + 0.5D;
                      double d1 = (double) i1 + 0.5D;
@@ -182,7 +193,7 @@ index 1e079a08a..0603dc7f3 100644
                              if (mobspawnsettings_spawnerdata == null) {
                                  Optional<MobSpawnSettings.SpawnerData> optional = getRandomSpawnMobAt(level, structuremanager, chunkgenerator, mobCategory, level.random, blockpos_mutableblockpos);
  
-@@ -218,9 +305,11 @@ public final class NaturalSpawner {
+@@ -218,9 +309,11 @@ public final class NaturalSpawner {
  
                                  mobspawnsettings_spawnerdata = (MobSpawnSettings.SpawnerData) optional.get();
                                  k1 = mobspawnsettings_spawnerdata.count().sample(level.random);
@@ -195,7 +206,7 @@ index 1e079a08a..0603dc7f3 100644
                                  Mob mob = getMobForSpawn(level, mobspawnsettings_spawnerdata.type());
  
                                  if (mob == null) {
-@@ -262,20 +351,57 @@ public final class NaturalSpawner {
+@@ -262,20 +355,57 @@ public final class NaturalSpawner {
          } else {
              LevelData.RespawnData leveldata_respawndata = level.getRespawnData();
  
@@ -261,7 +272,7 @@ index 1e079a08a..0603dc7f3 100644
      }
  
      private static @Nullable Mob getMobForSpawn(ServerLevel level, EntityType<?> type) {
-@@ -299,9 +425,11 @@ public final class NaturalSpawner {
+@@ -299,9 +429,11 @@ public final class NaturalSpawner {
      }
  
      private static Optional<MobSpawnSettings.SpawnerData> getRandomSpawnMobAt(ServerLevel level, StructureManager structureManager, ChunkGenerator generator, MobCategory mobCategory, RandomSource random, BlockPos pos) {
@@ -276,7 +287,7 @@ index 1e079a08a..0603dc7f3 100644
      }
  
      private static boolean canSpawnMobAt(ServerLevel level, StructureManager structureManager, ChunkGenerator generator, MobCategory mobCategory, MobSpawnSettings.SpawnerData spawnerData, BlockPos pos) {
-@@ -313,13 +441,44 @@ public final class NaturalSpawner {
+@@ -313,23 +445,54 @@ public final class NaturalSpawner {
      }
  
      public static boolean isInNetherFortressBounds(BlockPos pos, ServerLevel level, MobCategory category, StructureManager structureManager) {
@@ -325,8 +336,20 @@ index 1e079a08a..0603dc7f3 100644
 +        return false;
      }
  
-     private static BlockPos getRandomPosWithin(Level level, LevelChunk chunk) {
-@@ -440,6 +599,8 @@ public final class NaturalSpawner {
+-    private static BlockPos getRandomPosWithin(Level level, LevelChunk chunk) {
++    private static BlockPos.MutableBlockPos getRandomPosWithin(Level level, LevelChunk chunk, BlockPos.MutableBlockPos out) {
+         ChunkPos chunkpos = chunk.getPos();
+         int i = chunkpos.getMinBlockX() + level.random.nextInt(16);
+         int j = chunkpos.getMinBlockZ() + level.random.nextInt(16);
+         int k = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, i, j) + 1;
+         int l = Mth.randomBetweenInclusive(level.random, level.getMinY(), k);
+ 
+-        return new BlockPos(i, l, j);
++        return out.set(i, l, j);
+     }
+ 
+     public static boolean isValidEmptySpawnBlock(BlockGetter level, BlockPos pos, BlockState blockState, FluidState fluidState, EntityType<?> type) {
+@@ -440,6 +603,8 @@ public final class NaturalSpawner {
          private @Nullable BlockPos lastCheckedPos;
          private @Nullable EntityType<?> lastCheckedType;
          private double lastCharge;

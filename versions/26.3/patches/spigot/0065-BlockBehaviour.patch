@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-index a538227a2..56f921eea 100644
+index a538227a2..c34ffe282 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 @@ -104,6 +104,24 @@ public abstract class BlockBehaviour implements FeatureElement {
@@ -483,7 +483,7 @@ index a538227a2..56f921eea 100644
          }
  
          public boolean shouldChangedStateKeepBlockEntity(BlockState oldState) {
-@@ -1317,12 +1614,45 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1317,12 +1614,55 @@ public abstract class BlockBehaviour implements FeatureElement {
          private static final class Cache {
  
              private static final Direction[] DIRECTIONS = Direction.values();
@@ -491,9 +491,30 @@ index a538227a2..56f921eea 100644
 +            private static final SupportType[] SUPPORT_TYPES = SupportType.values();
 +            private static final int SUPPORT_TYPE_COUNT = SUPPORT_TYPES.length;
 +            private static final int ALL_FACES_STURDY = (1 << (DIRECTIONS.length * SUPPORT_TYPE_COUNT)) - 1;
-+            // PillowMC: bootstrap-only deduplication maps cleared right after BuiltInRegistries.bootStrap().
-+            private static final java.util.IdentityHashMap<VoxelShape, Integer> BOOTSTRAP_SUPPORT_MASKS = new java.util.IdentityHashMap<>(256);
-+            private static final java.util.HashMap<Cache, Cache> BOOTSTRAP_CACHE_INTERN = new java.util.HashMap<>(256);
++
++            private static final class IdentityShapeKey {
++                final VoxelShape shape;
++                final int hash;
++
++                IdentityShapeKey(VoxelShape shape) {
++                    this.shape = shape;
++                    this.hash = System.identityHashCode(shape);
++                }
++
++                @Override
++                public int hashCode() {
++                    return this.hash;
++                }
++
++                @Override
++                public boolean equals(Object obj) {
++                    return obj instanceof IdentityShapeKey other && this.shape == other.shape;
++                }
++            }
++
++            // PillowMC: lock-free bootstrap-only deduplication maps cleared right after BuiltInRegistries.bootStrap().
++            private static final java.util.concurrent.ConcurrentHashMap<IdentityShapeKey, Integer> BOOTSTRAP_SUPPORT_MASKS = new java.util.concurrent.ConcurrentHashMap<>(512);
++            private static final java.util.concurrent.ConcurrentHashMap<Cache, Cache> BOOTSTRAP_CACHE_INTERN = new java.util.concurrent.ConcurrentHashMap<>(512);
 +            private static volatile boolean bootstrapInternActive = true;
 +
              public final VoxelShape collisionShape;
@@ -507,31 +528,20 @@ index a538227a2..56f921eea 100644
 +                if (!bootstrapInternActive) {
 +                    return candidate;
 +                }
-+                synchronized (BOOTSTRAP_CACHE_INTERN) {
-+                    if (!bootstrapInternActive) {
-+                        return candidate;
-+                    }
-+                    Cache existing = BOOTSTRAP_CACHE_INTERN.get(candidate);
-+                    if (existing != null) {
-+                        return existing;
-+                    }
-+                    BOOTSTRAP_CACHE_INTERN.put(candidate, candidate);
-+                    return candidate;
-+                }
++                Cache existing = BOOTSTRAP_CACHE_INTERN.putIfAbsent(candidate, candidate);
++                return existing != null ? existing : candidate;
 +            }
 +
 +            static void releaseBootstrapCaches() {
 +                bootstrapInternActive = false;
-+                synchronized (BOOTSTRAP_CACHE_INTERN) {
-+                    BOOTSTRAP_CACHE_INTERN.clear();
-+                    BOOTSTRAP_SUPPORT_MASKS.clear();
-+                }
++                BOOTSTRAP_CACHE_INTERN.clear();
++                BOOTSTRAP_SUPPORT_MASKS.clear();
 +            }
 +
              private Cache(BlockState state) {
                  Block block = state.getBlock();
  
-@@ -1330,29 +1660,82 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1330,29 +1670,74 @@ public abstract class BlockBehaviour implements FeatureElement {
                  if (!this.collisionShape.isEmpty() && state.hasOffsetFunction()) {
                      throw new IllegalStateException(String.format(Locale.ROOT, "%s has a collision shape and an offset type, but is not marked as dynamicShape in its properties.", BuiltInRegistries.BLOCK.getKey(block)));
                  } else {
@@ -558,12 +568,8 @@ index a538227a2..56f921eea 100644
 +                    } else if (supportShape == Shapes.empty()) {
 +                        this.faceSturdy = 0;
 +                    } else {
-+                        Integer cachedMask = null;
-+                        if (bootstrapInternActive) {
-+                            synchronized (BOOTSTRAP_CACHE_INTERN) {
-+                                cachedMask = BOOTSTRAP_SUPPORT_MASKS.get(supportShape);
-+                            }
-+                        }
++                        IdentityShapeKey key = bootstrapInternActive ? new IdentityShapeKey(supportShape) : null;
++                        Integer cachedMask = key != null ? BOOTSTRAP_SUPPORT_MASKS.get(key) : null;
 +                        if (cachedMask != null) {
 +                            this.faceSturdy = cachedMask.intValue();
 +                        } else {
@@ -576,12 +582,8 @@ index a538227a2..56f921eea 100644
 +                                }
 +                            }
 +                            this.faceSturdy = supported;
-+                            if (bootstrapInternActive) {
-+                                synchronized (BOOTSTRAP_CACHE_INTERN) {
-+                                    if (bootstrapInternActive) {
-+                                        BOOTSTRAP_SUPPORT_MASKS.put(supportShape, supported);
-+                                    }
-+                                }
++                            if (key != null && bootstrapInternActive) {
++                                BOOTSTRAP_SUPPORT_MASKS.putIfAbsent(key, supported);
 +                            }
                          }
                      }
