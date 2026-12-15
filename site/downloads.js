@@ -1,11 +1,14 @@
 // Pure helpers shared by the static page and its Node tests.
-function launchCommands({platform, heap, profile, native, jar}) {
+function launchCommands({platform, heap, profile, native, jar, java = '25+'}) {
   const windows = platform === 'windows';
+  const java25 = !String(java).startsWith('21');
   const library = windows ? 'C:\\path\\to\\libdeflate.dll' : '/path/to/libdeflate.so.0';
-  const args = ['java', '-XX:+UseCompactObjectHeaders', '-Xms512M', '-Xmx' + heap];
+  const args = ['java'];
+  if (java25) args.push('-XX:+UseCompactObjectHeaders');
+  args.push('-Xms512M', '-Xmx' + heap);
   if (native) args.push('--enable-native-access=ALL-UNNAMED', '"-Dpillowmc.libdeflate=' + library + '"');
   let setup = '';
-  if (profile === 'aot') {
+  if (profile === 'aot' && java25) {
     args.push('-XX:AOTCache=pillow.aot');
     setup = windows
       ? '.\\scripts\\pillow-aot.ps1 -Jar ' + jar + ' -AcceptEula -Heap ' + heap

@@ -7,8 +7,10 @@ PillowMC separates **version-independent core infrastructure** from **Minecraft-
 ```text
 PillowMC/
 ├── versions.json                    # Central registry of supported versions, shared groups & defaultVersion
+├── common-api/
+│   └── src/main/java/               # Tier 0: pure Java-17 Bukkit/Spigot API & DX events (zero NMS/CraftBukkit)
 ├── common/
-│   └── src/main/java/               # Tier 1: pure-Java & Bukkit-API classes (zero NMS imports, all versions)
+│   └── src/main/java/               # Tier 1: pure-Java & Bukkit-API server classes (zero NMS imports, all versions)
 ├── common-mojang/
 │   └── src/main/java/               # Tier 2: shared Mojang-mapped NMS utilities (all unobfuscated versions)
 └── versions/
@@ -17,20 +19,21 @@ PillowMC/
     ├── 26.2/                        # Legacy worldgen family (DensityFunctions + SurfaceRules)
     ├── 26.3/                        # Default baseline (DensityVolume + MaterialRule)
     └── 26.4/                        # Forward port (DensityVolume + MaterialRule + ChunkTerrainBuilder)
-        ├── version.json             # BuildTools rev, JDK version, sharedGroups, skipVerifiers, overrides
+        ├── version.json             # BuildTools rev, JDK version, sharedGroups, sharedApiGroups, apiFeatures, skipVerifiers, overrides
         ├── coverage.json            # 100% file-to-verifier coverage map for this version
-        ├── src/main/java/           # Truly version-specific classes (e.g. FastChunkDeserializer.java)
+        ├── src/main/java/           # Truly version-specific classes (e.g. FastChunkDeserializer.java, PillowMemoryGovernor.java)
         └── patches/
-            ├── api/                 # Spigot-API unified patches
+            ├── api/                 # Spigot-API unified patches (13 patches across all 5 active versions)
             ├── spigot/              # Spigot-Server unified patches
             └── vanilla/             # Mojang decompile patches + manifest.txt
 ```
 
-### 2-Tier Shared Core (`common/` + `common-mojang/`)
+### 3-Tier Shared Core (`common-api/` + `common/` + `common-mojang/`)
 
+- **`common-api/src/main/java/`** (5 classes: `PillowApi`, `ServerTickStartEvent`, `ServerTickEndEvent`, `PlayerPostRespawnEvent`, `PlayerPickupExperienceEvent`) targets Java 17 bytecode with zero `net.minecraft.*` or `org.bukkit.craftbukkit.*` imports and is applied to `Spigot-API` across all 5 active versions (`sharedApiGroups: ["common"]`).
 - **`common/src/main/java/`** (8 classes: `FastDeflater`, `NativeDeflater`, `IdleScratch`, `PacketDeflater`, `ChunkDeflater`, `Avx2NoiseVectorKernel`, `NoiseVectorOps`, `PillowConfig`) contains zero version-coupled `net.minecraft.*` imports and is applied to every version. Both `scripts/audit-report.mjs --all --check` and `scripts/tests/versions.test.mjs` enforce strict NMS purity here.
 - **`common-mojang/src/main/java/`** (5 classes: `ChunkWorldgenLock`, `FlatBlockStateIndex`, `HopperBatch`, `ParallelChunkLighter`, `PillowCommand`) holds NMS utilities shared identically across all unobfuscated Mojang-mapped versions (`sharedGroups: ["mojang"]`).
-- **`versions/<ver>/src/main/java/`** holds only truly version-specific original classes (currently just `FastChunkDeserializer.java` due to per-version Anvil NBT palette/schema differences).
+- **`versions/<ver>/src/main/java/`** holds only truly version-specific original classes (e.g. `FastChunkDeserializer.java`, `PillowMemoryGovernor.java`, and Java-21/SpecialSource overrides on `1.21.11`).
 
 If an older backport ever requires a version-specific variant of a shared file (for example, `javax.annotation.Nullable` instead of `org.jspecify.annotations.Nullable`), place the override in `versions/<ver>/src/main/java/<rel>` and declare `<rel>` in `versions/<ver>/version.json` under `"overrides"`.
 
@@ -46,19 +49,25 @@ If an older backport ever requires a version-specific variant of a shared file (
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-26.1.2 -Version 26.1.2
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-1.21.11 -Version 1.21.11
 
-# Export updated patches & sync modified original classes (auto-routed to common/, common-mojang/, or versions/<ver>/src/)
+# Export updated patches & sync modified original classes (auto-routed to common-api/, common/, common-mojang/, or versions/<ver>/src/)
 .\scripts\export-patches.ps1 -BuildToolsDir .\buildtools -Version 26.3
+
+# Install and verify distinct dev.pillowmc:pillowmc-api artifact (--release 17 API-only check)
+.\scripts\install-api.ps1 -BuildToolsDir .\buildtools -Version 26.3 -VerifyApiOnly
+
+# Run multi-version release safety gates (staticAudit, productionBootstrap, killSwitches, worldRoundTrip, crashRecovery)
+node scripts/release-validate.mjs --version=26.3 --profile=quick
 ```
 
 ## Active Versions & Architectural Boundaries
 
 | Version | Status | Java | Mappings | Worldgen Engine | Notes |
 |---|---|---:|---|---|---|
-| **`26.4`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` + `ChunkTerrainBuilder` | Full port (`343` files: `108` Spigot, `213` Vanilla, `8` API, `8` common, `5` shared, `1` version). Bit-exact worldgen & lighting parity verified against Stock `26.4`. |
-| **`26.3`** | **Active** (default) | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` | Primary baseline (`345` files), released as `v26.3-b2`. |
-| **`26.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`302` files: `109` Spigot, `171` Vanilla, `8` API, `8` common, `5` shared, `1` version) including dedicated bit-exact legacy worldgen optimizations (`ImprovedNoise`, `PerlinNoise`, `NormalNoise`, `BlendedNoise`, `DensityFunctions`, lazy `NoiseInterpolator`, flat-section `doFill`, `SurfaceSystem`/`SurfaceRules`, `OreVeinifier`). `4.05×` Stock `26.2` worldgen (`165.2` vs `40.8 c/s`), `2.16×` runtime parity, `100%` bit-exact terrain/runtime/gameplay parity. |
-| **`26.1.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`301` files: `110` Spigot, `169` Vanilla, `8` API, `8` common, `5` shared, `1` version) with all legacy worldgen, runtime, RAM, hopper, redstone, and networking optimizations. `3.63×` faster cold boot, `2.92×`+ worldgen throughput, `100%` bit-exact terrain/runtime/gameplay parity. |
-| **`1.21.11`** | **Active** | 21+ | Mojang compile / SpecialSource runtime (`1_21_R7`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`300` files: `109` Spigot, `168` Vanilla, `8` API, `5` common, `1` shared, `9` version/override) with Java 21 FFM-free deflater overrides and `SerializedLambda` `MethodNameResolver` so all 47 reflected NMS override checks auto-remap cleanly under SpecialSource (`113/113` live remapped probe checks passed). `4.75×` faster cold boot (`3.26s` vs `15.46s`), `+35.7%` sync chunk gen, `100%` bit-exact terrain (`16.6M` blocks) & gameplay SHA-256 parity vs Stock `1.21.11`. |
+| **`26.4`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` + `ChunkTerrainBuilder` | Full port (`379` audited files: `118` Spigot, `228` Vanilla, `13` API, `5` commonApi, `8` common, `5` shared, `2` version) with Waves 4–6 startup/RAM/throughput optimizations, Dev UX APIs/events, and verified `release-validate` quick gates (`worldRoundTrip`, `crashRecovery`, `killSwitches`). |
+| **`26.3`** | **Active** (default) | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` | Primary baseline (`382` audited files: `118` Spigot, `231` Vanilla, `13` API, `5` commonApi, `8` common, `5` shared, `2` version), Waves 4–6 + Dev UX + full 81-case verifier suite & release safety gates. |
+| **`26.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`340` audited files: `119` Spigot, `188` Vanilla, `13` API, `5` commonApi, `8` common, `5` shared, `2` version) with dedicated legacy worldgen optimizations (`4.05×` Stock), Waves 4–6, Dev UX APIs/events, and verified `release-validate` quick gates. |
+| **`26.1.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`340` audited files: `120` Spigot, `187` Vanilla, `13` API, `5` commonApi, `8` common, `5` shared, `2` version) with legacy worldgen, Waves 4–6 (pre-26.2 `SimpleCriterionTrigger` CoW advancements), Dev UX APIs/events, and verified `release-validate` quick gates. |
+| **`1.21.11`** | **Active** | 21+ | Mojang compile / SpecialSource runtime (`1_21_R7`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`339` audited files: `119` Spigot, `186` Vanilla, `13` API, `5` commonApi, `5` common, `1` shared, `10` version/override) with Java 21-safe guards, Waves 4–6, Dev UX APIs/events, `SerializedLambda` `MethodNameResolver`, and verified JDK 21 `release-validate` quick gates (`worldRoundTrip` Stock → PillowMC → Stock rollback + `crashRecovery`). |
 | **`1.21.10` and older** | **Boundary (Mappings Rewrite)** | 21 | Spigot-obfuscated (`SpecialSource-2`, `toolsVersion: 181`) | Legacy `DensityFunctions` + `SurfaceRules` | NMS method/field names are Spigot-obfuscated; requires remapped patches or Mojang-mapped tooling. |
 
 ## Adding a Future Version (Forward Port, e.g. 26.5)

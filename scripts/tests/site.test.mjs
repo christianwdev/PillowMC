@@ -43,12 +43,12 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.equal(catalog.workflow, base + '/blob/main/.github/workflows/release.yml');
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
-  assert.equal(catalog.versions[0].minecraft, '26.3');
-  assert.equal(catalog.versions[0].latest.commit, '51529bf');
+  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.3', '26.4', '26.2', '26.1.2', '1.21.11']);
+  assert.equal(catalog.versions[0].latest.commit, 'f8ce167');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
-    assert.equal(java, '25+');
+    assert.equal(java, minecraft === '1.21.11' ? '21+' : '25+');
     assert.equal(jar, 'pillowmc-' + minecraft + '.jar');
     assert.equal(latest.branch, 'main');
     assert.match(latest.commit, /^[a-f0-9]{7,40}$/);
@@ -105,6 +105,9 @@ test('All 48 launch combinations keep training and native settings aligned and e
         if (native) assert.ok(setup.includes(launch.match(/-Dpillowmc\.libdeflate=([^"]+)/)[1]));
       }
     }
+  const j21 = downloads.launchCommands({platform: 'unix', heap: '2G', profile: 'aot', native: false, jar: 'pillowmc-1.21.11.jar', java: '21+'});
+  assert.ok(!j21.launch.includes('-XX:+UseCompactObjectHeaders') && !j21.launch.includes('-XX:AOTCache='), 'Java 21+ launch must omit Java 25-only flags');
+  assert.equal(j21.setup, '');
 });
 
 test('AOT startup matches both passes, the saved-world medians and published cache measurements', () => {

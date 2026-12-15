@@ -43,7 +43,7 @@ This document compiles community research on Minecraft plugin and server-fork de
 
 ### 2.1 Existing Strengths Already in PillowMC
 - **Multi-version foundation**: `versions.json`, `common/src/main/java/` (8 pure-Java classes), `common-mojang/src/main/java/` (5 Mojang-mapped classes), `versions/{1.21.11,26.1.2,26.2,26.3,26.4}/`, `scripts/scaffold-version.mjs`, and `scripts/merge-version.mjs`.
-- **Zero-drift verification**: `scripts/audit-report.mjs --all --check` and `scripts/tests/coverage.mjs` enforce 100% file-to-verifier mapping across 360 files on 26.3 and 55 Java verifiers.
+- **Zero-drift verification**: `scripts/audit-report.mjs --all --check` and `scripts/tests/coverage.mjs` enforce 100% file-to-verifier mapping across **1,780 files across all 5 active versions** (`382` on `26.3`, `379` on `26.4`, `340` on `26.2`, `340` on `26.1.2`, `339` on `1.21.11`) and **57 Java verifiers** (`81` test cases).
 - **Fast boot & runtime**: 2.2x–4.7x faster boot (with zero-config POSIX Auto-AOT), AutoRAM, and `LambdaMetafactory` direct `@EventHandler` dispatch (2.02x faster single-listener dispatch with exact Spigot cancellation/timings/exception parity).
 - **Paper Tier 1 async & TPS APIs**: `World.getChunkAtAsync*`, `Entity.teleportAsync`, `Server`/`Bukkit.getTPS()`, `getTickTimes()`, `getAverageTickTime()`, `getCurrentTick()` — all verified live in `VerifyPaperApi`.
 - **Operations command suite**: `/pillow status|worlds|memory|doctor|config|dump|reload|aot|compact|pregen` in `common-mojang/src/main/java/org/spigotmc/PillowCommand.java`.
@@ -110,6 +110,6 @@ This document compiles community research on Minecraft plugin and server-fork de
   - `/pillow plugins [plugin]` live inspector (listeners, pending/active scheduler tasks, plugin state, version, authors, dependencies, classloader, timings summary) in `common-mojang/.../PillowCommand.java` (mirrored to `versions/1.21.11/.../PillowCommand.java`).
   - `scripts/install-api.ps1` publishing distinct `dev.pillowmc:pillowmc-api:<ver>` coordinates with `-sources.jar` and `-javadoc.jar`, plus API-only classpath compilation verification.
   - Updated developer documentation in `site/wiki/developers.html` and `site/wiki/commands.html`.
-- **Wave 4 — Multi-Version Rollout & Dedicated Follow-Up Milestones**:
-  - Port verified 26.3 patches forward to `26.4` and backward to `26.2`, `26.1.2`, and `1.21.11` using `scripts/merge-version.mjs` + 1-line `sharedApiGroups` opt-in.
+- **Wave 4 — Multi-Version Rollout (Completed across `1.21.11`–`26.4`) & Dedicated Follow-Up Milestones**:
+  - **Completed:** Ported and verified all Wave 0–3 DX APIs (`common-api`, 13 API patches, bounded binary serialization, DX events, `/pillow plugins`, `install-api.ps1 -VerifyApiOnly`, and `VerifyDeveloperApi`) across all 5 active versions (`1.21.11`, `26.1.2`, `26.2`, `26.3`, `26.4`).
   - Dedicated follow-up milestones: persistent entity spawn provenance (`fromMobSpawner`/`getEntitySpawnReason`/`getOrigin`), queued safe entity membership events (`EntityAddToWorldEvent`/`EntityRemoveFromWorldEvent`), exact full-chunk/tile counters, `PlayerArmorChangeEvent`, and headless plugin test SDK.

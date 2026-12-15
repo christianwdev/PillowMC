@@ -1,28 +1,46 @@
 # PillowMC
 
-PillowMC is a performance-focused fork of **Spigot 26.3** for **Java 25**. It reduces tick time and memory use while preserving Minecraft world generation, Spigot behavior, and Bukkit plugin compatibility—from multi-core Ryzen servers down to a Raspberry Pi 4.
+PillowMC is a performance-focused fork of **Spigot** supporting **Minecraft `1.21.11`, `26.1.2`, `26.2`, `26.3` (default), and `26.4`**. It cuts boot time, tick time, and RAM usage while preserving Minecraft world generation, Spigot behavior, and Bukkit plugin compatibility—from multi-core Ryzen servers down to a Raspberry Pi 4.
 
-[Homepage & Downloads](https://christianwdev.github.io/PillowMC/) · [PillowMC Wiki](https://christianwdev.github.io/PillowMC/wiki/) · [Build from source](#build-from-source) · [Configuration & commands](#configuration-and-commands) · [Auditor guide](docs/auditor-guide.md) · [Development guide](docs/development.md)
+[Homepage & Downloads](https://christianwdev.github.io/PillowMC/) · [PillowMC Wiki](https://christianwdev.github.io/PillowMC/wiki/) · [Supported versions](#supported-versions) · [Build from source](#build-from-source) · [Configuration & commands](#configuration-and-commands) · [Release process](docs/release-process.md) · [Multi-version guide](docs/multi-version.md) · [Auditor guide](docs/auditor-guide.md) · [Development guide](docs/development.md)
+
+## Supported versions
+
+All five active versions share PillowMC’s full optimization stack (Waves 4–6: AutoRAM, POSIX Auto-AOT on JDK 25+, cross-player chunk wire/compression sharing, lazy CoW advancements, parallel startup pipeline), Developer Experience APIs (`common-api`, 13 Spigot-API extensions, zero-overhead DX events, `/pillow plugins`), and automated release safety gates (`worldRoundTrip`, `crashRecovery`, `killSwitches`, `productionBootstrap`):
+
+| Minecraft | Java | Audited Files | Status |
+| --- | --- | ---: | --- |
+| **`26.4`** | JDK 25+ | 379 / 379 | Active (Beta) |
+| **`26.3`** *(default)* | JDK 25+ | 382 / 382 | Active (Beta) |
+| **`26.2`** | JDK 25+ | 340 / 340 | Active (Beta) |
+| **`26.1.2`** | JDK 25+ | 340 / 340 | Active (Beta) |
+| **`1.21.11`** | JDK 21+ | 339 / 339 | Active (Beta) |
 
 ## Compatibility
 
 PillowMC is a development build. Back up your world and test a copy with your plugins before migrating.
 
 - **Plugins.** WorldEdit, WorldGuard, LuckPerms, PlaceholderAPI, CoreProtect, GriefPrevention and Multiverse-Core passed [operation, restart and cross-server read tests](benchmarks/plugins/README.md). We also tested all seven together with 12 and 48 connected clients.
-- **Paper Async APIs.** Includes strict main-thread-safe `World.getChunkAtAsync`, `getChunkAtAsyncUrgently`, `Entity.teleportAsync`, and `Server.getTPS` / `getAverageTickTime` without spoofing `PaperConfig`.
+- **Paper Async & Developer Experience APIs.** Includes strict main-thread-safe `World.getChunkAtAsync`, `getChunkAtAsyncUrgently`, `Entity.teleportAsync`, `Server.getTPS` / `getAverageTickTime`, zero-boilerplate `ItemStack` / `PersistentDataContainer` / `World` / `Player` / `Server` extensions, bounded transactional binary NBT serialization, and zero-overhead `dev.pillowmc.api.*` events across all 5 active versions without spoofing `PaperConfig`.
 - **World generation.** Parallel decoration order can vary between runs on stock Spigot. PillowMC matched Spigot when we replayed the same order. TerraformGenerator and Chunky produced different hashes across repeated runs on stock and across builds.
 - **Lighting.** VoidGen matched during fresh generation. Skylight and packet hashes varied after reload. See the [plugin reports](benchmarks/plugins/README.md) for the tested versions and remaining differences.
 
 ## Build from source
 
-On Windows, install Git and JDK 25. Download [Spigot BuildTools](https://www.spigotmc.org/wiki/buildtools/) to `buildtools\BuildTools.jar` in a fresh checkout. Run the following in PowerShell from the repository root.
+On Windows, install Git and JDK 25 (or JDK 21+ for `1.21.11`). Download [Spigot BuildTools](https://www.spigotmc.org/wiki/buildtools/) to `buildtools\BuildTools.jar` in a fresh checkout. Run the following in PowerShell from the repository root (pass `-Version <ver>` for `26.4`, `26.2`, `26.1.2`, or `1.21.11`; defaults to `26.3`):
 
 ```powershell
 Push-Location .\buildtools
 java -jar BuildTools.jar --rev 26.3 --compile SPIGOT
 Pop-Location
 
-.\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools
+.\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools -Version 26.3
+```
+
+To install the distinct `dev.pillowmc:pillowmc-api` Maven dependency (with `--release 17` API-only verification, sources, and Javadocs):
+
+```powershell
+.\scripts\install-api.ps1 -BuildToolsDir .\buildtools -Version 26.3 -VerifyApiOnly
 ```
 
 Copy `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar` to a separate server directory as `pillowmc-26.3.jar`. Start the server from that directory:
@@ -31,10 +49,11 @@ Copy `buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap
 java -Xmx4G -jar pillowmc-26.3.jar --nogui
 ```
 
-PillowMC 26.3 applies low-RAM and fast-boot tuning **automatically with zero extra flags**:
+PillowMC applies low-RAM, multiplayer throughput, and fast-boot tuning **automatically with zero extra flags** across all 5 active versions:
 
 - **AutoRAM (`PillowMemoryGovernor`)**: Configures HotSpot `MinHeapFreeRatio=5`, `MaxHeapFreeRatio=20`, adaptive `G1PeriodicGCInterval=2000` (auto-pauses under tick load), caps Netty allocator arenas, runs Linux glibc `malloc_trim(0)` on quiet ticks, and evicts spawn-prep scratch & JAR listing caches once ready. Omit `-Xms` so G1 can shrink freely when idle; explicit `-XX:` flags always win (`-Dpillowmc.autoMemory=false` disables).
-- **Zero-Config Auto-AOT (Linux & macOS)**: Automatically re-execs in-place via POSIX `execve()` (same PID, zero wrapper RAM) with direct classpath, `-XX:+UseCompactObjectHeaders`, `-XX:+UseStringDeduplication`, `-XX:TrimNativeHeapInterval=2000`, `MALLOC_ARENA_MAX=4`, and a hash-fingerprinted JDK 25 AOT cache (`bundler/pillow-<hash>.aot`) trained on first stop and loaded on every subsequent launch (`-Dpillowmc.autoAot=false` or `-Dpillowmc.noReexec=true` disables).
+- **Zero-Config Auto-AOT (Linux & macOS, JDK 25+)**: Automatically re-execs in-place via POSIX `execve()` (same PID, zero wrapper RAM) with direct classpath, `-XX:+UseCompactObjectHeaders`, `-XX:+UseStringDeduplication`, `-XX:TrimNativeHeapInterval=2000`, `MALLOC_ARENA_MAX=4`, and a hash-fingerprinted JDK 25 AOT cache (`bundler/pillow-<hash>.aot`) trained on first stop and loaded on every subsequent launch (`-Dpillowmc.autoAot=false` or `-Dpillowmc.noReexec=true` disables; JDK 25-only flags are automatically guarded on Java 21 / `1.21.11`).
+- **Wave 5–6 Startup & Multiplayer Cuts**: Parallel block-state cache initialization on ephemeral startup threads, parallel `ReloadableServerResources` loading, pooled streaming JSON/language parsing, lazy Copy-on-Write `PlayerAdvancements`, and stock-pipeline-safe cross-player chunk packet wire-frame & compression sharing.
 - **Windows & manual AOT**: On Windows, add `-XX:+UseCompactObjectHeaders` for compact headers, or pre-train an explicit AOT cache without touching your live world:
 
 ```sh
@@ -73,14 +92,15 @@ Grant `pillowmc.admin` to authorize all `/pillow` subcommands. [Estimate chunk c
 
 Explore interactive charts and standalone posters on the [PillowMC homepage](https://christianwdev.github.io/PillowMC/) and full methodology in the [Benchmarks Wiki](https://christianwdev.github.io/PillowMC/wiki/benchmarks.html).
 
-### Zero-Config AutoRAM, Boot & Swarm Verification (26.3 · Wave 4.1)
+### Zero-Config AutoRAM, Boot & Swarm Verification (26.3 · Waves 4.1–6)
 
-Measured with plain `java -Xmx1G -jar pillowmc-26.3.jar --nogui` on Raspberry Pi 4 ARM64 (zero flags/scripts, Auto-AOT Pass 2) and `-Xmx3G` (no `-Xms`, no AOT) on Intel Core i5-12600K Windows (`SHA-256 60aaebf1...`, 360/360 audited files):
+Measured with plain `java -Xmx1G -jar pillowmc-26.3.jar --nogui` on Raspberry Pi 4 ARM64 (zero flags/scripts, Auto-AOT Pass 2) and `-Xmx3G` (no `-Xms`, no AOT) on Intel Core i5-12600K Windows:
 
-| Workload (Host) | PillowMC 26.3 (Wave 4.1) | Reference Baseline | Improvement |
+| Workload (Host) | PillowMC 26.3 | Reference Baseline | Improvement |
 | --- | ---: | ---: | ---: |
-| Raspberry Pi 4 ARM64 · Cold boot (`-Xmx1G`, zero flags) | **23.42 s** (Auto-AOT) | 51.50 s (Stock Spigot) | **−54.5% (2.20× faster)** |
-| Raspberry Pi 4 ARM64 · 1,024-chunk RAM (`-Xmx1G`, zero flags) | **323.8 MiB** idle · **435.4 MiB** loaded · **465.3 MiB** peak (0 swap) | 469.3 idle · 710.6 loaded · 1,046.2 peak (Stock Spigot) | **−55.5% peak RSS** |
+| Raspberry Pi 4 ARM64 · Fresh-world Auto-AOT boot & idle PSS (`-Xmx1G`, Wave 6) | **24.81 s** fresh boot · **317.2 MiB** idle PSS (0 swap) | 30.66 s (pre-Wave 6) · ~60–73 s (Stock Spigot) | **−38.1 MiB idle PSS · ~2.5× faster** |
+| Raspberry Pi 4 ARM64 · Saved-world cold boot (`-Xmx1G`, zero flags, Wave 4.1) | **23.42 s** (Auto-AOT) | 51.50 s (Stock Spigot) | **−54.5% (2.20× faster)** |
+| Raspberry Pi 4 ARM64 · 1,024-chunk RAM (`-Xmx1G`, zero flags, Wave 4.1) | **323.8 MiB** idle · **435.4 MiB** loaded · **465.3 MiB** peak (0 swap) | 469.3 idle · 710.6 loaded · 1,046.2 peak (Stock Spigot) | **−55.5% peak RSS** |
 | i5-12600K · Live idle Java heap (`-Xmx2G`) | **69.1 MiB** live (**92.0 MiB** committed) | 133.6 MiB live (pre-Wave 1 PillowMC) | **−48.3% live heap** |
 | i5-12600K · Fresh-world boot & idle WS (`-Xmx3G`, no AOT) | **7.25 s** boot · **408.0 MiB** idle WS | 12.35 s boot · 660.8 MiB idle WS (pre-Wave 1) | **−41.3% boot · −38.3% idle** |
 | i5-12600K · 50-player swarm (`-Xmx3G`, 2 rounds) | **19.98 TPS** · **874 MiB** end WS · 917 MiB peak | 1,466 MiB end · 1,489 MiB peak (pre-Wave 1) | **−40.4% RAM** |
@@ -124,7 +144,7 @@ Rates are **saved chunks per second** on Minecraft 26.3 with the same Ryzen 9 99
 
 ## Development
 
-PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/26.3](versions/26.3), registered in [versions.json](versions.json)). After building, run `node scripts/audit-report.mjs --all --check` and `node scripts/test.mjs` with Node.js 22 and JDK 25. See the [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
+PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/](versions/), registered in [versions.json](versions.json), **1,780/1,780** audited files across all 5 active versions). After building, run `node scripts/audit-report.mjs --all --check`, `node scripts/test.mjs` (**57 Java verifiers**, **81 test cases**), and `node scripts/release-validate.mjs --version=26.3 --profile=quick` (world round-trip & rollback, `SIGKILL` crash recovery, kill-switches, and production bootstrap) with Node.js 22 and JDK 25 (JDK 21+ for `1.21.11`). See the [Release Validation & RC Process](docs/release-process.md), [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
 
 ## License
 

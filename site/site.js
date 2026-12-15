@@ -38,9 +38,16 @@ let releases;
 function updateLaunch() {
   const platform = byId('opt-platform').value;
   const heap = byId('opt-heap').value;
-  const profile = byId('opt-profile').value;
+  const profileEl = byId('opt-profile');
+  const aotOpt = profileEl.querySelector('option[value="aot"]');
+  const java25 = !String(version.java || '25+').startsWith('21');
+  if (aotOpt) {
+    aotOpt.disabled = !java25;
+    if (!java25 && profileEl.value === 'aot') profileEl.value = 'standard';
+  }
+  const profile = profileEl.value;
   const native = byId('native').checked;
-  const {launch, setup} = launchCommands({platform, native, jar: version.jar, heap, profile});
+  const {launch, setup} = launchCommands({platform, native, jar: version.jar, heap, profile, java: version.java});
   byId('jar-name').textContent = version.jar;
   byId('launch-command').textContent = launch;
   byId('setup-command').textContent = setup;
@@ -116,7 +123,7 @@ function updateBuilds() {
 
 async function loadReleases() {
   try {
-    const response = await fetch('https://api.github.com/repos/' + catalog.repo + '/releases?per_page=8',
+    const response = await fetch('https://api.github.com/repos/' + catalog.repo + '/releases?per_page=30',
       {signal: AbortSignal.timeout(8000)});
     if (!response.ok) throw new Error('Releases unavailable');
     const payload = await response.json();
