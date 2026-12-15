@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/locale/Language.java b/src/main/java/net/minecraft/locale/Language.java
-index 6e56145..8a4b856 100644
+index 6e56145..f5b45e2 100644
 --- a/src/main/java/net/minecraft/locale/Language.java
 +++ b/src/main/java/net/minecraft/locale/Language.java
 @@ -1,16 +1,16 @@
@@ -37,7 +37,7 @@ index 6e56145..8a4b856 100644
      private static final Pattern UNSUPPORTED_FORMAT_PATTERN = Pattern.compile("%(\\d+\\$)?[\\d.]*[df]");
      public static final String DEFAULT = "en_us";
      public static final Language DEFAULT_INSTANCE = loadDefault();
-@@ -83,14 +81,39 @@ public abstract class Language {
+@@ -83,14 +81,46 @@ public abstract class Language {
      }
  
      public static void loadFromJson(InputStream stream, BiConsumer<String, String> output) {
@@ -47,8 +47,8 @@ index 6e56145..8a4b856 100644
 -            String s = Language.UNSUPPORTED_FORMAT_PATTERN.matcher(GsonHelper.convertToString((JsonElement) map_entry.getValue(), (String) map_entry.getKey())).replaceAll("%$1s");
 -
 -            output.accept((String) map_entry.getKey(), s);
-+        // PillowMC start - stream via JsonReader with whole-document validation, duplicate-key last-wins, and caller-owned stream
-+        LinkedHashMap<String, String> parsed = new LinkedHashMap<>(256);
++        // PillowMC start - stream via JsonReader with whole-document validation, full duplicate-key last-wins parity, and caller-owned stream
++        LinkedHashMap<String, Object> parsed = new LinkedHashMap<>(256);
 +        try {
 +            JsonReader reader = new JsonReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
 +            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
@@ -58,18 +58,14 @@ index 6e56145..8a4b856 100644
 +            while (reader.hasNext()) {
 +                String key = reader.nextName();
 +                JsonToken token = reader.peek();
-+                String raw;
 +                if (token == JsonToken.STRING || token == JsonToken.NUMBER) {
-+                    raw = reader.nextString();
++                    parsed.put(key, reader.nextString());
 +                } else if (token == JsonToken.BOOLEAN) {
-+                    raw = Boolean.toString(reader.nextBoolean());
++                    parsed.put(key, Boolean.toString(reader.nextBoolean()));
 +                } else {
-+                    throw new JsonParseException("Expected string for '" + key + "', got " + token);
++                    reader.skipValue();
++                    parsed.put(key, token);
 +                }
-+                String value = raw.indexOf('%') >= 0
-+                        ? Language.UNSUPPORTED_FORMAT_PATTERN.matcher(raw).replaceAll("%$1s")
-+                        : raw;
-+                parsed.put(key, value);
 +            }
 +            reader.endObject();
 +            if (reader.peek() != JsonToken.END_DOCUMENT) {
@@ -79,7 +75,18 @@ index 6e56145..8a4b856 100644
 +            throw new JsonParseException(ex);
          }
 -
-+        parsed.forEach(output);
++        for (Map.Entry<String, Object> entry : parsed.entrySet()) {
++            if (!(entry.getValue() instanceof String)) {
++                throw new JsonParseException("Expected string for '" + entry.getKey() + "', got " + entry.getValue());
++            }
++        }
++        for (Map.Entry<String, Object> entry : parsed.entrySet()) {
++            String raw = (String) entry.getValue();
++            String value = raw.indexOf('%') >= 0
++                    ? Language.UNSUPPORTED_FORMAT_PATTERN.matcher(raw).replaceAll("%$1s")
++                    : raw;
++            output.accept(entry.getKey(), value);
++        }
 +        // PillowMC end
      }
  

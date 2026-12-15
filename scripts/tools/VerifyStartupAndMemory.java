@@ -35,12 +35,14 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.AdvancementHolder;
@@ -173,25 +175,6 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(Blocks.PillowDeferredCache.isCompleted(), "Blocks.PillowDeferredCache.isCompleted() must be true");
         check(!Blocks.PillowDeferredCache.isWorkerThread(), "Main thread must not be marked as initCache worker");
 
-        // Exercise runParallelInit with single-worker, multi-worker, and failure propagation
-        Block[] sampleBlocks = {Blocks.STONE, Blocks.OAK_STAIRS, Blocks.WATER, Blocks.GLASS};
-        Blocks.PillowDeferredCache.runParallelInit(sampleBlocks, 1, Runnable::run);
-        ExecutorService initPool = Executors.newFixedThreadPool(2);
-        try {
-            Blocks.PillowDeferredCache.runParallelInit(sampleBlocks, 4, initPool);
-        } finally {
-            initPool.shutdownNow();
-        }
-        boolean workerFailedAsExpected = false;
-        try {
-            Blocks.PillowDeferredCache.runParallelInit(sampleBlocks, 2, (r) -> {
-                throw new IllegalStateException("injected-pillow-worker-failure");
-            });
-        } catch (IllegalStateException ex) {
-            workerFailedAsExpected = "injected-pillow-worker-failure".equals(ex.getMessage());
-        }
-        check(workerFailedAsExpected, "runParallelInit must propagate worker/executor failures directly");
-
         Class<?> cacheClass = Class.forName("net.minecraft.world.level.block.state.BlockBehaviour$BlockStateBase$Cache");
         Field activeField = cacheClass.getDeclaredField("bootstrapInternActive");
         activeField.setAccessible(true);
@@ -203,6 +186,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         supportMapField.setAccessible(true);
         check(((Map<?, ?>) supportMapField.get(null)).isEmpty(), "BOOTSTRAP_SUPPORT_MASKS must be empty after release");
 
+        // Verify ALL live bootstrapped states BEFORE exercising runParallelInit so bootstrap defects cannot be repaired first
         Method calcSolid = BlockBehaviour.BlockStateBase.class.getDeclaredMethod("calculateSolid");
         calcSolid.setAccessible(true);
         Field canOccludeField = BlockBehaviour.BlockStateBase.class.getDeclaredField("canOcclude");
@@ -284,7 +268,125 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 checked++;
             }
         }
+
+        // Exercise isolated StateMachine directly across DEFERRED, RUNNING, COMPLETED, FAILED, owner exemption, and worker draining
+        verifyDeferredStateMachine();
         return checked;
+    }
+
+    private static void verifyDeferredStateMachine() throws Exception {
+        // 1a. External reader blocks during DEFERRED, owner does not, unblocks on COMPLETED
+        Blocks.PillowDeferredCache.StateMachine smDeferred = new Blocks.PillowDeferredCache.StateMachine();
+        smDeferred.enter();
+        smDeferred.markDeferred();
+        smDeferred.ensureReady(); // owner thread must not block
+        CountDownLatch readerEntered = new CountDownLatch(1);
+        CountDownLatch readerDone = new CountDownLatch(1);
+        Thread extReader1 = new Thread(() -> {
+            readerEntered.countDown();
+            smDeferred.ensureReady();
+            readerDone.countDown();
+        }, "PillowTest-DeferredReader");
+        extReader1.start();
+        check(readerEntered.await(5, TimeUnit.SECONDS), "Deferred reader failed to start");
+        check(!readerDone.await(40, TimeUnit.MILLISECONDS), "External reader must block while state is DEFERRED");
+        smDeferred.markCompleted();
+        check(readerDone.await(5, TimeUnit.SECONDS), "External reader must unblock on COMPLETED");
+        smDeferred.exitScope(null);
+
+        // 1b. External reader blocks during RUNNING and unblocks on COMPLETED
+        Blocks.PillowDeferredCache.StateMachine smRunning = new Blocks.PillowDeferredCache.StateMachine();
+        smRunning.enter();
+        smRunning.markDeferred();
+        smRunning.markRunning();
+        CountDownLatch runEntered = new CountDownLatch(1);
+        CountDownLatch runDone = new CountDownLatch(1);
+        Thread extReader2 = new Thread(() -> {
+            runEntered.countDown();
+            smRunning.ensureReady();
+            runDone.countDown();
+        }, "PillowTest-RunningReader");
+        extReader2.start();
+        check(runEntered.await(5, TimeUnit.SECONDS), "Running reader failed to start");
+        check(!runDone.await(40, TimeUnit.MILLISECONDS), "External reader must block while state is RUNNING");
+        smRunning.markCompleted();
+        check(runDone.await(5, TimeUnit.SECONDS), "External reader must unblock after RUNNING -> COMPLETED");
+        smRunning.exitScope(null);
+
+        // 1c. External reader wakes with IllegalStateException(cause) when exitScope fails a DEFERRED bootstrap
+        Blocks.PillowDeferredCache.StateMachine smFailed = new Blocks.PillowDeferredCache.StateMachine();
+        smFailed.enter();
+        smFailed.markDeferred();
+        CountDownLatch failEntered = new CountDownLatch(1);
+        CountDownLatch failDone = new CountDownLatch(1);
+        AtomicReference<Throwable> readerErr = new AtomicReference<>();
+        Thread extReader3 = new Thread(() -> {
+            failEntered.countDown();
+            try {
+                smFailed.ensureReady();
+            } catch (Throwable t) {
+                readerErr.set(t);
+            } finally {
+                failDone.countDown();
+            }
+        }, "PillowTest-FailedReader");
+        extReader3.start();
+        check(failEntered.await(5, TimeUnit.SECONDS), "Failed reader failed to start");
+        check(!failDone.await(40, TimeUnit.MILLISECONDS), "External reader must block before FAILED");
+        RuntimeException rootBoom = new RuntimeException("prebind-boom");
+        smFailed.exitScope(rootBoom);
+        check(failDone.await(5, TimeUnit.SECONDS), "External reader must wake up on FAILED");
+        check(readerErr.get() instanceof IllegalStateException && readerErr.get().getCause() == rootBoom,
+                "Failed reader must observe IllegalStateException wrapping root failure, got " + readerErr.get());
+
+        // 1d. Partial executor rejection must drain already-accepted workers before publishing failure
+        Blocks.PillowDeferredCache.StateMachine smDrain = new Blocks.PillowDeferredCache.StateMachine();
+        Block[] sampleBlocks = {Blocks.STONE, Blocks.OAK_STAIRS, Blocks.WATER, Blocks.GLASS};
+        AtomicBoolean acceptedWorkerFinished = new AtomicBoolean(false);
+        AtomicInteger submissions = new AtomicInteger(0);
+        ExecutorService backingPool = Executors.newFixedThreadPool(2);
+        try {
+            boolean rejectedAsExpected = false;
+            try {
+                smDrain.runParallelInit(sampleBlocks, 4, (r) -> {
+                    int idx = submissions.getAndIncrement();
+                    if (idx == 0) {
+                        backingPool.execute(() -> {
+                            try {
+                                Thread.sleep(30);
+                                r.run();
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            } finally {
+                                acceptedWorkerFinished.set(true);
+                            }
+                        });
+                    } else {
+                        throw new IllegalStateException("second-submission-rejected");
+                    }
+                });
+            } catch (IllegalStateException ex) {
+                rejectedAsExpected = "second-submission-rejected".equals(ex.getMessage());
+            }
+            check(rejectedAsExpected, "Expected second-submission-rejected exception");
+            check(acceptedWorkerFinished.get(), "Accepted worker 0 must be drained BEFORE runParallelInit returns/throws");
+
+            // 1e. Actual in-worker exception (NullPointerException inside worker slice) propagates cleanly
+            Block[] poisonedBlocks = {null, Blocks.STONE};
+            boolean inWorkerFailed = false;
+            try {
+                smDrain.runParallelInit(poisonedBlocks, 2, backingPool);
+            } catch (NullPointerException expected) {
+                inWorkerFailed = true;
+            }
+            check(inWorkerFailed, "Actual in-worker NullPointerException must propagate from runParallelInit");
+
+            // 1f. Single-worker and multi-worker normal paths succeed
+            smDrain.runParallelInit(sampleBlocks, 1, Runnable::run);
+            smDrain.runParallelInit(sampleBlocks, 4, backingPool);
+        } finally {
+            backingPool.shutdownNow();
+        }
     }
 
     // 2. PlayerAdvancements Lazy + CoW + Stock HashMap Order + AND/OR/Sole/Empty + Same-Size SPIGOT-7734
@@ -378,11 +480,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(progB.isEmpty(), "Player B progress map must remain lazy empty");
             check(progA.size() == 1, "Player A progress map should have size 1, got " + progA.size());
 
-            // Verify CoW HashMap matches stock HashMap after removal
-            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> stockAfterAward = new HashMap<>(stockHashMap);
-            stockAfterAward.remove(targetKey);
-            check(new ArrayList<>(mapA1.keySet()).equals(new ArrayList<>(stockAfterAward.keySet())),
-                    "CoW detached trigger map diverged from stock HashMap after removal");
+            // Verify CoW HashMap matches Vanilla in-place removal on the reference default-capacity HashMap (NOT new HashMap<>(stockHashMap)!)
+            stockHashMap.remove(targetKey);
+            check(new ArrayList<>(mapA1.keySet()).equals(new ArrayList<>(stockHashMap.keySet())),
+                    "CoW detached trigger map diverged from stock in-place HashMap removal");
 
             // Revoke on Player A -> trigger must re-register, and save must omit empty progress
             check(advA.revoke(targetHolder, targetCriterion), "Revoking criterion on Player A must succeed");
@@ -411,54 +512,111 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             Object oldDefaults = sharedDefaultsField.get(manager);
             check(oldDefaults != null, "ServerAdvancementManager.pillowSharedDefaults must be populated");
 
-            // Test sole-listener sentinel on CriteriaTriggers.IMPOSSIBLE
+            // Deterministic sole-listener sentinel on a dedicated synthetic trigger (ALWAYS size==1, never skips!)
+            ImpossibleTrigger dedicatedSoleTrigger = new ImpossibleTrigger();
             ImpossibleTrigger.TriggerInstance inst1 = new ImpossibleTrigger.TriggerInstance();
             AdvancementHolder soleHolder = Advancement.Builder.advancement()
-                    .addCriterion("sole_c", CriteriaTriggers.IMPOSSIBLE.createCriterion(inst1))
+                    .addCriterion("sole_c", dedicatedSoleTrigger.createCriterion(inst1))
                     .build(syntheticId);
             manager.advancements.put(syntheticId, soleHolder);
             advB.reload(manager);
             Object defaultsWithSole = sharedDefaultsField.get(manager);
             check(defaultsWithSole != null && defaultsWithSole != oldDefaults,
                     "SPIGOT-7734 add must invalidate pillowSharedDefaults");
-            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impMap =
-                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
+            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> soleMap =
+                    advB.getTriggerMapForType(dedicatedSoleTrigger);
             PlayerAdvancements.TriggerInstanceKey soleKey = new PlayerAdvancements.TriggerInstanceKey(soleHolder, "sole_c");
-            check(impMap != null && impMap.containsKey(soleKey), "Reloaded player must see sole synthetic trigger");
-            int impCountBefore = impMap.size();
-            if (impCountBefore == 1) {
-                check(advB.award(soleHolder, "sole_c"), "Awarding sole IMPOSSIBLE criterion must succeed");
-                Map<CriterionTrigger<?>, ?> rawActive = (Map<CriterionTrigger<?>, ?>) activeTriggersField.get(advB);
-                check(rawActive.get(CriteriaTriggers.IMPOSSIBLE) == emptySentinel,
-                        "Removing sole shared listener must install EMPTY_TRIGGER_MAP sentinel");
-                check(advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE) == null,
-                        "getTriggerMapForType must return null for EMPTY_TRIGGER_MAP sentinel");
-                check(advB.revoke(soleHolder, "sole_c"), "Revoking sole criterion must succeed");
-                check(advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE) != null
-                        && advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE).containsKey(soleKey),
-                        "Revoking sole criterion must restore listener");
+            check(soleMap != null && soleMap.size() == 1 && soleMap.containsKey(soleKey),
+                    "Dedicated sole trigger must have exact size 1");
+            check(advB.award(soleHolder, "sole_c"), "Awarding sole synthetic criterion must succeed");
+            Map<CriterionTrigger<?>, ?> rawActive = (Map<CriterionTrigger<?>, ?>) activeTriggersField.get(advB);
+            check(rawActive.get(dedicatedSoleTrigger) == emptySentinel,
+                    "Removing sole shared listener must install EMPTY_TRIGGER_MAP sentinel");
+            check(advB.getTriggerMapForType(dedicatedSoleTrigger) == null,
+                    "getTriggerMapForType must return null for EMPTY_TRIGGER_MAP sentinel");
+            check(advB.revoke(soleHolder, "sole_c"), "Revoking sole criterion must succeed");
+            check(advB.getTriggerMapForType(dedicatedSoleTrigger) != null
+                    && advB.getTriggerMapForType(dedicatedSoleTrigger).containsKey(soleKey),
+                    "Revoking sole criterion must restore listener");
+
+            // Exact Vanilla default-capacity HashMap traversal order on 3-entry CoW detach (pillow:order with a, b, g)
+            ImpossibleTrigger orderTrigger = new ImpossibleTrigger();
+            Identifier orderId = Identifier.fromNamespaceAndPath("pillow", "order");
+            AdvancementHolder orderHolder = Advancement.Builder.advancement()
+                    .addCriterion("a", orderTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .addCriterion("b", orderTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .addCriterion("g", orderTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .requirements(AdvancementRequirements.Strategy.AND)
+                    .build(orderId);
+            manager.advancements.put(orderId, orderHolder);
+            try {
+                advB.reload(manager);
+                HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> vanillaOrderRef = new HashMap<>();
+                for (Map.Entry<String, Criterion<?>> e : orderHolder.value().criteria().entrySet()) {
+                    vanillaOrderRef.put(new PlayerAdvancements.TriggerInstanceKey(orderHolder, e.getKey()), e.getValue().triggerInstance());
+                }
+                check(advB.award(orderHolder, "b"), "Awarding pillow:order 'b' must succeed");
+                vanillaOrderRef.remove(new PlayerAdvancements.TriggerInstanceKey(orderHolder, "b"));
+                List<PlayerAdvancements.TriggerInstanceKey> actualOrderAfterB =
+                        new ArrayList<>(advB.getTriggerMapForType(orderTrigger).keySet());
+                List<PlayerAdvancements.TriggerInstanceKey> expectedOrderAfterB = new ArrayList<>(vanillaOrderRef.keySet());
+                check(actualOrderAfterB.equals(expectedOrderAfterB),
+                        "3-entry CoW detach diverged from Vanilla 16-bucket HashMap order: actual=" + actualOrderAfterB + " expected=" + expectedOrderAfterB);
+
+                // Saved progress reducing >12-entry trigger (32 buckets) down to 3 entries (16 buckets) on reload
+                ImpossibleTrigger shrinkTrigger = new ImpossibleTrigger();
+                Identifier shrinkId = Identifier.fromNamespaceAndPath("pillow", "shrink_capacity");
+                Advancement.Builder shrinkBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
+                for (int k = 0; k < 14; ++k) {
+                    shrinkBuilder.addCriterion("k" + k, shrinkTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()));
+                }
+                AdvancementHolder shrinkHolder = shrinkBuilder.build(shrinkId);
+                manager.advancements.put(shrinkId, shrinkHolder);
+                try {
+                    Path shrinkPath = tmpDir.resolve("shrink.json");
+                    PlayerAdvancements advShrink = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, shrinkPath, playerB);
+                    for (int k = 0; k < 11; ++k) {
+                        check(advShrink.award(shrinkHolder, "k" + k), "Awarding shrink k" + k);
+                    }
+                    advShrink.save();
+                    PlayerAdvancements advShrinkReloaded = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, shrinkPath, playerB);
+                    HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> vanillaShrinkRef = new HashMap<>();
+                    for (Map.Entry<String, Criterion<?>> e : shrinkHolder.value().criteria().entrySet()) {
+                        if (e.getKey().equals("k11") || e.getKey().equals("k12") || e.getKey().equals("k13")) {
+                            vanillaShrinkRef.put(new PlayerAdvancements.TriggerInstanceKey(shrinkHolder, e.getKey()), e.getValue().triggerInstance());
+                        }
+                    }
+                    List<PlayerAdvancements.TriggerInstanceKey> actualReloadedShrink =
+                            new ArrayList<>(advShrinkReloaded.getTriggerMapForType(shrinkTrigger).keySet());
+                    check(actualReloadedShrink.equals(new ArrayList<>(vanillaShrinkRef.keySet())),
+                            "Reloaded shrunk trigger map diverged from Vanilla 16-bucket HashMap order: " + actualReloadedShrink);
+                } finally {
+                    manager.advancements.remove(shrinkId);
+                }
+            } finally {
+                manager.advancements.remove(orderId);
             }
 
             // Same-size SPIGOT-7734 replacement: replace holder under SAME Identifier (size unchanged!)
             ImpossibleTrigger.TriggerInstance inst2 = new ImpossibleTrigger.TriggerInstance();
             AdvancementHolder replacedHolder = Advancement.Builder.advancement()
-                    .addCriterion("sole_c", CriteriaTriggers.IMPOSSIBLE.createCriterion(inst2))
+                    .addCriterion("sole_c", dedicatedSoleTrigger.createCriterion(inst2))
                     .build(syntheticId);
             int sizeBeforeReplace = manager.advancements.size();
             manager.advancements.put(syntheticId, replacedHolder);
             check(manager.advancements.size() == sizeBeforeReplace, "Replacement must keep collection size identical");
-            // advA has NOT reloaded yet; keep reference to its sharedDefaults before advB reloads
+            Object defaultsBeforeReplace = sharedDefaultsField.get(manager);
             advB.reload(manager);
             Object defaultsAfterReplace = sharedDefaultsField.get(manager);
-            check(defaultsAfterReplace != null && defaultsAfterReplace != defaultsWithSole,
+            check(defaultsAfterReplace != null && defaultsAfterReplace != defaultsBeforeReplace,
                     "Same-size SPIGOT-7734 holder replacement must invalidate pillowSharedDefaults");
             Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impAfterReplace =
-                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
+                    advB.getTriggerMapForType(dedicatedSoleTrigger);
             PlayerAdvancements.TriggerInstanceKey replacedKey = new PlayerAdvancements.TriggerInstanceKey(replacedHolder, "sole_c");
             check(impAfterReplace != null && impAfterReplace.get(replacedKey) == inst2,
                     "Reloaded player must see updated trigger instance after same-size replacement");
 
-            // Deterministic AND / OR criteria + empty requirements check
+            // Deterministic AND / OR criteria + missing-progress empty requirements visibility check
             AdvancementHolder andHolder = Advancement.Builder.advancement()
                     .addCriterion("c1", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
                     .addCriterion("c2", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
@@ -479,7 +637,17 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             manager.advancements.put(emptyReqId, emptyReqHolder);
             advB.reload(manager);
 
-            // Empty requirements: AdvProgress.isDone() must be false!
+            // Verify missing-progress empty-requirements visibility branch WITHOUT materializing progress first!
+            Map<AdvancementHolder, AdvancementProgress> progBNow = (Map<AdvancementHolder, AdvancementProgress>) progressField.get(advB);
+            check(!progBNow.containsKey(emptyReqHolder), "emptyReqHolder must have missing (lazy) progress before visibility check");
+            Method updateVis = PlayerAdvancements.class.getDeclaredMethod("updateTreeVisibility",
+                    net.minecraft.advancements.AdvancementNode.class, Set.class, Set.class);
+            updateVis.setAccessible(true);
+            net.minecraft.advancements.AdvancementNode emptyNode = new net.minecraft.advancements.AdvancementNode(emptyReqHolder, null);
+            Set<net.minecraft.advancements.AdvancementNode> addedVis = new java.util.HashSet<>();
+            Set<Identifier> removedVis = new java.util.HashSet<>();
+            updateVis.invoke(advB, emptyNode, addedVis, removedVis);
+            check(addedVis.isEmpty(), "Missing progress on empty-requirement hidden advancement must evaluate isDone()==false");
             check(!advB.getOrStartProgress(emptyReqHolder).isDone(),
                     "Empty AdvancementRequirements must NOT be treated as done");
 
@@ -749,6 +917,51 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(!bufEscapePacket.chunkData().isPillowShared(bufEscapePacket),
                 "Calling getReadBuffer() must immediately disable shared wire cache");
 
+        ClientboundLevelChunkWithLightPacket beEscapePacket =
+                new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
+        beEscapePacket.chunkData().markPillowShared(beEscapePacket);
+        beEscapePacket.chunkData().forEachBlockEntityTag(chunk.getPos().x(), chunk.getPos().z(), (p, t, tag) -> {});
+        check(!beEscapePacket.chunkData().isPillowShared(beEscapePacket),
+                "Calling forEachBlockEntityTag() must immediately disable shared wire cache");
+
+        // Post-cache lightData mutations (skyYMask flip + light update byte array flip) must NOT serve stale wire bytes
+        ClientboundLevelChunkWithLightPacket lightMutPacket =
+                new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
+        lightMutPacket.chunkData().markPillowShared(lightMutPacket);
+        byte[] beforeLightMut = encodeOnStockPipeline(canonicalProto1, lightMutPacket, 256);
+        check(Arrays.equals(beforeLightMut, unsharedBytes256), "Initial lightMutPacket frame mismatch");
+        check(lightMutPacket.chunkData().getPillowEncodeCount() == 1, "Initial lightMutPacket encodeCount must be 1");
+        lightMutPacket.lightData().skyYMask().flip(0);
+        byte[] afterMaskFlip = encodeOnStockPipeline(canonicalProto1, lightMutPacket, 256);
+        check(!Arrays.equals(afterMaskFlip, beforeLightMut),
+                "Mutating lightData().skyYMask() after caching must NOT return stale cached frame");
+        check(lightMutPacket.chunkData().getPillowEncodeCount() == 2,
+                "Mutating lightData().skyYMask() must trigger re-encode (encodeCount=2), got " + lightMutPacket.chunkData().getPillowEncodeCount());
+        if (!lightMutPacket.lightData().skyUpdates().isEmpty()) {
+            lightMutPacket.lightData().skyUpdates().get(0)[0] ^= 0x5A;
+            byte[] afterArrayMut = encodeOnStockPipeline(canonicalProto1, lightMutPacket, 256);
+            check(!Arrays.equals(afterArrayMut, afterMaskFlip),
+                    "Mutating lightData().skyUpdates() byte[] after caching must NOT return stale cached frame");
+            check(lightMutPacket.chunkData().getPillowEncodeCount() == 3,
+                    "Mutating lightData().skyUpdates() must trigger re-encode (encodeCount=3), got " + lightMutPacket.chunkData().getPillowEncodeCount());
+        }
+
+        // Verify PillowCompressedFrame.writeTo writes to an isolated destination buffer without exposing backing array
+        net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.PillowCompressedFrame frameObj =
+                sharedPacket.chunkData().getOrBuildPillowCompressed(canonicalProto1, sharedPacket, 256);
+        check(frameObj != null && frameObj.compressedLength() > 0, "PillowCompressedFrame must be non-null");
+        ByteBuf copy1 = Unpooled.buffer(frameObj.compressedLength());
+        ByteBuf copy2 = Unpooled.buffer(frameObj.compressedLength());
+        try {
+            frameObj.writeTo(copy1);
+            copy1.setByte(0, copy1.getByte(0) ^ 0xFF); // mutate copy1
+            frameObj.writeTo(copy2);
+            check(copy1.getByte(0) != copy2.getByte(0), "Mutating destination ByteBuf must NOT corrupt PillowCompressedFrame");
+        } finally {
+            copy1.release();
+            copy2.release();
+        }
+
         // 3e. Concurrency stress: 8 threads x 50 encodes using canonical protocol -> encodeCount==1 && compressCount==1
         ClientboundLevelChunkWithLightPacket concurrentPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
@@ -861,7 +1074,16 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         };
         for (String json : validCases) {
             byte[] raw = json.getBytes(StandardCharsets.UTF_8);
-            JsonElement fromStream = StrictJsonParser.parse(new ByteArrayInputStream(raw));
+            AtomicBoolean closed = new AtomicBoolean(false);
+            InputStream tracked = new FilterInputStream(new ByteArrayInputStream(raw)) {
+                @Override
+                public void close() throws IOException {
+                    closed.set(true);
+                    super.close();
+                }
+            };
+            JsonElement fromStream = StrictJsonParser.parse(tracked);
+            check(!closed.get(), "StrictJsonParser.parse(InputStream) must NOT close caller-owned stream for len=" + raw.length);
             JsonElement fromReader = StrictJsonParser.parse(new InputStreamReader(new ByteArrayInputStream(raw), StandardCharsets.UTF_8));
             check(fromStream.equals(fromReader), "StrictJsonParser stream vs reader mismatch for len=" + raw.length);
         }
@@ -987,15 +1209,21 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check("42".equals(out.get("num")), "num mismatch: " + out.get("num"));
         check("true".equals(out.get("bool")), "bool mismatch: " + out.get("bool"));
 
-        // Duplicate keys: must emit final value ONCE (matching former JsonObject semantics)
+        // Duplicate keys: must emit final value ONCE, including when earlier duplicate had non-string JSON (Gson JsonObject parity)
         String dupJson = "{\"dup\":\"first\",\"other\":\"ok\",\"dup\":\"second\"}";
         List<String> dupEvents = new ArrayList<>();
         Language.loadFromJson(new ByteArrayInputStream(dupJson.getBytes(StandardCharsets.UTF_8)), (k, v) -> dupEvents.add(k + "=" + v));
         check(dupEvents.equals(List.of("dup=second", "other=ok")),
                 "Duplicate keys must retain final value with single callback, got " + dupEvents);
 
+        String dupNullOverwritten = "{\"k\":null,\"k\":\"valid\"}";
+        List<String> dupNullEvents = new ArrayList<>();
+        Language.loadFromJson(new ByteArrayInputStream(dupNullOverwritten.getBytes(StandardCharsets.UTF_8)), (k, v) -> dupNullEvents.add(k + "=" + v));
+        check(dupNullEvents.equals(List.of("k=valid")),
+                "Overwritten null duplicate key must match Gson JsonObject parity, got " + dupNullEvents);
+
         // Malformed / trailing inputs: must throw JsonParseException with ZERO consumer side effects and NOT close stream
-        String[] invalid = {"[1,2]", "{\"k\":{\"nested\":1}}", "{\"k\":null}", "{\"ok\":\"1\",\"k\":", "{\"ok\":\"1\"} trailing"};
+        String[] invalid = {"[1,2]", "{\"k\":{\"nested\":1}}", "{\"k\":null}", "{\"k\":\"valid\",\"k\":null}", "{\"ok\":\"1\",\"k\":", "{\"ok\":\"1\"} trailing"};
         for (String bad : invalid) {
             AtomicInteger callbacks = new AtomicInteger(0);
             AtomicBoolean badClosed = new AtomicBoolean(false);
@@ -1169,7 +1397,38 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(Arrays.equals(normalSnap, reversedSnap),
                 "Reversed geode offsets (4, -4) must produce identical block placement to (-4, 4)");
 
-        // 7b. Exact BlockPos.betweenClosed + Integer.MAX_VALUE boundary termination check
+        // 7b. Overflowing 32-bit int volume (1023, -1024 -> 2048^3 == 0 in int) must match Vanilla 0-iteration return instantly
+        GeodeFeature overflowGeode = new GeodeFeature(
+                stock.blockSettings(), stock.layerSettings(), stock.crackSettings(),
+                stock.usePotentialPlacementsChance(), stock.useAlternateLayer0Chance(),
+                stock.placementsRequireLayer0Alternate(), stock.outerWallDistance(),
+                stock.distributionPoints(), stock.pointOffset(),
+                1023, -1024, stock.noiseMultiplier(), 64);
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dy = -radius; dy <= radius; ++dy) {
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    level.setBlock(origin.offset(dx, dy, dz), Blocks.STONE.defaultBlockState(), 2);
+                }
+            }
+        }
+        long t0 = System.nanoTime();
+        check(overflowGeode.place(level, level.getChunkSource().getGenerator(), new LegacyRandomSource(0x6E0DE263L), origin),
+                "overflowGeode.place() must return true like Vanilla");
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        check(elapsedMs < 2000L, "overflowGeode(1023, -1024) must finish instantly (Vanilla 0-iteration wrap), took " + elapsedMs + "ms");
+        int overflowPlaced = 0;
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dy = -radius; dy <= radius; ++dy) {
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    if (level.getBlockState(origin.offset(dx, dy, dz)) != Blocks.STONE.defaultBlockState()) {
+                        overflowPlaced++;
+                    }
+                }
+            }
+        }
+        check(overflowPlaced == 0, "overflowGeode(1023, -1024) must place 0 blocks (Vanilla int volume wrap), placed " + overflowPlaced);
+
+        // 7c. Exact BlockPos.betweenClosed + Integer.MAX_VALUE boundary termination check
         int[][] cases = {
             {10, 20, 30, -2, 2},
             {10, 20, 30, 2, -2},

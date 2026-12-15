@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/PlayerAdvancements.java b/src/main/java/net/minecraft/server/PlayerAdvancements.java
-index 427079671..ba3222cff 100644
+index 427079671..f965fce15 100644
 --- a/src/main/java/net/minecraft/server/PlayerAdvancements.java
 +++ b/src/main/java/net/minecraft/server/PlayerAdvancements.java
 @@ -16,6 +16,9 @@ import java.nio.charset.StandardCharsets;
@@ -54,7 +54,7 @@ index 427079671..ba3222cff 100644
              Advancement advancement = advancementholder.value();
  
              if (advancement.criteria().isEmpty()) {
-@@ -128,8 +127,14 @@ public class PlayerAdvancements {
+@@ -128,8 +127,65 @@ public class PlayerAdvancements {
              }
          }
  
@@ -63,15 +63,66 @@ index 427079671..ba3222cff 100644
 +        PlayerAdvancements.SharedDefaults defaults = getSharedDefaults(manager);
 +        this.checkForAutomaticTriggers(defaults);
 +        this.sharedDefaults = defaults;
++        // PillowMC start - rebuild only affected trigger maps from empty default-capacity HashMaps so loaded players match Vanilla bucket capacity & traversal order
 +        if (!this.progress.isEmpty()) {
-+            for (AdvancementHolder holder : this.progress.keySet()) {
-+                this.unregisterListeners(holder);
++            IdentityHashMap<CriterionTrigger<?>, HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> affected = new IdentityHashMap<>();
++            for (Map.Entry<AdvancementHolder, AdvancementProgress> entry : this.progress.entrySet()) {
++                AdvancementProgress prog = entry.getValue();
++                if (!prog.hasProgress() && !prog.isDone()) {
++                    continue;
++                }
++                Advancement adv = entry.getKey().value();
++                if (adv.criteria().isEmpty() || adv.requirements().isEmpty()) {
++                    continue;
++                }
++                Set<String> reqNames = adv.requirements().names();
++                for (Map.Entry<String, Criterion<?>> ce : adv.criteria().entrySet()) {
++                    if (reqNames.contains(ce.getKey())) {
++                        affected.putIfAbsent(ce.getValue().trigger(), new HashMap<>());
++                    }
++                }
++            }
++            if (!affected.isEmpty()) {
++                for (AdvancementHolder holder : defaults.snapshot) {
++                    AdvancementProgress prog = this.progress.get(holder);
++                    if (prog != null && prog.isDone()) {
++                        continue;
++                    }
++                    Advancement adv = holder.value();
++                    Map<String, Criterion<?>> criteria = adv.criteria();
++                    if (criteria.isEmpty() || adv.requirements().isEmpty()) {
++                        continue;
++                    }
++                    Set<String> reqNames = adv.requirements().names();
++                    for (Map.Entry<String, Criterion<?>> ce : criteria.entrySet()) {
++                        String name = ce.getKey();
++                        if (!reqNames.contains(name)) {
++                            continue;
++                        }
++                        HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> targetMap = affected.get(ce.getValue().trigger());
++                        if (targetMap == null) {
++                            continue;
++                        }
++                        if (prog != null) {
++                            CriterionProgress cp = prog.getCriterion(name);
++                            if (cp != null && cp.isDone()) {
++                                continue;
++                            }
++                        }
++                        targetMap.put(this.internedKey(holder, name), ce.getValue().triggerInstance());
++                    }
++                }
++                for (Map.Entry<CriterionTrigger<?>, HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> ae : affected.entrySet()) {
++                    HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> built = ae.getValue();
++                    this.activeTriggers.put(ae.getKey(), built.isEmpty() ? EMPTY_TRIGGER_MAP : built);
++                }
 +            }
 +        }
++        // PillowMC end
      }
  
      public void save() {
-@@ -246,10 +251,11 @@ public class PlayerAdvancements {
+@@ -246,10 +302,11 @@ public class PlayerAdvancements {
  
          if (!advancementprogress.isDone()) {
              for (Map.Entry<String, Criterion<?>> map_entry : holder.value().criteria().entrySet()) {
@@ -85,7 +136,7 @@ index 427079671..ba3222cff 100644
                  }
              }
  
-@@ -257,13 +263,17 @@ public class PlayerAdvancements {
+@@ -257,13 +314,17 @@ public class PlayerAdvancements {
      }
  
      private void unregisterListeners(AdvancementHolder holder) {
@@ -106,7 +157,7 @@ index 427079671..ba3222cff 100644
              }
          }
  
-@@ -283,7 +293,12 @@ public class PlayerAdvancements {
+@@ -283,7 +344,12 @@ public class PlayerAdvancements {
  
              for (AdvancementHolder advancementholder : this.progressChanged) {
                  if (this.visible.contains(advancementholder)) {
@@ -120,7 +171,7 @@ index 427079671..ba3222cff 100644
                  }
              }
  
-@@ -331,16 +346,17 @@ public class PlayerAdvancements {
+@@ -331,16 +397,17 @@ public class PlayerAdvancements {
  
      private void updateTreeVisibility(AdvancementNode root, Set<AdvancementNode> added, Set<Identifier> removed) {
          AdvancementVisibilityEvaluator.evaluateVisibility(root, (advancementnode1) -> {
@@ -142,7 +193,7 @@ index 427079671..ba3222cff 100644
                  }
              } else if (this.visible.remove(advancementholder)) {
                  removed.add(advancementholder.id());
-@@ -349,31 +365,173 @@ public class PlayerAdvancements {
+@@ -349,31 +416,182 @@ public class PlayerAdvancements {
          });
      }
  
@@ -160,7 +211,16 @@ index 427079671..ba3222cff 100644
 +        return new PlayerAdvancements.TriggerInstanceKey(holder, criterion);
 +    }
 +
-+    // PillowMC start - CoW default trigger maps preserving stock HashMap traversal order
++    // PillowMC start - CoW default trigger maps preserving stock default-capacity HashMap traversal order
++    private static HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copyAsDefaultCapacityHashMap(
++            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> shared) {
++        HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = new HashMap<>();
++        for (Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> entry : shared.entrySet()) {
++            copy.put(entry.getKey(), entry.getValue());
++        }
++        return copy;
++    }
++
 +    @SuppressWarnings("unchecked")
      private <T extends CriterionTriggerInstance> Map<PlayerAdvancements.TriggerInstanceKey, T> getOrCreateTriggerMapForType(CriterionTrigger<T> type) {
 -        return (Map) this.activeTriggers.computeIfAbsent(type, (criteriontrigger1) -> {
@@ -173,7 +233,7 @@ index 427079671..ba3222cff 100644
 +        HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy;
 +        if (local == null && this.sharedDefaults != null) {
 +            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> shared = this.sharedDefaults.defaultTriggers.get(type);
-+            copy = shared != null ? new HashMap<>(shared) : new HashMap<>();
++            copy = shared != null ? copyAsDefaultCapacityHashMap(shared) : new HashMap<>();
 +        } else {
 +            copy = new HashMap<>();
 +        }
@@ -230,7 +290,7 @@ index 427079671..ba3222cff 100644
 +                this.activeTriggers.put(type, EMPTY_TRIGGER_MAP);
 +                return;
 +            }
-+            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = new HashMap<>(shared);
++            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = copyAsDefaultCapacityHashMap(shared);
 +            copy.remove(criterion);
 +            this.activeTriggers.put(type, copy);
 +            return;
@@ -244,7 +304,7 @@ index 427079671..ba3222cff 100644
              }
          }
 +    }
- 
++
 +    private static PlayerAdvancements.SharedDefaults getSharedDefaults(ServerAdvancementManager manager) {
 +        AdvancementTree tree = manager.tree();
 +        Collection<AdvancementHolder> all = manager.getAllAdvancements();
@@ -256,7 +316,7 @@ index 427079671..ba3222cff 100644
 +        manager.pillowSharedDefaults = built;
 +        return built;
 +    }
-+
+ 
 +    private static final class SharedDefaults {
 +
 +        final AdvancementTree tree;

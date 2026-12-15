@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
-index 7095540..7bad5d9 100644
+index 7095540..143129d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
 @@ -1,7 +1,6 @@
@@ -110,7 +110,7 @@ index 7095540..7bad5d9 100644
          }
  
          List<BlockPos> list2 = Lists.newArrayList();
-@@ -109,55 +121,94 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+@@ -109,55 +121,50 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
              return !blockstate1.is(holderset);
          };
  
@@ -130,7 +130,11 @@ index 7095540..7bad5d9 100644
 -
 -                    for (BlockPos blockpos3 : list1) {
 -                        d8 += Mth.invSqrt(blockpos2.distSqr(blockpos3) + (double) this.crackSettings.crackPointOffset) + d6;
-+        // PillowMC start - normalize endpoints like BlockPos.betweenClosed and avoid int overflow at Integer.MAX_VALUE
+-                    }
+-
+-                    if (flag && d8 >= d5) {
+-                        this.safeSetBlock(level, blockpos2, Blocks.AIR.defaultBlockState(), predicate);
++        // PillowMC start - normalize endpoints like BlockPos.betweenClosed and delegate overflowing spans/volumes to stock iterator
 +        final int xA = ox + this.minGenOffset;
 +        final int xB = ox + this.maxGenOffset;
 +        final int yA = oy + this.minGenOffset;
@@ -143,25 +147,11 @@ index 7095540..7bad5d9 100644
 +        final int maxY = Math.max(yA, yB);
 +        final int minZ = Math.min(zA, zB);
 +        final int maxZ = Math.max(zA, zB);
++        final long spanX = (long) maxX - (long) minX + 1L;
++        final long spanY = (long) maxY - (long) minY + 1L;
++        final long spanZ = (long) maxZ - (long) minZ + 1L;
 +        final double crackOff = (double) this.crackSettings.crackPointOffset;
-+
-+        // Preserve exact BlockPos.betweenClosed iteration order: Z outer, Y middle, X inner
-+        for (int z = minZ; ; ++z) {
-+            for (int y = minY; ; ++y) {
-+                for (int x = minX; ; ++x) {
-+                    double d6 = (double) noise.get((double) x, (double) y, (double) z) * this.noiseMultiplier;
-+                    double d7 = 0.0D;
-+
-+                    for (int p = 0; p < i; ++p) {
-+                        double dx = (double) (x - ptX[p]);
-+                        double dy = (double) (y - ptY[p]);
-+                        double dz = (double) (z - ptZ[p]);
-+                        d7 += Mth.invSqrt(dx * dx + dy * dy + dz * dz + (double) ptOff[p]) + d6;
-                     }
  
--                    if (flag && d8 >= d5) {
--                        this.safeSetBlock(level, blockpos2, Blocks.AIR.defaultBlockState(), predicate);
--
 -                        for (Direction direction : GeodeFeature.DIRECTIONS) {
 -                            BlockPos blockpos4 = blockpos2.relative(direction);
 -                            FluidState fluidstate = level.getFluidState(blockpos4);
@@ -175,77 +165,46 @@ index 7095540..7bad5d9 100644
 -
 -                        if (flag1) {
 -                            this.safeSetBlock(level, blockpos2, ((BlockStateProvider) this.blockSettings.alternateInnerLayerProvider().value()).getState(level, random, blockpos2), predicate);
-+                    if (d7 >= d4) {
-+                        pos.set(x, y, z);
-+                        if (d7 >= d1) {
-+                            this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.fillingProvider().value()).getState(level, random, pos), predicate);
-                         } else {
+-                        } else {
 -                            this.safeSetBlock(level, blockpos2, ((BlockStateProvider) this.blockSettings.innerLayerProvider().value()).getState(level, random, blockpos2), predicate);
 -                        }
-+                            double d8 = 0.0D;
-+
-+                            if (flag) {
-+                                for (int c = 0; c < 3; ++c) {
-+                                    double dx = (double) (x - crackX[c]);
-+                                    double dy = (double) (y - crackY[c]);
-+                                    double dz = (double) (z - crackZ[c]);
-+                                    d8 += Mth.invSqrt(dx * dx + dy * dy + dz * dz + crackOff) + d6;
-+                                }
-+                            }
- 
+-
 -                        if ((!this.placementsRequireLayer0Alternate || flag1) && (double) random.nextFloat() < this.usePotentialPlacementsChance) {
 -                            list2.add(blockpos2.immutable());
-+                            if (flag && d8 >= d5) {
-+                                this.safeSetBlock(level, pos, Blocks.AIR.defaultBlockState(), predicate);
-+
-+                                for (Direction direction : GeodeFeature.DIRECTIONS) {
-+                                    relPos.setWithOffset(pos, direction);
-+                                    FluidState fluidstate = level.getFluidState(relPos);
-+
-+                                    if (!fluidstate.isEmpty()) {
-+                                        level.scheduleTick(relPos.immutable(), fluidstate.getType(), 0);
-+                                    }
-+                                }
-+                            } else if (d7 >= d2) {
-+                                boolean flag1 = (double) random.nextFloat() < this.useAlternateLayer0Chance;
-+
-+                                if (flag1) {
-+                                    this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.alternateInnerLayerProvider().value()).getState(level, random, pos), predicate);
-+                                } else {
-+                                    this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.innerLayerProvider().value()).getState(level, random, pos), predicate);
-+                                }
-+
-+                                if ((!this.placementsRequireLayer0Alternate || flag1) && (double) random.nextFloat() < this.usePotentialPlacementsChance) {
-+                                    list2.add(pos.immutable());
-+                                }
-+                            } else if (d7 >= d3) {
-+                                this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.middleLayerProvider().value()).getState(level, random, pos), predicate);
-+                            } else if (d7 >= d4) {
-+                                this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.outerLayerProvider().value()).getState(level, random, pos), predicate);
-+                            }
++        if (spanX > 0L && spanY > 0L && spanZ > 0L
++                && spanX <= 1024L && spanY <= 1024L && spanZ <= 1024L
++                && (spanX * spanY * spanZ) <= Integer.MAX_VALUE) {
++            // Preserve exact BlockPos.betweenClosed iteration order: Z outer, Y middle, X inner
++            for (int z = minZ; ; ++z) {
++                for (int y = minY; ; ++y) {
++                    for (int x = minX; ; ++x) {
++                        this.pillowVisitGeodeVoxel(level, random, noise, x, y, z, i, ptX, ptY, ptZ, ptOff, flag, crackX, crackY, crackZ, crackOff, d1, d2, d3, d4, d5, pos, relPos, list2, predicate);
++                        if (x == maxX) {
++                            break;
                          }
 -                    } else if (d7 >= d3) {
 -                        this.safeSetBlock(level, blockpos2, ((BlockStateProvider) this.blockSettings.middleLayerProvider().value()).getState(level, random, blockpos2), predicate);
 -                    } else if (d7 >= d4) {
 -                        this.safeSetBlock(level, blockpos2, ((BlockStateProvider) this.blockSettings.outerLayerProvider().value()).getState(level, random, blockpos2), predicate);
                      }
-+                    if (x == maxX) {
++                    if (y == maxY) {
 +                        break;
 +                    }
 +                }
-+                if (y == maxY) {
++                if (z == maxZ) {
 +                    break;
                  }
              }
-+            if (z == maxZ) {
-+                break;
++        } else {
++            for (BlockPos blockpos3 : BlockPos.betweenClosed(origin.offset(this.minGenOffset, this.minGenOffset, this.minGenOffset), origin.offset(this.maxGenOffset, this.maxGenOffset, this.maxGenOffset))) {
++                this.pillowVisitGeodeVoxel(level, random, noise, blockpos3.getX(), blockpos3.getY(), blockpos3.getZ(), i, ptX, ptY, ptZ, ptOff, flag, crackX, crackY, crackZ, crackOff, d1, d2, d3, d4, d5, pos, relPos, list2, predicate);
 +            }
          }
 +        // PillowMC end
  
          List<BlockState> list3 = this.blockSettings.innerPlacements();
  
-@@ -169,15 +220,15 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+@@ -169,15 +176,15 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
                      blockstate1 = (BlockState) blockstate1.setValue(BlockStateProperties.FACING, direction1);
                  }
  
@@ -264,3 +223,76 @@ index 7095540..7bad5d9 100644
                      break;
                  }
              }
+@@ -185,4 +192,72 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+ 
+         return true;
+     }
++
++    // PillowMC start - shared geode voxel evaluator for fast-box and overflowing BlockPos.betweenClosed fallback
++    private void pillowVisitGeodeVoxel(
++            WorldGenLevel level, RandomSource random, Noise noise,
++            int x, int y, int z, int distCount,
++            int[] ptX, int[] ptY, int[] ptZ, int[] ptOff,
++            boolean hasCrack, int[] crackX, int[] crackY, int[] crackZ, double crackOff,
++            double d1, double d2, double d3, double d4, double d5,
++            BlockPos.MutableBlockPos pos, BlockPos.MutableBlockPos relPos,
++            List<BlockPos> potentialPlacements, Predicate<BlockState> predicate) {
++        double d6 = (double) noise.get((double) x, (double) y, (double) z) * this.noiseMultiplier;
++        double d7 = 0.0D;
++
++        for (int p = 0; p < distCount; ++p) {
++            double dx = (double) (x - ptX[p]);
++            double dy = (double) (y - ptY[p]);
++            double dz = (double) (z - ptZ[p]);
++            d7 += Mth.invSqrt(dx * dx + dy * dy + dz * dz + (double) ptOff[p]) + d6;
++        }
++
++        if (d7 >= d4) {
++            pos.set(x, y, z);
++            if (d7 >= d1) {
++                this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.fillingProvider().value()).getState(level, random, pos), predicate);
++            } else {
++                double d8 = 0.0D;
++
++                if (hasCrack) {
++                    for (int c = 0; c < 3; ++c) {
++                        double dx = (double) (x - crackX[c]);
++                        double dy = (double) (y - crackY[c]);
++                        double dz = (double) (z - crackZ[c]);
++                        d8 += Mth.invSqrt(dx * dx + dy * dy + dz * dz + crackOff) + d6;
++                    }
++                }
++
++                if (hasCrack && d8 >= d5) {
++                    this.safeSetBlock(level, pos, Blocks.AIR.defaultBlockState(), predicate);
++
++                    for (Direction direction : GeodeFeature.DIRECTIONS) {
++                        relPos.setWithOffset(pos, direction);
++                        FluidState fluidstate = level.getFluidState(relPos);
++
++                        if (!fluidstate.isEmpty()) {
++                            level.scheduleTick(relPos.immutable(), fluidstate.getType(), 0);
++                        }
++                    }
++                } else if (d7 >= d2) {
++                    boolean flag1 = (double) random.nextFloat() < this.useAlternateLayer0Chance;
++
++                    if (flag1) {
++                        this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.alternateInnerLayerProvider().value()).getState(level, random, pos), predicate);
++                    } else {
++                        this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.innerLayerProvider().value()).getState(level, random, pos), predicate);
++                    }
++
++                    if ((!this.placementsRequireLayer0Alternate || flag1) && (double) random.nextFloat() < this.usePotentialPlacementsChance) {
++                        potentialPlacements.add(pos.immutable());
++                    }
++                } else if (d7 >= d3) {
++                    this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.middleLayerProvider().value()).getState(level, random, pos), predicate);
++                } else if (d7 >= d4) {
++                    this.safeSetBlock(level, pos, ((BlockStateProvider) this.blockSettings.outerLayerProvider().value()).getState(level, random, pos), predicate);
++                }
++            }
++        }
++    }
++    // PillowMC end
+ }
