@@ -27,6 +27,7 @@ function Build-X64($target, $outSubdir, $outName, $extraLink) {
     if ($LASTEXITCODE -ne 0) { throw "Compile sse2 failed for $target" }
     & $Zig cc -target $target -shared -s $oDisp $oAvx2 $oSse2 @extraLink -o $dest
     if ($LASTEXITCODE -ne 0) { throw "Link failed for $target" }
+    Remove-Item "$destDir\*.lib", "$destDir\*.pdb" -Force -ErrorAction SilentlyContinue
     $sz = (Get-Item $dest).Length
     Write-Output "Built $outSubdir/$outName ($sz bytes)"
 }

@@ -161,6 +161,7 @@ public final class VerifyTerrainKernels {
             samples += verifyVolumes(noise);
         }
         samples += verifyMaskedSmearedVolumes();
+        verifyNativeSafetyAndNonFinite();
         verifyFusedDensityAndSplines();
         System.out.println("Verified 100000 aquifer rankings and " + samples + " exact noise samples (nativeSimd="
                 + net.minecraft.util.PillowNativeSimd.isAvailable() + ":" + net.minecraft.util.PillowNativeSimd.backendName() + ")");
@@ -202,6 +203,99 @@ public final class VerifyTerrainKernels {
         return samples;
     }
 
+    private static void verifyNativeSafetyAndNonFinite() {
+        // 1. Non-finite, huge, and wrap-boundary coordinates in PerlinNoise.addShiftedAtY0 (hits native path at count=128)
+        var noise = new PerlinNoise(RandomSource.create(98765L));
+        int count = 128;
+        double[] xs = new double[count];
+        double[] zs = new double[count];
+        double[] specials = {
+                Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                0.0, -0.0, 1.0, -1.0, 1e15, -1e15, 1e20, -1e20,
+                Double.MAX_VALUE, -Double.MAX_VALUE, Double.MIN_VALUE, -Double.MIN_VALUE,
+                (double) (1 << 24) - 0.125, -((double) (1 << 24) - 0.125),
+                (double) (1 << 24), -(double) (1 << 24),
+                (double) (1 << 24) + 0.375, -((double) (1 << 24) + 0.375),
+                (double) Integer.MAX_VALUE + 10.5, (double) Integer.MIN_VALUE - 10.5
+        };
+        var rng = new Random(0xBADF00DL);
+        for (int i = 0; i < count; i++) {
+            xs[i] = i < specials.length ? specials[i] : rng.nextDouble(-1e8, 1e8);
+            zs[i] = i < specials.length ? specials[(i * 7 + 3) % specials.length] : rng.nextDouble(-1e8, 1e8);
+        }
+        float[] actual = new float[count];
+        Arrays.fill(actual, 0.125F);
+        noise.addShiftedAtY0(xs, zs, actual, count, 1.0, -0.5F);
+        for (int i = 0; i < count; i++) {
+            float expected = 0.125F + -0.5F * noise.getAtY0(xs[i], zs[i]);
+            if (Float.floatToRawIntBits(actual[i]) != Float.floatToRawIntBits(expected)) {
+                throw new AssertionError("addShiftedAtY0 non-finite/edge mismatch at " + i
+                        + " x=" + xs[i] + " z=" + zs[i] + " expected=" + expected + " actual=" + actual[i]);
+            }
+        }
+
+        // 2. PerlinNoise.addShiftedAtY0 count bounds validation
+        noise.addShiftedAtY0(xs, zs, actual, 0, 1.0, 1.0F);
+        noise.addShiftedAtY0(xs, zs, actual, -1, 1.0, 1.0F);
+        boolean threw = false;
+        try {
+            noise.addShiftedAtY0(xs, zs, actual, count + 1, 1.0, 1.0F);
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        if (!threw) {
+            throw new AssertionError("Expected IllegalArgumentException for count > xs.length");
+        }
+
+        // 3. PillowNativeSimd FFM entry-point bounds checks (must reject invalid inputs before crossing FFM)
+        if (net.minecraft.util.PillowNativeSimd.isAvailable()) {
+            int[] p512 = new int[512];
+            float[] g512 = new float[512];
+            int[] ok1 = new int[1];
+            float[] okf1 = new float[1];
+            // Short perm512
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
+                    new float[1], new int[511], g512, g512, g512, ok1, ok1, okf1, okf1,
+                    ok1, okf1, okf1, okf1, okf1, ok1, ok1, 1, 1, 1, 1, 1.0F, false), "short perm512");
+            // Overflowing / > MAX_CRITICAL_VOLUME dimensions
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
+                    new float[1], p512, g512, g512, g512, ok1, ok1, okf1, okf1,
+                    ok1, okf1, okf1, okf1, okf1, ok1, ok1, 1000, 1000, 1000, 1, 1.0F, false), "huge volume");
+            // Short output buffer
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
+                    new float[7], p512, g512, g512, g512, new int[2], new int[2], new float[2], new float[2],
+                    new int[2], new float[2], new float[2], new float[2], new float[2], new int[2], new int[]{2},
+                    2, 2, 2, 1, 1.0F, false), "short out volume");
+            // Unsorted / invalid runEnd
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
+                    new float[8], p512, g512, g512, g512, new int[2], new int[2], new float[2], new float[2],
+                    new int[2], new float[2], new float[2], new float[2], new float[2], new int[2], new int[]{3},
+                    2, 2, 2, 1, 1.0F, false), "runEnd > sizeY");
+            // Masked invalid active count / index
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
+                    new float[8], p512, g512, g512, g512, new int[2], new int[2], new float[2], new float[2],
+                    new int[2], new float[2], new float[2], new int[2], new float[2], new float[2],
+                    new int[]{3, 0, 0, 0}, new int[8], 2, 2, 2, 1.0F, false), "activeCount > sizeY");
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
+                    new float[8], p512, g512, g512, g512, new int[2], new int[2], new float[2], new float[2],
+                    new int[2], new float[2], new float[2], new int[2], new float[2], new float[2],
+                    new int[]{1, 0, 0, 0}, new int[]{2, 0, 0, 0, 0, 0, 0, 0}, 2, 2, 2, 1.0F, false), "activeY >= sizeY");
+            // Shifted count > MAX_CRITICAL_SHIFTED
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinShiftedY0(
+                    xs, zs, actual, net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_SHIFTED + 1,
+                    1.0, 1.0F, 0.0, 0.0, 0.5F, new int[257], new int[257], new float[2048]), "shifted > max");
+        }
+    }
+
+    private static void expectIae(Runnable r, String label) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError("Expected IllegalArgumentException for " + label);
+    }
+
     private static void verifyFusedDensityAndSplines() {
         var ctx = SamplerContext.builder().build();
         var vol = new DensityVolume(5, 33, 5, -17, -32, 43, 4, 4, 4);
@@ -223,45 +317,111 @@ public final class VerifyTerrainKernels {
             @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
         };
 
-        // 1. Verify fused Squeeze(ConstMul(x, mul))
-        var mulFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+        // 1. Verify fused Squeeze(ConstMul(x, mul)) and ConstAdd(ConstMul(x, mul), add) for positive & negative mul + NaN + metadata
+        for (float mul : new float[]{0.64F, -0.64F}) {
+            var mulFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                    net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.MUL,
+                    noiseFn,
+                    new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(mul));
+            var squeezeMulFn = new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
+                    net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, mulFn);
+            var sqSampler = squeezeMulFn.compileSampler(null);
+            if (sqSampler.isYInvariant(ctx)) {
+                throw new AssertionError("SqueezeMul over 3D noise must not be Y-invariant");
+            }
+            if (sqSampler.highestOutsideNegRangeY(ctx, vol, vol.minBlockY(), -0.5F) != vol.maxBlockY()) {
+                throw new AssertionError("Unexpected highestOutsideNegRangeY on SqueezeMul");
+            }
+            var sqBuf = DensityBuffer.createUnpooled(vol.size());
+            sqSampler.sampleVolume(ctx, sqBuf, vol);
+            for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
+                int bx = vol.blockX(x), by = vol.blockY(y), bz = vol.blockZ(z);
+                float base = noise.get(bx * 0.05, by * 0.05, bz * 0.05) * mul;
+                float clamped = Math.clamp(base, -1.0F, 1.0F);
+                float expected = clamped / 2.0F - clamped * clamped * clamped / 24.0F;
+                if (Float.floatToRawIntBits(sqBuf.get(vol.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)
+                        || Float.floatToRawIntBits(sqSampler.sampleValue(ctx, bx, by, bz)) != Float.floatToRawIntBits(expected)) {
+                    throw new AssertionError("Fused SqueezeMul mismatch for mul=" + mul + " at " + bx + "," + by + "," + bz);
+                }
+            }
+
+            var affineFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                    net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.ADD,
+                    mulFn,
+                    new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(-0.125F));
+            var affSampler = affineFn.compileSampler(null);
+            if (affSampler.isYInvariant(ctx)) {
+                throw new AssertionError("ConstAffine over 3D noise must not be Y-invariant");
+            }
+            if (affSampler.highestOutsideNegRangeY(ctx, vol, vol.minBlockY(), -0.5F) != vol.maxBlockY()) {
+                throw new AssertionError("Unexpected highestOutsideNegRangeY on ConstAffine");
+            }
+            var affBuf = DensityBuffer.createUnpooled(vol.size());
+            affSampler.sampleVolume(ctx, affBuf, vol);
+            for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
+                int bx = vol.blockX(x), by = vol.blockY(y), bz = vol.blockZ(z);
+                float expected = noise.get(bx * 0.05, by * 0.05, bz * 0.05) * mul + (-0.125F);
+                if (Float.floatToRawIntBits(affBuf.get(vol.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)
+                        || Float.floatToRawIntBits(affSampler.sampleValue(ctx, bx, by, bz)) != Float.floatToRawIntBits(expected)) {
+                    throw new AssertionError("Fused ConstAffine mismatch for mul=" + mul + " at " + bx + "," + by + "," + bz);
+                }
+            }
+        }
+
+        // NaN input + Y-invariant propagation check for SqueezeMul & ConstAffine
+        net.minecraft.world.level.levelgen.densityfunction.DensityFunction yInvNanFn = new net.minecraft.world.level.levelgen.densityfunction.DensityFunction() {
+            @Override
+            public DensitySampler compileSampler(CompileContext c) {
+                return new DensitySampler() {
+                    @Override public float sampleValue(SamplerContext s, int x, int y, int z) { return (x & 1) == 0 ? Float.NaN : 0.25F; }
+                    @Override public void sampleVolume(SamplerContext s, DensityBuffer o, DensityVolume v) {
+                        for (int x = 0; x < v.sizeX(); x++) for (int z = 0; z < v.sizeZ(); z++) for (int y = 0; y < v.sizeY(); y++)
+                            o.set(v.indexUnchecked(x, y, z), sampleValue(s, v.blockX(x), v.blockY(y), v.blockZ(z)));
+                    }
+                    @Override public boolean isYInvariant() { return true; }
+                    @Override public int highestOutsideNegRangeY(SamplerContext s, DensityVolume v, int minY, float minB) { return v.minBlockY() + 8; }
+                };
+            }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(1.0F); }
+            @Override public int domainAxes() { return AXIS_X; }
+            @Override public net.minecraft.world.level.levelgen.densityfunction.DensityFunction rewriteChildren(net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule rule) { return this; }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+        var posNanMul = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
                 net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.MUL,
-                noiseFn,
-                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.64F));
-        var squeezeMulFn = new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
-                net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, mulFn);
-        var sqSampler = squeezeMulFn.compileSampler(null);
-        var sqBuf = DensityBuffer.createUnpooled(vol.size());
-        sqSampler.sampleVolume(ctx, sqBuf, vol);
-        for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
-            int bx = vol.blockX(x), by = vol.blockY(y), bz = vol.blockZ(z);
-            float base = noise.get(bx * 0.05, by * 0.05, bz * 0.05) * 0.64F;
-            float clamped = Math.clamp(base, -1.0F, 1.0F);
-            float expected = clamped / 2.0F - clamped * clamped * clamped / 24.0F;
-            if (Float.floatToRawIntBits(sqBuf.get(vol.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)
-                    || Float.floatToRawIntBits(sqSampler.sampleValue(ctx, bx, by, bz)) != Float.floatToRawIntBits(expected)) {
-                throw new AssertionError("Fused SqueezeMul mismatch at " + bx + "," + by + "," + bz);
-            }
-        }
-
-        // 2. Verify fused ConstAdd(ConstMul(x, mul), add)
-        var affineFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                yInvNanFn,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.5F));
+        var posNanSq = new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, posNanMul).compileSampler(null);
+        var nanMul = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.MUL,
+                yInvNanFn,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(-0.5F));
+        var nanSq = new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, nanMul).compileSampler(null);
+        var nanAff = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
                 net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.ADD,
-                mulFn,
-                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(-0.125F));
-        var affSampler = affineFn.compileSampler(null);
-        var affBuf = DensityBuffer.createUnpooled(vol.size());
-        affSampler.sampleVolume(ctx, affBuf, vol);
-        for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
-            int bx = vol.blockX(x), by = vol.blockY(y), bz = vol.blockZ(z);
-            float expected = noise.get(bx * 0.05, by * 0.05, bz * 0.05) * 0.64F + (-0.125F);
-            if (Float.floatToRawIntBits(affBuf.get(vol.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)
-                    || Float.floatToRawIntBits(affSampler.sampleValue(ctx, bx, by, bz)) != Float.floatToRawIntBits(expected)) {
-                throw new AssertionError("Fused ConstAffine mismatch at " + bx + "," + by + "," + bz);
-            }
+                nanMul,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.1F)).compileSampler(null);
+        if (!nanSq.isYInvariant(ctx) || !nanAff.isYInvariant(ctx)) {
+            throw new AssertionError("Y-invariance lost on SqueezeMul/ConstAffine");
+        }
+        if (posNanSq.highestOutsideNegRangeY(ctx, vol, vol.minBlockY(), Float.NEGATIVE_INFINITY) != vol.minBlockY() + 8) {
+            throw new AssertionError("Positive SqueezeMul must delegate highestOutsideNegRangeY(-Inf)");
+        }
+        if (nanSq.highestOutsideNegRangeY(ctx, vol, vol.minBlockY(), Float.NEGATIVE_INFINITY) != vol.maxBlockY()) {
+            throw new AssertionError("Negative SqueezeMul must conservatively return maxBlockY");
+        }
+        float expNanSq = Math.clamp(Float.NaN, -1.0F, 1.0F);
+        expNanSq = expNanSq / 2.0F - expNanSq * expNanSq * expNanSq / 24.0F;
+        if (Float.floatToRawIntBits(nanSq.sampleValue(ctx, 0, 0, 0)) != Float.floatToRawIntBits(expNanSq)) {
+            throw new AssertionError("NaN SqueezeMul mismatch: got=" + nanSq.sampleValue(ctx, 0, 0, 0) + " exp=" + expNanSq);
+        }
+        if (!Float.isNaN(nanAff.sampleValue(ctx, 0, 0, 0))) {
+            throw new AssertionError("NaN ConstAffine expected NaN");
         }
 
-        // 3. Verify compiled CubicSpline.asSampler (both constant leaves and nested non-constant leaves) matches CubicSpline.sample bit-for-bit
+        // 2. Verify compiled CubicSpline.asSampler (constant leaves, nested leaves, >8-point binary search, NaN, -0.0, exact knots, lazy range)
         net.minecraft.util.BoundedFloatFunction<float[]> coord0 = new net.minecraft.util.BoundedFloatFunction<>() {
             @Override public float apply(float[] in) { return in[0]; }
             @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(2.0F); }
@@ -281,13 +441,105 @@ public final class VerifyTerrainKernels {
                 .addPoint(0.75F, 2.25F, -0.4F)
                 .build();
         var compiledSpline = net.minecraft.util.CubicSpline.asSampler(outerSpline);
+        if (!compiledSpline.range().equals(outerSpline.range())) {
+            throw new AssertionError("CubicSpline range mismatch");
+        }
+        // 12-point spline (>8 knots) to exercise binary search path and exact knot boundaries
+        var bigBuilder = net.minecraft.util.CubicSpline.builder(coord0);
+        float[] bigKnots = {-2.0F, -1.5F, -1.0F, -0.5F, -0.1F, 0.0F, 0.1F, 0.4F, 0.75F, 1.1F, 1.6F, 2.2F};
+        for (int k = 0; k < bigKnots.length; k++) {
+            float val = (k % 3 == 0) ? (0.3F * k - 1.2F) : (-0.2F * k + 0.7F);
+            float deriv = (k == 0 || k == bigKnots.length - 1) ? 0.0F : ((k & 1) == 0 ? 0.35F : -0.45F);
+            if (k == 5) {
+                bigBuilder.addPoint(bigKnots[k], innerSpline);
+            } else {
+                bigBuilder.addPoint(bigKnots[k], val, deriv);
+            }
+        }
+        var bigSpline = bigBuilder.build();
+        var compiledBig = net.minecraft.util.CubicSpline.asSampler(bigSpline);
+        float[] edgeCoords = {
+                Float.NaN, -0.0F, +0.0F, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY,
+                -3.0F, -2.0F, -1.5F, -1.0F, -0.8F, -0.5F, -0.1F, 0.1F, 0.4F, 0.75F, 1.0F, 1.1F, 1.6F, 2.2F, 3.5F
+        };
+        for (float a : edgeCoords) {
+            for (float b : edgeCoords) {
+                float[] pt = {a, b};
+                float expOuter = net.minecraft.util.CubicSpline.sample(outerSpline, pt);
+                float actOuter = compiledSpline.apply(pt);
+                if (Float.floatToRawIntBits(actOuter) != Float.floatToRawIntBits(expOuter)) {
+                    throw new AssertionError("Outer CubicSpline edge mismatch at " + Arrays.toString(pt)
+                            + " exp=" + expOuter + " act=" + actOuter);
+                }
+                float expBig = net.minecraft.util.CubicSpline.sample(bigSpline, pt);
+                float actBig = compiledBig.apply(pt);
+                if (Float.floatToRawIntBits(actBig) != Float.floatToRawIntBits(expBig)) {
+                    throw new AssertionError("12-point CubicSpline edge mismatch at " + Arrays.toString(pt)
+                            + " exp=" + expBig + " act=" + actBig);
+                }
+            }
+        }
         var rng = new Random(12345L);
         for (int i = 0; i < 4096; i++) {
-            float[] pt = {rng.nextFloat(-1.5F, 1.5F), rng.nextFloat(-1.5F, 1.5F)};
+            float[] pt = {rng.nextFloat(-2.5F, 2.5F), rng.nextFloat(-1.5F, 1.5F)};
             float expected = net.minecraft.util.CubicSpline.sample(outerSpline, pt);
             float actual = compiledSpline.apply(pt);
             if (Float.floatToRawIntBits(actual) != Float.floatToRawIntBits(expected)) {
                 throw new AssertionError("CubicSpline compiled mismatch at " + Arrays.toString(pt));
+            }
+            float expBig = net.minecraft.util.CubicSpline.sample(bigSpline, pt);
+            float actBig = compiledBig.apply(pt);
+            if (Float.floatToRawIntBits(actBig) != Float.floatToRawIntBits(expBig)) {
+                throw new AssertionError("12-point CubicSpline random mismatch at " + Arrays.toString(pt));
+            }
+        }
+        // Lazy range() check: compiling must NOT eagerly invoke coordinate.range()
+        final int[] rangeCalls = {0};
+        net.minecraft.util.BoundedFloatFunction<float[]> lazyCoord = new net.minecraft.util.BoundedFloatFunction<>() {
+            @Override public float apply(float[] in) { return in[0]; }
+            @Override public net.minecraft.util.Interval range() {
+                rangeCalls[0]++;
+                return net.minecraft.util.Interval.ofSymmetric(1.0F);
+            }
+        };
+        var lazySpline = net.minecraft.util.CubicSpline.builder(lazyCoord)
+                .addPoint(-1.0F, 0.0F, 0.0F)
+                .addPoint(1.0F, 1.0F, 0.0F)
+                .build();
+        var lazyCompiled = net.minecraft.util.CubicSpline.asSampler(lazySpline);
+        if (rangeCalls[0] != 0) {
+            throw new AssertionError("CubicSpline.asSampler eagerly evaluated range()");
+        }
+        lazyCompiled.apply(new float[]{0.25F});
+        if (rangeCalls[0] != 0) {
+            throw new AssertionError("CubicSpline.CompiledMultipoint.apply unexpectedly evaluated range()");
+        }
+        lazyCompiled.range();
+        if (rangeCalls[0] == 0) {
+            throw new AssertionError("CubicSpline.CompiledMultipoint.range() did not compute range");
+        }
+
+        // 3. Nested reentrant SplineFunction test (exercises pooled PointSplineInput reentrancy fallback)
+        var innerSplineFn = new net.minecraft.world.level.levelgen.densityfunction.op.SplineFunction(
+                net.minecraft.util.CubicSpline.builder(new net.minecraft.world.level.levelgen.densityfunction.op.SplineFunction.Coordinate(noiseFn))
+                        .addPoint(-1.0F, -0.5F, 0.2F)
+                        .addPoint(0.0F, 0.25F, -0.1F)
+                        .addPoint(1.0F, 0.9F, 0.3F)
+                        .build());
+        var outerSplineFn = new net.minecraft.world.level.levelgen.densityfunction.op.SplineFunction(
+                net.minecraft.util.CubicSpline.builder(new net.minecraft.world.level.levelgen.densityfunction.op.SplineFunction.Coordinate(innerSplineFn))
+                        .addPoint(-1.0F, 0.1F, 0.0F)
+                        .addPoint(0.25F, 1.2F, 0.5F)
+                        .addPoint(1.0F, -0.3F, -0.2F)
+                        .build());
+        var reentrantSampler = outerSplineFn.compileSampler(null);
+        var reBuf = DensityBuffer.createUnpooled(vol.size());
+        reentrantSampler.sampleVolume(ctx, reBuf, vol);
+        for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
+            float sv = reentrantSampler.sampleValue(ctx, vol.blockX(x), vol.blockY(y), vol.blockZ(z));
+            float bv = reBuf.get(vol.indexUnchecked(x, y, z));
+            if (Float.floatToRawIntBits(sv) != Float.floatToRawIntBits(bv)) {
+                throw new AssertionError("Nested reentrant SplineFunction sampleValue/sampleVolume mismatch at " + x + "," + y + "," + z);
             }
         }
     }

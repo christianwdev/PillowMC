@@ -213,7 +213,6 @@ public final class FastDeflater {
     private final boolean useHash3;
 
     // Matchfinder state (reused across calls via epoch advancement)
-    private static final int[] DUMMY_H3 = new int[1];
     private final int[] head4;
     private final int[] head3;
     private final short[] prev;
@@ -382,8 +381,9 @@ public final class FastDeflater {
             return -1;
         }
 
-        // PillowMC: zero-config native AVX2/NEON/SSE2 zlib encoder (zero malloc, shares per-instance scratch & epoch)
-        if (PillowNativeSimd.isAvailable() && this.level >= 1 && this.level <= 6 && inLen >= 128 && outLen >= 16) {
+        // PillowMC: zero-config native AVX2/NEON/SSE2 zlib encoder (zero malloc, strictly bounded critical region <= 128 KiB)
+        if (PillowNativeSimd.isAvailable() && this.level >= 1 && this.level <= 6
+                && inLen >= 128 && inLen <= PillowNativeSimd.MAX_CRITICAL_DEFLATE && outLen >= 16) {
             int neededTokens = Math.min(inLen, BLOCK_SIZE) + 2;
             if (this.tokens.length < neededTokens) {
                 this.tokens = new int[Math.min(MAX_TOKENS, Math.max(this.tokens.length << 1, neededTokens))];
@@ -391,7 +391,7 @@ public final class FastDeflater {
             this.nativeEpochBox[0] = this.baseEpoch;
             int written = PillowNativeSimd.deflateZlib(
                     in, inOff, inLen, out, outOff, outLen, this.level,
-                    this.head4, this.head3 != null ? this.head3 : DUMMY_H3,
+                    this.head4, this.head3,
                     this.tokens, this.nativeEpochBox);
             this.baseEpoch = this.nativeEpochBox[0];
             if (written >= 0) {

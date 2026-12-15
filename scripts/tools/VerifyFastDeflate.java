@@ -662,19 +662,62 @@ public final class VerifyFastDeflate {
             verifyZlibRoundTrip(mixed, big, 0, big.length, null, null, null, null);
         }
 
-        // 3. Tight outMax fallback check on PillowNativeSimd.deflateZlib directly
+        // 3. Direct PillowNativeSimd.deflateZlib round-trip, overflow (>16B outMax), bounds rejection, and >MAX_CRITICAL_DEFLATE Java fallback
         if (PillowNativeSimd.isAvailable()) {
-            byte[] rnd = new byte[4096];
-            rng.nextBytes(rnd);
-            byte[] tinyOut = new byte[12];
             int[] b4 = new int[1 << 15];
             int[] h3 = new int[1 << 14];
             int[] tok = new int[65537];
-            int[] ep = {0};
-            int res = PillowNativeSimd.deflateZlib(rnd, 0, rnd.length, tinyOut, 0, tinyOut.length, 4, b4, h3, tok, ep);
-            if (res != -1) {
-                throw new AssertionError("Expected -1 on insufficient outMax, got " + res);
+            int[] ep = {32769};
+            // Direct positive round-trip across levels 1..6 (null h3 for levels 1..2, non-null for 3..6)
+            for (int lvl = 1; lvl <= 6; lvl++) {
+                byte[] out = new byte[FastDeflater.maxCompressedSize(big.length)];
+                int[] useH3 = lvl >= 3 ? h3 : null;
+                int written = PillowNativeSimd.deflateZlib(big, 0, big.length, out, 0, out.length, lvl, b4, useH3, tok, ep);
+                if (written < 6 || written > out.length) {
+                    throw new AssertionError("Direct PillowNativeSimd.deflateZlib failed at level " + lvl + ": written=" + written);
+                }
+                int cmf = out[0] & 0xFF;
+                int flg = out[1] & 0xFF;
+                if ((cmf & 0x0F) != 8 || ((cmf << 8) | flg) % 31 != 0) {
+                    throw new AssertionError("Direct native zlib header invalid at level " + lvl);
+                }
+                byte[] decoded = new byte[big.length + 1];
+                Inflater inf = new Inflater();
+                try {
+                    inf.setInput(out, 0, written);
+                    int got = inf.inflate(decoded, 0, decoded.length);
+                    if (got != big.length || !inf.finished() || inf.getRemaining() != 0 || !Arrays.equals(big, 0, big.length, decoded, 0, big.length)) {
+                        throw new AssertionError("Direct native deflateZlib round-trip mismatch at level " + lvl);
+                    }
+                } finally {
+                    inf.end();
+                }
             }
+            // Tight outMax BOTH below and above the 16-byte entry guard (exercises bitwriter & stored-block overflow paths)
+            byte[] rnd = new byte[4096];
+            rng.nextBytes(rnd);
+            for (int tightMax : new int[]{12, 64, 512, 4096}) {
+                byte[] tightOut = new byte[tightMax];
+                int res = PillowNativeSimd.deflateZlib(rnd, 0, rnd.length, tightOut, 0, tightOut.length, 4, b4, h3, tok, ep);
+                if (res != -1) {
+                    throw new AssertionError("Expected -1 on insufficient outMax=" + tightMax + ", got " + res);
+                }
+            }
+            // Invalid scratch sizes, null h3 at level >= 3, & >MAX_CRITICAL_DEFLATE rejected cleanly (-1) before crossing FFM
+            if (PillowNativeSimd.deflateZlib(rnd, 0, rnd.length, new byte[4120], 0, 4120, 4, new int[16], h3, tok, ep) != -1) {
+                throw new AssertionError("Expected -1 for short bucket4 scratch");
+            }
+            if (PillowNativeSimd.deflateZlib(rnd, 0, rnd.length, new byte[4120], 0, 4120, 4, b4, null, tok, ep) != -1) {
+                throw new AssertionError("Expected -1 for null h3 at level 4");
+            }
+            byte[] huge = new byte[PillowNativeSimd.MAX_CRITICAL_DEFLATE + 32768];
+            for (int i = 0; i < huge.length; i++) huge[i] = (byte) ((i * 13 + (i >> 7)) & 127);
+            if (PillowNativeSimd.deflateZlib(huge, 0, huge.length, new byte[FastDeflater.maxCompressedSize(huge.length)], 0,
+                    FastDeflater.maxCompressedSize(huge.length), 4, b4, h3, tok, ep) != -1) {
+                throw new AssertionError("Expected -1 for inLen > MAX_CRITICAL_DEFLATE");
+            }
+            // >MAX_CRITICAL_DEFLATE (160 KiB) must cleanly take pure-Java path in FastDeflater
+            verifyZlibRoundTrip(new FastDeflater(4), huge, 0, huge.length, null, null, null, null);
         }
     }
 

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
-index 02551e2..3627b71 100644
+index 02551e2..26c4dfb 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
 @@ -12,8 +12,126 @@ public class PerlinNoise extends GradientNoise {
@@ -129,7 +129,7 @@ index 02551e2..3627b71 100644
      }
  
      @Override
-@@ -23,11 +141,104 @@ public class PerlinNoise extends GradientNoise {
+@@ -23,11 +141,113 @@ public class PerlinNoise extends GradientNoise {
  
      @Override
      public float get(double x, double y) {
@@ -177,6 +177,12 @@ index 02551e2..3627b71 100644
 +
 +    // PillowMC: octave-outer batched 2D shifted evaluation keeps this octave's interleaved 8 KB table resident in L1 cache!
 +    public void addShiftedAtY0(double[] xs, double[] zs, float[] out, int count, double freq, float amp) {
++        if (count <= 0) {
++            return;
++        }
++        if (count > xs.length || count > zs.length || count > out.length) {
++            throw new IllegalArgumentException("Invalid count: " + count);
++        }
 +        final Slice table = this.slice();
 +        final float[] g4 = table.gradients;
 +        final int[] p0 = table.p0;
@@ -185,7 +191,10 @@ index 02551e2..3627b71 100644
 +        final double oz = this.offsetZ;
 +        final float ys = this.y0Smooth;
 +
-+        if (net.minecraft.util.PillowNativeSimd.isAvailable() && count >= 64) {
++        if (net.minecraft.util.PillowNativeSimd.isAvailable()
++                && !net.minecraft.SharedConstants.DEBUG_ENABLE_FARLANDS
++                && count >= 64
++                && count <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_SHIFTED) {
 +            net.minecraft.util.PillowNativeSimd.perlinShiftedY0(xs, zs, out, count, freq, amp, ox, oz, ys, p0, p1, g4);
 +            return;
 +        }
@@ -235,7 +244,7 @@ index 02551e2..3627b71 100644
          double d3 = wrap(_x) + this.offsetX;
          double d4 = wrap(_y) + this.offsetY;
          double d5 = wrap(_z) + this.offsetZ;
-@@ -56,20 +267,36 @@ public class PerlinNoise extends GradientNoise {
+@@ -56,20 +276,36 @@ public class PerlinNoise extends GradientNoise {
      }
  
      protected float sampleAndLerp(int x, int y, int z, float relativeX, float relativeY, float relativeZ, float originalRelativeY) {
@@ -286,7 +295,7 @@ index 02551e2..3627b71 100644
          float f12 = Mth.smoothstep(relativeX);
          float f13 = Mth.smoothstep(originalRelativeY);
          float f14 = Mth.smoothstep(relativeZ);
-@@ -79,122 +306,309 @@ public class PerlinNoise extends GradientNoise {
+@@ -79,122 +315,312 @@ public class PerlinNoise extends GradientNoise {
  
      @Override
      public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
@@ -390,7 +399,10 @@ index 02551e2..3627b71 100644
 +        }
 +
 +        // PillowMC: zero-config native AVX2/NEON/SSE2 full-octave 3D Perlin evaluation (bit-exact 0.0 ULP, xOuter=true for 26.4 layout)
-+        if (net.minecraft.util.PillowNativeSimd.isAvailable() && sizeX * sizeY * sizeZ >= 256) {
++        final long volumeSize = (long) sizeX * (long) sizeY * (long) sizeZ;
++        if (net.minecraft.util.PillowNativeSimd.isAvailable()
++                && volumeSize >= 256L
++                && volumeSize <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME) {
 +            scratch.ensureX(sizeX);
 +            final int[] xPerm0 = scratch.xPerm0;
 +            final int[] xPerm1 = scratch.xPerm1;
@@ -479,15 +491,15 @@ index 02551e2..3627b71 100644
 +                int xm = i1 & 255;
 +                int j1 = p[xm];
 +                int k1 = p[xm + 1];
-+
+ 
+-                    buffer.addTo(i, amplitude * Mth.lerp3(f18, f22, f20, f1 + f9 * f21, f2 + f10 * f21, f3 + f11 * (f21 - 1.0F), f4 + f12 * (f21 - 1.0F), f5 + f13 * f21, f6 + f14 * f21, f7 + f15 * (f21 - 1.0F), f8 + f16 * (f21 - 1.0F)));
+-                    ++i;
 +                for (int j = 0; j < sizeZ; ++j) {
 +                    int kz = zFloor[j];
 +                    float f17 = zFrac[j];
 +                    float f17m1 = f17 - 1.0F;
 +                    float f18 = zSmooth[j];
- 
--                    buffer.addTo(i, amplitude * Mth.lerp3(f18, f22, f20, f1 + f9 * f21, f2 + f10 * f21, f3 + f11 * (f21 - 1.0F), f4 + f12 * (f21 - 1.0F), f5 + f13 * f21, f6 + f14 * f21, f7 + f15 * (f21 - 1.0F), f8 + f16 * (f21 - 1.0F)));
--                    ++i;
++
 +                    if (NoiseVectorOps.WIDE_SIMD) {
 +                        for (int i2 = 0; i2 < sizeY; ++i2) {
 +                            int j2m = runYFloor[i2];
@@ -698,7 +710,7 @@ index 02551e2..3627b71 100644
          float f17 = Mth.lerp2(f12, f13, f4 - f3, f6 - f5, f8 - f7, f10 - f9);
          float f18 = Mth.lerp2(f13, f11, f5 - f3, f9 - f7, f6 - f4, f10 - f8);
          float f19 = Mth.lerp2(f11, f12, f7 - f3, f8 - f4, f9 - f5, f10 - f6);
-@@ -211,6 +625,65 @@ public class PerlinNoise extends GradientNoise {
+@@ -211,6 +637,65 @@ public class PerlinNoise extends GradientNoise {
          return Mth.lerp3(f11, f12, f13, f3, f4, f5, f6, f7, f8, f9, f10);
      }
  

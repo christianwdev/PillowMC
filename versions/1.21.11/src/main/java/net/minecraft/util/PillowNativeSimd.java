@@ -7,6 +7,10 @@ package net.minecraft.util;
  */
 public final class PillowNativeSimd {
 
+    public static final int MAX_CRITICAL_VOLUME = 131_072;
+    public static final int MAX_CRITICAL_SHIFTED = 65_536;
+    public static final int MAX_CRITICAL_DEFLATE = 131_072;
+
     private PillowNativeSimd() {}
 
     public static boolean isAvailable() {

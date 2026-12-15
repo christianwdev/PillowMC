@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
-index 041f31b..78dddbd 100644
+index 041f31b..214d191 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 @@ -31,8 +31,26 @@ import net.minecraft.world.level.levelgen.WorldGenerationContext;
@@ -101,7 +101,7 @@ index 041f31b..78dddbd 100644
          final ChunkPos chunkpos = protoChunk.getPos();
          int i = chunkpos.getMinBlockX();
          int j = chunkpos.getMinBlockZ();
-@@ -119,77 +199,612 @@ public class MaterialSystem {
+@@ -119,77 +199,664 @@ public class MaterialSystem {
          DensitySamplerSet densitysamplerset = noiseChunk.cachingSamplers();
  
          Objects.requireNonNull(biomeManager);
@@ -127,7 +127,8 @@ index 041f31b..78dddbd 100644
 +        try (MaterialRuleContext materialrulecontext = new MaterialRuleContext(this, randomState, densityvolume1, densitysamplerset, biomeManager::getBiome, biomeManager, generationContext, possibleBiomes, noiseChunk.bufferPool())) {
 +            RuleEvaluator ruleevaluator = ruleSource.compile(materialrulecontext);
 +            final boolean useBiomeSpec = possibleBiomes != null && possibleBiomes.size() > 1 && possibleBiomes.size() <= 16
-+                    && materialrulecontext.sawBiomeCondition();
++                    && materialrulecontext.sawBiomeCondition()
++                    && isSpecializableRule(ruleSource, 0);
 +            surfScratch.clearSpecialized();
 +            BlockPos.MutableBlockPos blockpos_mutableblockpos1 = surfScratch.pos2;
  
@@ -233,7 +234,9 @@ index 041f31b..78dddbd 100644
 +        }
 +
 +    }
-+
+ 
+-                            for (int l4 = k4 - 1; l4 >= j4 - 1; --l4) {
+-                                BlockState blockstate1 = blockcolumn.getBlock(l4);
 +    private void prefillConstantSubSurfaceSections(
 +            net.minecraft.world.level.chunk.LevelChunkSection[] sections, int minSecY, int secCount, int minBuildY, int maxBuildY,
 +            int worldMinY, int maxSubSurfY, RuleEvaluator subSurfEval, MaterialRuleContext materialrulecontext,
@@ -255,8 +258,9 @@ index 041f31b..78dddbd 100644
 +        final boolean[] plainSolidTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
 +        final int safeGlobalTopY = Math.min(maxBuildY, Math.min(maxSubSurfY, Math.min(minChunkSurfY - 1, Math.min(minWorldSurf - 2, minOceanFloor - 2))));
  
--                            for (int l4 = k4 - 1; l4 >= j4 - 1; --l4) {
--                                BlockState blockstate1 = blockcolumn.getBlock(l4);
+-                                if (!this.isStone(blockstate1)) {
+-                                    i4 = l4 + 1;
+-                                    break;
 +        // Precompute per-Y constant plain-solid subsurface state IDs once for this chunk so buildSubSurfaceBand
 +        // bypasses subSurfEval.tryApply() while preserving exact Vanilla column-order palette insertion.
 +        if (constSubSidByY != null && subYSpan > 0) {
@@ -273,10 +277,7 @@ index 041f31b..78dddbd 100644
 +                }
 +            }
 +        }
- 
--                                if (!this.isStone(blockstate1)) {
--                                    i4 = l4 + 1;
--                                    break;
++
 +        for (int sIdx = 0; sIdx < secCount; ++sIdx) {
 +            int secBot = (minSecY + sIdx) << 4;
 +            int secTop = secBot + 15;
@@ -315,7 +316,7 @@ index 041f31b..78dddbd 100644
 +                                int sid = flat[idx] & 0xFFFF;
 +                                if (sid == 0 || sid == constSidInt) {
 +                                    continue;
-                                 }
++                                }
 +                                if (plainSolidTable[sid]) {
 +                                    if (!included) {
 +                                        sec.includeFlatPaletteId(constSid, flat);
@@ -333,16 +334,65 @@ index 041f31b..78dddbd 100644
 +                                        }
 +                                        included = false;
 +                                    }
-+                                }
-+                            }
+                                 }
+                             }
 +                            if (allHandled) {
 +                                preFilledSections[sIdx] = true;
-                             }
++                            }
                          }
 +                    }
 +                }
 +            }
 +        }
++    }
++
++    private static boolean isSpecializableRule(MaterialRule rule, int depth) {
++        if (rule == null || depth > 64) {
++            return false;
++        }
++        if (rule instanceof MaterialRule.HolderHolder hh) {
++            Holder<MaterialRule> h = hh.holder();
++            return h != null && h.isBound() && isSpecializableRule(h.value(), depth + 1);
++        }
++        if (rule instanceof BlockRule || rule instanceof BandlandsRule || rule instanceof OreVeinRule) {
++            return true;
++        }
++        if (rule instanceof ConditionRule cr) {
++            return isSpecializableCondition(cr.ifTrue(), depth + 1) && isSpecializableRule(cr.thenRun(), depth + 1);
++        }
++        if (rule instanceof SequenceRule sr) {
++            java.util.List<MaterialRule> seq = sr.sequence();
++            for (int i = 0, len = seq.size(); i < len; ++i) {
++                if (!isSpecializableRule(seq.get(i), depth + 1)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        return false;
++    }
++
++    private static boolean isSpecializableCondition(MaterialCondition cond, int depth) {
++        if (cond == null || depth > 64) {
++            return false;
++        }
++        if (cond instanceof MaterialCondition.HolderHolder hh) {
++            Holder<MaterialCondition> h = hh.holder();
++            return h != null && h.isBound() && isSpecializableCondition(h.value(), depth + 1);
++        }
++        if (cond instanceof NotCondition nc) {
++            return isSpecializableCondition(nc.target(), depth + 1);
++        }
++        return cond instanceof AbovePreliminarySurfaceCondition
++                || cond instanceof BiomeCondition
++                || cond instanceof HoleCondition
++                || cond instanceof NoiseThresholdCondition
++                || cond instanceof SteepCondition
++                || cond instanceof StoneDepthCondition
++                || cond instanceof TemperatureCondition
++                || cond instanceof VerticalGradientCondition
++                || cond instanceof WaterCondition
++                || cond instanceof YCondition;
 +    }
  
 -                        ++k3;
@@ -367,14 +417,19 @@ index 041f31b..78dddbd 100644
 +        } finally {
 +            ctx.setCompileBiomeOverride(null);
 +        }
++        int floorBase = compiled.maxSurfaceFloorDepthBase();
++        boolean floorAdd = compiled.maxSurfaceFloorDepthAddsSurface();
 +        keys[count] = biome;
 +        scratch.specEvals[count] = compiled;
-+        scratch.specFloorBase[count] = compiled.maxSurfaceFloorDepthBase();
-+        scratch.specFloorAdd[count] = compiled.maxSurfaceFloorDepthAddsSurface();
++        scratch.specFloorBase[count] = floorBase;
++        scratch.specFloorAdd[count] = floorAdd;
 +        scratch.specCount = count + 1;
 +        return count;
 +    }
-+
+ 
+-                        materialrulecontext.updateY(k3, i5, l3, k4);
+-                        if (k4 >= k && k4 <= l) {
+-                            BlockState blockstate2 = ruleevaluator.tryApply(i2, k4, j2);
 +    private void buildSurfaceBand(
 +            ChunkAccess protoChunk, net.minecraft.world.level.chunk.LevelChunkSection[] sections,
 +            int minSecY, int secCount, BlockState airState, int minBuildY, int maxBuildY,
@@ -401,10 +456,7 @@ index 041f31b..78dddbd 100644
 +        int lastSpecFloorDepth = colMaxFloorDepth;
 +        final int colSurfaceDepthPos = Math.max(0, ctx.surfaceDepth());
 +        ctx.attachSurfaceColumn(sections, minSecY, secCount, lx, lz, worldMinY);
- 
--                        materialrulecontext.updateY(k3, i5, l3, k4);
--                        if (k4 >= k && k4 <= l) {
--                            BlockState blockstate2 = ruleevaluator.tryApply(i2, k4, j2);
++
 +        for (int k4 = yTop; k4 >= yStop; --k4) {
 +            int sIdx = (k4 >> 4) - minSecY;
 +            BlockState blockstate;
@@ -760,7 +812,7 @@ index 041f31b..78dddbd 100644
      }
  
      private static int getSurfaceGradientX(ChunkAccess protoChunk, int x, int z) {
-@@ -203,7 +818,17 @@ public class MaterialSystem {
+@@ -203,7 +870,17 @@ public class MaterialSystem {
      protected int getSurfaceDepth(int blockX, int blockZ) {
          double d0 = (double) this.surfaceNoise.get((double) blockX, 0.0D, (double) blockZ);
  
@@ -779,7 +831,7 @@ index 041f31b..78dddbd 100644
      }
  
      protected double getSurfaceSecondary(int blockX, int blockZ) {
-@@ -218,12 +843,66 @@ public class MaterialSystem {
+@@ -218,12 +895,66 @@ public class MaterialSystem {
          return this.seaLevel;
      }
  
@@ -847,7 +899,7 @@ index 041f31b..78dddbd 100644
          int i = pos.getX();
          int j = pos.getY();
          int k = pos.getZ();
-@@ -232,7 +911,7 @@ public class MaterialSystem {
+@@ -232,7 +963,7 @@ public class MaterialSystem {
  
          materialrulecontext.updateXZ(i, k, l, i1);
          materialrulecontext.updateY(1, 1, underFluid ? j + 1 : Integer.MIN_VALUE, j);

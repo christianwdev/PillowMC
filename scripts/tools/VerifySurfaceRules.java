@@ -117,11 +117,48 @@ public final class VerifySurfaceRules {
         }
     }
 
+    private static void verifyBiomeSpecAllowlist() throws Exception {
+        java.lang.reflect.Method m;
+        try {
+            m = net.minecraft.world.level.levelgen.material.MaterialSystem.class
+                    .getDeclaredMethod("isSpecializableRule", MaterialRule.class, int.class);
+            m.setAccessible(true);
+        } catch (NoSuchMethodException ignored) {
+            return;
+        }
+        MaterialRule builtin = new SequenceRule(java.util.List.of(
+                new ConditionRule(
+                        new net.minecraft.world.level.levelgen.material.condition.NotCondition(
+                                net.minecraft.world.level.levelgen.material.condition.SteepCondition.INSTANCE),
+                        new BlockRule(Blocks.STONE.defaultBlockState())),
+                BandlandsRule.INSTANCE));
+        if (!Boolean.TRUE.equals(m.invoke(null, builtin, 0))) {
+            throw new AssertionError("Built-in rule tree should be specializable");
+        }
+        MaterialRule customRule = new MaterialRule() {
+            @Override public RuleEvaluator compile(net.minecraft.world.level.levelgen.material.MaterialRuleContext ctx) { return RuleEvaluator.NEVER; }
+            @Override public com.mojang.serialization.MapCodec<? extends MaterialRule> codec() { throw new UnsupportedOperationException(); }
+        };
+        if (Boolean.TRUE.equals(m.invoke(null, new SequenceRule(java.util.List.of(builtin, customRule)), 0))) {
+            throw new AssertionError("Custom MaterialRule must NOT be specializable");
+        }
+        net.minecraft.world.level.levelgen.material.condition.MaterialCondition customCond = new net.minecraft.world.level.levelgen.material.condition.MaterialCondition() {
+            @Override public net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator compile(net.minecraft.world.level.levelgen.material.MaterialRuleContext ctx) {
+                return net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator.ALWAYS_FALSE;
+            }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.material.condition.MaterialCondition> codec() { throw new UnsupportedOperationException(); }
+        };
+        if (Boolean.TRUE.equals(m.invoke(null, new ConditionRule(customCond, new BlockRule(Blocks.STONE.defaultBlockState())), 0))) {
+            throw new AssertionError("Custom MaterialCondition must NOT be specializable");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         try (var pool = Executors.newFixedThreadPool(4)) {
             thresholds();
+            verifyBiomeSpecAllowlist();
             var futures = new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
             for (long seed : new long[]{Long.MIN_VALUE, -17, 0, 114862964781274189L}) {
                 futures.add(pool.submit(() -> verify(seed)));

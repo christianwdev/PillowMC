@@ -191,8 +191,9 @@ typedef struct {
 } PILLOW_DFN(bitwriter_t);
 
 static inline void PILLOW_DFN(bw_flush)(PILLOW_DFN(bitwriter_t) *bw) {
+    if (bw->overflow) return;
     if (bw->bitCount >= 32) {
-        if (bw->outPos + 4 > bw->outEnd) {
+        if (bw->outEnd - bw->outPos < 4) {
             bw->overflow = 1;
             return;
         }
@@ -205,6 +206,7 @@ static inline void PILLOW_DFN(bw_flush)(PILLOW_DFN(bitwriter_t) *bw) {
 }
 
 static inline void PILLOW_DFN(bw_put)(PILLOW_DFN(bitwriter_t) *bw, uint32_t bits, int32_t count) {
+    if (bw->overflow) return;
     bw->bitBuf |= ((uint64_t)bits) << bw->bitCount;
     bw->bitCount += count;
     if (bw->bitCount >= 32) {
@@ -213,6 +215,7 @@ static inline void PILLOW_DFN(bw_put)(PILLOW_DFN(bitwriter_t) *bw, uint32_t bits
 }
 
 static inline void PILLOW_DFN(bw_align)(PILLOW_DFN(bitwriter_t) *bw) {
+    if (bw->overflow) return;
     while (bw->bitCount >= 8) {
         if (bw->outPos >= bw->outEnd) { bw->overflow = 1; return; }
         bw->out[bw->outPos++] = (uint8_t)bw->bitBuf;
@@ -416,7 +419,7 @@ static void PILLOW_DFN(emit_stored_block)(
         PILLOW_DFN(bitwriter_t) *bw, const uint8_t *in, int32_t start, int32_t len, int32_t isFinal) {
     PILLOW_DFN(bw_put)(bw, isFinal ? 1u : 0u, 3);
     PILLOW_DFN(bw_align)(bw);
-    if (bw->overflow || bw->outPos + 4 + len > bw->outEnd) {
+    if (bw->overflow || len < 0 || len > 65535 || bw->outEnd - bw->outPos < 4 + len) {
         bw->overflow = 1;
         return;
     }
@@ -649,7 +652,8 @@ int32_t PILLOW_DFN(pillow_deflate_zlib)(
         const uint8_t *in, int32_t inOff, int32_t inLen,
         uint8_t *out, int32_t outOff, int32_t outMax,
         int32_t level, int32_t *b4, int32_t *h3, int32_t *tokens, int32_t *epochInOut) {
-    if (inLen < 0 || inLen > 16 * 1024 * 1024 || outMax < 16) return -1;
+    if (inOff < 0 || outOff < 0 || inLen < 0 || inLen > 16 * 1024 * 1024 || outMax < 16 || outOff > INT32_MAX - outMax) return -1;
+    if (level >= 3 && h3 == NULL) return -1;
 
     PILLOW_DFN(bitwriter_t) bw;
     bw.out = out;
@@ -688,7 +692,7 @@ int32_t PILLOW_DFN(pillow_deflate_zlib)(
         int32_t epoch = *epochInOut;
         if (epoch < PD_MAX_DIST + 1 || epoch + inLen + PD_MAX_DIST + 16 >= PD_EPOCH_LIMIT) {
             memset(b4, 0, sizeof(int32_t) * PD_BUCKET4_INTS);
-            if (cfgHash3) memset(h3, 0, sizeof(int32_t) * PD_HASH3_SIZE);
+            if (h3 != NULL) memset(h3, 0, sizeof(int32_t) * PD_HASH3_SIZE);
             epoch = PD_MAX_DIST + 1;
         }
         *epochInOut = epoch + inLen + 1;
@@ -785,11 +789,14 @@ int32_t PILLOW_DFN(pillow_deflate_zlib)(
                     if (bestLen == 0 || (bestLen == 4 && bestDist > 16384)) {
                         int32_t minAbs3 = absPos - PD_MAX_DIST_3;
                         if (minAbs3 < epoch) minAbs3 = epoch;
-                        if (cur3 >= minAbs3 && (((PILLOW_DFN(load_u32)(in + cur3 + refBase) ^ v4) & 0x00FFFFFFu) == 0u)) {
-                            int32_t dist3 = absPos - cur3;
-                            if (bestLen == 0 || dist3 < 256) {
-                                bestLen = 3;
-                                bestDist = dist3;
+                        if (cur3 >= minAbs3) {
+                            int32_t idx3 = cur3 + refBase;
+                            if (((PILLOW_DFN(load_u32)(in + idx3) ^ v4) & 0x00FFFFFFu) == 0u) {
+                                int32_t dist3 = absPos - cur3;
+                                if (bestLen == 0 || dist3 < 256) {
+                                    bestLen = 3;
+                                    bestDist = dist3;
+                                }
                             }
                         }
                     }

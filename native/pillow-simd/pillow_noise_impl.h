@@ -22,9 +22,20 @@
 #define PILLOW_FN(name) PILLOW_CAT(name, PILLOW_FN_SUFFIX)
 
 static inline double PILLOW_FN(wrap_coord)(double d) {
+    if (d >= -0x1.fffffffffffffp+23 && d < 0x1.fffffffffffffp+23) {
+        return d;
+    }
     double q = d / 33554432.0 + 0.5;
     double fl = floor(q);
     return d - fl * 33554432.0;
+}
+
+static inline int32_t PILLOW_FN(java_floor_int)(double d) {
+    if (!(d == d)) return 0;
+    if (d <= -2147483648.0) return INT32_MIN;
+    if (d >= 2147483647.0) return INT32_MAX;
+    int32_t i = (int32_t) d;
+    return d < (double) i ? i - 1 : i;
 }
 
 static inline float PILLOW_FN(smoothstep_f)(float x) {
@@ -212,16 +223,18 @@ void PILLOW_FN(pillow_perlin_volume_3d)(
         int32_t runCount,
         float amplitude,
         int32_t xOuter) {
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0 || runCount <= 0) return;
+    if (runCount > sizeY) runCount = sizeY;
     if (runCount == sizeY) {
         for (int32_t j = 0; j < sizeZ; ++j) {
             const float f17 = zFrac[j];
             const float f17m1 = f17 - 1.0f;
             const float f18 = zSmooth[j];
-            const int32_t kz = zFloor[j];
+            const int32_t kz = zFloor[j] & 255;
             for (int32_t l = 0; l < sizeX; ++l) {
                 const int32_t colBase = (xOuter ? (l * sizeZ + j) : (j * sizeX + l)) * sizeY;
-                const int32_t j1 = xPerm0[l];
-                const int32_t k1 = xPerm1[l];
+                const int32_t j1 = xPerm0[l] & 255;
+                const int32_t k1 = xPerm1[l] & 255;
                 const float f19 = xFrac[l];
                 const float f19m1 = f19 - 1.0f;
                 const float f20 = xSmooth[l];
@@ -236,13 +249,13 @@ void PILLOW_FN(pillow_perlin_volume_3d)(
                         float t0[8], t1[8], t2[8], t3[8], t4[8], t5[8], t6[8], t7[8];
                         for (int32_t k = 0; k < 8; ++k) {
                             int32_t idxY = i2 + k;
-                            int32_t j2m = runYFloor[idxY];
+                            int32_t j2m = runYFloor[idxY] & 255;
                             float y = yFrac[idxY];
                             float ym1 = y - 1.0f;
-                            int32_t idx0 = p[j1 + j2m] + kz;
-                            int32_t idx2 = p[j1 + j2m + 1] + kz;
-                            int32_t idx1 = p[k1 + j2m] + kz;
-                            int32_t idx3 = p[k1 + j2m + 1] + kz;
+                            int32_t idx0 = (p[j1 + j2m] & 255) + kz;
+                            int32_t idx2 = (p[j1 + j2m + 1] & 255) + kz;
+                            int32_t idx1 = (p[k1 + j2m] & 255) + kz;
+                            int32_t idx3 = (p[k1 + j2m + 1] & 255) + kz;
                             t0[k] = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
                             t4[k] = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
                             t1[k] = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
@@ -279,13 +292,13 @@ void PILLOW_FN(pillow_perlin_volume_3d)(
                         float t0[4], t1[4], t2[4], t3[4], t4[4], t5[4], t6[4], t7[4];
                         for (int32_t k = 0; k < 4; ++k) {
                             int32_t idxY = i2 + k;
-                            int32_t j2m = runYFloor[idxY];
+                            int32_t j2m = runYFloor[idxY] & 255;
                             float y = yFrac[idxY];
                             float ym1 = y - 1.0f;
-                            int32_t idx0 = p[j1 + j2m] + kz;
-                            int32_t idx2 = p[j1 + j2m + 1] + kz;
-                            int32_t idx1 = p[k1 + j2m] + kz;
-                            int32_t idx3 = p[k1 + j2m + 1] + kz;
+                            int32_t idx0 = (p[j1 + j2m] & 255) + kz;
+                            int32_t idx2 = (p[j1 + j2m + 1] & 255) + kz;
+                            int32_t idx1 = (p[k1 + j2m] & 255) + kz;
+                            int32_t idx3 = (p[k1 + j2m + 1] & 255) + kz;
                             t0[k] = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
                             t4[k] = (pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1) + pgy[idx0 + 1] * y;
                             t1[k] = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
@@ -315,14 +328,14 @@ void PILLOW_FN(pillow_perlin_volume_3d)(
                 }
 #endif
                 for (; i2 < sizeY; ++i2) {
-                    int32_t j2m = runYFloor[i2];
+                    int32_t j2m = runYFloor[i2] & 255;
                     float y = yFrac[i2];
                     float ym1 = y - 1.0f;
                     float ys = ySmooth[i2];
-                    int32_t idx0 = p[j1 + j2m] + kz;
-                    int32_t idx2 = p[j1 + j2m + 1] + kz;
-                    int32_t idx1 = p[k1 + j2m] + kz;
-                    int32_t idx3 = p[k1 + j2m + 1] + kz;
+                    int32_t idx0 = (p[j1 + j2m] & 255) + kz;
+                    int32_t idx2 = (p[j1 + j2m + 1] & 255) + kz;
+                    int32_t idx1 = (p[k1 + j2m] & 255) + kz;
+                    int32_t idx3 = (p[k1 + j2m + 1] & 255) + kz;
                     float a0 = (pgx[idx0] * f19 + pgz[idx0] * f17) + pgy[idx0] * y;
                     float a1 = (pgx[idx1] * f19m1 + pgz[idx1] * f17) + pgy[idx1] * y;
                     float x0 = a0 + f20 * (a1 - a0);
@@ -348,22 +361,25 @@ void PILLOW_FN(pillow_perlin_volume_3d)(
         const float f17 = zFrac[j];
         const float f17m1 = f17 - 1.0f;
         const float f18 = zSmooth[j];
-        const int32_t kz = zFloor[j];
+        const int32_t kz = zFloor[j] & 255;
         for (int32_t l = 0; l < sizeX; ++l) {
             const int32_t colBase = (xOuter ? (l * sizeZ + j) : (j * sizeX + l)) * sizeY;
-            const int32_t j1 = xPerm0[l];
-            const int32_t k1 = xPerm1[l];
+            const int32_t j1 = xPerm0[l] & 255;
+            const int32_t k1 = xPerm1[l] & 255;
             const float f19 = xFrac[l];
             const float f19m1 = f19 - 1.0f;
             const float f20 = xSmooth[l];
 
             int32_t runStart = 0;
             for (int32_t r = 0; r < runCount; ++r) {
-                int32_t j2m = runYFloor[r];
-                int32_t idx0 = p[j1 + j2m] + kz;
-                int32_t idx2 = p[j1 + j2m + 1] + kz;
-                int32_t idx1 = p[k1 + j2m] + kz;
-                int32_t idx3 = p[k1 + j2m + 1] + kz;
+                int32_t end = runEnd[r];
+                if (end <= runStart) continue;
+                if (end > sizeY) end = sizeY;
+                int32_t j2m = runYFloor[r] & 255;
+                int32_t idx0 = (p[j1 + j2m] & 255) + kz;
+                int32_t idx2 = (p[j1 + j2m + 1] & 255) + kz;
+                int32_t idx1 = (p[k1 + j2m] & 255) + kz;
+                int32_t idx3 = (p[k1 + j2m + 1] & 255) + kz;
 
                 float f1 = pgx[idx0] * f19 + pgz[idx0] * f17;
                 float f9 = pgy[idx0];
@@ -382,10 +398,10 @@ void PILLOW_FN(pillow_perlin_volume_3d)(
                 float f8 = pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1;
                 float f16 = pgy[idx3 + 1];
 
-                int32_t end = runEnd[r];
                 PILLOW_FN(add_run_simd)(raw, colBase, runStart, end, yFrac, ySmooth, f20, f18, amplitude,
                         f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
                 runStart = end;
+                if (runStart >= sizeY) break;
             }
         }
     }
@@ -419,19 +435,21 @@ void PILLOW_FN(pillow_smeared_masked)(
 #else
     const int32_t minRun = 4;
 #endif
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     for (int32_t j = 0; j < sizeZ; ++j) {
         const float f17 = zFrac[j];
         const float f17m1 = f17 - 1.0f;
         const float f18 = zSmooth[j];
-        const int32_t kz = zFloor[j];
+        const int32_t kz = zFloor[j] & 255;
         for (int32_t l = 0; l < sizeX; ++l) {
             const int32_t colIdx = xOuter ? (l * sizeZ + j) : (j * sizeX + l);
             const int32_t colBase = colIdx * sizeY;
-            const int32_t activeCnt = colActiveCount[colIdx];
-            if (activeCnt == 0) continue;
+            int32_t activeCnt = colActiveCount[colIdx];
+            if (activeCnt <= 0) continue;
+            if (activeCnt > sizeY) activeCnt = sizeY;
 
-            const int32_t j1 = xPerm0[l];
-            const int32_t k1 = xPerm1[l];
+            const int32_t j1 = xPerm0[l] & 255;
+            const int32_t k1 = xPerm1[l] & 255;
             const float f19 = xFrac[l];
             const float f19m1 = f19 - 1.0f;
             const float f20 = xSmooth[l];
@@ -442,13 +460,14 @@ void PILLOW_FN(pillow_smeared_masked)(
 
             for (int32_t a = 0; a < activeCnt; ) {
                 int32_t i2 = colActiveY[colBase + a];
-                int32_t j2m = yFloorArr[i2];
+                if ((uint32_t)i2 >= (uint32_t)sizeY) { ++a; continue; }
+                int32_t j2m = yFloorArr[i2] & 255;
                 if (j2m != prevJ2m) {
                     prevJ2m = j2m;
-                    int32_t idx0 = p[j1 + j2m] + kz;
-                    int32_t idx2 = p[j1 + j2m + 1] + kz;
-                    int32_t idx1 = p[k1 + j2m] + kz;
-                    int32_t idx3 = p[k1 + j2m + 1] + kz;
+                    int32_t idx0 = (p[j1 + j2m] & 255) + kz;
+                    int32_t idx2 = (p[j1 + j2m + 1] & 255) + kz;
+                    int32_t idx1 = (p[k1 + j2m] & 255) + kz;
+                    int32_t idx3 = (p[k1 + j2m + 1] & 255) + kz;
                     f1 = pgx[idx0] * f19 + pgz[idx0] * f17;
                     f9 = pgy[idx0];
                     f5 = pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1;
@@ -467,11 +486,13 @@ void PILLOW_FN(pillow_smeared_masked)(
                     f16 = pgy[idx3 + 1];
                 }
                 if (a + minRun <= activeCnt
+                        && i2 + minRun <= sizeY
                         && colActiveY[colBase + a + minRun - 1] == i2 + minRun - 1) {
                     int32_t runEndA = a + 1;
                     while (runEndA < activeCnt
+                            && i2 + (runEndA - a) < sizeY
                             && colActiveY[colBase + runEndA] == i2 + (runEndA - a)
-                            && yFloorArr[i2 + (runEndA - a)] == j2m) {
+                            && (yFloorArr[i2 + (runEndA - a)] & 255) == j2m) {
                         ++runEndA;
                     }
                     if (runEndA - a >= minRun) {
@@ -531,22 +552,20 @@ void PILLOW_FN(pillow_perlin_shifted_y0)(
             for (int32_t k = 0; k < 8; ++k) {
                 double d3 = PILLOW_FN(wrap_coord)(xs[n + k] * freq) + offsetX;
                 double d5 = PILLOW_FN(wrap_coord)(zs[n + k] * freq) + offsetZ;
-                double fi = floor(d3);
-                double fk = floor(d5);
-                int32_t ii = (int32_t) (int64_t) fi;
-                int32_t ik = (int32_t) (int64_t) fk;
-                float rx = (float) (d3 - fi);
-                float rz = (float) (d5 - fk);
+                int32_t ii = PILLOW_FN(java_floor_int)(d3);
+                int32_t ik = PILLOW_FN(java_floor_int)(d5);
+                float rx = (float) (d3 - (double) ii);
+                float rz = (float) (d5 - (double) ik);
                 float rx1 = rx - 1.0f;
                 float rz1 = rz - 1.0f;
                 rxA[k] = rx;
                 rzA[k] = rz;
                 int32_t xm = ii & 255;
                 int32_t zm = ik & 255;
-                int32_t o0 = (p0[xm] + zm) << 2;
-                int32_t o2 = (p1[xm] + zm) << 2;
-                int32_t o1 = (p0[xm + 1] + zm) << 2;
-                int32_t o3 = (p1[xm + 1] + zm) << 2;
+                int32_t o0 = ((p0[xm] & 255) + zm) << 2;
+                int32_t o2 = ((p1[xm] & 255) + zm) << 2;
+                int32_t o1 = ((p0[xm + 1] & 255) + zm) << 2;
+                int32_t o3 = ((p1[xm + 1] & 255) + zm) << 2;
                 a0A[k] = (g4[o0] * rx + g4[o0 + 1]) + g4[o0 + 3] * rz;
                 a4A[k] = (g4[o0 + 4] * rx + g4[o0 + 5]) + g4[o0 + 7] * rz1;
                 a1A[k] = (g4[o1] * rx1 + g4[o1 + 1]) + g4[o1 + 3] * rz;
@@ -592,22 +611,20 @@ void PILLOW_FN(pillow_perlin_shifted_y0)(
             for (int32_t k = 0; k < 4; ++k) {
                 double d3 = PILLOW_FN(wrap_coord)(xs[n + k] * freq) + offsetX;
                 double d5 = PILLOW_FN(wrap_coord)(zs[n + k] * freq) + offsetZ;
-                double fi = floor(d3);
-                double fk = floor(d5);
-                int32_t ii = (int32_t) (int64_t) fi;
-                int32_t ik = (int32_t) (int64_t) fk;
-                float rx = (float) (d3 - fi);
-                float rz = (float) (d5 - fk);
+                int32_t ii = PILLOW_FN(java_floor_int)(d3);
+                int32_t ik = PILLOW_FN(java_floor_int)(d5);
+                float rx = (float) (d3 - (double) ii);
+                float rz = (float) (d5 - (double) ik);
                 float rx1 = rx - 1.0f;
                 float rz1 = rz - 1.0f;
                 rxA[k] = rx;
                 rzA[k] = rz;
                 int32_t xm = ii & 255;
                 int32_t zm = ik & 255;
-                int32_t o0 = (p0[xm] + zm) << 2;
-                int32_t o2 = (p1[xm] + zm) << 2;
-                int32_t o1 = (p0[xm + 1] + zm) << 2;
-                int32_t o3 = (p1[xm + 1] + zm) << 2;
+                int32_t o0 = ((p0[xm] & 255) + zm) << 2;
+                int32_t o2 = ((p1[xm] & 255) + zm) << 2;
+                int32_t o1 = ((p0[xm + 1] & 255) + zm) << 2;
+                int32_t o3 = ((p1[xm + 1] & 255) + zm) << 2;
                 a0A[k] = (g4[o0] * rx + g4[o0 + 1]) + g4[o0 + 3] * rz;
                 a4A[k] = (g4[o0 + 4] * rx + g4[o0 + 5]) + g4[o0 + 7] * rz1;
                 a1A[k] = (g4[o1] * rx1 + g4[o1 + 1]) + g4[o1 + 3] * rz;
@@ -645,20 +662,18 @@ void PILLOW_FN(pillow_perlin_shifted_y0)(
     for (; n < count; ++n) {
         double d3 = PILLOW_FN(wrap_coord)(xs[n] * freq) + offsetX;
         double d5 = PILLOW_FN(wrap_coord)(zs[n] * freq) + offsetZ;
-        double fi = floor(d3);
-        double fk = floor(d5);
-        int32_t ii = (int32_t) (int64_t) fi;
-        int32_t ik = (int32_t) (int64_t) fk;
-        float rx = (float) (d3 - fi);
-        float rz = (float) (d5 - fk);
+        int32_t ii = PILLOW_FN(java_floor_int)(d3);
+        int32_t ik = PILLOW_FN(java_floor_int)(d5);
+        float rx = (float) (d3 - (double) ii);
+        float rz = (float) (d5 - (double) ik);
         float rx1 = rx - 1.0f;
         float rz1 = rz - 1.0f;
         int32_t xm = ii & 255;
         int32_t zm = ik & 255;
-        int32_t o0 = (p0[xm] + zm) << 2;
-        int32_t o2 = (p1[xm] + zm) << 2;
-        int32_t o1 = (p0[xm + 1] + zm) << 2;
-        int32_t o3 = (p1[xm + 1] + zm) << 2;
+        int32_t o0 = ((p0[xm] & 255) + zm) << 2;
+        int32_t o2 = ((p1[xm] & 255) + zm) << 2;
+        int32_t o1 = ((p0[xm + 1] & 255) + zm) << 2;
+        int32_t o3 = ((p1[xm + 1] & 255) + zm) << 2;
 
         float a0 = (g4[o0] * rx + g4[o0 + 1]) + g4[o0 + 3] * rz;
         float a4 = (g4[o0 + 4] * rx + g4[o0 + 5]) + g4[o0 + 7] * rz1;
