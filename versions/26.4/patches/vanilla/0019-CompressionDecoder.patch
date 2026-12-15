@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/CompressionDecoder.java b/src/main/java/net/minecraft/network/CompressionDecoder.java
-index ab73ab7..45fa3e6 100644
+index ab73ab7..0b7226f 100644
 --- a/src/main/java/net/minecraft/network/CompressionDecoder.java
 +++ b/src/main/java/net/minecraft/network/CompressionDecoder.java
 @@ -4,31 +4,90 @@ import io.netty.buffer.ByteBuf;
@@ -127,9 +127,10 @@ index ab73ab7..45fa3e6 100644
 +            } finally {
 +                inf.reset();
 +            }
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void setupInflaterInput(ByteBuf in) {
 +    private @Nullable ByteBuf inflateNative(ChannelHandlerContext ctx, ByteBuf in, int compLen, int uncompressedLength, NativeInflateScratch scratch) {
 +        ByteBuf bytebuf = ctx.alloc().directBuffer(uncompressedLength);
 +        if (!bytebuf.hasMemoryAddress()) {
@@ -169,10 +170,9 @@ index ab73ab7..45fa3e6 100644
 +                throw de;
 +            }
 +            throw new DecoderException("Failed to decompress packet", t);
-         }
-     }
- 
--    private void setupInflaterInput(ByteBuf in) {
++        }
++    }
++
 +    private void setupInflaterInput(ByteBuf in, Inflater inf) {
          ByteBuffer bytebuffer;
  
@@ -181,7 +181,7 @@ index ab73ab7..45fa3e6 100644
              bytebuffer = in.nioBuffer();
              in.skipBytes(in.readableBytes());
          } else {
-@@ -59,17 +178,17 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+@@ -59,25 +178,34 @@ public class CompressionDecoder extends ByteToMessageDecoder {
              bytebuffer.flip();
          }
  
@@ -202,3 +202,23 @@ index ab73ab7..45fa3e6 100644
              int k = bytebuffer.position() - j;
  
              if (k != uncompressedLength) {
+                 throw new DecoderException("Badly compressed packet - actual length of uncompressed payload " + k + " is does not match declared size " + uncompressedLength);
+-            } else {
+-                bytebuf.writerIndex(bytebuf.writerIndex() + k);
+-                return bytebuf;
+             }
++            if (!inf.finished()) {
++                byte[] probe = new byte[1];
++                int extra = inf.inflate(probe);
++                if (extra != 0 || !inf.finished()) {
++                    throw new DecoderException("Badly compressed packet - decompressed payload exceeds declared size of " + uncompressedLength);
++                }
++            }
++            if (inf.getRemaining() != 0) {
++                throw new DecoderException("Badly compressed packet - trailing bytes in compressed frame (" + inf.getRemaining() + " remaining)");
++            }
++            bytebuf.writerIndex(bytebuf.writerIndex() + k);
++            return bytebuf;
+         } catch (Exception exception) {
+             bytebuf.release();
+             throw exception;

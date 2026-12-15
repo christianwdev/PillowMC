@@ -437,6 +437,34 @@ public final class VerifyNativeIoCrypto {
         if (!installedDec.isClosed() || !installedEnc.isClosed()) {
             throw new AssertionError("Connection teardown failed to close native AES cipher handles");
         }
+
+        // Partial pipeline installation rollback: missing "prepender" must remove "decrypt" cleanly
+        Connection partialConn = new Connection(PacketFlow.SERVERBOUND);
+        EmbeddedChannel partialCh = new EmbeddedChannel();
+        try {
+            partialCh.pipeline().addLast("splitter", new ChannelInboundHandlerAdapter());
+            partialCh.pipeline().addLast("packet_handler", partialConn);
+            partialCh.pipeline().fireChannelActive();
+            boolean threw = false;
+            try {
+                if (sixArg != null) {
+                    sixArg.invoke(partialConn, inKey, inIv, outKey, outIv, fallbackDec, fallbackEnc);
+                } else {
+                    Method threeArg = Connection.class.getMethod("setEncryptionKey", SecretKey.class, Cipher.class, Cipher.class);
+                    threeArg.invoke(partialConn, inKey, fallbackDec, fallbackEnc);
+                }
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                threw = expected.getCause() instanceof java.util.NoSuchElementException;
+            }
+            if (!threw) {
+                throw new AssertionError("Expected NoSuchElementException when prepender is missing");
+            }
+            if (partialCh.pipeline().get("decrypt") != null || partialCh.pipeline().get("encrypt") != null) {
+                throw new AssertionError("Partial pipeline installation failed to roll back decrypt handler");
+            }
+        } finally {
+            partialCh.finishAndReleaseAll();
+        }
     }
 
     private static void verifyAesConcurrentCloseRace() throws Exception {
@@ -738,9 +766,27 @@ public final class VerifyNativeIoCrypto {
             if (frame.refCnt() != 0) {
                 throw new AssertionError("Non-addressable direct fallback leaked input frame");
             }
+            // Zip-bomb & trailing-garbage rejection must hold identically on non-addressable direct fallback!
+            assertDecoderRejects(ch, 512, jdkDeflate(new byte[256 * 1024]), null, "non-addressable zip bomb");
+            assertDecoderRejects(ch, payload.length, compressed, (byte) 0x42, "non-addressable trailing garbage");
         } finally {
             ch.finishAndReleaseAll();
         }
+    }
+
+    private static void assertDecoderRejects(EmbeddedChannel ch, int declaredLen, byte[] zlib, Byte trailing, String label) {
+        ByteBuf frame = Unpooled.directBuffer();
+        VarInt.write(frame, declaredLen);
+        frame.writeBytes(zlib);
+        if (trailing != null) frame.writeByte(trailing);
+        boolean threw = false;
+        try {
+            ch.writeInbound(frame);
+        } catch (DecoderException expected) {
+            threw = true;
+        }
+        if (!threw) throw new AssertionError("Expected DecoderException for " + label);
+        if (frame.refCnt() != 0) throw new AssertionError("Leaked ByteBuf for " + label);
     }
 
     private static void verifyNativePacketsDisableAndFixedLevels() throws Exception {
@@ -777,6 +823,9 @@ public final class VerifyNativeIoCrypto {
                 if (infField.get(decoder) == null) {
                     throw new AssertionError("CompressionDecoder used native libdeflate despite pillowmc.nativePackets=false");
                 }
+                // Zip-bomb & trailing-garbage rejection must hold identically when nativePackets=false (JDK Inflater)!
+                assertDecoderRejects(rx, 512, jdkDeflate(new byte[256 * 1024]), null, "nativePackets=false zip bomb");
+                assertDecoderRejects(rx, payload.length, compressed, (byte) 0x42, "nativePackets=false trailing garbage");
             } finally {
                 rx.finishAndReleaseAll();
             }
