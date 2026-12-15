@@ -111,10 +111,10 @@ test('audit-report.mjs --all --check passes cleanly across all active versions',
     if (v.version === '1.21.11') {
       assert.equal(v.summary.byKind.common, 5);
       assert.equal(v.summary.byKind.shared, 1);
-      assert.equal(v.summary.byKind.version, 10);
+      assert.equal(v.summary.byKind.version, 11);
       assert.ok(v.summary.byKind.commonApi >= 5);
     } else {
-      assert.equal(v.summary.byKind.common, 8);
+      assert.equal(v.summary.byKind.common, 9);
       assert.equal(v.summary.byKind.shared, 5);
       assert.ok(v.summary.byKind.version >= 1);
       assert.ok(v.summary.byKind.commonApi >= 5);

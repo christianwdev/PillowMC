@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
-index 8556fdd..6f86249 100644
+index 8556fdd..35ea80a 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/SplineFunction.java
-@@ -90,27 +90,76 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+@@ -90,34 +90,97 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
  
          private final BoundedFloatFunction<SplineFunction.SplineInput> sampler;
          private final int coordinateCount;
@@ -81,3 +81,64 @@ index 8556fdd..6f86249 100644
                  }
              }
  
+         }
+ 
++        private static final net.minecraft.util.IdleScratch<PointSplineInput> POINT_INPUT_SCRATCH =
++                new net.minecraft.util.IdleScratch<>(() -> new PointSplineInput(8));
++
+         @Override
+         public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            PointSplineInput pooled = POINT_INPUT_SCRATCH.get();
++            if (!pooled.inUse) {
++                pooled.inUse = true;
++                pooled.reset(context, blockX, blockY, blockZ, this.coordinateCount);
++                try {
++                    return this.sampler.apply(pooled);
++                } finally {
++                    pooled.context = null;
++                    pooled.inUse = false;
++                }
++            }
+             return this.sampler.apply(new SplineFunction.PointSplineInput(context, blockX, blockY, blockZ, this.coordinateCount));
+         }
+     }
+@@ -167,11 +230,16 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+ 
+     private static class PointSplineInput implements SplineFunction.SplineInput {
+ 
+-        private final SamplerContext context;
+-        private final int blockX;
+-        private final int blockY;
+-        private final int blockZ;
+-        private final float[] cachedValues;
++        private @Nullable SamplerContext context;
++        private int blockX;
++        private int blockY;
++        private int blockZ;
++        private float[] cachedValues;
++        boolean inUse;
++
++        private PointSplineInput(int initialCapacity) {
++            this.cachedValues = new float[initialCapacity];
++        }
+ 
+         private PointSplineInput(SamplerContext context, int blockX, int blockY, int blockZ, int coordinateCount) {
+             this.context = context;
+@@ -182,6 +250,17 @@ public record SplineFunction(CubicSpline<SplineFunction.Coordinate> spline) impl
+             Arrays.fill(this.cachedValues, Float.NaN);
+         }
+ 
++        void reset(SamplerContext context, int blockX, int blockY, int blockZ, int coordinateCount) {
++            this.context = context;
++            this.blockX = blockX;
++            this.blockY = blockY;
++            this.blockZ = blockZ;
++            if (this.cachedValues.length < coordinateCount) {
++                this.cachedValues = new float[coordinateCount];
++            }
++            Arrays.fill(this.cachedValues, 0, coordinateCount, Float.NaN);
++        }
++
+         @Override
+         public float sampleCoordinate(DensitySampler coordinateSampler, int coordinateIndex) {
+             float f = this.cachedValues[coordinateIndex];

@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
-index a449b0d..91cf5fb 100644
+index a449b0d..bab5eac 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
-@@ -57,93 +57,536 @@ public class SmearedPerlinNoise extends PerlinNoise {
+@@ -57,93 +57,584 @@ public class SmearedPerlinNoise extends PerlinNoise {
  
      @Override
      public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
@@ -87,6 +87,30 @@ index a449b0d..91cf5fb 100644
 +        }
 +        if (runCount > 0) {
 +            runEnd[runCount - 1] = sizeY;
++        }
++
++        // PillowMC: zero-config native AVX2/NEON/SSE2 full-octave 3D SmearedPerlin evaluation (bit-exact 0.0 ULP!)
++        final long volumeSize = (long) sizeX * (long) sizeY * (long) sizeZ;
++        if (net.minecraft.util.PillowNativeSimd.isAvailable()
++                && volumeSize >= 256L
++                && volumeSize <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME) {
++            scratch.ensureZ(sizeZ);
++            final int[] zFloor = scratch.zFloor;
++            final float[] zFrac = scratch.zFrac;
++            final float[] zSmooth = scratch.zSmooth;
++            for (int j = 0; j < sizeZ; ++j) {
++                double d2 = wrap((double) (minBZ + j * stepBZ) * xzScale) + this.offsetZ;
++                int k = Mth.floor(d2);
++                float f17 = (float) (d2 - (double) k);
++                zFloor[j] = k & 255;
++                zFrac[j] = f17;
++                zSmooth[j] = Mth.smoothstep(f17);
++            }
++            net.minecraft.util.PillowNativeSimd.perlinVolume3d(
++                    raw, p, pgx, pgy, pgz, xPerm0, xPerm1, xFrac, xSmooth,
++                    zFloor, zFrac, zSmooth, yFudged, ySmooth, runYFloor, runEnd,
++                    sizeX, sizeY, sizeZ, runCount, amplitude);
++            return;
 +        }
 +
 +        if (runCount == sizeY && sizeY >= 8) {
@@ -194,6 +218,21 @@ index a449b0d..91cf5fb 100644
 +                    float f9 = pgy[idx0];
 +                    float f5 = pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1;
 +                    float f13 = pgy[idx0 + 1];
++
++                    float f2 = pgx[idx1] * f19m1 + pgz[idx1] * f17;
++                    float f10 = pgy[idx1];
++                    float f6 = pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1;
++                    float f14 = pgy[idx1 + 1];
++
++                    float f3 = pgx[idx2] * f19 + pgz[idx2] * f17;
++                    float f11 = pgy[idx2];
++                    float f7 = pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1;
++                    float f15 = pgy[idx2 + 1];
++
++                    float f4 = pgx[idx3] * f19m1 + pgz[idx3] * f17;
++                    float f12 = pgy[idx3];
++                    float f8 = pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1;
++                    float f16 = pgy[idx3 + 1];
  
 -            for (int l = 0; l < volume.sizeX(); ++l) {
 -                double d3 = wrap((double) volume.blockX(l) * xzScale) + this.offsetX;
@@ -249,21 +288,6 @@ index a449b0d..91cf5fb 100644
 -                        f8 = gradientnoise_gradient7.dotXz(f19 - 1.0F, f17 - 1.0F);
 -                        f16 = (float) gradientnoise_gradient7.y();
 -                        l1 = j2;
-+                    float f2 = pgx[idx1] * f19m1 + pgz[idx1] * f17;
-+                    float f10 = pgy[idx1];
-+                    float f6 = pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1;
-+                    float f14 = pgy[idx1 + 1];
-+
-+                    float f3 = pgx[idx2] * f19 + pgz[idx2] * f17;
-+                    float f11 = pgy[idx2];
-+                    float f7 = pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1;
-+                    float f15 = pgy[idx2 + 1];
-+
-+                    float f4 = pgx[idx3] * f19m1 + pgz[idx3] * f17;
-+                    float f12 = pgy[idx3];
-+                    float f8 = pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1;
-+                    float f16 = pgy[idx3 + 1];
-+
 +                    int end = runEnd[r];
 +                    if (NoiseVectorOps.AVX2_ACTIVE && end - runStart >= NoiseVectorOps.MIN_RUN) {
 +                        int limit = runStart + Avx2NoiseVectorKernel.preferredPrefix(end - runStart);
@@ -278,7 +302,7 @@ index a449b0d..91cf5fb 100644
 +                                    f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16);
 +                            runStart = limit;
 +                        }
-+                    }
+                     }
 +                    for (int i2 = runStart; i2 < end; ++i2) {
 +                        float y = yFudged[i2];
 +                        float ym1 = y - 1.0F;
@@ -298,7 +322,7 @@ index a449b0d..91cf5fb 100644
 +                        float y0 = x0 + ys * (x1 - x0);
 +                        float y1 = x2 + ys * (x3 - x2);
 +                        raw[colBase + i2] += amplitude * (y0 + f18 * (y1 - y0));
-                     }
++                    }
 +                    runStart = end;
 +                }
 +                colBase += sizeY;
@@ -356,6 +380,30 @@ index a449b0d..91cf5fb 100644
 +            yFloorArr[i2] = j2 & 255;
 +            ySmooth[i2] = Mth.smoothstep((float) d6);
 +            yFudged[i2] = (float) (d6 - this.computeFudgeY(d4, d6));
++        }
++
++        // PillowMC: zero-config native AVX2/NEON/SSE2 masked SmearedPerlin evaluation (bit-exact 0.0 ULP!)
++        final long volumeSize = (long) sizeX * (long) sizeY * (long) sizeZ;
++        if (net.minecraft.util.PillowNativeSimd.isAvailable()
++                && volumeSize >= 256L
++                && volumeSize <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME) {
++            scratch.ensureZ(sizeZ);
++            final int[] zFloor = scratch.zFloor;
++            final float[] zFrac = scratch.zFrac;
++            final float[] zSmooth = scratch.zSmooth;
++            for (int j = 0; j < sizeZ; ++j) {
++                double d2 = wrap((double) (minBZ + j * stepBZ) * xzScale) + this.offsetZ;
++                int k = Mth.floor(d2);
++                float f17 = (float) (d2 - (double) k);
++                zFloor[j] = k & 255;
++                zFrac[j] = f17;
++                zSmooth[j] = Mth.smoothstep(f17);
++            }
++            net.minecraft.util.PillowNativeSimd.smearedMasked(
++                    raw, p, pgx, pgy, pgz, xPerm0, xPerm1, xFrac, xSmooth,
++                    zFloor, zFrac, zSmooth, yFloorArr, yFudged, ySmooth,
++                    colActiveCount, colActiveY, sizeX, sizeY, sizeZ, amplitude);
++            return;
 +        }
 +
 +        // PillowMC: a MIN_RUN-point run can only share one unmasked lattice cell when (MIN_RUN-1) * |stepBY * yScale| <= 1.05;
@@ -491,7 +539,7 @@ index a449b0d..91cf5fb 100644
              }
          }
 +    }
- 
++
 +    // PillowMC: masked volume evaluation skips all points where mask[idx] == skipValue (cuts BlendedNoise SmearedPerlinNoise ~45%)
 +    void addToVolumeMaskedWithScratch(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, VolumeScratch scratch, float[] mask, float skipValue) {
 +        final float[] raw = buffer.rawValues();
@@ -549,7 +597,7 @@ index a449b0d..91cf5fb 100644
 +            float f17m1 = f17 - 1.0F;
 +            float f18 = Mth.smoothstep(f17);
 +            int kz = k & 255;
-+
+ 
 +            for (int l = 0; l < sizeX; ++l) {
 +                int j1 = xPerm0[l];
 +                int k1 = xPerm1[l];

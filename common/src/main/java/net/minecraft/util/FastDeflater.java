@@ -217,6 +217,7 @@ public final class FastDeflater {
     private final int[] head3;
     private final short[] prev;
     private int baseEpoch = MAX_DIST + 1;
+    private final int[] nativeEpochBox = new int[]{MAX_DIST + 1};
 
     // Token buffer for current block (grows lazily up to MAX_TOKENS)
     private int[] tokens = new int[INITIAL_TOKENS];
@@ -378,6 +379,25 @@ public final class FastDeflater {
         }
         if (outLen < 6) {
             return -1;
+        }
+
+        // PillowMC: zero-config native AVX2/NEON/SSE2 zlib encoder (zero malloc, strictly bounded critical region <= 128 KiB)
+        if (PillowNativeSimd.isAvailable() && this.level >= 1 && this.level <= 6
+                && inLen >= 128 && inLen <= PillowNativeSimd.MAX_CRITICAL_DEFLATE && outLen >= 16) {
+            int neededTokens = Math.min(inLen, BLOCK_SIZE) + 2;
+            if (this.tokens.length < neededTokens) {
+                this.tokens = new int[Math.min(MAX_TOKENS, Math.max(this.tokens.length << 1, neededTokens))];
+            }
+            this.nativeEpochBox[0] = this.baseEpoch;
+            int written = PillowNativeSimd.deflateZlib(
+                    in, inOff, inLen, out, outOff, outLen, this.level,
+                    this.head4, this.head3,
+                    this.tokens, this.nativeEpochBox);
+            this.baseEpoch = this.nativeEpochBox[0];
+            if (written >= 0) {
+                return written;
+            }
+            // Fall through to pure-Java encoder if outLen was tight or native declined
         }
 
         // Zlib header (CMF=0x78: DEFLATE, 32 KiB window; FLG chosen so (CMF*256 + FLG) % 31 == 0)
