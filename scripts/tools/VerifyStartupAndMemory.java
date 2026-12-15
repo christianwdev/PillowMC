@@ -141,7 +141,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         int multifaceChecks = verifyMultifacePack();
         int bulkChecks = verifyBulkSectionAccess(level);
         int resourceChecks = verifyReloadableServerResources(server);
-        int govChecks = verifyWave7MemoryGovernorAndLauncher();
+        int[] govSummary = verifyWave7MemoryGovernorAndLauncher();
         int rtreeChecks = verifyWave7ClimateRTreeParity();
         int commodoreChecks = verifyWave7LazyCommodore();
         int snbtChecks = verifyWave7SnbtSharedRule();
@@ -157,7 +157,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 + " multiface=" + multifaceChecks
                 + " bulk=" + bulkChecks
                 + " resources=" + resourceChecks
-                + " gov=" + govChecks
+                + " gov=" + govSummary[0]
+                + " govProbes=" + govSummary[1]
+                + " launcher=" + (govSummary[2] > 0)
                 + " rtree=" + rtreeChecks
                 + " commodore=" + commodoreChecks
                 + " snbt=" + snbtChecks
@@ -2132,8 +2134,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
     }
 
     // 11. Wave 7: Deferred PillowMemoryGovernor + Launcher Boot Ergonomics
-    private int verifyWave7MemoryGovernorAndLauncher() throws Exception {
+    private int[] verifyWave7MemoryGovernorAndLauncher() throws Exception {
         int checks = 0;
+        int probesRun = 0;
+        int launcherChecks = 0;
         com.sun.management.HotSpotDiagnosticMXBean hs =
                 java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
 
@@ -2142,18 +2146,30 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         if (hs != null && "true".equalsIgnoreCase(hs.getVMOption("UseG1GC").getValue())) {
             String summaryReady = net.minecraft.util.PillowMemoryGovernor.statusSummary();
             check(summaryReady.startsWith("on("), "Unexpected governor statusSummary: " + summaryReady);
-            net.minecraft.util.PillowMemoryGovernor.onServerTick(40.0F, 32);
-            check("0".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
-                    "Heavy tick load must pause G1PeriodicGCInterval to 0");
-            // Repeated onServerReady() MUST NOT undo the load-induced periodic pause
-            net.minecraft.util.PillowMemoryGovernor.onServerReady();
-            check("0".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
-                    "Repeated onServerReady() must not undo load-induced G1PeriodicGCInterval pause");
-            // Healthy tick resumes periodic GC
-            net.minecraft.util.PillowMemoryGovernor.onServerTick(10.0F, 64);
-            check("2000".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
-                    "Healthy tick load must resume G1PeriodicGCInterval to 2000");
-            checks += 4;
+            if (summaryReady.contains("periodic=")) {
+                // Governor owns G1PeriodicGCInterval -> verify load pause, idempotent ready, and healthy resume
+                net.minecraft.util.PillowMemoryGovernor.onServerTick(40.0F, 32);
+                check("0".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                        "Heavy tick load must pause G1PeriodicGCInterval to 0");
+                // Repeated onServerReady() MUST NOT undo the load-induced periodic pause
+                net.minecraft.util.PillowMemoryGovernor.onServerReady();
+                check("0".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                        "Repeated onServerReady() must not undo load-induced G1PeriodicGCInterval pause");
+                // Healthy tick resumes periodic GC
+                net.minecraft.util.PillowMemoryGovernor.onServerTick(10.0F, 64);
+                check("2000".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                        "Healthy tick load must resume G1PeriodicGCInterval to 2000");
+                checks += 4;
+            } else {
+                // Explicit user/profile flag (e.g. small-linux.args / elastic-linux.args) -> governor must preserve it!
+                String explicitVal = hs.getVMOption("G1PeriodicGCInterval").getValue();
+                net.minecraft.util.PillowMemoryGovernor.onServerTick(40.0F, 32);
+                net.minecraft.util.PillowMemoryGovernor.onServerReady();
+                net.minecraft.util.PillowMemoryGovernor.onServerTick(10.0F, 64);
+                check(explicitVal.equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                        "Governor must preserve explicit G1PeriodicGCInterval=" + explicitVal);
+                checks += 2;
+            }
         }
 
         // 11b. Forked-JVM matrix verifying initEarly() defers GC tuning and onServerReady() honors constraints/overrides
@@ -2171,6 +2187,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "  public static void main(String[] args) {\n"
                   + "    HotSpotDiagnosticMXBean hs = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);\n"
                   + "    PillowMemoryGovernor.initEarly();\n"
+                  + "    // Pre-ready tick 0 must be a no-op (must not touch G1 options or throttle ready trim)\n"
+                  + "    PillowMemoryGovernor.onServerTick(40.0F, 0);\n"
                   + "    String bMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
                   + "    String bMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
                   + "    String bPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
@@ -2180,49 +2198,68 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "    String aMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
                   + "    String aPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
                   + "    boolean aGc = PillowMemoryGovernor.isGcManaged();\n"
-                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + PillowMemoryGovernor.statusSummary());\n"
+                  + "    String readySummary = PillowMemoryGovernor.statusSummary();\n"
+                  + "    PillowMemoryGovernor.onServerTick(40.0F, 32);\n"
+                  + "    String pPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    PillowMemoryGovernor.onServerReady();\n"
+                  + "    String pPerAfterReady = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    PillowMemoryGovernor.onServerTick(10.0F, 64);\n"
+                  + "    String rPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary);\n"
                   + "  }\n"
                   + "}\n",
                     StandardCharsets.UTF_8);
             javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
-            if (compiler != null) {
-                int rc = compiler.run(null, null, null, "-cp", cp, "-d", probeDir.toString(), probeSrc.toString());
-                check(rc == 0, "Failed to compile GovProbe helper");
-                String probeCp = probeDir.toString() + java.io.File.pathSeparator + cp;
+            check(compiler != null, "System JavaCompiler must be available to run forked PillowMemoryGovernor probes");
+            int rc = compiler.run(null, null, null, "-cp", cp, "-d", probeDir.toString(), probeSrc.toString());
+            check(rc == 0, "Failed to compile GovProbe helper");
+            String probeCp = probeDir.toString() + java.io.File.pathSeparator + cp;
 
-                // Case 1: Default G1 -> deferred before ready (40/70/0), applied after ready (5/20/2000)
-                String r1 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC"));
-                check(r1.startsWith("PROBE|40|70|0|false|5|20|2000|true|on(5%/20%,periodic=2s"),
-                        "Default G1 deferred governor mismatch: " + r1);
+            // Case 1: Default G1 -> deferred before ready (40/70/0), applied after ready (5/20/2000), pauses/resumes on tick
+            String r1 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC"));
+            check(r1.startsWith("PROBE|40|70|0|false|5|20|2000|true|0|0|2000|on(5%/20%,periodic=2s"),
+                    "Default G1 deferred governor mismatch: " + r1);
+            probesRun++;
 
-                // Case 2: Explicit MinHeapFreeRatio=30 -> MaxHeapFreeRatio must stay 70 (30 > 20!), periodic still set to 2000
-                String r2 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=30"));
-                check(r2.startsWith("PROBE|30|70|0|false|30|70|2000|true|on(periodic=2s"),
-                        "Explicit MinHeapFreeRatio=30 governor mismatch: " + r2);
+            // Case 2: Explicit MinHeapFreeRatio=30 -> MaxHeapFreeRatio must stay 70 (30 > 20!), periodic still set to 2000
+            String r2 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=30"));
+            check(r2.startsWith("PROBE|30|70|0|false|30|70|2000|true|0|0|2000|on(periodic=2s"),
+                    "Explicit MinHeapFreeRatio=30 governor mismatch: " + r2);
+            probesRun++;
 
-                // Case 3: Valid explicit 5/10 pair -> both preserved, periodic set to 2000
-                String r3 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=10"));
-                check(r3.startsWith("PROBE|5|10|0|false|5|10|2000|true|on(periodic=2s"),
-                        "Explicit 5/10 pair governor mismatch: " + r3);
+            // Case 3: Valid explicit 5/10 pair -> both preserved, periodic set to 2000
+            String r3 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=10"));
+            check(r3.startsWith("PROBE|5|10|0|false|5|10|2000|true|0|0|2000|on(periodic=2s"),
+                    "Explicit 5/10 pair governor mismatch: " + r3);
+            probesRun++;
 
-                // Case 4: Explicit G1PeriodicGCInterval=0 -> ratios applied (5/20), periodic untouched (0)
-                String r4 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=0"));
-                check(r4.startsWith("PROBE|40|70|0|false|5|20|0|true|on(5%/20%"),
-                        "Explicit G1PeriodicGCInterval=0 governor mismatch: " + r4);
-                check(!r4.contains("periodic="), "statusSummary must not report periodic when user fixed it to 0: " + r4);
+            // Case 4: Explicit G1PeriodicGCInterval=0 -> ratios applied (5/20), periodic untouched (0)
+            String r4 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=0"));
+            check(r4.startsWith("PROBE|40|70|0|false|5|20|0|true|0|0|0|on(5%/20%"),
+                    "Explicit G1PeriodicGCInterval=0 governor mismatch: " + r4);
+            check(!r4.contains("periodic="), "statusSummary must not report periodic when user fixed it to 0: " + r4);
+            probesRun++;
 
-                // Case 5: autoMemory=false -> completely disabled
-                String r5 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-Dpillowmc.autoMemory=false"));
-                check(r5.equals("PROBE|40|70|0|false|40|70|0|false|off"),
-                        "autoMemory=false governor mismatch: " + r5);
+            // Case 5: Explicit G1PeriodicGCInterval=5000 (Linux memory profile) -> preserved across ready + ticks
+            String r5 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=5000"));
+            check(r5.startsWith("PROBE|40|70|5000|false|5|20|5000|true|5000|5000|5000|on(5%/20%"),
+                    "Explicit G1PeriodicGCInterval=5000 governor mismatch: " + r5);
+            check(!r5.contains("periodic="), "statusSummary must not claim periodic ownership for explicit 5000ms: " + r5);
+            probesRun++;
 
-                // Case 6: Non-G1 collector (SerialGC) -> ratios applied (5/20), G1 periodic NOT set
-                String r6 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseSerialGC"));
-                check(r6.startsWith("PROBE|40|70|0|false|5|20|0|true|on(5%/20%"),
-                        "Non-G1 SerialGC governor mismatch: " + r6);
-                check(!r6.contains("periodic="), "Non-G1 statusSummary must not report periodic: " + r6);
-                checks += 8;
-            }
+            // Case 6: autoMemory=false -> completely disabled
+            String r6 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-Dpillowmc.autoMemory=false"));
+            check(r6.equals("PROBE|40|70|0|false|40|70|0|false|0|0|0|off"),
+                    "autoMemory=false governor mismatch: " + r6);
+            probesRun++;
+
+            // Case 7: Non-G1 collector (SerialGC) -> ratios applied (5/20), G1 periodic NOT set
+            String r7 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseSerialGC"));
+            check(r7.startsWith("PROBE|40|70|0|false|5|20|0|true|0|0|0|on(5%/20%"),
+                    "Non-G1 SerialGC governor mismatch: " + r7);
+            check(!r7.contains("periodic="), "Non-G1 statusSummary must not report periodic: " + r7);
+            probesRun++;
+            checks += 10;
         } finally {
             try (Stream<Path> walk = Files.walk(probeDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {
@@ -2231,9 +2268,23 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             } catch (Exception ignored) {}
         }
 
-        // 11c. Launcher pure-helper unit tests (if bootstrap Main is on classpath)
+        // 11c. Launcher pure-helper unit tests (always exercised, falling back to bootstrapJar if direct-launched)
+        java.net.URLClassLoader bootLoader = null;
         try {
-            Class<?> bootMain = Class.forName("org.bukkit.craftbukkit.bootstrap.Main");
+            Class<?> bootMain = null;
+            try {
+                bootMain = Class.forName("org.bukkit.craftbukkit.bootstrap.Main");
+            } catch (ClassNotFoundException directLaunch) {
+                String bootJar = System.getProperty("pillow.test.bootstrapJar");
+                if (bootJar != null && !bootJar.isEmpty() && Files.isRegularFile(Path.of(bootJar))) {
+                    bootLoader = new java.net.URLClassLoader(
+                            new java.net.URL[]{Path.of(bootJar).toUri().toURL()},
+                            ClassLoader.getPlatformClassLoader());
+                    bootMain = Class.forName("org.bukkit.craftbukkit.bootstrap.Main", false, bootLoader);
+                }
+            }
+            check(bootMain != null,
+                    "org.bukkit.craftbukkit.bootstrap.Main must be loadable directly or via -Dpillow.test.bootstrapJar");
             Method limitM = bootMain.getDeclaredMethod("shouldLimitCompilerThreads",
                     int.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class, boolean.class);
             Method initM = bootMain.getDeclaredMethod("computeBootInitialHeapMb",
@@ -2242,17 +2293,32 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     List.class, StringBuilder.class, boolean.class, long.class);
             Method originM = bootMain.getDeclaredMethod("isVmOptionDefaultOrErgonomic",
                     com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
+            Method optTrueM = bootMain.getDeclaredMethod("isOptionalVmFlagTrue",
+                    com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
+            Method readBoolM = bootMain.getDeclaredMethod("readBoolVmOptionOrNull",
+                    com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
+            Method readLongM = bootMain.getDeclaredMethod("readLongVmOptionOrNull",
+                    com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
             Method fpM = bootMain.getDeclaredMethod("computeAotFingerprint",
                     String.class, String.class, boolean.class);
             limitM.setAccessible(true);
             initM.setAccessible(true);
             appendM.setAccessible(true);
             originM.setAccessible(true);
+            optTrueM.setAccessible(true);
+            readBoolM.setAccessible(true);
+            readLongM.setAccessible(true);
             fpM.setAccessible(true);
 
             // Fail-closed when diagnostic MXBean is unavailable
             check(!(Boolean) originM.invoke(null, null, "InitialHeapSize"),
                     "Null HotSpotDiagnosticMXBean must fail closed (treat option origin as unknown)");
+            check(!(Boolean) optTrueM.invoke(null, null, "UseJVMCICompiler"),
+                    "Null HotSpotDiagnosticMXBean must return false for optional VM flags");
+            check(readBoolM.invoke(null, null, "UseCompiler") == null,
+                    "Null HotSpotDiagnosticMXBean must return null for readBoolVmOptionOrNull");
+            check(readLongM.invoke(null, null, "InitialHeapSize") == null,
+                    "Null HotSpotDiagnosticMXBean must return null for readLongVmOptionOrNull");
 
             // CPU counts 1/4/5, JVMCI, and flag overrides
             check((Boolean) limitM.invoke(null, 1, true, false, true, true, 4, 3, false), "1-core default should limit compilers");
@@ -2277,7 +2343,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, false, false) == 0L, "autoMemory=false must skip initial heap");
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, true) == 0L, "Explicit initial heap must skip injection");
 
-            // Actual argument & gcSig construction + AOT fingerprint sensitivity
+            // Actual argument & gcSig construction + AOT fingerprint sensitivity (InitialHeapSize, CompactObjectHeaders, heap-layout flags)
             List<String> cmdA = new ArrayList<>();
             StringBuilder sigA = new StringBuilder("-Xmx1G+StrDedup");
             appendM.invoke(null, cmdA, sigA, true, 256L);
@@ -2293,14 +2359,19 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             appendM.invoke(null, cmdB, sigB, false, 128L);
             String fpA = (String) fpM.invoke(null, "jarhash", sigA.toString(), false);
             String fpA2 = (String) fpM.invoke(null, "jarhash", sigA.toString(), false);
+            String fpACompact = (String) fpM.invoke(null, "jarhash", sigA.toString(), true);
             String fpB = (String) fpM.invoke(null, "jarhash", sigB.toString(), false);
             check(fpA.equals(fpA2), "AOT fingerprint must be deterministic");
             check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes");
-            checks += 24;
-        } catch (ClassNotFoundException ignored) {
-            // Direct classpath launch without bundler jar; skip launcher-only helpers cleanly
+            check(!fpA.equals(fpACompact), "AOT fingerprint must distinguish +UseCompactObjectHeaders from -UseCompactObjectHeaders");
+            launcherChecks = 28;
+            checks += launcherChecks;
+        } finally {
+            if (bootLoader != null) {
+                bootLoader.close();
+            }
         }
-        return checks;
+        return new int[]{checks, probesRun, launcherChecks};
     }
 
     private static String buildGovernorProbeClasspath() throws Exception {
@@ -2412,6 +2483,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 long.class, long.class, long.class, long.class, long.class, long.class);
         searchFast.setAccessible(true);
 
+        Method paramSpaceMethod = net.minecraft.world.level.biome.Climate.ParameterPoint.class.getDeclaredMethod("parameterSpace");
+        paramSpaceMethod.setAccessible(true);
+
         int checks = 0;
         Random rng = new Random(0xC11BA7E7L);
         int[] sizes = {1, 2, 18, 19, 20, 360, 361, 362, 1200};
@@ -2440,7 +2514,16 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 Object actualTree = createWithFanout.invoke(null, pts, fanout);
                 List<Object> refLeaves = new ArrayList<>(sz);
                 for (var pair : pts) {
-                    refLeaves.add(leafCtor.newInstance(pair.getFirst(), pair.getSecond()));
+                    Object leaf = leafCtor.newInstance(pair.getFirst(), pair.getSecond());
+                    if (fanout == 19) {
+                        net.minecraft.world.level.biome.Climate.Parameter[] leafPs =
+                                (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(leaf);
+                        List<net.minecraft.world.level.biome.Climate.Parameter> expectedPs =
+                                (List<net.minecraft.world.level.biome.Climate.Parameter>) paramSpaceMethod.invoke(pair.getFirst());
+                        check(Arrays.asList(leafPs).equals(expectedPs),
+                                "Generated Leaf.parameterSpace diverged from ParameterPoint.parameterSpace() at sz=" + sz);
+                    }
+                    refLeaves.add(leaf);
                 }
                 Object refRoot = refVanillaBuildRTree(7, refLeaves, fanout, psField, childrenField, subTreeListCtor);
                 Object refTree = rtreeCtor.newInstance(refRoot);
@@ -2503,26 +2586,24 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
         check(threwNpe, "All-Long.MAX_VALUE cost split must throw NullPointerException identically to Vanilla");
 
-        // Independent Leaf parameterSpace parity against ParameterPoint.parameterSpace() + brute-force nonzero-offset check
+        // Independent Leaf parameterSpace parity (6 distinct dimensions!) against ParameterPoint.parameterSpace() + brute-force nonzero-offset check
         net.minecraft.world.level.biome.Climate.ParameterPoint offsetPtA = net.minecraft.world.level.biome.Climate.parameters(
-                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.1F);
+                0.05F, -0.10F, 0.20F, -0.25F, 0.30F, -0.35F, 0.10F);
         net.minecraft.world.level.biome.Climate.ParameterPoint offsetPtB = net.minecraft.world.level.biome.Climate.parameters(
-                0.15F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
+                0.20F, -0.10F, 0.20F, -0.25F, 0.30F, -0.35F, 0.00F);
         Object leafA = leafCtor.newInstance(offsetPtA, "A");
         net.minecraft.world.level.biome.Climate.Parameter[] leafAPs =
                 (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(leafA);
-        Method paramSpaceMethod = net.minecraft.world.level.biome.Climate.ParameterPoint.class.getDeclaredMethod("parameterSpace");
-        paramSpaceMethod.setAccessible(true);
         List<net.minecraft.world.level.biome.Climate.Parameter> expectedSpaceA =
                 (List<net.minecraft.world.level.biome.Climate.Parameter>) paramSpaceMethod.invoke(offsetPtA);
         check(Arrays.asList(leafAPs).equals(expectedSpaceA),
                 "Leaf.parameterSpace diverged from ParameterPoint.parameterSpace(): " + Arrays.toString(leafAPs) + " vs " + expectedSpaceA);
-        // At (0,0,0,0,0,0): offsetPtA dist^2 = 1000^2 = 1_000_000; offsetPtB dist^2 = 1500^2 = 2_250_000 -> A MUST win!
+        // At (0.05, -0.10, 0.20, -0.25, 0.30, -0.35): offsetPtA dist^2 = 1000^2 = 1_000_000; offsetPtB dist^2 = 1500^2 = 2_250_000 -> A MUST win!
         // (Double-quantizing offset would give A dist^2 = 10_000_000^2 = 10^14 and wrongly pick B!)
         var offsetList = new net.minecraft.world.level.biome.Climate.ParameterList<>(List.of(
                 com.mojang.datafixers.util.Pair.of(offsetPtA, "A"),
                 com.mojang.datafixers.util.Pair.of(offsetPtB, "B")));
-        var probeTarget = net.minecraft.world.level.biome.Climate.target(0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
+        var probeTarget = net.minecraft.world.level.biome.Climate.target(0.05F, -0.10F, 0.20F, -0.25F, 0.30F, -0.35F);
         String indexedWinner = offsetList.findValue(probeTarget);
         String bruteWinner = offsetList.findValueBruteForce(probeTarget);
         check("A".equals(bruteWinner) && "A".equals(indexedWinner),
@@ -2657,19 +2738,22 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         org.bukkit.craftbukkit.util.Commodore eagerC = new org.bukkit.craftbukkit.util.Commodore(
                 Set.of("allow-old-keys-in-registry", "enum-compatibility-mode")::contains);
 
-        // Build a synthetic class calling Registry.get(NamespacedKey) (gated by allow-old-keys-in-registry)
+        // Build a synthetic class with MULTIPLE gated calls (two Registry.get(NamespacedKey) calls in separate methods
+        // so any mid-conversion snapshot tear between methods produces mixed/corrupt bytecode)
         org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
         cw.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC, "test/DummyPlugin", null, "java/lang/Object", null);
-        org.objectweb.asm.MethodVisitor mv = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
-                "call", "(Lorg/bukkit/Registry;Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;", null, null);
-        mv.visitCode();
-        mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
-        mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 1);
-        mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "org/bukkit/Registry", "get",
-                "(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;", true);
-        mv.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
-        mv.visitMaxs(2, 2);
-        mv.visitEnd();
+        for (String methodName : new String[]{"call1", "call2"}) {
+            org.objectweb.asm.MethodVisitor mv = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
+                    methodName, "(Lorg/bukkit/Registry;Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;", null, null);
+            mv.visitCode();
+            mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+            mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 1);
+            mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "org/bukkit/Registry", "get",
+                    "(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;", true);
+            mv.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+            mv.visitMaxs(2, 2);
+            mv.visitEnd();
+        }
         cw.visitEnd();
         byte[] dummyBytes = cw.toByteArray();
 
@@ -2738,10 +2822,40 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             for (Future<?> f : raceFuts) {
                 f.get(30, TimeUnit.SECONDS);
             }
+            // Deterministic post-reload assertions proving EVERY reload actually updates converted bytecode
+            raceC.updateRerouteLazy(compatOff);
+            check(Arrays.equals(refBytesOff, raceC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatOff)),
+                    "Deterministic reload to compatOff did not take effect");
+            raceC.updateRerouteLazy(compatSnap);
+            check(Arrays.equals(refBytes, raceC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatSnap)),
+                    "Deterministic reload to compatSnap did not take effect");
+            raceC.updateRerouteLazy(compatOff);
+            check(Arrays.equals(refBytesOff, raceC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatOff)),
+                    "Second deterministic reload to compatOff did not take effect");
         } finally {
             pool.shutdownNow();
         }
-        return 12;
+
+        // 13e. Forced RerouteInitializationException propagation through CraftMagicNumbers.processClass
+        java.lang.reflect.Constructor<org.bukkit.craftbukkit.util.CraftMagicNumbers> cmnCtor =
+                org.bukkit.craftbukkit.util.CraftMagicNumbers.class.getDeclaredConstructor();
+        cmnCtor.setAccessible(true);
+        org.bukkit.craftbukkit.util.CraftMagicNumbers isolatedMagic = cmnCtor.newInstance();
+        org.bukkit.craftbukkit.util.Commodore failingCommodore = isolatedMagic.getCommodore();
+        failingCommodore.updateRerouteLazy(compatSnap);
+        Field pendingPredField = org.bukkit.craftbukkit.util.Commodore.class.getDeclaredField("pendingCompatibilityPresent");
+        pendingPredField.setAccessible(true);
+        IllegalStateException boom = new IllegalStateException("forced-reroute-init-failure");
+        pendingPredField.set(failingCommodore, (java.util.function.Predicate<String>) s -> { throw boom; });
+        org.bukkit.plugin.PluginDescriptionFile pdf = new org.bukkit.plugin.PluginDescriptionFile("FailTest", "1.0", "test.Main");
+        boolean propagated = false;
+        try {
+            isolatedMagic.processClass(pdf, "test/DummyPlugin.class", dummyBytes);
+        } catch (org.bukkit.craftbukkit.util.Commodore.RerouteInitializationException expected) {
+            propagated = (expected.getCause() == boom);
+        }
+        check(propagated, "CraftMagicNumbers.processClass must rethrow Commodore.RerouteInitializationException without swallowing it");
+        return 16;
     }
 
     private static Object parseGrammarForCommands(Object grammar, String input) throws Exception {
@@ -2824,12 +2938,23 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(((net.minecraft.nbt.CompoundTag) bList2.get(0)).isEmpty(), "Nested [{}] must not be poisoned");
         check(((net.minecraft.nbt.ListTag) bList2.get(1)).isEmpty(), "Nested [[]] must not be poisoned");
 
-        // Non-NBT ops grammar still works
+        // Non-NBT ops grammar still works and produces the expected JavaOps map/value
         var jRes = parseGrammarForCommands(gJava, "{k:123}");
         check(jRes instanceof net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>,
                 "Non-NBT JavaOps grammar must still parse inline SNBT");
+        Object jVal = ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) jRes).value();
+        check(jVal instanceof Map<?, ?> jMap && Integer.valueOf(123).equals(jMap.get("k")),
+                "Non-NBT JavaOps parsed value mismatch: " + jVal);
 
-        // Error cursor & syntax parity vs fresh SnbtGrammar.createParser + float/double suffixes + [B;] empty byte array
+        // ReferenceResult parsing parity (ResourceLocation / Identifier branch)
+        var refRes = parseGrammarForCommands(gLoot, "minecraft:blocks/stone");
+        check(refRes instanceof net.minecraft.commands.arguments.ResourceOrIdArgument.ReferenceResult<?, ?>,
+                "ResourceOrIdArgument grammar must parse resource reference: " + refRes);
+        var refKey = ((net.minecraft.commands.arguments.ResourceOrIdArgument.ReferenceResult<?, ?>) refRes).key();
+        check(refKey.equals(net.minecraft.resources.ResourceKey.create(Registries.LOOT_TABLE, Identifier.parse("minecraft:blocks/stone"))),
+                "ReferenceResult ResourceKey mismatch: " + refKey);
+
+        // Error cursor, message & syntax parity vs fresh SnbtGrammar.createParser + float/double suffixes + [B;] empty byte array
         var fRes = parseGrammarForCommands(gLoot, "{f:1.5f,d:1.5d,def:1.5,ba:[B;]}");
         net.minecraft.nbt.CompoundTag fTag = (net.minecraft.nbt.CompoundTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) fRes).value();
@@ -2842,15 +2967,37 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(fTag.get("ba") instanceof net.minecraft.nbt.ByteArrayTag && ((net.minecraft.nbt.ByteArrayTag) fTag.get("ba")).getAsByteArray().length == 0,
                 "SNBT empty [B;] byte array mismatch: " + fTag.get("ba"));
 
-        String badSnbt = "{a:[1,2,}";
-        int expectedCursor = -1;
-        try { parseGrammarForCommands(freshNbt, badSnbt); }
-        catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { expectedCursor = e.getCursor(); }
-        int actualCursor = -2;
-        try { parseGrammarForCommands(gLoot, badSnbt); }
-        catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { actualCursor = e.getCursor(); }
-        check(expectedCursor >= 0 && actualCursor == expectedCursor,
-                "SNBT syntax error cursor diverged: " + actualCursor + " vs " + expectedCursor);
+        // Invalid float-with-byte suffix {f:1.5b} + malformed container {a:[1,2,} cursor & message parity
+        for (String badSnbt : new String[]{"{f:1.5b}", "{a:[1,2,}"}) {
+            int expectedCursor = -1;
+            String expectedMsg = null;
+            try { parseGrammarForCommands(freshNbt, badSnbt); }
+            catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+                expectedCursor = e.getCursor();
+                expectedMsg = e.getMessage();
+            }
+            int actualCursor = -2;
+            String actualMsg = null;
+            try { parseGrammarForCommands(gLoot, badSnbt); }
+            catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+                actualCursor = e.getCursor();
+                actualMsg = e.getMessage();
+            }
+            check(expectedCursor >= 0 && actualCursor == expectedCursor,
+                    "SNBT syntax error cursor diverged for '" + badSnbt + "': " + actualCursor + " vs " + expectedCursor);
+            check(expectedMsg != null && expectedMsg.equals(actualMsg),
+                    "SNBT syntax error message diverged for '" + badSnbt + "': " + actualMsg + " vs " + expectedMsg);
+        }
+
+        // Tab-suggestion parity between shared-rule grammar (NbtOps) and unshared Vanilla createGrammar (JavaOps)
+        for (String partial : new String[]{"{a:", "[B;", "tr", "{a:tr", "{a:[1,"}) {
+            var expectedSugg = gJava.parseForSuggestions(new com.mojang.brigadier.suggestion.SuggestionsBuilder(partial, 0))
+                    .get(5, TimeUnit.SECONDS).getList();
+            var actualSugg = gLoot.parseForSuggestions(new com.mojang.brigadier.suggestion.SuggestionsBuilder(partial, 0))
+                    .get(5, TimeUnit.SECONDS).getList();
+            check(expectedSugg.equals(actualSugg),
+                    "SNBT parseForSuggestions diverged for '" + partial + "': " + actualSugg + " vs " + expectedSugg);
+        }
 
         // Concurrent parsing + mutation across 8 threads
         ExecutorService pool = Executors.newFixedThreadPool(8);
@@ -2942,6 +3089,30 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check("Non [a-z0-9/._-] character in path of location: minecraft:BAD".equals(pathErrMsg),
                 "Path exception text mismatch: " + pathErrMsg);
 
+        // Invalid-input parity for withDefaultNamespace, fromNamespaceAndPath, and tryBuild
+        boolean threwDefaultBad = false;
+        try { Identifier.withDefaultNamespace("BAD"); }
+        catch (net.minecraft.IdentifierException ex) {
+            threwDefaultBad = "Non [a-z0-9/._-] character in path of location: minecraft:BAD".equals(ex.getMessage());
+        }
+        check(threwDefaultBad, "withDefaultNamespace('BAD') must throw expected IdentifierException");
+        boolean threwNsBad = false;
+        try { Identifier.fromNamespaceAndPath("BAD", "ok"); }
+        catch (net.minecraft.IdentifierException ex) {
+            threwNsBad = (rejectsDotDotNamespace
+                    ? "Non [a-z0-9_.-] character in namespace of identifier: BAD:ok"
+                    : "Non [a-z0-9_.-] character in namespace of location: BAD:ok").equals(ex.getMessage());
+        }
+        check(threwNsBad, "fromNamespaceAndPath('BAD', 'ok') must throw expected IdentifierException");
+        boolean threwPathBad = false;
+        try { Identifier.fromNamespaceAndPath("ok", "BAD"); }
+        catch (net.minecraft.IdentifierException ex) {
+            threwPathBad = "Non [a-z0-9/._-] character in path of location: ok:BAD".equals(ex.getMessage());
+        }
+        check(threwPathBad, "fromNamespaceAndPath('ok', 'BAD') must throw expected IdentifierException");
+        check(Identifier.tryBuild("BAD", "ok") == null && Identifier.tryBuild("ok", "BAD") == null,
+                "tryBuild must return null on invalid namespace or path");
+
         // StringReader cursor restoration on invalid read
         com.mojang.brigadier.StringReader sr = new com.mojang.brigadier.StringReader(
                 rejectsDotDotNamespace ? "..:stone rest" : "a:b:c rest");
@@ -2950,6 +3121,6 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         catch (com.mojang.brigadier.exceptions.CommandSyntaxException expected) { readFailed = true; }
         check(readFailed && sr.getCursor() == 0, "Identifier.read must restore cursor on invalid input, cursor=" + sr.getCursor());
 
-        return 65536 + 15;
+        return 65536 + 19;
     }
 }
