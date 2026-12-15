@@ -18,7 +18,7 @@ const tests = {
   SurfaceRules: /Verified 672000 surface gradient decisions with two random factories/,
   PacketCompression: /Verified 1200 compression cases, limit and pipeline removal, exact=false/,
   FastDeflate: /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=(true|false)/,
-  NativeIoCrypto: /NATIVE_IO_CRYPTO_OK/,
+  NativeIoCrypto: /NATIVE_IO_CRYPTO_OK simd=native-\S+ bundledLibdeflate=true hwAes=(true|false) aesCases=\d+/,
   FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
   ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=(true|false)/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
@@ -45,9 +45,14 @@ export async function verify(cwd, name, pattern, args=[], flags=[], cp=testPath)
 
 export function units(add) {
   for (const [name, pattern] of Object.entries(tests)) {
+    const requireHwAes = name === 'NativeIoCrypto' && process.arch === 'x64' && process.env.PILLOW_ALLOW_NO_HW_AES !== '1';
     const flags = name === 'TerrainKernels' ? ['-Dpillow.test.expectVector=false']
-      : name === 'PacketCompression' ? ['-Dpillow.test.fastDeflate=true'] : [];
-    add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
+      : name === 'PacketCompression' ? ['-Dpillow.test.fastDeflate=true']
+      : requireHwAes ? ['-Dpillow.test.requireHwAes=true'] : [];
+    const expected = requireHwAes
+      ? /NATIVE_IO_CRYPTO_OK simd=native-\S+ bundledLibdeflate=true hwAes=true aesCases=[1-9]\d*/
+      : pattern;
+    add('unit', name, cwd => verify(cwd, name, expected, [], flags));
   }
   add('unit', 'LightingConcurrencyAudit', async cwd => {
     await verify(cwd, 'LightingConcurrencyAudit', /LIGHTING_CONCURRENCY_OK workers=3/, [], ['-Dmax.bg.threads=3']);

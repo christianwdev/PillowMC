@@ -963,7 +963,7 @@ public final class VerifySafetyHardening {
             org.spigotmc.PillowConfig.init(cfg.toFile());
             check(Files.isRegularFile(cfg), "PillowConfig.init must create pillow.yml");
             check(org.spigotmc.PillowConfig.fastDeflate(), "default fastDeflate must be true");
-            check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "default packetDeflateLevel mismatch");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "default packetDeflateLevel mismatch");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "default chunkDeflateLevel mismatch");
             check(!org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "default adaptiveChunkDeflate must be false");
             check(org.spigotmc.PillowConfig.nativePackets(), "default nativePackets must be true");
@@ -1048,7 +1048,7 @@ public final class VerifySafetyHardening {
                     + "  pregen:\n"
                     + "    max-in-flight-tiles: 50\n");
             check(org.spigotmc.PillowConfig.reload(), "reload with out-of-range ints must clamp cleanly");
-            check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "out-of-range packet level must fallback");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "out-of-range packet level must fallback");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "out-of-range chunk level must fallback");
             check(org.spigotmc.PillowConfig.pregenMaxInFlightTiles() == 16, "pregen max-in-flight must clamp to 16");
 

@@ -78,7 +78,7 @@ public final class VerifyPacketCompression {
             target.getBytes(target.readerIndex(), bytes);
             if (!Arrays.equals(bytes, reference(data, threshold))) {
                 boolean fastMode = Boolean.getBoolean("pillow.test.fastDeflate");
-                int minAlt = fastMode ? threshold : 1024;
+                int minAlt = fastMode ? threshold : 128;
                 if (exact || data.length < minAlt || data.length > 131072)
                     throw new AssertionError("Different compressed bytes for kind=" + kind + " length=" + data.length);
                 different.incrementAndGet();

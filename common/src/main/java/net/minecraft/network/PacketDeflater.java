@@ -18,7 +18,7 @@ final class PacketDeflater {
     private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
 
     private static final class FastScratch {
-        private int level = -1;
+        private int level = Integer.MIN_VALUE;
         private @Nullable FastDeflater deflater;
         private byte[] outBuf = new byte[FastDeflater.maxCompressedSize(INITIAL_BUF_CAP)];
         private byte @Nullable [] inBuf;
@@ -55,12 +55,8 @@ final class PacketDeflater {
     }
 
     private final Arena arena;
-    // Size-tiered libdeflate compressors for default config (L1 small, L4 medium, L6 chunk/large)
-    private final NativeDeflater level1;
-    private final NativeDeflater level4;
-    private final NativeDeflater level6;
-    private int customLevel = -1;
-    private @Nullable NativeDeflater customCompressor;
+    // Bounded per-level libdeflate compressor cache (0..9); auto-tiered mode (-1) uses L1/L4/L6.
+    private final @Nullable NativeDeflater[] byLevel = new NativeDeflater[10];
     private @Nullable MemorySegment input;
     private @Nullable MemorySegment output;
     private @Nullable ByteBuffer source;
@@ -68,9 +64,9 @@ final class PacketDeflater {
 
     private PacketDeflater(Arena arena, NativeDeflater l1, NativeDeflater l4, NativeDeflater l6) {
         this.arena = arena;
-        this.level1 = l1;
-        this.level4 = l4;
-        this.level6 = l6;
+        this.byLevel[1] = l1;
+        this.byLevel[4] = l4;
+        this.byLevel[6] = l6;
     }
 
     private static @Nullable PacketDeflater create() {
@@ -86,19 +82,21 @@ final class PacketDeflater {
 
     private NativeDeflater compressorFor(int length) {
         int cfg = org.spigotmc.PillowConfig.packetDeflateLevel();
-        if (cfg == FastDeflater.DEFAULT_LEVEL) {
-            if (length < 2048) return this.level1;
-            if (length < 16384) return this.level4;
-            return this.level6;
+        if (cfg < 0) {
+            if (length < 2048) return this.byLevel[1];
+            if (length < 16384) return this.byLevel[4];
+            return this.byLevel[6];
         }
-        if (cfg == 1) return this.level1;
-        if (cfg == 4) return this.level4;
-        if (cfg == 6) return this.level6;
-        if (this.customCompressor == null || this.customLevel != cfg) {
-            this.customLevel = cfg;
-            this.customCompressor = NativeDeflater.create(this.arena, cfg);
+        int level = Math.min(cfg, 9);
+        NativeDeflater comp = this.byLevel[level];
+        if (comp == null) {
+            comp = NativeDeflater.create(this.arena, level);
+            if (comp == null) {
+                return this.byLevel[6];
+            }
+            this.byLevel[level] = comp;
         }
-        return this.customCompressor != null ? this.customCompressor : this.level6;
+        return comp;
     }
 
     private void ensureCopyWorkspace() {
