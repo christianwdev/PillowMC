@@ -144,7 +144,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         int[] govSummary = verifyWave7MemoryGovernorAndLauncher();
         int rtreeChecks = verifyWave7ClimateRTreeParity();
         int commodoreChecks = verifyWave7LazyCommodore();
-        int snbtChecks = verifyWave7SnbtSharedRule();
+        int snbtChecks = verifyWave7SnbtSharedRule(server);
         int idChecks = verifyWave7IdentifierParity();
 
         return "states=" + blockStatesChecked
@@ -2888,8 +2888,60 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private static List<com.mojang.brigadier.suggestion.Suggestion> parseGrammarForSuggestions(MinecraftServer server, Object grammar, String partial) throws Exception {
+        com.mojang.brigadier.suggestion.SuggestionsBuilder builder =
+                new com.mojang.brigadier.suggestion.SuggestionsBuilder(partial, 0);
+        try {
+            Method m = null;
+            for (Method cand : grammar.getClass().getMethods()) {
+                if ("parseForSuggestions".equals(cand.getName())) {
+                    m = cand;
+                    break;
+                }
+            }
+            if (m == null) {
+                throw new NoSuchMethodException("parseForSuggestions not found on " + grammar.getClass());
+            }
+            java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions> fut;
+            if (m.getParameterCount() == 1) {
+                fut = (java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions>) m.invoke(grammar, builder);
+            } else {
+                Class<?> factoryClass = m.getParameterTypes()[1];
+                Class<?> stateClass = Class.forName("net.minecraft.util.parsing.packrat.commands.CommandParserState");
+                Method simpleReader = stateClass.getMethod("simple", com.mojang.brigadier.StringReader.class);
+                Method simpleStr = stateClass.getMethod("simple", String.class);
+                Object factory = java.lang.reflect.Proxy.newProxyInstance(
+                        factoryClass.getClassLoader(),
+                        new Class<?>[]{factoryClass},
+                        (proxy, method, args) -> {
+                            if ("create".equals(method.getName()) && args != null && args.length == 2) {
+                                return (args[1] instanceof com.mojang.brigadier.StringReader)
+                                        ? simpleReader.invoke(null, args[1])
+                                        : simpleStr.invoke(null, args[1]);
+                            }
+                            return null;
+                        });
+                Class<?> parseCtxClass = Class.forName("net.minecraft.commands.ParseContext");
+                Object parseCtx = parseCtxClass.getMethod("of", net.minecraft.commands.CommandSourceStack.class)
+                        .invoke(null, server.createCommandSourceStack());
+                var cmdCtx = new com.mojang.brigadier.context.CommandContext<>(
+                        parseCtx, partial, Map.of(), null, null, List.of(),
+                        com.mojang.brigadier.context.StringRange.at(0), null, null, false);
+                fut = (java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions>)
+                        m.invoke(grammar, cmdCtx, factory, builder);
+            }
+            return fut.get(5, TimeUnit.SECONDS).getList();
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof Exception ex) throw ex;
+            if (cause instanceof Error err) throw err;
+            throw ite;
+        }
+    }
+
     // 14. Wave 7: Shared SNBT Top Rule Immutability, Fresh Empty Containers & Concurrency
-    private int verifyWave7SnbtSharedRule() throws Exception {
+    private int verifyWave7SnbtSharedRule(MinecraftServer server) throws Exception {
         var gLoot = net.minecraft.commands.arguments.ResourceOrIdArgument.createGrammar(
                 Registries.LOOT_TABLE, net.minecraft.nbt.NbtOps.INSTANCE);
         var gPred = net.minecraft.commands.arguments.ResourceOrIdArgument.createGrammar(
@@ -2991,10 +3043,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
 
         // Tab-suggestion parity between shared-rule grammar (NbtOps) and unshared Vanilla createGrammar (JavaOps)
         for (String partial : new String[]{"{a:", "[B;", "tr", "{a:tr", "{a:[1,"}) {
-            var expectedSugg = gJava.parseForSuggestions(new com.mojang.brigadier.suggestion.SuggestionsBuilder(partial, 0))
-                    .get(5, TimeUnit.SECONDS).getList();
-            var actualSugg = gLoot.parseForSuggestions(new com.mojang.brigadier.suggestion.SuggestionsBuilder(partial, 0))
-                    .get(5, TimeUnit.SECONDS).getList();
+            var expectedSugg = parseGrammarForSuggestions(server, gJava, partial);
+            var actualSugg = parseGrammarForSuggestions(server, gLoot, partial);
             check(expectedSugg.equals(actualSugg),
                     "SNBT parseForSuggestions diverged for '" + partial + "': " + actualSugg + " vs " + expectedSugg);
         }

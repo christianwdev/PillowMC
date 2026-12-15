@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index e55b0fc..8a2fa6c 100644
+index e55b0fc..298b092 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
 @@ -52,11 +52,695 @@ public class Climate {
@@ -713,16 +713,16 @@ index e55b0fc..8a2fa6c 100644
 +                    // PillowMC start - construct flat Leaf array directly without intermediate Stream/ImmutableList allocations
 +                    int n = values.size();
 +                    Climate.RTree.Node<T>[] leaves = new Climate.RTree.Node[n];
-+                    for (int i = 0; i < n; ++i) {
-+                        Pair<Climate.ParameterPoint, T> pair = values.get(i);
-+                        leaves[i] = new Climate.RTree.Leaf<T>(pair.getFirst(), pair.getSecond());
++                    int leafIdx = 0;
++                    for (Pair<Climate.ParameterPoint, T> pair : values) {
++                        leaves[leafIdx++] = new Climate.RTree.Leaf<T>(pair.getFirst(), pair.getSecond());
 +                    }
 +                    return new Climate.RTree<T>(buildArray(j, leaves, childrenPerNode));
 +                    // PillowMC end
                  }
              }
          }
-@@ -84,57 +772,243 @@ public class Climate {
+@@ -84,57 +772,250 @@ public class Climate {
          private static <T> Climate.RTree.Node<T> build(int dimensions, List<? extends Climate.RTree.Node<T>> children, int childrenPerNode) {
              if (children.isEmpty()) {
                  throw new IllegalStateException("Need at least one child to build a node");
@@ -875,6 +875,13 @@ index e55b0fc..8a2fa6c 100644
 -                    return build(dimensions, Arrays.asList(climate_rtree_subtree1.children), childrenPerNode);
 -                }).collect(Collectors.toList()));
 +            sort(subTrees, dimensions, bestDim, true);
++            // Release scratch arrays before recursing so interpreted/C1 boot frames cannot pin them live.
++            mins = null;
++            maxs = null;
++            mids = null;
++            order = null;
++            tmp = null;
++            bestOrder = null;
 +            Climate.RTree.Node<T>[] builtChildren = new Climate.RTree.Node[subTrees.size()];
 +            for (int idx = 0, sz = subTrees.size(); idx < sz; ++idx) {
 +                builtChildren[idx] = buildArray(dimensions, subTrees.get(idx).children, childrenPerNode);
@@ -1002,7 +1009,7 @@ index e55b0fc..8a2fa6c 100644
          }
  
          private static <T> Comparator<Climate.RTree.Node<T>> comparator(int dimension, boolean absolute) {
-@@ -176,32 +1050,136 @@ public class Climate {
+@@ -176,32 +1057,136 @@ public class Climate {
              return i;
          }
  
@@ -1153,7 +1160,7 @@ index e55b0fc..8a2fa6c 100644
              return climate_rtree_leaf.value;
          }
  
-@@ -214,6 +1192,10 @@ public class Climate {
+@@ -214,6 +1199,10 @@ public class Climate {
                  this.parameterSpace = (Climate.Parameter[]) parameterSpace.toArray(new Climate.Parameter[0]);
              }
  
@@ -1164,7 +1171,7 @@ index e55b0fc..8a2fa6c 100644
              protected abstract Climate.RTree.Leaf<T> search(long[] target, Climate.RTree.@Nullable Leaf<T> candidate, Climate.DistanceMetric<T> distanceMetric);
  
              protected long distance(long[] target) {
-@@ -236,7 +1218,15 @@ public class Climate {
+@@ -236,7 +1225,15 @@ public class Climate {
              private final T value;
  
              private Leaf(Climate.ParameterPoint parameterPoint, T value) {
@@ -1181,7 +1188,7 @@ index e55b0fc..8a2fa6c 100644
                  this.value = value;
              }
  
-@@ -251,8 +1241,21 @@ public class Climate {
+@@ -251,8 +1248,21 @@ public class Climate {
              private final Climate.RTree.Node<T>[] children;
  
              public SubTree(List<? extends Climate.RTree.Node<T>> children) {
@@ -1204,7 +1211,7 @@ index e55b0fc..8a2fa6c 100644
  
              public SubTree(List<Climate.Parameter> parameterSpace, List<? extends Climate.RTree.Node<T>> children) {
                  super(parameterSpace);
-@@ -289,7 +1292,7 @@ public class Climate {
+@@ -289,7 +1299,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -1213,7 +1220,7 @@ index e55b0fc..8a2fa6c 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).validate(Climate.ParameterList::validate).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -306,8 +1309,10 @@ public class Climate {
+@@ -306,8 +1316,10 @@ public class Climate {
                      T t1 = (T) pair1.getSecond();
  
                      if (!t0.equals(t1) && climate_parameterpoint.offset() == climate_parameterpoint1.offset() && allNoiseParametersOverlap(climate_parameterpoint, climate_parameterpoint1)) {
@@ -1225,7 +1232,7 @@ index e55b0fc..8a2fa6c 100644
                          });
                      }
                  }
-@@ -367,11 +1372,59 @@ public class Climate {
+@@ -367,11 +1379,59 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {

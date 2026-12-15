@@ -51,6 +51,7 @@ public final class PillowMemoryGovernor {
     private static volatile boolean nettyCapped;
     private static volatile boolean nativeTrimAvailable;
     private static volatile @org.jspecify.annotations.Nullable MethodHandle mallocTrimHandle;
+    private static volatile boolean hasNativeTrimmed;
     private static volatile long lastNativeTrimNanos;
     private static volatile @org.jspecify.annotations.Nullable ExecutorService trimExecutor;
 
@@ -146,10 +147,12 @@ public final class PillowMemoryGovernor {
         } catch (Throwable ignored) {
         }
 
+        // Write periodicPaused BEFORE publishing periodicManaged so concurrent onServerTick
+        // cannot observe periodicManaged=true and have its pause overwritten by false.
         minFreeManaged = minManaged;
         maxFreeManaged = maxManaged;
-        periodicManaged = periodicOk;
         periodicPaused = false;
+        periodicManaged = periodicOk;
         gcManaged = minManaged || maxManaged || periodicOk;
     }
 
@@ -233,11 +236,11 @@ public final class PillowMemoryGovernor {
     }
 
     /**
-     * Lightweight per-tick hook. Runs only once every 20 ticks with zero allocations.
+     * Lightweight per-tick hook. Runs only once every 32 ticks with zero allocations after server ready.
      * Pauses periodic G1 uncommit cycles during heavy tick load and re-enables them once healthy.
      */
     public static void onServerTick(float smoothedTickMs, int tickCount) {
-        if (!enabled || (tickCount & 31) != 0) {
+        if (!enabled || !READY_GC_APPLIED.get() || (tickCount & 31) != 0) {
             return;
         }
         if (periodicManaged) {
@@ -249,7 +252,7 @@ public final class PillowMemoryGovernor {
                 periodicPaused = false;
             }
         }
-        if (nativeTrimAvailable && smoothedTickMs <= 20.0F && (tickCount & 255) == 0) {
+        if (nativeTrimAvailable && smoothedTickMs <= 20.0F && tickCount > 0 && (tickCount & 255) == 0) {
             requestNativeTrimAsync();
         }
     }
@@ -270,24 +273,29 @@ public final class PillowMemoryGovernor {
             return;
         }
         long now = System.nanoTime();
-        if (now - lastNativeTrimNanos < NATIVE_TRIM_MIN_INTERVAL_NANOS) {
+        if (hasNativeTrimmed && now - lastNativeTrimNanos < NATIVE_TRIM_MIN_INTERVAL_NANOS) {
             return;
         }
         if (!TRIM_IN_FLIGHT.compareAndSet(false, true)) {
             return;
         }
         lastNativeTrimNanos = now;
-        ExecutorService exec = getTrimExecutor();
-        exec.execute(() -> {
-            try {
-                int ignored = (int) mh.invokeExact(0L);
-            } catch (Throwable t) {
-                nativeTrimAvailable = false;
-                mallocTrimHandle = null;
-            } finally {
-                TRIM_IN_FLIGHT.set(false);
-            }
-        });
+        hasNativeTrimmed = true;
+        try {
+            ExecutorService exec = getTrimExecutor();
+            exec.execute(() -> {
+                try {
+                    int ignored = (int) mh.invokeExact(0L);
+                } catch (Throwable t) {
+                    nativeTrimAvailable = false;
+                    mallocTrimHandle = null;
+                } finally {
+                    TRIM_IN_FLIGHT.set(false);
+                }
+            });
+        } catch (Throwable submitError) {
+            TRIM_IN_FLIGHT.set(false);
+        }
     }
 
     private static ExecutorService getTrimExecutor() {
