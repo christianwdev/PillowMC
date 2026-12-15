@@ -60,14 +60,14 @@ public final class PillowConfig {
     static {
         reg("settings.compression.fast-deflate", "boolean", "true", true, true, "pillowmc.fastDeflate",
                 "Use PillowMC's pure-Java HT4 FastDeflater (~3.8x faster than JDK Deflater, 0 native deps)");
-        reg("settings.compression.packet-deflate-level", "int(0..9)", String.valueOf(FastDeflater.DEFAULT_LEVEL), true, true, "pillowmc.packetDeflateLevel",
-                "Packet compression level (0=store, 1=fastest default, 9=smallest)");
+        reg("settings.compression.packet-deflate-level", "int(-1..9)", String.valueOf(Deflater.DEFAULT_COMPRESSION), true, true, "pillowmc.packetDeflateLevel",
+                "Packet compression level (-1=auto-tiered L1/L4/L6 for native libdeflate or L6 for FastDeflater, 0=store, 1..9=fixed)");
         reg("settings.compression.chunk-deflate-level", "int(-1..9)", String.valueOf(Deflater.DEFAULT_COMPRESSION), true, true, "pillowmc.deflateLevel",
                 "Anvil chunk zlib compression level (-1=default, 0..9)");
         reg("settings.compression.adaptive-chunk-deflate", "boolean", "false", true, true, "pillowmc.adaptiveDeflate",
                 "Adapt chunk compression level based on payload compressibility");
-        reg("settings.compression.native-packets", "boolean", "false", true, true, "pillowmc.nativePackets",
-                "Use optional native libdeflate for network packets when loaded");
+        reg("settings.compression.native-packets", "boolean", "true", true, true, "pillowmc.nativePackets",
+                "Use bundled native MIT libdeflate for network packets when available");
         reg("settings.compression.libdeflate-path", "string", "", false, false, "pillowmc.libdeflate",
                 "Optional path to native libdeflate shared library (filesystem/JVM-property only, restart required)");
         reg("settings.worldgen.serial-features", "boolean", "false", false, true, "pillowmc.serialFeatures",
@@ -102,10 +102,10 @@ public final class PillowConfig {
 
     // Backing values from pillow.yml (initialized to production defaults so unit tests without init() match exactly).
     private static volatile boolean cfgFastDeflate = true;
-    private static volatile int cfgPacketDeflateLevel = FastDeflater.DEFAULT_LEVEL;
+    private static volatile int cfgPacketDeflateLevel = Deflater.DEFAULT_COMPRESSION;
     private static volatile int cfgChunkDeflateLevel = Deflater.DEFAULT_COMPRESSION;
     private static volatile boolean cfgAdaptiveChunkDeflate = false;
-    private static volatile boolean cfgNativePackets = false;
+    private static volatile boolean cfgNativePackets = true;
     private static volatile String cfgLibdeflatePath = "";
     private static volatile boolean cfgSerialFeatures = false;
     private static volatile boolean cfgSerialFeaturesLatched = false;
@@ -175,10 +175,10 @@ public final class PillowConfig {
         List<String> warnings = new ArrayList<>();
 
         boolean fastDeflateVal = getBoolean(yaml, "settings.compression.fast-deflate", true);
-        int rawPacketLevel = getInt(yaml, "settings.compression.packet-deflate-level", FastDeflater.DEFAULT_LEVEL);
+        int rawPacketLevel = getInt(yaml, "settings.compression.packet-deflate-level", Deflater.DEFAULT_COMPRESSION);
         int packetLevelVal = clampPacketLevel(rawPacketLevel);
         if (packetLevelVal != rawPacketLevel) {
-            warnings.add("settings.compression.packet-deflate-level=" + rawPacketLevel + " out of range 0..9 (using " + packetLevelVal + ")");
+            warnings.add("settings.compression.packet-deflate-level=" + rawPacketLevel + " out of range -1..9 (using " + packetLevelVal + ")");
         }
         int rawChunkLevel = getInt(yaml, "settings.compression.chunk-deflate-level", Deflater.DEFAULT_COMPRESSION);
         int chunkLevelVal = clampChunkLevel(rawChunkLevel);
@@ -186,7 +186,7 @@ public final class PillowConfig {
             warnings.add("settings.compression.chunk-deflate-level=" + rawChunkLevel + " out of range -1..9 (using " + chunkLevelVal + ")");
         }
         boolean adaptiveDeflateVal = getBoolean(yaml, "settings.compression.adaptive-chunk-deflate", false);
-        boolean nativePacketsVal = getBoolean(yaml, "settings.compression.native-packets", false);
+        boolean nativePacketsVal = getBoolean(yaml, "settings.compression.native-packets", true);
         String libdeflateVal = getString(yaml, "settings.compression.libdeflate-path", "").trim();
 
         boolean serialFeaturesVal = getBoolean(yaml, "settings.worldgen.serial-features", false);
@@ -458,7 +458,7 @@ public final class PillowConfig {
 
     private static boolean isIntInRange(String key, int val) {
         return switch (key) {
-            case "settings.compression.packet-deflate-level" -> val >= 0 && val <= 9;
+            case "settings.compression.packet-deflate-level" -> val >= -1 && val <= 9;
             case "settings.compression.chunk-deflate-level" -> val >= -1 && val <= 9;
             case "settings.storage.auto-compact-slack-percent" -> val >= 0 && val <= 90;
             case "settings.pregen.max-in-flight-tiles" -> val >= 0 && val <= 16;
@@ -486,7 +486,8 @@ public final class PillowConfig {
     }
 
     private static int clampPacketLevel(int level) {
-        return level >= 0 && level <= 9 ? level : FastDeflater.DEFAULT_LEVEL;
+        return (level == Deflater.DEFAULT_COMPRESSION || (level >= 0 && level <= 9))
+                ? level : Deflater.DEFAULT_COMPRESSION;
     }
 
     private static int clampChunkLevel(int level) {

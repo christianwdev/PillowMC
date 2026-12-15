@@ -84,27 +84,14 @@ PILLOW_API void pillow_perlin_shifted_y0(
         const float *g4);
 
 /**
- * RFC 1950/1951 zlib encoder using caller-provided reusable scratch buffers.
- *
- * b4:     32768 ints (4-way bucket hash table, zeroed/epoched by caller or inside)
- * h3:     16384 ints (1-way 3-byte hash table)
- * tokens: >= 65537 ints
- * epoch:  in/out base epoch (caller keeps monotonic epoch across calls, or passes 0 to zero tables)
- *
- * Returns compressed byte count >= 0, or -1 on error / insufficient outMax.
+ * Hardware AES-128/CFB8 via upstream Mbed TLS 3.6 LTS (Apache-2.0).
+ * Activates only when constant-time hardware AES-NI or ARMv8 Crypto CE is present.
  */
-PILLOW_API int32_t pillow_deflate_zlib(
-        const uint8_t *in,
-        int32_t inOff,
-        int32_t inLen,
-        uint8_t *out,
-        int32_t outOff,
-        int32_t outMax,
-        int32_t level,
-        int32_t *b4,
-        int32_t *h3,
-        int32_t *tokens,
-        int32_t *epochInOut);
+PILLOW_API int32_t pillow_aes_hw_available(void);
+PILLOW_API void *pillow_aes128_cfb8_alloc(const uint8_t *key16, const uint8_t *iv16);
+PILLOW_API int32_t pillow_aes128_cfb8_crypt(
+        void *handle, int32_t encrypt, const uint8_t *in, uint8_t *out, int32_t len);
+PILLOW_API void pillow_aes128_cfb8_free(void *handle);
 
 #ifdef __cplusplus
 }

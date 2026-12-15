@@ -963,10 +963,10 @@ public final class VerifySafetyHardening {
             org.spigotmc.PillowConfig.init(cfg.toFile());
             check(Files.isRegularFile(cfg), "PillowConfig.init must create pillow.yml");
             check(org.spigotmc.PillowConfig.fastDeflate(), "default fastDeflate must be true");
-            check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "default packetDeflateLevel mismatch");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "default packetDeflateLevel mismatch");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "default chunkDeflateLevel mismatch");
             check(!org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "default adaptiveChunkDeflate must be false");
-            check(!org.spigotmc.PillowConfig.nativePackets(), "default nativePackets must be false");
+            check(org.spigotmc.PillowConfig.nativePackets(), "default nativePackets must be true");
             check(org.spigotmc.PillowConfig.libdeflatePath() == null, "default libdeflatePath must be null");
             check(!org.spigotmc.PillowConfig.serialFeatures(), "default serialFeatures must be false");
             check(org.spigotmc.PillowConfig.parallelLighting(), "default parallelLighting must be true");
@@ -982,7 +982,7 @@ public final class VerifySafetyHardening {
                     + "    packet-deflate-level: 3\n"
                     + "    chunk-deflate-level: 4\n"
                     + "    adaptive-chunk-deflate: true\n"
-                    + "    native-packets: true\n"
+                    + "    native-packets: false\n"
                     + "  worldgen:\n"
                     + "    serial-features: true\n"
                     + "    parallel-lighting: false\n"
@@ -997,7 +997,7 @@ public final class VerifySafetyHardening {
             check(org.spigotmc.PillowConfig.packetDeflateLevel() == 3, "reloaded packetDeflateLevel must be 3");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == 4, "reloaded chunkDeflateLevel must be 4");
             check(org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "reloaded adaptiveChunkDeflate must be true");
-            check(org.spigotmc.PillowConfig.nativePackets(), "reloaded nativePackets must be true");
+            check(!org.spigotmc.PillowConfig.nativePackets(), "reloaded nativePackets must be false");
             check(!org.spigotmc.PillowConfig.serialFeatures(), "serialFeatures must stay latched at startup across reload");
             check(!org.spigotmc.PillowConfig.parallelLighting(), "reloaded parallelLighting must be false");
             check(!org.spigotmc.PillowConfig.tickPacketBatching(), "reloaded tickPacketBatching must be false");
@@ -1048,7 +1048,7 @@ public final class VerifySafetyHardening {
                     + "  pregen:\n"
                     + "    max-in-flight-tiles: 50\n");
             check(org.spigotmc.PillowConfig.reload(), "reload with out-of-range ints must clamp cleanly");
-            check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "out-of-range packet level must fallback");
+            check(org.spigotmc.PillowConfig.packetDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "out-of-range packet level must fallback");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "out-of-range chunk level must fallback");
             check(org.spigotmc.PillowConfig.pregenMaxInFlightTiles() == 16, "pregen max-in-flight must clamp to 16");
 

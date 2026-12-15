@@ -14,13 +14,26 @@ import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
-/** One single-threaded libdeflate compressor per writer. The owning arena releases the native handle. */
+/**
+ * Single-threaded libdeflate zlib compressor/decompressor bound to an {@link Arena} lifetime.
+ *
+ * <p>Uses PillowMC's bundled upstream MIT {@code libdeflate v1.27} via {@link PillowNativeSimd}
+ * by default with zero configuration, or an administrator-configured {@code libdeflate-path}
+ * when explicitly specified in {@code pillow.yml} / {@code -Dpillowmc.libdeflate}.
+ */
 public final class NativeDeflater {
+    public static final int LIBDEFLATE_SUCCESS = 0;
+    public static final int LIBDEFLATE_BAD_DATA = 1;
+    public static final int LIBDEFLATE_SHORT_OUTPUT = 2;
+    public static final int LIBDEFLATE_INSUFFICIENT_SPACE = 3;
+
     private static final @Nullable Bindings LIBRARY = load();
 
     private record Bindings(
+            boolean bundled,
             MethodHandle allocate, MethodHandle compress, MethodHandle free,
-            MethodHandle allocDecompressor, MethodHandle decompress, MethodHandle freeDecompressor) {
+            MethodHandle allocDecompressor, MethodHandle decompress,
+            @Nullable MethodHandle decompressEx, MethodHandle freeDecompressor) {
         void release(MemorySegment compressor) {
             try {
                 free.invokeExact(compressor);
@@ -39,46 +52,79 @@ public final class NativeDeflater {
     }
 
     private static @Nullable Bindings load() {
+        if (ADDRESS.byteSize() != 8) {
+            return null;
+        }
         String path = org.spigotmc.PillowConfig.libdeflatePath();
-        if (path == null || path.isEmpty()) return null;
-        try {
-            if (!NativeDeflater.class.getModule().isNativeAccessEnabled() || ADDRESS.byteSize() != 8) {
-                throw new IllegalStateException("Requires a 64-bit JVM with --enable-native-access=ALL-UNNAMED");
+        if (path != null && !path.isEmpty()) {
+            try {
+                if (!NativeDeflater.class.getModule().isNativeAccessEnabled()) {
+                    throw new IllegalStateException("Requires a 64-bit JVM with --enable-native-access=ALL-UNNAMED");
+                }
+                Path file = Path.of(path);
+                if (!file.isAbsolute()) {
+                    throw new IllegalArgumentException("Expected an absolute library path");
+                }
+                SymbolLookup lib = SymbolLookup.libraryLookup(file, Arena.global());
+                Bindings bindings = bind(lib, false);
+                LogUtils.getLogger().info("Loaded external libdeflate for chunk and packet I/O from {}", file);
+                org.spigotmc.PillowConfig.markLibdeflateLoaded();
+                return bindings;
+            } catch (RuntimeException | LinkageError failure) {
+                LogUtils.getLogger().warn("Cannot load external libdeflate, using Java fallback", failure);
+                return null;
             }
-            Path file = Path.of(path);
-            if (!file.isAbsolute()) throw new IllegalArgumentException("Expected an absolute library path");
-            Linker linker = Linker.nativeLinker();
-            SymbolLookup lib = SymbolLookup.libraryLookup(file, Arena.global());
-            Bindings bindings = new Bindings(
-                linker.downcallHandle(lib.findOrThrow("libdeflate_alloc_compressor"),
-                    FunctionDescriptor.of(ADDRESS, JAVA_INT)),
-                linker.downcallHandle(lib.findOrThrow("libdeflate_zlib_compress"),
-                    FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG)),
-                linker.downcallHandle(lib.findOrThrow("libdeflate_free_compressor"),
-                    FunctionDescriptor.ofVoid(ADDRESS)),
-                linker.downcallHandle(lib.findOrThrow("libdeflate_alloc_decompressor"),
-                    FunctionDescriptor.of(ADDRESS)),
-                linker.downcallHandle(lib.findOrThrow("libdeflate_zlib_decompress"),
-                    FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS)),
-                linker.downcallHandle(lib.findOrThrow("libdeflate_free_decompressor"),
-                    FunctionDescriptor.ofVoid(ADDRESS)));
-            LogUtils.getLogger().info("Loaded libdeflate for Anvil chunk I/O from {}", file);
+        }
+
+        // Zero-config default: reuse upstream MIT libdeflate v1.27 statically linked into PillowNativeSimd
+        SymbolLookup bundled = PillowNativeSimd.symbolLookup();
+        if (bundled == null) {
+            return null;
+        }
+        try {
+            Bindings bindings = bind(bundled, true);
+            LogUtils.getLogger().info("Loaded bundled MIT libdeflate v1.27 via PillowNativeSimd ({})", PillowNativeSimd.backendName());
             org.spigotmc.PillowConfig.markLibdeflateLoaded();
             return bindings;
         } catch (RuntimeException | LinkageError failure) {
-            LogUtils.getLogger().warn("Cannot load libdeflate, using JDK compression", failure);
+            LogUtils.getLogger().warn("Cannot bind bundled libdeflate, using Java fallback", failure);
             return null;
         }
+    }
+
+    private static Bindings bind(SymbolLookup lib, boolean bundled) {
+        Linker linker = Linker.nativeLinker();
+        MethodHandle decompEx = lib.find("libdeflate_zlib_decompress_ex")
+                .map(sym -> linker.downcallHandle(sym,
+                        FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS)))
+                .orElse(null);
+        return new Bindings(
+                bundled,
+                linker.downcallHandle(lib.findOrThrow("libdeflate_alloc_compressor"),
+                        FunctionDescriptor.of(ADDRESS, JAVA_INT)),
+                linker.downcallHandle(lib.findOrThrow("libdeflate_zlib_compress"),
+                        FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG)),
+                linker.downcallHandle(lib.findOrThrow("libdeflate_free_compressor"),
+                        FunctionDescriptor.ofVoid(ADDRESS)),
+                linker.downcallHandle(lib.findOrThrow("libdeflate_alloc_decompressor"),
+                        FunctionDescriptor.of(ADDRESS)),
+                linker.downcallHandle(lib.findOrThrow("libdeflate_zlib_decompress"),
+                        FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS)),
+                decompEx,
+                linker.downcallHandle(lib.findOrThrow("libdeflate_free_decompressor"),
+                        FunctionDescriptor.ofVoid(ADDRESS)));
     }
 
     /** Single-threaded libdeflate decompressor bound to an Arena lifetime. */
     public static final class Inflater {
         private final MemorySegment decompressor;
         private final MethodHandle decompress;
+        private final @Nullable MethodHandle decompressEx;
 
-        private Inflater(MemorySegment decompressor, MethodHandle decompress) {
+        private Inflater(MemorySegment decompressor, MethodHandle decompress, @Nullable MethodHandle decompressEx) {
             this.decompressor = decompressor;
             this.decompress = decompress;
+            this.decompressEx = decompressEx;
         }
 
         public static @Nullable Inflater create(Arena arena) {
@@ -93,12 +139,16 @@ public final class NativeDeflater {
                     LIBRARY.releaseDecompressor(handle);
                     throw failure;
                 }
-                return new Inflater(owned, LIBRARY.decompress);
+                return new Inflater(owned, LIBRARY.decompress, LIBRARY.decompressEx);
             } catch (Throwable failure) {
                 if (failure instanceof Error error) throw error;
                 LogUtils.getLogger().warn("Cannot allocate libdeflate decompressor, using JDK Inflater", failure);
                 return null;
             }
+        }
+
+        public boolean supportsExactDecompress() {
+            return this.decompressEx != null;
         }
 
         /** Returns decompressed byte count on LIBDEFLATE_SUCCESS (0), or -1 on any fallback/error status. */
@@ -111,7 +161,36 @@ public final class NativeDeflater {
             }
             try {
                 int status = (int) decompress.invokeExact(decompressor, input, length, output, output.byteSize(), actualOutSize);
-                return status == 0 ? actualOutSize.get(JAVA_LONG, 0L) : -1L;
+                return status == LIBDEFLATE_SUCCESS ? actualOutSize.get(JAVA_LONG, 0L) : -1L;
+            } catch (Throwable failure) {
+                if (failure instanceof Error error) throw error;
+                throw new IllegalStateException(failure);
+            }
+        }
+
+        /**
+         * Exact zlib decompression via {@code libdeflate_zlib_decompress_ex}, returning the raw
+         * {@code libdeflate_result} status and populating both {@code actualInSize} and {@code actualOutSize}.
+         * Returns {@code -1} if {@code libdeflate_zlib_decompress_ex} is unavailable.
+         */
+        public int decompressExact(
+                MemorySegment input, long inLength,
+                MemorySegment output, long outLength,
+                MemorySegment actualInSize, MemorySegment actualOutSize) {
+            if (this.decompressEx == null) {
+                return -1;
+            }
+            java.util.Objects.checkFromIndexSize(0L, inLength, input.byteSize());
+            java.util.Objects.checkFromIndexSize(0L, outLength, output.byteSize());
+            if (!input.isNative() || !output.isNative() || output.isReadOnly()
+                    || !actualInSize.isNative() || actualInSize.isReadOnly() || actualInSize.byteSize() < 8L
+                    || !actualOutSize.isNative() || actualOutSize.isReadOnly() || actualOutSize.byteSize() < 8L
+                    || input.asOverlappingSlice(output).isPresent()) {
+                throw new IllegalArgumentException("Expected separate native buffers and writable outputs");
+            }
+            try {
+                return (int) decompressEx.invokeExact(
+                        decompressor, input, inLength, output, outLength, actualInSize, actualOutSize);
             } catch (Throwable failure) {
                 if (failure instanceof Error error) throw error;
                 throw new IllegalStateException(failure);
@@ -131,6 +210,10 @@ public final class NativeDeflater {
         return LIBRARY != null;
     }
 
+    public static boolean isBundled() {
+        return LIBRARY != null && LIBRARY.bundled();
+    }
+
     public static @Nullable NativeDeflater create(Arena arena, int level) {
         if (LIBRARY == null) return null;
         try {
@@ -146,7 +229,7 @@ public final class NativeDeflater {
             return new NativeDeflater(owned, LIBRARY.compress);
         } catch (Throwable failure) {
             if (failure instanceof Error error) throw error;
-            LogUtils.getLogger().warn("Cannot allocate libdeflate compressor, using JDK compression", failure);
+            LogUtils.getLogger().warn("Cannot allocate libdeflate compressor, using Java compression", failure);
             return null;
         }
     }

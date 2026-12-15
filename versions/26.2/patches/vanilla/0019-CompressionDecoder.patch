@@ -1,0 +1,224 @@
+diff --git a/src/main/java/net/minecraft/network/CompressionDecoder.java b/src/main/java/net/minecraft/network/CompressionDecoder.java
+index ab73ab7..0b7226f 100644
+--- a/src/main/java/net/minecraft/network/CompressionDecoder.java
++++ b/src/main/java/net/minecraft/network/CompressionDecoder.java
+@@ -4,31 +4,90 @@ import io.netty.buffer.ByteBuf;
+ import io.netty.channel.ChannelHandlerContext;
+ import io.netty.handler.codec.ByteToMessageDecoder;
+ import io.netty.handler.codec.DecoderException;
++import java.lang.foreign.Arena;
++import java.lang.foreign.MemorySegment;
+ import java.nio.ByteBuffer;
+ import java.util.List;
+ import java.util.zip.DataFormatException;
+ import java.util.zip.Inflater;
++import net.minecraft.util.NativeDeflater;
++import org.jspecify.annotations.Nullable;
++
++import static java.lang.foreign.ValueLayout.JAVA_LONG;
+ 
+ public class CompressionDecoder extends ByteToMessageDecoder {
+ 
+     public static final int MAXIMUM_COMPRESSED_LENGTH = 2097152;
+     public static final int MAXIMUM_UNCOMPRESSED_LENGTH = 8388608;
+-    private final Inflater inflater;
++    // PillowMC: bounded fast-path limit for zero-copy per-event-loop libdeflate decompression
++    private static final int NATIVE_OUT_LIMIT = 256 * 1024;
++    private static final int NATIVE_IN_COPY_LIMIT = 128 * 1024;
++
++    private static final ThreadLocal<@Nullable NativeInflateScratch> NATIVE_SCRATCH =
++            ThreadLocal.withInitial(NativeInflateScratch::create);
++
++    private static final class NativeInflateScratch {
++        private final Arena arena;
++        private final NativeDeflater.Inflater inflater;
++        private final MemorySegment actualIn;
++        private final MemorySegment actualOut;
++        private final MemorySegment inCopy;
++        private final ByteBuffer inCopyBuf;
++
++        private NativeInflateScratch(Arena arena, NativeDeflater.Inflater inflater) {
++            this.arena = arena;
++            this.inflater = inflater;
++            this.actualIn = arena.allocate(8L, 8L);
++            this.actualOut = arena.allocate(8L, 8L);
++            this.inCopy = arena.allocate(NATIVE_IN_COPY_LIMIT);
++            this.inCopyBuf = this.inCopy.asByteBuffer();
++        }
++
++        private static @Nullable NativeInflateScratch create() {
++            if (!NativeDeflater.available()) {
++                return null;
++            }
++            Arena arena = Arena.ofAuto();
++            NativeDeflater.Inflater inf = NativeDeflater.Inflater.create(arena);
++            if (inf == null || !inf.supportsExactDecompress()) {
++                return null;
++            }
++            return new NativeInflateScratch(arena, inf);
++        }
++    }
++
++    // PillowMC: allocate JDK Inflater lazily — saves ~32-40 KiB off-heap zlib state per connection
++    // when libdeflate handles compressed frames or when connections only send uncompressed frames.
++    private @Nullable Inflater inflater;
+     private int threshold;
+     private boolean validateDecompressed;
+ 
+     public CompressionDecoder(int threshold, boolean validateDecompressed) {
+         this.threshold = threshold;
+         this.validateDecompressed = validateDecompressed;
+-        this.inflater = new Inflater();
++    }
++
++    @Override
++    protected void handlerRemoved0(ChannelHandlerContext ctx) throws Exception {
++        // PillowMC: release native zlib Inflater immediately on channel teardown if ever allocated
++        Inflater inf = this.inflater;
++        if (inf != null) {
++            this.inflater = null;
++            inf.end();
++        }
++        super.handlerRemoved0(ctx);
+     }
+ 
+     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+         int i = VarInt.read(in);
+ 
+         if (i == 0) {
+-            out.add(in.readBytes(in.readableBytes()));
++            // PillowMC: zero-copy retained slice for uncompressed packets
++            out.add(in.readRetainedSlice(in.readableBytes()));
+         } else {
++            if (i < 0) {
++                throw new DecoderException("Badly compressed packet - negative uncompressed size of " + i);
++            }
+             if (this.validateDecompressed) {
+                 if (i < this.threshold) {
+                     throw new DecoderException("Badly compressed packet - size of " + i + " is below server threshold of " + this.threshold);
+@@ -39,18 +98,78 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+                 }
+             }
+ 
+-            this.setupInflaterInput(in);
+-            ByteBuf bytebuf1 = this.inflate(ctx, i);
++            if (i <= NATIVE_OUT_LIMIT && org.spigotmc.PillowConfig.nativePackets() && NativeDeflater.available()) {
++                NativeInflateScratch scratch = NATIVE_SCRATCH.get();
++                int compLen = in.readableBytes();
++                if (scratch != null && (in.hasMemoryAddress() || compLen <= NATIVE_IN_COPY_LIMIT)) {
++                    ByteBuf decoded = this.inflateNative(ctx, in, compLen, i, scratch);
++                    if (decoded != null) {
++                        out.add(decoded);
++                        return;
++                    }
++                }
++            }
+ 
+-            this.inflater.reset();
+-            out.add(bytebuf1);
++            Inflater inf = this.inflater;
++            if (inf == null) {
++                this.inflater = inf = new Inflater();
++            }
++            this.setupInflaterInput(in, inf);
++            try {
++                ByteBuf bytebuf1 = this.inflate(ctx, i, inf);
++                out.add(bytebuf1);
++            } finally {
++                inf.reset();
++            }
+         }
+     }
+ 
+-    private void setupInflaterInput(ByteBuf in) {
++    private @Nullable ByteBuf inflateNative(ChannelHandlerContext ctx, ByteBuf in, int compLen, int uncompressedLength, NativeInflateScratch scratch) {
++        ByteBuf bytebuf = ctx.alloc().directBuffer(uncompressedLength);
++        if (!bytebuf.hasMemoryAddress()) {
++            bytebuf.release();
++            return null;
++        }
++        try {
++            MemorySegment inSeg;
++            if (in.hasMemoryAddress()) {
++                inSeg = MemorySegment.ofAddress(in.memoryAddress() + in.readerIndex()).reinterpret(compLen);
++            } else {
++                in.getBytes(in.readerIndex(), scratch.inCopyBuf.clear().limit(compLen));
++                inSeg = scratch.inCopy;
++            }
++            in.skipBytes(compLen);
++            MemorySegment outSeg = MemorySegment.ofAddress(bytebuf.memoryAddress() + bytebuf.writerIndex()).reinterpret(uncompressedLength);
++            int status = scratch.inflater.decompressExact(inSeg, compLen, outSeg, uncompressedLength, scratch.actualIn, scratch.actualOut);
++            if (status == NativeDeflater.LIBDEFLATE_INSUFFICIENT_SPACE) {
++                throw new DecoderException("Badly compressed packet - decompressed payload exceeds declared size of " + uncompressedLength);
++            }
++            if (status != NativeDeflater.LIBDEFLATE_SUCCESS) {
++                throw new DecoderException("Badly compressed packet - invalid zlib stream (status=" + status + ")");
++            }
++            long actualOut = scratch.actualOut.get(JAVA_LONG, 0L);
++            if (actualOut != uncompressedLength) {
++                throw new DecoderException("Badly compressed packet - actual length of uncompressed payload " + actualOut + " does not match declared size " + uncompressedLength);
++            }
++            long actualIn = scratch.actualIn.get(JAVA_LONG, 0L);
++            if (actualIn != compLen) {
++                throw new DecoderException("Badly compressed packet - trailing bytes in compressed frame (" + actualIn + " != " + compLen + ")");
++            }
++            bytebuf.writerIndex(bytebuf.writerIndex() + uncompressedLength);
++            return bytebuf;
++        } catch (Throwable t) {
++            bytebuf.release();
++            if (t instanceof DecoderException de) {
++                throw de;
++            }
++            throw new DecoderException("Failed to decompress packet", t);
++        }
++    }
++
++    private void setupInflaterInput(ByteBuf in, Inflater inf) {
+         ByteBuffer bytebuffer;
+ 
+-        if (in.nioBufferCount() > 0) {
++        if (in.nioBufferCount() == 1) {
+             bytebuffer = in.nioBuffer();
+             in.skipBytes(in.readableBytes());
+         } else {
+@@ -59,25 +178,34 @@ public class CompressionDecoder extends ByteToMessageDecoder {
+             bytebuffer.flip();
+         }
+ 
+-        this.inflater.setInput(bytebuffer);
++        inf.setInput(bytebuffer);
+     }
+ 
+-    private ByteBuf inflate(ChannelHandlerContext ctx, int uncompressedLength) throws DataFormatException {
++    private ByteBuf inflate(ChannelHandlerContext ctx, int uncompressedLength, Inflater inf) throws DataFormatException {
+         ByteBuf bytebuf = ctx.alloc().directBuffer(uncompressedLength);
+ 
+         try {
+             ByteBuffer bytebuffer = bytebuf.internalNioBuffer(0, uncompressedLength);
+             int j = bytebuffer.position();
+ 
+-            this.inflater.inflate(bytebuffer);
++            inf.inflate(bytebuffer);
+             int k = bytebuffer.position() - j;
+ 
+             if (k != uncompressedLength) {
+                 throw new DecoderException("Badly compressed packet - actual length of uncompressed payload " + k + " is does not match declared size " + uncompressedLength);
+-            } else {
+-                bytebuf.writerIndex(bytebuf.writerIndex() + k);
+-                return bytebuf;
+             }
++            if (!inf.finished()) {
++                byte[] probe = new byte[1];
++                int extra = inf.inflate(probe);
++                if (extra != 0 || !inf.finished()) {
++                    throw new DecoderException("Badly compressed packet - decompressed payload exceeds declared size of " + uncompressedLength);
++                }
++            }
++            if (inf.getRemaining() != 0) {
++                throw new DecoderException("Badly compressed packet - trailing bytes in compressed frame (" + inf.getRemaining() + " remaining)");
++            }
++            bytebuf.writerIndex(bytebuf.writerIndex() + k);
++            return bytebuf;
+         } catch (Exception exception) {
+             bytebuf.release();
+             throw exception;

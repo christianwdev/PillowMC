@@ -18,8 +18,9 @@ const tests = {
   SurfaceRules: /Verified 672000 surface gradient decisions with two random factories/,
   PacketCompression: /Verified 1200 compression cases, limit and pipeline removal, exact=false/,
   FastDeflate: /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=(true|false)/,
+  NativeIoCrypto: /NATIVE_IO_CRYPTO_OK simd=native-\S+ bundledLibdeflate=true hwAes=(true|false) aesCases=\d+/,
   FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
-  ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
+  ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=(true|false)/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
   RegionFlush: /Verified 19 region flushes/,
   WorldgenScaling: /WORLDGEN_SCALING_OK/,
@@ -44,9 +45,14 @@ export async function verify(cwd, name, pattern, args=[], flags=[], cp=testPath)
 
 export function units(add) {
   for (const [name, pattern] of Object.entries(tests)) {
+    const requireHwAes = name === 'NativeIoCrypto' && process.arch === 'x64' && process.env.PILLOW_ALLOW_NO_HW_AES !== '1';
     const flags = name === 'TerrainKernels' ? ['-Dpillow.test.expectVector=false']
-      : name === 'PacketCompression' ? ['-Dpillow.test.fastDeflate=true'] : [];
-    add('unit', name, cwd => verify(cwd, name, pattern, [], flags));
+      : name === 'PacketCompression' ? ['-Dpillow.test.fastDeflate=true']
+      : requireHwAes ? ['-Dpillow.test.requireHwAes=true'] : [];
+    const expected = requireHwAes
+      ? /NATIVE_IO_CRYPTO_OK simd=native-\S+ bundledLibdeflate=true hwAes=true aesCases=[1-9]\d*/
+      : pattern;
+    add('unit', name, cwd => verify(cwd, name, expected, [], flags));
   }
   add('unit', 'LightingConcurrencyAudit', async cwd => {
     await verify(cwd, 'LightingConcurrencyAudit', /LIGHTING_CONCURRENCY_OK workers=3/, [], ['-Dmax.bg.threads=3']);
@@ -107,11 +113,12 @@ export function units(add) {
     }
   });
   add('native', 'NativeWrites', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=true/, ['native'], nativeArgs));
+  add('unit', 'ChunkWritesFallback', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=false/, ['java'], ['-Dpillowmc.nativeSimd=false']));
   add('native', 'NativeFastDeflate', cwd => verify(cwd, 'FastDeflate', /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=true/, ['10000'], nativeArgs));
   add('unit', 'PacketJdkExact', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
-    [], ['-Dpillowmc.fastDeflate=false']));
+    [], ['-Dpillowmc.fastDeflate=false', '-Dpillowmc.nativePackets=false']));
   add('unit', 'PacketFallback', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
-    [], ['-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false']));
+    [], ['-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false', '-Dpillowmc.nativeSimd=false']));
   add('native', 'NativePackets', cwd => verify(cwd, 'PacketCompression', /1200 compression cases, limit and pipeline removal, exact=false/,
     [], [...nativeArgs, '-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false', '-Dpillow.test.nativePackets=true']));
 }

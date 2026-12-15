@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/Connection.java b/src/main/java/net/minecraft/network/Connection.java
-index 479491326..8ac5fb5e6 100644
+index 479491326..1b9b1ecc2 100644
 --- a/src/main/java/net/minecraft/network/Connection.java
 +++ b/src/main/java/net/minecraft/network/Connection.java
 @@ -24,10 +24,14 @@ import io.netty.handler.timeout.ReadTimeoutHandler;
@@ -702,7 +702,7 @@ index 479491326..8ac5fb5e6 100644
          }
  
      }
-@@ -607,15 +1182,35 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -607,15 +1182,99 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setEncryptionKey(Cipher decryptCipher, Cipher encryptCipher) {
@@ -713,6 +713,70 @@ index 479491326..8ac5fb5e6 100644
 +            this.applyOutboundEncryptionKey(encryptCipher);
 +        })) {
 +            return;
++        }
++        this.applyInboundEncryptionKey(decryptCipher);
++        this.applyOutboundEncryptionKey(encryptCipher);
++    }
++
++    public void setEncryptionKey(javax.crypto.SecretKey decryptKey, javax.crypto.spec.IvParameterSpec decryptIv, javax.crypto.SecretKey encryptKey, javax.crypto.spec.IvParameterSpec encryptIv, Cipher decryptCipher, Cipher encryptCipher) {
++        if (this.deferOrDrainBeforePipelineChange(() -> this.applyEncryptionKey(decryptKey, decryptIv, encryptKey, encryptIv, decryptCipher, encryptCipher))) {
++            return;
++        }
++        this.applyEncryptionKey(decryptKey, decryptIv, encryptKey, encryptIv, decryptCipher, encryptCipher);
++    }
++
++    private void applyEncryptionKey(javax.crypto.SecretKey decryptKey, javax.crypto.spec.IvParameterSpec decryptIv, javax.crypto.SecretKey encryptKey, javax.crypto.spec.IvParameterSpec encryptIv, Cipher decryptCipher, Cipher encryptCipher) {
++        if (decryptKey != null && decryptIv != null && encryptKey != null && encryptIv != null
++                && net.minecraft.util.PillowNativeAes.isAvailable()) {
++            byte[] rawDecKey = null;
++            byte[] rawDecIv = null;
++            byte[] rawEncKey = null;
++            byte[] rawEncIv = null;
++            net.minecraft.util.PillowNativeAes.Cfb8Cipher decNative = null;
++            net.minecraft.util.PillowNativeAes.Cfb8Cipher encNative = null;
++            CipherDecoder addedDec = null;
++            boolean installed = false;
++            try {
++                rawDecKey = decryptKey.getEncoded();
++                rawDecIv = decryptIv.getIV();
++                rawEncKey = encryptKey.getEncoded();
++                rawEncIv = encryptIv.getIV();
++                if (rawDecKey != null && rawDecKey.length == 16
++                        && rawDecIv != null && rawDecIv.length == 16
++                        && rawEncKey != null && rawEncKey.length == 16
++                        && rawEncIv != null && rawEncIv.length == 16) {
++                    decNative = net.minecraft.util.PillowNativeAes.Cfb8Cipher.create(rawDecKey, rawDecIv, false);
++                    if (decNative != null) {
++                        encNative = net.minecraft.util.PillowNativeAes.Cfb8Cipher.create(rawEncKey, rawEncIv, true);
++                    }
++                }
++                if (decNative != null && encNative != null) {
++                    CipherDecoder decHandler = new CipherDecoder(decNative);
++                    this.channel.pipeline().addBefore("splitter", "decrypt", decHandler);
++                    addedDec = decHandler;
++                    this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encNative));
++                    installed = true;
++                    return;
++                }
++            } catch (Throwable t) {
++                if (addedDec != null) {
++                    try {
++                        this.channel.pipeline().remove(addedDec);
++                    } catch (Throwable suppressed) {
++                        t.addSuppressed(suppressed);
++                    }
++                }
++                throw t;
++            } finally {
++                if (rawDecKey != null) java.util.Arrays.fill(rawDecKey, (byte) 0);
++                if (rawDecIv != null) java.util.Arrays.fill(rawDecIv, (byte) 0);
++                if (rawEncKey != null) java.util.Arrays.fill(rawEncKey, (byte) 0);
++                if (rawEncIv != null) java.util.Arrays.fill(rawEncIv, (byte) 0);
++                if (!installed) {
++                    if (decNative != null) decNative.close();
++                    if (encNative != null) encNative.close();
++                }
++            }
 +        }
 +        this.applyInboundEncryptionKey(decryptCipher);
 +        this.applyOutboundEncryptionKey(encryptCipher);
@@ -741,7 +805,7 @@ index 479491326..8ac5fb5e6 100644
          this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encryptCipher));
      }
  
-@@ -643,6 +1238,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -643,6 +1302,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setupCompression(int threshold, boolean validateDecompressed) {
@@ -755,7 +819,7 @@ index 479491326..8ac5fb5e6 100644
          if (threshold >= 0) {
              this.setupInboundCompression(threshold, validateDecompressed);
              this.setupOutboundCompression(threshold);
-@@ -705,6 +1307,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -705,6 +1371,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
                      packetlistener1.onDisconnect(disconnectiondetails);
                  }
                  this.pendingActions.clear(); // Free up packet queue.

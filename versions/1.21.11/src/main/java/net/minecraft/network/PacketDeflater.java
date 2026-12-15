@@ -12,7 +12,7 @@ final class PacketDeflater {
     private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
 
     private static final class FastScratch {
-        private int level = -1;
+        private int level = Integer.MIN_VALUE;
         private @Nullable FastDeflater deflater;
         private byte[] outBuf = new byte[FastDeflater.maxCompressedSize(INITIAL_BUF_CAP)];
         private byte @Nullable [] inBuf;

@@ -23,9 +23,6 @@ extern void pillow_smeared_masked_avx2(
 extern void pillow_perlin_shifted_y0_avx2(
         const double*, const double*, float*, int32_t, double, float, double, double, float,
         const int32_t*, const int32_t*, const float*);
-extern int32_t pillow_deflate_zlib_avx2(
-        const uint8_t*, int32_t, int32_t, uint8_t*, int32_t, int32_t, int32_t,
-        int32_t*, int32_t*, int32_t*, int32_t*);
 
 extern void pillow_perlin_volume_3d_sse2(
         float*, const int32_t*, const float*, const float*, const float*,
@@ -40,9 +37,6 @@ extern void pillow_smeared_masked_sse2(
 extern void pillow_perlin_shifted_y0_sse2(
         const double*, const double*, float*, int32_t, double, float, double, double, float,
         const int32_t*, const int32_t*, const float*);
-extern int32_t pillow_deflate_zlib_sse2(
-        const uint8_t*, int32_t, int32_t, uint8_t*, int32_t, int32_t, int32_t,
-        int32_t*, int32_t*, int32_t*, int32_t*);
 
 static int32_t detect_x86_avx2(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -110,21 +104,11 @@ PILLOW_API void pillow_perlin_shifted_y0(
     }
 }
 
-PILLOW_API int32_t pillow_deflate_zlib(
-        const uint8_t *in, int32_t inOff, int32_t inLen, uint8_t *out, int32_t outOff, int32_t outMax,
-        int32_t level, int32_t *b4, int32_t *h3, int32_t *tokens, int32_t *epochInOut) {
-    if (has_avx2()) {
-        return pillow_deflate_zlib_avx2(in, inOff, inLen, out, outOff, outMax, level, b4, h3, tokens, epochInOut);
-    }
-    return pillow_deflate_zlib_sse2(in, inOff, inLen, out, outOff, outMax, level, b4, h3, tokens, epochInOut);
-}
-
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
 #define PILLOW_USE_NEON 1
 #define PILLOW_FN_SUFFIX _neon
 #include "pillow_noise_impl.h"
-#include "pillow_deflate_impl.h"
 
 PILLOW_API int32_t pillow_simd_info(void) {
     return PILLOW_ISA_NEON;
@@ -152,12 +136,6 @@ PILLOW_API void pillow_perlin_shifted_y0(
         const double *xs, const double *zs, float *out, int32_t count, double freq, float amp,
         double offsetX, double offsetZ, float y0Smooth, const int32_t *p0, const int32_t *p1, const float *g4) {
     pillow_perlin_shifted_y0_neon(xs, zs, out, count, freq, amp, offsetX, offsetZ, y0Smooth, p0, p1, g4);
-}
-
-PILLOW_API int32_t pillow_deflate_zlib(
-        const uint8_t *in, int32_t inOff, int32_t inLen, uint8_t *out, int32_t outOff, int32_t outMax,
-        int32_t level, int32_t *b4, int32_t *h3, int32_t *tokens, int32_t *epochInOut) {
-    return pillow_deflate_zlib_neon(in, inOff, inLen, out, outOff, outMax, level, b4, h3, tokens, epochInOut);
 }
 
 #else
