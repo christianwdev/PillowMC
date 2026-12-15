@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index 9724af5..37ab165 100644
+index 9724af5..dd84e6d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -1,17 +1,15 @@
@@ -176,7 +176,7 @@ index 9724af5..37ab165 100644
          double d4 = (double) (origin.getY() + random.nextInt(3) - 2);
          double d5 = (double) (origin.getY() + random.nextInt(3) - 2);
          int k = origin.getX() - Mth.ceil(f1) - i;
-@@ -67,108 +202,435 @@ public class OreFeature extends AbstractOreFeature {
+@@ -67,108 +202,438 @@ public class OreFeature extends AbstractOreFeature {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
@@ -224,9 +224,10 @@ index 9724af5..37ab165 100644
 +        } else {
 +            scratch = new OreScratch();
 +        }
-+        final BulkSectionAccess bulksectionaccess = scratch.bulkAccess;
-+        bulksectionaccess.reset(level);
 +        try {
++            final BulkSectionAccess bulksectionaccess = scratch.bulkAccess;
++            bulksectionaccess.reset(level);
++            try {
 +            // One bit per Z coordinate. Pad the rows so each can be masked independently.
 +            int rowWords = (sizeXZ >>> 6) + 1;
 +            final long[] visitedBits = scratch.clearAndGetBits((sizeXZ + 1) * (sizeY + 1) * rowWords);
@@ -274,15 +275,70 @@ index 9724af5..37ab165 100644
 +            int placed = this.placeVeinSpheres(level, bulksectionaccess, random, adouble, scratch, visitedBits,
 +                    oreSize, xStart, yStart, zStart, sizeY + 1, rowWords);
 +            return placed > 0;
++            } finally {
++                bulksectionaccess.close();
++            }
 +        } finally {
-+            bulksectionaccess.close();
 +            if (ownsScratch) {
 +                scratch.resetSecCache();
 +                pooled.inUse = false;
 +            }
-+        }
+         }
 +    }
-+
+ 
+-        try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
+-            for (int j2 = 0; j2 < this.size; ++j2) {
+-                double d15 = adouble[j2 * 4 + 3];
+-
+-                if (d15 >= 0.0D) {
+-                    double d16 = adouble[j2 * 4 + 0];
+-                    double d17 = adouble[j2 * 4 + 1];
+-                    double d18 = adouble[j2 * 4 + 2];
+-                    int k2 = Math.max(Mth.floor(d16 - d15), xStart);
+-                    int l2 = Math.max(Mth.floor(d17 - d15), yStart);
+-                    int i3 = Math.max(Mth.floor(d18 - d15), zStart);
+-                    int j3 = Math.max(Mth.floor(d16 + d15), k2);
+-                    int k3 = Math.max(Mth.floor(d17 + d15), l2);
+-                    int l3 = Math.max(Mth.floor(d18 + d15), i3);
+-
+-                    for (int i4 = k2; i4 <= j3; ++i4) {
+-                        double d19 = ((double) i4 + 0.5D - d16) / d15;
+-
+-                        if (d19 * d19 < 1.0D) {
+-                            for (int j4 = l2; j4 <= k3; ++j4) {
+-                                double d20 = ((double) j4 + 0.5D - d17) / d15;
+-
+-                                if (d19 * d19 + d20 * d20 < 1.0D) {
+-                                    for (int k4 = i3; k4 <= l3; ++k4) {
+-                                        double d21 = ((double) k4 + 0.5D - d18) / d15;
+-
+-                                        if (d19 * d19 + d20 * d20 + d21 * d21 < 1.0D && !level.isOutsideBuildHeight(j4)) {
+-                                            int l4 = i4 - xStart + (j4 - yStart) * sizeXZ + (k4 - zStart) * sizeXZ * sizeY;
+-
+-                                            if (!bitset.get(l4)) {
+-                                                bitset.set(l4);
+-                                                blockpos_mutableblockpos.set(i4, j4, k4);
+-                                                if (level.ensureCanWrite(blockpos_mutableblockpos)) {
+-                                                    LevelChunkSection levelchunksection = bulksectionaccess.getSection(blockpos_mutableblockpos);
+-
+-                                                    if (levelchunksection != null) {
+-                                                        int i5 = SectionPos.sectionRelative(i4);
+-                                                        int j5 = SectionPos.sectionRelative(j4);
+-                                                        int k5 = SectionPos.sectionRelative(k4);
+-                                                        BlockState blockstate = levelchunksection.getBlockState(i5, j5, k5);
+-
+-                                                        for (BlockReplacement blockreplacement : this.targetStates) {
+-                                                            Objects.requireNonNull(bulksectionaccess);
+-                                                            if (this.canPlaceOre(blockstate, bulksectionaccess::getBlockState, random, blockreplacement, blockpos_mutableblockpos)) {
+-                                                                levelchunksection.setBlockState(i5, j5, k5, blockreplacement.state(), false);
+-                                                                ++j1;
+-                                                                break;
+-                                                            }
+-                                                        }
+-                                                    }
+-                                                }
+-                                            }
+-                                        }
 +    private short[] getOrInitReplPlainSids() {
 +        short[] sids = this.replPlainSids;
 +        if (sids != null) {
@@ -379,61 +435,8 @@ index 9724af5..37ab165 100644
 +            writeMaxX = Integer.MAX_VALUE;
 +            writeMinZ = Integer.MIN_VALUE;
 +            writeMaxZ = Integer.MAX_VALUE;
-         }
- 
--        try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
--            for (int j2 = 0; j2 < this.size; ++j2) {
--                double d15 = adouble[j2 * 4 + 3];
--
--                if (d15 >= 0.0D) {
--                    double d16 = adouble[j2 * 4 + 0];
--                    double d17 = adouble[j2 * 4 + 1];
--                    double d18 = adouble[j2 * 4 + 2];
--                    int k2 = Math.max(Mth.floor(d16 - d15), xStart);
--                    int l2 = Math.max(Mth.floor(d17 - d15), yStart);
--                    int i3 = Math.max(Mth.floor(d18 - d15), zStart);
--                    int j3 = Math.max(Mth.floor(d16 + d15), k2);
--                    int k3 = Math.max(Mth.floor(d17 + d15), l2);
--                    int l3 = Math.max(Mth.floor(d18 + d15), i3);
--
--                    for (int i4 = k2; i4 <= j3; ++i4) {
--                        double d19 = ((double) i4 + 0.5D - d16) / d15;
--
--                        if (d19 * d19 < 1.0D) {
--                            for (int j4 = l2; j4 <= k3; ++j4) {
--                                double d20 = ((double) j4 + 0.5D - d17) / d15;
--
--                                if (d19 * d19 + d20 * d20 < 1.0D) {
--                                    for (int k4 = i3; k4 <= l3; ++k4) {
--                                        double d21 = ((double) k4 + 0.5D - d18) / d15;
--
--                                        if (d19 * d19 + d20 * d20 + d21 * d21 < 1.0D && !level.isOutsideBuildHeight(j4)) {
--                                            int l4 = i4 - xStart + (j4 - yStart) * sizeXZ + (k4 - zStart) * sizeXZ * sizeY;
--
--                                            if (!bitset.get(l4)) {
--                                                bitset.set(l4);
--                                                blockpos_mutableblockpos.set(i4, j4, k4);
--                                                if (level.ensureCanWrite(blockpos_mutableblockpos)) {
--                                                    LevelChunkSection levelchunksection = bulksectionaccess.getSection(blockpos_mutableblockpos);
--
--                                                    if (levelchunksection != null) {
--                                                        int i5 = SectionPos.sectionRelative(i4);
--                                                        int j5 = SectionPos.sectionRelative(j4);
--                                                        int k5 = SectionPos.sectionRelative(k4);
--                                                        BlockState blockstate = levelchunksection.getBlockState(i5, j5, k5);
--
--                                                        for (BlockReplacement blockreplacement : this.targetStates) {
--                                                            Objects.requireNonNull(bulksectionaccess);
--                                                            if (this.canPlaceOre(blockstate, bulksectionaccess::getBlockState, random, blockreplacement, blockpos_mutableblockpos)) {
--                                                                levelchunksection.setBlockState(i5, j5, k5, blockreplacement.state(), false);
--                                                                ++j1;
--                                                                break;
--                                                            }
--                                                        }
--                                                    }
--                                                }
--                                            }
--                                        }
++        }
++
 +        int placed = 0;
 +        int lastKey = -1;
 +        int lastMatch = -1;

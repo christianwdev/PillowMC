@@ -371,14 +371,17 @@ public final class VerifyTerrainKernels {
             if (bigPop != (bigMask.length + 2) / 3 || activeMask.activeCount(0) <= 0 || activeMask.activeY(0) != 0) {
                 throw new AssertionError("ActiveMask growth/reuse failed: " + bigPop);
             }
-            // Failed repopulation must invalidate previous dimensions (fail-closed)
+            // Failed repopulation must invalidate previous (10, 32, 10) dimensions (fail-closed against the SAME dims!)
             expectIae(() -> activeMask.populate(new float[10], 4, 16, 4, 0.0F), "failed ActiveMask repopulation");
             if (activeMask.totalActive() != 0) {
                 throw new AssertionError("Failed repopulation must reset totalActive to 0");
             }
             expectIae(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
-                    outProbe, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
-                    activeMask, 4, 16, 4, 0.75F, false), "invalidated ActiveMask after failed repop");
+                    new float[gx * gy * gz], perm512, pgx, pgy, pgz,
+                    new int[gx], new int[gx], new float[gx], new float[gx],
+                    new int[gz], new float[gz], new float[gz],
+                    new int[gy], new float[gy], new float[gy],
+                    activeMask, gx, gy, gz, 0.75F, false), "invalidated ActiveMask after failed repop (same previous dims)");
             // ActiveMask arithmetic overflow and MAX_CRITICAL_VOLUME + 1 boundary
             boolean maskOverflow = false;
             try {

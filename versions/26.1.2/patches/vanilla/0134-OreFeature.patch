@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index f0e14c4..1c1a51b 100644
+index f0e14c4..7704ddb 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -1,22 +1,244 @@
@@ -250,7 +250,7 @@ index f0e14c4..1c1a51b 100644
      public OreFeature(Codec<OreConfiguration> codec) {
          super(codec);
      }
-@@ -55,110 +277,471 @@ public class OreFeature extends Feature<OreConfiguration> {
+@@ -55,110 +277,474 @@ public class OreFeature extends Feature<OreConfiguration> {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, OreConfiguration config, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
@@ -304,9 +304,10 @@ index f0e14c4..1c1a51b 100644
 +        } else {
 +            scratch = new OreScratch();
 +        }
-+        final BulkSectionAccess bulksectionaccess = scratch.bulkAccess;
-+        bulksectionaccess.reset(level);
 +        try {
++            final BulkSectionAccess bulksectionaccess = scratch.bulkAccess;
++            bulksectionaccess.reset(level);
++            try {
 +            // One bit per Z coordinate. Pad the rows so each can be masked independently.
 +            int rowWords = (sizeXZ >>> 6) + 1;
 +            final long[] visitedBits = scratch.clearAndGetBits((sizeXZ + 1) * (sizeY + 1) * rowWords);
@@ -355,13 +356,15 @@ index f0e14c4..1c1a51b 100644
 +            int placed = this.placeVeinSpheres(level, bulksectionaccess, random, cfg, adouble, scratch, visitedBits,
 +                    oreSize, xStart, yStart, zStart, sizeY + 1, rowWords);
 +            return placed > 0;
++            } finally {
++                bulksectionaccess.close();
++            }
 +        } finally {
-+            bulksectionaccess.close();
 +            if (ownsScratch) {
 +                scratch.resetSecCache();
 +                pooled.inUse = false;
 +            }
-         }
++        }
 +    }
 +
 +    private int placeVeinSpheres(
@@ -381,6 +384,33 @@ index f0e14c4..1c1a51b 100644
 +        final int minBuildY = level.getMinY();
 +        final int maxBuildY = level.getMaxY();
 +        final boolean noYBounds = cfg.yBoundCount == 0;
++
++        // PillowMC: when writing through exact WorldGenRegion (non-upgrading), hoist exact writable XZ bounds
++        // once instead of calling level.ensureCanWrite(pos) on every single block inside every sphere.
++        final boolean hasRegionBounds;
++        final int writeMinX, writeMaxX, writeMinZ, writeMaxZ;
++        if (level.getClass() == net.minecraft.server.level.WorldGenRegion.class) {
++            net.minecraft.server.level.WorldGenRegion wgr = (net.minecraft.server.level.WorldGenRegion) level;
++            if (!wgr.pillowIsCenterUpgrading()) {
++                hasRegionBounds = true;
++                writeMinX = wgr.pillowMinWriteBlockX();
++                writeMaxX = wgr.pillowMaxWriteBlockX();
++                writeMinZ = wgr.pillowMinWriteBlockZ();
++                writeMaxZ = wgr.pillowMaxWriteBlockZ();
++            } else {
++                hasRegionBounds = false;
++                writeMinX = Integer.MIN_VALUE;
++                writeMaxX = Integer.MAX_VALUE;
++                writeMinZ = Integer.MIN_VALUE;
++                writeMaxZ = Integer.MAX_VALUE;
++            }
++        } else {
++            hasRegionBounds = false;
++            writeMinX = Integer.MIN_VALUE;
++            writeMaxX = Integer.MAX_VALUE;
++            writeMinZ = Integer.MIN_VALUE;
++            writeMaxZ = Integer.MAX_VALUE;
+         }
  
 -        try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
 -            for (int k2 = 0; k2 < k1; ++k2) {
@@ -435,33 +465,6 @@ index f0e14c4..1c1a51b 100644
 -                                                }
 -                                            }
 -                                        }
-+        // PillowMC: when writing through exact WorldGenRegion (non-upgrading), hoist exact writable XZ bounds
-+        // once instead of calling level.ensureCanWrite(pos) on every single block inside every sphere.
-+        final boolean hasRegionBounds;
-+        final int writeMinX, writeMaxX, writeMinZ, writeMaxZ;
-+        if (level.getClass() == net.minecraft.server.level.WorldGenRegion.class) {
-+            net.minecraft.server.level.WorldGenRegion wgr = (net.minecraft.server.level.WorldGenRegion) level;
-+            if (!wgr.pillowIsCenterUpgrading()) {
-+                hasRegionBounds = true;
-+                writeMinX = wgr.pillowMinWriteBlockX();
-+                writeMaxX = wgr.pillowMaxWriteBlockX();
-+                writeMinZ = wgr.pillowMinWriteBlockZ();
-+                writeMaxZ = wgr.pillowMaxWriteBlockZ();
-+            } else {
-+                hasRegionBounds = false;
-+                writeMinX = Integer.MIN_VALUE;
-+                writeMaxX = Integer.MAX_VALUE;
-+                writeMinZ = Integer.MIN_VALUE;
-+                writeMaxZ = Integer.MAX_VALUE;
-+            }
-+        } else {
-+            hasRegionBounds = false;
-+            writeMinX = Integer.MIN_VALUE;
-+            writeMaxX = Integer.MAX_VALUE;
-+            writeMinZ = Integer.MIN_VALUE;
-+            writeMaxZ = Integer.MAX_VALUE;
-+        }
-+
 +        int placed = 0;
 +        int lastKey = -1;
 +        int lastMatch = -1;
@@ -620,7 +623,8 @@ index f0e14c4..1c1a51b 100644
          }
 +        return placed;
 +    }
-+
+ 
+-        return j1 > 0;
 +    // PillowMC: outlined OreFeature helpers cut placeVeinSpheres() bytecode size,
 +    // slashing C2 Regalloc/OSR compile time and ARM64 register spills.
 +    private static void fillAxisSquared(double[] dst, int start, int len, double center, double radius) {
@@ -793,8 +797,7 @@ index f0e14c4..1c1a51b 100644
 +        if (lx == 15 && sectionAccess.getBlockState(neighborScratch.set(ox + 1, oy, oz)).isAir()) return false;
 +        return true;
 +    }
- 
--        return j1 > 0;
++
 +    private static short @org.jspecify.annotations.Nullable [] placeOreFallback(LevelChunkSection section, int lx, int ly, int lz, BlockState state) {
 +        section.setBlockState(lx, ly, lz, state, false);
 +        return section.getFlatIdsOrNull();

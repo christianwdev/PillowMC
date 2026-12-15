@@ -332,7 +332,8 @@ public final class PillowMemoryGovernor {
             // (so we abort the exit) or observes worldgenBurstRelaxed == false and waits on GC_LOCK
             // to immediately re-enter burst once we finish restoring idle settings.
             worldgenBurstRelaxed = false;
-            if (ACTIVE_WORLDGEN.get() > 0) {
+            if (ACTIVE_WORLDGEN.get() > 0
+                    || (System.nanoTime() - lastWorldgenEndNanos) < WORLDGEN_BURST_COOLDOWN_NANOS) {
                 worldgenBurstRelaxed = true;
                 return;
             }
