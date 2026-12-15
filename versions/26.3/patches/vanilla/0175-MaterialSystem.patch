@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
-index 041f31b..214d191 100644
+index 041f31b..fb3db27 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 @@ -31,8 +31,26 @@ import net.minecraft.world.level.levelgen.WorldGenerationContext;
@@ -101,7 +101,7 @@ index 041f31b..214d191 100644
          final ChunkPos chunkpos = protoChunk.getPos();
          int i = chunkpos.getMinBlockX();
          int j = chunkpos.getMinBlockZ();
-@@ -119,77 +199,664 @@ public class MaterialSystem {
+@@ -119,77 +199,639 @@ public class MaterialSystem {
          DensitySamplerSet densitysamplerset = noiseChunk.cachingSamplers();
  
          Objects.requireNonNull(biomeManager);
@@ -118,12 +118,7 @@ index 041f31b..214d191 100644
 +        final boolean hasFrozenOcean = possibleBiomes == null || possibleBiomes.stream().anyMatch(b -> b.is(Biomes.FROZEN_OCEAN) || b.is(Biomes.DEEP_FROZEN_OCEAN));
 +        final Heightmap worldSurfaceWg = protoChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG);
 +        final Heightmap oceanFloorWg = protoChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG);
- 
--        for (int k1 = 0; k1 < 16; ++k1) {
--            for (int l1 = 0; l1 < 16; ++l1) {
--                int i2 = i + k1;
--                int j2 = j + l1;
--                int k2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
++
 +        try (MaterialRuleContext materialrulecontext = new MaterialRuleContext(this, randomState, densityvolume1, densitysamplerset, biomeManager::getBiome, biomeManager, generationContext, possibleBiomes, noiseChunk.bufferPool())) {
 +            RuleEvaluator ruleevaluator = ruleSource.compile(materialrulecontext);
 +            final boolean useBiomeSpec = possibleBiomes != null && possibleBiomes.size() > 1 && possibleBiomes.size() <= 16
@@ -131,9 +126,7 @@ index 041f31b..214d191 100644
 +                    && isSpecializableRule(ruleSource, 0);
 +            surfScratch.clearSpecialized();
 +            BlockPos.MutableBlockPos blockpos_mutableblockpos1 = surfScratch.pos2;
- 
--                blockpos_mutableblockpos.setX(i2).setZ(j2);
--                Holder<Biome> holder = biomeManager.getBiome(blockpos_mutableblockpos1.set(i2, k2, j2));
++
 +            final int maxSubSurfY = ruleevaluator.maxSubSurfaceY();
 +            final boolean canSkipDeadBand = maxSubSurfY < Integer.MAX_VALUE && !ruleevaluator.subSurfaceUsesDepthOrWater();
 +            final RuleEvaluator subSurfEval = canSkipDeadBand ? ruleevaluator.subSurfaceEvaluator() : ruleevaluator;
@@ -145,30 +138,19 @@ index 041f31b..214d191 100644
 +            final int worldMinY = protoChunk.getMinY();
 +            final int subYSpan = (canSkipDeadBand && maxSubSurfY >= worldMinY) ? Math.min(l, maxSubSurfY) - worldMinY + 1 : 0;
 +            final short[] constSubSidByY = subYSpan > 0 ? surfScratch.ensureConstSubSidByY(subYSpan) : null;
- 
--                if (holder.is(Biomes.ERODED_BADLANDS)) {
--                    this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
--                }
++
 +            if (canSkipDeadBand) {
 +                this.prefillConstantSubSurfaceSections(sections, minSecY, secCount, k, l, worldMinY, maxSubSurfY, subSurfEval,
 +                        materialrulecontext, worldSurfaceWg, oceanFloorWg, i, j, preSurfDepth, preMinSurf, preFilledSections, constSubSidByY, subYSpan);
 +            }
- 
--                int l2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
--                int i3 = getSurfaceGradientX(protoChunk, k1, l1);
--                int j3 = getSurfaceGradientZ(protoChunk, k1, l1);
++
 +            for (int k1 = 0; k1 < 16; ++k1) {
 +                int colRow = k1 << 4;
 +                for (int l1 = 0; l1 < 16; ++l1) {
 +                    int i2 = i + k1;
 +                    int j2 = j + l1;
 +                    int k2 = worldSurfaceWg.getFirstAvailable(k1, l1) + 1;
- 
--                materialrulecontext.updateXZ(i2, j2, i3, j3);
--                int k3 = 0;
--                int l3 = Integer.MIN_VALUE;
--                int i4 = Integer.MAX_VALUE;
--                int j4 = protoChunk.getMinY();
++
 +                    blockpos_mutableblockpos.setX(i2).setZ(j2);
 +                    Holder<Biome> holder = null;
 +                    if (hasBadlands || hasFrozenOcean) {
@@ -178,27 +160,23 @@ index 041f31b..214d191 100644
 +                        }
 +                    }
  
--                for (int k4 = l2; k4 >= j4; --k4) {
--                    BlockState blockstate = blockcolumn.getBlock(k4);
+-        for (int k1 = 0; k1 < 16; ++k1) {
+-            for (int l1 = 0; l1 < 16; ++l1) {
+-                int i2 = i + k1;
+-                int j2 = j + l1;
+-                int k2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
 +                    int l2 = hasBadlands ? worldSurfaceWg.getFirstAvailable(k1, l1) + 1 : k2;
 +                    int i3 = worldSurfaceWg.getFirstAvailable(Math.min(k1 + 1, 15), l1) - worldSurfaceWg.getFirstAvailable(Math.max(k1 - 1, 0), l1);
 +                    int j3 = worldSurfaceWg.getFirstAvailable(k1, Math.min(l1 + 1, 15)) - worldSurfaceWg.getFirstAvailable(k1, Math.max(l1 - 1, 0));
  
--                    if (blockstate.isAir()) {
--                        k3 = 0;
--                        l3 = Integer.MIN_VALUE;
--                    } else if (!blockstate.getFluidState().isEmpty()) {
--                        if (l3 == Integer.MIN_VALUE) {
--                            l3 = k4 + 1;
--                        }
+-                blockpos_mutableblockpos.setX(i2).setZ(j2);
+-                Holder<Biome> holder = biomeManager.getBiome(blockpos_mutableblockpos1.set(i2, k2, j2));
 +                    final int colMinSurfY;
 +                    if (canSkipDeadBand) {
 +                        int colIdx = colRow | l1;
 +                        colMinSurfY = preMinSurf[colIdx];
 +                        materialrulecontext.updateXZPrecomputed(i2, j2, i3, j3, preSurfDepth[colIdx], colMinSurfY);
-                     } else {
--                        if (i4 >= k4) {
--                            i4 = DimensionType.WAY_BELOW_MIN_Y;
++                    } else {
 +                        colMinSurfY = Integer.MIN_VALUE;
 +                        materialrulecontext.updateXZ(i2, j2, i3, j3);
 +                    }
@@ -224,19 +202,27 @@ index 041f31b..214d191 100644
 +                                    materialrulecontext, subSurfEval, k1, l1, i2, j2, subStart, j4);
 +                        }
 +                    }
-+
+ 
+-                if (holder.is(Biomes.ERODED_BADLANDS)) {
+-                    this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
 +                    if (hasFrozenOcean && (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN))) {
 +                        this.frozenOceanExtension(materialrulecontext.getMinSurfaceLevel(), holder.value(), blockcolumn, blockpos_mutableblockpos1, i2, j2, k2);
 +                    }
-+                }
+                 }
 +            }
 +            surfScratch.clearSpecialized();
 +        }
-+
+ 
+-                int l2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
+-                int i3 = getSurfaceGradientX(protoChunk, k1, l1);
+-                int j3 = getSurfaceGradientZ(protoChunk, k1, l1);
 +    }
  
--                            for (int l4 = k4 - 1; l4 >= j4 - 1; --l4) {
--                                BlockState blockstate1 = blockcolumn.getBlock(l4);
+-                materialrulecontext.updateXZ(i2, j2, i3, j3);
+-                int k3 = 0;
+-                int l3 = Integer.MIN_VALUE;
+-                int i4 = Integer.MAX_VALUE;
+-                int j4 = protoChunk.getMinY();
 +    private void prefillConstantSubSurfaceSections(
 +            net.minecraft.world.level.chunk.LevelChunkSection[] sections, int minSecY, int secCount, int minBuildY, int maxBuildY,
 +            int worldMinY, int maxSubSurfY, RuleEvaluator subSurfEval, MaterialRuleContext materialrulecontext,
@@ -258,9 +244,8 @@ index 041f31b..214d191 100644
 +        final boolean[] plainSolidTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
 +        final int safeGlobalTopY = Math.min(maxBuildY, Math.min(maxSubSurfY, Math.min(minChunkSurfY - 1, Math.min(minWorldSurf - 2, minOceanFloor - 2))));
  
--                                if (!this.isStone(blockstate1)) {
--                                    i4 = l4 + 1;
--                                    break;
+-                for (int k4 = l2; k4 >= j4; --k4) {
+-                    BlockState blockstate = blockcolumn.getBlock(k4);
 +        // Precompute per-Y constant plain-solid subsurface state IDs once for this chunk so buildSubSurfaceBand
 +        // bypasses subSurfEval.tryApply() while preserving exact Vanilla column-order palette insertion.
 +        if (constSubSidByY != null && subYSpan > 0) {
@@ -334,12 +319,12 @@ index 041f31b..214d191 100644
 +                                        }
 +                                        included = false;
 +                                    }
-                                 }
-                             }
++                                }
++                            }
 +                            if (allHandled) {
 +                                preFilledSections[sIdx] = true;
 +                            }
-                         }
++                        }
 +                    }
 +                }
 +            }
@@ -394,9 +379,7 @@ index 041f31b..214d191 100644
 +                || cond instanceof WaterCondition
 +                || cond instanceof YCondition;
 +    }
- 
--                        ++k3;
--                        int i5 = k4 - i4 + 1;
++
 +    private static int lookupOrCompileBiomeRule(
 +            MaterialRule ruleSource, MaterialRuleContext ctx, SurfaceScratch scratch, Holder<Biome> biome) {
 +        final Holder<Biome>[] keys = scratch.specBiomes;
@@ -427,9 +410,7 @@ index 041f31b..214d191 100644
 +        return count;
 +    }
  
--                        materialrulecontext.updateY(k3, i5, l3, k4);
--                        if (k4 >= k && k4 <= l) {
--                            BlockState blockstate2 = ruleevaluator.tryApply(i2, k4, j2);
+-                    if (blockstate.isAir()) {
 +    private void buildSurfaceBand(
 +            ChunkAccess protoChunk, net.minecraft.world.level.chunk.LevelChunkSection[] sections,
 +            int minSecY, int secCount, BlockState airState, int minBuildY, int maxBuildY,
@@ -485,8 +466,11 @@ index 041f31b..214d191 100644
 +                    flatIdx = ((k4 & 15) << 8) | xzOff;
 +                    curSid = cachedFlat[flatIdx] & 0xFFFF;
 +                    if (curSid == 0) {
-+                        k3 = 0;
-+                        l3 = Integer.MIN_VALUE;
+                         k3 = 0;
+                         l3 = Integer.MIN_VALUE;
+-                    } else if (!blockstate.getFluidState().isEmpty()) {
+-                        if (l3 == Integer.MIN_VALUE) {
+-                            l3 = k4 + 1;
 +                        ctx.resetStoneDepthBelow();
 +                        continue;
 +                    }
@@ -498,7 +482,7 @@ index 041f31b..214d191 100644
 +            } else {
 +                blockstate = airState;
 +            }
- 
++
 +            if (!curPlainSolid && blockstate.isAir()) {
 +                k3 = 0;
 +                l3 = Integer.MIN_VALUE;
@@ -511,90 +495,39 @@ index 041f31b..214d191 100644
 +            } else {
 +                ++k3;
 +                if (k4 >= minBuildY && k4 <= maxBuildY) {
-+                    if (k3 > colMaxFloorDepth) {
-+                        if (k4 > maxSubSurfY) {
-+                            if (cachedSingleState != null && sIdx >= 0 && sIdx < secCount) {
-+                                int secBottom = (sIdx + minSecY) << 4;
-+                                int jumpTo = Math.max(yStop, Math.max(maxSubSurfY + 1, secBottom));
-+                                if (jumpTo < k4) {
-+                                    k3 += (k4 - jumpTo);
-+                                    k4 = jumpTo;
-+                                }
++                    RuleEvaluator activeEval;
++                    if (k3 > colMaxFloorDepth && k4 > maxSubSurfY) {
++                        if (cachedSingleState != null && sIdx >= 0 && sIdx < secCount) {
++                            int secBottom = (sIdx + minSecY) << 4;
++                            int jumpTo = Math.max(yStop, Math.max(maxSubSurfY + 1, secBottom));
++                            if (jumpTo < k4) {
++                                k3 += (k4 - jumpTo);
++                                k4 = jumpTo;
 +                            }
-+                            continue;
-+                        }
-+                        if (canSkipDeadBand) {
-+                            ctx.updateYLazy(k3, l3, k4);
-+                            BlockState blockstate2 = subSurfEval.tryApply(wx, k4, wz);
-                             if (blockstate2 != null) {
--                                blockcolumn.setBlock(k4, blockstate2);
-+                                if (curPlainSolid && cachedFlat != null) {
-+                                    short rSid;
-+                                    if (blockstate2 == lastReplState) {
-+                                        rSid = lastReplPlainSid;
-+                                    } else {
-+                                        int id = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(blockstate2);
-+                                        rSid = (id >= 0 && plainSolidTable[id]) ? (short) id : (short) -1;
-+                                        lastReplState = blockstate2;
-+                                        lastReplPlainSid = rSid;
-+                                    }
-+                                    if (rSid >= 0) {
-+                                        if (rSid != curSid) {
-+                                            if (rSid != lastIncludedSid) {
-+                                                cachedSec.includeFlatPaletteId(rSid, cachedFlat);
-+                                                lastIncludedSid = rSid;
-+                                            }
-+                                            cachedFlat[flatIdx] = rSid;
-+                                            if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, blockstate2)) {
-+                                                colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
-+                                            }
-+                                        }
-+                                        continue;
-+                                    }
-+                                    blockstate = byIdTable[curSid];
-+                                }
-+                                if (blockstate2 != blockstate) {
-+                                    if (sIdx >= 0 && sIdx < secCount) {
-+                                        cachedSec.setBlockState(lx, k4 & 15, lz, blockstate2, false);
-+                                        cachedSingleState = null;
-+                                        cachedFlat = cachedSec.getFlatIdsOrNull();
-+                                        lastIncludedSid = -1;
-+                                        if (blockstate2.isAir()) {
-+                                            worldSurfaceWg.update(lx, k4, lz, blockstate2);
-+                                        }
-+                                        if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, blockstate2)) {
-+                                            colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
-+                                        }
-+                                    } else {
-+                                        protoChunk.setBlockState(mpos.setY(k4), blockstate2);
-+                                    }
-+                                }
-+                                if (!blockstate2.getFluidState().isEmpty()) {
-+                                    protoChunk.markPosForPostProcessing(mpos.setY(k4));
-+                                }
-                             }
-+                            continue;
                          }
-                     }
--                }
+-                    } else {
+-                        if (i4 >= k4) {
+-                            i4 = DimensionType.WAY_BELOW_MIN_Y;
++                        continue;
++                    }
  
--                if (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN)) {
--                    this.frozenOceanExtension(materialrulecontext.getMinSurfaceLevel(), holder.value(), blockcolumn, blockpos_mutableblockpos1, i2, j2, k2);
+-                            for (int l4 = k4 - 1; l4 >= j4 - 1; --l4) {
+-                                BlockState blockstate1 = blockcolumn.getBlock(l4);
 +                    ctx.updateYLazy(k3, l3, k4);
-+                    RuleEvaluator activeEval = ruleevaluator;
-+                    if (useBiomeSpec) {
++                    if (k3 > colMaxFloorDepth && canSkipDeadBand) {
++                        activeEval = subSurfEval;
++                    } else if (useBiomeSpec) {
 +                        Holder<Biome> curBiome = ctx.getBiome();
 +                        if (curBiome != lastSpecBiome) {
 +                            int slot = lookupOrCompileBiomeRule(ruleSource, ctx, surfScratch, curBiome);
++                            lastSpecBiome = curBiome;
 +                            if (slot >= 0) {
-+                                lastSpecBiome = curBiome;
 +                                lastSpecEval = surfScratch.specEvals[slot];
 +                                int fb = surfScratch.specFloorBase[slot];
 +                                lastSpecFloorDepth = fb == Integer.MAX_VALUE
 +                                        ? Integer.MAX_VALUE
 +                                        : fb + (surfScratch.specFloorAdd[slot] ? colSurfaceDepthPos : 0);
 +                            } else {
-+                                lastSpecBiome = curBiome;
 +                                lastSpecEval = ruleevaluator;
 +                                lastSpecFloorDepth = colMaxFloorDepth;
 +                            }
@@ -607,7 +540,13 @@ index 041f31b..214d191 100644
 +                        } else {
 +                            activeEval = lastSpecEval;
 +                        }
++                    } else {
++                        activeEval = ruleevaluator;
 +                    }
+ 
+-                                if (!this.isStone(blockstate1)) {
+-                                    i4 = l4 + 1;
+-                                    break;
 +                    BlockState blockstate2 = activeEval.tryApply(wx, k4, wz);
 +                    if (blockstate2 != null) {
 +                        if (curPlainSolid && cachedFlat != null) {
@@ -630,40 +569,69 @@ index 041f31b..214d191 100644
 +                                    if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, blockstate2)) {
 +                                        colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
 +                                    }
-+                                }
+                                 }
 +                                continue;
-+                            }
+                             }
 +                            blockstate = byIdTable[curSid];
-+                        }
+                         }
 +                        if (blockstate2 != blockstate) {
++                            colOceanFloor = applySurfaceWriteSlow(
++                                    protoChunk, cachedSec, sIdx, secCount, worldSurfaceWg, oceanFloorWg,
++                                    colOceanFloor, mpos, lx, k4, lz, blockstate, blockstate2);
 +                            if (sIdx >= 0 && sIdx < secCount) {
-+                                if (!blockstate.isRandomlyTicking() && !blockstate2.isAir() && !blockstate2.isRandomlyTicking() && blockstate2.getFluidState().isEmpty()) {
-+                                    cachedSec.setSolidReplacingSolid(lx, k4 & 15, lz, blockstate2);
-+                                } else {
-+                                    cachedSec.setBlockState(lx, k4 & 15, lz, blockstate2, false);
-+                                }
 +                                cachedSingleState = null;
 +                                cachedFlat = cachedSec.getFlatIdsOrNull();
 +                                lastIncludedSid = -1;
-+                                if (blockstate2.isAir()) {
-+                                    worldSurfaceWg.update(lx, k4, lz, blockstate2);
-+                                }
-+                                if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, blockstate2)) {
-+                                    colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
-+                                }
-+                            } else {
-+                                protoChunk.setBlockState(mpos.setY(k4), blockstate2);
 +                            }
 +                        }
 +                        if (!blockstate2.getFluidState().isEmpty()) {
 +                            protoChunk.markPosForPostProcessing(mpos.setY(k4));
 +                        }
 +                    }
-                 }
-             }
-         }
++                }
++            }
++        }
 +    }
-+
+ 
+-                        ++k3;
+-                        int i5 = k4 - i4 + 1;
++    // PillowMC: outlined slow surface write helper shrinks buildSurfaceBand() from 1,365 B to ~480 B,
++    // unifying both rule-evaluation write paths and eliminating C2 register-allocation/deopt churn.
++    private static int applySurfaceWriteSlow(
++            ChunkAccess protoChunk,
++            net.minecraft.world.level.chunk.LevelChunkSection cachedSec,
++            int sIdx,
++            int secCount,
++            Heightmap worldSurfaceWg,
++            Heightmap oceanFloorWg,
++            int colOceanFloor,
++            BlockPos.MutableBlockPos mpos,
++            int lx,
++            int k4,
++            int lz,
++            BlockState oldState,
++            BlockState newState) {
++        if (sIdx >= 0 && sIdx < secCount) {
++            if (!oldState.isRandomlyTicking() && !newState.isAir() && !newState.isRandomlyTicking() && newState.getFluidState().isEmpty()) {
++                cachedSec.setSolidReplacingSolid(lx, k4 & 15, lz, newState);
++            } else {
++                cachedSec.setBlockState(lx, k4 & 15, lz, newState, false);
++            }
++            if (newState.isAir()) {
++                worldSurfaceWg.update(lx, k4, lz, newState);
++            }
++            if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, newState)) {
++                return oceanFloorWg.getFirstAvailable(lx, lz);
++            }
++        } else {
++            protoChunk.setBlockState(mpos.setY(k4), newState);
++        }
++        return colOceanFloor;
++    }
+ 
+-                        materialrulecontext.updateY(k3, i5, l3, k4);
+-                        if (k4 >= k && k4 <= l) {
+-                            BlockState blockstate2 = ruleevaluator.tryApply(i2, k4, j2);
 +    private void buildSubSurfaceBand(
 +            ChunkAccess protoChunk, net.minecraft.world.level.chunk.LevelChunkSection[] sections,
 +            int minSecY, int secCount, boolean[] preFilledSections,
@@ -684,6 +652,8 @@ index 041f31b..214d191 100644
 +        short lastReplPlainSid = -1;
 +        short lastIncludedSid = -1;
  
+-                            if (blockstate2 != null) {
+-                                blockcolumn.setBlock(k4, blockstate2);
 +        for (int k4 = yStart; k4 >= worldMinY; --k4) {
 +            int sIdx = (k4 >> 4) - minSecY;
 +            if (sIdx < 0 || sIdx >= secCount) {
@@ -729,11 +699,14 @@ index 041f31b..214d191 100644
 +                            cachedFlat[flatIdx] = cSid;
 +                            if (k4 > colOceanFloor - 2 && oceanFloorWg.update(lx, k4, lz, byIdTable[cSid & 0xFFFF])) {
 +                                colOceanFloor = oceanFloorWg.getFirstAvailable(lx, lz);
-+                            }
-+                        }
+                             }
+                         }
 +                        continue;
-+                    }
-+                }
+                     }
+                 }
+-
+-                if (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN)) {
+-                    this.frozenOceanExtension(materialrulecontext.getMinSurfaceLevel(), holder.value(), blockcolumn, blockpos_mutableblockpos1, i2, j2, k2);
 +                BlockState bs = isPlain ? null : byIdTable[sid];
 +                if ((isPlain || (!bs.isAir() && bs.getFluidState().isEmpty())) && k4 >= minBuildY && k4 <= maxBuildY) {
 +                    ctx.updateYLazy(0, Integer.MIN_VALUE, k4);
@@ -806,13 +779,14 @@ index 041f31b..214d191 100644
 +                    if (!repl.getFluidState().isEmpty()) {
 +                        protoChunk.markPosForPostProcessing(mpos.setY(k4));
 +                    }
-+                }
-+            }
-+        }
+                 }
+             }
+         }
+-
      }
  
      private static int getSurfaceGradientX(ChunkAccess protoChunk, int x, int z) {
-@@ -203,7 +870,17 @@ public class MaterialSystem {
+@@ -203,7 +845,17 @@ public class MaterialSystem {
      protected int getSurfaceDepth(int blockX, int blockZ) {
          double d0 = (double) this.surfaceNoise.get((double) blockX, 0.0D, (double) blockZ);
  
@@ -831,7 +805,7 @@ index 041f31b..214d191 100644
      }
  
      protected double getSurfaceSecondary(int blockX, int blockZ) {
-@@ -218,12 +895,66 @@ public class MaterialSystem {
+@@ -218,12 +870,66 @@ public class MaterialSystem {
          return this.seaLevel;
      }
  
@@ -899,7 +873,7 @@ index 041f31b..214d191 100644
          int i = pos.getX();
          int j = pos.getY();
          int k = pos.getZ();
-@@ -232,7 +963,7 @@ public class MaterialSystem {
+@@ -232,7 +938,7 @@ public class MaterialSystem {
  
          materialrulecontext.updateXZ(i, k, l, i1);
          materialrulecontext.updateY(1, 1, underFluid ? j + 1 : Integer.MIN_VALUE, j);

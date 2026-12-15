@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
-index 318cb33ad..7cb3d962f 100644
+index 318cb33ad..c9d2975d3 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
 @@ -185,7 +185,8 @@ public class StructureTemplate {
@@ -33,7 +33,119 @@ index 318cb33ad..7cb3d962f 100644
  
                  try (ProblemReporter.ScopedCollector problemreporter_scopedcollector = new ProblemReporter.ScopedCollector(StructureTemplate.LOGGER)) {
                      for (StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo : list4) {
-@@ -478,38 +479,111 @@ public class StructureTemplate {
+@@ -453,63 +454,214 @@ public class StructureTemplate {
+         updateShapeAtEdge(level, updateMode, shape, pos.getX(), pos.getY(), pos.getZ());
+     }
+ 
++    // PillowMC: section-cached WorldGenRegion block reader & no-op AirBlock updateShape skip for tree/structure edge updates
++    private static final class EdgeSectionReader {
++        final net.minecraft.server.level.WorldGenRegion wgr;
++        final BlockState[] byId;
++        int secX = Integer.MIN_VALUE;
++        int secY = Integer.MIN_VALUE;
++        int secZ = Integer.MIN_VALUE;
++        net.minecraft.world.level.chunk.LevelChunkSection sec;
++        short[] flat;
++        BlockState single;
++
++        EdgeSectionReader(net.minecraft.server.level.WorldGenRegion wgr) {
++            this.wgr = wgr;
++            this.byId = net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable();
++        }
++
++        BlockState get(int x, int y, int z) {
++            int sx = x >> 4;
++            int sy = y >> 4;
++            int sz = z >> 4;
++            if (sx != this.secX || sy != this.secY || sz != this.secZ) {
++                net.minecraft.world.level.chunk.ChunkAccess chunk = this.wgr.getChunk(sx, sz);
++                int sIdx = chunk.getSectionIndex(y);
++                net.minecraft.world.level.chunk.LevelChunkSection[] secs = chunk.getSections();
++                this.secX = sx;
++                this.secY = sy;
++                this.secZ = sz;
++                if (sIdx >= 0 && sIdx < secs.length) {
++                    net.minecraft.world.level.chunk.LevelChunkSection s = secs[sIdx];
++                    this.sec = s;
++                    this.flat = s.getFlatIdsOrNull();
++                    this.single = this.flat == null ? s.getSingleBlockState() : null;
++                } else {
++                    this.sec = null;
++                    this.flat = null;
++                    this.single = Blocks.VOID_AIR.defaultBlockState();
++                }
++            }
++            if (this.flat != null) {
++                return this.byId[this.flat[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] & 0xFFFF];
++            }
++            if (this.single != null) {
++                return this.single;
++            }
++            return this.sec.getBlockState(x & 15, y & 15, z & 15);
++        }
++
++        void invalidate() {
++            this.secX = Integer.MIN_VALUE;
++        }
++    }
++
++    private static boolean isVanillaAirState(BlockState state) {
++        return state == Blocks.AIR.defaultBlockState()
++                || state == Blocks.CAVE_AIR.defaultBlockState()
++                || state == Blocks.VOID_AIR.defaultBlockState();
++    }
++
+     public static void updateShapeAtEdge(LevelAccessor level, @Block.UpdateFlags int updateMode, DiscreteVoxelShape shape, int startX, int startY, int startZ) {
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+         BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
++        final EdgeSectionReader reader = level.getClass() == net.minecraft.server.level.WorldGenRegion.class
++                ? new EdgeSectionReader((net.minecraft.server.level.WorldGenRegion) level)
++                : null;
++        final int setFlags = updateMode & -2;
+ 
+         shape.forAllFaces((direction, i1, j1, k1) -> {
+-            blockpos_mutableblockpos.set(startX + i1, startY + j1, startZ + k1);
+-            blockpos_mutableblockpos1.setWithOffset(blockpos_mutableblockpos, direction);
+-            BlockState blockstate = level.getBlockState(blockpos_mutableblockpos);
+-            BlockState blockstate1 = level.getBlockState(blockpos_mutableblockpos1);
+-            BlockState blockstate2 = blockstate.updateShape(level, level, blockpos_mutableblockpos, direction, blockpos_mutableblockpos1, blockstate1, level.getRandom());
++            int x0 = startX + i1;
++            int y0 = startY + j1;
++            int z0 = startZ + k1;
++            int x1 = x0 + direction.getStepX();
++            int y1 = y0 + direction.getStepY();
++            int z1 = z0 + direction.getStepZ();
++            blockpos_mutableblockpos.set(x0, y0, z0);
++            blockpos_mutableblockpos1.set(x1, y1, z1);
++            BlockState blockstate = reader != null ? reader.get(x0, y0, z0) : level.getBlockState(blockpos_mutableblockpos);
++            BlockState blockstate1 = reader != null ? reader.get(x1, y1, z1) : level.getBlockState(blockpos_mutableblockpos1);
++            BlockState blockstate2 = isVanillaAirState(blockstate)
++                    ? blockstate
++                    : blockstate.updateShape(level, level, blockpos_mutableblockpos, direction, blockpos_mutableblockpos1, blockstate1, level.getRandom());
+ 
+             if (blockstate != blockstate2) {
+-                level.setBlock(blockpos_mutableblockpos, blockstate2, updateMode & -2);
++                level.setBlock(blockpos_mutableblockpos, blockstate2, setFlags);
++                if (reader != null) {
++                    reader.invalidate();
++                }
+             }
+ 
+-            BlockState blockstate3 = blockstate1.updateShape(level, level, blockpos_mutableblockpos1, direction.getOpposite(), blockpos_mutableblockpos, blockstate2, level.getRandom());
++            if (!isVanillaAirState(blockstate1)) {
++                BlockState blockstate3 = blockstate1.updateShape(level, level, blockpos_mutableblockpos1, direction.getOpposite(), blockpos_mutableblockpos, blockstate2, level.getRandom());
+ 
+-            if (blockstate1 != blockstate3) {
+-                level.setBlock(blockpos_mutableblockpos1, blockstate3, updateMode & -2);
++                if (blockstate1 != blockstate3) {
++                    level.setBlock(blockpos_mutableblockpos1, blockstate3, setFlags);
++                    if (reader != null) {
++                        reader.invalidate();
++                    }
++                }
+             }
+ 
+         });
      }
  
      public static List<StructureTemplate.StructureBlockInfo> processBlockInfos(ServerLevelAccessor level, BlockPos position, BlockPos referencePos, StructurePlaceSettings settings, List<StructureTemplate.StructureBlockInfo> blockInfoList) {
@@ -162,7 +274,7 @@ index 318cb33ad..7cb3d962f 100644
          }
  
          return list2;
-@@ -714,26 +788,27 @@ public class StructureTemplate {
+@@ -714,26 +866,27 @@ public class StructureTemplate {
              }
  
              ListTag listtag = new ListTag();
@@ -199,7 +311,7 @@ index 318cb33ad..7cb3d962f 100644
                  }
              }
  
-@@ -822,6 +897,23 @@ public class StructureTemplate {
+@@ -822,6 +975,23 @@ public class StructureTemplate {
          // CraftBukkit end
      }
  
@@ -223,7 +335,7 @@ index 318cb33ad..7cb3d962f 100644
      private void loadPalette(HolderGetter<Block> blockLookup, ListTag paletteList, ListTag blockList) {
          StructureTemplate.SimplePalette structuretemplate_simplepalette = new StructureTemplate.SimplePalette();
  
-@@ -835,7 +927,7 @@ public class StructureTemplate {
+@@ -835,7 +1005,7 @@ public class StructureTemplate {
  
          blockList.compoundStream().forEach((compoundtag) -> {
              ListTag listtag2 = compoundtag.getListOrEmpty("pos");
@@ -232,7 +344,7 @@ index 318cb33ad..7cb3d962f 100644
              BlockState blockstate = structuretemplate_simplepalette.stateFor(compoundtag.getIntOr("state", 0));
              CompoundTag compoundtag1 = (CompoundTag) compoundtag.getCompound("nbt").orElse(null); // CraftBukkit - decompile error
              StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo = new StructureTemplate.StructureBlockInfo(blockpos, blockstate, compoundtag1);
-@@ -952,31 +1044,297 @@ public class StructureTemplate {
+@@ -952,31 +1122,297 @@ public class StructureTemplate {
  
      public static final class Palette {
  

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
-index a6c87f6..7157a10 100644
+index a6c87f6..6f81800 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise.java
 @@ -57,93 +57,585 @@ public class SmearedPerlinNoise extends PerlinNoise {
@@ -337,7 +337,7 @@ index a6c87f6..7157a10 100644
 +    }
 +
 +    // PillowMC: precomputed active-Y index list eliminates 16x repeated mask scanning & skips dead columns completely!
-+    void addToVolumeMaskedPrecomputed(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, VolumeScratch scratch, int[] colActiveCount, int[] colActiveY) {
++    void addToVolumeMaskedPrecomputed(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, VolumeScratch scratch, net.minecraft.util.PillowNativeSimd.ActiveMask activeMask) {
 +        final float[] raw = buffer.rawValues();
 +        final int sizeX = volume.sizeX();
 +        final int sizeY = volume.sizeY();
@@ -405,7 +405,7 @@ index a6c87f6..7157a10 100644
 +            net.minecraft.util.PillowNativeSimd.smearedMasked(
 +                    raw, p, pgx, pgy, pgz, xPerm0, xPerm1, xFrac, xSmooth,
 +                    zFloor, zFrac, zSmooth, yFloorArr, yFudged, ySmooth,
-+                    colActiveCount, colActiveY, sizeX, sizeY, sizeZ, amplitude, true);
++                    activeMask, sizeX, sizeY, sizeZ, amplitude, true);
 +            return;
 +        }
 +
@@ -423,7 +423,7 @@ index a6c87f6..7157a10 100644
 +            int j1 = 0, k1 = 0;
 +
 +            for (int j = 0; j < sizeZ; ++j, ++colIdx, colBase += sizeY) {
-+                int activeCnt = colActiveCount[colIdx];
++                int activeCnt = activeMask.activeCount(colIdx);
 +                if (activeCnt == 0) {
 +                    continue;
 +                }
@@ -448,7 +448,7 @@ index a6c87f6..7157a10 100644
 +                float f9 = 0.0F, f10 = 0.0F, f11 = 0.0F, f12 = 0.0F, f13 = 0.0F, f14 = 0.0F, f15 = 0.0F, f16 = 0.0F;
 +
 +                for (int a = 0; a < activeCnt; ) {
-+                    int i2 = colActiveY[colBase + a];
++                    int i2 = activeMask.activeY(colBase + a);
 +                    int j2m = yFloorArr[i2];
 +                    if (j2m != prevJ2m) {
 +                        prevJ2m = j2m;
@@ -474,9 +474,9 @@ index a6c87f6..7157a10 100644
 +                        f16 = pgy[idx3 + 1];
 +                    }
 +                    // PillowMC: detect contiguous active runs within the same Y lattice cell and dispatch to SIMD Vector API!
-+                    if (canHaveSimdRun && a + minRun <= activeCnt && colActiveY[colBase + a + minRun - 1] == i2 + minRun - 1 && yFloorArr[i2 + minRun - 1] == j2m) {
++                    if (canHaveSimdRun && a + minRun <= activeCnt && activeMask.activeY(colBase + a + minRun - 1) == i2 + minRun - 1 && yFloorArr[i2 + minRun - 1] == j2m) {
 +                        int runEndA = a + minRun;
-+                        while (runEndA < activeCnt && colActiveY[colBase + runEndA] == i2 + (runEndA - a) && yFloorArr[i2 + (runEndA - a)] == j2m) {
++                        while (runEndA < activeCnt && activeMask.activeY(colBase + runEndA) == i2 + (runEndA - a) && yFloorArr[i2 + (runEndA - a)] == j2m) {
 +                            ++runEndA;
 +                        }
 +                        int runStartY = i2;

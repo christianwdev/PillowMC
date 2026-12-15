@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index f0e14c4..de670d8 100644
+index f0e14c4..7dd7d17 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-@@ -1,22 +1,224 @@
+@@ -1,22 +1,244 @@
  package net.minecraft.world.level.levelgen.feature;
  
  import com.mojang.serialization.Codec;
@@ -36,6 +36,26 @@ index f0e14c4..de670d8 100644
 +        // PillowMC start - pool BulkSectionAccess per OreScratch with reentrancy guard
 +        final BulkSectionAccess bulkAccess = new BulkSectionAccess(null);
 +        boolean bulkInUse;
++        // PillowMC: reusable section cache held in thread-local OreScratch to cut live locals in placeVeinSpheres()
++        int secX = Integer.MIN_VALUE;
++        int secY = Integer.MIN_VALUE;
++        int secZ = Integer.MIN_VALUE;
++        LevelChunkSection sec;
++        short[] flat;
++        BlockState single;
++        boolean skipSec = true;
++        int includedMask;
++
++        void resetSecCache() {
++            this.secX = Integer.MIN_VALUE;
++            this.secY = Integer.MIN_VALUE;
++            this.secZ = Integer.MIN_VALUE;
++            this.sec = null;
++            this.flat = null;
++            this.single = null;
++            this.skipSec = true;
++            this.includedMask = 0;
++        }
 +        // PillowMC end
 +
 +        long[] clearAndGetBits(int words) {
@@ -230,7 +250,7 @@ index f0e14c4..de670d8 100644
      public OreFeature(Codec<OreConfiguration> codec) {
          super(codec);
      }
-@@ -55,40 +257,50 @@ public class OreFeature extends Feature<OreConfiguration> {
+@@ -55,40 +277,50 @@ public class OreFeature extends Feature<OreConfiguration> {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, OreConfiguration config, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
@@ -305,7 +325,7 @@ index f0e14c4..de670d8 100644
                              }
                          }
                      }
-@@ -96,69 +308,379 @@ public class OreFeature extends Feature<OreConfiguration> {
+@@ -96,69 +328,420 @@ public class OreFeature extends Feature<OreConfiguration> {
              }
          }
  
@@ -435,15 +455,7 @@ index f0e14c4..de670d8 100644
 +        int placed = 0;
 +        int lastKey = -1;
 +        int lastMatch = -1;
-+
-+        // PillowMC: cache active chunk section & flatIds across consecutive (x, y, z) cells (eliminates >95% of BulkSectionAccess lookups)
-+        int cachedSecX = Integer.MIN_VALUE;
-+        int cachedSecY = Integer.MIN_VALUE;
-+        int cachedSecZ = Integer.MIN_VALUE;
-+        LevelChunkSection cachedSec = null;
-+        short[] cachedFlat = null;
-+        boolean cachedSecAir = true;
-+        int cachedIncludedMask = 0;
++        scratch.resetSecCache();
 +
 +        for (int sphere = 0; sphere < oreSize; ++sphere) {
 +            int b = sphere << 2;
@@ -477,14 +489,8 @@ index f0e14c4..de670d8 100644
 +            if (scratch.ySquared.length < height) scratch.ySquared = new double[height];
 +            double[] zSquared = scratch.zSquared;
 +            double[] ySquared = scratch.ySquared;
-+            for (int dz = 0; dz < width; ++dz) {
-+                double z = (minZ + dz + 0.5D - centerZ) / radius;
-+                zSquared[dz] = z * z;
-+            }
-+            for (int dy = 0; dy < height; ++dy) {
-+                double y = (minY + dy + 0.5D - centerY) / radius;
-+                ySquared[dy] = y * y;
-+            }
++            fillAxisSquared(zSquared, minZ, width, centerZ, radius);
++            fillAxisSquared(ySquared, minY, height, centerY, radius);
 +
 +            // The floor bounds include cells whose centers lie outside the sphere.
 +            // Trim those once, using the same rounded squares as the inner test.
@@ -529,44 +535,29 @@ index f0e14c4..de670d8 100644
 +                            int z = baseZ + Long.numberOfTrailingZeros(fresh);
 +                            if (!(xySq + zSquared[z - zOrigin] < 1.0D)) continue;
 +                            newlyVisited |= bit;
-+                            boolean posReady = false;
 +                            if (!hasRegionBounds) {
 +                                pos.set(x, y, z);
-+                                posReady = true;
 +                                if (!level.ensureCanWrite(pos)) continue;
 +                            }
 +                            int secZ = z >> 4;
-+                            LevelChunkSection section;
-+                            short[] flat;
-+                            if (secX == cachedSecX && secY == cachedSecY && secZ == cachedSecZ) {
-+                                if (cachedSecAir) continue;
-+                                section = cachedSec;
-+                                flat = cachedFlat;
-+                            } else {
-+                                if (!posReady) {
-+                                    pos.set(x, y, z);
-+                                    posReady = true;
-+                                }
-+                                section = access.getSection(pos);
-+                                cachedSecX = secX;
-+                                cachedSecY = secY;
-+                                cachedSecZ = secZ;
-+                                cachedSec = section;
-+                                cachedIncludedMask = 0;
-+                                if (section == null || (skipAirSections && section.hasOnlyAir())) {
-+                                    cachedFlat = null;
-+                                    cachedSecAir = true;
++                            if (secX != scratch.secX || secY != scratch.secY || secZ != scratch.secZ) {
++                                if (!loadOreSection(scratch, access, matches, targetStates, skipAirSections, noYBounds, random, pos, x, y, z, secX, secY, secZ)) {
 +                                    continue;
 +                                }
-+                                cachedFlat = flat = section.getFlatIdsOrNull();
-+                                cachedSecAir = false;
++                            } else if (scratch.skipSec) {
++                                continue;
 +                            }
++                            LevelChunkSection section = scratch.sec;
++                            short[] flat = scratch.flat;
 +                            int lz = z & 15;
 +                            int index = lyShift | (lz << 4) | lx;
 +                            int sid;
 +                            BlockState state = null;
 +                            if (flat != null) {
 +                                sid = flat[index] & 0xFFFF;
++                            } else if (scratch.single != null) {
++                                state = scratch.single;
++                                sid = state.pillowStateId;
 +                            } else {
 +                                state = section.getBlockState(lx, ly, lz);
 +                                sid = state.pillowStateId;
@@ -578,15 +569,7 @@ index f0e14c4..de670d8 100644
 +                                if (key == lastKey) {
 +                                    match = lastMatch;
 +                                } else {
-+                                    int slot = (noYBounds ? sid : (sid ^ (band * 73))) & 511;
-+                                    int entry = matches[slot];
-+                                    if ((entry >>> 8) == key + 1) {
-+                                        match = (entry & 255) - 1;
-+                                    } else {
-+                                        if (state == null) state = byId[sid];
-+                                        match = matchTarget(targetStates, state, random);
-+                                        if (match < 255) matches[slot] = ((key + 1) << 8) | (match + 1);
-+                                    }
++                                    match = lookupOrMatchTarget(matches, targetStates, noYBounds, band, sid, key, state, byId, random);
 +                                    lastKey = key;
 +                                    lastMatch = match;
 +                                }
@@ -596,7 +579,7 @@ index f0e14c4..de670d8 100644
 +                            }
 +                            if (match < 0) continue;
 +                            if (discardChanceOnAirExposure > 0.0F) {
-+                                if (!posReady) { pos.set(x, y, z); posReady = true; }
++                                pos.set(x, y, z);
 +                                if (state == null) state = byId[sid];
 +                                match = resolveAirExposureMatch(match, targetStates, discardChanceOnAirExposure, state, access, section, lx, ly, lz, random, pos, scratch.neighborPos);
 +                                if (match < 0) continue;
@@ -605,19 +588,16 @@ index f0e14c4..de670d8 100644
 +                            if (flat != null && replacement >= 0 && sid >= 0 && solid[sid]) {
 +                                if (match < 32) {
 +                                    int mbit = 1 << match;
-+                                    if ((cachedIncludedMask & mbit) == 0) {
++                                    if ((scratch.includedMask & mbit) == 0) {
 +                                        section.includeFlatPaletteId(replacement, flat);
-+                                        cachedIncludedMask |= mbit;
++                                        scratch.includedMask |= mbit;
                                      }
 +                                    flat[index] = replacement;
 +                                } else {
 +                                    section.setFlatId(flat, index, replacement);
                                  }
-+                            } else if (flat == null && replacement >= 0 && sid >= 0 && solid[sid]) {
-+                                section.setSolidReplacingSolid(lx, ly, lz, replStates[match]);
 +                            } else {
-+                                cachedFlat = placeOreFallback(section, lx, ly, lz, replStates[match]);
-+                                cachedIncludedMask = 0;
++                                placeOreNonFlat(scratch, section, lx, ly, lz, replStates[match], replacement, sid, solid);
                              }
 +                            ++placed;
 +                        }
@@ -629,6 +609,87 @@ index f0e14c4..de670d8 100644
              }
          }
 +        return placed;
++    }
++
++    // PillowMC: outlined OreFeature helpers cut placeVeinSpheres() bytecode size,
++    // slashing C2 Regalloc/OSR compile time and ARM64 register spills.
++    private static void fillAxisSquared(double[] dst, int start, int len, double center, double radius) {
++        for (int i = 0; i < len; ++i) {
++            double v = (start + i + 0.5D - center) / radius;
++            dst[i] = v * v;
++        }
++    }
++
++    private static boolean loadOreSection(
++            OreScratch scratch, BulkSectionAccess access, int[] matches,
++            List<OreConfiguration.TargetBlockState> targetStates,
++            boolean skipAirSections, boolean noYBounds, RandomSource random,
++            BlockPos.MutableBlockPos pos, int x, int y, int z, int secX, int secY, int secZ) {
++        pos.set(x, y, z);
++        LevelChunkSection section = access.getSection(pos);
++        scratch.secX = secX;
++        scratch.secY = secY;
++        scratch.secZ = secZ;
++        scratch.sec = section;
++        scratch.includedMask = 0;
++        if (section == null || (skipAirSections && section.hasOnlyAir())) {
++            scratch.flat = null;
++            scratch.single = null;
++            scratch.skipSec = true;
++            return false;
++        }
++        short[] flat = section.getFlatIdsOrNull();
++        scratch.flat = flat;
++        BlockState single = flat == null ? section.getSingleBlockState() : null;
++        scratch.single = single;
++        if (single != null && matches != null && noYBounds) {
++            int sSid = single.pillowStateId;
++            if (sSid >= 0) {
++                int slot = sSid & 511;
++                int entry = matches[slot];
++                int m;
++                if ((entry >>> 8) == sSid + 1) {
++                    m = (entry & 255) - 1;
++                } else {
++                    m = matchTarget(targetStates, single, random);
++                    if (m < 255) matches[slot] = ((sSid + 1) << 8) | (m + 1);
++                }
++                if (m < 0) {
++                    scratch.skipSec = true;
++                    return false;
++                }
++            }
++        }
++        scratch.skipSec = false;
++        return true;
++    }
++
++    private static int lookupOrMatchTarget(
++            int[] matches, List<OreConfiguration.TargetBlockState> targetStates,
++            boolean noYBounds, int band, int sid, int key,
++            BlockState state, BlockState[] byId, RandomSource random) {
++        int slot = (noYBounds ? sid : (sid ^ (band * 73))) & 511;
++        int entry = matches[slot];
++        if ((entry >>> 8) == key + 1) {
++            return (entry & 255) - 1;
++        }
++        if (state == null) state = byId[sid];
++        int match = matchTarget(targetStates, state, random);
++        if (match < 255) matches[slot] = ((key + 1) << 8) | (match + 1);
++        return match;
++    }
++
++    private static void placeOreNonFlat(OreScratch scratch, LevelChunkSection section, int lx, int ly, int lz, BlockState replState, short replacement, int sid, boolean[] solid) {
++        if (scratch.flat == null && replacement >= 0 && sid >= 0 && solid[sid]) {
++            section.setSolidReplacingSolid(lx, ly, lz, replState);
++            scratch.single = null;
++            scratch.flat = section.getFlatIdsOrNull();
++            scratch.includedMask = 0;
++        } else {
++            scratch.flat = placeOreFallback(section, lx, ly, lz, replState);
++            scratch.single = null;
++            scratch.includedMask = 0;
++        }
 +    }
 +
 +    private static int resolveAirExposureMatch(int match, List<OreConfiguration.TargetBlockState> targetStates, float discardChanceOnAirExposure,
@@ -656,7 +717,8 @@ index f0e14c4..de670d8 100644
 +        }
 +        return checkAirExposureFast(sectionAccess, section, lx, ly, lz, random, discardChanceOnAirExposure, orePos, neighborScratch);
 +    }
-+
+ 
+-        return j1 > 0;
 +    private static boolean checkAirExposureFast(BulkSectionAccess sectionAccess, LevelChunkSection section,
 +            int lx, int ly, int lz, RandomSource random, float discardChanceOnAirExposure,
 +            BlockPos.MutableBlockPos orePos, BlockPos.MutableBlockPos neighborScratch) {
@@ -727,8 +789,7 @@ index f0e14c4..de670d8 100644
 +        section.setBlockState(lx, ly, lz, state, false);
 +        return section.getFlatIdsOrNull();
 +    }
- 
--        return j1 > 0;
++
 +    private static int matchTarget(List<OreConfiguration.TargetBlockState> targetStates, BlockState state, RandomSource random) {
 +        for (int t = 0; t < targetStates.size(); ++t) {
 +            if (targetStates.get(t).target.test(state, random)) {
