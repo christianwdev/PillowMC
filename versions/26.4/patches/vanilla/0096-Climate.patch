@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index e55b0fc..3a3c0e9 100644
+index e55b0fc..8a2fa6c 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
 @@ -52,11 +52,695 @@ public class Climate {
@@ -701,29 +701,283 @@ index e55b0fc..3a3c0e9 100644
          }
  
          public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
-@@ -121,20 +805,36 @@ public class Climate {
+@@ -72,11 +756,15 @@ public class Climate {
+                 if (j != 7) {
+                     throw new IllegalStateException("Expecting parameter space to be 7, got " + j);
+                 } else {
+-                    List<Climate.RTree.Leaf<T>> list1 = (List) values.stream().map((pair) -> {
+-                        return new Climate.RTree.Leaf((Climate.ParameterPoint) pair.getFirst(), pair.getSecond());
+-                    }).collect(Collectors.toCollection(ArrayList::new));
+-
+-                    return new Climate.RTree<T>(build(j, list1, childrenPerNode));
++                    // PillowMC start - construct flat Leaf array directly without intermediate Stream/ImmutableList allocations
++                    int n = values.size();
++                    Climate.RTree.Node<T>[] leaves = new Climate.RTree.Node[n];
++                    for (int i = 0; i < n; ++i) {
++                        Pair<Climate.ParameterPoint, T> pair = values.get(i);
++                        leaves[i] = new Climate.RTree.Leaf<T>(pair.getFirst(), pair.getSecond());
++                    }
++                    return new Climate.RTree<T>(buildArray(j, leaves, childrenPerNode));
++                    // PillowMC end
                  }
+             }
+         }
+@@ -84,57 +772,243 @@ public class Climate {
+         private static <T> Climate.RTree.Node<T> build(int dimensions, List<? extends Climate.RTree.Node<T>> children, int childrenPerNode) {
+             if (children.isEmpty()) {
+                 throw new IllegalStateException("Need at least one child to build a node");
+-            } else if (children.size() == 1) {
+-                return (Climate.RTree.Node) children.get(0);
+-            } else if (children.size() <= childrenPerNode) {
+-                children.sort(Comparator.comparingLong((climate_rtree_node) -> {
+-                    long k = 0L;
+-
+-                    for (int l = 0; l < dimensions; ++l) {
+-                        Climate.Parameter climate_parameter = climate_rtree_node.parameterSpace[l];
++            }
++            Climate.RTree.Node<T>[] array = (Climate.RTree.Node<T>[]) children.toArray(new Climate.RTree.Node[0]);
++            return buildArray(dimensions, array, childrenPerNode);
++        }
  
-                 sort(list1, dimensions, l, true);
+-                        k += Math.abs((climate_parameter.min() + climate_parameter.max()) / 2L);
++        // PillowMC start - zero-waste primitive R-tree construction with bit-for-bit Vanilla parity
++        private static <T> Climate.RTree.Node<T> buildArray(int dimensions, Climate.RTree.Node<T>[] nodes, int childrenPerNode) {
++            int n = nodes.length;
++            if (n == 0) {
++                throw new IllegalStateException("Need at least one child to build a node");
++            }
++            if (n == 1) {
++                return nodes[0];
++            }
++            if (n <= childrenPerNode) {
++                long[] keys = new long[n];
++                int[] order = new int[n];
++                int[] tmp = new int[n];
++                for (int i = 0; i < n; ++i) {
++                    Climate.Parameter[] ps = nodes[i].parameterSpace;
++                    long sum = 0L;
++                    for (int d = 0; d < dimensions; ++d) {
++                        sum += Math.abs((ps[d].min() + ps[d].max()) / 2L);
+                     }
++                    keys[i] = sum;
++                    order[i] = i;
++                }
++                stableMergeSortByLongKey(order, tmp, 0, n, keys);
++                Climate.RTree.Node<T>[] sorted = new Climate.RTree.Node[n];
++                for (int i = 0; i < n; ++i) {
++                    sorted[i] = nodes[order[i]];
++                }
++                return new Climate.RTree.SubTree<T>(sorted);
++            }
+ 
+-                    return k;
+-                }));
+-                return new Climate.RTree.SubTree<T>(children);
+-            } else {
+-                long k = Long.MAX_VALUE;
+-                int l = -1;
+-                List<Climate.RTree.SubTree<T>> list1 = null;
+-
+-                for (int i1 = 0; i1 < dimensions; ++i1) {
+-                    sort(children, dimensions, i1, false);
+-                    List<Climate.RTree.SubTree<T>> list2 = bucketize(children, childrenPerNode);
+-                    long j1 = 0L;
++            long[] mins = new long[n * dimensions];
++            long[] maxs = new long[n * dimensions];
++            long[] mids = new long[n * dimensions];
++            int[] order = new int[n];
++            int[] tmp = new int[n];
++            int[] bestOrder = new int[n];
++            for (int i = 0; i < n; ++i) {
++                Climate.Parameter[] ps = nodes[i].parameterSpace;
++                int base = i * dimensions;
++                for (int d = 0; d < dimensions; ++d) {
++                    long lo = ps[d].min();
++                    long hi = ps[d].max();
++                    mins[base + d] = lo;
++                    maxs[base + d] = hi;
++                    mids[base + d] = (lo + hi) / 2L;
++                }
++                order[i] = i;
++            }
+ 
+-                    for (Climate.RTree.SubTree<T> climate_rtree_subtree : list2) {
+-                        j1 += cost(climate_rtree_subtree.parameterSpace);
++            int rawBucketSize = (int) Math.pow((double) childrenPerNode, Math.floor(Math.log((double) n - 0.01D) / Math.log((double) childrenPerNode)));
++            int step = Math.max(1, rawBucketSize);
++            long bestCost = Long.MAX_VALUE;
++            int bestDim = -1;
++            boolean hasBest = false;
++
++            for (int dim = 0; dim < dimensions; ++dim) {
++                stableMergeSortOrder(order, tmp, 0, n, mids, dimensions, dim);
++                long totalCost = 0L;
++                for (int start = 0; start < n; start += step) {
++                    int end = Math.min(start + step, n);
++                    int firstBase = order[start] * dimensions;
++                    for (int d = 0; d < dimensions; ++d) {
++                        long bMin = mins[firstBase + d];
++                        long bMax = maxs[firstBase + d];
++                        for (int p = start + 1; p < end; ++p) {
++                            int pBase = order[p] * dimensions;
++                            long lo = mins[pBase + d];
++                            long hi = maxs[pBase + d];
++                            if (lo < bMin) bMin = lo;
++                            if (hi > bMax) bMax = hi;
++                        }
++                        totalCost += Math.abs(bMax - bMin);
+                     }
++                }
++                if (bestCost > totalCost) {
++                    bestCost = totalCost;
++                    bestDim = dim;
++                    System.arraycopy(order, 0, bestOrder, 0, n);
++                    hasBest = true;
++                }
++            }
++
++            if (!hasBest) {
++                throw new NullPointerException("No winning RTree split dimension");
++            }
+ 
+-                    if (k > j1) {
+-                        k = j1;
+-                        l = i1;
+-                        list1 = list2;
++            int bucketCount = (n + step - 1) / step;
++            List<Climate.RTree.SubTree<T>> subTrees = new ArrayList<>(bucketCount);
++            for (int start = 0; start < n; start += step) {
++                int end = Math.min(start + step, n);
++                int len = end - start;
++                Climate.RTree.Node<T>[] bucketChildren = new Climate.RTree.Node[len];
++                Climate.Parameter[] bucketSpace = new Climate.Parameter[dimensions];
++                int firstBase = bestOrder[start] * dimensions;
++                for (int p = 0; p < len; ++p) {
++                    bucketChildren[p] = nodes[bestOrder[start + p]];
++                }
++                for (int d = 0; d < dimensions; ++d) {
++                    long bMin = mins[firstBase + d];
++                    long bMax = maxs[firstBase + d];
++                    for (int p = start + 1; p < end; ++p) {
++                        int pBase = bestOrder[p] * dimensions;
++                        long lo = mins[pBase + d];
++                        long hi = maxs[pBase + d];
++                        if (lo < bMin) bMin = lo;
++                        if (hi > bMax) bMax = hi;
+                     }
++                    bucketSpace[d] = new Climate.Parameter(bMin, bMax);
+                 }
++                subTrees.add(new Climate.RTree.SubTree<T>(bucketSpace, bucketChildren));
++            }
+ 
+-                sort(list1, dimensions, l, true);
 -                return new Climate.RTree.SubTree<T>((List) list1.stream().map((climate_rtree_subtree1) -> {
 -                    return build(dimensions, Arrays.asList(climate_rtree_subtree1.children), childrenPerNode);
 -                }).collect(Collectors.toList()));
-+                List<Climate.RTree.Node<T>> builtChildren = new ArrayList<>(list1.size());
-+                for (int idx = 0, sz = list1.size(); idx < sz; ++idx) {
-+                    builtChildren.add(build(dimensions, Arrays.asList(list1.get(idx).children), childrenPerNode));
-+                }
-+                return new Climate.RTree.SubTree<T>(builtChildren);
++            sort(subTrees, dimensions, bestDim, true);
++            Climate.RTree.Node<T>[] builtChildren = new Climate.RTree.Node[subTrees.size()];
++            for (int idx = 0, sz = subTrees.size(); idx < sz; ++idx) {
++                builtChildren[idx] = buildArray(dimensions, subTrees.get(idx).children, childrenPerNode);
              }
++            return new Climate.RTree.SubTree<T>(builtChildren);
          }
  
-         private static <T> void sort(List<? extends Climate.RTree.Node<T>> children, int dimensions, int dimension, boolean absolute) {
+-        private static <T> void sort(List<? extends Climate.RTree.Node<T>> children, int dimensions, int dimension, boolean absolute) {
 -            Comparator<Climate.RTree.Node<T>> comparator = comparator(dimension, absolute);
--
++        private static void stableMergeSortByLongKey(int[] order, int[] tmp, int lo, int hi, long[] keys) {
++            int len = hi - lo;
++            if (len <= 1) {
++                return;
++            }
++            if (len <= 24) {
++                for (int i = lo + 1; i < hi; ++i) {
++                    int idx = order[i];
++                    long key = keys[idx];
++                    int j = i - 1;
++                    while (j >= lo && Long.compare(keys[order[j]], key) > 0) {
++                        order[j + 1] = order[j];
++                        --j;
++                    }
++                    order[j + 1] = idx;
++                }
++                return;
++            }
++            int mid = (lo + hi) >>> 1;
++            stableMergeSortByLongKey(order, tmp, lo, mid, keys);
++            stableMergeSortByLongKey(order, tmp, mid, hi, keys);
++            if (Long.compare(keys[order[mid - 1]], keys[order[mid]]) <= 0) {
++                return;
++            }
++            int i = lo, j = mid, k = lo;
++            while (i < mid && j < hi) {
++                if (Long.compare(keys[order[i]], keys[order[j]]) <= 0) {
++                    tmp[k++] = order[i++];
++                } else {
++                    tmp[k++] = order[j++];
++                }
++            }
++            while (i < mid) tmp[k++] = order[i++];
++            while (j < hi) tmp[k++] = order[j++];
++            System.arraycopy(tmp, lo, order, lo, len);
++        }
+ 
 -            for (int k = 1; k < dimensions; ++k) {
 -                comparator = comparator.thenComparing(comparator((dimension + k) % dimensions, absolute));
--            }
--
++        private static void stableMergeSortOrder(int[] order, int[] tmp, int lo, int hi, long[] mids, int dimensions, int startDim) {
++            int len = hi - lo;
++            if (len <= 1) {
++                return;
++            }
++            if (len <= 24) {
++                for (int i = lo + 1; i < hi; ++i) {
++                    int idx = order[i];
++                    int j = i - 1;
++                    while (j >= lo && compareNodeMidpoints(order[j], idx, mids, dimensions, startDim) > 0) {
++                        order[j + 1] = order[j];
++                        --j;
++                    }
++                    order[j + 1] = idx;
++                }
++                return;
+             }
++            int mid = (lo + hi) >>> 1;
++            stableMergeSortOrder(order, tmp, lo, mid, mids, dimensions, startDim);
++            stableMergeSortOrder(order, tmp, mid, hi, mids, dimensions, startDim);
++            if (compareNodeMidpoints(order[mid - 1], order[mid], mids, dimensions, startDim) <= 0) {
++                return;
++            }
++            int i = lo, j = mid, k = lo;
++            while (i < mid && j < hi) {
++                if (compareNodeMidpoints(order[i], order[j], mids, dimensions, startDim) <= 0) {
++                    tmp[k++] = order[i++];
++                } else {
++                    tmp[k++] = order[j++];
++                }
++            }
++            while (i < mid) tmp[k++] = order[i++];
++            while (j < hi) tmp[k++] = order[j++];
++            System.arraycopy(tmp, lo, order, lo, len);
++        }
++
++        private static int compareNodeMidpoints(int a, int b, long[] mids, int dimensions, int startDim) {
++            int baseA = a * dimensions;
++            int baseB = b * dimensions;
++            for (int k = 0; k < dimensions; ++k) {
++                int d = startDim + k;
++                if (d >= dimensions) {
++                    d -= dimensions;
++                }
++                int cmp = Long.compare(mids[baseA + d], mids[baseB + d]);
++                if (cmp != 0) {
++                    return cmp;
++                }
++            }
++            return 0;
++        }
++        // PillowMC end
+ 
 -            children.sort(comparator);
++        private static <T> void sort(List<? extends Climate.RTree.Node<T>> children, int dimensions, int dimension, boolean absolute) {
 +            children.sort((a, b) -> {
 +                Climate.Parameter[] pa = a.parameterSpace;
 +                Climate.Parameter[] pb = b.parameterSpace;
@@ -748,11 +1002,59 @@ index e55b0fc..3a3c0e9 100644
          }
  
          private static <T> Comparator<Climate.RTree.Node<T>> comparator(int dimension, boolean absolute) {
-@@ -176,32 +876,88 @@ public class Climate {
+@@ -176,32 +1050,136 @@ public class Climate {
              return i;
          }
  
 -        private static <T> List<Climate.Parameter> buildParameterSpace(List<? extends Climate.RTree.Node<T>> children) {
++        private static <T> Climate.Parameter[] buildParameterSpaceArray(Climate.RTree.Node<T>[] children) {
++            if (children.length == 0) {
++                throw new IllegalArgumentException("SubTree needs at least one child");
++            }
++            Climate.Parameter[] first = children[0].parameterSpace;
++            int dims = first.length;
++            if (dims == 7) {
++                long min0 = first[0].min(), max0 = first[0].max();
++                long min1 = first[1].min(), max1 = first[1].max();
++                long min2 = first[2].min(), max2 = first[2].max();
++                long min3 = first[3].min(), max3 = first[3].max();
++                long min4 = first[4].min(), max4 = first[4].max();
++                long min5 = first[5].min(), max5 = first[5].max();
++                long min6 = first[6].min(), max6 = first[6].max();
++                for (int i = 1; i < children.length; ++i) {
++                    Climate.Parameter[] ps = children[i].parameterSpace;
++                    long lo, hi;
++                    if ((lo = ps[0].min()) < min0) min0 = lo; if ((hi = ps[0].max()) > max0) max0 = hi;
++                    if ((lo = ps[1].min()) < min1) min1 = lo; if ((hi = ps[1].max()) > max1) max1 = hi;
++                    if ((lo = ps[2].min()) < min2) min2 = lo; if ((hi = ps[2].max()) > max2) max2 = hi;
++                    if ((lo = ps[3].min()) < min3) min3 = lo; if ((hi = ps[3].max()) > max3) max3 = hi;
++                    if ((lo = ps[4].min()) < min4) min4 = lo; if ((hi = ps[4].max()) > max4) max4 = hi;
++                    if ((lo = ps[5].min()) < min5) min5 = lo; if ((hi = ps[5].max()) > max5) max5 = hi;
++                    if ((lo = ps[6].min()) < min6) min6 = lo; if ((hi = ps[6].max()) > max6) max6 = hi;
++                }
++                return new Climate.Parameter[]{
++                    new Climate.Parameter(min0, max0),
++                    new Climate.Parameter(min1, max1),
++                    new Climate.Parameter(min2, max2),
++                    new Climate.Parameter(min3, max3),
++                    new Climate.Parameter(min4, max4),
++                    new Climate.Parameter(min5, max5),
++                    new Climate.Parameter(min6, max6)
++                };
++            }
++            Climate.Parameter[] result = new Climate.Parameter[dims];
++            for (int d = 0; d < dims; ++d) {
++                long lo = first[d].min(), hi = first[d].max();
++                for (int i = 1; i < children.length; ++i) {
++                    Climate.Parameter p = children[i].parameterSpace[d];
++                    if (p.min() < lo) lo = p.min();
++                    if (p.max() > hi) hi = p.max();
++                }
++                result[d] = new Climate.Parameter(lo, hi);
++            }
++            return result;
++        }
++
 +        private static <T> Climate.Parameter[] buildParameterSpaceArray(List<? extends Climate.RTree.Node<T>> children) {
              if (children.isEmpty()) {
                  throw new IllegalArgumentException("SubTree needs at least one child");
@@ -851,7 +1153,7 @@ index e55b0fc..3a3c0e9 100644
              return climate_rtree_leaf.value;
          }
  
-@@ -214,6 +970,10 @@ public class Climate {
+@@ -214,6 +1192,10 @@ public class Climate {
                  this.parameterSpace = (Climate.Parameter[]) parameterSpace.toArray(new Climate.Parameter[0]);
              }
  
@@ -862,17 +1164,47 @@ index e55b0fc..3a3c0e9 100644
              protected abstract Climate.RTree.Leaf<T> search(long[] target, Climate.RTree.@Nullable Leaf<T> candidate, Climate.DistanceMetric<T> distanceMetric);
  
              protected long distance(long[] target) {
-@@ -251,7 +1011,8 @@ public class Climate {
+@@ -236,7 +1218,15 @@ public class Climate {
+             private final T value;
+ 
+             private Leaf(Climate.ParameterPoint parameterPoint, T value) {
+-                super(parameterPoint.parameterSpace());
++                super(new Climate.Parameter[]{
++                    parameterPoint.temperature(),
++                    parameterPoint.humidity(),
++                    parameterPoint.continentalness(),
++                    parameterPoint.erosion(),
++                    parameterPoint.depth(),
++                    parameterPoint.weirdness(),
++                    new Climate.Parameter(parameterPoint.offset(), parameterPoint.offset())
++                });
+                 this.value = value;
+             }
+ 
+@@ -251,8 +1241,21 @@ public class Climate {
              private final Climate.RTree.Node<T>[] children;
  
              public SubTree(List<? extends Climate.RTree.Node<T>> children) {
 -                this(Climate.RTree.buildParameterSpace(children), children);
 +                super(Climate.RTree.buildParameterSpaceArray(children));
 +                this.children = (Climate.RTree.Node[]) children.toArray(new Climate.RTree.Node[0]);
++            }
++
++            // PillowMC start - direct array SubTree constructors to avoid redundant List copies
++            private SubTree(Climate.RTree.Node<T>[] children) {
++                super(Climate.RTree.buildParameterSpaceArray(children));
++                this.children = children;
++            }
++
++            private SubTree(Climate.Parameter[] parameterSpace, Climate.RTree.Node<T>[] children) {
++                super(parameterSpace);
++                this.children = children;
              }
++            // PillowMC end
  
              public SubTree(List<Climate.Parameter> parameterSpace, List<? extends Climate.RTree.Node<T>> children) {
-@@ -289,7 +1050,7 @@ public class Climate {
+                 super(parameterSpace);
+@@ -289,7 +1292,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -881,7 +1213,7 @@ index e55b0fc..3a3c0e9 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).validate(Climate.ParameterList::validate).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -306,8 +1067,10 @@ public class Climate {
+@@ -306,8 +1309,10 @@ public class Climate {
                      T t1 = (T) pair1.getSecond();
  
                      if (!t0.equals(t1) && climate_parameterpoint.offset() == climate_parameterpoint1.offset() && allNoiseParametersOverlap(climate_parameterpoint, climate_parameterpoint1)) {
@@ -893,7 +1225,7 @@ index e55b0fc..3a3c0e9 100644
                          });
                      }
                  }
-@@ -367,11 +1130,59 @@ public class Climate {
+@@ -367,11 +1372,59 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {

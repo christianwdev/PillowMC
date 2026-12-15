@@ -2744,6 +2744,36 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         return 12;
     }
 
+    private static Object parseGrammarForCommands(Object grammar, String input) throws Exception {
+        com.mojang.brigadier.StringReader reader = new com.mojang.brigadier.StringReader(input);
+        try {
+            Method m = null;
+            for (Method cand : grammar.getClass().getMethods()) {
+                if ("parseForCommands".equals(cand.getName()) && cand.getParameterCount() == 1) {
+                    m = cand;
+                    break;
+                }
+            }
+            if (m == null) {
+                throw new NoSuchMethodException("parseForCommands(1) not found on " + grammar.getClass());
+            }
+            Class<?> paramType = m.getParameterTypes()[0];
+            Object arg;
+            if (paramType.isAssignableFrom(com.mojang.brigadier.StringReader.class)) {
+                arg = reader;
+            } else {
+                Method simple = paramType.getMethod("simple", com.mojang.brigadier.StringReader.class);
+                arg = simple.invoke(null, reader);
+            }
+            return m.invoke(grammar, arg);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof Exception ex) throw ex;
+            if (cause instanceof Error err) throw err;
+            throw ite;
+        }
+    }
+
     // 14. Wave 7: Shared SNBT Top Rule Immutability, Fresh Empty Containers & Concurrency
     private int verifyWave7SnbtSharedRule() throws Exception {
         var gLoot = net.minecraft.commands.arguments.ResourceOrIdArgument.createGrammar(
@@ -2755,30 +2785,30 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         var freshNbt = net.minecraft.nbt.SnbtGrammar.createParser(net.minecraft.nbt.NbtOps.INSTANCE);
 
         // Parse empty containers, mutate them aggressively, then re-parse across BOTH registries!
-        var r1 = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("{}"));
+        var r1 = parseGrammarForCommands(gLoot, "{}");
         net.minecraft.nbt.CompoundTag emptyMap1 = (net.minecraft.nbt.CompoundTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) r1).value();
         check(emptyMap1.isEmpty(), "First {} must be empty");
         emptyMap1.putInt("poison", 999);
 
-        var r2 = gPred.parseForCommands(new com.mojang.brigadier.StringReader("{}"));
+        var r2 = parseGrammarForCommands(gPred, "{}");
         net.minecraft.nbt.CompoundTag emptyMap2 = (net.minecraft.nbt.CompoundTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) r2).value();
         check(emptyMap2 != emptyMap1 && emptyMap2.isEmpty(), "Second {} across registries must be a fresh empty CompoundTag");
 
-        var l1 = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("[]"));
+        var l1 = parseGrammarForCommands(gLoot, "[]");
         net.minecraft.nbt.ListTag emptyList1 = (net.minecraft.nbt.ListTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) l1).value();
         check(emptyList1.isEmpty(), "First [] must be empty");
         emptyList1.add(net.minecraft.nbt.IntTag.valueOf(42));
 
-        var l2 = gPred.parseForCommands(new com.mojang.brigadier.StringReader("[]"));
+        var l2 = parseGrammarForCommands(gPred, "[]");
         net.minecraft.nbt.ListTag emptyList2 = (net.minecraft.nbt.ListTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) l2).value();
         check(emptyList2 != emptyList1 && emptyList2.isEmpty(), "Second [] across registries must be a fresh empty ListTag");
 
         // Nested empty containers
-        var n1 = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("{a:{},b:[{},[]]}"));
+        var n1 = parseGrammarForCommands(gLoot, "{a:{},b:[{},[]]}");
         net.minecraft.nbt.CompoundTag nested1 = (net.minecraft.nbt.CompoundTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) n1).value();
         ((net.minecraft.nbt.CompoundTag) nested1.get("a")).putString("k", "mut");
@@ -2786,7 +2816,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         ((net.minecraft.nbt.CompoundTag) bList1.get(0)).putInt("x", 1);
         ((net.minecraft.nbt.ListTag) bList1.get(1)).add(net.minecraft.nbt.IntTag.valueOf(7));
 
-        var n2 = gPred.parseForCommands(new com.mojang.brigadier.StringReader("{a:{},b:[{},[]]}"));
+        var n2 = parseGrammarForCommands(gPred, "{a:{},b:[{},[]]}");
         net.minecraft.nbt.CompoundTag nested2 = (net.minecraft.nbt.CompoundTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) n2).value();
         check(((net.minecraft.nbt.CompoundTag) nested2.get("a")).isEmpty(), "Nested {} must not be poisoned");
@@ -2795,12 +2825,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(((net.minecraft.nbt.ListTag) bList2.get(1)).isEmpty(), "Nested [[]] must not be poisoned");
 
         // Non-NBT ops grammar still works
-        var jRes = gJava.parseForCommands(new com.mojang.brigadier.StringReader("{k:123}"));
+        var jRes = parseGrammarForCommands(gJava, "{k:123}");
         check(jRes instanceof net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>,
                 "Non-NBT JavaOps grammar must still parse inline SNBT");
 
         // Error cursor & syntax parity vs fresh SnbtGrammar.createParser + float/double suffixes + [B;] empty byte array
-        var fRes = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("{f:1.5f,d:1.5d,def:1.5,ba:[B;]}"));
+        var fRes = parseGrammarForCommands(gLoot, "{f:1.5f,d:1.5d,def:1.5,ba:[B;]}");
         net.minecraft.nbt.CompoundTag fTag = (net.minecraft.nbt.CompoundTag)
                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) fRes).value();
         check(fTag.get("f") instanceof net.minecraft.nbt.FloatTag && ((net.minecraft.nbt.FloatTag) fTag.get("f")).floatValue() == 1.5F,
@@ -2814,10 +2844,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
 
         String badSnbt = "{a:[1,2,}";
         int expectedCursor = -1;
-        try { freshNbt.parseForCommands(new com.mojang.brigadier.StringReader(badSnbt)); }
+        try { parseGrammarForCommands(freshNbt, badSnbt); }
         catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { expectedCursor = e.getCursor(); }
         int actualCursor = -2;
-        try { gLoot.parseForCommands(new com.mojang.brigadier.StringReader(badSnbt)); }
+        try { parseGrammarForCommands(gLoot, badSnbt); }
         catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { actualCursor = e.getCursor(); }
         check(expectedCursor >= 0 && actualCursor == expectedCursor,
                 "SNBT syntax error cursor diverged: " + actualCursor + " vs " + expectedCursor);
@@ -2831,7 +2861,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 futs.add(pool.submit(() -> {
                     var g = (tid % 2 == 0) ? gLoot : gPred;
                     for (int i = 0; i < 40; ++i) {
-                        var res = g.parseForCommands(new com.mojang.brigadier.StringReader("{a:{},b:[]}"));
+                        var res = parseGrammarForCommands(g, "{a:{},b:[]}");
                         net.minecraft.nbt.CompoundTag tag = (net.minecraft.nbt.CompoundTag)
                                 ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) res).value();
                         net.minecraft.nbt.CompoundTag a = (net.minecraft.nbt.CompoundTag) tag.get("a");
