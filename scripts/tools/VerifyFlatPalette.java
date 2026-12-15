@@ -16,6 +16,7 @@ import net.minecraft.util.ThreadingDetector;
 public final class VerifyFlatPalette {
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
         Object[] registry = new Object[65536];
         IdMapper<Object> ids = new IdMapper<>();
         for (int i = 0; i < registry.length; i++) ids.add(registry[i] = new Object());

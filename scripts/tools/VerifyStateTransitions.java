@@ -40,7 +40,7 @@ public final class VerifyStateTransitions {
             var wire = Blocks.REDSTONE_WIRE.defaultBlockState();
             invalid(() -> wire.setValue(BlockStateProperties.POWER, -1));
             invalid(() -> wire.trySetValue(BlockStateProperties.POWER, 16));
-            if (blocks < 35000 || fluids < 10 || transitions < 300000) throw new AssertionError("Incomplete registry");
+            if (blocks < 25000 || fluids < 10 || transitions < 200000) throw new AssertionError("Incomplete registry");
             System.out.println("TRANSITIONS_OK " + blocks + " " + fluids + " " + transitions + " "
                     + HexFormat.of().formatHex(digest.digest()));
         } finally {

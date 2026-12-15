@@ -24,6 +24,7 @@ public final class VerifyTickQueues {
 
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
         new VerifyTickQueues().run();
     }
 
@@ -103,7 +104,7 @@ public final class VerifyTickQueues {
                 ChunkPos cp = chunks[c];
                 int n = 1 + random.nextInt(5);
                 for (int i = 0; i < n; i++) {
-                    BlockPos bp = new BlockPos((cp.x() << 4) + random.nextInt(4), 64 + random.nextInt(2), (cp.z() << 4) + random.nextInt(4));
+                    BlockPos bp = new BlockPos(cp.getMinBlockX() + random.nextInt(4), 64 + random.nextInt(2), cp.getMinBlockZ() + random.nextInt(4));
                     String type = types[random.nextInt(types.length)];
                     long trigger = t + random.nextInt(3);
                     TickPriority prio = TickPriority.values()[random.nextInt(TickPriority.values().length)];

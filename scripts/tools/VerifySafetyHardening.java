@@ -3087,13 +3087,15 @@ public final class VerifySafetyHardening {
         Constructor<?> ctor = net.minecraft.world.level.dimension.DimensionType.class.getDeclaredConstructors()[0];
         ctor.setAccessible(true);
         Class<?>[] p = ctor.getParameterTypes();
+        var comps = net.minecraft.world.level.dimension.DimensionType.class.getRecordComponents();
         Object[] args = new Object[p.length];
         for (int i = 0; i < p.length; i++) {
             Class<?> t = p[i];
-            if (t == boolean.class) args[i] = (i == 1); // hasSkyLight=true, others false
+            String cname = (comps != null && i < comps.length) ? comps[i].getName() : "";
+            if (t == boolean.class) args[i] = "hasSkyLight".equals(cname);
             else if (t == double.class) args[i] = 1.0D;
             else if (t == float.class) args[i] = 0.0F;
-            else if (t == int.class) args[i] = (i == 5 ? 0 : 64); // minY=0, height=64, logicalHeight=64
+            else if (t == int.class) args[i] = ("minY".equals(cname) ? 0 : 64);
             else if (t == net.minecraft.core.HolderSet.class) args[i] = net.minecraft.core.HolderSet.empty();
             else if (t == net.minecraft.tags.TagKey.class) args[i] = net.minecraft.tags.BlockTags.INFINIBURN_OVERWORLD;
             else if (t == net.minecraft.world.level.dimension.DimensionType.MonsterSettings.class)

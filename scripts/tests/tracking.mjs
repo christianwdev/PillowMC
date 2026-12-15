@@ -19,7 +19,8 @@ export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joi
       play(id, p) {
         if (id === pkt.cbPlayerPos) {
           const [tp, i] = decode(p);
-          send(pkt.sbAcceptTp, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+          if (protocol >= 777) send(pkt.sbAcceptTp, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+          else send(pkt.sbAcceptTp, varint(tp));
           if (!ready) send(pkt.sbPlayerLoaded);
           ready = true;
         } else if (id === pkt.cbBatchDone) {

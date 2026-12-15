@@ -121,7 +121,8 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
         assert.deepEqual([x,y,z], [-0.5,180,-0.5]);
       }
       clock.position(() => {
-        send(pkt.sbAcceptTp, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+        if (protocol >= 777) send(pkt.sbAcceptTp, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+        else send(pkt.sbAcceptTp, varint(tp));
         if (!timer) {
           send(pkt.sbPlayerLoaded);
           timer = setInterval(() => { try { move(); } catch (e) { fail(e); } }, 50);

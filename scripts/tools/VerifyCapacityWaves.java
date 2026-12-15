@@ -58,7 +58,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
             for (int cx = 1; cx <= 11; cx++) {
                 for (int cz = 0; cz <= 2; cz++) {
                     world.setChunkForceLoaded(cx, cz, true);
-                    world.getChunkAt(cx, cz);
+                    world.getChunkAt(cx, cz).getEntities();
                 }
             }
             Bukkit.getScheduler().runTaskLater(this, () -> {

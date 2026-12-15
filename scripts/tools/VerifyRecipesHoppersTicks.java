@@ -266,6 +266,14 @@ public final class VerifyRecipesHoppersTicks {
             }
         };
         RecipeManager mgr = new RecipeManager(provider);
+        try {
+            // 26.1.2 / 26.2: RecipeMap.EMPTY uses ImmutableMultimap; RecipeMap.create(Iterable) creates a mutable map
+            mgr.recipes = (RecipeMap) RecipeMap.class.getMethod("create", Iterable.class).invoke(null, java.util.List.of());
+        } catch (NoSuchMethodException ignored) {
+            // 26.3+: RecipeManager already initializes a mutable RecipeMap
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
         RecipeMap map = mgr.recipes;
 
         // L2: empty recipe type lookup (twice to verify no broken cache state)

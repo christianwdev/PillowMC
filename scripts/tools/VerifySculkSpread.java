@@ -41,6 +41,13 @@ public final class VerifySculkSpread {
                             ++reads;
                             return blocks[index((BlockPos) args[0])];
                         }
+                        if (method.getName().equals("getFluidState")) {
+                            BlockPos p = (BlockPos) args[0];
+                            if (p.getX() < -2 || p.getX() > 2 || p.getY() < -2 || p.getY() > 2 || p.getZ() < -2 || p.getZ() > 2) {
+                                return net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
+                            }
+                            return blocks[index(p)].getFluidState();
+                        }
                         throw new AssertionError(method);
                     });
         }
