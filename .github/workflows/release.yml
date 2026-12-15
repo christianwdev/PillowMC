@@ -1,4 +1,4 @@
-name: Build and publish PillowMC release
+name: Build and publish PillowMC Beta/RC release
 
 on:
   workflow_dispatch:
@@ -7,151 +7,491 @@ on:
         description: 'Target Minecraft version from versions.json (e.g. 26.3)'
         required: true
         default: '26.3'
-      tag:
-        description: 'Release tag name (e.g. v26.3-b2)'
+      channel:
+        description: 'Pre-release channel (for Stable, promote an approved RC via promote-stable.yml)'
         required: true
-        default: 'v26.3-dev'
-      prerelease:
-        description: 'Mark GitHub Release as pre-release'
+        type: choice
+        default: 'rc'
+        options:
+          - beta
+          - rc
+      tag:
+        description: 'Release tag matching channel (e.g. v26.3-b3 or v26.3-rc1)'
+        required: true
+        default: 'v26.3-rc1'
+      soak_seconds:
+        description: 'Soak duration in seconds (rc minimum: 45, default: 60)'
+        required: false
+        default: '60'
+      dry_run:
+        description: 'Build and run full Windows + Linux validation gates without publishing'
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version }}-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  build-release:
+  build-stage:
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.policy.outputs.version }}
+      rev: ${{ steps.policy.outputs.rev }}
+      java: ${{ steps.policy.outputs.java }}
+      tag: ${{ steps.policy.outputs.tag }}
+      channel: ${{ steps.policy.outputs.channel }}
+      is_prerelease: ${{ steps.policy.outputs.is_prerelease }}
+      profile: ${{ steps.policy.outputs.profile }}
+      soak_seconds: ${{ steps.policy.outputs.soak_seconds }}
+      jar_name: ${{ steps.stage.outputs.jar_name }}
+      sha256: ${{ steps.stage.outputs.sha256 }}
+      stock_sha256: ${{ steps.stage.outputs.stock_sha256 }}
+      short_sha: ${{ steps.stage.outputs.short_sha }}
+      full_sha: ${{ steps.stage.outputs.full_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           package-manager-cache: false
-      - name: Resolve version metadata
-        id: ver
+      - name: Validate version, channel, tag, and numeric inputs safely
+        id: policy
         shell: pwsh
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_CHANNEL: ${{ inputs.channel }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_SOAK: ${{ inputs.soak_seconds }}
         run: |
-          $v = '${{ inputs.version }}'
-          $desc = Get-Content "versions/$v/version.json" -Raw | ConvertFrom-Json
-          "version=$v" >> $env:GITHUB_OUTPUT
-          "rev=$($desc.buildToolsRev)" >> $env:GITHUB_OUTPUT
-          "java=$($desc.java)" >> $env:GITHUB_OUTPUT
-          "bootstrapJar=$($desc.bootstrapJar)" >> $env:GITHUB_OUTPUT
+          $ErrorActionPreference = 'Stop'
+          $json = node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { getVersionConfig } from './scripts/versions.mjs';
+            import { validateReleaseChannelAndTag } from './scripts/release/common.mjs';
+
+            const cfg = getVersionConfig(process.env.IN_VERSION);
+            assert.equal(cfg.entry.status, 'active', 'Target version is not active: ' + cfg.id);
+            const chan = process.env.IN_CHANNEL;
+            assert.ok(chan === 'beta' || chan === 'rc', 'Use promote-stable.yml for stable releases');
+            if (chan === 'rc' && (cfg.descriptor.java || 25) < 25) {
+              throw new Error('RC channel currently requires JDK 25+ versions (Java 21 mapped regression harness is pending; use beta for ' + cfg.id + ')');
+            }
+            const pol = validateReleaseChannelAndTag({ version: cfg.id, tag: process.env.IN_TAG, channel: chan });
+            const soak = Number(process.env.IN_SOAK || '60');
+            assert.ok(Number.isInteger(soak) && soak >= 45 && soak <= 1800, 'soak_seconds must be integer in 45..1800');
+            console.log(JSON.stringify({
+              version: cfg.id,
+              rev: cfg.descriptor.buildToolsRev,
+              java: cfg.descriptor.java,
+              bootstrapJar: cfg.descriptor.bootstrapJar,
+              stockJar: cfg.descriptor.stockJar,
+              tag: pol.tag,
+              channel: pol.channel,
+              isPrerelease: pol.isPrerelease,
+              profile: chan === 'beta' ? 'quick' : 'rc',
+              soakSeconds: soak
+            }));
+          "
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = $json | ConvertFrom-Json
+          "version=$($p.version)" >> $env:GITHUB_OUTPUT
+          "rev=$($p.rev)" >> $env:GITHUB_OUTPUT
+          "java=$($p.java)" >> $env:GITHUB_OUTPUT
+          "bootstrapJar=$($p.bootstrapJar)" >> $env:GITHUB_OUTPUT
+          "stockJar=$($p.stockJar)" >> $env:GITHUB_OUTPUT
+          "tag=$($p.tag)" >> $env:GITHUB_OUTPUT
+          "channel=$($p.channel)" >> $env:GITHUB_OUTPUT
+          "is_prerelease=$($p.isPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "profile=$($p.profile)" >> $env:GITHUB_OUTPUT
+          "soak_seconds=$($p.soakSeconds)" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: ${{ steps.ver.outputs.java }}
-      - name: Verify patch & audit integrity before building
+          java-version: ${{ steps.policy.outputs.java }}
+      - name: Verify patch audit, coverage, JS tests, and Python benchmark tests
+        shell: pwsh
+        env:
+          REL_VER: ${{ steps.policy.outputs.version }}
         run: |
-          node scripts/test.mjs --version=${{ steps.ver.outputs.version }} --audit
-          node scripts/audit-report.mjs --version=${{ steps.ver.outputs.version }} --check
-          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs scripts/tests/versions.test.mjs benchmarks/capacity/metrics.test.mjs
-      - name: Restore stock Spigot BuildTools cache
+          $ErrorActionPreference = 'Stop'
+          node scripts/test.mjs "--version=$env:REL_VER" --audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/audit-report.mjs "--version=$env:REL_VER" --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs scripts/tests/versions.test.mjs scripts/tests/release.test.mjs benchmarks/capacity/metrics.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s benchmarks/docker -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s benchmarks/memory -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s benchmarks/plugins -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s benchmarks/packets -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Restore pristine stock Spigot BuildTools cache (isolated from patched artifacts)
         id: cache-spigot
         uses: actions/cache@v4
         with:
           path: |
-            buildtools
-            ~/.m2/repository
-          key: spigot-${{ steps.ver.outputs.rev }}-buildtools-win-v1
-      - name: Build stock Spigot ${{ steps.ver.outputs.rev }}
+            buildtools-stock
+            .m2-stock
+          key: spigot-${{ steps.policy.outputs.rev }}-jdk${{ steps.policy.outputs.java }}-pristine-win-v2
+      - name: Build pristine stock Spigot
         if: steps.cache-spigot.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          REL_REV: ${{ steps.policy.outputs.rev }}
         run: |
-          New-Item -ItemType Directory -Force buildtools | Out-Null
-          Set-Location buildtools
+          $ErrorActionPreference = 'Stop'
+          $m2Stock = (New-Item -ItemType Directory -Force .m2-stock).FullName
+          $env:MAVEN_OPTS = "-Dmaven.repo.local=$m2Stock"
+          New-Item -ItemType Directory -Force buildtools-stock | Out-Null
+          Push-Location buildtools-stock
           Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
-          java -jar BuildTools.jar --rev ${{ steps.ver.outputs.rev }} --compile SPIGOT
-      - name: Reset cached Spigot working trees
-        if: steps.cache-spigot.outputs.cache-hit == 'true'
+          java -jar BuildTools.jar --rev "$env:REL_REV" --compile SPIGOT
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+      - name: Copy pristine Stock + Maven cache into isolated build dir and patch PillowMC
+        shell: pwsh
+        env:
+          REL_VER: ${{ steps.policy.outputs.version }}
         run: |
-          git -C buildtools/Spigot/Spigot-Server reset --hard HEAD
-          git -C buildtools/Spigot/Spigot-Server clean -fd
-          git -C buildtools/Spigot/Spigot-API reset --hard HEAD
-          git -C buildtools/Spigot/Spigot-API clean -fd
-      - name: Apply patches and package PillowMC ${{ steps.ver.outputs.version }}
-        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools -Version ${{ steps.ver.outputs.version }}
-      - name: Stage release artifacts and SHA-256 checksums
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path buildtools-work) { Remove-Item -Recurse -Force buildtools-work }
+          if (Test-Path .m2-work) { Remove-Item -Recurse -Force .m2-work }
+          Copy-Item -Recurse -Force buildtools-stock buildtools-work
+          Copy-Item -Recurse -Force .m2-stock .m2-work
+          $m2Work = (Resolve-Path .m2-work).Path
+          $env:MAVEN_OPTS = "-Dmaven.repo.local=$m2Work"
+          ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools-work -Version "$env:REL_VER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage immutable release binaries and SHA-256 checksums
         id: stage
         shell: pwsh
+        env:
+          REL_VER: ${{ steps.policy.outputs.version }}
+          REL_TAG: ${{ steps.policy.outputs.tag }}
+          REL_CHAN: ${{ steps.policy.outputs.channel }}
+          REL_JAVA: ${{ steps.policy.outputs.java }}
+          REL_BOOT_JAR: ${{ steps.policy.outputs.bootstrapJar }}
+          REL_STOCK_JAR: ${{ steps.policy.outputs.stockJar }}
         run: |
-          $mc = '${{ steps.ver.outputs.version }}'
-          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $ErrorActionPreference = 'Stop'
+          $mc = $env:REL_VER
+          $tag = $env:REL_TAG
           $shortSha = (git rev-parse --short HEAD).Trim()
           $fullSha = (git rev-parse HEAD).Trim()
-          $jarSrc = (Resolve-Path "buildtools/Spigot/Spigot-Server/target/${{ steps.ver.outputs.bootstrapJar }}").Path
-          $dist = 'dist'
+          $jarSrc = (Resolve-Path "buildtools-work/Spigot/Spigot-Server/target/$env:REL_BOOT_JAR").Path
+          $stockCandidates = @("buildtools-stock/$env:REL_STOCK_JAR", "buildtools-stock/spigot-$mc.jar")
+          $stockSrc = ($stockCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+          if (-not $stockSrc) { throw "Missing stock Spigot JAR under buildtools-stock/" }
+          $stockSrc = (Resolve-Path $stockSrc).Path
+          $dist = Join-Path $env:RUNNER_TEMP 'release-dist'
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
           New-Item -ItemType Directory -Force $dist | Out-Null
           $jarName = "pillowmc-$mc-$tag.jar"
           $jarDst = Join-Path $dist $jarName
+          $stockDst = Join-Path $dist "stock-$mc.jar"
           Copy-Item -LiteralPath $jarSrc -Destination $jarDst -Force
+          Copy-Item -LiteralPath $stockSrc -Destination $stockDst -Force
           $hash = (Get-FileHash -LiteralPath $jarDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $stockHash = (Get-FileHash -LiteralPath $stockDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -eq $stockHash) { throw "Candidate and Stock JARs have identical SHA-256!" }
           $sizeBytes = (Get-Item -LiteralPath $jarDst).Length
           Set-Content -LiteralPath "$jarDst.sha256" -Value "$hash  $jarName" -Encoding ASCII
           Copy-Item -LiteralPath 'scripts/pillow-aot.sh' -Destination (Join-Path $dist 'pillow-aot.sh') -Force
           Copy-Item -LiteralPath 'scripts/pillow-aot.ps1' -Destination (Join-Path $dist 'pillow-aot.ps1') -Force
           $meta = [ordered]@{
             tag = $tag
+            channel = $env:REL_CHAN
             minecraft = $mc
-            java = '${{ steps.ver.outputs.java }}+'
+            java = "$env:REL_JAVA+"
             commit = $shortSha
             fullCommit = $fullSha
             date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             jar = $jarName
             sha256 = $hash
+            stockSha256 = $stockHash
             bytes = $sizeBytes
           }
           ($meta | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath (Join-Path $dist 'release-meta.json') -Encoding UTF8
-          "tag=$tag" >> $env:GITHUB_OUTPUT
           "jar_name=$jarName" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "stock_sha256=$stockHash" >> $env:GITHUB_OUTPUT
           "short_sha=$shortSha" >> $env:GITHUB_OUTPUT
-      - name: Publish GitHub Release
+          "full_sha=$fullSha" >> $env:GITHUB_OUTPUT
+      - name: Upload staged release binaries for cross-OS validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ steps.policy.outputs.version }}-${{ steps.policy.outputs.tag }}
+          path: ${{ runner.temp }}/release-dist/
+          retention-days: 14
+
+  validate-windows:
+    needs: [build-stage]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.build-stage.outputs.java }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/release-dist
+      - name: Verify both staged binaries and run Windows validation gates
+        shell: pwsh
+        env:
+          REL_VER: ${{ needs.build-stage.outputs.version }}
+          REL_PROFILE: ${{ needs.build-stage.outputs.profile }}
+          REL_CHAN: ${{ needs.build-stage.outputs.channel }}
+          REL_TAG: ${{ needs.build-stage.outputs.tag }}
+          REL_SOAK: ${{ needs.build-stage.outputs.soak_seconds }}
+          REL_JAR: ${{ needs.build-stage.outputs.jar_name }}
+          REL_SHA: ${{ needs.build-stage.outputs.sha256 }}
+          REL_STOCK_SHA: ${{ needs.build-stage.outputs.stock_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distDir = Join-Path $env:RUNNER_TEMP 'release-dist'
+          $outDir = Join-Path $env:RUNNER_TEMP 'val-windows'
+          $jar = Join-Path $distDir $env:REL_JAR
+          $stock = Join-Path $distDir "stock-$env:REL_VER.jar"
+          if ((Get-FileHash -LiteralPath $jar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:REL_SHA) { throw "Candidate SHA mismatch on Windows runner" }
+          if ((Get-FileHash -LiteralPath $stock -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:REL_STOCK_SHA) { throw "Stock SHA mismatch on Windows runner" }
+          $args = @(
+            'scripts/release-validate.mjs',
+            "--version=$env:REL_VER",
+            "--profile=$env:REL_PROFILE",
+            "--channel=$env:REL_CHAN",
+            "--tag=$env:REL_TAG",
+            "--soak-seconds=$env:REL_SOAK",
+            "--pillow-jar=$jar",
+            "--stock-jar=$stock",
+            '--jobs=4',
+            "--output=$outDir"
+          )
+          node @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: validation-windows-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/val-windows/
+          retention-days: 14
+
+  validate-linux:
+    needs: [build-stage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.build-stage.outputs.java }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/release-dist
+      - name: Verify both staged binaries and run Linux x64 validation gates
+        env:
+          REL_VER: ${{ needs.build-stage.outputs.version }}
+          REL_PROFILE: ${{ needs.build-stage.outputs.profile }}
+          REL_CHAN: ${{ needs.build-stage.outputs.channel }}
+          REL_TAG: ${{ needs.build-stage.outputs.tag }}
+          REL_SOAK: ${{ needs.build-stage.outputs.soak_seconds }}
+          REL_JAR: ${{ needs.build-stage.outputs.jar_name }}
+          REL_SHA: ${{ needs.build-stage.outputs.sha256 }}
+          REL_STOCK_SHA: ${{ needs.build-stage.outputs.stock_sha256 }}
+        run: |
+          set -euo pipefail
+          JAR="$RUNNER_TEMP/release-dist/$REL_JAR"
+          STOCK="$RUNNER_TEMP/release-dist/stock-$REL_VER.jar"
+          OUT="$RUNNER_TEMP/val-linux"
+          test "$(sha256sum "$JAR" | awk '{print $1}')" = "$REL_SHA"
+          test "$(sha256sum "$STOCK" | awk '{print $1}')" = "$REL_STOCK_SHA"
+          EXTRA=()
+          if [ "$REL_PROFILE" = "rc" ]; then
+            EXTRA+=(--regression-groups=unit,flight)
+          fi
+          node scripts/release-validate.mjs \
+            --version="$REL_VER" \
+            --profile="$REL_PROFILE" \
+            --channel="$REL_CHAN" \
+            --tag="$REL_TAG" \
+            --soak-seconds="$REL_SOAK" \
+            --pillow-jar="$JAR" \
+            --stock-jar="$STOCK" \
+            --jobs=4 \
+            "${EXTRA[@]}" \
+            --output="$OUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: validation-linux-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/val-linux/
+          retention-days: 14
+
+  publish:
+    if: ${{ !inputs.dry_run }}
+    needs: [build-stage, validate-windows, validate-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/release-dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: validation-windows-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/val-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: validation-linux-${{ needs.build-stage.outputs.version }}-${{ needs.build-stage.outputs.tag }}
+          path: ${{ runner.temp }}/val-linux
+      - name: Fail-closed provenance & binary integrity verification
+        env:
+          REL_VER: ${{ needs.build-stage.outputs.version }}
+          REL_JAVA: ${{ needs.build-stage.outputs.java }}
+          REL_CHAN: ${{ needs.build-stage.outputs.channel }}
+          REL_TAG: ${{ needs.build-stage.outputs.tag }}
+          REL_PROFILE: ${{ needs.build-stage.outputs.profile }}
+          REL_JAR: ${{ needs.build-stage.outputs.jar_name }}
+          REL_SHA: ${{ needs.build-stage.outputs.sha256 }}
+          REL_STOCK_SHA: ${{ needs.build-stage.outputs.stock_sha256 }}
+          REL_COMMIT: ${{ needs.build-stage.outputs.full_sha }}
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/release-dist"
+          # Independently re-hash BOTH candidate and stock JARs and verify checksum file before publication.
+          test "$(sha256sum "$DIST/$REL_JAR" | awk '{print $1}')" = "$REL_SHA"
+          test "$(sha256sum "$DIST/stock-$REL_VER.jar" | awk '{print $1}')" = "$REL_STOCK_SHA"
+          (cd "$DIST" && sha256sum -c "$REL_JAR.sha256")
+          if git rev-parse -q --verify "refs/tags/$REL_TAG" >/dev/null; then
+            EXISTING_SHA=$(git rev-list -n 1 "$REL_TAG")
+            test "$EXISTING_SHA" = "$REL_COMMIT" || { echo "Tag $REL_TAG already points to $EXISTING_SHA != $REL_COMMIT"; exit 1; }
+          fi
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { readFileSync } from 'node:fs';
+            import { verifyReleaseReport } from './scripts/release/common.mjs';
+
+            const profile = process.env.REL_PROFILE;
+            const req = profile === 'quick'
+              ? ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery']
+              : ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery', 'regressionSuite', 'soak'];
+
+            for (const [os, plat, path] of [
+              ['windows', 'win32', process.env.RUNNER_TEMP + '/val-windows/release-validation-report.json'],
+              ['linux', 'linux', process.env.RUNNER_TEMP + '/val-linux/release-validation-report.json']
+            ]) {
+              const rep = JSON.parse(readFileSync(path, 'utf8'));
+              const res = verifyReleaseReport(rep, {
+                requiredGates: req,
+                expectedVersion: process.env.REL_VER,
+                expectedCandidateSha: process.env.REL_SHA,
+                expectedStockSha: process.env.REL_STOCK_SHA,
+                expectedCommit: process.env.REL_COMMIT,
+                expectedPlatform: plat,
+                expectedArch: 'x64',
+                expectedJavaMajor: Number(process.env.REL_JAVA),
+                expectedChannel: process.env.REL_CHAN,
+                expectedTag: process.env.REL_TAG,
+                expectedProfile: profile,
+                requireCleanGit: true,
+                requireAuditNotSkipped: true,
+                requirePromotionEligible: true
+              });
+              assert.ok(res.ok, os + ' report failed provenance check: ' + res.errors.join('; '));
+              console.log('Verified ' + os + ' provenance (' + rep.gates.length + ' gates, SHA ' + process.env.REL_SHA.slice(0, 16) + ')');
+            }
+          "
+      - name: Publish GitHub Release pinned to exact validated commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
+          REL_VER: ${{ needs.build-stage.outputs.version }}
+          REL_JAVA: ${{ needs.build-stage.outputs.java }}
+          REL_TAG: ${{ needs.build-stage.outputs.tag }}
+          REL_CHAN: ${{ needs.build-stage.outputs.channel }}
+          REL_JAR: ${{ needs.build-stage.outputs.jar_name }}
+          REL_SHA: ${{ needs.build-stage.outputs.sha256 }}
+          REL_SHORT: ${{ needs.build-stage.outputs.short_sha }}
+          REL_FULL: ${{ needs.build-stage.outputs.full_sha }}
+          REL_PRE: ${{ needs.build-stage.outputs.is_prerelease }}
         run: |
-          $mc = '${{ steps.ver.outputs.version }}'
-          $java = '${{ steps.ver.outputs.java }}'
-          $tag = '${{ steps.stage.outputs.tag }}'
-          $jarName = '${{ steps.stage.outputs.jar_name }}'
-          $sha256 = '${{ steps.stage.outputs.sha256 }}'
-          $shortSha = '${{ steps.stage.outputs.short_sha }}'
-          $lines = @(
-            "## PillowMC $mc ($tag)",
-            "",
-            "- **Minecraft**: $mc (drop-in Spigot replacement with Paper async APIs)",
-            "- **Java**: JDK $java+ required (`-XX:+UseCompactObjectHeaders` recommended)",
-            "- **Commit**: ``$shortSha``",
-            "- **SHA-256 (``$jarName``)**: ``$sha256``",
-            "",
-            "### Quick start (Standard)",
-            '```bash',
-            "java -XX:+UseCompactObjectHeaders -Xms512M -Xmx4G -jar $jarName --nogui",
-            '```',
-            "",
-            "### Optional Java 25 AOT Cache (~31% faster startup)",
-            '```bash',
-            "# Linux / macOS",
-            "chmod +x pillow-aot.sh",
-            "./pillow-aot.sh --jar $jarName --accept-eula",
-            "",
-            "# Windows (PowerShell)",
-            ".\pillow-aot.ps1 -Jar $jarName -AcceptEula",
-            '```',
-            '*(Do not combine `-XX:AOTCache` with `--add-modules=jdk.incubator.vector` on JDK 25.)*'
-          )
-          $notesFile = 'dist/RELEASE_NOTES.md'
-          Set-Content -LiteralPath $notesFile -Value ($lines -join "`n") -Encoding UTF8
-          $flags = @('release', 'create', $tag, "dist/$jarName", "dist/$jarName.sha256", 'dist/pillow-aot.sh', 'dist/pillow-aot.ps1', 'dist/release-meta.json', '--title', "PillowMC $mc ($tag)", '--notes-file', $notesFile)
-          if ('${{ inputs.prerelease }}' -eq 'true' -or $tag -match '-(alpha|beta|rc|dev)') {
-            $flags += '--prerelease'
-          }
-          gh @flags
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/release-dist"
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "Release $REL_TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/val-windows/release-validation-report.json" "$DIST/validation-windows.json"
+          cp "$RUNNER_TEMP/val-linux/release-validation-report.json" "$DIST/validation-linux.json"
+          JVM_HINT=$([ "$REL_JAVA" -ge 25 ] && echo "-XX:+UseCompactObjectHeaders " || echo "")
+          cat > "$DIST/RELEASE_NOTES.md" <<EOF
+          ## PillowMC $REL_VER ($REL_TAG — $REL_CHAN)
+
+          - **Minecraft**: $REL_VER (drop-in Spigot replacement with Paper async APIs)
+          - **Channel**: \`$REL_CHAN\` (verified on both Windows x64 and Linux x64 against identical SHA-256)
+          - **Java**: JDK $REL_JAVA+ required
+          - **Commit**: \`$REL_FULL\` (\`$REL_SHORT\`)
+          - **SHA-256 (\`$REL_JAR\`)**: \`$REL_SHA\`
+
+          ### Verified Safety Gates
+          - World Round-Trip & Rollback Parity (\`Stock -> PillowMC -> Stock\` across Overworld + Nether)
+          - Crash Recovery (\`SIGKILL\` mid-pregen/config-save + pre-reboot \`.mca\`/YAML disk integrity scan + PillowMC & Stock reboots)
+          - Subsystem Kill-Switches, JVM Override Precedence & Low-Heap (\`-Xmx512M\`) Resilience
+          - Production Bootstrap (cold & warm default launches)
+          $([ "$REL_CHAN" = "rc" ] && echo "- Full Regression Matrix (Windows full + Linux unit/flight) + Bounded Paranoid Netty Leak Soak")
+
+          ### Quick start
+          \`\`\`bash
+          java ${JVM_HINT}-Xms512M -Xmx4G -jar $REL_JAR --nogui
+          \`\`\`
+          EOF
+
+          FLAGS=(release create "$REL_TAG"
+            --target "$REL_FULL"
+            "$DIST/$REL_JAR" "$DIST/$REL_JAR.sha256"
+            "$DIST/pillow-aot.sh" "$DIST/pillow-aot.ps1"
+            "$DIST/release-meta.json"
+            "$DIST/validation-windows.json" "$DIST/validation-linux.json"
+            --title "PillowMC $REL_VER ($REL_TAG)"
+            --notes-file "$DIST/RELEASE_NOTES.md")
+          if [ "$REL_PRE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh "${FLAGS[@]}"

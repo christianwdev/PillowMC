@@ -158,7 +158,9 @@ export async function compile(withStock, sources) {
 const profile = process.env.PILLOW_TEST_PROFILE;
 assert.ok(!profile || ['small-linux','elastic-linux'].includes(profile), 'Unknown PILLOW_TEST_PROFILE');
 export const serverProfile = profile && at('benchmarks/memory/' + profile + '.args');
-const serverHeap = serverProfile ? ['@' + serverProfile] : ['-Xms384M','-Xmx3G','-XX:+UseCompactObjectHeaders'];
+const serverHeap = serverProfile
+  ? ['@' + serverProfile]
+  : ['-Xms384M', '-Xmx3G', ...((activeVersion.descriptor.java || 25) >= 25 ? ['-XX:+UseCompactObjectHeaders'] : [])];
 
 export function server(cwd, {jar=candidate, flags=[], properties={}, flat=false, tileBudget=50, activeAnimals=false, ...options} = {}) {
   dir(cwd);

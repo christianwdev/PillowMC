@@ -1,0 +1,204 @@
+name: Promote approved PillowMC RC to Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Target Minecraft version from versions.json (e.g. 26.3)'
+        required: true
+        default: '26.3'
+      rc_tag:
+        description: 'Approved existing RC release tag to promote (e.g. v26.3-rc1)'
+        required: true
+        default: 'v26.3-rc1'
+      stable_tag:
+        description: 'New Stable release tag (e.g. v26.3.0)'
+        required: true
+        default: 'v26.3.0'
+      soak_report_asset:
+        description: 'Extended soak validation report JSON filename attached to the RC release (must have >= 86400s soak matching RC SHA)'
+        required: true
+        default: 'validation-soak-24h.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-stable-${{ inputs.version }}-${{ inputs.stable_tag }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    # Requires maintainer approval in GitHub Settings -> Environments -> stable-release.
+    environment: stable-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Verify RC tag, Windows/Linux RC reports, 24h soak report, and promote identical bytes to Stable
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_RC_TAG: ${{ inputs.rc_tag }}
+          IN_STABLE_TAG: ${{ inputs.stable_tag }}
+          IN_SOAK_ASSET: ${{ inputs.soak_report_asset }}
+        run: |
+          set -euo pipefail
+          if gh release view "$IN_STABLE_TAG" >/dev/null 2>&1; then
+            echo "Stable release $IN_STABLE_TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          # Validate version, RC tag, Stable tag, and soak asset filename safely.
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { getVersionConfig } from './scripts/versions.mjs';
+            import { validateReleaseChannelAndTag } from './scripts/release/common.mjs';
+            const cfg = getVersionConfig(process.env.IN_VERSION);
+            assert.equal(cfg.entry.status, 'active');
+            validateReleaseChannelAndTag({ version: cfg.id, tag: process.env.IN_RC_TAG, channel: 'rc' });
+            validateReleaseChannelAndTag({ version: cfg.id, tag: process.env.IN_STABLE_TAG, channel: 'stable' });
+            assert.match(process.env.IN_SOAK_ASSET || '', /^[A-Za-z0-9._-]+\.json$/, 'Invalid soak report asset filename');
+          "
+
+          # Resolve the actual Git tag commit for the RC release so metadata cannot forge commit provenance (C1).
+          git fetch --tags origin
+          RC_TAG_COMMIT=$(git rev-list -n 1 "refs/tags/$IN_RC_TAG")
+          test -n "$RC_TAG_COMMIT" || { echo "Could not resolve RC tag refs/tags/$IN_RC_TAG"; exit 1; }
+
+          RC_DIR="$RUNNER_TEMP/rc-assets"
+          STABLE_DIR="$RUNNER_TEMP/stable-dist"
+          rm -rf "$RC_DIR" "$STABLE_DIR"
+          mkdir -p "$RC_DIR" "$STABLE_DIR"
+          gh release download "$IN_RC_TAG" --dir "$RC_DIR"
+
+          # Fail-closed verification of RC metadata, RC tag commit, binary SHA-256, Windows + Linux RC reports, AND 24h soak report!
+          META_OUT=$(RC_DIR="$RC_DIR" RC_TAG_COMMIT="$RC_TAG_COMMIT" node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { existsSync, readFileSync } from 'node:fs';
+            import { join } from 'node:path';
+            import { getVersionConfig } from './scripts/versions.mjs';
+            import { sha256File, verifyReleaseReport } from './scripts/release/common.mjs';
+
+            const rcDir = process.env.RC_DIR;
+            const cfg = getVersionConfig(process.env.IN_VERSION);
+            const meta = JSON.parse(readFileSync(join(rcDir, 'release-meta.json'), 'utf8'));
+            assert.equal(meta.minecraft, cfg.id, 'RC metadata version mismatch');
+            assert.equal(meta.tag, process.env.IN_RC_TAG, 'RC metadata tag mismatch');
+            assert.equal(meta.channel, 'rc', 'Source release is not an RC');
+            assert.equal(meta.fullCommit, process.env.RC_TAG_COMMIT, 'RC metadata fullCommit does not match refs/tags/' + meta.tag);
+            const actualSha = sha256File(join(rcDir, meta.jar));
+            assert.equal(actualSha, meta.sha256, 'Downloaded RC JAR SHA-256 mismatch');
+
+            const req = ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery', 'regressionSuite', 'soak'];
+            for (const [os, plat, file] of [
+              ['windows', 'win32', join(rcDir, 'validation-windows.json')],
+              ['linux', 'linux', join(rcDir, 'validation-linux.json')]
+            ]) {
+              const rep = JSON.parse(readFileSync(file, 'utf8'));
+              const res = verifyReleaseReport(rep, {
+                requiredGates: req,
+                expectedVersion: meta.minecraft,
+                expectedCandidateSha: meta.sha256,
+                expectedStockSha: meta.stockSha256,
+                expectedCommit: meta.fullCommit,
+                expectedPlatform: plat,
+                expectedArch: 'x64',
+                expectedJavaMajor: cfg.descriptor.java,
+                expectedChannel: 'rc',
+                expectedTag: meta.tag,
+                expectedProfile: 'rc',
+                requireCleanGit: true,
+                requireAuditNotSkipped: true,
+                requirePromotionEligible: true
+              });
+              assert.ok(res.ok, os + ' RC report failed promotion check: ' + res.errors.join('; '));
+            }
+
+            // Verify real extended soak (>= 24h = 86400s) report bound to the exact RC SHA-256 and commit!
+            const soakPath = join(rcDir, process.env.IN_SOAK_ASSET);
+            assert.ok(existsSync(soakPath), 'Missing extended soak report asset on RC release: ' + process.env.IN_SOAK_ASSET);
+            const soakRep = JSON.parse(readFileSync(soakPath, 'utf8'));
+            const soakRes = verifyReleaseReport(soakRep, {
+              requiredGates: ['staticAudit', 'productionBootstrap', 'soak'],
+              expectedVersion: meta.minecraft,
+              expectedCandidateSha: meta.sha256,
+              expectedCommit: meta.fullCommit,
+              expectedProfile: 'soak',
+              requireCleanGit: true,
+              requireAuditNotSkipped: true,
+              minSoakSeconds: 86400
+            });
+            assert.ok(soakRes.ok, 'Extended soak report failed promotion check: ' + soakRes.errors.join('; '));
+            console.log(JSON.stringify(meta));
+          ")
+
+          RC_JAR=$(node -e "console.log(JSON.parse(process.argv[1]).jar)" "$META_OUT")
+          SHA=$(node -e "console.log(JSON.parse(process.argv[1]).sha256)" "$META_OUT")
+          FULL_COMMIT=$(node -e "console.log(JSON.parse(process.argv[1]).fullCommit)" "$META_OUT")
+          SHORT_COMMIT=$(node -e "console.log(JSON.parse(process.argv[1]).commit)" "$META_OUT")
+          JAVA_STR=$(node -e "console.log(JSON.parse(process.argv[1]).java)" "$META_OUT")
+
+          if git rev-parse -q --verify "refs/tags/$IN_STABLE_TAG" >/dev/null; then
+            EXISTING=$(git rev-list -n 1 "$IN_STABLE_TAG")
+            test "$EXISTING" = "$FULL_COMMIT" || { echo "Tag $IN_STABLE_TAG points to $EXISTING != $FULL_COMMIT"; exit 1; }
+          fi
+
+          STABLE_JAR="pillowmc-$IN_VERSION-$IN_STABLE_TAG.jar"
+          cp "$RC_DIR/$RC_JAR" "$STABLE_DIR/$STABLE_JAR"
+          test "$(sha256sum "$STABLE_DIR/$STABLE_JAR" | awk '{print $1}')" = "$SHA"
+          printf '%s  %s\n' "$SHA" "$STABLE_JAR" > "$STABLE_DIR/$STABLE_JAR.sha256"
+          (cd "$STABLE_DIR" && sha256sum -c "$STABLE_JAR.sha256")
+          cp "$RC_DIR/pillow-aot.sh" "$RC_DIR/pillow-aot.ps1" "$RC_DIR/validation-windows.json" "$RC_DIR/validation-linux.json" "$RC_DIR/$IN_SOAK_ASSET" "$STABLE_DIR/"
+
+          RC_DIR="$RC_DIR" STABLE_DIR="$STABLE_DIR" STABLE_JAR="$STABLE_JAR" node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { readFileSync, writeFileSync } from 'node:fs';
+            import { join } from 'node:path';
+            const meta = JSON.parse(readFileSync(join(process.env.RC_DIR, 'release-meta.json'), 'utf8'));
+            assert.ok(process.env.STABLE_JAR, 'STABLE_JAR env missing');
+            const stableMeta = {
+              ...meta,
+              tag: process.env.IN_STABLE_TAG,
+              channel: 'stable',
+              promotedFromRcTag: meta.tag,
+              soakReportAsset: process.env.IN_SOAK_ASSET,
+              jar: process.env.STABLE_JAR,
+              promotedAt: new Date().toISOString()
+            };
+            writeFileSync(join(process.env.STABLE_DIR, 'release-meta.json'), JSON.stringify(stableMeta, null, 2) + '\n');
+          "
+
+          cat > "$STABLE_DIR/RELEASE_NOTES.md" <<EOF
+          ## PillowMC $IN_VERSION ($IN_STABLE_TAG — Stable)
+
+          Promoted directly from verified Release Candidate \`$IN_RC_TAG\` (byte-identical binary, zero rebuild).
+
+          - **Minecraft**: $IN_VERSION (drop-in Spigot replacement with Paper async APIs)
+          - **Java**: JDK $JAVA_STR required
+          - **Commit**: \`$FULL_COMMIT\` (\`$SHORT_COMMIT\`)
+          - **SHA-256 (\`$STABLE_JAR\`)**: \`$SHA\`
+          - **Promoted From**: \`$IN_RC_TAG\`
+          - **Extended Soak Report**: \`$IN_SOAK_ASSET\` (verified >= 24h against exact SHA-256)
+          EOF
+
+          gh release create "$IN_STABLE_TAG" \
+            --target "$FULL_COMMIT" \
+            "$STABLE_DIR/$STABLE_JAR" \
+            "$STABLE_DIR/$STABLE_JAR.sha256" \
+            "$STABLE_DIR/pillow-aot.sh" \
+            "$STABLE_DIR/pillow-aot.ps1" \
+            "$STABLE_DIR/release-meta.json" \
+            "$STABLE_DIR/validation-windows.json" \
+            "$STABLE_DIR/validation-linux.json" \
+            "$STABLE_DIR/$IN_SOAK_ASSET" \
+            --title "PillowMC $IN_VERSION ($IN_STABLE_TAG)" \
+            --notes-file "$STABLE_DIR/RELEASE_NOTES.md"

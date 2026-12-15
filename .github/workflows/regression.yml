@@ -15,7 +15,7 @@ on:
         required: false
         default: ''
       jobs:
-        description: 'Parallel test workers'
+        description: 'Parallel test workers (1..8)'
         required: false
         default: '4'
 
@@ -37,13 +37,19 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
       - name: Check test inventory, audit coverage, patches, and JS unit tests
         run: |
+          set -euo pipefail
           node -e "import('./scripts/versions.mjs').then(async ({listVersions}) => { const {execFileSync} = await import('node:child_process'); for (const v of listVersions(undefined, {activeOnly: true})) execFileSync(process.execPath, ['scripts/test.mjs', '--version=' + v, '--audit'], {stdio: 'inherit'}); })"
           node scripts/audit-report.mjs --all --check
-          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs scripts/tests/versions.test.mjs benchmarks/capacity/metrics.test.mjs
+          node --test scripts/tests/harness.test.mjs scripts/tests/site.test.mjs scripts/tests/versions.test.mjs scripts/tests/release.test.mjs benchmarks/capacity/metrics.test.mjs
       - name: Run Python benchmark verifier unit tests
         run: |
+          set -euo pipefail
           python3 -m unittest discover -s benchmarks/docker -v
           python3 -m unittest discover -s benchmarks/memory -v
           python3 -m unittest discover -s benchmarks/plugins -v
@@ -61,43 +67,85 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - name: Resolve version metadata
+      - name: Validate dispatch inputs and resolve version metadata
         id: ver
         shell: pwsh
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_JOBS: ${{ inputs.jobs }}
+          IN_TESTS: ${{ inputs.tests }}
         run: |
-          $v = if ('${{ inputs.version }}') { '${{ inputs.version }}' } else { '26.3' }
-          $desc = Get-Content "versions/$v/version.json" -Raw | ConvertFrom-Json
-          "version=$v" >> $env:GITHUB_OUTPUT
-          "rev=$($desc.buildToolsRev)" >> $env:GITHUB_OUTPUT
-          "java=$($desc.java)" >> $env:GITHUB_OUTPUT
+          $ErrorActionPreference = 'Stop'
+          $json = node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { execFileSync } from 'node:child_process';
+            import { getVersionConfig } from './scripts/versions.mjs';
+            const cfg = getVersionConfig(process.env.IN_VERSION || '26.3');
+            const jobs = Number(process.env.IN_JOBS || '4');
+            assert.ok(Number.isInteger(jobs) && jobs >= 1 && jobs <= 8, 'jobs must be integer 1..8');
+            const rawTests = (process.env.IN_TESTS || '').trim();
+            if (rawTests) {
+              const listOut = execFileSync(process.execPath, ['scripts/test.mjs', '--version=' + cfg.id, '--list'], { encoding: 'utf8' });
+              const allowed = new Set();
+              for (const line of listOut.trim().split(/\r?\n/)) {
+                const m = line.match(/^(\S+)\s+(\S+)$/);
+                if (m) { allowed.add(m[1]); allowed.add(m[2]); }
+              }
+              for (const tok of rawTests.split(/\s+/)) {
+                assert.ok(!tok.startsWith('-'), 'Control options are not allowed in tests input: ' + tok);
+                assert.ok(allowed.has(tok), 'Unknown test group or case for ' + cfg.id + ': ' + tok);
+              }
+            }
+            console.log(JSON.stringify({ version: cfg.id, rev: cfg.descriptor.buildToolsRev, java: cfg.descriptor.java, jobs }));
+          "
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = $json | ConvertFrom-Json
+          "version=$($p.version)" >> $env:GITHUB_OUTPUT
+          "rev=$($p.rev)" >> $env:GITHUB_OUTPUT
+          "java=$($p.java)" >> $env:GITHUB_OUTPUT
+          "jobs=$($p.jobs)" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ steps.ver.outputs.java }}
-      - name: Restore stock Spigot BuildTools cache
+      - name: Restore pristine stock Spigot BuildTools cache (isolated from patched artifacts)
         id: cache-spigot
         uses: actions/cache@v4
         with:
           path: |
-            buildtools
-            ~/.m2/repository
-          key: spigot-${{ steps.ver.outputs.rev }}-buildtools-win-v1
-      - name: Build stock Spigot ${{ steps.ver.outputs.rev }}
+            buildtools-stock
+            .m2-stock
+          key: spigot-${{ steps.ver.outputs.rev }}-jdk${{ steps.ver.outputs.java }}-pristine-win-v2
+      - name: Build pristine stock Spigot
         if: steps.cache-spigot.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          REL_REV: ${{ steps.ver.outputs.rev }}
         run: |
-          New-Item -ItemType Directory -Force buildtools | Out-Null
-          Set-Location buildtools
+          $ErrorActionPreference = 'Stop'
+          $m2Stock = (New-Item -ItemType Directory -Force .m2-stock).FullName
+          $env:MAVEN_OPTS = "-Dmaven.repo.local=$m2Stock"
+          New-Item -ItemType Directory -Force buildtools-stock | Out-Null
+          Push-Location buildtools-stock
           Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
-          java -jar BuildTools.jar --rev ${{ steps.ver.outputs.rev }} --compile SPIGOT
-      - name: Reset cached Spigot working trees
-        if: steps.cache-spigot.outputs.cache-hit == 'true'
+          java -jar BuildTools.jar --rev "$env:REL_REV" --compile SPIGOT
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+      - name: Copy pristine Stock into buildtools and apply PillowMC patches
+        shell: pwsh
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
         run: |
-          git -C buildtools/Spigot/Spigot-Server reset --hard HEAD
-          git -C buildtools/Spigot/Spigot-Server clean -fd
-          git -C buildtools/Spigot/Spigot-API reset --hard HEAD
-          git -C buildtools/Spigot/Spigot-API clean -fd
-      - name: Apply patches and package PillowMC ${{ steps.ver.outputs.version }}
-        run: ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools -Version ${{ steps.ver.outputs.version }}
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path buildtools) { Remove-Item -Recurse -Force buildtools }
+          if (Test-Path .m2-work) { Remove-Item -Recurse -Force .m2-work }
+          Copy-Item -Recurse -Force buildtools-stock buildtools
+          Copy-Item -Recurse -Force .m2-stock .m2-work
+          $m2Work = (Resolve-Path .m2-work).Path
+          $env:MAVEN_OPTS = "-Dmaven.repo.local=$m2Work"
+          ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools -Version "$env:REL_VER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Restore compiled libdeflate 1.24 cache
         id: cache-libdeflate
         uses: actions/cache@v4
@@ -114,30 +162,33 @@ jobs:
           persist-credentials: false
       - name: Compile native library
         if: steps.cache-libdeflate.outputs.cache-hit != 'true'
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cmake -S .tools/libdeflate -B .tools/native -A x64
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build .tools/native --config Release --target libdeflate_shared
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Export libdeflate path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run full PillowMC regression suite
+        shell: pwsh
+        env:
+          PILLOW_LIBDEFLATE: .tools/native/Release/deflate.dll
+          REL_VER: ${{ steps.ver.outputs.version }}
+          REL_JOBS: ${{ steps.ver.outputs.jobs }}
+          REL_TESTS: ${{ inputs.tests }}
         run: |
-          $dll = (Resolve-Path .tools/native/Release/deflate.dll).Path
-          "PILLOW_LIBDEFLATE=$dll" >> $env:GITHUB_ENV
-      - name: Run regressions against both JARs
-        run: |
-          $jobs = if ('${{ inputs.jobs }}') { '${{ inputs.jobs }}' } else { '4' }
-          $extra = if ('${{ inputs.tests }}'.Trim()) { '${{ inputs.tests }}'.Trim() -split '\s+' } else { @() }
-          node scripts/test.mjs "--version=${{ steps.ver.outputs.version }}" "--jobs=$jobs" @extra
+          $ErrorActionPreference = 'Stop'
+          $args = @('scripts/test.mjs', "--version=$env:REL_VER", "--jobs=$env:REL_JOBS")
+          if (-not [string]::IsNullOrWhiteSpace($env:REL_TESTS)) {
+            $args += ($env:REL_TESTS.Trim() -split '\s+')
+          }
+          node @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: regression-reports
-          include-hidden-files: true
-          retention-days: 14
+          name: test-reports-${{ steps.ver.outputs.version }}
           path: |
-            .tools/tests/run-*/report.json
-            .tools/tests/run-*/**/*.log
-            .tools/tests/run-*/**/flight.jsonl
-            .tools/tests/run-*/**/results/*.txt
-            .tools/tests/run-*/**/parity.txt
-            .tools/tests/run-*/**/reload.txt
+            .tools/tests/**/report.json
+            .tools/tests/**/*.log
+          retention-days: 7
