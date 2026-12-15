@@ -2914,9 +2914,15 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(Identifier.parse("").getNamespace().equals("minecraft") && Identifier.parse("").getPath().isEmpty(), "Empty parse mismatch");
         check(Identifier.parse(":stone").getNamespace().equals("minecraft") && Identifier.parse(":stone").getPath().equals("stone"), "Leading colon mismatch");
         check(Identifier.parse("minecraft:").getNamespace() == Identifier.DEFAULT_NAMESPACE && Identifier.parse("minecraft:").getPath().isEmpty(), "Trailing colon mismatch");
-        check(!Identifier.isValidNamespace(".."), "'..' must be rejected as namespace");
+        boolean rejectsDotDotNamespace = net.minecraft.SharedConstants.getProtocolVersion() >= 775;
+        if (rejectsDotDotNamespace) {
+            check(!Identifier.isValidNamespace(".."), "'..' must be rejected as namespace");
+            check(Identifier.tryParse("..:stone") == null, "tryParse('..:stone') must be null");
+        } else {
+            check(Identifier.isValidNamespace(".."), "1.21.11 Vanilla allows '..' as namespace");
+            check(Identifier.tryParse("..:stone") != null, "1.21.11 Vanilla allows tryParse('..:stone')");
+        }
         check(Identifier.isValidPath(".."), "'..' must be allowed as path");
-        check(Identifier.tryParse("..:stone") == null, "tryParse('..:stone') must be null");
         check(Identifier.tryParse("minecraft:..") != null, "tryParse('minecraft:..') must succeed");
         check(Identifier.tryParse("Minecraft:stone") == null, "Case-sensitive namespace must reject 'Minecraft'");
         check(Identifier.tryParse("minecraft:BAD") == null, "Invalid path with default namespace must return null");
@@ -2925,7 +2931,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         String errMsg = null;
         try { Identifier.parse("BAD:ALSO_BAD"); }
         catch (net.minecraft.IdentifierException ex) { errMsg = ex.getMessage(); }
-        check("Non [a-z0-9_.-] character in namespace of identifier: BAD:ALSO_BAD".equals(errMsg),
+        String expectedNsErr = rejectsDotDotNamespace
+                ? "Non [a-z0-9_.-] character in namespace of identifier: BAD:ALSO_BAD"
+                : "Non [a-z0-9_.-] character in namespace of location: BAD:ALSO_BAD";
+        check(expectedNsErr.equals(errMsg),
                 "Namespace-first exception text mismatch: " + errMsg);
         String pathErrMsg = null;
         try { Identifier.parse("minecraft:BAD"); }
@@ -2934,7 +2943,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 "Path exception text mismatch: " + pathErrMsg);
 
         // StringReader cursor restoration on invalid read
-        com.mojang.brigadier.StringReader sr = new com.mojang.brigadier.StringReader("..:stone rest");
+        com.mojang.brigadier.StringReader sr = new com.mojang.brigadier.StringReader(
+                rejectsDotDotNamespace ? "..:stone rest" : "a:b:c rest");
         boolean readFailed = false;
         try { Identifier.read(sr); }
         catch (com.mojang.brigadier.exceptions.CommandSyntaxException expected) { readFailed = true; }

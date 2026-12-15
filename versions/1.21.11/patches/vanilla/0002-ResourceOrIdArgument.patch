@@ -1,0 +1,35 @@
+diff --git a/src/main/java/net/minecraft/commands/arguments/ResourceOrIdArgument.java b/src/main/java/net/minecraft/commands/arguments/ResourceOrIdArgument.java
+index d9cc06a..90fb3b9 100644
+--- a/src/main/java/net/minecraft/commands/arguments/ResourceOrIdArgument.java
++++ b/src/main/java/net/minecraft/commands/arguments/ResourceOrIdArgument.java
+@@ -32,6 +32,7 @@ import net.minecraft.server.dialog.Dialog;
+ import net.minecraft.util.parsing.packrat.Atom;
+ import net.minecraft.util.parsing.packrat.Dictionary;
+ import net.minecraft.util.parsing.packrat.NamedRule;
++import net.minecraft.util.parsing.packrat.Rule;
+ import net.minecraft.util.parsing.packrat.Term;
+ import net.minecraft.util.parsing.packrat.commands.Grammar;
+ import net.minecraft.util.parsing.packrat.commands.IdentifierParseRule;
+@@ -65,15 +66,20 @@ public class ResourceOrIdArgument<T> implements ArgumentType<Holder<T>> {
+         this.grammar = createGrammar(registryKey, ResourceOrIdArgument.OPS);
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T, O> Grammar<ResourceOrIdArgument.Result<T, O>> createGrammar(ResourceKey<? extends Registry<T>> registryKey, DynamicOps<O> ops) {
+-        Grammar<O> grammar = SnbtGrammar.<O>createParser(ops);
++        // PillowMC start - reuse immutable NBT SNBT top rule across ResourceOrIdArgument instances
++        Rule<StringReader, O> valueRule = (ops == NbtOps.INSTANCE)
++                ? (Rule<StringReader, O>) SnbtGrammar.pillowSharedNbtTopRule()
++                : SnbtGrammar.<O>createParser(ops).top().value();
++        // PillowMC end
+         Dictionary<StringReader> dictionary = new Dictionary<StringReader>();
+         Atom<ResourceOrIdArgument.Result<T, O>> atom = Atom.<ResourceOrIdArgument.Result<T, O>>of("result");
+         Atom<Identifier> atom1 = Atom.<Identifier>of("id");
+         Atom<O> atom2 = Atom.<O>of("value");
+ 
+         dictionary.put(atom1, IdentifierParseRule.INSTANCE);
+-        dictionary.put(atom2, grammar.top().value());
++        dictionary.put(atom2, valueRule);
+         NamedRule<StringReader, ResourceOrIdArgument.Result<T, O>> namedrule = dictionary.put(atom, Term.alternative(dictionary.named(atom1), dictionary.named(atom2)), (scope) -> {
+             Identifier identifier = (Identifier) scope.get(atom1);
+ 
