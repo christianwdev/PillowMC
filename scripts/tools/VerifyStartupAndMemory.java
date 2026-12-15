@@ -141,6 +141,11 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         int multifaceChecks = verifyMultifacePack();
         int bulkChecks = verifyBulkSectionAccess(level);
         int resourceChecks = verifyReloadableServerResources(server);
+        int govChecks = verifyWave7MemoryGovernorAndLauncher();
+        int rtreeChecks = verifyWave7ClimateRTreeParity();
+        int commodoreChecks = verifyWave7LazyCommodore();
+        int snbtChecks = verifyWave7SnbtSharedRule();
+        int idChecks = verifyWave7IdentifierParity();
 
         return "states=" + blockStatesChecked
                 + " adv=" + advChecks
@@ -151,7 +156,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 + " geode=" + geodeChecks
                 + " multiface=" + multifaceChecks
                 + " bulk=" + bulkChecks
-                + " resources=" + resourceChecks;
+                + " resources=" + resourceChecks
+                + " gov=" + govChecks
+                + " rtree=" + rtreeChecks
+                + " commodore=" + commodoreChecks
+                + " snbt=" + snbtChecks
+                + " id=" + idChecks;
     }
 
     // 1. Parallel BlockState Cache Parity & State Machine
@@ -2119,5 +2129,665 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             singleExec.shutdownNow();
         }
         return recipes + advancements + commands + (int) blockTags;
+    }
+
+    // 11. Wave 7: Deferred PillowMemoryGovernor + Launcher Boot Ergonomics
+    private int verifyWave7MemoryGovernorAndLauncher() throws Exception {
+        int checks = 0;
+        com.sun.management.HotSpotDiagnosticMXBean hs =
+                java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+
+        // 11a. Live server governor state + repeated onServerReady() must not undo periodic pause
+        check(net.minecraft.util.PillowMemoryGovernor.isEnabled(), "PillowMemoryGovernor must be enabled on live server");
+        if (hs != null && "true".equalsIgnoreCase(hs.getVMOption("UseG1GC").getValue())) {
+            String summaryReady = net.minecraft.util.PillowMemoryGovernor.statusSummary();
+            check(summaryReady.startsWith("on("), "Unexpected governor statusSummary: " + summaryReady);
+            net.minecraft.util.PillowMemoryGovernor.onServerTick(40.0F, 32);
+            check("0".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                    "Heavy tick load must pause G1PeriodicGCInterval to 0");
+            // Repeated onServerReady() MUST NOT undo the load-induced periodic pause
+            net.minecraft.util.PillowMemoryGovernor.onServerReady();
+            check("0".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                    "Repeated onServerReady() must not undo load-induced G1PeriodicGCInterval pause");
+            // Healthy tick resumes periodic GC
+            net.minecraft.util.PillowMemoryGovernor.onServerTick(10.0F, 64);
+            check("2000".equals(hs.getVMOption("G1PeriodicGCInterval").getValue()),
+                    "Healthy tick load must resume G1PeriodicGCInterval to 2000");
+            checks += 4;
+        }
+
+        // 11b. Forked-JVM matrix verifying initEarly() defers GC tuning and onServerReady() honors constraints/overrides
+        String javaBin = Path.of(System.getProperty("java.home"), "bin",
+                System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
+        String cp = buildGovernorProbeClasspath();
+        Path probeDir = Files.createTempDirectory("pillow-gov-probe-");
+        try {
+            Path probeSrc = probeDir.resolve("GovProbe.java");
+            Files.writeString(probeSrc,
+                    "import com.sun.management.HotSpotDiagnosticMXBean;\n"
+                  + "import java.lang.management.ManagementFactory;\n"
+                  + "import net.minecraft.util.PillowMemoryGovernor;\n"
+                  + "public class GovProbe {\n"
+                  + "  public static void main(String[] args) {\n"
+                  + "    HotSpotDiagnosticMXBean hs = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);\n"
+                  + "    PillowMemoryGovernor.initEarly();\n"
+                  + "    String bMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
+                  + "    String bMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
+                  + "    String bPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    boolean bGc = PillowMemoryGovernor.isGcManaged();\n"
+                  + "    PillowMemoryGovernor.onServerReady();\n"
+                  + "    String aMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
+                  + "    String aMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
+                  + "    String aPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    boolean aGc = PillowMemoryGovernor.isGcManaged();\n"
+                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + PillowMemoryGovernor.statusSummary());\n"
+                  + "  }\n"
+                  + "}\n",
+                    StandardCharsets.UTF_8);
+            javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+            if (compiler != null) {
+                int rc = compiler.run(null, null, null, "-cp", cp, "-d", probeDir.toString(), probeSrc.toString());
+                check(rc == 0, "Failed to compile GovProbe helper");
+                String probeCp = probeDir.toString() + java.io.File.pathSeparator + cp;
+
+                // Case 1: Default G1 -> deferred before ready (40/70/0), applied after ready (5/20/2000)
+                String r1 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC"));
+                check(r1.startsWith("PROBE|40|70|0|false|5|20|2000|true|on(5%/20%,periodic=2s"),
+                        "Default G1 deferred governor mismatch: " + r1);
+
+                // Case 2: Explicit MinHeapFreeRatio=30 -> MaxHeapFreeRatio must stay 70 (30 > 20!), periodic still set to 2000
+                String r2 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=30"));
+                check(r2.startsWith("PROBE|30|70|0|false|30|70|2000|true|on(periodic=2s"),
+                        "Explicit MinHeapFreeRatio=30 governor mismatch: " + r2);
+
+                // Case 3: Valid explicit 5/10 pair -> both preserved, periodic set to 2000
+                String r3 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=10"));
+                check(r3.startsWith("PROBE|5|10|0|false|5|10|2000|true|on(periodic=2s"),
+                        "Explicit 5/10 pair governor mismatch: " + r3);
+
+                // Case 4: Explicit G1PeriodicGCInterval=0 -> ratios applied (5/20), periodic untouched (0)
+                String r4 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=0"));
+                check(r4.startsWith("PROBE|40|70|0|false|5|20|0|true|on(5%/20%"),
+                        "Explicit G1PeriodicGCInterval=0 governor mismatch: " + r4);
+                check(!r4.contains("periodic="), "statusSummary must not report periodic when user fixed it to 0: " + r4);
+
+                // Case 5: autoMemory=false -> completely disabled
+                String r5 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-Dpillowmc.autoMemory=false"));
+                check(r5.equals("PROBE|40|70|0|false|40|70|0|false|off"),
+                        "autoMemory=false governor mismatch: " + r5);
+
+                // Case 6: Non-G1 collector (SerialGC) -> ratios applied (5/20), G1 periodic NOT set
+                String r6 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseSerialGC"));
+                check(r6.startsWith("PROBE|40|70|0|false|5|20|0|true|on(5%/20%"),
+                        "Non-G1 SerialGC governor mismatch: " + r6);
+                check(!r6.contains("periodic="), "Non-G1 statusSummary must not report periodic: " + r6);
+                checks += 8;
+            }
+        } finally {
+            try (Stream<Path> walk = Files.walk(probeDir)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            } catch (Exception ignored) {}
+        }
+
+        // 11c. Launcher pure-helper unit tests (if bootstrap Main is on classpath)
+        try {
+            Class<?> bootMain = Class.forName("org.bukkit.craftbukkit.bootstrap.Main");
+            Method limitM = bootMain.getDeclaredMethod("shouldLimitCompilerThreads",
+                    int.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class);
+            Method initM = bootMain.getDeclaredMethod("computeBootInitialHeapMb",
+                    long.class, long.class, boolean.class, boolean.class);
+            Method fpM = bootMain.getDeclaredMethod("computeAotFingerprint",
+                    String.class, String.class, boolean.class);
+            limitM.setAccessible(true);
+            initM.setAccessible(true);
+            fpM.setAccessible(true);
+
+            // CPU counts 1/4/5 and flag overrides
+            check((Boolean) limitM.invoke(null, 1, true, false, true, true, 4, 3), "1-core default should limit compilers");
+            check((Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3), "4-core default should limit compilers");
+            check(!(Boolean) limitM.invoke(null, 5, true, false, true, true, 4, 3), "5-core must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, false, false, true, true, 4, 3), "autoMemory=false must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, true, true, true, 4, 3), "Explicit compiler flag must NOT be overridden");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, false, true, 4, 3), "-Xint/UseCompiler=false must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, false, 4, 3), "-XX:-TieredCompilation must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 1, 3), "TieredStopAtLevel=1 must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 2), "Already <=2 compiler threads must NOT inject flag");
+
+            // Heap maxima 255/256/512/1024 MiB & never shrinking larger ergonomic initial heap
+            long mib = 1_048_576L;
+            check((Long) initM.invoke(null, 255L * mib, 16L * mib, true, false) == 0L, "255 MiB max must skip initial heap");
+            check((Long) initM.invoke(null, 256L * mib, 16L * mib, true, false) == 128L, "256 MiB max must target 128 MiB");
+            check((Long) initM.invoke(null, 512L * mib, 16L * mib, true, false) == 256L, "512 MiB max must target 256 MiB");
+            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, false) == 256L, "1024 MiB max must clamp to 256 MiB");
+            check((Long) initM.invoke(null, 1024L * mib, 300L * mib, true, false) == 0L, "Must never shrink larger ergonomic initial heap");
+            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, false, false) == 0L, "autoMemory=false must skip initial heap");
+            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, true) == 0L, "Explicit initial heap must skip injection");
+
+            // AOT fingerprint stability & sensitivity to initial heap signature
+            String fpA = (String) fpM.invoke(null, "jarhash", "-Xmx1G+StrDedup-XX:InitialHeapSize=256m", false);
+            String fpB = (String) fpM.invoke(null, "jarhash", "-Xmx1G+StrDedup-XX:InitialHeapSize=256m", false);
+            String fpC = (String) fpM.invoke(null, "jarhash", "-Xmx1G+StrDedup-XX:InitialHeapSize=128m", false);
+            check(fpA.equals(fpB), "AOT fingerprint must be deterministic");
+            check(!fpA.equals(fpC), "AOT fingerprint must reflect initial heap changes");
+            checks += 18;
+        } catch (ClassNotFoundException ignored) {
+            // Direct classpath launch without bundler jar; skip launcher-only helpers cleanly
+        }
+        return checks;
+    }
+
+    private static String buildGovernorProbeClasspath() throws Exception {
+        java.util.LinkedHashSet<String> entries = new java.util.LinkedHashSet<>();
+        String sysCp = System.getProperty("java.class.path", "");
+        if (!sysCp.isEmpty()) {
+            for (String p : sysCp.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
+                if (!p.isEmpty()) entries.add(p);
+            }
+        }
+        ClassLoader cl = net.minecraft.util.PillowMemoryGovernor.class.getClassLoader();
+        while (cl != null) {
+            if (cl instanceof java.net.URLClassLoader ucl) {
+                for (java.net.URL u : ucl.getURLs()) {
+                    try {
+                        entries.add(Path.of(u.toURI()).toString());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            cl = cl.getParent();
+        }
+        java.security.CodeSource cs = net.minecraft.util.PillowMemoryGovernor.class.getProtectionDomain().getCodeSource();
+        if (cs != null && cs.getLocation() != null) {
+            entries.add(Path.of(cs.getLocation().toURI()).toString());
+        }
+        return String.join(java.io.File.pathSeparator, entries);
+    }
+
+    private static String runForkedProbe(String javaBin, String cp, List<String> vmFlags) throws Exception {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaBin);
+        cmd.addAll(vmFlags);
+        cmd.add("-cp");
+        cmd.add(cp);
+        cmd.add("GovProbe");
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        check(proc.waitFor(30, TimeUnit.SECONDS), "GovProbe timed out for " + vmFlags);
+        check(proc.exitValue() == 0, "GovProbe failed (exit=" + proc.exitValue() + ") for " + vmFlags + ": " + output);
+        for (String line : output.split("\\R")) {
+            if (line.startsWith("PROBE|")) {
+                return line.trim();
+            }
+        }
+        throw new AssertionError("GovProbe produced no PROBE line for " + vmFlags + ": " + output);
+    }
+
+    // 12. Wave 7: Climate.RTree Zero-Waste Construction Differential Parity vs Reference Vanilla Builder
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private int verifyWave7ClimateRTreeParity() throws Exception {
+        Class<?> rtreeClass = Class.forName("net.minecraft.world.level.biome.Climate$RTree");
+        Class<?> nodeClass = Class.forName("net.minecraft.world.level.biome.Climate$RTree$Node");
+        Class<?> leafClass = Class.forName("net.minecraft.world.level.biome.Climate$RTree$Leaf");
+        Class<?> subTreeClass = Class.forName("net.minecraft.world.level.biome.Climate$RTree$SubTree");
+
+        java.lang.reflect.Constructor<?> rtreeCtor = rtreeClass.getDeclaredConstructor(nodeClass);
+        rtreeCtor.setAccessible(true);
+        java.lang.reflect.Constructor<?> leafCtor = leafClass.getDeclaredConstructor(
+                net.minecraft.world.level.biome.Climate.ParameterPoint.class, Object.class);
+        leafCtor.setAccessible(true);
+        java.lang.reflect.Constructor<?> subTreeListCtor = subTreeClass.getDeclaredConstructor(List.class);
+        subTreeListCtor.setAccessible(true);
+        Field psField = nodeClass.getDeclaredField("parameterSpace");
+        psField.setAccessible(true);
+        Field childrenField = subTreeClass.getDeclaredField("children");
+        childrenField.setAccessible(true);
+
+        Field flatBoundsField = rtreeClass.getDeclaredField("flatBounds");
+        Field flatBoundsIntField = rtreeClass.getDeclaredField("flatBoundsInt");
+        Field flatOffsetSqField = rtreeClass.getDeclaredField("flatOffsetSq");
+        Field flatChildStartField = rtreeClass.getDeclaredField("flatChildStart");
+        Field flatChildEndField = rtreeClass.getDeclaredField("flatChildEnd");
+        Field flatLeavesField = rtreeClass.getDeclaredField("flatLeaves");
+        flatBoundsField.setAccessible(true);
+        flatBoundsIntField.setAccessible(true);
+        flatOffsetSqField.setAccessible(true);
+        flatChildStartField.setAccessible(true);
+        flatChildEndField.setAccessible(true);
+        flatLeavesField.setAccessible(true);
+
+        Method createWithFanout = rtreeClass.getDeclaredMethod("create", List.class, int.class);
+        createWithFanout.setAccessible(true);
+        Method searchFast = rtreeClass.getDeclaredMethod("searchFast",
+                long.class, long.class, long.class, long.class, long.class, long.class);
+        searchFast.setAccessible(true);
+
+        int checks = 0;
+        Random rng = new Random(0xC11BA7E7L);
+        int[] sizes = {1, 2, 18, 19, 20, 360, 361, 362, 1200};
+        int[] fanouts = {3, 7, 19};
+
+        for (int sz : sizes) {
+            List<com.mojang.datafixers.util.Pair<net.minecraft.world.level.biome.Climate.ParameterPoint, Integer>> pts = new ArrayList<>(sz);
+            for (int i = 0; i < sz; ++i) {
+                if (i % 17 == 0 && i > 0) {
+                    // Duplicate identical parameter point to verify sort stability
+                    pts.add(com.mojang.datafixers.util.Pair.of(pts.get(i - 1).getFirst(), i));
+                    continue;
+                }
+                net.minecraft.world.level.biome.Climate.Parameter[] p = new net.minecraft.world.level.biome.Climate.Parameter[6];
+                for (int d = 0; d < 6; ++d) {
+                    long a = (i % 5 == 0) ? (-3L - rng.nextInt(50)) : (rng.nextInt(40001) - 20000);
+                    long b = a + rng.nextInt(4000);
+                    p[d] = new net.minecraft.world.level.biome.Climate.Parameter(a, b);
+                }
+                long off = rng.nextInt(10000);
+                pts.add(com.mojang.datafixers.util.Pair.of(
+                        new net.minecraft.world.level.biome.Climate.ParameterPoint(p[0], p[1], p[2], p[3], p[4], p[5], off), i));
+            }
+            for (int fanout : fanouts) {
+                if (sz > 400 && fanout == 3) continue;
+                Object actualTree = createWithFanout.invoke(null, pts, fanout);
+                List<Object> refLeaves = new ArrayList<>(sz);
+                for (var pair : pts) {
+                    refLeaves.add(leafCtor.newInstance(pair.getFirst(), pair.getSecond()));
+                }
+                Object refRoot = refVanillaBuildRTree(7, refLeaves, fanout, psField, childrenField, subTreeListCtor);
+                Object refTree = rtreeCtor.newInstance(refRoot);
+
+                check(Arrays.equals((int[]) flatBoundsIntField.get(actualTree), (int[]) flatBoundsIntField.get(refTree)),
+                        "flatBoundsInt diverged at size=" + sz + " fanout=" + fanout);
+                check(Arrays.equals((long[]) flatBoundsField.get(actualTree), (long[]) flatBoundsField.get(refTree)),
+                        "flatBounds diverged at size=" + sz + " fanout=" + fanout);
+                check(Arrays.equals((long[]) flatOffsetSqField.get(actualTree), (long[]) flatOffsetSqField.get(refTree)),
+                        "flatOffsetSq diverged at size=" + sz + " fanout=" + fanout);
+                check(Arrays.equals((int[]) flatChildStartField.get(actualTree), (int[]) flatChildStartField.get(refTree)),
+                        "flatChildStart diverged at size=" + sz + " fanout=" + fanout);
+                check(Arrays.equals((int[]) flatChildEndField.get(actualTree), (int[]) flatChildEndField.get(refTree)),
+                        "flatChildEnd diverged at size=" + sz + " fanout=" + fanout);
+                check(Arrays.equals((Object[]) flatLeavesField.get(actualTree), (Object[]) flatLeavesField.get(refTree)),
+                        "flatLeaves diverged at size=" + sz + " fanout=" + fanout);
+
+                for (int q = 0; q < 20; ++q) {
+                    long t0 = rng.nextInt(50000) - 25000;
+                    long t1 = rng.nextInt(50000) - 25000;
+                    long t2 = rng.nextInt(50000) - 25000;
+                    long t3 = rng.nextInt(50000) - 25000;
+                    long t4 = rng.nextInt(50000) - 25000;
+                    long t5 = rng.nextInt(50000) - 25000;
+                    Object aRes = searchFast.invoke(actualTree, t0, t1, t2, t3, t4, t5);
+                    Object rRes = searchFast.invoke(refTree, t0, t1, t2, t3, t4, t5);
+                    check(aRes.equals(rRes), "searchFast diverged at size=" + sz + " fanout=" + fanout);
+                }
+                checks++;
+            }
+        }
+
+        // Edge case: all dimensions produce exact Long.MAX_VALUE cost -> must throw NullPointerException identically to Vanilla
+        List<com.mojang.datafixers.util.Pair<net.minecraft.world.level.biome.Climate.ParameterPoint, Integer>> maxCostPts = new ArrayList<>();
+        net.minecraft.world.level.biome.Climate.Parameter zero = new net.minecraft.world.level.biome.Climate.Parameter(0L, 0L);
+        net.minecraft.world.level.biome.Climate.Parameter one = new net.minecraft.world.level.biome.Climate.Parameter(1L, 1L);
+        net.minecraft.world.level.biome.Climate.Parameter fullMaxSpan = new net.minecraft.world.level.biome.Climate.Parameter(0L, Long.MAX_VALUE);
+        for (int i = 0; i < 4; ++i) {
+            maxCostPts.add(com.mojang.datafixers.util.Pair.of(
+                    new net.minecraft.world.level.biome.Climate.ParameterPoint(zero, zero, zero, zero, zero, zero, 0L), i));
+        }
+        maxCostPts.add(com.mojang.datafixers.util.Pair.of(
+                new net.minecraft.world.level.biome.Climate.ParameterPoint(fullMaxSpan, one, one, one, one, one, 1L), 4));
+        List<Object> refMaxLeaves = new ArrayList<>();
+        for (var pair : maxCostPts) {
+            refMaxLeaves.add(leafCtor.newInstance(pair.getFirst(), pair.getSecond()));
+        }
+        boolean vanillaThrewNpe = false;
+        try {
+            refVanillaBuildRTree(7, refMaxLeaves, 2, psField, childrenField, subTreeListCtor);
+        } catch (NullPointerException expected) {
+            vanillaThrewNpe = true;
+        }
+        check(vanillaThrewNpe, "Reference Vanilla builder must throw NPE on all-Long.MAX_VALUE cost split");
+        boolean threwNpe = false;
+        try {
+            createWithFanout.invoke(null, maxCostPts, 2);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            threwNpe = (ite.getCause() instanceof NullPointerException);
+        }
+        check(threwNpe, "All-Long.MAX_VALUE cost split must throw NullPointerException identically to Vanilla");
+        checks++;
+        return checks;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Object refVanillaBuildRTree(
+            int dimensions, List<Object> children, int childrenPerNode,
+            Field psField, Field childrenField, java.lang.reflect.Constructor<?> subTreeListCtor) throws Exception {
+        if (children.size() == 1) return children.get(0);
+        if (children.size() <= childrenPerNode) {
+            children.sort(Comparator.comparingLong(n -> {
+                try {
+                    net.minecraft.world.level.biome.Climate.Parameter[] ps = (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(n);
+                    long k = 0L;
+                    for (int l = 0; l < dimensions; ++l) {
+                        k += Math.abs((ps[l].min() + ps[l].max()) / 2L);
+                    }
+                    return k;
+                } catch (Exception e) { throw new RuntimeException(e); }
+            }));
+            return subTreeListCtor.newInstance(children);
+        }
+        long k = Long.MAX_VALUE;
+        int l = -1;
+        List<Object> bestBuckets = null;
+        int step = (int) Math.pow((double) childrenPerNode, Math.floor(Math.log((double) children.size() - 0.01D) / Math.log((double) childrenPerNode)));
+        for (int i1 = 0; i1 < dimensions; ++i1) {
+            refVanillaSortRTree(children, dimensions, i1, false, psField);
+            List<Object> buckets = new ArrayList<>();
+            List<Object> cur = new ArrayList<>();
+            for (Object node : children) {
+                cur.add(node);
+                if (cur.size() >= step) {
+                    buckets.add(subTreeListCtor.newInstance(cur));
+                    cur = new ArrayList<>();
+                }
+            }
+            if (!cur.isEmpty()) buckets.add(subTreeListCtor.newInstance(cur));
+            long j1 = 0L;
+            for (Object st : buckets) {
+                net.minecraft.world.level.biome.Climate.Parameter[] ps = (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(st);
+                for (var p : ps) j1 += Math.abs(p.max() - p.min());
+            }
+            if (k > j1) {
+                k = j1;
+                l = i1;
+                bestBuckets = buckets;
+            }
+        }
+        refVanillaSortRTree(bestBuckets, dimensions, l, true, psField);
+        List<Object> built = new ArrayList<>(bestBuckets.size());
+        for (Object st : bestBuckets) {
+            Object[] arr = (Object[]) childrenField.get(st);
+            built.add(refVanillaBuildRTree(dimensions, new ArrayList<>(Arrays.asList(arr)), childrenPerNode, psField, childrenField, subTreeListCtor));
+        }
+        return subTreeListCtor.newInstance(built);
+    }
+
+    private static void refVanillaSortRTree(List<Object> children, int dimensions, int dimension, boolean absolute, Field psField) {
+        children.sort((a, b) -> {
+            try {
+                net.minecraft.world.level.biome.Climate.Parameter[] pa = (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(a);
+                net.minecraft.world.level.biome.Climate.Parameter[] pb = (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(b);
+                for (int k = 0; k < dimensions; ++k) {
+                    int d = dimension + k;
+                    if (d >= dimensions) d -= dimensions;
+                    long va = (pa[d].min() + pa[d].max()) / 2L;
+                    long vb = (pb[d].min() + pb[d].max()) / 2L;
+                    if (absolute) { va = Math.abs(va); vb = Math.abs(vb); }
+                    int cmp = Long.compare(va, vb);
+                    if (cmp != 0) return cmp;
+                }
+                return 0;
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+    }
+
+    // 13. Wave 7: Lazy Commodore Reroute Snapshot, Concurrency & Bytecode Equivalence
+    private int verifyWave7LazyCommodore() throws Exception {
+        // 13a. No-arg Commodore returns empty mutable list and leaves rerouteState null
+        org.bukkit.craftbukkit.util.Commodore emptyC = new org.bukkit.craftbukkit.util.Commodore();
+        check(emptyC.getReroutes().isEmpty(), "No-arg Commodore.getReroutes() must be empty");
+
+        // 13b. Null checks throw immediately
+        boolean threwNullEager = false;
+        try { emptyC.updateReroute(null); } catch (NullPointerException expected) { threwNullEager = true; }
+        check(threwNullEager, "updateReroute(null) must throw NPE immediately");
+        boolean threwNullLazy = false;
+        try { emptyC.updateRerouteLazy(null); } catch (NullPointerException expected) { threwNullLazy = true; }
+        check(threwNullLazy, "updateRerouteLazy(null) must throw NPE immediately");
+
+        // 13c. Snapshot isolation: mutating caller Set after updateRerouteLazy MUST NOT affect lazy build
+        Field stateField = org.bukkit.craftbukkit.util.Commodore.class.getDeclaredField("rerouteState");
+        stateField.setAccessible(true);
+        java.util.HashSet<String> mutableCompat = new java.util.HashSet<>();
+        mutableCompat.add("allow-old-keys-in-registry");
+        mutableCompat.add("enum-compatibility-mode");
+        org.bukkit.craftbukkit.util.Commodore lazyC = new org.bukkit.craftbukkit.util.Commodore();
+        lazyC.updateRerouteLazy(mutableCompat);
+        check(stateField.get(lazyC) == null, "updateRerouteLazy must defer building rerouteState until first use");
+        // Mutate caller set BEFORE first convert()!
+        mutableCompat.clear();
+
+        org.bukkit.craftbukkit.util.Commodore eagerC = new org.bukkit.craftbukkit.util.Commodore(
+                Set.of("allow-old-keys-in-registry", "enum-compatibility-mode")::contains);
+
+        // Build a synthetic class calling Registry.get(NamespacedKey) (gated by allow-old-keys-in-registry)
+        org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+        cw.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC, "test/DummyPlugin", null, "java/lang/Object", null);
+        org.objectweb.asm.MethodVisitor mv = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
+                "call", "(Lorg/bukkit/Registry;Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;", null, null);
+        mv.visitCode();
+        mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+        mv.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKEINTERFACE, "org/bukkit/Registry", "get",
+                "(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/Keyed;", true);
+        mv.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+        mv.visitMaxs(2, 2);
+        mv.visitEnd();
+        cw.visitEnd();
+        byte[] dummyBytes = cw.toByteArray();
+
+        Set<String> compatSnap = Set.of("allow-old-keys-in-registry", "enum-compatibility-mode");
+        org.bukkit.craftbukkit.util.ApiVersion[] versions = {
+            org.bukkit.craftbukkit.util.ApiVersion.NONE,
+            org.bukkit.craftbukkit.util.ApiVersion.getOrCreateVersion("1.20.6"),
+            org.bukkit.craftbukkit.util.ApiVersion.CURRENT
+        };
+        for (org.bukkit.craftbukkit.util.ApiVersion ver : versions) {
+            byte[] expected = eagerC.convert(dummyBytes, "Dummy", ver, compatSnap);
+            byte[] actual = lazyC.convert(dummyBytes, "Dummy", ver, compatSnap);
+            check(Arrays.equals(expected, actual), "Lazy Commodore bytecode diverged from eager for version " + ver);
+        }
+        check(stateField.get(lazyC) != null, "rerouteState must be populated after first convert()");
+        check(lazyC.getReroutes().size() == 2, "Expected 2 reroutes after materialization");
+
+        // 13d. Concurrent first conversion + reload race
+        org.bukkit.craftbukkit.util.Commodore raceC = new org.bukkit.craftbukkit.util.Commodore();
+        raceC.updateRerouteLazy(compatSnap);
+        byte[] refBytes = eagerC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatSnap);
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<byte[]>> futs = new ArrayList<>();
+            for (int t = 0; t < 8; ++t) {
+                futs.add(pool.submit(() -> {
+                    start.await();
+                    return raceC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatSnap);
+                }));
+            }
+            start.countDown();
+            for (Future<byte[]> f : futs) {
+                check(Arrays.equals(refBytes, f.get(15, TimeUnit.SECONDS)), "Concurrent lazy Commodore conversion mismatch");
+            }
+            // Concurrent reload + convert race
+            CountDownLatch start2 = new CountDownLatch(1);
+            List<Future<?>> raceFuts = new ArrayList<>();
+            for (int t = 0; t < 4; ++t) {
+                raceFuts.add(pool.submit(() -> {
+                    start2.await();
+                    for (int k = 0; k < 5; ++k) {
+                        raceC.updateRerouteLazy(compatSnap);
+                    }
+                    return null;
+                }));
+                raceFuts.add(pool.submit(() -> {
+                    start2.await();
+                    for (int k = 0; k < 10; ++k) {
+                        byte[] out = raceC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatSnap);
+                        check(Arrays.equals(refBytes, out), "Reload-race Commodore conversion mismatch");
+                    }
+                    return null;
+                }));
+            }
+            start2.countDown();
+            for (Future<?> f : raceFuts) {
+                f.get(30, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return 12;
+    }
+
+    // 14. Wave 7: Shared SNBT Top Rule Immutability, Fresh Empty Containers & Concurrency
+    private int verifyWave7SnbtSharedRule() throws Exception {
+        var gLoot = net.minecraft.commands.arguments.ResourceOrIdArgument.createGrammar(
+                Registries.LOOT_TABLE, net.minecraft.nbt.NbtOps.INSTANCE);
+        var gPred = net.minecraft.commands.arguments.ResourceOrIdArgument.createGrammar(
+                Registries.PREDICATE, net.minecraft.nbt.NbtOps.INSTANCE);
+        var gJava = net.minecraft.commands.arguments.ResourceOrIdArgument.createGrammar(
+                Registries.LOOT_TABLE, com.mojang.serialization.JavaOps.INSTANCE);
+        var freshNbt = net.minecraft.nbt.SnbtGrammar.createParser(net.minecraft.nbt.NbtOps.INSTANCE);
+
+        // Parse empty containers, mutate them aggressively, then re-parse across BOTH registries!
+        var r1 = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("{}"));
+        net.minecraft.nbt.CompoundTag emptyMap1 = (net.minecraft.nbt.CompoundTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) r1).value();
+        check(emptyMap1.isEmpty(), "First {} must be empty");
+        emptyMap1.putInt("poison", 999);
+
+        var r2 = gPred.parseForCommands(new com.mojang.brigadier.StringReader("{}"));
+        net.minecraft.nbt.CompoundTag emptyMap2 = (net.minecraft.nbt.CompoundTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) r2).value();
+        check(emptyMap2 != emptyMap1 && emptyMap2.isEmpty(), "Second {} across registries must be a fresh empty CompoundTag");
+
+        var l1 = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("[]"));
+        net.minecraft.nbt.ListTag emptyList1 = (net.minecraft.nbt.ListTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) l1).value();
+        check(emptyList1.isEmpty(), "First [] must be empty");
+        emptyList1.add(net.minecraft.nbt.IntTag.valueOf(42));
+
+        var l2 = gPred.parseForCommands(new com.mojang.brigadier.StringReader("[]"));
+        net.minecraft.nbt.ListTag emptyList2 = (net.minecraft.nbt.ListTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) l2).value();
+        check(emptyList2 != emptyList1 && emptyList2.isEmpty(), "Second [] across registries must be a fresh empty ListTag");
+
+        // Nested empty containers
+        var n1 = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("{a:{},b:[{},[]]}"));
+        net.minecraft.nbt.CompoundTag nested1 = (net.minecraft.nbt.CompoundTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) n1).value();
+        ((net.minecraft.nbt.CompoundTag) nested1.get("a")).putString("k", "mut");
+        net.minecraft.nbt.ListTag bList1 = (net.minecraft.nbt.ListTag) nested1.get("b");
+        ((net.minecraft.nbt.CompoundTag) bList1.get(0)).putInt("x", 1);
+        ((net.minecraft.nbt.ListTag) bList1.get(1)).add(net.minecraft.nbt.IntTag.valueOf(7));
+
+        var n2 = gPred.parseForCommands(new com.mojang.brigadier.StringReader("{a:{},b:[{},[]]}"));
+        net.minecraft.nbt.CompoundTag nested2 = (net.minecraft.nbt.CompoundTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) n2).value();
+        check(((net.minecraft.nbt.CompoundTag) nested2.get("a")).isEmpty(), "Nested {} must not be poisoned");
+        net.minecraft.nbt.ListTag bList2 = (net.minecraft.nbt.ListTag) nested2.get("b");
+        check(((net.minecraft.nbt.CompoundTag) bList2.get(0)).isEmpty(), "Nested [{}] must not be poisoned");
+        check(((net.minecraft.nbt.ListTag) bList2.get(1)).isEmpty(), "Nested [[]] must not be poisoned");
+
+        // Non-NBT ops grammar still works
+        var jRes = gJava.parseForCommands(new com.mojang.brigadier.StringReader("{k:123}"));
+        check(jRes instanceof net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>,
+                "Non-NBT JavaOps grammar must still parse inline SNBT");
+
+        // Error cursor & syntax parity vs fresh SnbtGrammar.createParser
+        String badSnbt = "{a:[1,2,}";
+        int expectedCursor = -1;
+        try { freshNbt.parseForCommands(new com.mojang.brigadier.StringReader(badSnbt)); }
+        catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { expectedCursor = e.getCursor(); }
+        int actualCursor = -2;
+        try { gLoot.parseForCommands(new com.mojang.brigadier.StringReader(badSnbt)); }
+        catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) { actualCursor = e.getCursor(); }
+        check(expectedCursor >= 0 && actualCursor == expectedCursor,
+                "SNBT syntax error cursor diverged: " + actualCursor + " vs " + expectedCursor);
+
+        // Concurrent parsing + mutation across 8 threads
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<?>> futs = new ArrayList<>();
+            for (int t = 0; t < 8; ++t) {
+                final int tid = t;
+                futs.add(pool.submit(() -> {
+                    var g = (tid % 2 == 0) ? gLoot : gPred;
+                    for (int i = 0; i < 40; ++i) {
+                        var res = g.parseForCommands(new com.mojang.brigadier.StringReader("{a:{},b:[]}"));
+                        net.minecraft.nbt.CompoundTag tag = (net.minecraft.nbt.CompoundTag)
+                                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) res).value();
+                        net.minecraft.nbt.CompoundTag a = (net.minecraft.nbt.CompoundTag) tag.get("a");
+                        net.minecraft.nbt.ListTag b = (net.minecraft.nbt.ListTag) tag.get("b");
+                        check(a.isEmpty() && b.isEmpty(), "Concurrent SNBT parse saw mutated empty container");
+                        a.putInt("t", tid);
+                        b.add(net.minecraft.nbt.IntTag.valueOf(i));
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> f : futs) {
+                f.get(20, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return 11;
+    }
+
+    // 15. Wave 7: Identifier Exhaustive 65,536-char Table & Default-Namespace Fast-Path Parity
+    private int verifyWave7IdentifierParity() throws Exception {
+        // Exhaustive 65,536 char validation against exact Vanilla predicates
+        for (int ci = 0; ci <= 0xFFFF; ++ci) {
+            char c = (char) ci;
+            boolean expectedPath = (c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '.');
+            boolean expectedNs = (c == '_' || c == '-' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.');
+            boolean expectedId = ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_' || c == ':' || c == '/' || c == '.' || c == '-');
+            check(Identifier.validPathChar(c) == expectedPath, "validPathChar mismatch for U+" + Integer.toHexString(ci));
+            check(Identifier.isValidPath(String.valueOf(c)) == expectedPath, "isValidPath mismatch for U+" + Integer.toHexString(ci));
+            check(Identifier.isValidNamespace(String.valueOf(c)) == expectedNs, "isValidNamespace mismatch for U+" + Integer.toHexString(ci));
+            check(Identifier.isAllowedInIdentifier(c) == expectedId, "isAllowedInIdentifier mismatch for U+" + Integer.toHexString(ci));
+        }
+
+        // Default-namespace zero-alloc identity fast path (for ':' and custom separators)
+        Identifier p1 = Identifier.parse("minecraft:stone/smooth");
+        check(p1.getNamespace() == Identifier.DEFAULT_NAMESPACE && p1.getPath().equals("stone/smooth"),
+                "parse(minecraft:*) must reuse DEFAULT_NAMESPACE");
+        Identifier p2 = Identifier.tryParse("minecraft:stone/smooth");
+        check(p2 != null && p2.getNamespace() == Identifier.DEFAULT_NAMESPACE && p2.getPath().equals("stone/smooth"),
+                "tryParse(minecraft:*) must reuse DEFAULT_NAMESPACE");
+        Identifier p3 = Identifier.bySeparator("minecraft|oak_planks", '|');
+        check(p3.getNamespace() == Identifier.DEFAULT_NAMESPACE && p3.getPath().equals("oak_planks"),
+                "bySeparator custom separator fast path mismatch");
+        Identifier p4 = Identifier.tryBySeparator("minecraft|oak_planks", '|');
+        check(p4 != null && p4.getNamespace() == Identifier.DEFAULT_NAMESPACE && p4.getPath().equals("oak_planks"),
+                "tryBySeparator custom separator fast path mismatch");
+
+        // Edge cases: empty components, "..", case sensitivity, invalid path/namespace order & exception text
+        check(Identifier.parse("").getNamespace().equals("minecraft") && Identifier.parse("").getPath().isEmpty(), "Empty parse mismatch");
+        check(Identifier.parse(":stone").getNamespace().equals("minecraft") && Identifier.parse(":stone").getPath().equals("stone"), "Leading colon mismatch");
+        check(Identifier.parse("minecraft:").getNamespace() == Identifier.DEFAULT_NAMESPACE && Identifier.parse("minecraft:").getPath().isEmpty(), "Trailing colon mismatch");
+        check(!Identifier.isValidNamespace(".."), "'..' must be rejected as namespace");
+        check(Identifier.isValidPath(".."), "'..' must be allowed as path");
+        check(Identifier.tryParse("..:stone") == null, "tryParse('..:stone') must be null");
+        check(Identifier.tryParse("minecraft:..") != null, "tryParse('minecraft:..') must succeed");
+        check(Identifier.tryParse("Minecraft:stone") == null, "Case-sensitive namespace must reject 'Minecraft'");
+        check(Identifier.tryParse("minecraft:BAD") == null, "Invalid path with default namespace must return null");
+
+        // Namespace-first exception text parity
+        String errMsg = null;
+        try { Identifier.parse("BAD:ALSO_BAD"); }
+        catch (net.minecraft.IdentifierException ex) { errMsg = ex.getMessage(); }
+        check(errMsg != null && errMsg.contains("namespace of identifier: BAD:ALSO_BAD"),
+                "Namespace-first exception text mismatch: " + errMsg);
+
+        // StringReader cursor restoration on invalid read
+        com.mojang.brigadier.StringReader sr = new com.mojang.brigadier.StringReader("..:stone rest");
+        boolean readFailed = false;
+        try { Identifier.read(sr); }
+        catch (com.mojang.brigadier.exceptions.CommandSyntaxException expected) { readFailed = true; }
+        check(readFailed && sr.getCursor() == 0, "Identifier.read must restore cursor on invalid input, cursor=" + sr.getCursor());
+
+        return 65536 + 15;
     }
 }
