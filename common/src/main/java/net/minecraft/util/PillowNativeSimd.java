@@ -11,7 +11,13 @@ import java.lang.invoke.MethodHandle;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 
@@ -397,10 +403,15 @@ public final class PillowNativeSimd {
         Objects.requireNonNull(p0, "p0");
         Objects.requireNonNull(p1, "p1");
         Objects.requireNonNull(g4, "g4");
-        if (count < 0 || count > MAX_CRITICAL_SHIFTED
-                || xs.length < count || zs.length < count || out.length < count
+        if (count < 0) {
+            throw new IllegalArgumentException("Negative count for perlinShiftedY0: " + count);
+        }
+        if (count > MAX_CRITICAL_SHIFTED) {
+            throw new IllegalArgumentException("Shifted count exceeds critical downcall bound: " + count);
+        }
+        if (xs.length < count || zs.length < count || out.length < count
                 || p0.length < 257 || p1.length < 257 || g4.length < 2048) {
-            throw new IllegalArgumentException("Invalid arguments for perlinShiftedY0");
+            throw new IllegalArgumentException("Invalid array lengths for perlinShiftedY0");
         }
         if (count == 0) {
             return;
@@ -491,16 +502,27 @@ public final class PillowNativeSimd {
             }
             byte[] bytes = is.readAllBytes();
             // Create an exclusively owned, owner-private per-process directory so untrusted users
-            // sharing /tmp cannot pre-create symlinks or substitute native code.
+            // sharing temp storage cannot pre-create symlinks or substitute native code.
             Path privateDir;
+            boolean posixPermissions = true;
             try {
                 privateDir = Files.createTempDirectory("pillowmc-native-",
                         PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             } catch (UnsupportedOperationException nonPosix) {
+                posixPermissions = false;
                 privateDir = Files.createTempDirectory("pillowmc-native-");
+                if (!restrictToOwnerAcl(privateDir)) {
+                    Files.deleteIfExists(privateDir);
+                    return null;
+                }
             }
             Path target = privateDir.resolve(libFile);
             Files.write(target, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            if (!posixPermissions && !restrictToOwnerAcl(target)) {
+                Files.deleteIfExists(target);
+                Files.deleteIfExists(privateDir);
+                return null;
+            }
             if (Files.isSymbolicLink(target) || Files.size(target) != bytes.length) {
                 Files.deleteIfExists(target);
                 Files.deleteIfExists(privateDir);
@@ -509,6 +531,24 @@ public final class PillowNativeSimd {
             target.toFile().deleteOnExit();
             privateDir.toFile().deleteOnExit();
             return target;
+        }
+    }
+
+    private static boolean restrictToOwnerAcl(Path path) {
+        try {
+            AclFileAttributeView aclView = Files.getFileAttributeView(path, AclFileAttributeView.class);
+            if (aclView == null) {
+                return false;
+            }
+            AclEntry ownerOnly = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(aclView.getOwner())
+                    .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+                    .build();
+            aclView.setAcl(List.of(ownerOnly));
+            return true;
+        } catch (Exception ignored) {
+            return false;
         }
     }
 }

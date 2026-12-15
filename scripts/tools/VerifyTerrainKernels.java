@@ -257,10 +257,24 @@ public final class VerifyTerrainKernels {
             expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
                     new float[1], new int[511], g512, g512, g512, ok1, ok1, okf1, okf1,
                     ok1, okf1, okf1, okf1, okf1, ok1, ok1, 1, 1, 1, 1, 1.0F, false), "short perm512");
-            // Overflowing / > MAX_CRITICAL_VOLUME dimensions
-            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
-                    new float[1], p512, g512, g512, g512, ok1, ok1, okf1, okf1,
-                    ok1, okf1, okf1, okf1, okf1, ok1, ok1, 1000, 1000, 1000, 1, 1.0F, false), "huge volume");
+            // Exact critical-volume limit check with otherwise-valid arrays (only the critical bound can reject)
+            int overVol = net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME + 1;
+            expectIaeContaining(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
+                    new float[overVol], p512, g512, g512, g512, ok1, ok1, okf1, okf1,
+                    new int[overVol], new float[overVol], new float[overVol], okf1, okf1, ok1, new int[]{1},
+                    1, 1, overVol, 1, 1.0F, false), "critical", "volume > MAX_CRITICAL_VOLUME");
+            // Checked integer multiplication overflow check
+            boolean overflowed = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.perlinVolume3d(
+                        new float[1], p512, g512, g512, g512, ok1, ok1, okf1, okf1,
+                        ok1, okf1, okf1, okf1, okf1, ok1, new int[]{1}, 10000, 10000, 10000, 1, 1.0F, false);
+            } catch (ArithmeticException expected) {
+                overflowed = true;
+            }
+            if (!overflowed) {
+                throw new AssertionError("Expected ArithmeticException for overflowing volume dimensions");
+            }
             // Short output buffer
             expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinVolume3d(
                     new float[7], p512, g512, g512, g512, new int[2], new int[2], new float[2], new float[2],
@@ -280,10 +294,11 @@ public final class VerifyTerrainKernels {
                     new float[8], p512, g512, g512, g512, new int[2], new int[2], new float[2], new float[2],
                     new int[2], new float[2], new float[2], new int[2], new float[2], new float[2],
                     new int[]{1, 0, 0, 0}, new int[]{2, 0, 0, 0, 0, 0, 0, 0}, 2, 2, 2, 1.0F, false), "activeY >= sizeY");
-            // Shifted count > MAX_CRITICAL_SHIFTED
-            expectIae(() -> net.minecraft.util.PillowNativeSimd.perlinShiftedY0(
-                    xs, zs, actual, net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_SHIFTED + 1,
-                    1.0, 1.0F, 0.0, 0.0, 0.5F, new int[257], new int[257], new float[2048]), "shifted > max");
+            // Exact critical-shifted limit check with otherwise-valid arrays (only the critical bound can reject)
+            int overShift = net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_SHIFTED + 1;
+            expectIaeContaining(() -> net.minecraft.util.PillowNativeSimd.perlinShiftedY0(
+                    new double[overShift], new double[overShift], new float[overShift], overShift,
+                    1.0, 1.0F, 0.0, 0.0, 0.5F, new int[257], new int[257], new float[2048]), "critical", "shifted > MAX_CRITICAL_SHIFTED");
         }
     }
 
@@ -294,6 +309,18 @@ public final class VerifyTerrainKernels {
             return;
         }
         throw new AssertionError("Expected IllegalArgumentException for " + label);
+    }
+
+    private static void expectIaeContaining(Runnable r, String needle, String label) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            if (expected.getMessage() != null && expected.getMessage().contains(needle)) {
+                return;
+            }
+            throw new AssertionError("Unexpected IllegalArgumentException message for " + label + ": " + expected.getMessage());
+        }
+        throw new AssertionError("Expected IllegalArgumentException(" + needle + ") for " + label);
     }
 
     private static void verifyFusedDensityAndSplines() {
