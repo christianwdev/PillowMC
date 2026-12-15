@@ -76,7 +76,6 @@ import net.minecraft.world.level.pathfinder.WalkNodeEvaluator;
 import net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape;
 import net.minecraft.world.phys.shapes.BooleanOp;
 import net.minecraft.world.phys.shapes.DiscreteVoxelShape;
-import net.minecraft.world.phys.shapes.IndexMerger;
 import org.bukkit.craftbukkit.scheduler.CraftScheduler;
 import org.bukkit.craftbukkit.scheduler.CraftTask;
 import org.bukkit.event.Event;
@@ -537,14 +536,14 @@ public final class VerifySafetyHardening {
         try {
             RegionStorageInfo info = new RegionStorageInfo("safety", Level.OVERWORLD, "region");
             ChunkPos pos = new ChunkPos(0, 0);
-            try (RegionFileStorage storage = new RegionFileStorage(info, dir, false)) {
+            try (RegionFileStorage storage = newRegionFileStorage(info, dir, false)) {
                 CompoundTag tag = new CompoundTag();
                 tag.putInt("k", 77);
                 storage.write(pos, tag);
             }
             Path mca = dir.resolve("r.0.0.mca");
             check(Files.isRegularFile(mca), "expected r.0.0.mca on disk");
-            RegionFileStorage storage2 = new RegionFileStorage(info, dir, false);
+            RegionFileStorage storage2 = newRegionFileStorage(info, dir, false);
             Method hasRegionM = RegionFileStorage.class.getDeclaredMethod("hasRegionFile", int.class, int.class);
             hasRegionM.setAccessible(true);
             check((boolean) hasRegionM.invoke(storage2, 0, 0), "hasRegionFile must report true for existing .mca");
@@ -629,7 +628,7 @@ public final class VerifySafetyHardening {
     }
 
     // 7. DataLayer compact isAllFilledWith15 + BitSetDiscreteVoxelShape negative/overflow guards
-    private static void testDataLayerAndVoxelShapeGuards() {
+    private static void testDataLayerAndVoxelShapeGuards() throws Exception {
         byte[] allFF = new byte[2048];
         Arrays.fill(allFF, (byte) 0xFF);
         DataLayer compactAllFF = DataLayer.fromStorage(allFF);
@@ -641,28 +640,50 @@ public final class VerifySafetyHardening {
         check(!compactAlmost.isAllFilledWith15(), "compact layer with one 14 nibble must report isAllFilledWith15=false");
 
         // Negative & overflow voxel shape dimensions must throw IllegalArgumentException
-        IndexMerger badMerger = new IndexMerger() {
-            @Override public it.unimi.dsi.fastutil.doubles.DoubleList getList() { return it.unimi.dsi.fastutil.doubles.DoubleList.of(); }
-            @Override public boolean forMergedIndexes(IndexConsumer c) { return true; }
-            @Override public int size() { return 0; } // outX = size - 1 = -1!
-        };
+        Class<?> imCls = Class.forName("net.minecraft.world.phys.shapes.IndexMerger");
+        Method joinM = BitSetDiscreteVoxelShape.class.getDeclaredMethod(
+                "join", DiscreteVoxelShape.class, DiscreteVoxelShape.class, imCls, imCls, imCls, BooleanOp.class);
+        joinM.setAccessible(true);
+        Object badMerger = java.lang.reflect.Proxy.newProxyInstance(imCls.getClassLoader(), new Class<?>[]{imCls}, (proxy, method, mArgs) -> {
+            return switch (method.getName()) {
+                case "getList" -> it.unimi.dsi.fastutil.doubles.DoubleList.of();
+                case "forMergedIndexes" -> true;
+                case "size" -> 0; // outX = size - 1 = -1!
+                default -> null;
+            };
+        });
         DiscreteVoxelShape unit = new BitSetDiscreteVoxelShape(1, 1, 1);
         boolean threwNeg = false;
         try {
-            BitSetDiscreteVoxelShape.join(unit, unit, badMerger, badMerger, badMerger, BooleanOp.OR);
+            joinM.invoke(null, unit, unit, badMerger, badMerger, badMerger, BooleanOp.OR);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            if (ite.getCause() instanceof IllegalArgumentException) {
+                threwNeg = true;
+            } else {
+                throw new RuntimeException(ite.getCause());
+            }
         } catch (IllegalArgumentException expected) {
             threwNeg = true;
         }
         check(threwNeg, "negative voxel dimension must throw IllegalArgumentException");
 
-        IndexMerger hugeMerger = new IndexMerger() {
-            @Override public it.unimi.dsi.fastutil.doubles.DoubleList getList() { return it.unimi.dsi.fastutil.doubles.DoubleList.of(); }
-            @Override public boolean forMergedIndexes(IndexConsumer c) { return true; }
-            @Override public int size() { return 1_000_001; } // 10^18 bits -> overflow!
-        };
+        Object hugeMerger = java.lang.reflect.Proxy.newProxyInstance(imCls.getClassLoader(), new Class<?>[]{imCls}, (proxy, method, mArgs) -> {
+            return switch (method.getName()) {
+                case "getList" -> it.unimi.dsi.fastutil.doubles.DoubleList.of();
+                case "forMergedIndexes" -> true;
+                case "size" -> 1_000_001; // 10^18 bits -> overflow!
+                default -> null;
+            };
+        });
         boolean threwOverflow = false;
         try {
-            BitSetDiscreteVoxelShape.join(unit, unit, hugeMerger, hugeMerger, hugeMerger, BooleanOp.OR);
+            joinM.invoke(null, unit, unit, hugeMerger, hugeMerger, hugeMerger, BooleanOp.OR);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            if (ite.getCause() instanceof IllegalArgumentException) {
+                threwOverflow = true;
+            } else {
+                throw new RuntimeException(ite.getCause());
+            }
         } catch (IllegalArgumentException expected) {
             threwOverflow = true;
         }
@@ -1083,7 +1104,7 @@ public final class VerifySafetyHardening {
 
             // 11b. Internal hole fragmentation -> RegionFile.compactFile packs contiguously & preserves exact chunk NBT + timestamps!
             Files.deleteIfExists(mca);
-            try (RegionFileStorage storage = new RegionFileStorage(info, dir, false)) {
+            try (RegionFileStorage storage = newRegionFileStorage(info, dir, false)) {
                 CompoundTag tagA = new CompoundTag();
                 tagA.putString("id", "chunkA");
                 tagA.putByteArray("pad", randomBytes(1, 20000)); // ~5 sectors
@@ -1115,7 +1136,7 @@ public final class VerifySafetyHardening {
             check(!noop.compacted() && !noop.skippedCorrupt() && noop.bytesBefore() == 3 * 4096L, "already-compact file should no-op");
 
             // Read back chunkC and verify exact payload integrity
-            try (RegionFileStorage storage = new RegionFileStorage(info, dir, false)) {
+            try (RegionFileStorage storage = newRegionFileStorage(info, dir, false)) {
                 CompoundTag readC = storage.read(new ChunkPos(2, 0));
                 check(readC != null && "chunkC".equals(readC.getStringOr("id", "")), "compacted chunkC payload mismatch");
                 check(storage.read(new ChunkPos(0, 0)) == null, "cleared chunkA resurrected after compact!");
@@ -1966,16 +1987,7 @@ public final class VerifySafetyHardening {
         net.minecraft.server.level.ServerChunkCache fakeScc = (net.minecraft.server.level.ServerChunkCache) UNSAFE.allocateInstance(net.minecraft.server.level.ServerChunkCache.class);
         net.minecraft.world.level.TicketStorage fakeTickets = new net.minecraft.world.level.TicketStorage();
         fakeTickets.pillowUnknownTicketEpoch = 7;
-        net.minecraft.world.level.dimension.DimensionType dimType = new net.minecraft.world.level.dimension.DimensionType(
-                false, true, false, false, 1.0D, 0, 64, 64,
-                net.minecraft.core.HolderSet.empty(), 0.0F,
-                new net.minecraft.world.level.dimension.DimensionType.MonsterSettings(
-                        net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0),
-                net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD,
-                net.minecraft.world.level.CardinalLighting.Type.DEFAULT,
-                net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY,
-                net.minecraft.core.HolderSet.empty(),
-                java.util.Optional.empty());
+        net.minecraft.world.level.dimension.DimensionType dimType = createTestDimensionType();
         setField(fakeSl, net.minecraft.world.level.Level.class, "dimensionTypeRegistration", net.minecraft.core.Holder.direct(dimType));
         setField(fakeSl, net.minecraft.world.level.Level.class, "thread", Thread.currentThread());
         setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "chunkSource", fakeScc);
@@ -2308,7 +2320,7 @@ public final class VerifySafetyHardening {
         setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "spatialScanDepth", 1);
         setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "players", new ArrayList<>());
         net.minecraft.server.MinecraftServer mockMcServer =
-                (net.minecraft.server.MinecraftServer) UNSAFE.allocateInstance(StubMcServerImpl.class);
+                (net.minecraft.server.MinecraftServer) UNSAFE.allocateInstance(stubMcServerClass());
         setField(fakeSl, net.minecraft.server.level.ServerLevel.class, "server", mockMcServer);
         setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "lastBroadcastRangeScale", mockMcServer.getScaledTrackingDistance(100));
         setField(t1, teCls, "cachedRangeScale", mockMcServer.getScaledTrackingDistance(100));
@@ -3036,30 +3048,62 @@ public final class VerifySafetyHardening {
         return cls;
     }
 
-    private static abstract class StubMcServer extends net.minecraft.server.dedicated.DedicatedServer {
-        private StubMcServer() { super(null, null, null, null, null, null, null, null, null, null, null, null); }
+    private static RegionFileStorage newRegionFileStorage(RegionStorageInfo info, Path dir, boolean sync) throws Exception {
+        Constructor<RegionFileStorage> ctor = RegionFileStorage.class.getDeclaredConstructor(RegionStorageInfo.class, Path.class, boolean.class);
+        ctor.setAccessible(true);
+        return ctor.newInstance(info, dir, sync);
     }
 
-    private static final class StubMcServerImpl extends StubMcServer {
-        private StubMcServerImpl() {}
-        @Override protected boolean initServer() { return false; }
-        @Override public net.minecraft.server.permissions.LevelBasedPermissionSet operatorUserPermissions() { return null; }
-        @Override public net.minecraft.server.permissions.PermissionSet getFunctionCompilationPermissions() { return null; }
-        @Override public boolean shouldRconBroadcast() { return false; }
-        @Override protected net.minecraft.util.debugchart.SampleLogger getTickTimeLogger() { return null; }
-        @Override public boolean isTickTimeLoggingEnabled() { return false; }
-        @Override public net.minecraft.SystemReport fillServerSystemReport(net.minecraft.SystemReport r) { return r; }
-        @Override public boolean isDedicatedServer() { return true; }
-        @Override public int getRateLimitPacketsPerSecond() { return 0; }
-        @Override public boolean useNativeTransport() { return false; }
-        @Override public boolean isPublished() { return false; }
-        @Override public boolean shouldInformAdmins() { return false; }
-        @Override public boolean isSingleplayerOwner(net.minecraft.server.players.NameAndId profile) { return false; }
-        @Override public int getMaxPlayers() { return 0; }
-        @Override public int getChatSpamThresholdSeconds() { return 0; }
-        @Override public int getCommandSpamThresholdSeconds() { return 0; }
-        @Override public org.bukkit.command.CommandSender getBukkitSender(net.minecraft.commands.CommandSourceStack wrapper) { return null; }
-        @Override public int getScaledTrackingDistance(int baseRange) { return baseRange; }
+    private static net.minecraft.world.level.dimension.DimensionType createTestDimensionType() throws Exception {
+        Constructor<?> ctor = net.minecraft.world.level.dimension.DimensionType.class.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        Class<?>[] p = ctor.getParameterTypes();
+        Object[] args = new Object[p.length];
+        for (int i = 0; i < p.length; i++) {
+            Class<?> t = p[i];
+            if (t == boolean.class) args[i] = (i == 1); // hasSkyLight=true, others false
+            else if (t == double.class) args[i] = 1.0D;
+            else if (t == float.class) args[i] = 0.0F;
+            else if (t == int.class) args[i] = (i == 5 ? 0 : 64); // minY=0, height=64, logicalHeight=64
+            else if (t == net.minecraft.core.HolderSet.class) args[i] = net.minecraft.core.HolderSet.empty();
+            else if (t == net.minecraft.tags.TagKey.class) args[i] = net.minecraft.tags.BlockTags.INFINIBURN_OVERWORLD;
+            else if (t == net.minecraft.world.level.dimension.DimensionType.MonsterSettings.class)
+                args[i] = new net.minecraft.world.level.dimension.DimensionType.MonsterSettings(
+                        net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0);
+            else if (t == net.minecraft.world.level.dimension.DimensionType.Skybox.class)
+                args[i] = net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD;
+            else if (t == net.minecraft.world.level.CardinalLighting.Type.class)
+                args[i] = net.minecraft.world.level.CardinalLighting.Type.DEFAULT;
+            else if (t == net.minecraft.world.attribute.EnvironmentAttributeMap.class)
+                args[i] = net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY;
+            else if (t == java.util.Optional.class) args[i] = java.util.Optional.empty();
+            else args[i] = null;
+        }
+        return (net.minecraft.world.level.dimension.DimensionType) ctor.newInstance(args);
+    }
+
+    private static Class<?> STUB_MC_SERVER_CLASS;
+
+    private static Class<?> stubMcServerClass() throws Exception {
+        Class<?> cls = STUB_MC_SERVER_CLASS;
+        if (cls != null) return cls;
+        var dedDesc = java.lang.constant.ClassDesc.of("net.minecraft.server.dedicated.DedicatedServer");
+        var stubDesc = java.lang.constant.ClassDesc.of(VerifySafetyHardening.class.getName() + "$StubMcServerDyn");
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(stubDesc, cb -> {
+            cb.withSuperclass(dedDesc);
+            cb.withMethodBody("getScaledTrackingDistance",
+                    java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_int, java.lang.constant.ConstantDescs.CD_int),
+                    java.lang.reflect.AccessFlag.PUBLIC.mask(),
+                    cob -> {
+                        cob.iload(1);
+                        cob.ireturn();
+                    });
+        });
+        cls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+        STUB_MC_SERVER_CLASS = cls;
+        return cls;
     }
 
     private static byte[] randomBytes(long seed, int len) {

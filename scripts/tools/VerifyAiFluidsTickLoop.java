@@ -25,7 +25,7 @@ import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.PathNavigationRegion;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.entity.EntityTickList;
 import net.minecraft.world.level.material.FluidState;
@@ -390,13 +390,16 @@ public final class VerifyAiFluidsTickLoop extends JavaPlugin implements Listener
         }
 
         // 2. BlockEntityType.isValid fast-path & Level.tickBlockEntities bulk removal compaction
-        hashBool(BlockEntityTypes.HOPPER.isValid(Blocks.HOPPER.defaultBlockState()));
-        hashBool(BlockEntityTypes.HOPPER.isValid(Blocks.STONE.defaultBlockState()));
-        hashBool(BlockEntityTypes.FURNACE.isValid(Blocks.FURNACE.defaultBlockState()));
-        hashBool(BlockEntityTypes.FURNACE.isValid(Blocks.BLAST_FURNACE.defaultBlockState()));
-        hashBool(BlockEntityTypes.SIGN.isValid(Blocks.OAK_SIGN.defaultBlockState()));
-        hashBool(BlockEntityTypes.SIGN.isValid(Blocks.SPRUCE_SIGN.defaultBlockState()));
-        hashBool(BlockEntityTypes.SIGN.isValid(Blocks.STONE.defaultBlockState()));
+        BlockEntityType<?> hopperType = blockEntityTypeCompat("HOPPER");
+        BlockEntityType<?> furnaceType = blockEntityTypeCompat("FURNACE");
+        BlockEntityType<?> signType = blockEntityTypeCompat("SIGN");
+        hashBool(hopperType.isValid(Blocks.HOPPER.defaultBlockState()));
+        hashBool(hopperType.isValid(Blocks.STONE.defaultBlockState()));
+        hashBool(furnaceType.isValid(Blocks.FURNACE.defaultBlockState()));
+        hashBool(furnaceType.isValid(Blocks.BLAST_FURNACE.defaultBlockState()));
+        hashBool(signType.isValid(Blocks.OAK_SIGN.defaultBlockState()));
+        hashBool(signType.isValid(Blocks.SPRUCE_SIGN.defaultBlockState()));
+        hashBool(signType.isValid(Blocks.STONE.defaultBlockState()));
 
         int tx = 64, ty = 64, tz = 64;
         for (int i = 0; i < 40; i++) {
@@ -527,5 +530,17 @@ public final class VerifyAiFluidsTickLoop extends JavaPlugin implements Listener
                 Bukkit.shutdown();
             }
         }, 2L);
+    }
+
+    private static BlockEntityType<?> blockEntityTypeCompat(String name) {
+        try {
+            try {
+                return (BlockEntityType<?>) Class.forName("net.minecraft.world.level.block.entity.BlockEntityTypes").getField(name).get(null);
+            } catch (ClassNotFoundException e) {
+                return (BlockEntityType<?>) BlockEntityType.class.getField(name).get(null);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
     }
 }

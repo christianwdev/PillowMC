@@ -1,0 +1,414 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
+index 35ecf3637..d6c04c42a 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
++++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
+@@ -86,6 +86,63 @@ public abstract class ChunkGenerator {
+     protected final BiomeSource biomeSource;
+     private final Supplier<List<FeatureSorter.StepFeatureData>> featuresPerStep;
+     public final Function<Holder<Biome>, BiomeGenerationSettings> generationSettingsGetter;
++    private static final int DECORATION_STEP_COUNT = GenerationStep.Decoration.values().length;
++    private volatile @Nullable StructureSteps cachedStructureSteps;
++    private volatile @Nullable BiomeFeatureIndex cachedBiomeFeatures;
++
++    // Publish the registry and its grouped structures together for concurrent generation.
++    private record StructureSteps(Registry<Structure> registry, Map<Integer, List<Structure>> steps) {}
++    // Publish step list identity + per-BiomeGenerationSettings sorted feature index arrays together for concurrent decoration.
++    private record BiomeFeatureIndex(List<FeatureSorter.StepFeatureData> steps, java.util.concurrent.ConcurrentHashMap<BiomeGenerationSettings, int[][]> perSettings) {}
++
++    private int[][] getBiomeStepIndices(List<FeatureSorter.StepFeatureData> list, BiomeGenerationSettings settings) {
++        BiomeFeatureIndex cache = this.cachedBiomeFeatures;
++        if (cache == null || cache.steps() != list) {
++            cache = new BiomeFeatureIndex(list, new java.util.concurrent.ConcurrentHashMap<>());
++            this.cachedBiomeFeatures = cache;
++        }
++        int[][] cached = cache.perSettings().get(settings);
++        if (cached != null) {
++            return cached;
++        }
++        int stepCount = list.size();
++        int[][] built = new int[stepCount][];
++        List<HolderSet<PlacedFeature>> features = settings.features();
++        for (int l = 0; l < stepCount; ++l) {
++            if (l < features.size()) {
++                HolderSet<PlacedFeature> holderset = features.get(l);
++                int hsLen = holderset.size();
++                if (hsLen == 0) {
++                    built[l] = new int[0];
++                } else {
++                    FeatureSorter.StepFeatureData stepData = list.get(l);
++                    IntSet tmp = new IntArraySet(hsLen);
++                    for (int hi = 0; hi < hsLen; ++hi) {
++                        tmp.add(stepData.indexMapping().applyAsInt(holderset.get(hi).value()));
++                    }
++                    int[] arr = tmp.toIntArray();
++                    Arrays.sort(arr);
++                    built[l] = arr;
++                }
++            } else {
++                built[l] = new int[0];
++            }
++        }
++        if (cache.perSettings().size() < 256) {
++            int[][] prev = cache.perSettings().putIfAbsent(settings, built);
++            return prev != null ? prev : built;
++        }
++        return built;
++    }
++
++    private Map<Integer, List<Structure>> structuresByStep(Registry<Structure> registry) {
++        StructureSteps cached = this.cachedStructureSteps;
++        if (cached == null || cached.registry() != registry) {
++            cached = new StructureSteps(registry, registry.stream().collect(Collectors.groupingBy(s -> s.step().ordinal())));
++            this.cachedStructureSteps = cached;
++        }
++        return cached.steps();
++    }
+ 
+     public ChunkGenerator(BiomeSource biomeSource) {
+         this(biomeSource, (holder) -> {
+@@ -294,37 +351,54 @@ public abstract class ChunkGenerator {
+             SectionPos sectionpos = SectionPos.of(chunkpos, level.getMinSectionY());
+             BlockPos blockpos = sectionpos.origin();
+             Registry<Structure> registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+-            Map<Integer, List<Structure>> map = (Map) registry.stream().collect(Collectors.groupingBy((structure) -> {
+-                return structure.step().ordinal();
+-            }));
++            Map<Integer, List<Structure>> map = this.structuresByStep(registry);
+             List<FeatureSorter.StepFeatureData> list = (List) this.featuresPerStep.get();
+             WorldgenRandom worldgenrandom = new WorldgenRandom(new XoroshiroRandomSource(RandomSupport.generateUniqueSeed()));
+             long i = worldgenrandom.setDecorationSeed(level.getSeed(), blockpos.getX(), blockpos.getZ());
+             Set<Holder<Biome>> set = new ObjectArraySet();
+ 
+-            ChunkPos.rangeClosed(sectionpos.chunk(), 1).forEach((chunkpos1) -> {
+-                ChunkAccess chunkaccess1 = level.getChunk(chunkpos1.x(), chunkpos1.z());
++            int cx0 = chunkpos.x();
++            int cz0 = chunkpos.z();
++            for (int dz = -1; dz <= 1; ++dz) {
++                for (int dx = -1; dx <= 1; ++dx) {
++                    ChunkAccess chunkaccess1 = level.getChunk(cx0 + dx, cz0 + dz);
+ 
+-                for (LevelChunkSection levelchunksection : chunkaccess1.getSections()) {
+-                    PalettedContainerRO<Holder<Biome>> palettedcontainerro = levelchunksection.getBiomes(); // CraftBukkit - decompile error
++                    for (LevelChunkSection levelchunksection : chunkaccess1.getSections()) {
++                        PalettedContainerRO<Holder<Biome>> palettedcontainerro = levelchunksection.getBiomes(); // CraftBukkit - decompile error
+ 
+-                    Objects.requireNonNull(set);
+-                    palettedcontainerro.getAll(set::add);
++                        palettedcontainerro.getAll(set::add);
++                    }
+                 }
+-
+-            });
+-            set.retainAll(this.biomeSource.possibleBiomes());
++            }
++            boolean removedBiomes = set.retainAll(this.biomeSource.possibleBiomes());
++            BiomeGenerationSettings[] chunkBiomeSettings = new BiomeGenerationSettings[set.size()];
++            int bgsIdx = 0;
++            for (Holder<Biome> bHolder : set) {
++                chunkBiomeSettings[bgsIdx++] = (BiomeGenerationSettings) this.generationSettingsGetter.apply(bHolder);
++            }
+             int j = list.size();
+ 
+             try {
+                 Registry<PlacedFeature> registry1 = level.registryAccess().lookupOrThrow(Registries.PLACED_FEATURE);
+-                int k = Math.max(GenerationStep.Decoration.values().length, j);
++                int k = Math.max(DECORATION_STEP_COUNT, j);
++                Map<Structure, LongSet> chunkRefs = structureManager.shouldGenerateStructures() ? chunk.getAllReferences() : Collections.emptyMap();
++                boolean hasChunkRefs = !chunkRefs.isEmpty();
++
++                int[][][] biomeStepArrays = new int[chunkBiomeSettings.length][][];
++                for (int bIdx = 0; bIdx < chunkBiomeSettings.length; ++bIdx) {
++                    biomeStepArrays[bIdx] = this.getBiomeStepIndices(list, chunkBiomeSettings[bIdx]);
++                }
+ 
+                 for (int l = 0; l < k; ++l) {
+                     int i1 = 0;
+ 
+-                    if (structureManager.shouldGenerateStructures()) {
++                    if (hasChunkRefs) {
+                         for (Structure structure : map.getOrDefault(l, Collections.emptyList())) { // CraftBukkit - decompile error
++                            LongSet refs = chunkRefs.get(structure);
++                            if (refs == null || refs.isEmpty()) {
++                                ++i1;
++                                continue;
++                            }
+                             worldgenrandom.setFeatureSeed(i, i1, l);
+                             Supplier<String> supplier = () -> {
+                                 Optional optional = registry.getResourceKey(structure).map(Object::toString);
+@@ -352,27 +426,71 @@ public abstract class ChunkGenerator {
+                     }
+ 
+                     if (l < j) {
+-                        IntSet intset = new IntArraySet();
+-
+-                        for (Holder<Biome> holder : set) {
+-                            List<HolderSet<PlacedFeature>> list1 = ((BiomeGenerationSettings) this.generationSettingsGetter.apply(holder)).features();
+-
+-                            if (l < list1.size()) {
+-                                HolderSet<PlacedFeature> holderset = (HolderSet) list1.get(l);
+-                                FeatureSorter.StepFeatureData featuresorter_stepfeaturedata = (FeatureSorter.StepFeatureData) list.get(l);
+-
+-                                holderset.stream().map(Holder::value).forEach((placedfeature) -> {
+-                                    intset.add(featuresorter_stepfeaturedata.indexMapping().applyAsInt(placedfeature));
+-                                });
++                        FeatureSorter.StepFeatureData featuresorter_stepfeaturedata1 = (FeatureSorter.StepFeatureData) list.get(l);
++                        int[] aint;
++                        int j1;
++                        if (biomeStepArrays.length == 1) {
++                            aint = biomeStepArrays[0][l];
++                            j1 = aint.length;
++                        } else if (biomeStepArrays.length == 0) {
++                            aint = new int[0];
++                            j1 = 0;
++                        } else if (featuresorter_stepfeaturedata1.features().size() <= 128) {
++                            long lo = 0L;
++                            long hi = 0L;
++                            boolean outOfRange = false;
++                            for (int bi = 0; bi < biomeStepArrays.length && !outOfRange; ++bi) {
++                                int[] ba = biomeStepArrays[bi][l];
++                                for (int fi = 0; fi < ba.length; ++fi) {
++                                    int idx = ba[fi];
++                                    if (idx < 0 || idx >= 128) {
++                                        outOfRange = true;
++                                        break;
++                                    }
++                                    if (idx < 64) {
++                                        lo |= 1L << idx;
++                                    } else {
++                                        hi |= 1L << (idx - 64);
++                                    }
++                                }
++                            }
++                            if (outOfRange) {
++                                IntSet intset = new IntArraySet();
++                                for (int bi = 0; bi < biomeStepArrays.length; ++bi) {
++                                    int[] ba = biomeStepArrays[bi][l];
++                                    for (int fi = 0; fi < ba.length; ++fi) {
++                                        intset.add(ba[fi]);
++                                    }
++                                }
++                                j1 = intset.size();
++                                aint = intset.toIntArray();
++                                Arrays.sort(aint);
++                            } else {
++                                j1 = Long.bitCount(lo) + Long.bitCount(hi);
++                                aint = j1 == 0 ? new int[0] : new int[j1];
++                                int outPos = 0;
++                                while (lo != 0L) {
++                                    aint[outPos++] = Long.numberOfTrailingZeros(lo);
++                                    lo &= lo - 1L;
++                                }
++                                while (hi != 0L) {
++                                    aint[outPos++] = 64 + Long.numberOfTrailingZeros(hi);
++                                    hi &= hi - 1L;
++                                }
++                            }
++                        } else {
++                            IntSet intset = new IntArraySet();
++                            for (int bi = 0; bi < biomeStepArrays.length; ++bi) {
++                                int[] ba = biomeStepArrays[bi][l];
++                                for (int fi = 0; fi < ba.length; ++fi) {
++                                    intset.add(ba[fi]);
++                                }
+                             }
++                            j1 = intset.size();
++                            aint = intset.toIntArray();
++                            Arrays.sort(aint);
+                         }
+ 
+-                        int j1 = intset.size();
+-                        int[] aint = intset.toIntArray();
+-
+-                        Arrays.sort(aint);
+-                        FeatureSorter.StepFeatureData featuresorter_stepfeaturedata1 = (FeatureSorter.StepFeatureData) list.get(l);
+-
+                         for (int k1 = 0; k1 < j1; ++k1) {
+                             int l1 = aint[k1];
+                             PlacedFeature placedfeature = (PlacedFeature) featuresorter_stepfeaturedata1.features().get(l1);
+@@ -387,7 +505,8 @@ public abstract class ChunkGenerator {
+ 
+                             try {
+                                 level.setCurrentlyGenerating(supplier1);
+-                                placedfeature.placeWithBiomeCheck(level, this, worldgenrandom, blockpos);
++                                boolean allBiomesHave = allBiomesHaveFeature(removedBiomes, chunkBiomeSettings, placedfeature);
++                                placedfeature.placeWithBiomeCheck(level, this, worldgenrandom, blockpos, allBiomesHave, cx0, cz0);
+                             } catch (Exception exception1) {
+                                 CrashReport crashreport1 = CrashReport.forThrowable(exception1, "Feature placement");
+                                 CrashReportCategory crashreportcategory1 = crashreport1.addCategory("Feature");
+@@ -426,17 +545,21 @@ public abstract class ChunkGenerator {
+ 
+         org.bukkit.World world = worldgenlevel.getMinecraftWorld().getWorld();
+         // only call when a populator is present (prevents unnecessary entity conversion)
+-        if (!world.getPopulators().isEmpty()) {
+-            org.bukkit.craftbukkit.generator.CraftLimitedRegion limitedRegion = new org.bukkit.craftbukkit.generator.CraftLimitedRegion(worldgenlevel, chunkaccess.getPos());
+-            int x = chunkaccess.getPos().x();
+-            int z = chunkaccess.getPos().z();
+-            for (org.bukkit.generator.BlockPopulator populator : world.getPopulators()) {
+-                WorldgenRandom worldgenrandom = new WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(worldgenlevel.getSeed()));
+-                worldgenrandom.setDecorationSeed(worldgenlevel.getSeed(), x, z);
+-                populator.populate(world, new org.bukkit.craftbukkit.util.RandomSourceWrapper.RandomWrapper(worldgenrandom), x, z, limitedRegion);
++        java.util.List<org.bukkit.generator.BlockPopulator> populators = world.getPopulators();
++        if (!populators.isEmpty()) {
++            // Serialize custom Bukkit BlockPopulators per world to preserve 100% compatibility with non-thread-safe plugins
++            synchronized (populators) {
++                org.bukkit.craftbukkit.generator.CraftLimitedRegion limitedRegion = new org.bukkit.craftbukkit.generator.CraftLimitedRegion(worldgenlevel, chunkaccess.getPos());
++                int x = chunkaccess.getPos().x();
++                int z = chunkaccess.getPos().z();
++                for (org.bukkit.generator.BlockPopulator populator : populators) {
++                    WorldgenRandom worldgenrandom = new WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(worldgenlevel.getSeed()));
++                    worldgenrandom.setDecorationSeed(worldgenlevel.getSeed(), x, z);
++                    populator.populate(world, new org.bukkit.craftbukkit.util.RandomSourceWrapper.RandomWrapper(worldgenrandom), x, z, limitedRegion);
++                }
++                limitedRegion.saveEntities();
++                limitedRegion.breakLink();
+             }
+-            limitedRegion.saveEntities();
+-            limitedRegion.breakLink();
+         }
+     }
+     // CraftBukkit end
+@@ -469,26 +592,28 @@ public abstract class ChunkGenerator {
+     public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(Holder<Biome> biome, StructureManager structureManager, MobCategory mobCategory, BlockPos pos) {
+         Map<Structure, LongSet> map = structureManager.getAllStructuresAt(pos);
+ 
+-        for (Map.Entry<Structure, LongSet> map_entry : map.entrySet()) {
+-            Structure structure = (Structure) map_entry.getKey();
+-            StructureSpawnOverride structurespawnoverride = (StructureSpawnOverride) structure.spawnOverrides().get(mobCategory);
+-
+-            if (structurespawnoverride != null) {
+-                MutableBoolean mutableboolean = new MutableBoolean(false);
+-                Predicate<StructureStart> predicate = structurespawnoverride.boundingBox() == StructureSpawnOverride.BoundingBoxType.PIECE ? (structurestart) -> {
+-                    return structureManager.structureHasPieceAt(pos, structurestart);
+-                } : (structurestart) -> {
+-                    return structurestart.getBoundingBox().isInside(pos);
+-                };
+-
+-                structureManager.fillStartsForStructure(structure, (LongSet) map_entry.getValue(), (structurestart) -> {
+-                    if (mutableboolean.isFalse() && predicate.test(structurestart)) {
+-                        mutableboolean.setTrue();
++        if (!map.isEmpty()) {
++            for (Map.Entry<Structure, LongSet> map_entry : map.entrySet()) {
++                Structure structure = (Structure) map_entry.getKey();
++                StructureSpawnOverride structurespawnoverride = (StructureSpawnOverride) structure.spawnOverrides().get(mobCategory);
++
++                if (structurespawnoverride != null) {
++                    LongSet refs = (LongSet) map_entry.getValue();
++                    if (!refs.isEmpty()) {
++                        boolean byPiece = structurespawnoverride.boundingBox() == StructureSpawnOverride.BoundingBoxType.PIECE;
++                        boolean matched = false;
++                        it.unimi.dsi.fastutil.longs.LongIterator it = refs.iterator();
++                        while (it.hasNext()) {
++                            long packed = it.nextLong();
++                            StructureStart start = structureManager.getStartForStructure(structure, structureManager.getStructureChunkFast(net.minecraft.world.level.ChunkPos.getX(packed), net.minecraft.world.level.ChunkPos.getZ(packed), ChunkStatus.STRUCTURE_STARTS));
++                            if (!matched && start != null && start.isValid() && (byPiece ? structureManager.structureHasPieceAt(pos, start) : start.getBoundingBox().isInside(pos))) {
++                                matched = true;
++                            }
++                        }
++                        if (matched) {
++                            return structurespawnoverride.spawns();
++                        }
+                     }
+-
+-                });
+-                if (mutableboolean.isTrue()) {
+-                    return structurespawnoverride.spawns();
+                 }
+             }
+         }
+@@ -501,18 +626,23 @@ public abstract class ChunkGenerator {
+             ChunkPos chunkpos = centerChunk.getPos();
+             SectionPos sectionpos = SectionPos.bottomOf(centerChunk);
+             RandomState randomstate = state.randomState();
+-
+-            state.possibleStructureSets().forEach((holder) -> {
++            List<Holder<StructureSet>> sets = state.possibleStructureSets();
++            for (int si = 0, sCount = sets.size(); si < sCount; ++si) {
++                Holder<StructureSet> holder = sets.get(si);
+                 StructurePlacement structureplacement = ((StructureSet) holder.value()).placement();
+                 List<StructureSet.StructureSelectionEntry> list = ((StructureSet) holder.value()).structures();
+ 
+-                for (StructureSet.StructureSelectionEntry structureset_structureselectionentry : list) {
+-                    StructureStart structurestart = structureManager.getStartForStructure(sectionpos, (Structure) structureset_structureselectionentry.structure().value(), centerChunk);
+-
++                boolean alreadyValid = false;
++                for (int li = 0, lCount = list.size(); li < lCount; ++li) {
++                    StructureStart structurestart = structureManager.getStartForStructure(sectionpos, (Structure) list.get(li).structure().value(), centerChunk);
+                     if (structurestart != null && structurestart.isValid()) {
+-                        return;
++                        alreadyValid = true;
++                        break;
+                     }
+                 }
++                if (alreadyValid) {
++                    continue;
++                }
+ 
+                 if (structureplacement.isStructureChunk(state, chunkpos.x(), chunkpos.z())) {
+                     if (list.size() == 1) {
+@@ -546,19 +676,26 @@ public abstract class ChunkGenerator {
+                             StructureSet.StructureSelectionEntry structureset_structureselectionentry3 = (StructureSet.StructureSelectionEntry) arraylist.get(k);
+ 
+                             if (this.tryGenerateStructure(structureset_structureselectionentry3, structureManager, registryAccess, randomstate, structureTemplateManager, state.getLevelSeed(), centerChunk, chunkpos, sectionpos, level)) {
+-                                return;
++                                break;
+                             }
+ 
+                             arraylist.remove(k);
+                             i -= structureset_structureselectionentry3.weight();
+                         }
+-
+                     }
+                 }
+-            });
++            }
+         }
+     }
+ 
++    private static boolean allBiomesHaveFeature(boolean removedBiomes, BiomeGenerationSettings[] settings, PlacedFeature feature) {
++        // A biome filtered out of the feature union can still be sampled by BiomeFilter.
++        if (removedBiomes || settings.length == 0) return false;
++        if (settings.length == 1) return true; // sole source of this feature
++        for (var biome : settings) if (!biome.hasFeature(feature)) return false;
++        return true;
++    }
++
+     private boolean tryGenerateStructure(StructureSet.StructureSelectionEntry selected, StructureManager structureManager, RegistryAccess registryAccess, RandomState randomState, StructureTemplateManager structureTemplateManager, long seed, ChunkAccess centerChunk, ChunkPos sourceChunkPos, SectionPos sectionPos, ResourceKey<Level> level) {
+         Structure structure = (Structure) selected.structure().value();
+         int j = fetchReferences(structureManager, centerChunk, sectionPos, structure);
+@@ -570,11 +707,16 @@ public abstract class ChunkGenerator {
+ 
+         if (structurestart.isValid()) {
+             // CraftBukkit start
+-            BoundingBox box = structurestart.getBoundingBox();
+-            org.bukkit.event.world.AsyncStructureSpawnEvent event = new org.bukkit.event.world.AsyncStructureSpawnEvent(structureManager.level.getMinecraftWorld().getWorld(), org.bukkit.craftbukkit.generator.structure.CraftStructure.minecraftToBukkit(structure), new org.bukkit.util.BoundingBox(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ()), sourceChunkPos.x(), sourceChunkPos.z());
+-            org.bukkit.Bukkit.getPluginManager().callEvent(event);
+-            if (event.isCancelled()) {
+-                return true;
++            // Keep CraftBukkit dispatch and cancellation semantics whenever listeners are registered.
++            if (org.bukkit.event.world.AsyncStructureSpawnEvent.getHandlerList().getRegisteredListeners().length > 0
++                    && !structureManager.level.getMinecraftWorld().getServer().hasStopped()
++                    && !org.spigotmc.RestartCommand.restarting) {
++                BoundingBox box = structurestart.getBoundingBox();
++                org.bukkit.event.world.AsyncStructureSpawnEvent event = new org.bukkit.event.world.AsyncStructureSpawnEvent(structureManager.level.getMinecraftWorld().getWorld(), org.bukkit.craftbukkit.generator.structure.CraftStructure.minecraftToBukkit(structure), new org.bukkit.util.BoundingBox(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ()), sourceChunkPos.x(), sourceChunkPos.z());
++                org.bukkit.Bukkit.getPluginManager().callEvent(event);
++                if (event.isCancelled()) {
++                    return true;
++                }
+             }
+             // CraftBukkit end
+             structureManager.setStartForStructure(sectionPos, structure, structurestart, centerChunk);
+@@ -601,9 +743,13 @@ public abstract class ChunkGenerator {
+ 
+         for (int j1 = j - 8; j1 <= j + 8; ++j1) {
+             for (int k1 = k - 8; k1 <= k + 8; ++k1) {
++                ChunkAccess neighbor = level.getChunk(j1, k1);
++                if (!neighbor.hasStructureStarts()) {
++                    continue;
++                }
+                 long l1 = ChunkPos.pack(j1, k1);
+ 
+-                for (StructureStart structurestart : level.getChunk(j1, k1).getAllStarts().values()) {
++                for (StructureStart structurestart : neighbor.getAllStarts().values()) {
+                     try {
+                         if (structurestart.isValid() && structurestart.getBoundingBox().intersects(l, i1, l + 15, i1 + 15)) {
+                             structureManager.addReferenceForStructure(sectionpos, structurestart.getStructure(), l1, centerChunk);

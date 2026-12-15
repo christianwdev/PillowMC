@@ -339,6 +339,28 @@ public final class VerifyCoreStructures {
         mixInt(BuiltInRegistries.ITEM.size());
     }
 
+    private static java.lang.reflect.Method EMISSIVE_RENDERING_METHOD;
+    private static boolean EMISSIVE_RENDERING_TWO_ARGS;
+
+    private static boolean emissiveRenderingCompat(BlockState state) {
+        try {
+            if (EMISSIVE_RENDERING_METHOD == null) {
+                try {
+                    EMISSIVE_RENDERING_METHOD = state.getClass().getMethod("emissiveRendering");
+                    EMISSIVE_RENDERING_TWO_ARGS = false;
+                } catch (NoSuchMethodException e) {
+                    EMISSIVE_RENDERING_METHOD = state.getClass().getMethod("emissiveRendering", net.minecraft.world.level.BlockGetter.class, BlockPos.class);
+                    EMISSIVE_RENDERING_TWO_ARGS = true;
+                }
+            }
+            return EMISSIVE_RENDERING_TWO_ARGS
+                    ? (boolean) EMISSIVE_RENDERING_METHOD.invoke(state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO)
+                    : (boolean) EMISSIVE_RENDERING_METHOD.invoke(state);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void verifyStatesAndFluids() {
         int blockStatesChecked = 0;
@@ -347,7 +369,7 @@ public final class VerifyCoreStructures {
             mixBool(state.isPathfindable(PathComputationType.AIR));
             mixBool(state.hasBlockEntity());
             mixBool(state.hasAnalogOutputSignal());
-            mixBool(state.emissiveRendering());
+            mixBool(emissiveRenderingCompat(state));
             mixBool(state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
             // Exercise getValue / setValue / trySetValue round-trip on first property
             for (Property prop : state.getProperties()) {

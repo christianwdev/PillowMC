@@ -1,0 +1,253 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeInstance.java b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeInstance.java
+index 2f9653d..82ed2c9 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeInstance.java
++++ b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeInstance.java
+@@ -20,18 +20,24 @@ import org.jspecify.annotations.Nullable;
+ public class AttributeInstance {
+ 
+     private final Holder<Attribute> attribute;
+-    private final Map<AttributeModifier.Operation, Map<Identifier, AttributeModifier>> modifiersByOperation = Maps.newEnumMap(AttributeModifier.Operation.class);
+-    private final Map<Identifier, AttributeModifier> modifierById = new Object2ObjectArrayMap();
+-    private final Map<Identifier, AttributeModifier> permanentModifiers = new Object2ObjectArrayMap();
++    // PillowMC: lazy per-operation & modifier maps (saves EnumMap + OpenHashMap + 2x ArrayMap on unmodified AttributeInstances)
++    private @Nullable Map<Identifier, AttributeModifier> addValueMods;
++    private @Nullable Map<Identifier, AttributeModifier> addMultBaseMods;
++    private @Nullable Map<Identifier, AttributeModifier> addMultTotalMods;
++    private @Nullable Map<Identifier, AttributeModifier> modifierById;
++    private @Nullable Map<Identifier, AttributeModifier> permanentModifiers;
+     private double baseValue;
+-    private boolean dirty = true;
++    private boolean dirty;
+     private double cachedValue;
+     private final Consumer<AttributeInstance> onDirty;
+ 
+     public AttributeInstance(Holder<Attribute> attribute, Consumer<AttributeInstance> onDirty) {
+         this.attribute = attribute;
+         this.onDirty = onDirty;
+-        this.baseValue = ((Attribute) attribute.value()).getDefaultValue();
++        Attribute attr = (Attribute) attribute.value();
++        this.baseValue = attr.getDefaultValue();
++        this.cachedValue = attr.sanitizeValue(this.baseValue);
++        this.dirty = false;
+     }
+ 
+     public Holder<Attribute> getAttribute() {
+@@ -49,30 +55,52 @@ public class AttributeInstance {
+         }
+     }
+ 
++    private @Nullable Map<Identifier, AttributeModifier> getModifiersNullable(AttributeModifier.Operation operation) {
++        return switch (operation) {
++            case ADD_VALUE -> this.addValueMods;
++            case ADD_MULTIPLIED_BASE -> this.addMultBaseMods;
++            case ADD_MULTIPLIED_TOTAL -> this.addMultTotalMods;
++        };
++    }
++
+     @VisibleForTesting
+     Map<Identifier, AttributeModifier> getModifiers(AttributeModifier.Operation operation) {
+-        return (Map) this.modifiersByOperation.computeIfAbsent(operation, (attributemodifier_operation1) -> {
+-            return new Object2ObjectOpenHashMap();
+-        });
++        return switch (operation) {
++            case ADD_VALUE -> {
++                if (this.addValueMods == null) this.addValueMods = new Object2ObjectOpenHashMap<>();
++                yield this.addValueMods;
++            }
++            case ADD_MULTIPLIED_BASE -> {
++                if (this.addMultBaseMods == null) this.addMultBaseMods = new Object2ObjectOpenHashMap<>();
++                yield this.addMultBaseMods;
++            }
++            case ADD_MULTIPLIED_TOTAL -> {
++                if (this.addMultTotalMods == null) this.addMultTotalMods = new Object2ObjectOpenHashMap<>();
++                yield this.addMultTotalMods;
++            }
++        };
+     }
+ 
+     public Set<AttributeModifier> getModifiers() {
+-        return ImmutableSet.copyOf(this.modifierById.values());
++        return this.modifierById == null || this.modifierById.isEmpty() ? ImmutableSet.of() : ImmutableSet.copyOf(this.modifierById.values());
+     }
+ 
+     public Set<AttributeModifier> getPermanentModifiers() {
+-        return ImmutableSet.copyOf(this.permanentModifiers.values());
++        return this.permanentModifiers == null || this.permanentModifiers.isEmpty() ? ImmutableSet.of() : ImmutableSet.copyOf(this.permanentModifiers.values());
+     }
+ 
+     public @Nullable AttributeModifier getModifier(Identifier id) {
+-        return (AttributeModifier) this.modifierById.get(id);
++        return this.modifierById == null ? null : (AttributeModifier) this.modifierById.get(id);
+     }
+ 
+     public boolean hasModifier(Identifier modifier) {
+-        return this.modifierById.get(modifier) != null;
++        return this.modifierById != null && this.modifierById.get(modifier) != null;
+     }
+ 
+     private void addModifier(AttributeModifier modifier) {
++        if (this.modifierById == null) {
++            this.modifierById = new Object2ObjectArrayMap<>();
++        }
+         AttributeModifier attributemodifier1 = (AttributeModifier) this.modifierById.putIfAbsent(modifier.id(), modifier);
+ 
+         if (attributemodifier1 != null) {
+@@ -84,6 +112,9 @@ public class AttributeInstance {
+     }
+ 
+     public void addOrUpdateTransientModifier(AttributeModifier modifier) {
++        if (this.modifierById == null) {
++            this.modifierById = new Object2ObjectArrayMap<>();
++        }
+         AttributeModifier attributemodifier1 = (AttributeModifier) this.modifierById.put(modifier.id(), modifier);
+ 
+         if (modifier != attributemodifier1) {
+@@ -99,11 +130,17 @@ public class AttributeInstance {
+     public void addOrReplacePermanentModifier(AttributeModifier modifier) {
+         this.removeModifier(modifier.id());
+         this.addModifier(modifier);
++        if (this.permanentModifiers == null) {
++            this.permanentModifiers = new Object2ObjectArrayMap<>();
++        }
+         this.permanentModifiers.put(modifier.id(), modifier);
+     }
+ 
+     public void addPermanentModifier(AttributeModifier modifier) {
+         this.addModifier(modifier);
++        if (this.permanentModifiers == null) {
++            this.permanentModifiers = new Object2ObjectArrayMap<>();
++        }
+         this.permanentModifiers.put(modifier.id(), modifier);
+     }
+ 
+@@ -124,23 +161,33 @@ public class AttributeInstance {
+     }
+ 
+     public boolean removeModifier(Identifier id) {
++        if (this.modifierById == null) {
++            return false;
++        }
+         AttributeModifier attributemodifier = (AttributeModifier) this.modifierById.remove(id);
+ 
+         if (attributemodifier == null) {
+             return false;
+         } else {
+-            this.getModifiers(attributemodifier.operation()).remove(id);
+-            this.permanentModifiers.remove(id);
++            Map<Identifier, AttributeModifier> opMap = this.getModifiersNullable(attributemodifier.operation());
++            if (opMap != null) {
++                opMap.remove(id);
++            }
++            if (this.permanentModifiers != null) {
++                this.permanentModifiers.remove(id);
++            }
+             this.setDirty();
+             return true;
+         }
+     }
+ 
+     public void removeModifiers() {
++        if (this.modifierById == null || this.modifierById.isEmpty()) {
++            return;
++        }
+         for (AttributeModifier attributemodifier : this.getModifiers()) {
+             this.removeModifier(attributemodifier);
+         }
+-
+     }
+ 
+     public double getValue() {
+@@ -154,52 +201,70 @@ public class AttributeInstance {
+ 
+     private double calculateValue() {
+         double d0 = this.getBaseValue();
++        if (this.addValueMods == null && this.addMultBaseMods == null && this.addMultTotalMods == null) {
++            return ((Attribute) this.attribute.value()).sanitizeValue(d0);
++        }
+ 
+-        for (AttributeModifier attributemodifier : this.getModifiersOrEmpty(AttributeModifier.Operation.ADD_VALUE)) {
+-            d0 += attributemodifier.amount();
++        if (this.addValueMods != null && !this.addValueMods.isEmpty()) {
++            for (AttributeModifier attributemodifier : this.addValueMods.values()) {
++                d0 += attributemodifier.amount();
++            }
+         }
+ 
+         double d1 = d0;
+ 
+-        for (AttributeModifier attributemodifier1 : this.getModifiersOrEmpty(AttributeModifier.Operation.ADD_MULTIPLIED_BASE)) {
+-            d1 += d0 * attributemodifier1.amount();
++        if (this.addMultBaseMods != null && !this.addMultBaseMods.isEmpty()) {
++            for (AttributeModifier attributemodifier1 : this.addMultBaseMods.values()) {
++                d1 += d0 * attributemodifier1.amount();
++            }
+         }
+ 
+-        for (AttributeModifier attributemodifier2 : this.getModifiersOrEmpty(AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL)) {
+-            d1 *= 1.0D + attributemodifier2.amount();
++        if (this.addMultTotalMods != null && !this.addMultTotalMods.isEmpty()) {
++            for (AttributeModifier attributemodifier2 : this.addMultTotalMods.values()) {
++                d1 *= 1.0D + attributemodifier2.amount();
++            }
+         }
+ 
+         return ((Attribute) this.attribute.value()).sanitizeValue(d1);
+     }
+ 
+-    private Collection<AttributeModifier> getModifiersOrEmpty(AttributeModifier.Operation operation) {
+-        return ((Map) this.modifiersByOperation.getOrDefault(operation, Map.of())).values();
+-    }
+-
+     public void replaceFrom(AttributeInstance other) {
+         this.baseValue = other.baseValue;
+-        this.modifierById.clear();
+-        this.modifierById.putAll(other.modifierById);
+-        this.permanentModifiers.clear();
+-        this.permanentModifiers.putAll(other.permanentModifiers);
+-        this.modifiersByOperation.clear();
+-        other.modifiersByOperation.forEach((attributemodifier_operation, map) -> {
+-            this.getModifiers(attributemodifier_operation).putAll(map);
+-        });
++        if (this.modifierById != null) this.modifierById.clear();
++        if (other.modifierById != null && !other.modifierById.isEmpty()) {
++            if (this.modifierById == null) this.modifierById = new Object2ObjectArrayMap<>(other.modifierById.size());
++            this.modifierById.putAll(other.modifierById);
++        }
++        if (this.permanentModifiers != null) this.permanentModifiers.clear();
++        if (other.permanentModifiers != null && !other.permanentModifiers.isEmpty()) {
++            if (this.permanentModifiers == null) this.permanentModifiers = new Object2ObjectArrayMap<>(other.permanentModifiers.size());
++            this.permanentModifiers.putAll(other.permanentModifiers);
++        }
++        this.addValueMods = (other.addValueMods != null && !other.addValueMods.isEmpty())
++                ? new Object2ObjectOpenHashMap<>(other.addValueMods) : null;
++        this.addMultBaseMods = (other.addMultBaseMods != null && !other.addMultBaseMods.isEmpty())
++                ? new Object2ObjectOpenHashMap<>(other.addMultBaseMods) : null;
++        this.addMultTotalMods = (other.addMultTotalMods != null && !other.addMultTotalMods.isEmpty())
++                ? new Object2ObjectOpenHashMap<>(other.addMultTotalMods) : null;
+         this.setDirty();
+     }
+ 
+     public AttributeInstance.Packed pack() {
+-        return new AttributeInstance.Packed(this.attribute, this.baseValue, List.copyOf(this.permanentModifiers.values()));
++        return new AttributeInstance.Packed(this.attribute, this.baseValue,
++                this.permanentModifiers == null || this.permanentModifiers.isEmpty() ? List.of() : List.copyOf(this.permanentModifiers.values()));
+     }
+ 
+     public void apply(AttributeInstance.Packed packed) {
+         this.baseValue = packed.baseValue;
+ 
+-        for (AttributeModifier attributemodifier : packed.modifiers) {
+-            this.modifierById.put(attributemodifier.id(), attributemodifier);
+-            this.getModifiers(attributemodifier.operation()).put(attributemodifier.id(), attributemodifier);
+-            this.permanentModifiers.put(attributemodifier.id(), attributemodifier);
++        if (!packed.modifiers.isEmpty()) {
++            if (this.modifierById == null) this.modifierById = new Object2ObjectArrayMap<>(packed.modifiers.size());
++            if (this.permanentModifiers == null) this.permanentModifiers = new Object2ObjectArrayMap<>(packed.modifiers.size());
++            for (AttributeModifier attributemodifier : packed.modifiers) {
++                this.modifierById.put(attributemodifier.id(), attributemodifier);
++                this.getModifiers(attributemodifier.operation()).put(attributemodifier.id(), attributemodifier);
++                this.permanentModifiers.put(attributemodifier.id(), attributemodifier);
++            }
+         }
+ 
+         this.setDirty();

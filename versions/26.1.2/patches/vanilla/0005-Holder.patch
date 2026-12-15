@@ -1,0 +1,107 @@
+diff --git a/src/main/java/net/minecraft/core/Holder.java b/src/main/java/net/minecraft/core/Holder.java
+index e8e739f..0cad876 100644
+--- a/src/main/java/net/minecraft/core/Holder.java
++++ b/src/main/java/net/minecraft/core/Holder.java
+@@ -150,7 +150,7 @@ public interface Holder<T> {
+         }
+ 
+         public static <T> Holder.Reference<T> createStandAlone(HolderOwner<T> owner, ResourceKey<T> key) {
+-            return new Holder.Reference<T>(Holder.Reference.Type.STAND_ALONE, owner, key, (Object) null);
++            return new Holder.Reference<T>(Holder.Reference.Type.STAND_ALONE, owner, key, (T) null);
+         }
+ 
+         /** @deprecated */
+@@ -190,17 +190,77 @@ public interface Holder<T> {
+             return this.key() == key;
+         }
+ 
++        // PillowMC: lock-free, zero-write immutable tag lookup table published atomically on bindTags()
++        private static final TagKey<?>[] EMPTY_TAG_TABLE = new TagKey<?>[0];
++        private volatile @Nullable TagLookup<T> tagLookup;
++
++        private static final class TagLookup<T> {
++            final Set<TagKey<T>> tags;
++            final TagKey<?>[] table;
++            final int mask;
++
++            TagLookup(Set<TagKey<T>> tags) {
++                this.tags = tags;
++                int n = tags.size();
++                if (n == 0) {
++                    this.table = EMPTY_TAG_TABLE;
++                    this.mask = 0;
++                } else {
++                    int cap = 1;
++                    while (cap < n * 2) {
++                        cap <<= 1;
++                    }
++                    int m = cap - 1;
++                    TagKey<?>[] arr = new TagKey<?>[cap];
++                    for (TagKey<T> tk : tags) {
++                        int h = tk.hashCode();
++                        int slot = (h ^ (h >>> 16)) & m;
++                        while (arr[slot] != null) {
++                            slot = (slot + 1) & m;
++                        }
++                        arr[slot] = tk;
++                    }
++                    this.table = arr;
++                    this.mask = m;
++                }
++            }
++
++            boolean contains(TagKey<T> tag) {
++                TagKey<?>[] arr = this.table;
++                if (arr.length == 0) {
++                    return false;
++                }
++                int m = this.mask;
++                int h = tag.hashCode();
++                int slot = (h ^ (h >>> 16)) & m;
++                while (true) {
++                    TagKey<?> entry = arr[slot];
++                    if (entry == null) {
++                        return false;
++                    }
++                    if (entry == tag || entry.equals(tag)) {
++                        return true;
++                    }
++                    slot = (slot + 1) & m;
++                }
++            }
++        }
++
+         private Set<TagKey<T>> boundTags() {
+-            if (this.tags == null) {
++            TagLookup<T> lookup = this.tagLookup;
++            if (lookup == null) {
+                 throw new IllegalStateException("Tags not bound");
+-            } else {
+-                return this.tags;
+             }
++            return lookup.tags;
+         }
+ 
+         @Override
+         public boolean is(TagKey<T> tag) {
+-            return this.boundTags().contains(tag);
++            TagLookup<T> lookup = this.tagLookup;
++            if (lookup == null) {
++                throw new IllegalStateException("Tags not bound");
++            }
++            return lookup.contains(tag);
+         }
+ 
+         @Override
+@@ -264,7 +324,10 @@ public interface Holder<T> {
+         }
+ 
+         void bindTags(Collection<TagKey<T>> tags) {
+-            this.tags = Set.copyOf(tags);
++            Set<TagKey<T>> copy = Set.copyOf(tags);
++            this.tags = copy;
++            this.tagLookup = new TagLookup<>(copy);
++            net.minecraft.world.level.chunk.FlatBlockStateIndex.bumpTagEpoch();
+         }
+ 
+         public void bindComponents(DataComponentMap components) {

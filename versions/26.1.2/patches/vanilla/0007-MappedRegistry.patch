@@ -1,0 +1,47 @@
+diff --git a/src/main/java/net/minecraft/core/MappedRegistry.java b/src/main/java/net/minecraft/core/MappedRegistry.java
+index 090370b..4193e6d 100644
+--- a/src/main/java/net/minecraft/core/MappedRegistry.java
++++ b/src/main/java/net/minecraft/core/MappedRegistry.java
+@@ -59,7 +59,8 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
+             reference2intopenhashmap.defaultReturnValue(-1);
+         });
+         this.byLocation = new HashMap();
+-        this.byKey = new HashMap();
++        // PillowMC: ResourceKey is globally interned via ResourceKey.VALUES; IdentityHashMap avoids Identifier String hashing
++        this.byKey = new IdentityHashMap();
+         this.byValue = new IdentityHashMap();
+         this.registrationInfos = new IdentityHashMap();
+         this.frozenTags = new IdentityHashMap();
+@@ -157,13 +158,24 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
+         return (T) getValueFromNullable((Holder.Reference) this.byKey.get(key));
+     }
+ 
++    // PillowMC: volatile flat snapshot array populated on freeze() for branch-minimal safe-published byId(int) / get(int)
++    private volatile Holder.Reference<T> @Nullable [] frozenById;
++
+     @Override
+     public @Nullable T byId(int id) {
++        Holder.Reference<T>[] snap = this.frozenById;
++        if (snap != null) {
++            return id >= 0 && id < snap.length ? snap[id].value() : null;
++        }
+         return (T) (id >= 0 && id < this.byId.size() ? ((Holder.Reference) this.byId.get(id)).value() : null);
+     }
+ 
+     @Override
+     public Optional<Holder.Reference<T>> get(int id) {
++        Holder.Reference<T>[] snap = this.frozenById;
++        if (snap != null) {
++            return id >= 0 && id < snap.length ? Optional.ofNullable(snap[id]) : Optional.empty();
++        }
+         return id >= 0 && id < this.byId.size() ? Optional.ofNullable((Holder.Reference) this.byId.get(id)) : Optional.empty();
+     }
+ 
+@@ -331,6 +343,7 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
+                         throw new IllegalStateException("Unbound tags in registry " + s1 + ": " + String.valueOf(list1));
+                     } else {
+                         this.componentLookup = new DataComponentLookup<T>(this.byId);
++                        this.frozenById = this.byId.toArray(new Holder.Reference[0]);
+                         this.allTags = MappedRegistry.TagSet.<T>fromMap(this.frozenTags);
+                         this.refreshTagsInHolders();
+                         return this;

@@ -11,9 +11,9 @@ test('versions.json registry and active version descriptors are valid and consis
   const reg = loadRegistry();
   assert.equal(reg.schemaVersion, 1);
   assert.equal(reg.defaultVersion, '26.3');
-  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['26.2', '26.3', '26.4']);
+  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['26.1.2', '26.2', '26.3', '26.4']);
 
-  for (const ver of ['26.2', '26.3', '26.4']) {
+  for (const ver of ['26.1.2', '26.2', '26.3', '26.4']) {
     const cfg = getVersionConfig(ver);
     assert.equal(cfg.descriptor.minecraft, ver);
     assert.equal(cfg.descriptor.buildToolsRev, ver);
@@ -80,8 +80,8 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
     assert.equal(readFileSync(join(tmp, 'versions/1.21.4/patches/vanilla/manifest.txt'), 'utf8'), '');
 
     const updated = loadRegistry(tmp);
-    assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.4', '26.2', '26.3', '26.4', '26.5']);
-    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['26.2', '26.3', '26.4']);
+    assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.4', '26.1.2', '26.2', '26.3', '26.4', '26.5']);
+    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['26.1.2', '26.2', '26.3', '26.4']);
     assert.throws(() => scaffoldVersion({ version: '26.5', root: tmp }), /already exists/);
     assert.throws(() => scaffoldVersion({ version: 'bad-ver', root: tmp }), /Invalid Minecraft version/);
   } finally {
@@ -92,7 +92,7 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
 test('audit-report.mjs --all --check passes cleanly across all active versions', () => {
   const out = execFileSync(process.execPath, ['scripts/audit-report.mjs', '--all', '--check', '--json'], { encoding: 'utf8' });
   const parsed = JSON.parse(out);
-  assert.deepEqual(parsed.versions.map(v => v.version), ['26.2', '26.3', '26.4']);
+  assert.deepEqual(parsed.versions.map(v => v.version), ['26.1.2', '26.2', '26.3', '26.4']);
   for (const v of parsed.versions) {
     assert.equal(v.summary.unmappedFiles, 0);
     assert.equal(v.summary.byKind.common, 8);

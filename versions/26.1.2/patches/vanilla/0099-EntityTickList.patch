@@ -1,0 +1,144 @@
+diff --git a/src/main/java/net/minecraft/world/level/entity/EntityTickList.java b/src/main/java/net/minecraft/world/level/entity/EntityTickList.java
+index 0aae90e..cdfdf7f 100644
+--- a/src/main/java/net/minecraft/world/level/entity/EntityTickList.java
++++ b/src/main/java/net/minecraft/world/level/entity/EntityTickList.java
+@@ -1,71 +1,106 @@
+ package net.minecraft.world.level.entity;
+ 
+ import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
+-import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+-import it.unimi.dsi.fastutil.ints.Int2ObjectMap.Entry;
+-import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectIterator;
++import java.util.Arrays;
+ import java.util.function.Consumer;
+ import net.minecraft.world.entity.Entity;
+-import org.jspecify.annotations.Nullable;
+ 
+ public class EntityTickList {
+ 
+-    private Int2ObjectMap<Entity> active = new Int2ObjectLinkedOpenHashMap();
+-    private Int2ObjectMap<Entity> passive = new Int2ObjectLinkedOpenHashMap();
+-    private @Nullable Int2ObjectMap<Entity> iterated;
++    // PillowMC: O(K) deferred-mutation log replaces O(N) full-map cloning whenever entities spawn or die during forEach()
++    private static final Object REMOVED_SENTINEL = new Object();
++    private final Int2ObjectLinkedOpenHashMap<Entity> active = new Int2ObjectLinkedOpenHashMap<>();
++    private Int2ObjectOpenHashMap<Object> pendingOverlay = new Int2ObjectOpenHashMap<>(8);
++    private int[] opIds = new int[16];
++    private Entity[] opEntities = new Entity[16];
++    private int opCount;
++    private boolean iterating;
+ 
+     public EntityTickList() {}
+ 
+-    private void ensureActiveIsNotIterated() {
+-        if (this.iterated == this.active) {
+-            this.passive.clear();
+-            ObjectIterator objectiterator = Int2ObjectMaps.fastIterable(this.active).iterator();
+-
+-            while (objectiterator.hasNext()) {
+-                Int2ObjectMap.Entry<Entity> int2objectmap_entry = (Entry) objectiterator.next();
+-
+-                this.passive.put(int2objectmap_entry.getIntKey(), (Entity) int2objectmap_entry.getValue());
+-            }
+-
+-            Int2ObjectMap<Entity> int2objectmap = this.active;
+-
+-            this.active = this.passive;
+-            this.passive = int2objectmap;
++    private void recordOp(int id, Entity entityOrNull) {
++        int idx = this.opCount;
++        if (idx == this.opIds.length) {
++            int newCap = idx << 1;
++            this.opIds = Arrays.copyOf(this.opIds, newCap);
++            this.opEntities = Arrays.copyOf(this.opEntities, newCap);
+         }
+-
++        this.opIds[idx] = id;
++        this.opEntities[idx] = entityOrNull;
++        this.opCount = idx + 1;
+     }
+ 
+     public void add(Entity entity) {
+-        this.ensureActiveIsNotIterated();
+-        this.active.put(entity.getId(), entity);
++        int id = entity.getId();
++        if (!this.iterating) {
++            this.active.put(id, entity);
++        } else {
++            this.recordOp(id, entity);
++            this.pendingOverlay.put(id, entity);
++        }
+     }
+ 
+     public void remove(Entity entity) {
+-        this.ensureActiveIsNotIterated();
+-        this.active.remove(entity.getId());
++        int id = entity.getId();
++        if (!this.iterating) {
++            this.active.remove(id);
++        } else {
++            this.recordOp(id, null);
++            this.pendingOverlay.put(id, REMOVED_SENTINEL);
++        }
+     }
+ 
+     public boolean contains(Entity entity) {
+-        return this.active.containsKey(entity.getId());
++        int id = entity.getId();
++        if (this.iterating && this.opCount > 0) {
++            Object ov = this.pendingOverlay.get(id);
++            if (ov != null) {
++                return ov != REMOVED_SENTINEL;
++            }
++        }
++        return this.active.containsKey(id);
+     }
+ 
+     public void forEach(Consumer<Entity> output) {
+-        if (this.iterated != null) {
++        if (this.iterating) {
+             throw new UnsupportedOperationException("Only one concurrent iteration supported");
+         } else {
+-            this.iterated = this.active;
++            this.iterating = true;
+ 
+             try {
+-                ObjectIterator objectiterator = this.active.values().iterator();
++                ObjectIterator<Entity> objectiterator = this.active.values().iterator();
+ 
+                 while (objectiterator.hasNext()) {
+-                    Entity entity = (Entity) objectiterator.next();
++                    Entity entity = objectiterator.next();
+ 
+                     output.accept(entity);
+                 }
+             } finally {
+-                this.iterated = null;
++                this.iterating = false;
++                int count = this.opCount;
++                if (count > 0) {
++                    int[] ids = this.opIds;
++                    Entity[] ents = this.opEntities;
++                    for (int i = 0; i < count; ++i) {
++                        Entity e = ents[i];
++                        if (e != null) {
++                            this.active.put(ids[i], e);
++                            ents[i] = null;
++                        } else {
++                            this.active.remove(ids[i]);
++                        }
++                    }
++                    this.opCount = 0;
++                    if (this.opIds.length > 256) {
++                        this.opIds = new int[16];
++                        this.opEntities = new Entity[16];
++                        this.pendingOverlay = new Int2ObjectOpenHashMap<>(8);
++                    } else {
++                        this.pendingOverlay.clear();
++                    }
++                }
+             }
+ 
+         }

@@ -1,0 +1,55 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/BlockEntityType.java b/src/main/java/net/minecraft/world/level/block/entity/BlockEntityType.java
+index 646a35e60..4c5095849 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/BlockEntityType.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/BlockEntityType.java
+@@ -69,24 +69,38 @@ public class BlockEntityType<T extends BlockEntity> {
+     public static final BlockEntityType<TestBlockEntity> TEST_BLOCK = register("test_block", TestBlockEntity::new, Blocks.TEST_BLOCK);
+     public static final BlockEntityType<TestInstanceBlockEntity> TEST_INSTANCE_BLOCK = register("test_instance_block", TestInstanceBlockEntity::new, Blocks.TEST_INSTANCE_BLOCK);
+     public static final BlockEntityType<CopperGolemStatueBlockEntity> COPPER_GOLEM_STATUE = register("copper_golem_statue", CopperGolemStatueBlockEntity::new, Blocks.COPPER_GOLEM_STATUE, Blocks.EXPOSED_COPPER_GOLEM_STATUE, Blocks.WEATHERED_COPPER_GOLEM_STATUE, Blocks.OXIDIZED_COPPER_GOLEM_STATUE, Blocks.WAXED_COPPER_GOLEM_STATUE, Blocks.WAXED_EXPOSED_COPPER_GOLEM_STATUE, Blocks.WAXED_WEATHERED_COPPER_GOLEM_STATUE, Blocks.WAXED_OXIDIZED_COPPER_GOLEM_STATUE);
+-    private static final Set<BlockEntityType<?>> OP_ONLY_CUSTOM_DATA = Set.of(BlockEntityType.COMMAND_BLOCK, BlockEntityType.LECTERN, BlockEntityType.SIGN, BlockEntityType.HANGING_SIGN, BlockEntityType.MOB_SPAWNER, BlockEntityType.TRIAL_SPAWNER, BlockEntityType.CHEST); // CraftBukkit
++    private static final Set<BlockEntityType<?>> OP_ONLY_CUSTOM_DATA = Set.of(BlockEntityType.COMMAND_BLOCK, BlockEntityType.LECTERN, BlockEntityType.SIGN, BlockEntityType.HANGING_SIGN, BlockEntityType.MOB_SPAWNER, BlockEntityType.TRIAL_SPAWNER);
+     private final BlockEntityType.BlockEntitySupplier<? extends T> factory;
+     private final Set<Block> validBlocks;
++    // PillowMC: O(1) identity fast path for single-block BlockEntityTypes (Hopper, Furnace, Chest, Barrel, Spawner, etc.)
++    private final @Nullable Block singleValidBlock;
+     private final Holder.Reference<BlockEntityType<?>> builtInRegistryHolder;
+ 
++    private static boolean isImmutableSingleSet(Set<?> set) {
++        if (set.size() != 1) {
++            return false;
++        }
++        if (set instanceof com.google.common.collect.ImmutableSet) {
++            return true;
++        }
++        String name = set.getClass().getName();
++        return name.startsWith("java.util.ImmutableCollections$") || name.equals("java.util.Collections$SingletonSet");
++    }
++
+     private static <T extends BlockEntity> BlockEntityType<T> register(String name, BlockEntityType.BlockEntitySupplier<? extends T> factory, Block... validBlocks) {
+         if (validBlocks.length == 0) {
+             BlockEntityType.LOGGER.warn("Block entity type {} requires at least one valid block to be defined!", name);
+         }
+ 
+         Util.fetchChoiceType(References.BLOCK_ENTITY, name);
+-        return (BlockEntityType) Registry.register(BuiltInRegistries.BLOCK_ENTITY_TYPE, name, new BlockEntityType<>(factory, Set.of(validBlocks))); // CraftBukkit - decompile error
++        return Registry.register(BuiltInRegistries.BLOCK_ENTITY_TYPE, name, new BlockEntityType<>(factory, Set.of(validBlocks)));
+     }
+ 
+     private BlockEntityType(BlockEntityType.BlockEntitySupplier<? extends T> factory, Set<Block> validBlocks) {
+         this.builtInRegistryHolder = BuiltInRegistries.BLOCK_ENTITY_TYPE.createIntrusiveHolder(this);
+         this.factory = factory;
+         this.validBlocks = validBlocks;
++        this.singleValidBlock = isImmutableSingleSet(validBlocks) ? validBlocks.iterator().next() : null;
+     }
+ 
+     public T create(BlockPos worldPosition, BlockState blockState) {
+@@ -94,7 +108,8 @@ public class BlockEntityType<T extends BlockEntity> {
+     }
+ 
+     public boolean isValid(BlockState state) {
+-        return this.validBlocks.contains(state.getBlock());
++        Block single = this.singleValidBlock;
++        return single != null ? state.getBlock() == single : this.validBlocks.contains(state.getBlock());
+     }
+ 
+     /** @deprecated */

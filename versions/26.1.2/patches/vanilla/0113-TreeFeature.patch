@@ -1,0 +1,158 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
+index d9618d6..819eebf 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
+@@ -180,62 +180,95 @@ public class TreeFeature extends Feature<TreeConfiguration> {
+         }
+     }
+ 
+-    private static DiscreteVoxelShape updateLeaves(LevelAccessor level, BoundingBox bounds, Set<BlockPos> logs, Set<BlockPos> decorationSet, Set<BlockPos> rootPositions) {
+-        DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(bounds.getXSpan(), bounds.getYSpan(), bounds.getZSpan());
+-        int i = 7;
+-        List<Set<BlockPos>> list = Lists.newArrayList();
++    private static final Direction[] DIRECTIONS = Direction.values();
+ 
+-        for (int j = 0; j < 7; ++j) {
+-            list.add(Sets.newHashSet());
++    private static DiscreteVoxelShape updateLeaves(LevelAccessor level, BoundingBox bounds, Set<BlockPos> logs, Set<BlockPos> decorationSet, Set<BlockPos> rootPositions) {
++        int minX = bounds.minX();
++        int minY = bounds.minY();
++        int minZ = bounds.minZ();
++        int xSpan = bounds.getXSpan();
++        int ySpan = bounds.getYSpan();
++        int zSpan = bounds.getZSpan();
++        DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(xSpan, ySpan, zSpan);
++
++        for (BlockPos blockpos : decorationSet) {
++            if (bounds.isInside(blockpos)) {
++                discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
++            }
+         }
+-
+-        for (BlockPos blockpos : Lists.newArrayList(Sets.union(decorationSet, rootPositions))) {
++        for (BlockPos blockpos : rootPositions) {
+             if (bounds.isInside(blockpos)) {
+-                discretevoxelshape.fill(blockpos.getX() - bounds.minX(), blockpos.getY() - bounds.minY(), blockpos.getZ() - bounds.minZ());
++                discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
+             }
+         }
+ 
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+-        int k = 0;
+-
+-        ((Set) list.get(0)).addAll(logs);
++        // PillowMC: 100% vanilla HashSet bucket-order parity (exact overlapping-canopy distance semantics)
++        // while eliminating Direction.values() clones, Sets.union/ArrayList copies, eager empty buckets,
++        // and O(N*cap) per-pop KeyIterator allocations & bucket-0 rescans.
++        @SuppressWarnings("unchecked")
++        Set<BlockPos>[] buckets = new Set[7];
++        Set<BlockPos> bucket0 = Sets.newHashSet();
++        bucket0.addAll(logs);
++        buckets[0] = bucket0;
+ 
+-        while (true) {
+-            while (k >= 7 || !((Set) ((List) list).get(k)).isEmpty()) {
+-                if (k >= 7) {
+-                    return discretevoxelshape;
++        BlockPos.MutableBlockPos neighborPos = new BlockPos.MutableBlockPos();
++        int k = 0;
++        Iterator<BlockPos> activeIter = null;
++
++        while (k < 7) {
++            Set<BlockPos> curBucket = buckets[k];
++            if (curBucket == null || curBucket.isEmpty()) {
++                activeIter = null;
++                ++k;
++                continue;
++            }
++            if (activeIter == null || !activeIter.hasNext()) {
++                activeIter = curBucket.iterator();
++            }
++            BlockPos blockpos1 = activeIter.next();
++            activeIter.remove();
++
++            int bx = blockpos1.getX();
++            int by = blockpos1.getY();
++            int bz = blockpos1.getZ();
++            int lx = bx - minX;
++            int ly = by - minY;
++            int lz = bz - minZ;
++            if (lx >= 0 && lx < xSpan && ly >= 0 && ly < ySpan && lz >= 0 && lz < zSpan) {
++                if (k != 0) {
++                    BlockState blockstate = level.getBlockState(blockpos1);
++                    setBlockKnownShape(level, blockpos1, blockstate.setValue(BlockStateProperties.DISTANCE, k));
+                 }
+ 
+-                Iterator<BlockPos> iterator = ((Set) list.get(k)).iterator();
+-                BlockPos blockpos1 = (BlockPos) iterator.next();
+-
+-                iterator.remove();
+-                if (bounds.isInside(blockpos1)) {
+-                    if (k != 0) {
+-                        BlockState blockstate = level.getBlockState(blockpos1);
+-
+-                        setBlockKnownShape(level, blockpos1, (BlockState) blockstate.setValue(BlockStateProperties.DISTANCE, k));
+-                    }
+-
+-                    discretevoxelshape.fill(blockpos1.getX() - bounds.minX(), blockpos1.getY() - bounds.minY(), blockpos1.getZ() - bounds.minZ());
+-
+-                    for (Direction direction : Direction.values()) {
+-                        blockpos_mutableblockpos.setWithOffset(blockpos1, direction);
+-                        if (bounds.isInside(blockpos_mutableblockpos)) {
+-                            int l = blockpos_mutableblockpos.getX() - bounds.minX();
+-                            int i1 = blockpos_mutableblockpos.getY() - bounds.minY();
+-                            int j1 = blockpos_mutableblockpos.getZ() - bounds.minZ();
+-
+-                            if (!discretevoxelshape.isFull(l, i1, j1)) {
+-                                BlockState blockstate1 = level.getBlockState(blockpos_mutableblockpos);
+-                                OptionalInt optionalint = LeavesBlock.getOptionalDistanceAt(blockstate1);
+-
+-                                if (!optionalint.isEmpty()) {
+-                                    int k1 = Math.min(optionalint.getAsInt(), k + 1);
+-
+-                                    if (k1 < 7) {
+-                                        ((Set) list.get(k1)).add(blockpos_mutableblockpos.immutable());
+-                                        k = Math.min(k, k1);
++                discretevoxelshape.fill(lx, ly, lz);
++
++                for (int d = 0; d < 6; ++d) {
++                    Direction direction = DIRECTIONS[d];
++                    int nlx = lx + direction.getStepX();
++                    int nly = ly + direction.getStepY();
++                    int nlz = lz + direction.getStepZ();
++                    if (nlx >= 0 && nlx < xSpan && nly >= 0 && nly < ySpan && nlz >= 0 && nlz < zSpan) {
++                        if (!discretevoxelshape.isFull(nlx, nly, nlz)) {
++                            neighborPos.set(minX + nlx, minY + nly, minZ + nlz);
++                            BlockState blockstate1 = level.getBlockState(neighborPos);
++                            OptionalInt optionalint = LeavesBlock.getOptionalDistanceAt(blockstate1);
++
++                            if (!optionalint.isEmpty()) {
++                                int k1 = Math.min(optionalint.getAsInt(), k + 1);
++
++                                if (k1 < 7) {
++                                    Set<BlockPos> target = buckets[k1];
++                                    if (target == null) {
++                                        target = Sets.newHashSet();
++                                        buckets[k1] = target;
++                                    }
++                                    boolean added = target.add(neighborPos.immutable());
++                                    if (k1 < k) {
++                                        k = k1;
++                                        activeIter = null;
++                                    } else if (k1 == k && added) {
++                                        // Same-bucket insertion invalidates activeIter and matches vanilla's fresh iterator
++                                        activeIter = null;
+                                     }
+                                 }
+                             }
+@@ -243,9 +276,8 @@ public class TreeFeature extends Feature<TreeConfiguration> {
+                     }
+                 }
+             }
+-
+-            ++k;
+         }
++        return discretevoxelshape;
+     }
+ 
+     public static List<BlockPos> getLowestTrunkOrRootOfTree(TreeDecorator.Context context) {

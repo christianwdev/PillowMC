@@ -1,0 +1,142 @@
+diff --git a/src/main/java/net/minecraft/world/entity/projectile/ProjectileUtil.java b/src/main/java/net/minecraft/world/entity/projectile/ProjectileUtil.java
+index 359c753..b098679 100644
+--- a/src/main/java/net/minecraft/world/entity/projectile/ProjectileUtil.java
++++ b/src/main/java/net/minecraft/world/entity/projectile/ProjectileUtil.java
+@@ -103,31 +103,65 @@ public final class ProjectileUtil {
+         Level level = except.level();
+         double d1 = maxValue;
+         Entity entity1 = null;
+-        Vec3 vec32 = null;
++        double hitX = 0.0D, hitY = 0.0D, hitZ = 0.0D;
++        Vec3 hitVec = null;
++        double fx = from.x, fy = from.y, fz = from.z;
++        double dx = to.x - fx, dy = to.y - fy, dz = to.z - fz;
+ 
+         for (Entity entity2 : level.getEntities(except, box, matching)) {
+-            AABB aabb1 = entity2.getBoundingBox().inflate((double) entity2.getPickRadius());
+-            Optional<Vec3> optional = aabb1.clip(from, to);
++            AABB bb = entity2.getBoundingBox();
++            double r = (double) entity2.getPickRadius();
++            double minX, minY, minZ, maxX, maxY, maxZ;
++            if (r >= 0.0D) {
++                minX = bb.minX - r; minY = bb.minY - r; minZ = bb.minZ - r;
++                maxX = bb.maxX + r; maxY = bb.maxY + r; maxZ = bb.maxZ + r;
++            } else {
++                AABB inf = bb.inflate(r);
++                minX = inf.minX; minY = inf.minY; minZ = inf.minZ;
++                maxX = inf.maxX; maxY = inf.maxY; maxZ = inf.maxZ;
++            }
++            double t = AABB.clipT(minX, minY, minZ, maxX, maxY, maxZ, fx, fy, fz, dx, dy, dz);
+ 
+-            if (aabb1.contains(from)) {
++            if (fx >= minX && fx < maxX && fy >= minY && fy < maxY && fz >= minZ && fz < maxZ) {
+                 if (d1 >= 0.0D) {
+                     entity1 = entity2;
+-                    vec32 = (Vec3) optional.orElse(from);
++                    if (t >= 0.0D) {
++                        hitX = fx + t * dx;
++                        hitY = fy + t * dy;
++                        hitZ = fz + t * dz;
++                        hitVec = null;
++                    } else {
++                        hitVec = from;
++                    }
+                     d1 = 0.0D;
+                 }
+-            } else if (optional.isPresent()) {
+-                Vec3 vec33 = (Vec3) optional.get();
+-                double d2 = from.distanceToSqr(vec33);
++            } else if (t >= 0.0D) {
++                double rx = t * dx;
++                double ry = t * dy;
++                double rz = t * dz;
++                double cx = fx + rx;
++                double cy = fy + ry;
++                double cz = fz + rz;
++                double ddx = cx - fx;
++                double ddy = cy - fy;
++                double ddz = cz - fz;
++                double d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+ 
+                 if (d2 < d1 || d1 == 0.0D) {
+                     if (entity2.getRootVehicle() == except.getRootVehicle()) {
+                         if (d1 == 0.0D) {
+                             entity1 = entity2;
+-                            vec32 = vec33;
++                            hitX = cx;
++                            hitY = cy;
++                            hitZ = cz;
++                            hitVec = null;
+                         }
+                     } else {
+                         entity1 = entity2;
+-                        vec32 = vec33;
++                        hitX = cx;
++                        hitY = cy;
++                        hitZ = cz;
++                        hitVec = null;
+                         d1 = d2;
+                     }
+                 }
+@@ -137,7 +171,7 @@ public final class ProjectileUtil {
+         if (entity1 == null) {
+             return null;
+         } else {
+-            return new EntityHitResult(entity1, vec32);
++            return new EntityHitResult(entity1, hitVec != null ? hitVec : new Vec3(hitX, hitY, hitZ));
+         }
+     }
+ 
+@@ -151,20 +185,37 @@ public final class ProjectileUtil {
+ 
+     public static @Nullable EntityHitResult getEntityHitResult(Level level, Entity source, Vec3 from, Vec3 to, AABB targetSearchArea, Predicate<Entity> matching, float entityMargin) {
+         double d0 = Double.MAX_VALUE;
+-        Optional<Vec3> optional = Optional.empty();
+         Entity entity1 = null;
++        double hitX = 0.0D, hitY = 0.0D, hitZ = 0.0D;
++        double fx = from.x, fy = from.y, fz = from.z;
++        double dx = to.x - fx, dy = to.y - fy, dz = to.z - fz;
++        double m = (double) entityMargin;
+ 
+         for (Entity entity2 : level.getEntities(source, targetSearchArea, matching)) {
+-            AABB aabb1 = entity2.getBoundingBox().inflate((double) entityMargin);
+-            Optional<Vec3> optional1 = aabb1.clip(from, to);
++            AABB bb = entity2.getBoundingBox();
++            double t;
++            if (m >= 0.0D) {
++                t = AABB.clipT(bb.minX - m, bb.minY - m, bb.minZ - m, bb.maxX + m, bb.maxY + m, bb.maxZ + m, fx, fy, fz, dx, dy, dz);
++            } else {
++                AABB inf = bb.inflate(m);
++                t = AABB.clipT(inf.minX, inf.minY, inf.minZ, inf.maxX, inf.maxY, inf.maxZ, fx, fy, fz, dx, dy, dz);
++            }
+ 
+-            if (optional1.isPresent()) {
+-                double d1 = from.distanceToSqr((Vec3) optional1.get());
++            if (t >= 0.0D) {
++                double cx = fx + t * dx;
++                double cy = fy + t * dy;
++                double cz = fz + t * dz;
++                double ddx = cx - fx;
++                double ddy = cy - fy;
++                double ddz = cz - fz;
++                double d1 = ddx * ddx + ddy * ddy + ddz * ddz;
+ 
+                 if (d1 < d0) {
+                     entity1 = entity2;
+                     d0 = d1;
+-                    optional = optional1;
++                    hitX = cx;
++                    hitY = cy;
++                    hitZ = cz;
+                 }
+             }
+         }
+@@ -172,7 +223,7 @@ public final class ProjectileUtil {
+         if (entity1 == null) {
+             return null;
+         } else {
+-            return new EntityHitResult(entity1, (Vec3) optional.get());
++            return new EntityHitResult(entity1, new Vec3(hitX, hitY, hitZ));
+         }
+     }
+ 

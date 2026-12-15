@@ -182,9 +182,9 @@ public final class HopperBatch {
         }
     }
 
-    private static final java.lang.invoke.@Nullable MethodHandle LEVEL_IS_DEBUG = resolveIsDebug();
+    private static final java.lang.invoke.MethodHandle LEVEL_IS_DEBUG = resolveIsDebug();
 
-    private static java.lang.invoke.@Nullable MethodHandle resolveIsDebug() {
+    private static java.lang.invoke.MethodHandle resolveIsDebug() {
         try {
             return java.lang.invoke.MethodHandles.lookup().findVirtual(
                     Level.class, "isDebug", java.lang.invoke.MethodType.methodType(boolean.class));

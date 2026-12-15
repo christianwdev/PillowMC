@@ -1,0 +1,92 @@
+diff --git a/src/main/java/net/minecraft/server/level/DistanceManager.java b/src/main/java/net/minecraft/server/level/DistanceManager.java
+index 9cde9f572..e5a8044f5 100644
+--- a/src/main/java/net/minecraft/server/level/DistanceManager.java
++++ b/src/main/java/net/minecraft/server/level/DistanceManager.java
+@@ -83,10 +83,18 @@ public abstract class DistanceManager {
+                 chunkholder.callEventIfUnloading(scheduler);
+             }
+             // CraftBukkit end
++            // PillowMC: invalidate L1/L2 fast FULL chunk cache before demoting holders or invoking updateFutures callbacks
++            ServerChunkCache cs = scheduler.level != null ? scheduler.level.getChunkSource() : null;
++            if (cs != null) {
++                cs.invalidateFastFullCache();
++            }
+             for (ChunkHolder chunkholder : this.chunksToUpdateFutures) {
+                 chunkholder.updateHighestAllowedStatus(scheduler);
+             }
+ 
++            if (cs != null) {
++                cs.invalidateFastFullCache();
++            }
+             for (ChunkHolder chunkholder1 : this.chunksToUpdateFutures) {
+                 chunkholder1.updateFutures(scheduler, this.mainThreadExecutor);
+             }
+@@ -159,6 +167,14 @@ public abstract class DistanceManager {
+         return Math.max(0, ChunkLevel.byStatus(FullChunkStatus.ENTITY_TICKING) - this.simulationDistance);
+     }
+ 
++    public long getSimulationModEpoch() {
++        return 0L;
++    }
++
++    protected final long getStandardSimulationModEpoch() {
++        return this.simulationChunkTracker.getModEpoch();
++    }
++
+     public boolean inEntityTickingRange(long key) {
+         return ChunkLevel.isEntityTicking(this.simulationChunkTracker.getLevel(key));
+     }
+@@ -277,20 +293,21 @@ public abstract class DistanceManager {
+ 
+         private int viewDistance;
+         private final Long2IntMap queueLevels;
+-        private final LongSet toUpdate;
++        // Record the first distance before this graph update on the server thread.
++        // The dispatcher's queueLevels may still describe an earlier player position.
++        private final Long2IntMap previousLevels = new Long2IntOpenHashMap();
+ 
+         protected PlayerTicketTracker(int maxDistance) {
+             Objects.requireNonNull(DistanceManager.this);
+             super(maxDistance);
+-            this.queueLevels = Long2IntMaps.synchronize(new Long2IntOpenHashMap());
+-            this.toUpdate = new LongOpenHashSet();
++            this.queueLevels = new Long2IntOpenHashMap();
+             this.viewDistance = 0;
+             this.queueLevels.defaultReturnValue(maxDistance + 2);
+         }
+ 
+         @Override
+         protected void onLevelChange(long node, int oldLevel, int level) {
+-            this.toUpdate.add(node);
++            this.previousLevels.putIfAbsent(node, oldLevel);
+         }
+ 
+         public void updateViewDistance(int viewDistance) {
+@@ -340,12 +357,13 @@ public abstract class DistanceManager {
+         @Override
+         public void runAllUpdates() {
+             super.runAllUpdates();
+-            if (!this.toUpdate.isEmpty()) {
+-                LongIterator longiterator = this.toUpdate.iterator();
++            if (!this.previousLevels.isEmpty()) {
++                var changes = Long2IntMaps.fastIterator(this.previousLevels);
+ 
+-                while (longiterator.hasNext()) {
+-                    long i = longiterator.nextLong();
+-                    int j = this.queueLevels.get(i);
++                while (changes.hasNext()) {
++                    var change = changes.next();
++                    long i = change.getLongKey();
++                    int j = change.getIntValue();
+                     int k = this.getLevel(i);
+ 
+                     if (j != k) {
+@@ -363,7 +381,7 @@ public abstract class DistanceManager {
+                     }
+                 }
+ 
+-                this.toUpdate.clear();
++                this.previousLevels.clear();
+             }
+ 
+         }

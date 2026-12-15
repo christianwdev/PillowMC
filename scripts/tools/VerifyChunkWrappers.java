@@ -53,19 +53,42 @@ public final class VerifyChunkWrappers extends JavaPlugin {
             if (writable) view.setBlockState(pos, before, 0);
 
             var original = getBiomeCompat(chunk, useQuartBiome, bx, by, bz);
-            var visible = new HashSet<Holder<Biome>>();
-            view.collectBiomesInPalette(visible);
-            if (visible.contains(forest) || visible.isEmpty()) throw new AssertionError("Unexpected starting palette");
-            view.setBiome(bx, by, bz, forest);
-            var edited = new HashSet<Holder<Biome>>();
-            view.collectBiomesInPalette(edited);
-            visible.add(forest);
-            if (!visible.equals(edited) || getBiomeCompat(view, useQuartBiome, bx, by, bz) != original
-                    || getBiomeCompat(chunk, useQuartBiome, bx, by, bz) != original) throw new AssertionError("Biome delegation");
-            var untouched = new HashSet<Holder<Biome>>();
-            twin.collectBiomesInPalette(untouched);
-            visible.remove(forest);
-            if (!visible.equals(untouched)) throw new AssertionError("Shared placeholder palette");
+            var collectBiomes = findCollectBiomesInPalette();
+            if (collectBiomes != null) {
+                var visible = new HashSet<Holder<Biome>>();
+                invokeCollectBiomes(collectBiomes, view, visible);
+                if (visible.contains(forest) || visible.isEmpty()) throw new AssertionError("Unexpected starting palette");
+                view.setBiome(bx, by, bz, forest);
+                var edited = new HashSet<Holder<Biome>>();
+                invokeCollectBiomes(collectBiomes, view, edited);
+                visible.add(forest);
+                if (!visible.equals(edited) || getBiomeCompat(view, useQuartBiome, bx, by, bz) != original
+                        || getBiomeCompat(chunk, useQuartBiome, bx, by, bz) != original) throw new AssertionError("Biome delegation");
+                var untouched = new HashSet<Holder<Biome>>();
+                invokeCollectBiomes(collectBiomes, twin, untouched);
+                visible.remove(forest);
+                if (!visible.equals(untouched)) throw new AssertionError("Shared placeholder palette");
+            } else {
+                view.setBiome(bx, by, bz, forest);
+                if (getBiomeCompat(view, useQuartBiome, bx, by, bz) != original
+                        || getBiomeCompat(chunk, useQuartBiome, bx, by, bz) != original) throw new AssertionError("Biome delegation");
+            }
+        }
+    }
+
+    private static void invokeCollectBiomes(java.lang.reflect.Method method, ImposterProtoChunk view, HashSet<Holder<Biome>> out) {
+        try {
+            method.invoke(view, out);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static java.lang.reflect.Method findCollectBiomesInPalette() {
+        try {
+            return ImposterProtoChunk.class.getMethod("collectBiomesInPalette", java.util.Set.class);
+        } catch (NoSuchMethodException e) {
+            return null;
         }
     }
 

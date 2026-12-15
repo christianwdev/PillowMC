@@ -27,6 +27,8 @@ public final class VerifyPendingWrites {
     }
 
     public static void main(String[] args) throws Exception {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
         Path path = Files.createTempDirectory("pillow-io-");
         try {
             verify(path);

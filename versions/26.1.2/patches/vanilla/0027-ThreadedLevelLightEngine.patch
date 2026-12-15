@@ -1,0 +1,421 @@
+diff --git a/src/main/java/net/minecraft/server/level/ThreadedLevelLightEngine.java b/src/main/java/net/minecraft/server/level/ThreadedLevelLightEngine.java
+index 20d6304..9fd2a45 100644
+--- a/src/main/java/net/minecraft/server/level/ThreadedLevelLightEngine.java
++++ b/src/main/java/net/minecraft/server/level/ThreadedLevelLightEngine.java
+@@ -1,13 +1,14 @@
+ package net.minecraft.server.level;
+ 
+-import com.mojang.datafixers.util.Pair;
+ import com.mojang.logging.LogUtils;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+-import it.unimi.dsi.fastutil.objects.ObjectList;
+-import it.unimi.dsi.fastutil.objects.ObjectListIterator;
++import java.util.List;
+ import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.RejectedExecutionException;
+ import java.util.concurrent.atomic.AtomicBoolean;
+-import java.util.function.IntSupplier;
++import java.util.concurrent.atomic.AtomicReference;
++import java.util.function.Supplier;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.SectionPos;
+@@ -19,6 +20,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.chunk.DataLayer;
+ import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.chunk.LightChunkGetter;
++import net.minecraft.world.level.chunk.storage.SerializableChunkData;
+ import net.minecraft.world.level.lighting.LevelLightEngine;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+@@ -28,11 +30,13 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+     public static final int DEFAULT_BATCH_SIZE = 1000;
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final ConsecutiveExecutor consecutiveExecutor;
+-    private final ObjectList<Pair<ThreadedLevelLightEngine.TaskType, Runnable>> lightTasks = new ObjectArrayList();
++    private final ConcurrentLinkedQueue<QueuedLightTask> pendingQueue = new ConcurrentLinkedQueue<>();
++    private final ObjectArrayList<QueuedLightTask> batchScratch = new ObjectArrayList<>(256);
+     private final ChunkMap chunkMap;
+     private final ChunkTaskDispatcher taskDispatcher;
+-    private final int taskPerBatch = 1000;
+-    private final AtomicBoolean scheduled = new AtomicBoolean();
++    private final int taskPerBatch = 256;
++    private final AtomicReference<ScheduledUpdate> scheduled = new AtomicReference<>();
++    private final AtomicBoolean hasPendingEngineWork = new AtomicBoolean();
+ 
+     public ThreadedLevelLightEngine(LightChunkGetter lightChunkGetter, ChunkMap chunkMap, boolean hasSkyLight, ConsecutiveExecutor consecutiveExecutor, ChunkTaskDispatcher taskDispatcher) {
+         super(lightChunkGetter, true, hasSkyLight);
+@@ -48,21 +52,28 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+         throw (UnsupportedOperationException) Util.pauseInIde(new UnsupportedOperationException("Ran automatically on a different thread!"));
+     }
+ 
++    @Override
++    public boolean hasLightWork() {
++        if (this.scheduled.get() != null) return true;
++        if (!this.pendingQueue.isEmpty() || this.hasPendingEngineWork.get()) {
++            this.tryScheduleUpdate();
++            return true;
++        }
++        // The worker publishes remaining engine work before releasing scheduled.
++        return this.scheduled.get() != null || this.hasPendingEngineWork.get() || !this.pendingQueue.isEmpty();
++    }
++
+     @Override
+     public void checkBlock(BlockPos pos) {
+         BlockPos blockpos1 = pos.immutable();
+ 
+-        this.addTask(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()), ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.checkBlock(blockpos1);
+-        }, () -> {
+-            return "checkBlock " + String.valueOf(blockpos1);
+-        }));
++        });
+     }
+ 
+     protected void updateChunkStatus(ChunkPos pos) {
+-        this.addTask(pos.x(), pos.z(), () -> {
+-            return 0;
+-        }, ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.retainData(pos, false);
+             super.setLightEnabled(pos, false);
+ 
+@@ -74,85 +85,90 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+             for (int j = this.levelHeightAccessor.getMinSectionY(); j <= this.levelHeightAccessor.getMaxSectionY(); ++j) {
+                 super.updateSectionStatus(SectionPos.of(pos, j), true);
+             }
+-
+-        }, () -> {
+-            return "updateChunkStatus " + String.valueOf(pos) + " true";
+-        }));
++        });
++        this.tryScheduleUpdate();
+     }
+ 
+     @Override
+     public void updateSectionStatus(SectionPos pos, boolean sectionEmpty) {
+-        this.addTask(pos.x(), pos.z(), () -> {
+-            return 0;
+-        }, ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.updateSectionStatus(pos, sectionEmpty);
+-        }, () -> {
+-            String s = String.valueOf(pos);
+-
+-            return "updateSectionStatus " + s + " " + sectionEmpty;
+-        }));
++        });
+     }
+ 
+     @Override
+     public void propagateLightSources(ChunkPos pos) {
+-        this.addTask(pos.x(), pos.z(), ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.propagateLightSources(pos);
+-        }, () -> {
+-            return "propagateLight " + String.valueOf(pos);
+-        }));
++        });
+     }
+ 
+     @Override
+     public void setLightEnabled(ChunkPos pos, boolean enable) {
+-        this.addTask(pos.x(), pos.z(), ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.setLightEnabled(pos, enable);
+-        }, () -> {
+-            String s = String.valueOf(pos);
+-
+-            return "enableLight " + s + " " + enable;
+-        }));
++        });
+     }
+ 
+     @Override
+     public void queueSectionData(LightLayer layer, SectionPos pos, @Nullable DataLayer data) {
+-        this.addTask(pos.x(), pos.z(), () -> {
+-            return 0;
+-        }, ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.queueSectionData(layer, pos, data);
+-        }, () -> {
+-            return "queueData " + String.valueOf(pos);
+-        }));
++        });
+     }
+ 
+-    private void addTask(int chunkX, int chunkZ, ThreadedLevelLightEngine.TaskType type, Runnable runnable) {
+-        this.addTask(chunkX, chunkZ, this.chunkMap.getChunkQueueLevel(ChunkPos.pack(chunkX, chunkZ)), type, runnable);
++    /**
++     * Fork optimization: enqueue retainData + all block/sky light sections for a loaded chunk in ONE task
++     * instead of up to 49 separate task submissions per chunk.
++     */
++    public void queueChunkLightData(ChunkPos pos, List<SerializableChunkData.SectionData> sections, boolean hasSkyLight) {
++        this.addTask(() -> {
++            boolean retained = false;
++            for (int i = 0, len = sections.size(); i < len; ++i) {
++                SerializableChunkData.SectionData sd = sections.get(i);
++                DataLayer blockLight = sd.blockLight();
++                DataLayer skyLight = hasSkyLight ? sd.skyLight() : null;
++                if (blockLight != null || skyLight != null) {
++                    if (!retained) {
++                        super.retainData(pos, true);
++                        retained = true;
++                    }
++                    SectionPos sp = SectionPos.of(pos, sd.y());
++                    if (blockLight != null) {
++                        super.queueSectionData(LightLayer.BLOCK, sp, blockLight);
++                    }
++                    if (skyLight != null) {
++                        super.queueSectionData(LightLayer.SKY, sp, skyLight);
++                    }
++                }
++            }
++        });
+     }
+ 
+-    private void addTask(int chunkX, int chunkZ, IntSupplier level, ThreadedLevelLightEngine.TaskType type, Runnable runnable) {
+-        this.taskDispatcher.submit(() -> {
+-            this.lightTasks.add(Pair.of(type, runnable));
+-            if (this.lightTasks.size() >= 1000) {
+-                this.runUpdate();
+-            }
++    private void addTask(Runnable task) {
++        this.pendingQueue.offer(new QueuedLightTask(task, null));
++    }
+ 
+-        }, ChunkPos.pack(chunkX, chunkZ), level);
++    // Keep both phases in one queue entry, even across a batch boundary.
++    private <T> CompletableFuture<T> submitUpdate(Runnable before, Supplier<T> after) {
++        CompletableFuture<Void> published = new CompletableFuture<>();
++        CompletableFuture<T> result = published.thenApply(ignored -> after.get());
++        this.pendingQueue.offer(new QueuedLightTask(before, published));
++        this.tryScheduleUpdate();
++        return result;
+     }
+ 
+     @Override
+     public void retainData(ChunkPos pos, boolean retain) {
+-        this.addTask(pos.x(), pos.z(), () -> {
+-            return 0;
+-        }, ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        this.addTask(() -> {
+             super.retainData(pos, retain);
+-        }, () -> {
+-            return "retainData " + String.valueOf(pos);
+-        }));
++        });
+     }
+ 
+     public CompletableFuture<ChunkAccess> initializeLight(ChunkAccess chunk, boolean lighted) {
+         ChunkPos chunkpos = chunk.getPos();
+ 
+-        this.addTask(chunkpos.x(), chunkpos.z(), ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        return this.submitUpdate(() -> {
+             LevelChunkSection[] alevelchunksection = chunk.getSections();
+ 
+             for (int i = 0; i < chunk.getSectionsCount(); ++i) {
+@@ -164,16 +180,10 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+                     super.updateSectionStatus(SectionPos.of(chunkpos, j), false);
+                 }
+             }
+-
+         }, () -> {
+-            return "initializeLight: " + String.valueOf(chunkpos);
+-        }));
+-        return CompletableFuture.supplyAsync(() -> {
+             super.setLightEnabled(chunkpos, lighted);
+             super.retainData(chunkpos, false);
+             return chunk;
+-        }, (runnable) -> {
+-            this.addTask(chunkpos.x(), chunkpos.z(), ThreadedLevelLightEngine.TaskType.POST_UPDATE, runnable);
+         });
+     }
+ 
+@@ -181,7 +191,7 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+         ChunkPos chunkpos = centerChunk.getPos();
+ 
+         centerChunk.setLightCorrect(false);
+-        this.addTask(chunkpos.x(), chunkpos.z(), ThreadedLevelLightEngine.TaskType.PRE_UPDATE, Util.name(() -> {
++        return this.submitUpdate(() -> {
+             if (!lighted) {
+                 super.propagateLightSources(chunkpos);
+             }
+@@ -189,70 +199,132 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+             if (SharedConstants.DEBUG_VERBOSE_SERVER_EVENTS) {
+                 ThreadedLevelLightEngine.LOGGER.debug("LIT {}", chunkpos);
+             }
+-
+         }, () -> {
+-            String s = String.valueOf(chunkpos);
+-
+-            return "lightChunk " + s + " " + lighted;
+-        }));
+-        return CompletableFuture.supplyAsync(() -> {
+             centerChunk.setLightCorrect(true);
+             return centerChunk;
+-        }, (runnable) -> {
+-            this.addTask(chunkpos.x(), chunkpos.z(), ThreadedLevelLightEngine.TaskType.POST_UPDATE, runnable);
+         });
+     }
+ 
+-    public void tryScheduleUpdate() {
+-        if ((!this.lightTasks.isEmpty() || super.hasLightWork()) && this.scheduled.compareAndSet(false, true)) {
+-            this.consecutiveExecutor.schedule(() -> {
+-                this.runUpdate();
+-                this.scheduled.set(false);
+-            });
+-        }
++    // PillowMC: install DataLayers already computed in parallel on Worker-Main threads (zero propagation on light thread!)
++    public CompletableFuture<ChunkAccess> installPrecomputedLight(ChunkAccess centerChunk, DataLayer @Nullable [] skyLayers, DataLayer @Nullable [] blockLayers, int minLightSec) {
++        ChunkPos chunkpos = centerChunk.getPos();
+ 
++        centerChunk.setLightCorrect(false);
++        return this.submitUpdate(() -> {
++            super.installPrecomputedChunkLight(chunkpos, skyLayers, blockLayers, minLightSec);
++        }, () -> {
++            centerChunk.setLightCorrect(true);
++            return centerChunk;
++        });
+     }
+ 
+-    private void runUpdate() {
+-        int i = Math.min(this.lightTasks.size(), 1000);
+-        ObjectListIterator<Pair<ThreadedLevelLightEngine.TaskType, Runnable>> objectlistiterator = this.lightTasks.iterator();
+-
+-        int j;
++    // PillowMC: merge parallel self-source light layers into storage via SWAR nibble-max (100% Vanilla parity on borders & interior)
++    public CompletableFuture<ChunkAccess> installPrecomputedSelfSources(ChunkAccess centerChunk, net.minecraft.world.level.lighting.ParallelChunkLighter.SelfSourceResult result) {
++        ChunkPos chunkpos = centerChunk.getPos();
+ 
+-        for (j = 0; objectlistiterator.hasNext() && j < i; ++j) {
+-            Pair<ThreadedLevelLightEngine.TaskType, Runnable> pair = (Pair) objectlistiterator.next();
++        centerChunk.setLightCorrect(false);
++        return this.submitUpdate(() -> {
++            super.installPrecomputedSelfSourceLight(chunkpos, result);
++            if (SharedConstants.DEBUG_VERBOSE_SERVER_EVENTS) {
++                ThreadedLevelLightEngine.LOGGER.debug("LIT {}", chunkpos);
++            }
++        }, () -> {
++            centerChunk.setLightCorrect(true);
++            return centerChunk;
++        });
++    }
+ 
+-            if (pair.getFirst() == ThreadedLevelLightEngine.TaskType.PRE_UPDATE) {
+-                ((Runnable) pair.getSecond()).run();
++    public void tryScheduleUpdate() {
++        if (this.scheduled.get() != null || (this.pendingQueue.isEmpty() && !this.hasPendingEngineWork.get())) return;
++        ScheduledUpdate update = new ScheduledUpdate();
++        if (this.scheduled.compareAndSet(null, update)) {
++            try {
++                if (!this.consecutiveExecutor.trySchedule(update)) {
++                    // No later retry can run. Release ownership first so a racing
++                    // submission either joins this drain or starts its own.
++                    this.scheduled.compareAndSet(update, null);
++                    var closed = new RejectedExecutionException("Light executor is closed");
++                    QueuedLightTask task;
++                    while ((task = this.pendingQueue.poll()) != null) {
++                        if (task.published != null) task.published.completeExceptionally(closed);
++                    }
++                }
++            } catch (RejectedExecutionException rejected) {
++                this.scheduled.compareAndSet(update, null);
++                throw rejected;
+             }
+         }
++    }
+ 
+-        objectlistiterator.back(j);
+-        super.runLightUpdates();
+-
+-        for (int k = 0; objectlistiterator.hasNext() && k < i; ++k) {
+-            Pair<ThreadedLevelLightEngine.TaskType, Runnable> pair1 = (Pair) objectlistiterator.next();
+-
+-            if (pair1.getFirst() == ThreadedLevelLightEngine.TaskType.POST_UPDATE) {
+-                ((Runnable) pair1.getSecond()).run();
++    private final class ScheduledUpdate implements Runnable {
++        @Override
++        public void run() {
++            // The consecutive queue can retain a rejected submission. Never let
++            // that stale callback release ownership of a later retry.
++            if (scheduled.get() != this) return;
++            boolean success;
++            try {
++                success = runUpdate();
++                hasPendingEngineWork.set(ThreadedLevelLightEngine.super.hasLightWork());
++            } finally {
++                scheduled.set(null);
+             }
++            // Let the next tick retry a failed engine instead of spinning.
++            if (!pendingQueue.isEmpty() || (success && hasPendingEngineWork.get())) tryScheduleUpdate();
++        }
++    }
+ 
+-            objectlistiterator.remove();
++    private boolean runUpdate() {
++        final ObjectArrayList<QueuedLightTask> batch = this.batchScratch;
++        QueuedLightTask task;
++        while (batch.size() < this.taskPerBatch && (task = this.pendingQueue.poll()) != null) {
++            batch.add(task);
+         }
++        Throwable[] preparationFailures = null;
++        Throwable sharedFailure = null;
++        try {
++            for (int i = 0; i < batch.size(); ++i) {
++                QueuedLightTask item = batch.get(i);
++                try {
++                    item.before.run();
++                } catch (Throwable ex) {
++                    if (item.published != null) {
++                        if (preparationFailures == null) preparationFailures = new Throwable[batch.size()];
++                        preparationFailures[i] = ex;
++                    } else {
++                        // Unattributed changes to shared storage can affect every publication.
++                        LOGGER.error("Shared light preparation failed", ex);
++                        if (sharedFailure == null) sharedFailure = ex;
++                        else if (sharedFailure != ex) sharedFailure.addSuppressed(ex);
++                    }
++                }
++            }
++            try {
++                if (!batch.isEmpty() || super.hasLightWork()) super.runLightUpdates();
++            } catch (Throwable ex) {
++                LOGGER.error("Light propagation failed", ex);
++                if (sharedFailure == null) sharedFailure = ex;
++                else if (sharedFailure != ex) sharedFailure.addSuppressed(ex);
++            }
+ 
++            for (int i = 0; i < batch.size(); ++i) {
++                CompletableFuture<Void> published = batch.get(i).published;
++                if (published == null) continue;
++                Throwable failure = preparationFailures == null ? null : preparationFailures[i];
++                if (failure == null) failure = sharedFailure;
++                else if (sharedFailure != null && sharedFailure != failure) failure.addSuppressed(sharedFailure);
++                if (failure == null) published.complete(null);
++                else published.completeExceptionally(failure);
++            }
++            return sharedFailure == null && preparationFailures == null;
++        } finally {
++            batch.clear();
++        }
+     }
+ 
+     public CompletableFuture<?> waitForPendingTasks(int chunkX, int chunkZ) {
+-        return CompletableFuture.runAsync(() -> {
+-        }, (runnable) -> {
+-            this.addTask(chunkX, chunkZ, ThreadedLevelLightEngine.TaskType.POST_UPDATE, runnable);
+-        });
++        return this.submitUpdate(() -> {}, () -> null);
+     }
+ 
+-    private static enum TaskType {
+-
+-        PRE_UPDATE, POST_UPDATE;
+-
+-        private TaskType() {}
+-    }
++    private record QueuedLightTask(Runnable before, @Nullable CompletableFuture<Void> published) {}
+ }

@@ -116,9 +116,10 @@ public final class VerifyMobAi {
         order.clear();
         selector.tickRunningGoals(false);
         check(order.equals(java.util.stream.IntStream.range(0, 48).map(i -> 2 * i).boxed().toList()), "Reduced tick");
+        boolean stopsOnRemoveAll = SharedConstants.getCurrentVersion().dataVersion().version() >= 4800;
         selector.removeAllGoals(goal -> true);
         selector.tick();
-        for (Probe p : probes) check(p.starts == 1 && p.stops == 1, "Removal after growth");
+        for (Probe p : probes) check(p.starts == 1 && p.stops == (stopsOnRemoveAll ? 1 : 0), "Removal after growth");
         selector.addGoal(1, probes[0]);
         selector.tick();
         check(probes[0].starts == 2, "Reuse after clear");
@@ -141,9 +142,14 @@ public final class VerifyMobAi {
         selector.addGoal(1, replacement);
         selector.tick();
         check(first.stops == 1 && replacement.ticks == 1, "Overridden flags ignored");
+        boolean stopsOnRemoveAll = SharedConstants.getCurrentVersion().dataVersion().version() >= 4800;
         var calls = new AtomicInteger();
         selector.removeAllGoals(goal -> { calls.incrementAndGet(); return goal == replacement; });
-        check(calls.get() == 4 && replacement.stops == 1, "Removal callbacks differ from stock");
+        if (stopsOnRemoveAll) {
+            check(calls.get() == 4 && replacement.stops == 1, "Removal callbacks differ from stock");
+        } else {
+            check(calls.get() == 2 && replacement.stops == 0, "Removal callbacks differ from stock");
+        }
 
         var changing = new GoalSelector();
         changing.addGoal(1, new Probe() {

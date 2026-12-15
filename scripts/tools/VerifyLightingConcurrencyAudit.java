@@ -55,8 +55,8 @@ import org.spigotmc.CustomTimingsHandler;
 /** Force the failure boundaries using real engine work and bounded rendezvous. */
 public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
     private static final class Injected extends RuntimeException {}
-    private static final ChunkPos POS = new ChunkPos(0, 0);
-    private static final SectionPos SEC = SectionPos.of(POS, 0);
+    private static ChunkPos POS;
+    private static SectionPos SEC;
     private Runnable lookup = () -> {};
 
     public BlockGetter getLevel() { return EmptyBlockGetter.INSTANCE; }
@@ -68,6 +68,8 @@ public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        POS = new ChunkPos(0, 0);
+        SEC = SectionPos.of(POS, 0);
         try {
             var test = new VerifyLightingConcurrencyAudit();
             if (args.length > 0 && args[0].equals("parallel")) {

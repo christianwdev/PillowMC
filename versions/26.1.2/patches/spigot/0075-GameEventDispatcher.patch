@@ -1,0 +1,96 @@
+diff --git a/src/main/java/net/minecraft/world/level/gameevent/GameEventDispatcher.java b/src/main/java/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+index b1750d5b2..c0b209073 100644
+--- a/src/main/java/net/minecraft/world/level/gameevent/GameEventDispatcher.java
++++ b/src/main/java/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+@@ -28,51 +28,72 @@ public class GameEventDispatcher {
+     }
+ 
+     public void post(Holder<GameEvent> gameEvent, Vec3 position, GameEvent.Context context) {
++        // PillowMC: O(1) short-circuit when no Bukkit GenericGameEvent listeners AND no registered game-event listeners exist in this dimension
++        boolean hasBukkitListeners = GenericGameEvent.getHandlerList().getRegisteredListeners().length > 0;
++        if (!hasBukkitListeners && this.level.pillowActiveGameEventListeners.get() == 0) {
++            return;
++        }
+         int i = ((GameEvent) gameEvent.value()).notificationRadius();
+         BlockPos blockpos = BlockPos.containing(position);
+         // CraftBukkit start
+-        GenericGameEvent event = new GenericGameEvent(CraftGameEvent.minecraftToBukkit(gameEvent.value()), CraftLocation.toBukkit(blockpos, level.getWorld()), (context.sourceEntity() == null) ? null : context.sourceEntity().getBukkitEntity(), i, !Bukkit.isPrimaryThread());
+-        level.getCraftServer().getPluginManager().callEvent(event);
+-        if (event.isCancelled()) {
+-            return;
++        if (hasBukkitListeners) {
++            GenericGameEvent event = new GenericGameEvent(CraftGameEvent.minecraftToBukkit(gameEvent.value()), CraftLocation.toBukkit(blockpos, level.getWorld()), (context.sourceEntity() == null) ? null : context.sourceEntity().getBukkitEntity(), i, !Bukkit.isPrimaryThread());
++            level.getCraftServer().getPluginManager().callEvent(event);
++            if (event.isCancelled()) {
++                return;
++            }
++            i = event.getRadius();
+         }
+-        i = event.getRadius();
+         // CraftBukkit end
++        if (this.level.pillowActiveGameEventListeners.get() == 0) {
++            return;
++        }
+         int j = SectionPos.blockToSectionCoord(blockpos.getX() - i);
+         int k = SectionPos.blockToSectionCoord(blockpos.getY() - i);
+         int l = SectionPos.blockToSectionCoord(blockpos.getZ() - i);
+         int i1 = SectionPos.blockToSectionCoord(blockpos.getX() + i);
+         int j1 = SectionPos.blockToSectionCoord(blockpos.getY() + i);
+         int k1 = SectionPos.blockToSectionCoord(blockpos.getZ() + i);
+-        List<GameEvent.ListenerInfo> list = new ArrayList();
+-        GameEventListenerRegistry.ListenerVisitor gameeventlistenerregistry_listenervisitor = (gameeventlistener, vec31) -> {
+-            if (gameeventlistener.getDeliveryMode() == GameEventListener.DeliveryMode.BY_DISTANCE) {
+-                list.add(new GameEvent.ListenerInfo(gameEvent, position, context, gameeventlistener, vec31));
+-            } else {
+-                gameeventlistener.handleGameEvent(this.level, gameEvent, context, position);
+-            }
+-
+-        };
++        List<GameEvent.ListenerInfo>[] listBox = null;
++        GameEventListenerRegistry.ListenerVisitor listenerVisitor = null;
+         boolean flag = false;
+ 
+         for (int l1 = j; l1 <= i1; ++l1) {
+             for (int i2 = l; i2 <= k1; ++i2) {
+                 ChunkAccess chunkaccess = this.level.getChunkSource().getChunkNow(l1, i2);
+ 
+-                if (chunkaccess != null) {
++                if (chunkaccess != null && chunkaccess.hasGameEventListeners()) {
+                     for (int j2 = k; j2 <= j1; ++j2) {
+-                        flag |= chunkaccess.getListenerRegistry(j2).visitInRangeListeners(gameEvent, position, context, gameeventlistenerregistry_listenervisitor);
++                        GameEventListenerRegistry registry = chunkaccess.getListenerRegistryIfPresent(j2);
++                        if (registry != null && !registry.isEmpty()) {
++                            if (listenerVisitor == null) {
++                                @SuppressWarnings("unchecked")
++                                List<GameEvent.ListenerInfo>[] box = new List[1];
++                                listBox = box;
++                                listenerVisitor = (gameeventlistener, vec31) -> {
++                                    if (gameeventlistener.getDeliveryMode() == GameEventListener.DeliveryMode.BY_DISTANCE) {
++                                        if (box[0] == null) {
++                                            box[0] = new ArrayList<>(4);
++                                        }
++                                        box[0].add(new GameEvent.ListenerInfo(gameEvent, position, context, gameeventlistener, vec31));
++                                    } else {
++                                        gameeventlistener.handleGameEvent(this.level, gameEvent, context, position);
++                                    }
++                                };
++                            }
++                            flag |= registry.visitInRangeListeners(gameEvent, position, context, listenerVisitor);
++                        }
+                     }
+                 }
+             }
+         }
+ 
+-        if (!list.isEmpty()) {
+-            this.handleGameEventMessagesInQueue(list);
++        if (listBox != null && listBox[0] != null && !listBox[0].isEmpty()) {
++            this.handleGameEventMessagesInQueue(listBox[0]);
+         }
+ 
+         if (flag) {
+-            this.level.debugSynchronizers().broadcastEventToTracking(BlockPos.containing(position), DebugSubscriptions.GAME_EVENTS, new DebugGameEventInfo(gameEvent, position));
++            this.level.debugSynchronizers().broadcastEventToTracking(blockpos, DebugSubscriptions.GAME_EVENTS, new DebugGameEventInfo(gameEvent, position));
+         }
+ 
+     }

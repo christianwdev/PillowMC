@@ -1,0 +1,260 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index 477d75be0..f5c5bdfd2 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -41,8 +41,10 @@ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.chunk.CarvingMask;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.chunk.ChunkGenerator;
++import net.minecraft.world.level.chunk.FlatBlockStateIndex;
+ import net.minecraft.world.level.chunk.LevelChunkSection;
+ import net.minecraft.world.level.chunk.ProtoChunk;
++import net.minecraft.world.level.material.FluidState;
+ import net.minecraft.world.level.dimension.DimensionType;
+ import net.minecraft.world.level.levelgen.blending.Blender;
+ import net.minecraft.world.level.levelgen.carver.CarvingContext;
+@@ -77,9 +79,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         Aquifer.FluidStatus aquifer_fluidstatus1 = new Aquifer.FluidStatus(i, settings.defaultFluid());
+         Aquifer.FluidStatus aquifer_fluidstatus2 = new Aquifer.FluidStatus(DimensionType.MIN_Y * 2, Blocks.AIR.defaultBlockState());
+ 
+-        return (j, k, l) -> {
+-            return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? aquifer_fluidstatus2 : (k < Math.min(-54, i) ? aquifer_fluidstatus : aquifer_fluidstatus1);
+-        };
++        return new LayeredFluidPicker(Math.min(-54, i), aquifer_fluidstatus, aquifer_fluidstatus1, aquifer_fluidstatus2);
++    }
++
++    record LayeredFluidPicker(int lavaBoundary, Aquifer.FluidStatus lava, Aquifer.FluidStatus fluid,
++                              Aquifer.FluidStatus air) implements Aquifer.FluidPicker {
++        @Override
++        public Aquifer.FluidStatus computeFluid(int x, int y, int z) {
++            return SharedConstants.DEBUG_DISABLE_FLUID_GENERATION ? air : (y < lavaBoundary ? lava : fluid);
++        }
+     }
+ 
+     @Override
+@@ -343,66 +351,181 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         int k1 = 16 / i1;
+         int l1 = 16 / i1;
+ 
+-        for (int i2 = 0; i2 < k1; ++i2) {
+-            noisechunk.advanceCellX(i2);
+-
+-            for (int j2 = 0; j2 < l1; ++j2) {
+-                int k2 = centerChunk.getSectionsCount() - 1;
+-                LevelChunkSection levelchunksection = centerChunk.getSection(k2);
+-
+-                for (int l2 = cellCountY - 1; l2 >= 0; --l2) {
+-                    noisechunk.selectCellYZ(l2, j2);
+-
+-                    for (int i3 = j1 - 1; i3 >= 0; --i3) {
+-                        int j3 = (cellMinY + l2) * j1 + i3;
+-                        int k3 = j3 & 15;
+-                        int l3 = centerChunk.getSectionIndex(j3);
++        // PillowMC: hoist loop-invariant settings, factors, and flat section staging outside the 65,536+ block loop
++        final BlockState defaultBlock = this.settings.value().defaultBlock();
++        final int defaultBlockId = FlatBlockStateIndex.idOf(defaultBlock);
++        final boolean defaultBlockPlain = defaultBlockId >= 0
++                && !defaultBlock.isAir()
++                && !defaultBlock.isRandomlyTicking()
++                && defaultBlock.getFluidState().isEmpty()
++                && defaultBlock.getLightEmission() == 0;
++        final boolean debugVoid = SharedConstants.debugVoidTerrain(chunkpos);
++        final boolean debugAquifers = SharedConstants.DEBUG_AQUIFERS;
++        final LevelChunkSection[] sections = centerChunk.getSections();
++        final int sectionCount = sections.length;
++        final int minSectionY = centerChunk.getMinSectionY();
++        final boolean[] plainSolidTable = FlatBlockStateIndex.plainSolidTable();
++        final byte[] lightEmissionTable = FlatBlockStateIndex.lightEmissionTable();
++
++        final double[] yFactors = new double[j1];
++        for (int i3 = 0; i3 < j1; ++i3) {
++            yFactors[i3] = (double) i3 / (double) j1;
++        }
++        final double[] xzFactors = new double[i1];
++        for (int i4 = 0; i4 < i1; ++i4) {
++            xzFactors[i4] = (double) i4 / (double) i1;
++        }
+ 
+-                        if (k2 != l3) {
+-                            k2 = l3;
+-                            levelchunksection = centerChunk.getSection(l3);
+-                        }
++        final short[][] secFlats = new short[sectionCount][];
++        final boolean[] secCanFastFlat = new boolean[sectionCount];
++        final int[] secNonEmpty = new int[sectionCount];
++        final int[] secFluid = new int[sectionCount];
++        final int[] secTickingBlock = new int[sectionCount];
++        final int[] secTickingFluid = new int[sectionCount];
++        final boolean[] secHasEmissive = new boolean[sectionCount];
++        for (int s = 0; s < sectionCount; ++s) {
++            LevelChunkSection sec = sections[s];
++            secCanFastFlat[s] = sec.hasOnlyAir() && sec.getSingleBlockState() == NoiseBasedChunkGenerator.AIR && sec.getFlatIdsOrNull() == null;
++        }
+ 
+-                        double d0 = (double) i3 / (double) j1;
++        try {
++            for (int i2 = 0; i2 < k1; ++i2) {
++                noisechunk.advanceCellX(i2);
++                int cellBaseX = k + i2 * i1;
++
++                for (int j2 = 0; j2 < l1; ++j2) {
++                    int cellBaseZ = l + j2 * i1;
++                    int k2 = sectionCount - 1;
++                    LevelChunkSection levelchunksection = sections[k2];
++                    short[] currentFlat = secFlats[k2];
++
++                    for (int l2 = cellCountY - 1; l2 >= 0; --l2) {
++                        noisechunk.selectCellYZ(l2, j2);
++                        int cellBaseY = (cellMinY + l2) * j1;
++
++                        for (int i3 = j1 - 1; i3 >= 0; --i3) {
++                            int j3 = cellBaseY + i3;
++                            int k3 = j3 & 15;
++                            int l3 = (j3 >> 4) - minSectionY;
++
++                            if (k2 != l3) {
++                                k2 = l3;
++                                levelchunksection = sections[l3];
++                                currentFlat = secFlats[l3];
++                            }
+ 
+-                        noisechunk.updateForY(j3, d0);
++                            int yShift = k3 << 8;
++                            noisechunk.updateForY(j3, yFactors[i3]);
+ 
+-                        for (int i4 = 0; i4 < i1; ++i4) {
+-                            int j4 = k + i2 * i1 + i4;
+-                            int k4 = j4 & 15;
+-                            double d1 = (double) i4 / (double) i1;
++                            for (int i4 = 0; i4 < i1; ++i4) {
++                                int j4 = cellBaseX + i4;
++                                int k4 = j4 & 15;
+ 
+-                            noisechunk.updateForX(j4, d1);
++                                noisechunk.updateForX(j4, xzFactors[i4]);
+ 
+-                            for (int l4 = 0; l4 < i1; ++l4) {
+-                                int i5 = l + j2 * i1 + l4;
+-                                int j5 = i5 & 15;
+-                                double d2 = (double) l4 / (double) i1;
++                                for (int l4 = 0; l4 < i1; ++l4) {
++                                    int i5 = cellBaseZ + l4;
++                                    int j5 = i5 & 15;
+ 
+-                                noisechunk.updateForZ(i5, d2);
+-                                BlockState blockstate = noisechunk.getInterpolatedState();
++                                    noisechunk.updateForZ(i5, xzFactors[l4]);
++                                    BlockState blockstate = noisechunk.getInterpolatedState();
+ 
+-                                if (blockstate == null) {
+-                                    blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
+-                                }
++                                    if (blockstate == null) {
++                                        blockstate = defaultBlock;
++                                    }
+ 
+-                                blockstate = this.debugPreliminarySurfaceLevel(noisechunk, j4, j3, i5, blockstate);
+-                                if (blockstate != NoiseBasedChunkGenerator.AIR && !SharedConstants.debugVoidTerrain(centerChunk.getPos())) {
+-                                    levelchunksection.setBlockState(k4, k3, j5, blockstate, false);
+-                                    heightmap.update(k4, j3, j5, blockstate);
+-                                    heightmap1.update(k4, j3, j5, blockstate);
+-                                    if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
+-                                        blockpos_mutableblockpos.set(j4, j3, i5);
+-                                        centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
++                                    if (debugAquifers) {
++                                        blockstate = this.debugPreliminarySurfaceLevel(noisechunk, j4, j3, i5, blockstate);
++                                    }
++                                    if (blockstate != NoiseBasedChunkGenerator.AIR && !debugVoid) {
++                                        if (currentFlat == null && secCanFastFlat[k2]) {
++                                            currentFlat = levelchunksection.beginFastFlatFill(NoiseBasedChunkGenerator.AIR);
++                                            if (currentFlat != null) {
++                                                secFlats[k2] = currentFlat;
++                                            } else {
++                                                secCanFastFlat[k2] = false;
++                                            }
++                                        }
++                                        if (currentFlat != null) {
++                                            if (blockstate == defaultBlock && defaultBlockPlain) {
++                                                levelchunksection.setFlatId(currentFlat, yShift | (j5 << 4) | k4, (short) defaultBlockId);
++                                                ++secNonEmpty[k2];
++                                                heightmap.update(k4, j3, j5, blockstate);
++                                                heightmap1.update(k4, j3, j5, blockstate);
++                                            } else {
++                                                int sid = FlatBlockStateIndex.idOf(blockstate);
++                                                if (sid >= 0) {
++                                                    levelchunksection.setFlatId(currentFlat, yShift | (j5 << 4) | k4, (short) sid);
++                                                    boolean hasFluid = false;
++                                                    if (plainSolidTable[sid]) {
++                                                        ++secNonEmpty[k2];
++                                                        if (lightEmissionTable[sid] != 0) {
++                                                            secHasEmissive[k2] = true;
++                                                        }
++                                                    } else {
++                                                        if (lightEmissionTable[sid] != 0) {
++                                                            secHasEmissive[k2] = true;
++                                                        }
++                                                        if (!blockstate.isAir()) {
++                                                            ++secNonEmpty[k2];
++                                                            if (blockstate.isRandomlyTicking()) {
++                                                                ++secTickingBlock[k2];
++                                                            }
++                                                            FluidState fluidstate = blockstate.getFluidState();
++                                                            if (!fluidstate.isEmpty()) {
++                                                                hasFluid = true;
++                                                                ++secFluid[k2];
++                                                                if (fluidstate.isRandomlyTicking()) {
++                                                                    ++secTickingFluid[k2];
++                                                                }
++                                                            }
++                                                        }
++                                                    }
++                                                    heightmap.update(k4, j3, j5, blockstate);
++                                                    heightmap1.update(k4, j3, j5, blockstate);
++                                                    if (hasFluid && aquifer.shouldScheduleFluidUpdate()) {
++                                                        blockpos_mutableblockpos.set(j4, j3, i5);
++                                                        centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
++                                                    }
++                                                } else {
++                                                    levelchunksection.finishFastFlatFill(secNonEmpty[k2], secFluid[k2], secTickingBlock[k2], secTickingFluid[k2], secHasEmissive[k2]);
++                                                    secFlats[k2] = null;
++                                                    secCanFastFlat[k2] = false;
++                                                    currentFlat = null;
++                                                    levelchunksection.packFlatStates(false);
++                                                    levelchunksection.setBlockState(k4, k3, j5, blockstate, false);
++                                                    heightmap.update(k4, j3, j5, blockstate);
++                                                    heightmap1.update(k4, j3, j5, blockstate);
++                                                    if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
++                                                        blockpos_mutableblockpos.set(j4, j3, i5);
++                                                        centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
++                                                    }
++                                                }
++                                            }
++                                        } else {
++                                            levelchunksection.setBlockState(k4, k3, j5, blockstate, false);
++                                            heightmap.update(k4, j3, j5, blockstate);
++                                            heightmap1.update(k4, j3, j5, blockstate);
++                                            if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
++                                                blockpos_mutableblockpos.set(j4, j3, i5);
++                                                centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
++                                            }
++                                        }
+                                     }
+                                 }
+                             }
+                         }
+                     }
+                 }
+-            }
+ 
+-            noisechunk.swapSlices();
++                noisechunk.swapSlices();
++            }
++        } finally {
++            for (int s = 0; s < sectionCount; ++s) {
++                if (secFlats[s] != null) {
++                    sections[s].finishFastFlatFill(secNonEmpty[s], secFluid[s], secTickingBlock[s], secTickingFluid[s], secHasEmissive[s]);
++                }
++            }
+         }
+ 
+         noisechunk.stopInterpolation();

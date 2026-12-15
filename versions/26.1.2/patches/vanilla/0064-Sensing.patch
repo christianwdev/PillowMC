@@ -1,0 +1,107 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/sensing/Sensing.java b/src/main/java/net/minecraft/world/entity/ai/sensing/Sensing.java
+index 7602188..dba311d 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/sensing/Sensing.java
++++ b/src/main/java/net/minecraft/world/entity/ai/sensing/Sensing.java
+@@ -10,39 +10,84 @@ import net.minecraft.world.entity.Mob;
+ public class Sensing {
+ 
+     private final Mob mob;
+-    private final IntSet seen = new IntOpenHashSet();
+-    private final IntSet unseen = new IntOpenHashSet();
++    // PillowMC: 2-slot inline primitive cache avoids allocating 2 IntOpenHashSets per mob
++    private int seen0;
++    private int seen1;
++    private byte seenCount;
++    private int unseen0;
++    private int unseen1;
++    private byte unseenCount;
++    private @org.jspecify.annotations.Nullable IntSet seenOverflow;
++    private @org.jspecify.annotations.Nullable IntSet unseenOverflow;
+ 
+     public Sensing(Mob mob) {
+         this.mob = mob;
+     }
+ 
+     public void tick() {
+-        this.seen.clear();
+-        this.unseen.clear();
++        this.seenCount = 0;
++        this.unseenCount = 0;
++        if (this.seenOverflow != null && !this.seenOverflow.isEmpty()) {
++            this.seenOverflow.clear();
++        }
++        if (this.unseenOverflow != null && !this.unseenOverflow.isEmpty()) {
++            this.unseenOverflow.clear();
++        }
+     }
+ 
+     public boolean hasLineOfSight(Entity target) {
+         int i = target.getId();
+-
+-        if (this.seen.contains(i)) {
++        int sc = this.seenCount;
++        if (sc > 0 && (this.seen0 == i || (sc > 1 && this.seen1 == i) || (sc > 2 && this.seenOverflow != null && this.seenOverflow.contains(i)))) {
+             return true;
+-        } else if (this.unseen.contains(i)) {
++        }
++        int uc = this.unseenCount;
++        if (uc > 0 && (this.unseen0 == i || (uc > 1 && this.unseen1 == i) || (uc > 2 && this.unseenOverflow != null && this.unseenOverflow.contains(i)))) {
+             return false;
+-        } else {
+-            ProfilerFiller profilerfiller = Profiler.get();
++        }
+ 
+-            profilerfiller.push("hasLineOfSight");
+-            boolean flag = this.mob.hasLineOfSight(target);
++        ProfilerFiller profilerfiller = Profiler.get();
+ 
+-            profilerfiller.pop();
+-            if (flag) {
+-                this.seen.add(i);
+-            } else {
+-                this.unseen.add(i);
+-            }
++        profilerfiller.push("hasLineOfSight");
++        boolean flag = this.mob.hasLineOfSight(target);
+ 
+-            return flag;
++        profilerfiller.pop();
++        if (flag) {
++            int curSc = this.seenCount;
++            if (curSc == 0) {
++                this.seen0 = i;
++                this.seenCount = 1;
++            } else if (curSc == 1) {
++                if (this.seen0 != i) {
++                    this.seen1 = i;
++                    this.seenCount = 2;
++                }
++            } else if (this.seen0 != i && this.seen1 != i) {
++                if (this.seenOverflow == null) {
++                    this.seenOverflow = new IntOpenHashSet(4);
++                }
++                this.seenOverflow.add(i);
++                this.seenCount = 3;
++            }
++        } else {
++            int curUc = this.unseenCount;
++            if (curUc == 0) {
++                this.unseen0 = i;
++                this.unseenCount = 1;
++            } else if (curUc == 1) {
++                if (this.unseen0 != i) {
++                    this.unseen1 = i;
++                    this.unseenCount = 2;
++                }
++            } else if (this.unseen0 != i && this.unseen1 != i) {
++                if (this.unseenOverflow == null) {
++                    this.unseenOverflow = new IntOpenHashSet(4);
++                }
++                this.unseenOverflow.add(i);
++                this.unseenCount = 3;
++            }
+         }
++
++        return flag;
+     }
+ }

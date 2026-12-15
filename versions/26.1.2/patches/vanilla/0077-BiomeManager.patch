@@ -1,0 +1,175 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/BiomeManager.java b/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
+index 88acbfc..7c915af 100644
+--- a/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
++++ b/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
+@@ -29,42 +29,82 @@ public class BiomeManager {
+         return new BiomeManager(biomeSource, this.biomeZoomSeed);
+     }
+ 
++    // PillowMC: fast 4x4x4 Voronoi cube uniformity check (if all 8 quart corners share one biome, all 64 blocks skip 8x LCG hashes)
++    public @org.jspecify.annotations.Nullable Holder<Biome> getUniformVoronoiCellBiome(int k1, int l1, int i2) {
++        BiomeManager.NoiseBiomeSource src = this.noiseBiomeSource;
++        if ((k1 & 3) != 3 && (l1 & 3) != 3 && (i2 & 3) != 3) {
++            Holder<Biome> uniform = src.getUniformSectionBiome(k1, l1, i2);
++            if (uniform != null) {
++                return uniform;
++            }
++        }
++        Holder<Biome> b0 = src.getNoiseBiome(k1, l1, i2);
++        if (src.getNoiseBiome(k1, l1, i2 + 1) != b0) return null;
++        if (src.getNoiseBiome(k1, l1 + 1, i2) != b0) return null;
++        if (src.getNoiseBiome(k1, l1 + 1, i2 + 1) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1, i2) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1, i2 + 1) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1 + 1, i2) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1 + 1, i2 + 1) != b0) return null;
++        return b0;
++    }
++
+     public Holder<Biome> getBiome(BlockPos pos) {
+-        int i = pos.getX() - 2;
+-        int j = pos.getY() - 2;
+-        int k = pos.getZ() - 2;
+-        int l = i >> 2;
+-        int i1 = j >> 2;
+-        int j1 = k >> 2;
+-        double d0 = (double) (i & 3) / 4.0D;
+-        double d1 = (double) (j & 3) / 4.0D;
+-        double d2 = (double) (k & 3) / 4.0D;
+-        int k1 = 0;
+-        double d3 = Double.POSITIVE_INFINITY;
+-
+-        for (int l1 = 0; l1 < 8; ++l1) {
+-            boolean flag = (l1 & 4) == 0;
+-            boolean flag1 = (l1 & 2) == 0;
+-            boolean flag2 = (l1 & 1) == 0;
+-            int i2 = flag ? l : l + 1;
+-            int j2 = flag1 ? i1 : i1 + 1;
+-            int k2 = flag2 ? j1 : j1 + 1;
+-            double d4 = flag ? d0 : d0 - 1.0D;
+-            double d5 = flag1 ? d1 : d1 - 1.0D;
+-            double d6 = flag2 ? d2 : d2 - 1.0D;
+-            double d7 = getFiddledDistance(this.biomeZoomSeed, i2, j2, k2, d4, d5, d6);
+-
+-            if (d3 > d7) {
+-                k1 = l1;
+-                d3 = d7;
++        return this.getBiome(pos.getX(), pos.getY(), pos.getZ());
++    }
++
++    public Holder<Biome> getBiome(int x, int y, int z) {
++        int l = x - 2;
++        int i1 = y - 2;
++        int j1 = z - 2;
++        int k1 = l >> 2;
++        int l1 = i1 >> 2;
++        int i2 = j1 >> 2;
++        // PillowMC: if all 8 Voronoi corners lie in the same single-biome section, skip all 8 LCG distance hashes!
++        if ((k1 & 3) != 3 && (l1 & 3) != 3 && (i2 & 3) != 3) {
++            Holder<Biome> uniform = this.noiseBiomeSource.getUniformSectionBiome(k1, l1, i2);
++            if (uniform != null) {
++                return uniform;
+             }
+         }
++        double d0 = (double) (l & 3) * 0.25D;
++        double d1 = (double) (i1 & 3) * 0.25D;
++        double d2 = (double) (j1 & 3) * 0.25D;
++        double d0m1 = d0 - 1.0D;
++        double d1m1 = d1 - 1.0D;
++        double d2m1 = d2 - 1.0D;
++        long seed = this.biomeZoomSeed;
++
++        int bestIdx = 0;
++        double bestDist = getFiddledDistance(seed, k1, l1, i2, d0, d1, d2);
++        double dist;
++
++        dist = getFiddledDistance(seed, k1, l1, i2 + 1, d0, d1, d2m1);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 1; }
++
++        dist = getFiddledDistance(seed, k1, l1 + 1, i2, d0, d1m1, d2);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 2; }
++
++        dist = getFiddledDistance(seed, k1, l1 + 1, i2 + 1, d0, d1m1, d2m1);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 3; }
+ 
+-        int l2 = (k1 & 4) == 0 ? l : l + 1;
+-        int i3 = (k1 & 2) == 0 ? i1 : i1 + 1;
+-        int j3 = (k1 & 1) == 0 ? j1 : j1 + 1;
++        dist = getFiddledDistance(seed, k1 + 1, l1, i2, d0m1, d1, d2);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 4; }
+ 
+-        return this.noiseBiomeSource.getNoiseBiome(l2, i3, j3);
++        dist = getFiddledDistance(seed, k1 + 1, l1, i2 + 1, d0m1, d1, d2m1);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 5; }
++
++        dist = getFiddledDistance(seed, k1 + 1, l1 + 1, i2, d0m1, d1m1, d2);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 6; }
++
++        dist = getFiddledDistance(seed, k1 + 1, l1 + 1, i2 + 1, d0m1, d1m1, d2m1);
++        if (dist < bestDist) { bestIdx = 7; }
++
++        int k3 = (bestIdx & 4) == 0 ? k1 : k1 + 1;
++        int l3 = (bestIdx & 2) == 0 ? l1 : l1 + 1;
++        int i4 = (bestIdx & 1) == 0 ? i2 : i2 + 1;
++
++        return this.noiseBiomeSource.getNoiseBiome(k3, l3, i4);
+     }
+ 
+     public Holder<Biome> getNoiseBiomeAtPosition(double x, double y, double z) {
+@@ -88,26 +128,28 @@ public class BiomeManager {
+     }
+ 
+     private static double getFiddledDistance(long seed, int xRandom, int yRandom, int zRandom, double distanceX, double distanceY, double distanceZ) {
+-        long i1 = LinearCongruentialGenerator.next(seed, (long) xRandom);
+-
+-        i1 = LinearCongruentialGenerator.next(i1, (long) yRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) zRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) xRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) yRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) zRandom);
+-        double d3 = getFiddle(i1);
+-
+-        i1 = LinearCongruentialGenerator.next(i1, seed);
+-        double d4 = getFiddle(i1);
+-
+-        i1 = LinearCongruentialGenerator.next(i1, seed);
+-        double d5 = getFiddle(i1);
+-
+-        return Mth.square(distanceZ + d5) + Mth.square(distanceY + d4) + Mth.square(distanceX + d3);
++        long i1 = seed * (seed * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;
++        double d3 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
++
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + seed;
++        double d4 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
++
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + seed;
++        double d5 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
++
++        double dz = distanceZ + d5;
++        double dy = distanceY + d4;
++        double dx = distanceX + d3;
++        return dz * dz + dy * dy + dx * dx;
+     }
+ 
+     private static double getFiddle(long rval) {
+-        double d0 = (double) Math.floorMod(rval >> 24, 1024) / 1024.0D;
++        double d0 = (double) (((int) (rval >> 24)) & 1023) * (1.0D / 1024.0D);
+ 
+         return (d0 - 0.5D) * 0.9D;
+     }
+@@ -115,5 +157,10 @@ public class BiomeManager {
+     public interface NoiseBiomeSource {
+ 
+         Holder<Biome> getNoiseBiome(int quartX, int quartY, int quartZ);
++
++        // PillowMC: O(1) uniform-section biome fast path (returns non-null only if entire 4x4x4 quart section is a single biome)
++        default @org.jspecify.annotations.Nullable Holder<Biome> getUniformSectionBiome(int quartX, int quartY, int quartZ) {
++            return null;
++        }
+     }
+ }

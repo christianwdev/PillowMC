@@ -1,0 +1,82 @@
+diff --git a/src/main/java/net/minecraft/world/item/crafting/RecipeManager.java b/src/main/java/net/minecraft/world/item/crafting/RecipeManager.java
+index af0c40075..80cb1344e 100644
+--- a/src/main/java/net/minecraft/world/item/crafting/RecipeManager.java
++++ b/src/main/java/net/minecraft/world/item/crafting/RecipeManager.java
+@@ -195,10 +195,8 @@ public class RecipeManager extends SimplePreparableReloadListener<RecipeMap> imp
+     }
+ 
+     public <I extends RecipeInput, T extends Recipe<I>> Optional<RecipeHolder<T>> getRecipeFor(RecipeType<T> type, I input, Level level) {
+-        // CraftBukkit start
+-        List<RecipeHolder<T>> list = this.recipes.getRecipesFor(type, input, level).toList();
+-        return (list.isEmpty()) ? Optional.empty() : Optional.of(list.getLast()); // CraftBukkit - SPIGOT-4638: last recipe gets priority
+-        // CraftBukkit end
++        // CraftBukkit / PillowMC: reverse-order early-exit preserves SPIGOT-4638 last-recipe priority with O(1) SingleItemRecipe index
++        return this.recipes.getLastRecipeFor(type, input, level);
+     }
+ 
+     public Optional<RecipeHolder<?>> byKey(ResourceKey<Recipe<?>> recipeId) {
+@@ -276,18 +274,61 @@ public class RecipeManager extends SimplePreparableReloadListener<RecipeMap> imp
+     public static <I extends RecipeInput, T extends Recipe<I>> RecipeManager.CachedCheck<I, T> createCheck(final RecipeType<T> type) {
+         return new RecipeManager.CachedCheck<I, T>() {
+             private @Nullable ResourceKey<Recipe<?>> lastRecipe;
++            private java.lang.ref.WeakReference<RecipeMap> lastMapRef = new java.lang.ref.WeakReference<>(null);
++            private int lastMapVersion = -1;
++            private int lastTagEpoch = -1;
++            private @Nullable RecipeHolder<T> lastHolder;
++            private @Nullable Item lastMissItem;
+ 
+             @Override
+             public Optional<RecipeHolder<T>> getRecipeFor(I input, ServerLevel level) {
+                 RecipeManager recipemanager = level.recipeAccess();
+-                Optional<RecipeHolder<T>> optional = recipemanager.getRecipeFor(type, input, level, this.lastRecipe);
++                RecipeMap map = recipemanager.recipes;
++                int ver = map.pillowVersion();
++                int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++
++                if (map == this.lastMapRef.get() && ver == this.lastMapVersion && epoch == this.lastTagEpoch) {
++                    RecipeHolder<T> cached = this.lastHolder;
++                    if (cached != null && cached.value().matches(input, level)) {
++                        return Optional.of(cached);
++                    }
++                    if (this.lastMissItem != null && input instanceof SingleRecipeInput sri) {
++                        net.minecraft.world.item.ItemStack st = sri.item();
++                        if (!st.isEmpty() && st.getItem() == this.lastMissItem && st.getComponentsPatch().isEmpty()) {
++                            return Optional.empty();
++                        }
++                    }
++                } else {
++                    this.lastMapRef = new java.lang.ref.WeakReference<>(map);
++                    this.lastMapVersion = ver;
++                    this.lastTagEpoch = epoch;
++                    this.lastHolder = this.lastRecipe != null ? recipemanager.byKeyTyped(type, this.lastRecipe) : null;
++                    if (this.lastHolder == null) {
++                        this.lastRecipe = null;
++                    }
++                    this.lastMissItem = null;
++                    RecipeHolder<T> cached = this.lastHolder;
++                    if (cached != null && cached.value().matches(input, level)) {
++                        return Optional.of(cached);
++                    }
++                }
++
++                Optional<RecipeHolder<T>> optional = recipemanager.getRecipeFor(type, input, level);
+ 
+                 if (optional.isPresent()) {
+-                    RecipeHolder<T> recipeholder = (RecipeHolder) optional.get();
++                    RecipeHolder<T> recipeholder = optional.get();
+ 
+                     this.lastRecipe = recipeholder.id();
+-                    return Optional.of(recipeholder);
++                    this.lastHolder = recipeholder;
++                    this.lastMissItem = null;
++                    return optional;
+                 } else {
++                    if (input instanceof SingleRecipeInput sri && map.isAllStandardSingleItem(type)) {
++                        net.minecraft.world.item.ItemStack st = sri.item();
++                        if (!st.isEmpty() && st.getComponentsPatch().isEmpty()) {
++                            this.lastMissItem = st.getItem();
++                        }
++                    }
+                     return Optional.empty();
+                 }
+             }

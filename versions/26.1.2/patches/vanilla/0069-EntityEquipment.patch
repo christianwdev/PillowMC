@@ -1,0 +1,163 @@
+diff --git a/src/main/java/net/minecraft/world/entity/EntityEquipment.java b/src/main/java/net/minecraft/world/entity/EntityEquipment.java
+index 427d50d..3b4ad8f 100644
+--- a/src/main/java/net/minecraft/world/entity/EntityEquipment.java
++++ b/src/main/java/net/minecraft/world/entity/EntityEquipment.java
+@@ -1,45 +1,77 @@
+ package net.minecraft.world.entity;
+ 
+ import com.mojang.serialization.Codec;
++import java.util.Arrays;
+ import java.util.EnumMap;
+ import java.util.Map;
+-import java.util.Objects;
+ import net.minecraft.world.item.ItemStack;
++import net.minecraft.world.level.Level;
+ 
+ public class EntityEquipment {
+ 
++    private static final EquipmentSlot[] SLOTS = EquipmentSlot.values();
+     public static final Codec<EntityEquipment> CODEC = Codec.unboundedMap(EquipmentSlot.CODEC, ItemStack.CODEC).xmap((map) -> {
+-        EnumMap<EquipmentSlot, ItemStack> enummap = new EnumMap(EquipmentSlot.class);
++        EntityEquipment entityequipment = new EntityEquipment();
+ 
+-        enummap.putAll(map);
+-        return new EntityEquipment(enummap);
++        map.forEach(entityequipment::set);
++        return entityequipment;
+     }, (entityequipment) -> {
+-        Map<EquipmentSlot, ItemStack> map = new EnumMap(entityequipment.items);
++        Map<EquipmentSlot, ItemStack> map = new EnumMap<>(EquipmentSlot.class);
++        int mask = entityequipment.nonEmptyMask;
++
++        while (mask != 0) {
++            int ord = Integer.numberOfTrailingZeros(mask);
++            mask &= mask - 1;
++            ItemStack itemstack = entityequipment.items[ord];
++
++            if (itemstack != null && !itemstack.isEmpty()) {
++                map.put(SLOTS[ord], itemstack);
++            }
++        }
+ 
+-        map.values().removeIf(ItemStack::isEmpty);
+         return map;
+     });
+-    private final EnumMap<EquipmentSlot, ItemStack> items;
++    private final ItemStack[] items = new ItemStack[SLOTS.length];
++    private int nonEmptyMask;
+ 
+-    private EntityEquipment(EnumMap<EquipmentSlot, ItemStack> items) {
+-        this.items = items;
+-    }
+-
+-    public EntityEquipment() {
+-        this(new EnumMap(EquipmentSlot.class));
+-    }
++    public EntityEquipment() {}
+ 
+     public ItemStack set(EquipmentSlot slot, ItemStack itemStack) {
+-        return (ItemStack) Objects.requireNonNullElse((ItemStack) this.items.put(slot, itemStack), ItemStack.EMPTY);
++        int ord = slot.ordinal();
++        ItemStack prev = this.items[ord];
++
++        if (itemStack == null || itemStack == ItemStack.EMPTY) {
++            this.items[ord] = null;
++            this.nonEmptyMask &= ~(1 << ord);
++        } else {
++            this.items[ord] = itemStack;
++            // Track any non-canonical ItemStack reference: callers like Inventory.addResource
++            // may install a count-0 stack and mutate it in place via grow().
++            this.nonEmptyMask |= 1 << ord;
++        }
++
++        return prev != null ? prev : ItemStack.EMPTY;
+     }
+ 
+     public ItemStack get(EquipmentSlot slot) {
+-        return (ItemStack) this.items.getOrDefault(slot, ItemStack.EMPTY);
++        ItemStack stack = this.items[slot.ordinal()];
++
++        return stack != null ? stack : ItemStack.EMPTY;
++    }
++
++    public int getNonEmptyMask() {
++        return this.nonEmptyMask;
+     }
+ 
+     public boolean isEmpty() {
+-        for (ItemStack itemstack : this.items.values()) {
+-            if (!itemstack.isEmpty()) {
++        int mask = this.nonEmptyMask;
++
++        while (mask != 0) {
++            int ord = Integer.numberOfTrailingZeros(mask);
++            mask &= mask - 1;
++            ItemStack itemstack = this.items[ord];
++
++            if (itemstack != null && !itemstack.isEmpty()) {
+                 return false;
+             }
+         }
+@@ -48,32 +80,51 @@ public class EntityEquipment {
+     }
+ 
+     public void tick(Entity owner) {
+-        for (Map.Entry<EquipmentSlot, ItemStack> map_entry : this.items.entrySet()) {
+-            ItemStack itemstack = (ItemStack) map_entry.getValue();
++        int mask = this.nonEmptyMask;
++
++        if (mask == 0) {
++            return;
++        }
++
++        Level level = owner.level();
+ 
+-            if (!itemstack.isEmpty()) {
+-                itemstack.inventoryTick(owner.level(), owner, (EquipmentSlot) map_entry.getKey());
++        while (mask != 0) {
++            int ord = Integer.numberOfTrailingZeros(mask);
++            mask &= mask - 1;
++            ItemStack itemstack = this.items[ord];
++
++            if (itemstack != null && !itemstack.isEmpty()) {
++                itemstack.inventoryTick(level, owner, SLOTS[ord]);
+             }
+         }
+ 
+     }
+ 
+     public void setAll(EntityEquipment equipment) {
+-        this.items.clear();
+-        this.items.putAll(equipment.items);
++        System.arraycopy(equipment.items, 0, this.items, 0, this.items.length);
++        this.nonEmptyMask = equipment.nonEmptyMask;
+     }
+ 
+     public void dropAll(LivingEntity dropper) {
+-        for (ItemStack itemstack : this.items.values()) {
+-            dropper.drop(itemstack, true, false);
++        int mask = this.nonEmptyMask;
++
++        while (mask != 0) {
++            int ord = Integer.numberOfTrailingZeros(mask);
++            mask &= mask - 1;
++            ItemStack itemstack = this.items[ord];
++
++            if (itemstack != null && !itemstack.isEmpty()) {
++                dropper.drop(itemstack, true, false);
++            }
+         }
+ 
+         this.clear();
+     }
+ 
+     public void clear() {
+-        this.items.replaceAll((equipmentslot, itemstack) -> {
+-            return ItemStack.EMPTY;
+-        });
++        if (this.nonEmptyMask != 0) {
++            Arrays.fill(this.items, null);
++            this.nonEmptyMask = 0;
++        }
+     }
+ }

@@ -1,0 +1,46 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java b/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java
+index 16ef3ca..a4ac574 100644
+--- a/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java
++++ b/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java
+@@ -30,14 +30,14 @@ public class BiomeGenerationSettings {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     public static final BiomeGenerationSettings EMPTY = new BiomeGenerationSettings(HolderSet.empty(), List.of());
+     public static final MapCodec<BiomeGenerationSettings> CODEC = RecordCodecBuilder.mapCodec((instance) -> {
+-        Codec codec = ConfiguredWorldCarver.LIST_CODEC;
++        Codec<HolderSet<ConfiguredWorldCarver<?>>> codec = ConfiguredWorldCarver.LIST_CODEC;
+         Logger logger = BiomeGenerationSettings.LOGGER;
+ 
+         Objects.requireNonNull(logger);
+-        RecordCodecBuilder recordcodecbuilder = codec.promotePartial(Util.prefix("Carver: ", logger::error)).fieldOf("carvers").forGetter((biomegenerationsettings) -> {
++        RecordCodecBuilder<BiomeGenerationSettings, HolderSet<ConfiguredWorldCarver<?>>> recordcodecbuilder = codec.promotePartial(Util.prefix("Carver: ", logger::error)).fieldOf("carvers").forGetter((biomegenerationsettings) -> {
+             return biomegenerationsettings.carvers;
+         });
+-        Codec codec1 = PlacedFeature.LIST_OF_LISTS_CODEC;
++        Codec<List<HolderSet<PlacedFeature>>> codec1 = PlacedFeature.LIST_OF_LISTS_CODEC;
+         Logger logger1 = BiomeGenerationSettings.LOGGER;
+ 
+         Objects.requireNonNull(logger1);
+@@ -49,6 +49,8 @@ public class BiomeGenerationSettings {
+     private final List<HolderSet<PlacedFeature>> features;
+     private final Supplier<List<ConfiguredFeature<?, ?>>> boneMealFeatures;
+     private final Supplier<Set<PlacedFeature>> featureSet;
++    // PillowMC: O(1) identity lookup avoids recursive record.hashCode()/equals() on PlacedFeature trees
++    private volatile it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<PlacedFeature> identityFeatureSet;
+ 
+     private BiomeGenerationSettings(HolderSet<ConfiguredWorldCarver<?>> carvers, List<HolderSet<PlacedFeature>> features) {
+         this.carvers = carvers;
+@@ -78,7 +80,13 @@ public class BiomeGenerationSettings {
+     }
+ 
+     public boolean hasFeature(PlacedFeature feature) {
+-        return ((Set) this.featureSet.get()).contains(feature);
++        it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<PlacedFeature> idSet = this.identityFeatureSet;
++        if (idSet == null) {
++            Set<PlacedFeature> base = this.featureSet.get();
++            idSet = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(base);
++            this.identityFeatureSet = idSet;
++        }
++        return idSet.contains(feature) || this.featureSet.get().contains(feature);
+     }
+ 
+     public static class PlainBuilder {

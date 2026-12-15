@@ -1,0 +1,510 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java b/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java
+index 0bbe1ee..1e12652 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java
+@@ -17,6 +17,7 @@ import net.minecraft.resources.ResourceKey;
+ import net.minecraft.util.BoundedFloatFunction;
+ import net.minecraft.util.CubicSpline;
+ import net.minecraft.util.ExtraCodecs;
++import net.minecraft.util.IdleScratch;
+ import net.minecraft.util.KeyDispatchDataCodec;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+@@ -34,6 +35,37 @@ public final class DensityFunctions {
+         return densityfunction.codec().codec();
+     }, Function.identity());
+     protected static final double MAX_REASONABLE_NOISE_VALUE = 1000000.0D;
++    // PillowMC: depth-safe per-worker scratch stack eliminates Ap2.fillArray double[] allocations
++    private static final int MAX_SCRATCH_BUFFER_LENGTH = 4096;
++    private static final int MAX_SCRATCH_STACK_DEPTH = 64;
++    private static final IdleScratch<ScratchStack> AP2_SCRATCH = new IdleScratch<>(ScratchStack::new);
++
++    private static final class ScratchStack {
++        private double[][] buffers = new double[8][];
++        private int depth;
++
++        double[] acquire(int len) {
++            int d = this.depth++;
++            if (len > MAX_SCRATCH_BUFFER_LENGTH || d >= MAX_SCRATCH_STACK_DEPTH) {
++                return new double[len];
++            }
++            double[][] bufs = this.buffers;
++            if (d >= bufs.length) {
++                bufs = Arrays.copyOf(bufs, Math.min(MAX_SCRATCH_STACK_DEPTH, bufs.length << 1));
++                this.buffers = bufs;
++            }
++            double[] buf = bufs[d];
++            if (buf == null || buf.length != len) {
++                buf = new double[len];
++                bufs[d] = buf;
++            }
++            return buf;
++        }
++
++        void release() {
++            --this.depth;
++        }
++    }
+     private static final Codec<Double> NOISE_VALUE_CODEC = Codec.doubleRange(-1000000.0D, 1000000.0D);
+     public static final Codec<DensityFunction> DIRECT_CODEC = Codec.either(DensityFunctions.NOISE_VALUE_CODEC, DensityFunctions.CODEC).xmap((either) -> {
+         return (DensityFunction) either.map(DensityFunctions::constant, Function.identity());
+@@ -501,7 +533,11 @@ public final class DensityFunctions {
+ 
+         @Override
+         public double compute(DensityFunction.FunctionContext context) {
+-            return this.noise.getValue((double) context.blockX() * this.xzScale, (double) context.blockY() * this.yScale, (double) context.blockZ() * this.xzScale);
++            NormalNoise normalNoise = this.noise.noise();
++            if (normalNoise == null) {
++                return 0.0D;
++            }
++            return normalNoise.getValue((double) context.blockX() * this.xzScale, (double) context.blockY() * this.yScale, (double) context.blockZ() * this.xzScale);
+         }
+ 
+         @Override
+@@ -664,11 +700,15 @@ public final class DensityFunctions {
+ 
+         @Override
+         public double compute(DensityFunction.FunctionContext context) {
++            NormalNoise normalNoise = this.noise.noise();
++            if (normalNoise == null) {
++                return 0.0D;
++            }
+             double d0 = (double) context.blockX() * this.xzScale + this.shiftX.compute(context);
+-            double d1 = (double) context.blockY() * this.yScale + this.shiftY.compute(context);
++            double d1 = (this.yScale == 0.0D && this.shiftY == DensityFunctions.Constant.ZERO) ? 0.0D : (double) context.blockY() * this.yScale + this.shiftY.compute(context);
+             double d2 = (double) context.blockZ() * this.xzScale + this.shiftZ.compute(context);
+ 
+-            return this.noise.getValue(d0, d1, d2);
++            return normalNoise.getValue(d0, d1, d2);
+         }
+ 
+         @Override
+@@ -714,17 +754,42 @@ public final class DensityFunctions {
+         @Override
+         public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
+             this.input.fillArray(output, contextProvider);
+-
+-            for (int i = 0; i < output.length; ++i) {
+-                double d0 = output[i];
+-
+-                if (d0 >= this.minInclusive && d0 < this.maxExclusive) {
+-                    output[i] = this.whenInRange.compute(contextProvider.forIndex(i));
++            int len = output.length;
++            double min = this.minInclusive;
++            double max = this.maxExclusive;
++            DensityFunction inRange = this.whenInRange;
++            DensityFunction outOfRange = this.whenOutOfRange;
++
++            if (inRange instanceof DensityFunctions.Constant cIn) {
++                double inVal = cIn.value;
++                if (outOfRange instanceof DensityFunctions.Constant cOut) {
++                    double outVal = cOut.value;
++                    for (int i = 0; i < len; ++i) {
++                        double d0 = output[i];
++                        output[i] = d0 >= min && d0 < max ? inVal : outVal;
++                    }
+                 } else {
+-                    output[i] = this.whenOutOfRange.compute(contextProvider.forIndex(i));
++                    for (int i = 0; i < len; ++i) {
++                        double d0 = output[i];
++                        output[i] = d0 >= min && d0 < max ? inVal : outOfRange.compute(contextProvider.forIndex(i));
++                    }
++                }
++            } else if (outOfRange instanceof DensityFunctions.Constant cOut) {
++                double outVal = cOut.value;
++                for (int i = 0; i < len; ++i) {
++                    double d0 = output[i];
++                    output[i] = d0 >= min && d0 < max ? inRange.compute(contextProvider.forIndex(i)) : outVal;
++                }
++            } else {
++                for (int i = 0; i < len; ++i) {
++                    double d0 = output[i];
++                    if (d0 >= min && d0 < max) {
++                        output[i] = inRange.compute(contextProvider.forIndex(i));
++                    } else {
++                        output[i] = outOfRange.compute(contextProvider.forIndex(i));
++                    }
+                 }
+             }
+-
+         }
+ 
+         @Override
+@@ -778,7 +843,8 @@ public final class DensityFunctions {
+ 
+         @Override
+         public double compute(DensityFunction.FunctionContext context) {
+-            return this.compute((double) context.blockX(), 0.0D, (double) context.blockZ());
++            NormalNoise normalNoise = this.offsetNoise.noise();
++            return normalNoise == null ? 0.0D : normalNoise.getValue((double) context.blockX() * 0.25D, 0.0D, (double) context.blockZ() * 0.25D) * 4.0D;
+         }
+ 
+         @Override
+@@ -798,7 +864,8 @@ public final class DensityFunctions {
+ 
+         @Override
+         public double compute(DensityFunction.FunctionContext context) {
+-            return this.compute((double) context.blockZ(), (double) context.blockX(), 0.0D);
++            NormalNoise normalNoise = this.offsetNoise.noise();
++            return normalNoise == null ? 0.0D : normalNoise.getValue((double) context.blockZ() * 0.25D, (double) context.blockX() * 0.25D, 0.0D) * 4.0D;
+         }
+ 
+         @Override
+@@ -818,7 +885,8 @@ public final class DensityFunctions {
+ 
+         @Override
+         public double compute(DensityFunction.FunctionContext context) {
+-            return this.compute((double) context.blockX(), (double) context.blockY(), (double) context.blockZ());
++            NormalNoise normalNoise = this.offsetNoise.noise();
++            return normalNoise == null ? 0.0D : normalNoise.getValue((double) context.blockX() * 0.25D, (double) context.blockY() * 0.25D, (double) context.blockZ() * 0.25D) * 4.0D;
+         }
+ 
+         @Override
+@@ -869,6 +937,23 @@ public final class DensityFunctions {
+         });
+         public static final KeyDispatchDataCodec<DensityFunctions.Clamp> CODEC = DensityFunctions.<DensityFunctions.Clamp>makeCodec(DensityFunctions.Clamp.DATA_CODEC);
+ 
++        @Override
++        public double compute(DensityFunction.FunctionContext context) {
++            double val = this.input.compute(context);
++            return val < this.minValue ? this.minValue : Math.min(val, this.maxValue);
++        }
++
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            this.input.fillArray(output, contextProvider);
++            double min = this.minValue;
++            double max = this.maxValue;
++            for (int i = 0, len = output.length; i < len; ++i) {
++                double v = output[i];
++                output[i] = v < min ? min : Math.min(v, max);
++            }
++        }
++
+         @Override
+         public double transform(double input) {
+             return Mth.clamp(input, this.minValue, this.maxValue);
+@@ -897,37 +982,71 @@ public final class DensityFunctions {
+         }
+ 
+         private static double transform(DensityFunctions.Mapped.Type type, double input) {
+-            double d1;
+-
+-            switch (type.ordinal()) {
+-                case 0:
+-                    d1 = Math.abs(input);
+-                    break;
+-                case 1:
+-                    d1 = input * input;
+-                    break;
+-                case 2:
+-                    d1 = input * input * input;
+-                    break;
+-                case 3:
+-                    d1 = input > 0.0D ? input : input * 0.5D;
+-                    break;
+-                case 4:
+-                    d1 = input > 0.0D ? input : input * 0.25D;
+-                    break;
+-                case 5:
+-                    d1 = 1.0D / input;
+-                    break;
+-                case 6:
++            return switch (type) {
++                case ABS -> Math.abs(input);
++                case SQUARE -> input * input;
++                case CUBE -> input * input * input;
++                case HALF_NEGATIVE -> input > 0.0D ? input : input * 0.5D;
++                case QUARTER_NEGATIVE -> input > 0.0D ? input : input * 0.25D;
++                case INVERT -> 1.0D / input;
++                case SQUEEZE -> {
+                     double d2 = Mth.clamp(input, -1.0D, 1.0D);
++                    yield d2 * 0.5D - d2 * d2 * d2 / 24.0D;
++                }
++            };
++        }
+ 
+-                    d1 = d2 / 2.0D - d2 * d2 * d2 / 24.0D;
+-                    break;
+-                default:
+-                    throw new MatchException((String) null, (Throwable) null);
+-            }
++        @Override
++        public double compute(DensityFunction.FunctionContext context) {
++            return transform(this.type, this.input.compute(context));
++        }
+ 
+-            return d1;
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            this.input.fillArray(output, contextProvider);
++            int len = output.length;
++            switch (this.type) {
++                case ABS -> {
++                    for (int i = 0; i < len; ++i) {
++                        output[i] = Math.abs(output[i]);
++                    }
++                }
++                case SQUARE -> {
++                    for (int i = 0; i < len; ++i) {
++                        double v = output[i];
++                        output[i] = v * v;
++                    }
++                }
++                case CUBE -> {
++                    for (int i = 0; i < len; ++i) {
++                        double v = output[i];
++                        output[i] = v * v * v;
++                    }
++                }
++                case HALF_NEGATIVE -> {
++                    for (int i = 0; i < len; ++i) {
++                        double v = output[i];
++                        output[i] = v > 0.0D ? v : v * 0.5D;
++                    }
++                }
++                case QUARTER_NEGATIVE -> {
++                    for (int i = 0; i < len; ++i) {
++                        double v = output[i];
++                        output[i] = v > 0.0D ? v : v * 0.25D;
++                    }
++                }
++                case INVERT -> {
++                    for (int i = 0; i < len; ++i) {
++                        output[i] = 1.0D / output[i];
++                    }
++                }
++                case SQUEEZE -> {
++                    for (int i = 0; i < len; ++i) {
++                        double c = Mth.clamp(output[i], -1.0D, 1.0D);
++                        output[i] = c * 0.5D - c * c * c / 24.0D;
++                    }
++                }
++            }
+         }
+ 
+         @Override
+@@ -984,45 +1103,18 @@ public final class DensityFunctions {
+                 }
+             }
+ 
+-            double d4;
+-
+-            switch (type.ordinal()) {
+-                case 0:
+-                    d4 = d0 + d1;
+-                    break;
+-                case 1:
+-                    d4 = d0 > 0.0D && d1 > 0.0D ? d0 * d1 : (d2 < 0.0D && d3 < 0.0D ? d2 * d3 : Math.min(d0 * d3, d2 * d1));
+-                    break;
+-                case 2:
+-                    d4 = Math.min(d0, d1);
+-                    break;
+-                case 3:
+-                    d4 = Math.max(d0, d1);
+-                    break;
+-                default:
+-                    throw new MatchException((String) null, (Throwable) null);
+-            }
+-
+-            double d5 = d4;
+-
+-            switch (type.ordinal()) {
+-                case 0:
+-                    d4 = d2 + d3;
+-                    break;
+-                case 1:
+-                    d4 = d0 > 0.0D && d1 > 0.0D ? d2 * d3 : (d2 < 0.0D && d3 < 0.0D ? d0 * d1 : Math.max(d0 * d1, d2 * d3));
+-                    break;
+-                case 2:
+-                    d4 = Math.min(d2, d3);
+-                    break;
+-                case 3:
+-                    d4 = Math.max(d2, d3);
+-                    break;
+-                default:
+-                    throw new MatchException((String) null, (Throwable) null);
+-            }
+-
+-            double d6 = d4;
++            double d5 = switch (type) {
++                case ADD -> d0 + d1;
++                case MUL -> d0 > 0.0D && d1 > 0.0D ? d0 * d1 : (d2 < 0.0D && d3 < 0.0D ? d2 * d3 : Math.min(d0 * d3, d2 * d1));
++                case MIN -> Math.min(d0, d1);
++                case MAX -> Math.max(d0, d1);
++            };
++            double d6 = switch (type) {
++                case ADD -> d2 + d3;
++                case MUL -> d0 > 0.0D && d1 > 0.0D ? d2 * d3 : (d2 < 0.0D && d3 < 0.0D ? d0 * d1 : Math.max(d0 * d1, d2 * d3));
++                case MIN -> Math.min(d2, d3);
++                case MAX -> Math.max(d2, d3);
++            };
+ 
+             if (type == DensityFunctions.TwoArgumentSimpleFunction.Type.MUL || type == DensityFunctions.TwoArgumentSimpleFunction.Type.ADD) {
+                 if (argument1 instanceof DensityFunctions.Constant) {
+@@ -1090,21 +1182,30 @@ public final class DensityFunctions {
+         }
+ 
+         @Override
+-        public double transform(double input) {
+-            double d1;
+-
+-            switch (this.specificType.ordinal()) {
+-                case 0:
+-                    d1 = input * this.argument;
+-                    break;
+-                case 1:
+-                    d1 = input + this.argument;
+-                    break;
+-                default:
+-                    throw new MatchException((String) null, (Throwable) null);
++        public double compute(DensityFunction.FunctionContext context) {
++            double val = this.input.compute(context);
++            return this.specificType == DensityFunctions.MulOrAdd.Type.MUL ? val * this.argument : val + this.argument;
++        }
++
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            this.input.fillArray(output, contextProvider);
++            double arg = this.argument;
++            int len = output.length;
++            if (this.specificType == DensityFunctions.MulOrAdd.Type.MUL) {
++                for (int i = 0; i < len; ++i) {
++                    output[i] *= arg;
++                }
++            } else {
++                for (int i = 0; i < len; ++i) {
++                    output[i] += arg;
++                }
+             }
++        }
+ 
+-            return d1;
++        @Override
++        public double transform(double input) {
++            return this.specificType == DensityFunctions.MulOrAdd.Type.MUL ? input * this.argument : input + this.argument;
+         }
+ 
+         @Override
+@@ -1142,67 +1243,71 @@ public final class DensityFunctions {
+         @Override
+         public double compute(DensityFunction.FunctionContext context) {
+             double d0 = this.argument1.compute(context);
+-            double d1;
+-
+-            switch (this.type.ordinal()) {
+-                case 0:
+-                    d1 = d0 + this.argument2.compute(context);
+-                    break;
+-                case 1:
+-                    d1 = d0 == 0.0D ? 0.0D : d0 * this.argument2.compute(context);
+-                    break;
+-                case 2:
+-                    d1 = d0 < this.argument2.minValue() ? d0 : Math.min(d0, this.argument2.compute(context));
+-                    break;
+-                case 3:
+-                    d1 = d0 > this.argument2.maxValue() ? d0 : Math.max(d0, this.argument2.compute(context));
+-                    break;
+-                default:
+-                    throw new MatchException((String) null, (Throwable) null);
+-            }
+-
+-            return d1;
++            return switch (this.type) {
++                case ADD -> d0 + this.argument2.compute(context);
++                case MUL -> d0 == 0.0D ? 0.0D : d0 * this.argument2.compute(context);
++                case MIN -> d0 < this.argument2.minValue() ? d0 : Math.min(d0, this.argument2.compute(context));
++                case MAX -> d0 > this.argument2.maxValue() ? d0 : Math.max(d0, this.argument2.compute(context));
++            };
+         }
+ 
+         @Override
+         public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
+             this.argument1.fillArray(output, contextProvider);
+-            switch (this.type.ordinal()) {
+-                case 0:
+-                    double[] adouble1 = new double[output.length];
+-
+-                    this.argument2.fillArray(adouble1, contextProvider);
+-
+-                    for (int i = 0; i < output.length; ++i) {
+-                        output[i] += adouble1[i];
++            int len = output.length;
++            DensityFunction arg2 = this.argument2;
++            switch (this.type) {
++                case ADD -> {
++                    ScratchStack stack = DensityFunctions.AP2_SCRATCH.get();
++                    double[] adouble1 = stack.acquire(len);
++                    try {
++                        arg2.fillArray(adouble1, contextProvider);
++                        for (int i = 0; i < len; ++i) {
++                            output[i] += adouble1[i];
++                        }
++                    } finally {
++                        stack.release();
+                     }
+-                    break;
+-                case 1:
+-                    for (int j = 0; j < output.length; ++j) {
++                }
++                case MUL -> {
++                    for (int j = 0; j < len; ++j) {
+                         double d0 = output[j];
+-
+-                        output[j] = d0 == 0.0D ? 0.0D : d0 * this.argument2.compute(contextProvider.forIndex(j));
++                        output[j] = d0 == 0.0D ? 0.0D : d0 * arg2.compute(contextProvider.forIndex(j));
+                     }
+-                    break;
+-                case 2:
+-                    double d1 = this.argument2.minValue();
+-
+-                    for (int k = 0; k < output.length; ++k) {
+-                        double d2 = output[k];
+-
+-                        output[k] = d2 < d1 ? d2 : Math.min(d2, this.argument2.compute(contextProvider.forIndex(k)));
++                }
++                case MIN -> {
++                    if (arg2 instanceof DensityFunctions.Constant c) {
++                        double cVal = c.value;
++                        for (int k = 0; k < len; ++k) {
++                            output[k] = Math.min(output[k], cVal);
++                        }
++                    } else {
++                        double d1 = arg2.minValue();
++                        for (int k = 0; k < len; ++k) {
++                            double d2 = output[k];
++                            if (!(d2 < d1)) {
++                                output[k] = Math.min(d2, arg2.compute(contextProvider.forIndex(k)));
++                            }
++                        }
+                     }
+-                    break;
+-                case 3:
+-                    double d3 = this.argument2.maxValue();
+-
+-                    for (int l = 0; l < output.length; ++l) {
+-                        double d4 = output[l];
+-
+-                        output[l] = d4 > d3 ? d4 : Math.max(d4, this.argument2.compute(contextProvider.forIndex(l)));
++                }
++                case MAX -> {
++                    if (arg2 instanceof DensityFunctions.Constant c) {
++                        double cVal = c.value;
++                        for (int l = 0; l < len; ++l) {
++                            output[l] = Math.max(output[l], cVal);
++                        }
++                    } else {
++                        double d3 = arg2.maxValue();
++                        for (int l = 0; l < len; ++l) {
++                            double d4 = output[l];
++                            if (!(d4 > d3)) {
++                                output[l] = Math.max(d4, arg2.compute(contextProvider.forIndex(l)));
++                            }
++                        }
+                     }
++                }
+             }
+-
+         }
+ 
+         @Override

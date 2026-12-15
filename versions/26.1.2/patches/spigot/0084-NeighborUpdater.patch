@@ -1,0 +1,94 @@
+diff --git a/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java
+index fc5b423f7..0f5d51782 100644
+--- a/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java
++++ b/src/main/java/net/minecraft/world/level/redstone/NeighborUpdater.java
+@@ -42,7 +42,31 @@ public interface NeighborUpdater {
+     }
+ 
+     static void executeShapeUpdate(LevelAccessor level, Direction direction, BlockPos pos, BlockPos neighborPos, BlockState neighborState, @Block.UpdateFlags int updateFlags, int updateLimit) {
+-        BlockState blockstate1 = level.getBlockState(pos);
++        BlockState blockstate1 = null;
++        boolean exactServerLevel = level.getClass() == ServerLevel.class;
++        if (exactServerLevel && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)) {
++            ServerLevel sl = (ServerLevel) level;
++            if (!sl.captureTreeGeneration && !sl.captureBlockStates && !sl.isDebug()
++                    && sl.isInValidBounds(pos) && Thread.currentThread() == sl.thread) {
++                int bx = pos.getX();
++                int by = pos.getY();
++                int bz = pos.getZ();
++                net.minecraft.world.level.chunk.LevelChunk chunk = sl.getChunkSource().getFullChunkFast(bx >> 4, bz >> 4);
++                if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class) {
++                    net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                    blockstate1 = section.hasOnlyAir()
++                            ? Blocks.AIR.defaultBlockState()
++                            : section.getBlockState(bx & 15, by & 15, bz & 15);
++                }
++            }
++        }
++        if (blockstate1 == null) {
++            blockstate1 = level.getBlockState(pos);
++        }
++
++        if (exactServerLevel && blockstate1.getClass() == BlockState.class && !blockstate1.pillowOverridesUpdateShape()) {
++            return;
++        }
+ 
+         if ((updateFlags & 128) == 0 || !blockstate1.is(Blocks.REDSTONE_WIRE)) {
+             try {
+@@ -63,6 +87,14 @@ public interface NeighborUpdater {
+     }
+ 
+     static void executeUpdate(Level level, BlockState state, BlockPos pos, Block changedBlock, @Nullable Orientation orientation, boolean movedByPiston) {
++        executeUpdate(level, state, Long.MIN_VALUE, null, 0L, pos, changedBlock, orientation, movedByPiston);
++    }
++
++    static void executeUpdate(Level level, BlockState state, long capturedVersion, BlockPos pos, Block changedBlock, @Nullable Orientation orientation, boolean movedByPiston) {
++        executeUpdate(level, state, capturedVersion, null, 0L, pos, changedBlock, orientation, movedByPiston);
++    }
++
++    static void executeUpdate(Level level, BlockState state, long capturedVersion, net.minecraft.world.level.chunk.@Nullable PalettedContainer<BlockState> states, long statesVersion, BlockPos pos, Block changedBlock, @Nullable Orientation orientation, boolean movedByPiston) {
+         try {
+             // CraftBukkit start
+             // BUKKIT-4923: Ignore Block Physics in Chunk population.
+@@ -70,17 +102,34 @@ public interface NeighborUpdater {
+                 return;
+             }
+ 
+-            CraftWorld cworld = ((ServerLevel) level).getWorld();
++            ServerLevel serverLevel = (ServerLevel) level;
++            CraftWorld cworld = serverLevel.getWorld();
++            // PillowMC: never bypass the sync-event thread check. Re-read listeners
++            // on every update, since callbacks can change registrations mid-chain.
+             if (cworld != null) {
+-                BlockPhysicsEvent event = new BlockPhysicsEvent(CraftBlock.at(level, pos), CraftBlockData.fromData(state));
+-                ((ServerLevel) level).getCraftServer().getPluginManager().callEvent(event);
+-
+-                if (event.isCancelled()) {
+-                    return;
++                org.bukkit.craftbukkit.CraftServer craftServer = serverLevel.getCraftServer();
++                if (!craftServer.isPrimaryThread()
++                        || BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length != 0) {
++                    CraftBlock cb;
++                    if (capturedVersion != Long.MIN_VALUE) {
++                        cb = states != null
++                                ? CraftBlock.atValidated(level, pos, state, capturedVersion, states, statesVersion)
++                                : CraftBlock.atValidated(level, pos, state, capturedVersion);
++                    } else {
++                        cb = CraftBlock.at(level, pos);
++                    }
++                    BlockPhysicsEvent event = new BlockPhysicsEvent(cb, CraftBlockData.sharedReadOnlyData(state));
++                    craftServer.getPluginManager().callEvent(event);
++
++                    if (event.isCancelled()) {
++                        return;
++                    }
+                 }
+             }
+             // CraftBukkit end
+-            state.handleNeighborChanged(level, pos, changedBlock, orientation, movedByPiston);
++            if (state.getClass() != BlockState.class || state.pillowHasNeighborChanged()) {
++                state.handleNeighborChanged(level, pos, changedBlock, orientation, movedByPiston);
++            }
+             // Spigot Start
+         } catch (StackOverflowError ex) {
+             level.lastPhysicsProblem = new BlockPos(pos);

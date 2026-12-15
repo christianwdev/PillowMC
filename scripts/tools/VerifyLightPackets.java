@@ -23,7 +23,7 @@ import net.minecraft.world.level.chunk.LightChunkGetter;
 public final class VerifyLightPackets implements LightChunkGetter {
     public LightChunk getChunkForLighting(int x, int z) { return null; }
     public BlockGetter getLevel() { return EmptyBlockGetter.INSTANCE; }
-    private static final ChunkPos POS = new ChunkPos(-1874999, 1874998);
+    private static ChunkPos POS;
     private static final int MIN = -5;
 
     private static final java.lang.reflect.Method M_SKY_Y_MASK = pktAccessor("skyYMask", "getSkyYMask");
@@ -223,6 +223,7 @@ public final class VerifyLightPackets implements LightChunkGetter {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        POS = new ChunkPos(-1874999, 1874998);
         try {
             var test = new VerifyLightPackets();
             test.differential();

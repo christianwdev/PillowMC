@@ -56,7 +56,6 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.EquipmentSlotGroup;
 import net.minecraft.world.entity.LivingEntity;
@@ -187,11 +186,35 @@ public final class VerifyGameplayPhysicsAudit {
         }
     }
 
-    private static final class StubDedicatedServer extends net.minecraft.server.dedicated.DedicatedServer {
-        StubDedicatedServer() { super(null, null, null, null, null, null, null, null, null, null, null, null); }
-        @Override
-        public RegistryAccess.Frozen registryAccess() {
-            return RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+    public static RegistryAccess.Frozen stubRegistryAccess() {
+        return RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+    }
+
+    private static Class<?> stubDedicatedServerClass() throws Exception {
+        var dedDesc = java.lang.constant.ClassDesc.of("net.minecraft.server.dedicated.DedicatedServer");
+        var regAccessDesc = java.lang.constant.ClassDesc.of("net.minecraft.core.RegistryAccess$Frozen");
+        var ownerDesc = java.lang.constant.ClassDesc.of(VerifyGameplayPhysicsAudit.class.getName());
+        var stubDesc = java.lang.constant.ClassDesc.of(VerifyGameplayPhysicsAudit.class.getName() + "$StubDedicatedServerDyn");
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(stubDesc, cb -> {
+            cb.withSuperclass(dedDesc);
+            cb.withMethodBody("registryAccess",
+                    java.lang.constant.MethodTypeDesc.of(regAccessDesc),
+                    java.lang.reflect.AccessFlag.PUBLIC.mask(),
+                    cob -> {
+                        cob.invokestatic(ownerDesc, "stubRegistryAccess", java.lang.constant.MethodTypeDesc.of(regAccessDesc));
+                        cob.areturn();
+                    });
+        });
+        return java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+    }
+
+    private static EntityType<?> entityTypeCompat(String name) throws Exception {
+        try {
+            return (EntityType<?>) Class.forName("net.minecraft.world.entity.EntityTypes").getField(name).get(null);
+        } catch (ClassNotFoundException e) {
+            return (EntityType<?>) EntityType.class.getField(name).get(null);
         }
     }
 
@@ -200,7 +223,7 @@ public final class VerifyGameplayPhysicsAudit {
         theUnsafe.setAccessible(true);
         UNSAFE = (sun.misc.Unsafe) theUnsafe.get(null);
 
-        MinecraftServer stubConsole = (MinecraftServer) UNSAFE.allocateInstance(StubDedicatedServer.class);
+        MinecraftServer stubConsole = (MinecraftServer) UNSAFE.allocateInstance(stubDedicatedServerClass());
         STUB_CONSOLE = stubConsole;
         Field srvThread = MinecraftServer.class.getDeclaredField("serverThread");
         srvThread.setAccessible(true);
@@ -417,14 +440,21 @@ public final class VerifyGameplayPhysicsAudit {
                 "EnchantmentHelper.runIterationOnEquipment must deliver real OFFHAND enchantment level 3, got " + receivedEnchants);
 
         // Verify collectEquipmentChanges reports the grown OFFHAND item
-        Field lastEquipField = LivingEntity.class.getDeclaredField("lastEquipmentItems");
-        lastEquipField.setAccessible(true);
         @SuppressWarnings("unchecked")
-        Map<EquipmentSlot, ItemStack> lastItems = (Map<EquipmentSlot, ItemStack>) lastEquipField.get(dummy);
-        Method collectChanges = LivingEntity.class.getDeclaredMethod("collectEquipmentChanges", Map.class);
-        collectChanges.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<EquipmentSlot, ItemStack> changes = (Map<EquipmentSlot, ItemStack>) collectChanges.invoke(dummy, lastItems);
+        Map<EquipmentSlot, ItemStack> changes;
+        try {
+            Field lastEquipField = LivingEntity.class.getDeclaredField("lastEquipmentItems");
+            lastEquipField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<EquipmentSlot, ItemStack> lastItems = (Map<EquipmentSlot, ItemStack>) lastEquipField.get(dummy);
+            Method collectChanges = LivingEntity.class.getDeclaredMethod("collectEquipmentChanges", Map.class);
+            collectChanges.setAccessible(true);
+            changes = (Map<EquipmentSlot, ItemStack>) collectChanges.invoke(dummy, lastItems);
+        } catch (NoSuchMethodException | NoSuchFieldException legacy) {
+            Method collectChanges = LivingEntity.class.getDeclaredMethod("collectEquipmentChanges");
+            collectChanges.setAccessible(true);
+            changes = (Map<EquipmentSlot, ItemStack>) collectChanges.invoke(dummy);
+        }
         check(changes != null && changes.containsKey(EquipmentSlot.OFFHAND) && changes.get(EquipmentSlot.OFFHAND) == stack,
                 "collectEquipmentChanges() must report grown OFFHAND item");
 
@@ -1096,7 +1126,7 @@ public final class VerifyGameplayPhysicsAudit {
         levelF.set(probe, walkLevel);
         Field probeTypeF = Entity.class.getDeclaredField("type");
         probeTypeF.setAccessible(true);
-        probeTypeF.set(probe, EntityTypes.COW);
+        probeTypeF.set(probe, entityTypeCompat("COW"));
         Field dimsF = Entity.class.getDeclaredField("dimensions");
         dimsF.setAccessible(true);
         dimsF.set(probe, EntityDimensions.fixed(0.6F, 1.8F));
@@ -2972,16 +3002,17 @@ public final class VerifyGameplayPhysicsAudit {
         posF.set(mob, new Vec3(0.0, 64.0, 0.0));
         Field typeF = Entity.class.getDeclaredField("type");
         typeF.setAccessible(true);
-        typeF.set(mob, EntityTypes.COW);
+        EntityType<?> cowType = entityTypeCompat("COW");
+        typeF.set(mob, cowType);
 
         // Allocate an exact ServerPlayer (so candidate.getClass() == ServerPlayer.class!)
         ServerPlayer player = (ServerPlayer) UNSAFE.allocateInstance(ServerPlayer.class);
         EntityEquipment playerEq = new EntityEquipment();
-        // Give player WHEAT in main hand AND (on 26.3+) a helmet with MOB_VISIBILITY = 6.0F for EntityTypes.COW!
+        // Give player WHEAT in main hand AND (on 26.3+) a helmet with MOB_VISIBILITY = 6.0F for COW!
         playerEq.set(EquipmentSlot.MAINHAND, new ItemStack(Items.WHEAT, 1));
         ItemStack visHelmet = new ItemStack(Items.LEATHER_HELMET, 1);
         visHelmet.set(DataComponents.EQUIPPABLE, Equippable.builder(EquipmentSlot.HEAD).build());
-        boolean hasMobVisibility = setMobVisibilityCompat(visHelmet, HolderSet.direct(EntityTypes.COW.builtInRegistryHolder()), 6.0F);
+        boolean hasMobVisibility = setMobVisibilityCompat(visHelmet, HolderSet.direct(cowType.builtInRegistryHolder()), 6.0F);
         playerEq.set(EquipmentSlot.HEAD, visHelmet);
 
         Field eqF = LivingEntity.class.getDeclaredField("equipment");
@@ -3116,7 +3147,7 @@ public final class VerifyGameplayPhysicsAudit {
 
         if (hasMobVisibility) {
             // Construct this last because MobVisibility tracks non-finite components for the lifetime of the JVM.
-            setMobVisibilityCompat(visHelmet, HolderSet.direct(EntityTypes.COW.builtInRegistryHolder()), Float.NaN);
+            setMobVisibilityCompat(visHelmet, HolderSet.direct(cowType.builtInRegistryHolder()), Float.NaN);
             emptyPlayerEq.set(EquipmentSlot.HEAD, visHelmet);
             posF.set(player, new Vec3(105.0, 64.0, 0.0));
             check(Double.isNaN(getVisibilityPercentCompat(player, level, mob)), "Expected NaN visibility from the equipped helmet");

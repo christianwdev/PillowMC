@@ -1,0 +1,189 @@
+diff --git a/src/main/java/net/minecraft/util/Util.java b/src/main/java/net/minecraft/util/Util.java
+index adb1399..fe3457c 100644
+--- a/src/main/java/net/minecraft/util/Util.java
++++ b/src/main/java/net/minecraft/util/Util.java
+@@ -100,6 +100,12 @@ public class Util {
+     private static final int DEFAULT_SAFE_FILE_OPERATION_RETRIES = 10;
+     private static final String MAX_THREADS_SYSTEM_PROPERTY = "max.bg.threads";
+     private static final TracingExecutor BACKGROUND_EXECUTOR = makeExecutor("Main");
++    // Terrain jobs can fill the entire work-stealing pool. Give lighting
++    // bounded capacity across worlds. A light job can join a block job, so
++    // the two stages must never compete for the same fixed pool.
++    private static final int LIGHT_THREADS = Math.min(4, maxAllowedExecutorThreads() / 8);
++    private static final TracingExecutor LIGHT_EXECUTOR = makeLightExecutor("Light-");
++    private static final TracingExecutor BLOCK_LIGHT_EXECUTOR = makeLightExecutor("BlockLight-");
+     private static final TracingExecutor IO_POOL = makeIoExecutor("IO-Worker-", false);
+     private static final TracingExecutor DOWNLOAD_POOL = makeIoExecutor("Download-", true);
+     private static final DateTimeFormatter FILENAME_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss", Locale.ROOT);
+@@ -131,8 +137,9 @@ public class Util {
+         return Collectors.toCollection(Lists::newArrayList);
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T extends Comparable<T>> String getPropertyName(Property<T> key, Object value) {
+-        return key.getName((Comparable) value);
++        return key.getName((T) value);
+     }
+ 
+     public static String makeDescriptionId(String prefix, @Nullable Identifier location) {
+@@ -164,6 +171,7 @@ public class Util {
+         } else {
+             AtomicInteger atomicinteger = new AtomicInteger(1);
+ 
++            // PillowMC: cap maximumPoolSize == parallelism so blocking IO .join() calls never spawn 100+ runaway ForkJoinPool compensator threads
+             executorservice = new ForkJoinPool(i, (forkjoinpool) -> {
+                 final String s1 = "Worker-" + name + "-" + atomicinteger.getAndIncrement();
+                 ForkJoinWorkerThread forkjoinworkerthread = new ForkJoinWorkerThread(forkjoinpool) {
+@@ -184,18 +192,27 @@ public class Util {
+                 };
+ 
+                 forkjoinworkerthread.setName(s1);
++                if (i >= Runtime.getRuntime().availableProcessors()) {
++                    forkjoinworkerthread.setPriority(Thread.NORM_PRIORITY - 1);
++                }
+                 return forkjoinworkerthread;
+-            }, Util::onThreadException, true);
++            }, Util::onThreadException, true, i, i, 0, (pool) -> true, 60L, TimeUnit.SECONDS);
+         }
+ 
+         return new TracingExecutor(executorservice);
+     }
+ 
+     public static int maxAllowedExecutorThreads() {
+-        return Mth.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, getMaxThreads());
++        int cpus = Runtime.getRuntime().availableProcessors();
++        int explicit = getExplicitMaxThreads();
++        if (explicit > 0) {
++            return Mth.clamp(cpus, 1, explicit);
++        }
++        int limit = cpus <= 4 ? cpus : cpus - 1;
++        return Mth.clamp(limit, 1, getDefaultMaxThreads());
+     }
+ 
+-    private static int getMaxThreads() {
++    private static int getExplicitMaxThreads() {
+         String s = System.getProperty("max.bg.threads");
+ 
+         if (s != null) {
+@@ -211,7 +228,19 @@ public class Util {
+                 Util.LOGGER.error("Could not parse {} property value '{}'. Should be an integer value between 1 and {}.", new Object[]{"max.bg.threads", s, 255});
+             }
+         }
++        return -1;
++    }
+ 
++    private static int getDefaultMaxThreads() {
++        // PillowMC: on small heaps (<= 768 MiB, e.g. 512 MiB / Raspberry Pi) without an explicit -Dmax.bg.threads,
++        // cap default background workers so high-core hosts don't spawn dozens of concurrent worldgen arenas into a small heap.
++        long maxHeap = Runtime.getRuntime().maxMemory();
++        if (maxHeap <= 576L * 1024L * 1024L) {
++            return 2;
++        }
++        if (maxHeap <= 768L * 1024L * 1024L) {
++            return 4;
++        }
+         return 255;
+     }
+ 
+@@ -219,6 +248,20 @@ public class Util {
+         return Util.BACKGROUND_EXECUTOR;
+     }
+ 
++    private static TracingExecutor makeLightExecutor(String prefix) {
++        if (LIGHT_THREADS == 0) return BACKGROUND_EXECUTOR;
++        return new TracingExecutor(Executors.newFixedThreadPool(LIGHT_THREADS,
++                Thread.ofPlatform().daemon().name(prefix, 1).uncaughtExceptionHandler(Util::onThreadException).factory()));
++    }
++
++    public static Executor lightExecutor(Executor fallback) {
++        return LIGHT_THREADS == 0 ? fallback : LIGHT_EXECUTOR;
++    }
++
++    public static TracingExecutor blockLightExecutor() {
++        return BLOCK_LIGHT_EXECUTOR;
++    }
++
+     public static TracingExecutor ioPool() {
+         return Util.IO_POOL;
+     }
+@@ -228,6 +271,10 @@ public class Util {
+     }
+ 
+     public static void shutdownExecutors() {
++        if (LIGHT_THREADS != 0) {
++            LIGHT_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
++            BLOCK_LIGHT_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
++        }
+         Util.BACKGROUND_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
+         Util.IO_POOL.shutdownAndAwait(3L, TimeUnit.SECONDS);
+     }
+@@ -341,8 +388,9 @@ public class Util {
+         };
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T> Predicate<T> allOf(Predicate<? super T> condition) {
+-        return condition;
++        return (Predicate<T>) condition;
+     }
+ 
+     public static <T> Predicate<T> allOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
+@@ -421,8 +469,9 @@ public class Util {
+         };
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public static <T> Predicate<T> anyOf(Predicate<? super T> condition1) {
+-        return condition1;
++        return (Predicate<T>) condition1;
+     }
+ 
+     public static <T> Predicate<T> anyOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
+@@ -607,7 +656,7 @@ public class Util {
+     public static <K extends Enum<K>, V> Map<K, V> makeEnumMap(Class<K> keyType, Function<K, V> function) {
+         EnumMap<K, V> enummap = new EnumMap(keyType);
+ 
+-        for (K k0 : (Enum[]) keyType.getEnumConstants()) {
++        for (K k0 : keyType.getEnumConstants()) {
+             enummap.put(k0, function.apply(k0));
+         }
+ 
+@@ -669,11 +718,12 @@ public class Util {
+         CompletableFuture<?>[] acompletablefuture = new CompletableFuture[futures.size()];
+ 
+         for (int i = 0; i < futures.size(); ++i) {
+-            acompletablefuture[i] = ((CompletableFuture) futures.get(i)).whenComplete((object, throwable) -> {
++            final int idx = i;
++            acompletablefuture[i] = futures.get(i).whenComplete((object, throwable) -> {
+                 if (throwable != null) {
+                     failureHandler.accept(throwable);
+                 } else {
+-                    objectarraylist.set(i, object);
++                    objectarraylist.set(idx, object);
+                 }
+ 
+             });
+@@ -1178,19 +1228,19 @@ public class Util {
+     }
+ 
+     public static <T> List<T> copyAndAdd(List<T> list, T element) {
+-        return ImmutableList.builderWithExpectedSize(list.size() + 1).addAll(list).add(element).build();
++        return ImmutableList.<T>builderWithExpectedSize(list.size() + 1).addAll(list).add(element).build();
+     }
+ 
+     public static <T> List<T> copyAndAdd(List<T> list, T... elements) {
+-        return ImmutableList.builderWithExpectedSize(list.size() + elements.length).addAll(list).add(elements).build();
++        return ImmutableList.<T>builderWithExpectedSize(list.size() + elements.length).addAll(list).add(elements).build();
+     }
+ 
+     public static <T> List<T> copyAndAdd(T element, List<T> list) {
+-        return ImmutableList.builderWithExpectedSize(list.size() + 1).add(element).addAll(list).build();
++        return ImmutableList.<T>builderWithExpectedSize(list.size() + 1).add(element).addAll(list).build();
+     }
+ 
+     public static <K, V> Map<K, V> copyAndPut(Map<K, V> map, K key, V value) {
+-        return ImmutableMap.builderWithExpectedSize(map.size() + 1).putAll(map).put(key, value).buildKeepingLast();
++        return ImmutableMap.<K, V>builderWithExpectedSize(map.size() + 1).putAll(map).put(key, value).buildKeepingLast();
+     }
+ 
+     public static enum OS {

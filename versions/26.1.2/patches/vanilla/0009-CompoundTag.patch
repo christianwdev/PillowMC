@@ -1,0 +1,100 @@
+diff --git a/src/main/java/net/minecraft/nbt/CompoundTag.java b/src/main/java/net/minecraft/nbt/CompoundTag.java
+index f06d001..9a3dba4 100644
+--- a/src/main/java/net/minecraft/nbt/CompoundTag.java
++++ b/src/main/java/net/minecraft/nbt/CompoundTag.java
+@@ -59,7 +59,7 @@ public final class CompoundTag implements Tag {
+ 
+         private static CompoundTag loadCompound(DataInput input, NbtAccounter accounter) throws IOException {
+             accounter.accountBytes(48L);
+-            Map<String, Tag> map = Maps.newHashMap();
++            Map<String, Tag> map = new HashMap<>(4); // PillowMC: compact initial capacity with full JDK treeification DoS resistance
+ 
+             byte b0;
+ 
+@@ -188,15 +188,14 @@ public final class CompoundTag implements Tag {
+     }
+ 
+     public CompoundTag() {
+-        this(new HashMap());
++        this(new HashMap<>(4)); // PillowMC: compact initial capacity with full JDK treeification DoS resistance
+     }
+ 
+     @Override
+     public void write(DataOutput output) throws IOException {
+-        for (String s : this.tags.keySet()) {
+-            Tag tag = (Tag) this.tags.get(s);
+-
+-            writeNamedTag(s, tag, output);
++        // PillowMC: iterate entrySet directly to eliminate per-key second HashMap lookup
++        for (Map.Entry<String, Tag> entry : this.tags.entrySet()) {
++            writeNamedTag(entry.getKey(), entry.getValue(), output);
+         }
+ 
+         output.writeByte(0);
+@@ -207,9 +206,9 @@ public final class CompoundTag implements Tag {
+         int i = 48;
+ 
+         for (Map.Entry<String, Tag> map_entry : this.tags.entrySet()) {
+-            i += 28 + 2 * ((String) map_entry.getKey()).length();
++            i += 28 + 2 * map_entry.getKey().length();
+             i += 36;
+-            i += ((Tag) map_entry.getValue()).sizeInBytes();
++            i += map_entry.getValue().sizeInBytes();
+         }
+ 
+         return i;
+@@ -397,17 +396,7 @@ public final class CompoundTag implements Tag {
+         Object object = this.tags.get(name);
+ 
+         if (object instanceof StringTag stringtag) {
+-            StringTag stringtag1 = stringtag;
+-
+-            try {
+-                s2 = stringtag1.value();
+-            } catch (Throwable throwable) {
+-                throw new MatchException(throwable.toString(), throwable);
+-            }
+-
+-            String s3 = s2;
+-
+-            return s3;
++            return stringtag.value();
+         } else {
+             return defaultValue;
+         }
+@@ -496,17 +485,16 @@ public final class CompoundTag implements Tag {
+     }
+ 
+     protected CompoundTag shallowCopy() {
+-        return new CompoundTag(new HashMap(this.tags));
++        return new CompoundTag(new HashMap<>(this.tags));
+     }
+ 
+     @Override
+     public CompoundTag copy() {
+-        HashMap<String, Tag> hashmap = new HashMap();
+-
+-        this.tags.forEach((s, tag) -> {
+-            hashmap.put(s, tag.copy());
+-        });
+-        return new CompoundTag(hashmap);
++        HashMap<String, Tag> copy = HashMap.newHashMap(this.tags.size());
++        for (Map.Entry<String, Tag> e : this.tags.entrySet()) {
++            copy.put(e.getKey(), e.getValue().copy());
++        }
++        return new CompoundTag(copy);
+     }
+ 
+     @Override
+@@ -544,8 +532,9 @@ public final class CompoundTag implements Tag {
+     }
+ 
+     public CompoundTag merge(CompoundTag other) {
+-        for (String s : other.tags.keySet()) {
+-            Tag tag = (Tag) other.tags.get(s);
++        for (Map.Entry<String, Tag> e : other.tags.entrySet()) {
++            String s = e.getKey();
++            Tag tag = e.getValue();
+ 
+             if (tag instanceof CompoundTag compoundtag1) {
+                 Object object = this.tags.get(s);

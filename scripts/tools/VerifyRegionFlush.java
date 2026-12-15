@@ -24,7 +24,9 @@ public final class VerifyRegionFlush {
         var calls = new AtomicIntegerArray(19);
         var started = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
-        try (var storage = new RegionFileStorage(info, dir, false);
+        var rfsCtor = RegionFileStorage.class.getDeclaredConstructor(RegionStorageInfo.class, Path.class, boolean.class);
+        rfsCtor.setAccessible(true);
+        try (var storage = rfsCtor.newInstance(info, dir, false);
              var executor = Executors.newSingleThreadExecutor()) {
             storage.flush();
             for (int i = 0; i < calls.length(); ++i) {

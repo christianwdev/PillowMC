@@ -1,0 +1,64 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/src/main/java/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 1061108..e5571df 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/src/main/java/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -62,24 +62,43 @@ public class AcquirePoi {
+                             mutablelong.setValue(k + 20L + (long) randomsource.nextInt(20));
+                             PoiManager poimanager = serverlevel.getPoiManager();
+ 
+-                            long2objectmap.long2ObjectEntrySet().removeIf((entry) -> {
+-                                return !((AcquirePoi.JitteredLinearRetry) entry.getValue()).isStillValid(k);
+-                            });
+-                            Predicate<BlockPos> predicate1 = (blockpos) -> {
+-                                AcquirePoi.JitteredLinearRetry acquirepoi_jitteredlinearretry = (AcquirePoi.JitteredLinearRetry) long2objectmap.get(blockpos.asLong());
+-
+-                                if (acquirepoi_jitteredlinearretry == null) {
+-                                    return true;
+-                                } else if (!acquirepoi_jitteredlinearretry.shouldRetry(k)) {
+-                                    return false;
++                            if (!long2objectmap.isEmpty()) {
++                                long2objectmap.long2ObjectEntrySet().removeIf((entry) -> {
++                                    return !((AcquirePoi.JitteredLinearRetry) entry.getValue()).isStillValid(k);
++                                });
++                            }
++                            Set<Pair<Holder<PoiType>, BlockPos>> set;
++                            if (long2objectmap.isEmpty()) {
++                                // PillowMC: concentric ring early-pruning top-5 lookup when no retry side effects exist
++                                java.util.List<Pair<Holder<PoiType>, BlockPos>> candidates = poimanager.findClosestNWithType(poiType, pathfindermob.blockPosition(), 48, PoiManager.Occupancy.HAS_SPACE, 5);
++                                if (candidates.isEmpty()) {
++                                    set = Set.of();
+                                 } else {
+-                                    acquirepoi_jitteredlinearretry.markAttempt(k);
+-                                    return true;
++                                    set = new HashSet<>();
++                                    for (int idx = 0, cn = candidates.size(); idx < cn; ++idx) {
++                                        Pair<Holder<PoiType>, BlockPos> pair = candidates.get(idx);
++                                        if (validPoi.test(serverlevel, pair.getSecond())) {
++                                            set.add(pair);
++                                        }
++                                    }
+                                 }
+-                            };
+-                            Set<Pair<Holder<PoiType>, BlockPos>> set = (Set) poimanager.findAllClosestFirstWithType(poiType, predicate1, pathfindermob.blockPosition(), 48, PoiManager.Occupancy.HAS_SPACE).limit(5L).filter((pair) -> {
+-                                return validPoi.test(serverlevel, (BlockPos) pair.getSecond());
+-                            }).collect(Collectors.toSet());
++                            } else {
++                                Predicate<BlockPos> predicate1 = (blockpos) -> {
++                                    AcquirePoi.JitteredLinearRetry acquirepoi_jitteredlinearretry = (AcquirePoi.JitteredLinearRetry) long2objectmap.get(blockpos.asLong());
++
++                                    if (acquirepoi_jitteredlinearretry == null) {
++                                        return true;
++                                    } else if (!acquirepoi_jitteredlinearretry.shouldRetry(k)) {
++                                        return false;
++                                    } else {
++                                        acquirepoi_jitteredlinearretry.markAttempt(k);
++                                        return true;
++                                    }
++                                };
++                                set = (Set) poimanager.findAllClosestFirstWithType(poiType, predicate1, pathfindermob.blockPosition(), 48, PoiManager.Occupancy.HAS_SPACE).limit(5L).filter((pair) -> {
++                                    return validPoi.test(serverlevel, (BlockPos) pair.getSecond());
++                                }).collect(Collectors.toSet());
++                            }
+                             Path path = findPathToPois(pathfindermob, set);
+ 
+                             if (path != null && path.canReach()) {

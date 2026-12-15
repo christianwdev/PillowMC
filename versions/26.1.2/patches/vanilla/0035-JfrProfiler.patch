@@ -1,0 +1,132 @@
+diff --git a/src/main/java/net/minecraft/util/profiling/jfr/JfrProfiler.java b/src/main/java/net/minecraft/util/profiling/jfr/JfrProfiler.java
+index bec2573..cbca827 100644
+--- a/src/main/java/net/minecraft/util/profiling/jfr/JfrProfiler.java
++++ b/src/main/java/net/minecraft/util/profiling/jfr/JfrProfiler.java
+@@ -65,6 +65,8 @@ public class JfrProfiler implements JvmProfiler {
+     private static final DateTimeFormatter DATE_TIME_FORMATTER = (new DateTimeFormatterBuilder()).appendPattern("yyyy-MM-dd-HHmmss").toFormatter(Locale.ROOT).withZone(ZoneId.systemDefault());
+     private static final JfrProfiler INSTANCE = new JfrProfiler();
+     private @Nullable Recording recording;
++    // PillowMC: fast volatile flag avoiding per-packet/per-chunk JFR EventType.isEnabled() overhead when no recording is running
++    private volatile boolean anyRecordingActive;
+     private int currentFPS;
+     private float currentAverageTickTimeServer;
+     private final Map<String, NetworkSummaryEvent.SumAggregation> networkTrafficByAddress = new ConcurrentHashMap();
+@@ -93,6 +95,7 @@ public class JfrProfiler implements JvmProfiler {
+             }
+ 
+             public void recordingStateChanged(Recording rec) {
++                JfrProfiler.this.refreshRecordingActive();
+                 switch (rec.getState()) {
+                     case STOPPED:
+                         JfrProfiler.this.registerPeriodicEvents();
+@@ -104,6 +107,18 @@ public class JfrProfiler implements JvmProfiler {
+                 }
+             }
+         });
++        this.refreshRecordingActive();
++    }
++
++    private synchronized void refreshRecordingActive() {
++        boolean active = false;
++        for (Recording r : FlightRecorder.getFlightRecorder().getRecordings()) {
++            if (r.getState() == jdk.jfr.RecordingState.RUNNING) {
++                active = true;
++                break;
++            }
++        }
++        this.anyRecordingActive = active;
+     }
+ 
+     private void registerPeriodicEvents() {
+@@ -171,7 +186,7 @@ public class JfrProfiler implements JvmProfiler {
+                 String s = JfrProfiler.DATE_TIME_FORMATTER.format(Instant.now());
+ 
+                 this.recording = (Recording) Util.make(new Recording(configuration), (recording) -> {
+-                    List list = JfrProfiler.CUSTOM_EVENTS;
++                    List<Class<? extends Event>> list = JfrProfiler.CUSTOM_EVENTS;
+ 
+                     Objects.requireNonNull(recording);
+                     list.forEach(recording::enable);
+@@ -225,7 +240,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public void onClientTick(int fps) {
+-        if (ClientFpsEvent.TYPE.isEnabled()) {
++        if (this.anyRecordingActive && ClientFpsEvent.TYPE.isEnabled()) {
+             this.currentFPS = fps;
+         }
+ 
+@@ -233,7 +248,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public void onServerTick(float currentAverageTickTime) {
+-        if (ServerTickTimeEvent.TYPE.isEnabled()) {
++        if (this.anyRecordingActive && ServerTickTimeEvent.TYPE.isEnabled()) {
+             this.currentAverageTickTimeServer = currentAverageTickTime;
+         }
+ 
+@@ -241,6 +256,9 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public void onPacketReceived(ConnectionProtocol protocol, PacketType<?> packetId, SocketAddress remoteAddress, int readableBytes) {
++        if (!this.anyRecordingActive) {
++            return;
++        }
+         if (PacketReceivedEvent.TYPE.isEnabled()) {
+             (new PacketReceivedEvent(protocol.id(), packetId.flow().id(), packetId.id().toString(), remoteAddress, readableBytes)).commit();
+         }
+@@ -253,6 +271,9 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public void onPacketSent(ConnectionProtocol protocol, PacketType<?> packetId, SocketAddress remoteAddress, int writtenBytes) {
++        if (!this.anyRecordingActive) {
++            return;
++        }
+         if (PacketSentEvent.TYPE.isEnabled()) {
+             (new PacketSentEvent(protocol.id(), packetId.flow().id(), packetId.id().toString(), remoteAddress, writtenBytes)).commit();
+         }
+@@ -269,7 +290,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public void onRegionFileRead(RegionStorageInfo info, ChunkPos pos, RegionFileVersion version, int readBytes) {
+-        if (ChunkRegionReadEvent.TYPE.isEnabled()) {
++        if (this.anyRecordingActive && ChunkRegionReadEvent.TYPE.isEnabled()) {
+             (new ChunkRegionReadEvent(info, pos, version, readBytes)).commit();
+         }
+ 
+@@ -277,7 +298,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public void onRegionFileWrite(RegionStorageInfo info, ChunkPos pos, RegionFileVersion version, int writtenBytes) {
+-        if (ChunkRegionWriteEvent.TYPE.isEnabled()) {
++        if (this.anyRecordingActive && ChunkRegionWriteEvent.TYPE.isEnabled()) {
+             (new ChunkRegionWriteEvent(info, pos, version, writtenBytes)).commit();
+         }
+ 
+@@ -285,7 +306,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public @Nullable ProfiledDuration onWorldLoadedStarted() {
+-        if (!WorldLoadFinishedEvent.TYPE.isEnabled()) {
++        if (!this.anyRecordingActive || !WorldLoadFinishedEvent.TYPE.isEnabled()) {
+             return null;
+         } else {
+             WorldLoadFinishedEvent worldloadfinishedevent = new WorldLoadFinishedEvent();
+@@ -299,7 +320,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public @Nullable ProfiledDuration onChunkGenerate(ChunkPos pos, ResourceKey<Level> dimension, String name) {
+-        if (!ChunkGenerationEvent.TYPE.isEnabled()) {
++        if (!this.anyRecordingActive || !ChunkGenerationEvent.TYPE.isEnabled()) {
+             return null;
+         } else {
+             ChunkGenerationEvent chunkgenerationevent = new ChunkGenerationEvent(pos, dimension, name);
+@@ -313,7 +334,7 @@ public class JfrProfiler implements JvmProfiler {
+ 
+     @Override
+     public @Nullable ProfiledDuration onStructureGenerate(ChunkPos sourceChunkPos, ResourceKey<Level> dimension, Holder<Structure> structure) {
+-        if (!StructureGenerationEvent.TYPE.isEnabled()) {
++        if (!this.anyRecordingActive || !StructureGenerationEvent.TYPE.isEnabled()) {
+             return null;
+         } else {
+             StructureGenerationEvent structuregenerationevent = new StructureGenerationEvent(sourceChunkPos, structure, dimension);
