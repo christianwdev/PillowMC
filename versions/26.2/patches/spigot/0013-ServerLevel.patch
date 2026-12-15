@@ -1,0 +1,1213 @@
+diff --git a/src/main/java/net/minecraft/server/level/ServerLevel.java b/src/main/java/net/minecraft/server/level/ServerLevel.java
+index 539702a02..1f21fbb73 100644
+--- a/src/main/java/net/minecraft/server/level/ServerLevel.java
++++ b/src/main/java/net/minecraft/server/level/ServerLevel.java
+@@ -222,7 +222,679 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private static final int EMPTY_TIME_NO_TICK = 300;
+     private static final int MAX_SCHEDULED_TICKS_PER_TICK = 65536;
+     private static final AtomicInteger ENTITY_COUNTER = new AtomicInteger();
+-    private final List<ServerPlayer> players = Lists.newArrayList();
++    private final List<ServerPlayer> players = new TrackedPlayerList();
++    private boolean pillowInternalPlayerListOp;
++    private boolean pillowPlayersExternallyMutated;
++
++    // PillowMC: detect direct external mutations of the exposed players() list so spatial grid & cached playerMap verification fall back cleanly
++    private final class TrackedPlayerList extends java.util.ArrayList<ServerPlayer> {
++        private void noteMutation() {
++            if (!ServerLevel.this.pillowInternalPlayerListOp) {
++                ServerLevel.this.pillowPlayersExternallyMutated = true;
++                ++ServerLevel.this.pillowPlayerPosGen;
++                ServerLevel.this.clearNonSpecPlayerCache();
++            }
++        }
++
++        @Override
++        public ServerPlayer set(int index, ServerPlayer element) {
++            this.noteMutation();
++            return super.set(index, element);
++        }
++
++        @Override
++        public boolean add(ServerPlayer e) {
++            this.noteMutation();
++            return super.add(e);
++        }
++
++        @Override
++        public void add(int index, ServerPlayer element) {
++            this.noteMutation();
++            super.add(index, element);
++        }
++
++        @Override
++        public boolean addAll(Collection<? extends ServerPlayer> c) {
++            this.noteMutation();
++            return super.addAll(c);
++        }
++
++        @Override
++        public boolean addAll(int index, Collection<? extends ServerPlayer> c) {
++            this.noteMutation();
++            return super.addAll(index, c);
++        }
++
++        @Override
++        public ServerPlayer remove(int index) {
++            this.noteMutation();
++            return super.remove(index);
++        }
++
++        @Override
++        public boolean remove(Object o) {
++            this.noteMutation();
++            return super.remove(o);
++        }
++
++        @Override
++        public boolean removeAll(Collection<?> c) {
++            this.noteMutation();
++            return super.removeAll(c);
++        }
++
++        @Override
++        public boolean retainAll(Collection<?> c) {
++            this.noteMutation();
++            return super.retainAll(c);
++        }
++
++        @Override
++        public void clear() {
++            this.noteMutation();
++            super.clear();
++        }
++
++        @Override
++        protected void removeRange(int fromIndex, int toIndex) {
++            this.noteMutation();
++            super.removeRange(fromIndex, toIndex);
++        }
++
++        @Override
++        public boolean removeIf(Predicate<? super ServerPlayer> filter) {
++            this.noteMutation();
++            return super.removeIf(filter);
++        }
++
++        @Override
++        public void replaceAll(java.util.function.UnaryOperator<ServerPlayer> operator) {
++            this.noteMutation();
++            super.replaceAll(operator);
++        }
++
++        @Override
++        public void sort(java.util.Comparator<? super ServerPlayer> c) {
++            this.noteMutation();
++            super.sort(c);
++        }
++
++        @Override
++        public void addFirst(ServerPlayer element) {
++            this.noteMutation();
++            super.addFirst(element);
++        }
++
++        @Override
++        public void addLast(ServerPlayer element) {
++            this.noteMutation();
++            super.addLast(element);
++        }
++
++        @Override
++        public ServerPlayer removeFirst() {
++            this.noteMutation();
++            return super.removeFirst();
++        }
++
++        @Override
++        public ServerPlayer removeLast() {
++            this.noteMutation();
++            return super.removeLast();
++        }
++
++        @Override
++        public List<ServerPlayer> subList(int fromIndex, int toIndex) {
++            this.noteMutation();
++            return super.subList(fromIndex, toIndex);
++        }
++
++        @Override
++        public List<ServerPlayer> reversed() {
++            this.noteMutation();
++            return super.reversed();
++        }
++    }
++    // PillowMC: coarse 64x64 (coord >> 6) spatial player grid for O(local) PlayerSensor queries on high-player servers
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer>> pillowPlayerGrid = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++    private long pillowPlayerGridMask;
++    private final it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap pillowPlayerGridCell = new it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap();
++
++    private static long playerGridBit(int gx, int gz) {
++        return 1L << (((gx & 7) << 3) | (gz & 7));
++    }
++
++    private void rebuildPlayerGridMask() {
++        long mask = 0L;
++        it.unimi.dsi.fastutil.longs.LongIterator it = this.pillowPlayerGrid.keySet().iterator();
++        while (it.hasNext()) {
++            long cell = it.nextLong();
++            mask |= playerGridBit((int) cell, (int) (cell >>> 32));
++        }
++        this.pillowPlayerGridMask = mask;
++    }
++    private final it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap pillowPlayerListIndex = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap();
++    // PillowMC: track custom ServerPlayer subclasses or non-finite player positions so Mob.checkDespawn fast path preserves exact Vanilla distance semantics
++    private int pillowNonStandardPlayerCount;
++    private boolean pillowHasNonFinitePlayer;
++    // PillowMC: monotonic generation incremented on any player add/remove/move/gamemode change for NaturalSpawner nearPlayers cache validation
++    public long pillowPlayerPosGen;
++    // PillowMC: L1-hot flat SoA coordinate cache for non-spectator players (synced to pillowPlayerPosGen + Vec3 identity guard)
++    private long pillowNonSpecCacheGen = Long.MIN_VALUE;
++    private boolean pillowNonSpecCacheValid;
++    private double[] pillowNonSpecCoords = new double[0];
++    private ServerPlayer[] pillowNonSpecPlayers = new ServerPlayer[0];
++    private Vec3[] pillowNonSpecPosRefs = new Vec3[0];
++    private int pillowNonSpecCount;
++
++    private void clearNonSpecPlayerCache() {
++        if (this.pillowNonSpecCount > 0) {
++            java.util.Arrays.fill(this.pillowNonSpecPlayers, 0, this.pillowNonSpecCount, null);
++            java.util.Arrays.fill(this.pillowNonSpecPosRefs, 0, this.pillowNonSpecCount, null);
++            this.pillowNonSpecCount = 0;
++        }
++        this.pillowNonSpecCacheValid = false;
++        this.pillowNonSpecCacheGen = Long.MIN_VALUE;
++    }
++
++    private boolean ensureNonSpecPlayerCache() {
++        long gen = this.pillowPlayerPosGen;
++        if (this.pillowNonSpecCacheGen == gen) {
++            return this.pillowNonSpecCacheValid;
++        }
++        List<ServerPlayer> all = this.players;
++        int total = all.size();
++        double[] coords = this.pillowNonSpecCoords;
++        ServerPlayer[] refs = this.pillowNonSpecPlayers;
++        Vec3[] posRefs = this.pillowNonSpecPosRefs;
++        if (refs.length < total) {
++            int cap = Math.max(16, total);
++            coords = new double[cap * 3];
++            refs = new ServerPlayer[cap];
++            posRefs = new Vec3[cap];
++            this.pillowNonSpecCoords = coords;
++            this.pillowNonSpecPlayers = refs;
++            this.pillowNonSpecPosRefs = posRefs;
++        }
++        int n = 0;
++        boolean valid = true;
++        for (int i = 0; i < total; ++i) {
++            ServerPlayer sp = all.get(i);
++            if (sp.getClass() != ServerPlayer.class || sp.level() != this || sp.gameMode == null || sp.gameMode.getClass() != ServerPlayerGameMode.class) {
++                valid = false;
++                break;
++            }
++            if (!sp.isSpectator()) {
++                Vec3 pos = sp.position();
++                refs[n] = sp;
++                posRefs[n] = pos;
++                int off = n * 3;
++                coords[off] = pos.x;
++                coords[off + 1] = pos.y;
++                coords[off + 2] = pos.z;
++                ++n;
++            }
++        }
++        if (!valid) {
++            int clearTo = Math.max(n, this.pillowNonSpecCount);
++            java.util.Arrays.fill(refs, 0, clearTo, null);
++            java.util.Arrays.fill(posRefs, 0, clearTo, null);
++            this.pillowNonSpecCount = 0;
++            this.pillowNonSpecCacheValid = false;
++            this.pillowNonSpecCacheGen = gen;
++            return false;
++        }
++        for (int i = n; i < this.pillowNonSpecCount; ++i) {
++            refs[i] = null;
++            posRefs[i] = null;
++        }
++        this.pillowNonSpecCount = n;
++        this.pillowNonSpecCacheValid = true;
++        this.pillowNonSpecCacheGen = gen;
++        return true;
++    }
++    {
++        this.pillowPlayerGridCell.defaultReturnValue(Long.MIN_VALUE);
++        this.pillowPlayerListIndex.defaultReturnValue(Integer.MAX_VALUE);
++    }
++
++    public void markNonFinitePlayer() {
++        this.pillowHasNonFinitePlayer = true;
++        this.clearNonSpecPlayerCache();
++    }
++
++    public boolean canUseStandardPlayerGridForDespawn() {
++        return !this.pillowPlayersExternallyMutated
++                && this.pillowNonStandardPlayerCount == 0
++                && !this.pillowHasNonFinitePlayer
++                && this.pillowPlayerGridCell.size() == this.players.size();
++    }
++
++    private void addPlayerToSpatialGrid(ServerPlayer player) {
++        ++this.pillowPlayerPosGen;
++        int id = player.getId();
++        long cell = ChunkPos.pack(player.getBlockX() >> 6, player.getBlockZ() >> 6);
++        long prev = this.pillowPlayerGridCell.put(id, cell);
++        if (prev == Long.MIN_VALUE && player.getClass() != ServerPlayer.class) {
++            ++this.pillowNonStandardPlayerCount;
++        }
++        if (!Double.isFinite(player.getX()) || !Double.isFinite(player.getY()) || !Double.isFinite(player.getZ())) {
++            this.pillowHasNonFinitePlayer = true;
++        }
++        boolean maskDirty = false;
++        if (prev != Long.MIN_VALUE && prev != cell) {
++            it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> oldBucket = this.pillowPlayerGrid.get(prev);
++            if (oldBucket != null) {
++                oldBucket.remove(player);
++                if (oldBucket.isEmpty()) {
++                    this.pillowPlayerGrid.remove(prev);
++                    maskDirty = true;
++                }
++            }
++        }
++        if (prev != cell) {
++            it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(cell);
++            if (bucket == null) {
++                bucket = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(4);
++                this.pillowPlayerGrid.put(cell, bucket);
++                this.pillowPlayerGridMask |= playerGridBit((int) cell, (int) (cell >>> 32));
++            }
++            bucket.add(player);
++        }
++        if (maskDirty) {
++            this.rebuildPlayerGridMask();
++        }
++        int listIdx = this.players.size() - 1;
++        this.pillowPlayerListIndex.put(id, listIdx);
++        player.pillowListIndex = listIdx;
++    }
++
++    private void removePlayerFromSpatialGrid(ServerPlayer player) {
++        ++this.pillowPlayerPosGen;
++        this.clearNonSpecPlayerCache();
++        int id = player.getId();
++        long prev = this.pillowPlayerGridCell.remove(id);
++        if (prev != Long.MIN_VALUE) {
++            if (player.getClass() != ServerPlayer.class && this.pillowNonStandardPlayerCount > 0) {
++                --this.pillowNonStandardPlayerCount;
++            }
++            it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> oldBucket = this.pillowPlayerGrid.get(prev);
++            if (oldBucket != null) {
++                oldBucket.remove(player);
++                if (oldBucket.isEmpty()) {
++                    this.pillowPlayerGrid.remove(prev);
++                    this.rebuildPlayerGridMask();
++                }
++            }
++        }
++        player.pillowListIndex = -1;
++        this.pillowPlayerListIndex.remove(id);
++        for (int idx = 0, n = this.players.size(); idx < n; ++idx) {
++            ServerPlayer sp = this.players.get(idx);
++            this.pillowPlayerListIndex.put(sp.getId(), idx);
++            sp.pillowListIndex = idx;
++        }
++    }
++
++    public void onPlayerGridMoved(ServerPlayer player) {
++        int id = player.getId();
++        long oldCell = this.pillowPlayerGridCell.get(id);
++        if (oldCell == Long.MIN_VALUE) {
++            return;
++        }
++        long newCell = ChunkPos.pack(player.getBlockX() >> 6, player.getBlockZ() >> 6);
++        if (newCell == oldCell) {
++            return;
++        }
++        boolean maskDirty = false;
++        it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> oldBucket = this.pillowPlayerGrid.get(oldCell);
++        if (oldBucket != null) {
++            oldBucket.remove(player);
++            if (oldBucket.isEmpty()) {
++                this.pillowPlayerGrid.remove(oldCell);
++                maskDirty = true;
++            }
++        }
++        it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> newBucket = this.pillowPlayerGrid.get(newCell);
++        if (newBucket == null) {
++            newBucket = new it.unimi.dsi.fastutil.objects.ObjectArrayList<>(4);
++            this.pillowPlayerGrid.put(newCell, newBucket);
++            this.pillowPlayerGridMask |= playerGridBit((int) newCell, (int) (newCell >>> 32));
++        }
++        newBucket.add(player);
++        this.pillowPlayerGridCell.put(id, newCell);
++        if (maskDirty) {
++            this.rebuildPlayerGridMask();
++        }
++    }
++
++    public int getPillowPlayerListIndex(Player player) {
++        return this.pillowPlayerListIndex.get(player.getId());
++    }
++
++    // PillowMC: returns true if grid-sourced (caller should tie-break equal distances by getPillowPlayerListIndex)
++    public boolean collectNearbyPlayersForSensor(LivingEntity body, double followDist, java.util.ArrayList<Player> out) {
++        List<ServerPlayer> all = this.players;
++        int total = all.size();
++        if (total == 0) {
++            return false;
++        }
++        if (total <= 16 || !Double.isFinite(followDist) || followDist < 0.0D || followDist > 256.0D || this.pillowPlayerGridCell.size() != total) {
++            for (int i = 0; i < total; ++i) {
++                ServerPlayer sp = all.get(i);
++                if (!sp.isSpectator() && body.closerThan(sp, followDist)) {
++                    out.add(sp);
++                }
++            }
++            return false;
++        }
++        int minGx = Mth.floor(body.getX() - followDist) >> 6;
++        int maxGx = Mth.floor(body.getX() + followDist) >> 6;
++        int minGz = Mth.floor(body.getZ() - followDist) >> 6;
++        int maxGz = Mth.floor(body.getZ() + followDist) >> 6;
++        for (int gx = minGx; gx <= maxGx; ++gx) {
++            for (int gz = minGz; gz <= maxGz; ++gz) {
++                if ((this.pillowPlayerGridMask & playerGridBit(gx, gz)) == 0L) {
++                    continue;
++                }
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx, gz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer sp = bucket.get(i);
++                    if (!sp.isSpectator() && body.closerThan(sp, followDist)) {
++                        out.add(sp);
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    // PillowMC: O(local) spatial-grid early-exit check for Mob.checkDespawn() (equivalent to exists non-spectator player with distSqr < maxDistSqr)
++    public boolean hasNearbyNonSpectatorPlayer(double x, double y, double z, double maxDist, double maxDistSqr) {
++        if (this.players.isEmpty() || !(maxDist > 0.0D)) {
++            return false;
++        }
++        if (this.players.size() <= 4 || maxDist > 64.0D
++                || this.pillowPlayerGridCell.size() != this.players.size()
++                || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
++                || Math.abs(x) >= 3.0E7D || Math.abs(z) >= 3.0E7D) {
++            for (int i = 0, n = this.players.size(); i < n; ++i) {
++                ServerPlayer sp = this.players.get(i);
++                if (!sp.isSpectator() && sp.distanceToSqr(x, y, z) < maxDistSqr) {
++                    return true;
++                }
++            }
++            return false;
++        }
++        int minGx = Mth.floor(x - maxDist) >> 6;
++        int maxGx = Mth.floor(x + maxDist) >> 6;
++        int minGz = Mth.floor(z - maxDist) >> 6;
++        int maxGz = Mth.floor(z + maxDist) >> 6;
++        for (int gx = minGx; gx <= maxGx; ++gx) {
++            for (int gz = minGz; gz <= maxGz; ++gz) {
++                if ((this.pillowPlayerGridMask & playerGridBit(gx, gz)) == 0L) {
++                    continue;
++                }
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx, gz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer sp = bucket.get(i);
++                    if (!sp.isSpectator() && sp.distanceToSqr(x, y, z) < maxDistSqr) {
++                        return true;
++                    }
++                }
++            }
++        }
++        return false;
++    }
++
++    // PillowMC: O(local) spatial-grid exact nearest non-spectator player search for NaturalSpawner (exact list-order tie-breaking)
++    public @Nullable Player getNearestNonSpectatorPlayerFast(double x, double y, double z) {
++        int total = this.players.size();
++        if (total == 0) {
++            return null;
++        }
++        if (this.canUseStandardPlayerGridForDespawn()
++                && Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) {
++            if (total <= 64) {
++                if (this.ensureNonSpecPlayerCache()) {
++                    int n = this.pillowNonSpecCount;
++                    if (n == 0) {
++                        return null;
++                    }
++                    ServerPlayer[] refs = this.pillowNonSpecPlayers;
++                    Vec3[] posRefs = this.pillowNonSpecPosRefs;
++                    double[] coords = this.pillowNonSpecCoords;
++                    boolean fresh = true;
++                    int bestIdx = 0;
++                    double bestDistSqr = Double.POSITIVE_INFINITY;
++                    for (int i = 0, off = 0; i < n; ++i, off += 3) {
++                        if (refs[i].position() != posRefs[i]) {
++                            fresh = false;
++                            break;
++                        }
++                        double dx = coords[off] - x;
++                        double dy = coords[off + 1] - y;
++                        double dz = coords[off + 2] - z;
++                        double d = dx * dx + dy * dy + dz * dz;
++                        if (i == 0 || d < bestDistSqr) {
++                            bestDistSqr = d;
++                            bestIdx = i;
++                        }
++                    }
++                    if (fresh) {
++                        return refs[bestIdx];
++                    }
++                    this.clearNonSpecPlayerCache();
++                }
++                ServerPlayer best = null;
++                double bestDistSqr = Double.POSITIVE_INFINITY;
++                List<ServerPlayer> all = this.players;
++                for (int i = 0; i < total; ++i) {
++                    ServerPlayer sp = all.get(i);
++                    if (!sp.isSpectator()) {
++                        double dx = sp.getX() - x;
++                        double dy = sp.getY() - y;
++                        double dz = sp.getZ() - z;
++                        double d = dx * dx + dy * dy + dz * dz;
++                        if (best == null || d < bestDistSqr) {
++                            bestDistSqr = d;
++                            best = sp;
++                        }
++                    }
++                }
++                return best;
++            }
++            if (Math.abs(x) >= 3.0E7D || Math.abs(z) >= 3.0E7D) {
++                return this.getNearestPlayer(x, y, z, -1.0D, false);
++            }
++        } else {
++            return this.getNearestPlayer(x, y, z, -1.0D, false);
++        }
++        int gx = Mth.floor(x) >> 6;
++        int gz = Mth.floor(z) >> 6;
++        ServerPlayer best = null;
++        double bestDistSqr = Double.MAX_VALUE;
++        int bestIdx = Integer.MAX_VALUE;
++        for (int dx = -1; dx <= 1; ++dx) {
++            for (int dz = -1; dz <= 1; ++dz) {
++                if ((this.pillowPlayerGridMask & playerGridBit(gx + dx, gz + dz)) == 0L) {
++                    continue;
++                }
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx + dx, gz + dz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer sp = bucket.get(i);
++                    if (!sp.isSpectator()) {
++                        double d = sp.distanceToSqr(x, y, z);
++                        if (d < bestDistSqr || (d == bestDistSqr && sp.pillowListIndex < bestIdx)) {
++                            bestDistSqr = d;
++                            best = sp;
++                            bestIdx = sp.pillowListIndex;
++                        }
++                    }
++                }
++            }
++        }
++        if (best != null) {
++            double minEdge1 = Math.min(
++                    Math.min(x - (double) ((gx - 1) << 6), (double) ((gx + 2) << 6) - x),
++                    Math.min(z - (double) ((gz - 1) << 6), (double) ((gz + 2) << 6) - z));
++            if (minEdge1 > 0.0D && bestDistSqr < minEdge1 * minEdge1) {
++                return best;
++            }
++        }
++        for (int dx = -2; dx <= 2; ++dx) {
++            for (int dz = -2; dz <= 2; ++dz) {
++                if (dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
++                    continue;
++                }
++                if ((this.pillowPlayerGridMask & playerGridBit(gx + dx, gz + dz)) == 0L) {
++                    continue;
++                }
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx + dx, gz + dz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer sp = bucket.get(i);
++                    if (!sp.isSpectator()) {
++                        double d = sp.distanceToSqr(x, y, z);
++                        if (d < bestDistSqr || (d == bestDistSqr && sp.pillowListIndex < bestIdx)) {
++                            bestDistSqr = d;
++                            best = sp;
++                            bestIdx = sp.pillowListIndex;
++                        }
++                    }
++                }
++            }
++        }
++        if (best != null) {
++            double minEdge2 = Math.min(
++                    Math.min(x - (double) ((gx - 2) << 6), (double) ((gx + 3) << 6) - x),
++                    Math.min(z - (double) ((gz - 2) << 6), (double) ((gz + 3) << 6) - z));
++            if (minEdge2 > 0.0D && bestDistSqr < minEdge2 * minEdge2) {
++                return best;
++            }
++        }
++        return this.getNearestPlayer(x, y, z, -1.0D, false);
++    }
++
++    // PillowMC: O(local) spatial-grid collection for ChunkMap.getPlayersCloseForSpawning (zero-builder ImmutableList for 0/1/2 players)
++    public List<ServerPlayer> collectPlayersCloseForSpawningFromGrid(ChunkPos pos) {
++        int centerBlockX = SectionPos.sectionToBlockCoord(pos.x(), 8);
++        int centerBlockZ = SectionPos.sectionToBlockCoord(pos.z(), 8);
++        double centerX = (double) centerBlockX;
++        double centerZ = (double) centerBlockZ;
++        int minGx = (centerBlockX - 129) >> 6;
++        int maxGx = (centerBlockX + 129) >> 6;
++        int minGz = (centerBlockZ - 129) >> 6;
++        int maxGz = (centerBlockZ + 129) >> 6;
++        ServerPlayer first = null;
++        ServerPlayer second = null;
++        com.google.common.collect.ImmutableList.Builder<ServerPlayer> builder = null;
++        for (int gx = minGx; gx <= maxGx; ++gx) {
++            for (int gz = minGz; gz <= maxGz; ++gz) {
++                if ((this.pillowPlayerGridMask & playerGridBit(gx, gz)) == 0L) {
++                    continue;
++                }
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx, gz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer sp = bucket.get(i);
++                    if (!sp.isSpectator()) {
++                        double dx = centerX - sp.getX();
++                        double dz = centerZ - sp.getZ();
++                        if (dx * dx + dz * dz < 16384.0D) {
++                            if (first == null) {
++                                first = sp;
++                            } else if (second == null) {
++                                second = sp;
++                            } else {
++                                if (builder == null) {
++                                    builder = com.google.common.collect.ImmutableList.builderWithExpectedSize(8);
++                                    builder.add(first);
++                                    builder.add(second);
++                                }
++                                builder.add(sp);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        if (builder != null) {
++            return builder.build();
++        }
++        if (second != null) {
++            return com.google.common.collect.ImmutableList.of(first, second);
++        }
++        if (first != null) {
++            return com.google.common.collect.ImmutableList.of(first);
++        }
++        return com.google.common.collect.ImmutableList.of();
++    }
++
++    // PillowMC: O(local) 64x64 spatial-grid search for TemptGoal.findNearestTemptingPlayer (called only for pure vanilla item predicates)
++    public @Nullable ServerPlayer findNearestTemptingPlayerInGrid(Mob mob, double mx, double my, double mz, double range, double unitMax, double unitMaxSqr, Predicate<LivingEntity> shouldFollow) {
++        int minGx = Mth.floor(mx - unitMax - 1.0E-4D) >> 6;
++        int maxGx = Mth.floor(mx + unitMax + 1.0E-4D) >> 6;
++        int minGz = Mth.floor(mz - unitMax - 1.0E-4D) >> 6;
++        int maxGz = Mth.floor(mz + unitMax + 1.0E-4D) >> 6;
++        double bestDist = -1.0D;
++        int bestIdx = Integer.MAX_VALUE;
++        ServerPlayer best = null;
++        for (int gx = minGx; gx <= maxGx; ++gx) {
++            for (int gz = minGz; gz <= maxGz; ++gz) {
++                if ((this.pillowPlayerGridMask & playerGridBit(gx, gz)) == 0L) {
++                    continue;
++                }
++                it.unimi.dsi.fastutil.objects.ObjectArrayList<ServerPlayer> bucket = this.pillowPlayerGrid.get(ChunkPos.pack(gx, gz));
++                if (bucket == null) {
++                    continue;
++                }
++                for (int i = 0, bn = bucket.size(); i < bn; ++i) {
++                    ServerPlayer candidate = bucket.get(i);
++                    if (!candidate.canBeSeenByAnyone()) {
++                        continue;
++                    }
++                    double dx = candidate.getX() - mx;
++                    double dy = candidate.getY() - my;
++                    double dz = candidate.getZ() - mz;
++                    double d2 = dx * dx + dy * dy + dz * dz;
++                    if (d2 > unitMaxSqr) {
++                        continue;
++                    }
++                    int idx = candidate.pillowListIndex;
++                    if (bestDist != -1.0D && (d2 > bestDist || (d2 == bestDist && idx >= bestIdx))) {
++                        continue;
++                    }
++                    if (!shouldFollow.test(candidate)) {
++                        continue;
++                    }
++                    double vis = candidate.getVisibilityPercent(mob);
++                    double eff = Math.max(range * vis, 2.0D);
++                    if (d2 > eff * eff) {
++                        continue;
++                    }
++                    bestDist = d2;
++                    bestIdx = idx;
++                    best = candidate;
++                }
++            }
++        }
++        return best;
++    }
+     private final ServerChunkCache chunkSource;
+     private final MinecraftServer server;
+     public final PrimaryLevelData serverLevelData; // CraftBukkit - type
+@@ -231,6 +903,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private EnvironmentAttributeSystem environmentAttributes;
+     public final PersistentEntitySectionManager<Entity> entityManager;
+     private final GameEventDispatcher gameEventDispatcher;
++    // PillowMC: exact atomic count of registered GameEventListeners in this dimension (enables O(1) GameEventDispatcher short-circuit)
++    public final java.util.concurrent.atomic.AtomicInteger pillowActiveGameEventListeners = new java.util.concurrent.atomic.AtomicInteger();
++    // PillowMC: cache WorldBorder after initial applyInitialSettings() to avoid SavedDataStorage.computeIfAbsent on every collision/block check
++    private @Nullable WorldBorder cachedWorldBorder;
+     public boolean noSave;
+     private final SleepStatus sleepStatus;
+     private int emptyTime;
+@@ -238,8 +914,130 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private final LevelTicks<Block> blockTicks = new LevelTicks<Block>(this::isPositionTickingWithEntitiesLoaded);
+     private final LevelTicks<Fluid> fluidTicks = new LevelTicks<Fluid>(this::isPositionTickingWithEntitiesLoaded);
+     private final PathTypeCache pathTypesByPosCache = new PathTypeCache();
+-    private final Set<Mob> navigatingMobs = new ObjectOpenHashSet();
++    private final Set<Mob> navigatingMobs = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
++    // PillowMC: 2-tier spatial buckets for active-path navigations (16x16 short chunks + 32x32 medium regions)
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ObjectArrayList<PathNavigation>> shortActivePathByChunk = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ObjectArrayList<PathNavigation>> activePathByRegion = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++    private final ObjectArrayList<PathNavigation> longActivePathNavigations = new ObjectArrayList<>();
++    private int activePathNavigationCount;
++    private final Set<Mob> customNavigatingMobs = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
+     private volatile boolean isUpdatingNavigations;
++
++    public boolean pillowIsNavigatingMob(Mob mob) {
++        return mob.pillowNavigatingTracked && mob.level() == this;
++    }
++
++    public void pillowAddActiveNavigation(PathNavigation nav, byte tier, long bucketKey) {
++        if (nav.pillowActiveIdx < 0) {
++            if (tier == 3) {
++                nav.pillowActiveTier = 3;
++                nav.pillowActiveBucketKey = Long.MIN_VALUE;
++                nav.pillowActiveIdx = this.longActivePathNavigations.size();
++                this.longActivePathNavigations.add(nav);
++            } else {
++                it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<ObjectArrayList<PathNavigation>> map =
++                        tier == 1 ? this.shortActivePathByChunk : this.activePathByRegion;
++                ObjectArrayList<PathNavigation> bucket = map.get(bucketKey);
++                if (bucket == null) {
++                    bucket = new ObjectArrayList<>(8);
++                    map.put(bucketKey, bucket);
++                }
++                nav.pillowActiveTier = tier;
++                nav.pillowActiveBucketKey = bucketKey;
++                nav.pillowActiveIdx = bucket.size();
++                bucket.add(nav);
++            }
++            ++this.activePathNavigationCount;
++        }
++    }
++
++    public void pillowRemoveActiveNavigation(PathNavigation nav) {
++        int idx = nav.pillowActiveIdx;
++        if (idx >= 0) {
++            byte tier = nav.pillowActiveTier;
++            ObjectArrayList<PathNavigation> bucket;
++            if (tier == 3) {
++                bucket = this.longActivePathNavigations;
++            } else if (tier == 1) {
++                bucket = this.shortActivePathByChunk.get(nav.pillowActiveBucketKey);
++            } else {
++                bucket = this.activePathByRegion.get(nav.pillowActiveBucketKey);
++            }
++            if (bucket != null) {
++                int last = bucket.size() - 1;
++                if (idx != last) {
++                    PathNavigation moved = bucket.get(last);
++                    bucket.set(idx, moved);
++                    moved.pillowActiveIdx = idx;
++                }
++                bucket.remove(last);
++                if (tier != 3 && bucket.isEmpty()) {
++                    (tier == 1 ? this.shortActivePathByChunk : this.activePathByRegion).remove(nav.pillowActiveBucketKey);
++                }
++            }
++            nav.pillowActiveIdx = -1;
++            nav.pillowActiveBucketKey = Long.MIN_VALUE;
++            nav.pillowActiveTier = 0;
++            --this.activePathNavigationCount;
++        }
++    }
++
++    private @Nullable List<PathNavigation> scanActiveNavBucket(ObjectArrayList<PathNavigation> bucket, BlockPos pos, double px, double py, double pz, @Nullable List<PathNavigation> list) {
++        int n = bucket.size();
++        Object[] elems = bucket.elements();
++        boolean snapshotted = false;
++        for (int i = n - 1; i >= 0; --i) {
++            PathNavigation pathnavigation = (PathNavigation) elems[i];
++            Mob mob = pathnavigation.pillowGetMob();
++            if (!mob.pillowNavigatingTracked || mob.level() != this) {
++                this.pillowRemoveActiveNavigation(pathnavigation);
++                continue;
++            }
++            PathNavigation activeNav;
++            if (!mob.isPassenger() && mob.pillowUsesStandardGetNavigation()) {
++                activeNav = mob.pillowOwnNavigation();
++            } else {
++                if (!snapshotted) {
++                    elems = java.util.Arrays.copyOf(elems, i + 1);
++                    snapshotted = true;
++                }
++                activeNav = mob.getNavigation();
++            }
++            if (activeNav == pathnavigation && pathnavigation.shouldRecomputePathAt(px, py, pz)) {
++                if (list == null) {
++                    list = new ObjectArrayList<>(4);
++                }
++                list.add(pathnavigation);
++            }
++        }
++        return list;
++    }
++
++    public void pillowReconcileMobNavigation(Mob mob) {
++        if (!mob.pillowNavigatingTracked) {
++            return;
++        }
++        PathNavigation oldNav = mob.pillowRegisteredNav;
++        if (oldNav != null && oldNav.pillowActiveIdx >= 0) {
++            this.pillowRemoveActiveNavigation(oldNav);
++        }
++        this.customNavigatingMobs.remove(mob);
++        PathNavigation ownNav = mob.pillowOwnNavigation();
++        mob.pillowRegisteredNav = ownNav;
++        if (mob.pillowUsesStandardGetNavigation() && PathNavigation.pillowIsStandardNavigation(ownNav)) {
++            ownNav.pillowSyncActivePath();
++        } else {
++            this.customNavigatingMobs.add(mob);
++        }
++    }
++
++    @Override
++    public LevelChunk getChunk(int chunkX, int chunkZ) {
++        if (this.getClass() == ServerLevel.class) {
++            return this.chunkSource.getFullChunkFast(chunkX, chunkZ);
++        }
++        return super.getChunk(chunkX, chunkZ);
++    }
+     protected final Raids raids;
+     private final ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new ObjectLinkedOpenHashSet();
+     private final List<BlockEventData> blockEventsToReschedule = new ArrayList(64);
+@@ -363,7 +1161,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.chunkSource = new ServerChunkCache(this, levelStorage, datafixer, structuretemplatemanager, executor, chunkgenerator, j, k, flag2, persistententitysectionmanager::updateChunkStatus, () -> {
+             return server.overworld().getDataStorage();
+         });
+-        this.chunkSource.getGeneratorState().ensureStructuresGenerated();
++        // PillowMC start - defer concentric-ring stronghold searches until first STRUCTURE_STARTS / stronghold lookup
++        // PillowMC end
+         this.portalForcer = new PortalForcer(this);
+         if (this.canHaveWeather()) {
+             this.prepareWeather(this.getWeatherData()); // CraftBukkit
+@@ -411,6 +1210,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.dragonFight = fight;
+     }
+ 
++    @Override
++    public Holder<Biome> getNoiseBiome(int quartX, int quartY, int quartZ) {
++        if (this.getClass() == ServerLevel.class) {
++            LevelChunk full = this.chunkSource.getChunkNow(net.minecraft.core.QuartPos.toSection(quartX), net.minecraft.core.QuartPos.toSection(quartZ));
++            if (full != null) {
++                return full.getNoiseBiome(quartX, quartY, quartZ);
++            }
++        }
++        return super.getNoiseBiome(quartX, quartY, quartZ);
++    }
++
+     @Override
+     public Holder<Biome> getUncachedNoiseBiome(int quartX, int quartY, int quartZ) {
+         return this.getChunkSource().getGenerator().getBiomeSource().getNoiseBiome(quartX, quartY, quartZ, this.getChunkSource().randomState().sampler());
+@@ -612,9 +1422,31 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         profilerfiller.push("iceandsnow");
+ 
++        boolean raining = this.isRaining();
++        boolean fastFreezeCheck = !raining && !this.isDebug();
++        LevelChunkSection[] precSections = fastFreezeCheck ? chunk.getSections() : null;
+         for (int l = 0; l < tickSpeed; ++l) {
+             if (this.random.nextInt(48) == 0) {
+-                this.tickPrecipitation(this.getBlockRandomPos(j, 0, k, 15));
++                this.randValue = this.randValue * 3 + 1013904223;
++                int r = this.randValue >> 2;
++                int lx = r & 15;
++                int lz = (r >> 8) & 15;
++                if (fastFreezeCheck) {
++                    int hy = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz);
++                    int secIdx = chunk.getSectionIndex(hy);
++                    if (secIdx < 0 || secIdx >= precSections.length) {
++                        continue;
++                    }
++                    LevelChunkSection sec = precSections[secIdx];
++                    if (sec.hasOnlyAir()) {
++                        continue;
++                    }
++                    BlockState bs = sec.getBlockState(lx, hy & 15, lz);
++                    if (!(bs.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) || !bs.getFluidState().is(net.minecraft.world.level.material.Fluids.WATER)) {
++                        continue;
++                    }
++                }
++                this.tickPrecipitation(chunk, j + lx, k + lz);
+             }
+         }
+ 
+@@ -628,24 +1460,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 if (levelchunksection.isRandomlyTicking()) {
+                     int j1 = chunk.getSectionYFromSectionIndex(i1);
+                     int k1 = SectionPos.sectionToBlockCoord(j1);
++                    final boolean tickBlocks = levelchunksection.isRandomlyTickingBlocks();
++                    final boolean tickFluids = levelchunksection.isRandomlyTickingFluids();
+ 
++                    // PillowMC: inline getBlockRandomPos LCG & skip BlockPos/profiler alloc on non-ticking blocks (exact RNG parity!)
+                     for (int l1 = 0; l1 < tickSpeed; ++l1) {
+-                        BlockPos blockpos = this.getBlockRandomPos(j, k1, k, 15);
+-
+-                        profilerfiller.push("randomTick");
+-                        BlockState blockstate = levelchunksection.getBlockState(blockpos.getX() - j, blockpos.getY() - k1, blockpos.getZ() - k);
+-
+-                        if (blockstate.isRandomlyTicking()) {
+-                            blockstate.randomTick(this, blockpos, this.random);
+-                        }
+-
+-                        FluidState fluidstate = blockstate.getFluidState();
+-
+-                        if (fluidstate.isRandomlyTicking()) {
+-                            fluidstate.randomTick(this, blockpos, this.random);
++                        this.randValue = this.randValue * 3 + 1013904223;
++                        int r = this.randValue >> 2;
++                        int lx = r & 15;
++                        int ly = (r >> 16) & 15;
++                        int lz = (r >> 8) & 15;
++
++                        BlockState blockstate = levelchunksection.getBlockState(lx, ly, lz);
++                        boolean doBlock = tickBlocks && blockstate.isRandomlyTicking();
++                        FluidState fluidstate = tickFluids ? blockstate.getFluidState() : null;
++                        boolean doFluid = fluidstate != null && fluidstate.isRandomlyTicking();
++
++                        if (doBlock || doFluid) {
++                            BlockPos blockpos = new BlockPos(j + lx, k1 + ly, k + lz);
++                            profilerfiller.push("randomTick");
++                            if (doBlock) {
++                                blockstate.randomTick(this, blockpos, this.random);
++                            }
++                            if (doFluid) {
++                                fluidstate.randomTick(this, blockpos, this.random);
++                            }
++                            profilerfiller.pop();
+                         }
+-
+-                        profilerfiller.pop();
+                     }
+                 }
+             }
+@@ -695,7 +1536,17 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @VisibleForTesting
+     public void tickPrecipitation(BlockPos pos) {
+-        BlockPos blockpos1 = this.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos);
++        this.tickPrecipitationAt(this.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos));
++    }
++
++    private void tickPrecipitation(LevelChunk chunk, int bx, int bz) {
++        int hy = (bx >= -30000000 && bz >= -30000000 && bx < 30000000 && bz < 30000000)
++                ? chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, bx & 15, bz & 15) + 1
++                : this.getSeaLevel() + 1;
++        this.tickPrecipitationAt(new BlockPos(bx, hy, bz));
++    }
++
++    private void tickPrecipitationAt(BlockPos blockpos1) {
+         BlockPos blockpos2 = blockpos1.below();
+         Biome biome = (Biome) this.getBiome(blockpos1).value();
+ 
+@@ -1295,6 +2146,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         }
+         // Spigot End
+         levelChunk.clearAllBlockEntities();
++        levelChunk.pillowClearGameEventListenerRegistries(this);
+         levelChunk.unregisterTickContainerFromLevel(this);
+         this.debugSynchronizers.dropChunk(levelChunk.getPos());
+     }
+@@ -1436,41 +2288,83 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         this.getChunkSource().blockChanged(pos);
+         this.pathTypesByPosCache.invalidate(pos);
+-        VoxelShape voxelshape = old.getCollisionShape(this, pos);
+-        VoxelShape voxelshape1 = current.getCollisionShape(this, pos);
++        if (this.activePathNavigationCount == 0 && this.customNavigatingMobs.isEmpty()) {
++            return;
++        }
++        VoxelShape staticOld = old.pillowStaticCollisionShape;
++        VoxelShape staticCur = current.pillowStaticCollisionShape;
++        if (staticOld != null && staticOld == staticCur) {
++            return;
++        }
++        VoxelShape voxelshape = staticOld != null ? staticOld : old.getCollisionShape(this, pos);
++        VoxelShape voxelshape1 = staticCur != null ? staticCur : current.getCollisionShape(this, pos);
+ 
+         if (Shapes.joinIsNotEmpty(voxelshape, voxelshape1, BooleanOp.NOT_SAME)) {
+-            List<PathNavigation> list = new ObjectArrayList();
+-            // CraftBukkit start - fix SPIGOT-6362
+-            java.util.Iterator<Mob> iterator = this.navigatingMobs.iterator();
+-
+-            while (iterator.hasNext()) {
+-                Mob mob;
+-                try {
+-                    mob = iterator.next();
+-                } catch (java.util.ConcurrentModificationException ex) {
+-                    // This can happen because the pathfinder update below may trigger a chunk load, which in turn may cause more navigators to register
+-                    // In this case we just run the update again across all the iterators as the chunk will then be loaded
+-                    // As this is a relative edge case it is much faster than copying navigators (on either read or write)
+-                    sendBlockUpdated(pos, old, current, updateFlags);
+-                    return;
++            List<PathNavigation> list = null;
++            double px = (double) pos.getX() + 0.5D;
++            double py = (double) pos.getY() + 0.5D;
++            double pz = (double) pos.getZ() + 0.5D;
++            if (!this.shortActivePathByChunk.isEmpty()) {
++                int cx = pos.getX() >> 4;
++                int cz = pos.getZ() >> 4;
++                for (int dx = -1; dx <= 1; ++dx) {
++                    for (int dz = -1; dz <= 1; ++dz) {
++                        ObjectArrayList<PathNavigation> bucket = this.shortActivePathByChunk.get(ChunkPos.pack(cx + dx, cz + dz));
++                        if (bucket != null) {
++                            list = this.scanActiveNavBucket(bucket, pos, px, py, pz, list);
++                        }
++                    }
+                 }
+-                // CraftBukkit end
+-                PathNavigation pathnavigation = mob.getNavigation();
++            }
++            if (!this.activePathByRegion.isEmpty()) {
++                int rx = pos.getX() >> 5;
++                int rz = pos.getZ() >> 5;
++                for (int dx = -1; dx <= 1; ++dx) {
++                    for (int dz = -1; dz <= 1; ++dz) {
++                        ObjectArrayList<PathNavigation> bucket = this.activePathByRegion.get(ChunkPos.pack(rx + dx, rz + dz));
++                        if (bucket != null) {
++                            list = this.scanActiveNavBucket(bucket, pos, px, py, pz, list);
++                        }
++                    }
++                }
++            }
++            if (!this.longActivePathNavigations.isEmpty()) {
++                list = this.scanActiveNavBucket(this.longActivePathNavigations, pos, px, py, pz, list);
++            }
++            if (!this.customNavigatingMobs.isEmpty()) {
++                // CraftBukkit start - fix SPIGOT-6362
++                java.util.Iterator<Mob> iterator = this.customNavigatingMobs.iterator();
++
++                while (iterator.hasNext()) {
++                    Mob mob;
++                    try {
++                        mob = iterator.next();
++                    } catch (java.util.ConcurrentModificationException ex) {
++                        sendBlockUpdated(pos, old, current, updateFlags);
++                        return;
++                    }
++                    // CraftBukkit end
++                    PathNavigation pathnavigation = mob.getNavigation();
+ 
+-                if (pathnavigation.shouldRecomputePath(pos)) {
+-                    list.add(pathnavigation);
++                    if (pathnavigation.shouldRecomputePath(pos)) {
++                        if (list == null) {
++                            list = new ObjectArrayList<>(4);
++                        }
++                        list.add(pathnavigation);
++                    }
+                 }
+             }
+ 
+-            try {
+-                this.isUpdatingNavigations = true;
++            if (list != null) {
++                try {
++                    this.isUpdatingNavigations = true;
+ 
+-                for (PathNavigation pathnavigation1 : list) {
+-                    pathnavigation1.recomputePath();
++                    for (int i = 0, len = list.size(); i < len; ++i) {
++                        list.get(i).recomputePath();
++                    }
++                } finally {
++                    this.isUpdatingNavigations = false;
+                 }
+-            } finally {
+-                this.isUpdatingNavigations = false;
+             }
+ 
+         }
+@@ -1640,14 +2534,28 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     // CraftBukkit start - visibility api support
+     public <T extends ParticleOptions> int sendParticlesSource(ServerPlayer sender, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double speed) {
+         // CraftBukkit end
+-        ClientboundLevelParticlesPacket clientboundlevelparticlespacket = new ClientboundLevelParticlesPacket(particle, overrideLimiter, alwaysShow, x, y, z, (float) xDist, (float) yDist, (float) zDist, (float) speed, count);
++        // PillowMC: skip packet creation when no players are in dimension or in range, and avoid per-player Vec3 allocation
++        if (this.players.isEmpty()) {
++            return 0;
++        }
++        double maxDist = overrideLimiter ? 512.0D : 32.0D;
++        double maxDistSq = maxDist * maxDist;
++        ClientboundLevelParticlesPacket clientboundlevelparticlespacket = null;
+         int j = 0;
+ 
+         for (int k = 0; k < this.players.size(); ++k) {
+             ServerPlayer serverplayer = (ServerPlayer) this.players.get(k);
+             if (sender != null && !serverplayer.getBukkitEntity().canSee(sender.getBukkitEntity())) continue; // CraftBukkit
+-
+-            if (this.sendParticles(serverplayer, overrideLimiter, x, y, z, clientboundlevelparticlespacket)) {
++            if (serverplayer.level() != this) continue;
++            BlockPos blockpos = serverplayer.blockPosition();
++            double dx = (double) blockpos.getX() + 0.5D - x;
++            double dy = (double) blockpos.getY() + 0.5D - y;
++            double dz = (double) blockpos.getZ() + 0.5D - z;
++            if (dx * dx + dy * dy + dz * dz < maxDistSq) {
++                if (clientboundlevelparticlespacket == null) {
++                    clientboundlevelparticlespacket = new ClientboundLevelParticlesPacket(particle, overrideLimiter, alwaysShow, x, y, z, (float) xDist, (float) yDist, (float) zDist, (float) speed, count);
++                }
++                serverplayer.connection.send(clientboundlevelparticlespacket);
+                 ++j;
+             }
+         }
+@@ -1656,9 +2564,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     public <T extends ParticleOptions> boolean sendParticles(ServerPlayer player, T particle, boolean overrideLimiter, boolean alwaysShow, double x, double y, double z, int count, double xDist, double yDist, double zDist, double speed) {
+-        Packet<?> packet = new ClientboundLevelParticlesPacket(particle, overrideLimiter, alwaysShow, x, y, z, (float) xDist, (float) yDist, (float) zDist, (float) speed, count);
+-
+-        return this.sendParticles(player, overrideLimiter, x, y, z, packet);
++        if (player.level() != this) {
++            return false;
++        }
++        BlockPos blockpos = player.blockPosition();
++        double maxDist = overrideLimiter ? 512.0D : 32.0D;
++        double dx = (double) blockpos.getX() + 0.5D - x;
++        double dy = (double) blockpos.getY() + 0.5D - y;
++        double dz = (double) blockpos.getZ() + 0.5D - z;
++        if (dx * dx + dy * dy + dz * dz < maxDist * maxDist) {
++            Packet<?> packet = new ClientboundLevelParticlesPacket(particle, overrideLimiter, alwaysShow, x, y, z, (float) xDist, (float) yDist, (float) zDist, (float) speed, count);
++            player.connection.send(packet);
++            return true;
++        }
++        return false;
+     }
+ 
+     private boolean sendParticles(ServerPlayer player, boolean overrideLimiter, double x, double y, double z, Packet<?> packet) {
+@@ -1666,8 +2585,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             return false;
+         } else {
+             BlockPos blockpos = player.blockPosition();
++            double maxDist = overrideLimiter ? 512.0D : 32.0D;
++            double dx = (double) blockpos.getX() + 0.5D - x;
++            double dy = (double) blockpos.getY() + 0.5D - y;
++            double dz = (double) blockpos.getZ() + 0.5D - z;
+ 
+-            if (blockpos.closerToCenterThan(new Vec3(x, y, z), overrideLimiter ? 512.0D : 32.0D)) {
++            if (dx * dx + dy * dy + dz * dz < maxDist * maxDist) {
+                 player.connection.send(packet);
+                 return true;
+             } else {
+@@ -1738,9 +2661,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public WorldBorder getWorldBorder() {
++        WorldBorder cached = this.cachedWorldBorder;
++        if (cached != null) {
++            return cached;
++        }
+         WorldBorder worldborder = (WorldBorder) this.getDataStorage().computeIfAbsent(WorldBorder.TYPE);
+ 
+         worldborder.applyInitialSettings(this.levelData.getGameTime());
++        this.cachedWorldBorder = worldborder;
+         return worldborder;
+     }
+ 
+@@ -2229,7 +3157,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             org.spigotmc.AsyncCatcher.catchOp("entity register"); // Spigot
+             ServerLevel.this.getChunkSource().addEntity(entity);
+             if (entity instanceof ServerPlayer serverplayer) {
+-                ServerLevel.this.players.add(serverplayer);
++                ServerLevel.this.pillowInternalPlayerListOp = true;
++                try {
++                    ServerLevel.this.players.add(serverplayer);
++                } finally {
++                    ServerLevel.this.pillowInternalPlayerListOp = false;
++                }
++                ServerLevel.this.addPlayerToSpatialGrid(serverplayer);
+                 if (serverplayer.isReceivingWaypoints()) {
+                     ServerLevel.this.getWaypointManager().addPlayer(serverplayer);
+                 }
+@@ -2251,6 +3185,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 }
+ 
+                 ServerLevel.this.navigatingMobs.add(mob);
++                mob.pillowNavigatingTracked = true;
++                ServerLevel.this.pillowReconcileMobNavigation(mob);
+             }
+ 
+             if (entity instanceof EnderDragon enderdragon) {
+@@ -2297,7 +3233,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             // Spigot End
+             ServerLevel.this.getChunkSource().removeEntity(entity);
+             if (entity instanceof ServerPlayer serverplayer) {
+-                ServerLevel.this.players.remove(serverplayer);
++                ServerLevel.this.pillowInternalPlayerListOp = true;
++                try {
++                    ServerLevel.this.players.remove(serverplayer);
++                } finally {
++                    ServerLevel.this.pillowInternalPlayerListOp = false;
++                }
++                ServerLevel.this.removePlayerFromSpatialGrid(serverplayer);
+                 ServerLevel.this.getWaypointManager().removePlayer(serverplayer);
+                 ServerLevel.this.updateSleepingPlayerList();
+             }
+@@ -2310,6 +3252,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 }
+ 
+                 ServerLevel.this.navigatingMobs.remove(mob);
++                mob.pillowNavigatingTracked = false;
++                ServerLevel.this.customNavigatingMobs.remove(mob);
++                PathNavigation registered = mob.pillowRegisteredNav;
++                mob.pillowRegisteredNav = null;
++                if (registered != null && registered.pillowActiveIdx >= 0) {
++                    ServerLevel.this.pillowRemoveActiveNavigation(registered);
++                }
+             }
+ 
+             if (entity instanceof EnderDragon enderdragon) {

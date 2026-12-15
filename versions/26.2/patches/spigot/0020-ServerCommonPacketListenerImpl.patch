@@ -1,0 +1,80 @@
+diff --git a/src/main/java/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/src/main/java/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 458be83aa..e54a5afef 100644
+--- a/src/main/java/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/src/main/java/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -36,6 +36,8 @@ import io.netty.buffer.ByteBuf;
+ import java.util.concurrent.ExecutionException;
+ import net.minecraft.ChatFormatting;
+ import net.minecraft.network.ConnectionProtocol;
++import net.minecraft.network.FriendlyByteBuf;
++import net.minecraft.network.protocol.common.custom.BrandPayload;
+ import net.minecraft.network.protocol.common.custom.DiscardedPayload;
+ import net.minecraft.network.protocol.game.ClientboundSetDefaultSpawnPositionPacket;
+ import net.minecraft.resources.Identifier;
+@@ -148,9 +150,36 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     // CraftBukkit start
+     private static final Identifier CUSTOM_REGISTER = Identifier.withDefaultNamespace("register");
+     private static final Identifier CUSTOM_UNREGISTER = Identifier.withDefaultNamespace("unregister");
++    // PillowMC start - Client brand capture
++    private static final Identifier CUSTOM_BRAND = Identifier.withDefaultNamespace("brand");
++    private static final int PILLOW_MAX_CLIENT_BRAND_LEN = 256;
++
++    private static @Nullable String pillowDecodeBrand(ByteBuf payload) {
++        try {
++            ByteBuf slice = payload.slice();
++            FriendlyByteBuf buf = new FriendlyByteBuf(slice);
++            String brand = buf.readUtf(PILLOW_MAX_CLIENT_BRAND_LEN);
++            return brand;
++        } catch (RuntimeException ignored) {
++            return null;
++        }
++    }
++    // PillowMC end
+ 
+     @Override
+     public void handleCustomPayload(ServerboundCustomPayloadPacket packet) {
++        // PillowMC start - Support typed BrandPayload as well as CraftBukkit DiscardedPayload
++        if (packet.payload() instanceof BrandPayload brandPayload) {
++            PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
++            String rawBrand = brandPayload.brand();
++            if (rawBrand != null) {
++                this.player.pillowClientBrand = rawBrand.length() > PILLOW_MAX_CLIENT_BRAND_LEN
++                        ? rawBrand.substring(0, PILLOW_MAX_CLIENT_BRAND_LEN)
++                        : rawBrand;
++            }
++            return;
++        }
++        // PillowMC end
+         if (!(packet.payload() instanceof DiscardedPayload)) {
+             return;
+         }
+@@ -158,6 +187,15 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         Identifier identifier = packet.payload().type().id();
+         ByteBuf payload = ((DiscardedPayload)packet.payload()).data();
+ 
++        // PillowMC start - Capture untrusted minecraft:brand without disrupting plugin messaging
++        if (identifier.equals(CUSTOM_BRAND)) {
++            String decodedBrand = pillowDecodeBrand(payload);
++            if (decodedBrand != null) {
++                this.player.pillowClientBrand = decodedBrand;
++            }
++        }
++        // PillowMC end
++
+         if (identifier.equals(CUSTOM_REGISTER)) {
+             try {
+                 String channels = payload.toString(com.google.common.base.Charsets.UTF_8);
+@@ -256,11 +294,12 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+ 
+     public void suspendFlushing() {
+         this.suspendFlushingOnServerThread = true;
++        this.connection.setTickFlushSuspended(true);
+     }
+ 
+     public void resumeFlushing() {
+         this.suspendFlushingOnServerThread = false;
+-        this.connection.flushChannel();
++        this.connection.resumeTickFlushAndFlush();
+     }
+ 
+     public void send(Packet<?> packet) {

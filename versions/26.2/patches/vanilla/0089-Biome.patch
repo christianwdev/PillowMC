@@ -1,0 +1,112 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/Biome.java b/src/main/java/net/minecraft/world/level/biome/Biome.java
+index 7243a9d..98b6785 100644
+--- a/src/main/java/net/minecraft/world/level/biome/Biome.java
++++ b/src/main/java/net/minecraft/world/level/biome/Biome.java
+@@ -4,8 +4,6 @@ import com.google.common.collect.ImmutableList;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+-import it.unimi.dsi.fastutil.longs.Long2FloatLinkedOpenHashMap;
+-import java.util.Objects;
+ import java.util.Optional;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Holder;
+@@ -59,7 +57,7 @@ public final class Biome {
+             return new Biome(biome_climatesettings, environmentattributemap, biomespecialeffects, BiomeGenerationSettings.EMPTY, MobSpawnSettings.EMPTY);
+         });
+     });
+-    public static final Codec<Holder<Biome>> CODEC = RegistryFileCodec.<Holder<Biome>>create(Registries.BIOME, Biome.DIRECT_CODEC);
++    public static final Codec<Holder<Biome>> CODEC = RegistryFileCodec.create(Registries.BIOME, Biome.DIRECT_CODEC);
+     public static final Codec<HolderSet<Biome>> LIST_CODEC = RegistryCodecs.homogeneousList(Registries.BIOME, Biome.DIRECT_CODEC);
+     private static final PerlinSimplexNoise TEMPERATURE_NOISE = new PerlinSimplexNoise(new WorldgenRandom(new LegacyRandomSource(1234L)), ImmutableList.of(0));
+     private static final PerlinSimplexNoise FROZEN_TEMPERATURE_NOISE = new PerlinSimplexNoise(new WorldgenRandom(new LegacyRandomSource(3456L)), ImmutableList.of(-2, -1, 0));
+@@ -67,23 +65,22 @@ public final class Biome {
+     @Deprecated(forRemoval = true)
+     public static final PerlinSimplexNoise BIOME_INFO_NOISE = new PerlinSimplexNoise(new WorldgenRandom(new LegacyRandomSource(2345L)), ImmutableList.of(0));
+     private static final int TEMPERATURE_CACHE_SIZE = 1024;
++    // PillowMC start - single IdleScratch direct-mapped temperature cache shared across all biomes
++    private static final int TEMPERATURE_CACHE_MASK = TEMPERATURE_CACHE_SIZE - 1;
++    private static final net.minecraft.util.IdleScratch<SharedTempCache> SHARED_TEMP_CACHE = new net.minecraft.util.IdleScratch<>(SharedTempCache::new);
++
++    private static final class SharedTempCache {
++        final Biome[] biomes = new Biome[TEMPERATURE_CACHE_SIZE];
++        final long[] keys = new long[TEMPERATURE_CACHE_SIZE];
++        final int[] seaLevels = new int[TEMPERATURE_CACHE_SIZE];
++        final float[] values = new float[TEMPERATURE_CACHE_SIZE];
++    }
++    // PillowMC end
+     public final Biome.ClimateSettings climateSettings;
+     private final BiomeGenerationSettings generationSettings;
+     private final MobSpawnSettings mobSettings;
+     private final EnvironmentAttributeMap attributes;
+     private final BiomeSpecialEffects specialEffects;
+-    private final ThreadLocal<Long2FloatLinkedOpenHashMap> temperatureCache = ThreadLocal.withInitial(() -> {
+-        Long2FloatLinkedOpenHashMap long2floatlinkedopenhashmap = new Long2FloatLinkedOpenHashMap(1024, 0.25F) {
+-            {
+-                Objects.requireNonNull(Biome.this);
+-            }
+-
+-            protected void rehash(int newN) {}
+-        };
+-
+-        long2floatlinkedopenhashmap.defaultReturnValue(Float.NaN);
+-        return long2floatlinkedopenhashmap;
+-    });
+ 
+     private Biome(Biome.ClimateSettings climateSettings, EnvironmentAttributeMap attributes, BiomeSpecialEffects specialEffects, BiomeGenerationSettings generationSettings, MobSpawnSettings mobSettings) {
+         this.climateSettings = climateSettings;
+@@ -121,22 +118,25 @@ public final class Biome {
+     /** @deprecated */
+     @Deprecated
+     public float getTemperature(BlockPos pos, int seaLevel) {
+-        long j = pos.asLong();
+-        Long2FloatLinkedOpenHashMap long2floatlinkedopenhashmap = (Long2FloatLinkedOpenHashMap) this.temperatureCache.get();
+-        float f = long2floatlinkedopenhashmap.get(j);
+-
+-        if (!Float.isNaN(f)) {
+-            return f;
+-        } else {
+-            float f1 = this.getHeightAdjustedTemperature(pos, seaLevel);
+-
+-            if (long2floatlinkedopenhashmap.size() == 1024) {
+-                long2floatlinkedopenhashmap.removeFirstFloat();
+-            }
+-
+-            long2floatlinkedopenhashmap.put(j, f1);
+-            return f1;
++        // PillowMC start - shared direct-mapped cache + fast path for unmodified temperature below snowline
++        if (this.climateSettings.temperatureModifier == Biome.TemperatureModifier.NONE && pos.getY() <= seaLevel + 17) {
++            return this.climateSettings.temperature;
++        }
++        long key = pos.asLong();
++        SharedTempCache cache = SHARED_TEMP_CACHE.get();
++        int hash = System.identityHashCode(this) ^ (int) (key ^ (key >>> 32)) ^ (seaLevel * 0x9E3779B9);
++        hash ^= (hash >>> 16);
++        int slot = hash & TEMPERATURE_CACHE_MASK;
++        if (cache.biomes[slot] == this && cache.keys[slot] == key && cache.seaLevels[slot] == seaLevel) {
++            return cache.values[slot];
+         }
++        float temp = this.getHeightAdjustedTemperature(pos, seaLevel);
++        cache.biomes[slot] = this;
++        cache.keys[slot] = key;
++        cache.seaLevels[slot] = seaLevel;
++        cache.values[slot] = temp;
++        return temp;
++        // PillowMC end
+     }
+ 
+     public boolean shouldFreeze(LevelReader level, BlockPos pos) {
+@@ -147,11 +147,10 @@ public final class Biome {
+         if (this.warmEnoughToRain(pos, level.getSeaLevel())) {
+             return false;
+         } else {
+-            if (level.isInsideBuildHeight(pos.getY()) && level.getBrightness(LightLayer.BLOCK, pos) < 10) {
++            if (level.isInsideBuildHeight(pos.getY())) {
+                 BlockState blockstate = level.getBlockState(pos);
+-                FluidState fluidstate = level.getFluidState(pos);
+ 
+-                if (fluidstate.is(Fluids.WATER) && blockstate.getBlock() instanceof LiquidBlock) {
++                if (blockstate.getBlock() instanceof LiquidBlock && blockstate.getFluidState().is(Fluids.WATER) && level.getBrightness(LightLayer.BLOCK, pos) < 10) {
+                     if (!checkNeighbors) {
+                         return true;
+                     }

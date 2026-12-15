@@ -116,7 +116,7 @@ test('audit-report.mjs --all --check passes cleanly across all active versions',
       assert.equal(v.summary.byKind.common, 8);
       assert.equal(v.summary.byKind.shared, 5);
       assert.ok(v.summary.byKind.version >= 1);
-      if (v.version === '26.3' || v.version === '26.4') {
+      if (v.version === '26.3' || v.version === '26.4' || v.version === '26.2') {
         assert.ok(v.summary.byKind.commonApi >= 5);
       } else {
         assert.equal(v.summary.byKind.commonApi, 0);

@@ -1,0 +1,205 @@
+diff --git a/src/main/java/net/minecraft/server/players/PlayerList.java b/src/main/java/net/minecraft/server/players/PlayerList.java
+index 8733d1e1e..47715238b 100644
+--- a/src/main/java/net/minecraft/server/players/PlayerList.java
++++ b/src/main/java/net/minecraft/server/players/PlayerList.java
+@@ -199,7 +199,9 @@ public abstract class PlayerList {
+         boolean flag2 = (Boolean) gamerules.get(GameRules.LIMITED_CRAFTING);
+ 
+         // Spigot - view distance
+-        servergamepacketlistenerimpl.send(new ClientboundLoginPacket(player.getId(), leveldata.isHardcore(), this.server.levelKeys(), this.getMaxPlayers(), serverlevel.spigotConfig.viewDistance, serverlevel.spigotConfig.simulationDistance, flag1, !flag, flag2, player.createCommonSpawnInfo(serverlevel), this.server.usesAuthentication(), this.server.enforceSecureProfile()));
++        final int pillowLoginViewDistance = serverlevel.spigotConfig.viewDistance;
++        final int pillowLoginSimDistance = serverlevel.spigotConfig.simulationDistance;
++        servergamepacketlistenerimpl.send(new ClientboundLoginPacket(player.getId(), leveldata.isHardcore(), this.server.levelKeys(), this.getMaxPlayers(), pillowLoginViewDistance, pillowLoginSimDistance, flag1, !flag, flag2, player.createCommonSpawnInfo(serverlevel), this.server.usesAuthentication(), this.server.enforceSecureProfile()));
+         player.getBukkitEntity().sendSupportedChannels(); // CraftBukkit
+         servergamepacketlistenerimpl.send(new ClientboundChangeDifficultyPacket(leveldata.getDifficulty(), leveldata.isDifficultyLocked()));
+         servergamepacketlistenerimpl.send(new ClientboundPlayerAbilitiesPacket(player.getAbilities()));
+@@ -259,8 +261,9 @@ public abstract class PlayerList {
+         }
+         // CraftBukkit end
+ 
+-        // CraftBukkit start - sendAll above replaced with this loop
++        // CraftBukkit start / PillowMC: send size-bounded batched PlayerInfoUpdatePackets (<= 64 profiles per packet)
+         ClientboundPlayerInfoUpdatePacket packet = ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(player));
++        List<ServerPlayer> visibleBatch = new java.util.ArrayList<>(Math.min(this.players.size(), 64));
+ 
+         for (int i = 0; i < this.players.size(); ++i) {
+             ServerPlayer serverplayer1 = (ServerPlayer) this.players.get(i);
+@@ -269,11 +272,16 @@ public abstract class PlayerList {
+                 serverplayer1.connection.send(packet);
+             }
+ 
+-            if (!bukkitPlayer.canSee(serverplayer1.getBukkitEntity())) {
+-                continue;
++            if (bukkitPlayer.canSee(serverplayer1.getBukkitEntity())) {
++                visibleBatch.add(serverplayer1);
++                if (visibleBatch.size() >= 64) {
++                    player.connection.send(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(visibleBatch));
++                    visibleBatch.clear();
++                }
+             }
+-
+-            player.connection.send(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(serverplayer1)));
++        }
++        if (!visibleBatch.isEmpty()) {
++            player.connection.send(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(visibleBatch));
+         }
+         player.sentListPacket = true;
+         // CraftBukkit end
+@@ -289,6 +297,14 @@ public abstract class PlayerList {
+         }
+ 
+         serverlevel = player.level(); // CraftBukkit - Update in case join event changed it
++        // PillowMC start - Resync view/simulation distances if mutated or world-switched during PlayerJoinEvent
++        if (serverlevel.spigotConfig.viewDistance != pillowLoginViewDistance) {
++            player.connection.send(new ClientboundSetChunkCacheRadiusPacket(serverlevel.spigotConfig.viewDistance));
++        }
++        if (serverlevel.spigotConfig.simulationDistance != pillowLoginSimDistance) {
++            player.connection.send(new ClientboundSetSimulationDistancePacket(serverlevel.spigotConfig.simulationDistance));
++        }
++        // PillowMC end
+         // CraftBukkit end
+         this.sendActivePlayerEffects(player);
+         player.initInventoryMenu();
+@@ -589,6 +605,10 @@ public abstract class PlayerList {
+         }
+ 
+         // CraftBukkit start - fire PlayerRespawnEvent
++        // PillowMC start - Reset respawn provenance flags before resolution
++        serverPlayer.pillowLastRespawnBedSpawn = false;
++        serverPlayer.pillowLastRespawnAnchorSpawn = false;
++        // PillowMC end
+         TeleportTransition teleporttransition;
+         if (location == null) {
+             teleporttransition = serverPlayer.findRespawnPositionAndUseSpawnBlock(!keepAllPlayerData, TeleportTransition.DO_NOTHING, reason);
+@@ -662,12 +682,35 @@ public abstract class PlayerList {
+         // Fire advancement trigger
+         serverPlayer.triggerDimensionChangeTriggers(serverlevel);
+ 
++        // PillowMC start - Snapshot respawn provenance & destination before PlayerChangedWorldEvent (guards against nested teleports)
++        final boolean pillowPostRespawnBed = serverplayer1.pillowLastRespawnBedSpawn;
++        final boolean pillowPostRespawnAnchor = serverplayer1.pillowLastRespawnAnchorSpawn;
++        final Location pillowPostRespawnLoc = reason != null
++                ? CraftLocation.toBukkit(serverplayer1.position(), serverplayer1.level().getWorld(), serverplayer1.getYRot(), serverplayer1.getXRot())
++                : null;
++        // PillowMC end
++
+         // Don't fire on respawn
+         if (fromWorld != serverlevel) {
+             PlayerChangedWorldEvent event = new PlayerChangedWorldEvent(serverPlayer.getBukkitEntity(), fromWorld.getWorld());
+             server.server.getPluginManager().callEvent(event);
+         }
+ 
++        // PillowMC start - PlayerPostRespawnEvent (genuine respawns only, excluding cross-world teleports)
++        if (reason != null
++                && !serverplayer1.connection.isDisconnected()
++                && this.playersByUUID.get(serverplayer1.getUUID()) == serverplayer1
++                && dev.pillowmc.api.event.player.PlayerPostRespawnEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            this.server.server.getPluginManager().callEvent(new dev.pillowmc.api.event.player.PlayerPostRespawnEvent(
++                    serverplayer1.getBukkitEntity(),
++                    pillowPostRespawnLoc,
++                    reason,
++                    pillowPostRespawnBed,
++                    pillowPostRespawnAnchor
++            ));
++        }
++        // PillowMC end
++
+         // Save player file again if they were disconnected
+         if (serverPlayer.connection.isDisconnected()) {
+             this.save(serverPlayer);
+@@ -696,16 +739,37 @@ public abstract class PlayerList {
+ 
+     public void tick() {
+         if (++this.sendAllPlayerInfoIn > 600) {
+-            // CraftBukkit start
+-            for (int i = 0; i < this.players.size(); ++i) {
+-                final ServerPlayer target = (ServerPlayer) this.players.get(i);
+-
+-                target.connection.send(new ClientboundPlayerInfoUpdatePacket(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LATENCY), this.players.stream().filter(new Predicate<ServerPlayer>() {
+-                    @Override
+-                    public boolean test(ServerPlayer input) {
+-                        return target.getBukkitEntity().canSee(input.getBukkitEntity());
++            // CraftBukkit start / PillowMC: share one latency packet for default-visibility players; zero Stream/Predicate allocs
++            int count = this.players.size();
++            if (count > 0) {
++                boolean allDefaultVisible = true;
++                for (int i = 0; i < count; ++i) {
++                    if (!((ServerPlayer) this.players.get(i)).getBukkitEntity().isVisibleByDefault()) {
++                        allDefaultVisible = false;
++                        break;
+                     }
+-                }).collect(Collectors.toList())));
++                }
++                EnumSet<ClientboundPlayerInfoUpdatePacket.Action> latencyAction = EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LATENCY);
++                ClientboundPlayerInfoUpdatePacket sharedPacket = null;
++                for (int i = 0; i < count; ++i) {
++                    ServerPlayer target = (ServerPlayer) this.players.get(i);
++                    CraftPlayer craftTarget = target.getBukkitEntity();
++                    if (allDefaultVisible && craftTarget.hasNoInvertedVisibility()) {
++                        if (sharedPacket == null) {
++                            sharedPacket = new ClientboundPlayerInfoUpdatePacket(latencyAction, this.players);
++                        }
++                        target.connection.send(sharedPacket);
++                    } else {
++                        List<ServerPlayer> visible = new java.util.ArrayList<>(count);
++                        for (int j = 0; j < count; ++j) {
++                            ServerPlayer candidate = (ServerPlayer) this.players.get(j);
++                            if (craftTarget.canSee(candidate.getBukkitEntity())) {
++                                visible.add(candidate);
++                            }
++                        }
++                        target.connection.send(new ClientboundPlayerInfoUpdatePacket(latencyAction, visible));
++                    }
++                }
+             }
+             // CraftBukkit end
+             this.sendAllPlayerInfoIn = 0;
+@@ -740,7 +804,8 @@ public abstract class PlayerList {
+     // CraftBukkit end
+ 
+     public void broadcastAll(Packet<?> packet, ResourceKey<Level> dimension) {
+-        for (ServerPlayer serverplayer : this.players) {
++        for (int i = 0, len = this.players.size(); i < len; ++i) {
++            ServerPlayer serverplayer = (ServerPlayer) this.players.get(i);
+             if (serverplayer.level().dimension() == dimension) {
+                 serverplayer.connection.send(packet);
+             }
+@@ -883,24 +948,25 @@ public abstract class PlayerList {
+     }
+ 
+     public void broadcast(@Nullable Player except, double x, double y, double z, double range, ResourceKey<Level> dimension, Packet<?> packet) {
+-        for (int i = 0; i < this.players.size(); ++i) {
++        // PillowMC: check dimension and squared distance before CraftPlayer canSee lookup (preserves PlayerJoinEvent recipients)
++        double rangeSq = range * range;
++        for (int i = 0, len = this.players.size(); i < len; ++i) {
+             ServerPlayer serverplayer = (ServerPlayer) this.players.get(i);
+-
++            if (serverplayer == except || serverplayer.level().dimension() != dimension) {
++                continue;
++            }
++            double d4 = x - serverplayer.getX();
++            double d5 = y - serverplayer.getY();
++            double d6 = z - serverplayer.getZ();
++            if (d4 * d4 + d5 * d5 + d6 * d6 >= rangeSq) {
++                continue;
++            }
+             // CraftBukkit start - Test if player receiving packet can see the source of the packet
+             if (except != null && !serverplayer.getBukkitEntity().canSee(except.getBukkitEntity())) {
+-               continue;
++                continue;
+             }
+             // CraftBukkit end
+-
+-            if (serverplayer != except && serverplayer.level().dimension() == dimension) {
+-                double d4 = x - serverplayer.getX();
+-                double d5 = y - serverplayer.getY();
+-                double d6 = z - serverplayer.getZ();
+-
+-                if (d4 * d4 + d5 * d5 + d6 * d6 < range * range) {
+-                    serverplayer.connection.send(packet);
+-                }
+-            }
++            serverplayer.connection.send(packet);
+         }
+ 
+     }

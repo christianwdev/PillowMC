@@ -1,0 +1,57 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/profile/CraftProfileProperty.java b/src/main/java/org/bukkit/craftbukkit/profile/CraftProfileProperty.java
+index 2a6d4d8df..224d7e09c 100644
+--- a/src/main/java/org/bukkit/craftbukkit/profile/CraftProfileProperty.java
++++ b/src/main/java/org/bukkit/craftbukkit/profile/CraftProfileProperty.java
+@@ -19,7 +19,7 @@ import org.bukkit.craftbukkit.configuration.ConfigSerializationUtil;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
+ 
+-final class CraftProfileProperty {
++public final class CraftProfileProperty {
+ 
+     /**
+      * Different JSON formatting styles to use for encoded property values.
+@@ -42,19 +42,36 @@ final class CraftProfileProperty {
+         public String format(JsonElement jsonElement);
+     }
+ 
+-    private static final ServicesKeySet PUBLIC_KEYS;
++    // PillowMC start - defer duplicate YggdrasilAuthenticationService initialization and reuse MinecraftServer's ServicesKeySet
++    private static volatile ServicesKeySet sharedKeys;
+ 
+-    static {
+-        try {
+-            PUBLIC_KEYS = new YggdrasilAuthenticationService(Proxy.NO_PROXY).getServicesKeySet();
+-        } catch (Exception e) {
+-            throw new Error("Could not load yggdrasil_session_pubkey.der! This indicates a bug.");
++    private static final class FallbackKeysHolder {
++        static final ServicesKeySet INSTANCE = loadFallbackKeys();
++
++        private static ServicesKeySet loadFallbackKeys() {
++            try {
++                return new YggdrasilAuthenticationService(Proxy.NO_PROXY).getServicesKeySet();
++            } catch (Exception e) {
++                throw new Error("Could not load yggdrasil_session_pubkey.der! This indicates a bug.", e);
++            }
++        }
++    }
++
++    public static void setSharedKeys(@Nullable ServicesKeySet keys) {
++        if (keys != null) {
++            sharedKeys = keys;
+         }
+     }
+ 
++    private static ServicesKeySet getPublicKeys() {
++        ServicesKeySet keys = sharedKeys;
++        return keys != null ? keys : FallbackKeysHolder.INSTANCE;
++    }
++
+     public static boolean hasValidSignature(@NotNull Property property) {
+-        return property.hasSignature() && PUBLIC_KEYS.keys(ServicesKeyType.PROFILE_PROPERTY).stream().anyMatch((key) -> key.validateProperty(property));
++        return property.hasSignature() && getPublicKeys().keys(ServicesKeyType.PROFILE_PROPERTY).stream().anyMatch((key) -> key.validateProperty(property));
+     }
++    // PillowMC end
+ 
+     @Nullable
+     private static String decodeBase64(@NotNull String encoded) {

@@ -1,0 +1,318 @@
+diff --git a/src/main/java/net/minecraft/server/packs/VanillaPackResources.java b/src/main/java/net/minecraft/server/packs/VanillaPackResources.java
+index 533ab3c..9be7103 100644
+--- a/src/main/java/net/minecraft/server/packs/VanillaPackResources.java
++++ b/src/main/java/net/minecraft/server/packs/VanillaPackResources.java
+@@ -31,14 +31,40 @@ public class VanillaPackResources implements PackResources {
+     private final Set<String> namespaces;
+     private final List<Path> rootPaths;
+     private final Map<PackType, List<Path>> pathsForType;
++    // PillowMC start - direct ZipFile backing for JAR vanilla packs (shares ZipFile$Source with classloader; zero ZipFileSystem heap)
++    private final @Nullable JarResourceIndex jarIndex;
+ 
+     VanillaPackResources(PackLocationInfo location, ResourceMetadata metadata, Set<String> namespaces, List<Path> rootPaths, Map<PackType, List<Path>> pathsForType) {
++        this(location, metadata, namespaces, rootPaths, pathsForType, null);
++    }
++
++    VanillaPackResources(PackLocationInfo location, ResourceMetadata metadata, Set<String> namespaces, List<Path> rootPaths, Map<PackType, List<Path>> pathsForType, @Nullable JarResourceIndex jarIndex) {
+         this.location = location;
+         this.builtInMetadata = metadata;
+         this.namespaces = namespaces;
+         this.rootPaths = rootPaths;
+         this.pathsForType = pathsForType;
++        this.jarIndex = jarIndex;
++    }
++
++    public static void pillowEvictJarListingCaches() {
++        JarResourceIndex.evictAllListingCaches();
++    }
++
++    static void pillowPrewarmJarIndexAsync(java.io.File jarFile, java.util.concurrent.Executor executor) {
++        JarResourceIndex.prewarmAsync(jarFile, executor);
++    }
++
++    static JarResourceIndex pillowJarIndexFor(java.io.File jarFile) {
++        return JarResourceIndex.forFile(jarFile);
++    }
++
++    public void pillowDiscoverJarBuiltInPacks(PackType type, Identifier packDir, java.util.function.BiConsumer<String, net.minecraft.server.packs.repository.Pack.ResourcesSupplier> output) {
++        if (this.jarIndex != null) {
++            this.jarIndex.discoverBuiltInPacks(type, packDir, output);
++        }
+     }
++    // PillowMC end
+ 
+     @Override
+     public @Nullable IoSupplier<InputStream> getRootResource(String... path) {
+@@ -53,6 +79,12 @@ public class VanillaPackResources implements PackResources {
+             }
+         }
+ 
++        // PillowMC start
++        if (this.jarIndex != null) {
++            return this.jarIndex.getResource(String.join("/", path));
++        }
++        // PillowMC end
++
+         return null;
+     }
+ 
+@@ -60,7 +92,7 @@ public class VanillaPackResources implements PackResources {
+         FileUtil.decomposePath(resource.getPath()).ifSuccess((list) -> {
+             String s = resource.getNamespace();
+ 
+-            for (Path path : (List) this.pathsForType.get(type)) {
++            for (Path path : this.pathsForType.get(type)) {
+                 Path path1 = path.resolve(s);
+ 
+                 output.accept(FileUtil.resolvePath(path1, list));
+@@ -77,26 +109,27 @@ public class VanillaPackResources implements PackResources {
+             List<Path> list1 = (List) this.pathsForType.get(type);
+             int i = list1.size();
+ 
+-            if (i == 1) {
++            // PillowMC start - include JAR index without ZipFileSystem
++            if (i == 0) {
++                if (this.jarIndex != null) {
++                    this.jarIndex.listResources(type, namespace, directory, output);
++                }
++            } else if (i == 1 && this.jarIndex == null) {
+                 getResources(output, namespace, (Path) list1.get(0), list);
+-            } else if (i > 1) {
++            } else {
+                 Map<Identifier, IoSupplier<InputStream>> map = new HashMap();
+ 
+-                for (int j = 0; j < i - 1; ++j) {
++                for (int j = 0; j < i; ++j) {
+                     Objects.requireNonNull(map);
+                     getResources(map::putIfAbsent, namespace, (Path) list1.get(j), list);
+                 }
+-
+-                Path path = (Path) list1.get(i - 1);
+-
+-                if (map.isEmpty()) {
+-                    getResources(output, namespace, path, list);
+-                } else {
++                if (this.jarIndex != null) {
+                     Objects.requireNonNull(map);
+-                    getResources(map::putIfAbsent, namespace, path, list);
+-                    map.forEach(output);
++                    this.jarIndex.listResources(type, namespace, directory, map::putIfAbsent);
+                 }
++                map.forEach(output);
+             }
++            // PillowMC end
+ 
+         }).ifError((error) -> {
+             VanillaPackResources.LOGGER.error("Invalid path {}: {}", directory, error.message());
+@@ -114,7 +147,7 @@ public class VanillaPackResources implements PackResources {
+         return (IoSupplier) FileUtil.decomposePath(location.getPath()).mapOrElse((list) -> {
+             String s = location.getNamespace();
+ 
+-            for (Path path : (List) this.pathsForType.get(type)) {
++            for (Path path : this.pathsForType.get(type)) {
+                 Path path1 = FileUtil.resolvePath(path.resolve(s), list);
+ 
+                 if (Files.exists(path1, new LinkOption[0]) && PathPackResources.validatePath(path1)) {
+@@ -122,6 +155,12 @@ public class VanillaPackResources implements PackResources {
+                 }
+             }
+ 
++            // PillowMC start
++            if (this.jarIndex != null) {
++                return this.jarIndex.getResource(type.getDirectory() + "/" + s + "/" + location.getPath());
++            }
++            // PillowMC end
++
+             return null;
+         }, (error) -> {
+             VanillaPackResources.LOGGER.error("Invalid path {}: {}", location, error.message());
+@@ -150,7 +189,7 @@ public class VanillaPackResources implements PackResources {
+             VanillaPackResources.LOGGER.warn("Failed to parse vanilla pack metadata", exception);
+         }
+ 
+-        return (T) this.builtInMetadata.getSection(metadataSerializer).orElse((Object) null);
++        return (T) this.builtInMetadata.<T>getSection(metadataSerializer).orElse((T) null);
+     }
+ 
+     @Override
+@@ -158,6 +197,180 @@ public class VanillaPackResources implements PackResources {
+         return this.location;
+     }
+ 
++    // PillowMC start - lightweight ZipFile resource index for the server JAR (evictable, generation-guarded)
++    static final class JarResourceIndex {
++        private static final java.util.concurrent.ConcurrentHashMap<java.io.File, JarResourceIndex> INSTANCES = new java.util.concurrent.ConcurrentHashMap<>();
++
++        private record BucketEntry(String rel, java.util.zip.ZipEntry entry) {}
++
++        private final java.io.File file;
++        private final java.util.zip.ZipFile zipFile;
++        private volatile @Nullable Map<String, List<BucketEntry>> dirBuckets;
++        private volatile java.util.concurrent.@Nullable CompletableFuture<Void> prewarmFuture;
++        private long generation;
++
++        private JarResourceIndex(java.io.File file) {
++            this.file = file;
++            try {
++                this.zipFile = new java.util.zip.ZipFile(file);
++            } catch (java.io.IOException e) {
++                throw new java.io.UncheckedIOException("Failed to open vanilla pack JAR " + file, e);
++            }
++        }
++
++        static JarResourceIndex forFile(java.io.File file) {
++            return INSTANCES.computeIfAbsent(file, JarResourceIndex::new);
++        }
++
++        static void prewarmAsync(java.io.File file, java.util.concurrent.Executor executor) {
++            forFile(file).prewarmBuckets(executor);
++        }
++
++        void prewarmBuckets(java.util.concurrent.Executor executor) {
++            if (this.dirBuckets != null || this.prewarmFuture != null) {
++                return;
++            }
++            synchronized (this) {
++                if (this.dirBuckets != null || this.prewarmFuture != null) {
++                    return;
++                }
++                final long expectedGen = this.generation;
++                this.prewarmFuture = java.util.concurrent.CompletableFuture.runAsync(() -> this.getOrBuildBucketsForGeneration(expectedGen), executor);
++            }
++        }
++
++        static void evictAllListingCaches() {
++            for (JarResourceIndex idx : INSTANCES.values()) {
++                java.util.concurrent.CompletableFuture<Void> fut;
++                synchronized (idx) {
++                    idx.generation++;
++                    idx.dirBuckets = null;
++                    fut = idx.prewarmFuture;
++                    idx.prewarmFuture = null;
++                }
++                if (fut != null) {
++                    fut.cancel(false);
++                }
++            }
++        }
++
++        @Nullable IoSupplier<InputStream> getResource(String fullPath) {
++            java.util.zip.ZipEntry entry = this.zipFile.getEntry(fullPath);
++            if (entry == null || entry.isDirectory()) {
++                return null;
++            }
++            return IoSupplier.create(this.zipFile, entry);
++        }
++
++        private void getOrBuildBucketsForGeneration(long expectedGen) {
++            synchronized (this) {
++                if (this.generation != expectedGen || this.dirBuckets != null) {
++                    return;
++                }
++            }
++            Map<String, List<BucketEntry>> built = buildBuckets();
++            synchronized (this) {
++                if (this.generation == expectedGen && this.dirBuckets == null) {
++                    this.dirBuckets = built;
++                }
++            }
++        }
++
++        private Map<String, List<BucketEntry>> buildBuckets() {
++            Map<String, List<BucketEntry>> built = new HashMap<>(64);
++            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = this.zipFile.entries();
++            while (entries.hasMoreElements()) {
++                java.util.zip.ZipEntry e = entries.nextElement();
++                if (e.isDirectory()) continue;
++                String name = e.getName();
++                if (!name.startsWith("data/") && !name.startsWith("assets/")) continue;
++                int s1 = name.indexOf('/');
++                int s2 = name.indexOf('/', s1 + 1);
++                if (s2 < 0) continue;
++                int s3 = name.indexOf('/', s2 + 1);
++                String bucketKey = s3 < 0 ? name.substring(0, s2 + 1) : name.substring(0, s3);
++                String rel = name.substring(s2 + 1);
++                built.computeIfAbsent(bucketKey, (k) -> new java.util.ArrayList<>()).add(new BucketEntry(rel, e));
++            }
++            return built;
++        }
++
++        private Map<String, List<BucketEntry>> getOrBuildBuckets() {
++            Map<String, List<BucketEntry>> buckets = this.dirBuckets;
++            if (buckets != null) {
++                return buckets;
++            }
++            synchronized (this) {
++                buckets = this.dirBuckets;
++                if (buckets != null) {
++                    return buckets;
++                }
++                buckets = buildBuckets();
++                this.dirBuckets = buckets;
++                return buckets;
++            }
++        }
++
++        void listResources(PackType type, String namespace, String directory, PackResources.ResourceOutput output) {
++            Map<String, List<BucketEntry>> buckets = this.getOrBuildBuckets();
++            String nsPrefix = type.getDirectory() + "/" + namespace + "/";
++            if (directory.isEmpty()) {
++                for (Map.Entry<String, List<BucketEntry>> entry : buckets.entrySet()) {
++                    if (!entry.getKey().startsWith(nsPrefix)) continue;
++                    emitEntries(namespace, "", entry.getValue(), output);
++                }
++                return;
++            }
++            int slash = directory.indexOf('/');
++            String firstDir = slash < 0 ? directory : directory.substring(0, slash);
++            List<BucketEntry> rels = buckets.get(nsPrefix + firstDir);
++            if (rels == null || rels.isEmpty()) {
++                return;
++            }
++            String dirPrefix = directory.endsWith("/") ? directory : directory + "/";
++            emitEntries(namespace, dirPrefix, rels, output);
++        }
++
++        private void emitEntries(String namespace, String dirPrefix, List<BucketEntry> rels, PackResources.ResourceOutput output) {
++            for (int i = 0, n = rels.size(); i < n; i++) {
++                BucketEntry be = rels.get(i);
++                String rel = be.rel;
++                if (!dirPrefix.isEmpty() && !rel.startsWith(dirPrefix)) continue;
++                Identifier id = Identifier.tryBuild(namespace, rel);
++                if (id == null) {
++                    VanillaPackResources.LOGGER.warn("Invalid path in vanilla pack: {}:{}, ignoring", namespace, rel);
++                    continue;
++                }
++                output.accept(id, IoSupplier.create(this.zipFile, be.entry));
++            }
++        }
++
++        void discoverBuiltInPacks(PackType type, Identifier packDir, java.util.function.BiConsumer<String, net.minecraft.server.packs.repository.Pack.ResourcesSupplier> output) {
++            Map<String, List<BucketEntry>> buckets = this.getOrBuildBuckets();
++            String nsPrefix = type.getDirectory() + "/" + packDir.getNamespace() + "/";
++            String dirPath = packDir.getPath();
++            int slash = dirPath.indexOf('/');
++            String firstDir = slash < 0 ? dirPath : dirPath.substring(0, slash);
++            List<BucketEntry> rels = buckets.get(nsPrefix + firstDir);
++            if (rels == null || rels.isEmpty()) {
++                return;
++            }
++            String relPrefix = dirPath.endsWith("/") ? dirPath : dirPath + "/";
++            Set<String> seen = new java.util.HashSet<>();
++            for (int i = 0, n = rels.size(); i < n; i++) {
++                String rel = rels.get(i).rel;
++                if (!rel.startsWith(relPrefix)) continue;
++                int nextSlash = rel.indexOf('/', relPrefix.length());
++                if (nextSlash < 0) continue;
++                String packId = rel.substring(relPrefix.length(), nextSlash);
++                if (!packId.isEmpty() && rel.equals(relPrefix + packId + "/pack.mcmeta") && seen.add(packId)) {
++                    output.accept(packId, new FilePackResources.FileResourcesSupplier(this.file, nsPrefix + relPrefix + packId));
++                }
++            }
++        }
++    }
++    // PillowMC end
++
+     @Override
+     public void close() {}
+ 

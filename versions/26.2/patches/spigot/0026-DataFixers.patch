@@ -1,0 +1,129 @@
+diff --git a/src/main/java/net/minecraft/util/datafix/DataFixers.java b/src/main/java/net/minecraft/util/datafix/DataFixers.java
+index a8f9a72ab..b21d9de15 100644
+--- a/src/main/java/net/minecraft/util/datafix/DataFixers.java
++++ b/src/main/java/net/minecraft/util/datafix/DataFixers.java
+@@ -418,29 +418,103 @@ public class DataFixers {
+ 
+     private static final BiFunction<Integer, Schema, Schema> SAME = Schema::new;
+     private static final BiFunction<Integer, Schema, Schema> SAME_NAMESPACED = NamespacedSchema::new;
+-    private static final Result DATA_FIXER;
+-    private static final FileFixerUpper FILE_FIXER;
++    // PillowMC start - lazy DataFixer + FileFixerUpper initialization for zero-init modern worlds
++    private static final int LATEST_FILE_FIXER_VERSION = 4899;
++    private static volatile Result realDataFixer;
++    private static volatile FileFixerUpper realFileFixer;
++    private static final DataFixer LAZY_DATA_FIXER = new LazyDataFixer();
++    private static final FileFixerUpper LAZY_FILE_FIXER = new LazyFileFixerUpper();
+     public static final int BLENDING_VERSION = 4882;
+ 
+     private DataFixers() {}
+ 
++    public static boolean isInitialized() {
++        return realDataFixer != null;
++    }
++
++    private static Result ensureRealDataFixer() {
++        Result res = realDataFixer;
++        if (res != null) {
++            return res;
++        }
++        synchronized (DataFixers.class) {
++            res = realDataFixer;
++            if (res == null) {
++                int i = SharedConstants.getCurrentVersion().dataVersion().version();
++                DataFixerBuilder datafixerbuilder = new DataFixerBuilder(i);
++                FileFixerUpper.Builder filefixerupper_builder = new FileFixerUpper.Builder(i);
++
++                addFixers(datafixerbuilder, filefixerupper_builder);
++                res = datafixerbuilder.build();
++                realFileFixer = filefixerupper_builder.build(res);
++                realDataFixer = res;
++            }
++            return res;
++        }
++    }
++
++    private static FileFixerUpper ensureRealFileFixer() {
++        FileFixerUpper ff = realFileFixer;
++        if (ff != null) {
++            return ff;
++        }
++        ensureRealDataFixer();
++        return realFileFixer;
++    }
++
++    private static final class LazyDataFixer implements DataFixer {
++        @Override
++        public <T> com.mojang.serialization.Dynamic<T> update(TypeReference type, com.mojang.serialization.Dynamic<T> input, int version, int newVersion) {
++            if (version >= newVersion) {
++                return input;
++            }
++            return ensureRealDataFixer().fixer().update(type, input, version, newVersion);
++        }
++
++        @Override
++        public Schema getSchema(int key) {
++            return ensureRealDataFixer().fixer().getSchema(key);
++        }
++    }
++
++    private static final class LazyFileFixerUpper extends FileFixerUpper {
++        LazyFileFixerUpper() {
++            super(null, java.util.List.of(), LATEST_FILE_FIXER_VERSION);
++        }
++
++        @Override
++        public com.mojang.serialization.Dynamic<?> fix(net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess worldAccess, com.mojang.serialization.Dynamic<?> levelDataTag, net.minecraft.util.worldupdate.UpgradeProgress upgradeProgress, int toVersion) throws net.minecraft.util.filefix.FileFixException {
++            int dataVersion = net.minecraft.nbt.NbtUtils.getDataVersion(levelDataTag);
++            if (!this.requiresFileFixing(dataVersion)) {
++                return levelDataTag;
++            }
++            return ensureRealFileFixer().fix(worldAccess, levelDataTag, upgradeProgress, toVersion);
++        }
++
++        @Override
++        public void applyFileFixers(net.minecraft.util.worldupdate.UpgradeProgress upgradeProgress, int loadedVersion, int toVersion, java.nio.file.Path basePath) throws java.io.IOException {
++            ensureRealFileFixer().applyFileFixers(upgradeProgress, loadedVersion, toVersion, basePath);
++        }
++    }
++
+     public static DataFixer getDataFixer() {
+-        return DataFixers.DATA_FIXER.fixer();
++        return DataFixers.LAZY_DATA_FIXER;
+     }
+ 
+     public static FileFixerUpper getFileFixer() {
+-        return DataFixers.FILE_FIXER;
++        return DataFixers.LAZY_FILE_FIXER;
+     }
+ 
+     public static CompletableFuture<?> optimize(Set<TypeReference> typesToOptimize) {
+-        if (typesToOptimize.isEmpty()) {
++        if (typesToOptimize.isEmpty() || realDataFixer == null) {
+             return CompletableFuture.completedFuture((Object) null);
+         } else {
+             Executor executor = Executors.newSingleThreadExecutor((new ThreadFactoryBuilder()).setNameFormat("Datafixer Bootstrap #%d").setDaemon(true).setPriority(1).build());
+ 
+-            return DataFixers.DATA_FIXER.optimize(typesToOptimize, executor);
++            return ensureRealDataFixer().optimize(typesToOptimize, executor);
+         }
+     }
++    // PillowMC end
+ 
+     private static void addFixers(DataFixerBuilder fixerUpper, FileFixerUpper.Builder fileFixerUpper) {
+         fixerUpper.addSchema(99, V99::new);
+@@ -1589,14 +1663,4 @@ public class DataFixers {
+             return Objects.equals(NamespacedSchema.ensureNamespaced(s2), from) ? to : s2;
+         };
+     }
+-
+-    static {
+-        int i = SharedConstants.getCurrentVersion().dataVersion().version();
+-        DataFixerBuilder datafixerbuilder = new DataFixerBuilder(i);
+-        FileFixerUpper.Builder filefixerupper_builder = new FileFixerUpper.Builder(i);
+-
+-        addFixers(datafixerbuilder, filefixerupper_builder);
+-        DATA_FIXER = datafixerbuilder.build();
+-        FILE_FIXER = filefixerupper_builder.build(DataFixers.DATA_FIXER);
+-    }
+ }

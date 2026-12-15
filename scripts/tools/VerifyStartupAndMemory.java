@@ -91,7 +91,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.BulkSectionAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
-import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.feature.GeodeFeature;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
@@ -653,7 +652,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     net.minecraft.advancements.AdvancementNode.class, Set.class, Set.class);
             updateVis.setAccessible(true);
             net.minecraft.advancements.AdvancementNode emptyNode = new net.minecraft.advancements.AdvancementNode(emptyReqHolder, null);
-            Set<net.minecraft.advancements.AdvancementNode> addedVis = new java.util.HashSet<>();
+            Set<Object> addedVis = new java.util.HashSet<>();
             Set<Identifier> removedVis = new java.util.HashSet<>();
             updateVis.invoke(advB, emptyNode, addedVis, removedVis);
             check(addedVis.isEmpty(), "Missing progress on empty-requirement hidden advancement must evaluate isDone()==false");
@@ -747,9 +746,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
         ClientboundLevelChunkWithLightPacket sharedPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        sharedPacket.chunkData().markPillowShared(sharedPacket);
-        check(sharedPacket.chunkData().isPillowShared(sharedPacket), "isPillowShared must be true for owner");
-        check(!sharedPacket.chunkData().isPillowShared(unsharedPacket), "isPillowShared must be false for different packet");
+        getChunkData(sharedPacket).markPillowShared(sharedPacket);
+        check(getChunkData(sharedPacket).isPillowShared(sharedPacket), "isPillowShared must be true for owner");
+        check(!getChunkData(sharedPacket).isPillowShared(unsharedPacket), "isPillowShared must be false for different packet");
 
         byte[] unsharedBytes256 = encodeOnStockPipeline(canonicalProto1, unsharedPacket, 256);
         byte[] stockBytesCh1 = encodeOnStockPipeline(canonicalProto1, sharedPacket, 256);
@@ -757,10 +756,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(stockBytesCh1.length > 0, "Stock encoded chunk frame must be non-empty");
         check(Arrays.equals(stockBytesCh1, unsharedBytes256), "Shared wire-cache frame must match unshared frame byte-for-byte");
         check(Arrays.equals(stockBytesCh2, unsharedBytes256), "Second player channel frame must match unshared frame byte-for-byte");
-        check(sharedPacket.chunkData().getPillowEncodeCount() == 1,
-                "Two stock channels sharing canonical protocol must encode exactly ONCE, got " + sharedPacket.chunkData().getPillowEncodeCount());
-        check(sharedPacket.chunkData().getPillowCompressCount() == 1,
-                "Two stock channels sharing canonical protocol must compress exactly ONCE, got " + sharedPacket.chunkData().getPillowCompressCount());
+        check(getChunkData(sharedPacket).getPillowEncodeCount() == 1,
+                "Two stock channels sharing canonical protocol must encode exactly ONCE, got " + getChunkData(sharedPacket).getPillowEncodeCount());
+        check(getChunkData(sharedPacket).getPillowCompressCount() == 1,
+                "Two stock channels sharing canonical protocol must compress exactly ONCE, got " + getChunkData(sharedPacket).getPillowCompressCount());
 
         // Alternating threshold (128) reuses encoded bytes, rebuilds compressed once, then hits cache on repeat
         byte[] unsharedBytes128 = encodeOnStockPipeline(canonicalProto1, unsharedPacket, 128);
@@ -768,17 +767,17 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         byte[] stockBytes128b = encodeOnStockPipeline(canonicalProto2, sharedPacket, 128);
         check(Arrays.equals(stockBytes128a, unsharedBytes128) && Arrays.equals(stockBytes128b, unsharedBytes128),
                 "Alternating threshold 128 frame mismatch");
-        check(sharedPacket.chunkData().getPillowEncodeCount() == 1,
-                "Changing compression threshold must reuse cached encoded bytes (encodeCount=1), got " + sharedPacket.chunkData().getPillowEncodeCount());
-        check(sharedPacket.chunkData().getPillowCompressCount() == 2,
-                "Changing threshold to 128 then repeating must compress once more (compressCount=2), got " + sharedPacket.chunkData().getPillowCompressCount());
+        check(getChunkData(sharedPacket).getPillowEncodeCount() == 1,
+                "Changing compression threshold must reuse cached encoded bytes (encodeCount=1), got " + getChunkData(sharedPacket).getPillowEncodeCount());
+        check(getChunkData(sharedPacket).getPillowCompressCount() == 2,
+                "Changing threshold to 128 then repeating must compress once more (compressCount=2), got " + getChunkData(sharedPacket).getPillowCompressCount());
 
         // Uncompressed stock pipeline (no CompressionEncoder) reuses cached encoded bytes without re-encoding
         byte[] unsharedUncomp = encodeOnUncompressedStockPipeline(canonicalProto1, unsharedPacket);
         byte[] sharedUncomp = encodeOnUncompressedStockPipeline(canonicalProto2, sharedPacket);
         check(Arrays.equals(sharedUncomp, unsharedUncomp), "Uncompressed stock frame mismatch");
-        check(sharedPacket.chunkData().getPillowEncodeCount() == 1,
-                "Uncompressed stock pipeline must reuse cached encoded bytes, got " + sharedPacket.chunkData().getPillowEncodeCount());
+        check(getChunkData(sharedPacket).getPillowEncodeCount() == 1,
+                "Uncompressed stock pipeline must reuse cached encoded bytes, got " + getChunkData(sharedPacket).getPillowEncodeCount());
 
         // Independently bound protocol (incompatible identity) must isolate and re-encode safely
         ProtocolInfo<ClientGamePacketListener> customProto = GameProtocols.CLIENTBOUND_TEMPLATE.bind(
@@ -786,13 +785,13 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(customProto != canonicalProto1, "Independently bound protocol must have distinct identity");
         byte[] customProtoBytes = encodeOnStockPipeline(customProto, sharedPacket, 256);
         check(Arrays.equals(customProtoBytes, unsharedBytes256), "Independently bound protocol output mismatch");
-        check(sharedPacket.chunkData().getPillowEncodeCount() == 2,
-                "Distinct protocol identity must isolate cache and re-encode (encodeCount=2), got " + sharedPacket.chunkData().getPillowEncodeCount());
+        check(getChunkData(sharedPacket).getPillowEncodeCount() == 2,
+                "Distinct protocol identity must isolate cache and re-encode (encodeCount=2), got " + getChunkData(sharedPacket).getPillowEncodeCount());
 
         // Restore canonical 256 cache state on a fresh packet for plugin bypass tests
         ClientboundLevelChunkWithLightPacket bypassPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        bypassPacket.chunkData().markPillowShared(bypassPacket);
+        getChunkData(bypassPacket).markPillowShared(bypassPacket);
 
         Method isStockMethod = PacketEncoder.class.getDeclaredMethod("isStockPipeline", ChannelPipeline.class);
         isStockMethod.setAccessible(true);
@@ -814,7 +813,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         byte[] beforeFrame = writeAndDrain(beforeCh, bypassPacket);
         check(pluginBeforeInvoked.get(), "plugin_before handler must be invoked");
         check(Arrays.equals(beforeFrame, unsharedBytes256), "plugin_before frame mismatch");
-        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+        check(getChunkData(bypassPacket).getPillowEncodeCount() == 0,
                 "plugin_before pipeline must bypass shared cache completely (encodeCount=0)");
 
         // Plugin handler BETWEEN compress and encoder
@@ -835,7 +834,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         byte[] midFrame = writeAndDrain(midCh, bypassPacket);
         check(pluginMidInvoked.get(), "plugin_mid handler must be invoked");
         check(Arrays.equals(midFrame, unsharedBytes256), "plugin_mid frame mismatch");
-        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+        check(getChunkData(bypassPacket).getPillowEncodeCount() == 0,
                 "plugin_mid pipeline must bypass shared cache completely (encodeCount=0)");
 
         // Plugin handler AFTER encoder
@@ -855,7 +854,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         byte[] afterFrame = writeAndDrain(afterCh, bypassPacket);
         check(pluginAfterInvoked.get(), "plugin_after handler must be invoked");
         check(Arrays.equals(afterFrame, unsharedBytes256), "plugin_after frame mismatch");
-        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+        check(getChunkData(bypassPacket).getPillowEncodeCount() == 0,
                 "plugin_after pipeline must bypass shared cache completely (encodeCount=0)");
 
         // Inbound-only custom handler: must still disqualify stock pipeline
@@ -867,7 +866,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(!(Boolean) isStockMethod.invoke(null, inboundCh.pipeline()), "isStockPipeline must be false with inbound-only plugin");
         byte[] inboundFrame = writeAndDrain(inboundCh, bypassPacket);
         check(Arrays.equals(inboundFrame, unsharedBytes256), "inbound-only plugin frame mismatch");
-        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+        check(getChunkData(bypassPacket).getPillowEncodeCount() == 0,
                 "inbound-only plugin pipeline must bypass shared cache completely (encodeCount=0)");
 
         // Stock handler subclass (subclass of CompressionEncoder): must disqualify stock pipeline!
@@ -878,7 +877,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(!(Boolean) isStockMethod.invoke(null, subCh.pipeline()), "isStockPipeline must reject CompressionEncoder subclass");
         byte[] subFrame = writeAndDrain(subCh, bypassPacket);
         check(Arrays.equals(subFrame, unsharedBytes256), "CompressionEncoder subclass frame mismatch");
-        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+        check(getChunkData(bypassPacket).getPillowEncodeCount() == 0,
                 "CompressionEncoder subclass pipeline must bypass shared cache completely (encodeCount=0)");
 
         // Packet-mutating handler: appends a marker byte and must NOT contaminate a subsequent stock channel
@@ -909,11 +908,11 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         // 3d. Escaping mutable views via getHeightmaps() / getReadBuffer() must disable sharing immediately
         ClientboundLevelChunkWithLightPacket mutEscapePacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        mutEscapePacket.chunkData().markPillowShared(mutEscapePacket);
+        getChunkData(mutEscapePacket).markPillowShared(mutEscapePacket);
         encodeOnStockPipeline(canonicalProto1, mutEscapePacket, 256);
-        check(mutEscapePacket.chunkData().isPillowShared(mutEscapePacket), "Packet should be shared before escape");
-        mutEscapePacket.chunkData().getHeightmaps().clear();
-        check(!mutEscapePacket.chunkData().isPillowShared(mutEscapePacket),
+        check(getChunkData(mutEscapePacket).isPillowShared(mutEscapePacket), "Packet should be shared before escape");
+        getChunkData(mutEscapePacket).getHeightmaps().clear();
+        check(!getChunkData(mutEscapePacket).isPillowShared(mutEscapePacket),
                 "Calling getHeightmaps() must immediately disable shared wire cache");
         byte[] afterClearFrame = encodeOnStockPipeline(canonicalProto1, mutEscapePacket, 256);
         check(!Arrays.equals(afterClearFrame, unsharedBytes256),
@@ -921,43 +920,43 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
 
         ClientboundLevelChunkWithLightPacket bufEscapePacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        bufEscapePacket.chunkData().markPillowShared(bufEscapePacket);
-        bufEscapePacket.chunkData().getReadBuffer();
-        check(!bufEscapePacket.chunkData().isPillowShared(bufEscapePacket),
+        getChunkData(bufEscapePacket).markPillowShared(bufEscapePacket);
+        getChunkData(bufEscapePacket).getReadBuffer();
+        check(!getChunkData(bufEscapePacket).isPillowShared(bufEscapePacket),
                 "Calling getReadBuffer() must immediately disable shared wire cache");
 
         ClientboundLevelChunkWithLightPacket beEscapePacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        beEscapePacket.chunkData().markPillowShared(beEscapePacket);
-        beEscapePacket.chunkData().forEachBlockEntityTag(chunk.getPos().x(), chunk.getPos().z(), (p, t, tag) -> {});
-        check(!beEscapePacket.chunkData().isPillowShared(beEscapePacket),
+        getChunkData(beEscapePacket).markPillowShared(beEscapePacket);
+        triggerBlockEntityTagEscape(getChunkData(beEscapePacket), chunk.getPos().x(), chunk.getPos().z());
+        check(!getChunkData(beEscapePacket).isPillowShared(beEscapePacket),
                 "Calling forEachBlockEntityTag() must immediately disable shared wire cache");
 
         // Post-cache lightData mutations (skyYMask flip + light update byte array flip) must NOT serve stale wire bytes
         ClientboundLevelChunkWithLightPacket lightMutPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        lightMutPacket.chunkData().markPillowShared(lightMutPacket);
+        getChunkData(lightMutPacket).markPillowShared(lightMutPacket);
         byte[] beforeLightMut = encodeOnStockPipeline(canonicalProto1, lightMutPacket, 256);
         check(Arrays.equals(beforeLightMut, unsharedBytes256), "Initial lightMutPacket frame mismatch");
-        check(lightMutPacket.chunkData().getPillowEncodeCount() == 1, "Initial lightMutPacket encodeCount must be 1");
-        lightMutPacket.lightData().skyYMask().flip(0);
+        check(getChunkData(lightMutPacket).getPillowEncodeCount() == 1, "Initial lightMutPacket encodeCount must be 1");
+        getLightSkyYMask(getLightData(lightMutPacket)).flip(0);
         byte[] afterMaskFlip = encodeOnStockPipeline(canonicalProto1, lightMutPacket, 256);
         check(!Arrays.equals(afterMaskFlip, beforeLightMut),
                 "Mutating lightData().skyYMask() after caching must NOT return stale cached frame");
-        check(lightMutPacket.chunkData().getPillowEncodeCount() == 2,
-                "Mutating lightData().skyYMask() must trigger re-encode (encodeCount=2), got " + lightMutPacket.chunkData().getPillowEncodeCount());
-        if (!lightMutPacket.lightData().skyUpdates().isEmpty()) {
-            lightMutPacket.lightData().skyUpdates().get(0)[0] ^= 0x5A;
+        check(getChunkData(lightMutPacket).getPillowEncodeCount() == 2,
+                "Mutating lightData().skyYMask() must trigger re-encode (encodeCount=2), got " + getChunkData(lightMutPacket).getPillowEncodeCount());
+        if (!getLightSkyUpdates(getLightData(lightMutPacket)).isEmpty()) {
+            getLightSkyUpdates(getLightData(lightMutPacket)).get(0)[0] ^= 0x5A;
             byte[] afterArrayMut = encodeOnStockPipeline(canonicalProto1, lightMutPacket, 256);
             check(!Arrays.equals(afterArrayMut, afterMaskFlip),
                     "Mutating lightData().skyUpdates() byte[] after caching must NOT return stale cached frame");
-            check(lightMutPacket.chunkData().getPillowEncodeCount() == 3,
-                    "Mutating lightData().skyUpdates() must trigger re-encode (encodeCount=3), got " + lightMutPacket.chunkData().getPillowEncodeCount());
+            check(getChunkData(lightMutPacket).getPillowEncodeCount() == 3,
+                    "Mutating lightData().skyUpdates() must trigger re-encode (encodeCount=3), got " + getChunkData(lightMutPacket).getPillowEncodeCount());
         }
 
         // Verify PillowCompressedFrame.writeTo and writePillowEncoded never pass private byte[] to overridable writeBytes(byte[])
         net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.PillowCompressedFrame frameObj =
-                sharedPacket.chunkData().getOrBuildPillowCompressed(canonicalProto1, sharedPacket, 256);
+                getChunkData(sharedPacket).getOrBuildPillowCompressed(canonicalProto1, sharedPacket, 256);
         check(frameObj != null && frameObj.compressedLength() > 0, "PillowCompressedFrame must be non-null");
         AtomicBoolean byteArrayMethodCalled = new AtomicBoolean(false);
         AtomicBoolean readOnlyByteBufferSeen = new AtomicBoolean(false);
@@ -991,7 +990,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(hostileDst.getByte(0) != copy2.getByte(0), "Mutating destination ByteBuf must NOT corrupt PillowCompressedFrame");
             readOnlyByteBufferSeen.set(false);
             hostileDst.clear();
-            sharedPacket.chunkData().writePillowEncoded(canonicalProto1, sharedPacket, hostileDst);
+            getChunkData(sharedPacket).writePillowEncoded(canonicalProto1, sharedPacket, hostileDst);
             check(!byteArrayMethodCalled.get() && readOnlyByteBufferSeen.get(),
                     "writePillowEncoded must use read-only ByteBuffer (never expose private byte[])");
         } finally {
@@ -1002,7 +1001,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         // 3e. Concurrency stress: 8 threads x 50 encodes using canonical protocol -> encodeCount==1 && compressCount==1
         ClientboundLevelChunkWithLightPacket concurrentPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
-        concurrentPacket.chunkData().markPillowShared(concurrentPacket);
+        getChunkData(concurrentPacket).markPillowShared(concurrentPacket);
 
         ExecutorService pool = Executors.newFixedThreadPool(8);
         try {
@@ -1024,12 +1023,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 total += f.get();
             }
             check(total == 400, "Expected 400 concurrent encodes, got " + total);
-            check(concurrentPacket.chunkData().getPillowEncodeCount() == 1,
+            check(getChunkData(concurrentPacket).getPillowEncodeCount() == 1,
                     "400 concurrent encodes on canonical protocol must encode ONCE, got "
-                            + concurrentPacket.chunkData().getPillowEncodeCount());
-            check(concurrentPacket.chunkData().getPillowCompressCount() == 1,
+                            + getChunkData(concurrentPacket).getPillowEncodeCount());
+            check(getChunkData(concurrentPacket).getPillowCompressCount() == 1,
                     "400 concurrent encodes on canonical protocol must compress ONCE, got "
-                            + concurrentPacket.chunkData().getPillowCompressCount());
+                            + getChunkData(concurrentPacket).getPillowCompressCount());
         } finally {
             pool.shutdownNow();
         }
@@ -1358,25 +1357,152 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
     }
 
     // 7. GeodeFeature Real End-to-End Reversed Bounds Parity & Integer.MAX_VALUE Overflow Safety
-    private int verifyGeodeBoundsNormalization(MinecraftServer server, ServerLevel level) {
-        // 7a. Real GeodeFeature.place() differential check: normal (-4, 4) vs reversed (4, -4) offsets
-        Registry<Feature> featureReg = server.registryAccess().lookupOrThrow(Registries.FEATURE);
-        Feature feature = featureReg.getValue(Identifier.withDefaultNamespace("amethyst_geode"));
-        check(feature instanceof GeodeFeature, "Expected amethyst_geode Feature to be GeodeFeature, got " + feature);
-        GeodeFeature stock = (GeodeFeature) feature;
+    private static Object invokeNoArg(Object target, String primary, String fallback) throws Exception {
+        try {
+            Method m = target.getClass().getMethod(primary);
+            return m.invoke(target);
+        } catch (NoSuchMethodException e) {
+            Method m = target.getClass().getMethod(fallback);
+            return m.invoke(target);
+        }
+    }
 
-        GeodeFeature normalGeode = new GeodeFeature(
-                stock.blockSettings(), stock.layerSettings(), stock.crackSettings(),
-                stock.usePotentialPlacementsChance(), stock.useAlternateLayer0Chance(),
-                stock.placementsRequireLayer0Alternate(), stock.outerWallDistance(),
-                stock.distributionPoints(), stock.pointOffset(),
-                -4, 4, stock.noiseMultiplier(), 64);
-        GeodeFeature reversedGeode = new GeodeFeature(
-                stock.blockSettings(), stock.layerSettings(), stock.crackSettings(),
-                stock.usePotentialPlacementsChance(), stock.useAlternateLayer0Chance(),
-                stock.placementsRequireLayer0Alternate(), stock.outerWallDistance(),
-                stock.distributionPoints(), stock.pointOffset(),
-                4, -4, stock.noiseMultiplier(), 64);
+    private static net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData getChunkData(ClientboundLevelChunkWithLightPacket pkt) {
+        try {
+            return (net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData) invokeNoArg(pkt, "chunkData", "getChunkData");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData getLightData(ClientboundLevelChunkWithLightPacket pkt) {
+        try {
+            return (net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData) invokeNoArg(pkt, "lightData", "getLightData");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static BitSet getLightSkyYMask(net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData light) {
+        try {
+            return (BitSet) invokeNoArg(light, "skyYMask", "getSkyYMask");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<byte[]> getLightSkyUpdates(net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData light) {
+        try {
+            return (List<byte[]>) invokeNoArg(light, "skyUpdates", "getSkyUpdates");
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static void triggerBlockEntityTagEscape(net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData data, int cx, int cz) {
+        try {
+            net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput noop = (p, t, tag) -> {};
+            try {
+                Method m = data.getClass().getMethod("forEachBlockEntityTag", int.class, int.class,
+                        net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput.class);
+                m.invoke(data, cx, cz, noop);
+            } catch (NoSuchMethodException e) {
+                Method m = data.getClass().getMethod("getBlockEntitiesTagsConsumer", int.class, int.class);
+                @SuppressWarnings("unchecked")
+                java.util.function.Consumer<net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput> c =
+                        (java.util.function.Consumer<net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput>) m.invoke(data, cx, cz);
+                c.accept(noop);
+            }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private interface GeodeRunner {
+        boolean place(ServerLevel level, LegacyRandomSource rng, BlockPos origin) throws Exception;
+    }
+
+    private static GeodeRunner makeGeodeRunner(MinecraftServer server, int minOff, int maxOff) throws Exception {
+        if (GeodeFeature.class.isRecord()) {
+            Field featKeyField = Registries.class.getField("FEATURE");
+            @SuppressWarnings("unchecked")
+            net.minecraft.resources.ResourceKey<Registry<Object>> featKey =
+                    (net.minecraft.resources.ResourceKey<Registry<Object>>) featKeyField.get(null);
+            Registry<Object> featureReg = server.registryAccess().lookupOrThrow(featKey);
+            Object stock = featureReg.getValue(Identifier.withDefaultNamespace("amethyst_geode"));
+            check(stock instanceof GeodeFeature, "Expected amethyst_geode Feature to be GeodeFeature, got " + stock);
+            java.lang.reflect.Constructor<?> ctor = GeodeFeature.class.getDeclaredConstructors()[0];
+            Object geode = ctor.newInstance(
+                    GeodeFeature.class.getMethod("blockSettings").invoke(stock),
+                    GeodeFeature.class.getMethod("layerSettings").invoke(stock),
+                    GeodeFeature.class.getMethod("crackSettings").invoke(stock),
+                    GeodeFeature.class.getMethod("usePotentialPlacementsChance").invoke(stock),
+                    GeodeFeature.class.getMethod("useAlternateLayer0Chance").invoke(stock),
+                    GeodeFeature.class.getMethod("placementsRequireLayer0Alternate").invoke(stock),
+                    GeodeFeature.class.getMethod("outerWallDistance").invoke(stock),
+                    GeodeFeature.class.getMethod("distributionPoints").invoke(stock),
+                    GeodeFeature.class.getMethod("pointOffset").invoke(stock),
+                    minOff, maxOff,
+                    GeodeFeature.class.getMethod("noiseMultiplier").invoke(stock),
+                    64);
+            Method placeM = GeodeFeature.class.getMethod("place",
+                    net.minecraft.world.level.WorldGenLevel.class,
+                    net.minecraft.world.level.chunk.ChunkGenerator.class,
+                    net.minecraft.util.RandomSource.class,
+                    BlockPos.class);
+            return (lvl, rng, orig) -> (Boolean) placeM.invoke(geode, lvl, lvl.getChunkSource().getGenerator(), rng, orig);
+        } else {
+            Field cfKeyField = Registries.class.getField("CONFIGURED_FEATURE");
+            @SuppressWarnings("unchecked")
+            net.minecraft.resources.ResourceKey<Registry<Object>> cfKey =
+                    (net.minecraft.resources.ResourceKey<Registry<Object>>) cfKeyField.get(null);
+            Registry<Object> cfReg = server.registryAccess().lookupOrThrow(cfKey);
+            Object cf = cfReg.getValue(Identifier.withDefaultNamespace("amethyst_geode"));
+            check(cf != null, "Expected configured amethyst_geode feature");
+            Object geodeFeature = cf.getClass().getMethod("feature").invoke(cf);
+            Object stockCfg = cf.getClass().getMethod("config").invoke(cf);
+            check(geodeFeature instanceof GeodeFeature, "Expected GeodeFeature, got " + geodeFeature);
+            Class<?> cfgClass = stockCfg.getClass();
+            java.lang.reflect.Constructor<?> cfgCtor = cfgClass.getDeclaredConstructors()[0];
+            java.util.function.Function<String, Object> readCfg = (prop) -> {
+                try {
+                    try {
+                        return cfgClass.getMethod(prop).invoke(stockCfg);
+                    } catch (NoSuchMethodException e) {
+                        return cfgClass.getField(prop).get(stockCfg);
+                    }
+                } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                }
+            };
+            Object customCfg = cfgCtor.newInstance(
+                    readCfg.apply("geodeBlockSettings"),
+                    readCfg.apply("geodeLayerSettings"),
+                    readCfg.apply("geodeCrackSettings"),
+                    readCfg.apply("usePotentialPlacementsChance"),
+                    readCfg.apply("useAlternateLayer0Chance"),
+                    readCfg.apply("placementsRequireLayer0Alternate"),
+                    readCfg.apply("outerWallDistance"),
+                    readCfg.apply("distributionPoints"),
+                    readCfg.apply("pointOffset"),
+                    minOff, maxOff,
+                    readCfg.apply("noiseMultiplier"),
+                    64);
+            Class<?> fpcClass = Class.forName("net.minecraft.world.level.levelgen.feature.FeaturePlaceContext");
+            java.lang.reflect.Constructor<?> fpcCtor = fpcClass.getDeclaredConstructors()[0];
+            Method placeM = GeodeFeature.class.getMethod("place", fpcClass);
+            return (lvl, rng, orig) -> {
+                Object ctx = fpcCtor.newInstance(java.util.Optional.empty(), lvl, lvl.getChunkSource().getGenerator(), rng, orig, customCfg);
+                return (Boolean) placeM.invoke(geodeFeature, ctx);
+            };
+        }
+    }
+
+    private int verifyGeodeBoundsNormalization(MinecraftServer server, ServerLevel level) throws Exception {
+        // 7a. Real GeodeFeature.place() differential check: normal (-4, 4) vs reversed (4, -4) offsets
+        GeodeRunner normalGeode = makeGeodeRunner(server, -4, 4);
+        GeodeRunner reversedGeode = makeGeodeRunner(server, 4, -4);
 
         BlockPos origin = new BlockPos(32, 32, 32);
         int radius = 5;
@@ -1393,7 +1519,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
         }
         LegacyRandomSource rngNormal = new LegacyRandomSource(0x6E0DE263L);
-        check(normalGeode.place(level, level.getChunkSource().getGenerator(), rngNormal, origin),
+        check(normalGeode.place(level, rngNormal, origin),
                 "normalGeode.place() must return true");
         long rngAfterNormal = rngNormal.nextLong();
         int nonStoneCount = 0;
@@ -1418,7 +1544,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
         }
         LegacyRandomSource rngReversed = new LegacyRandomSource(0x6E0DE263L);
-        check(reversedGeode.place(level, level.getChunkSource().getGenerator(), rngReversed, origin),
+        check(reversedGeode.place(level, rngReversed, origin),
                 "reversedGeode.place() must return true");
         long rngAfterReversed = rngReversed.nextLong();
         check(rngAfterReversed == rngAfterNormal,
@@ -1435,12 +1561,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 "Reversed geode offsets (4, -4) must produce identical block placement to (-4, 4)");
 
         // 7b. Overflowing 32-bit int volume (1023, -1024 -> 2048^3 == 0 in int) must match Vanilla 0-iteration return instantly
-        GeodeFeature overflowGeode = new GeodeFeature(
-                stock.blockSettings(), stock.layerSettings(), stock.crackSettings(),
-                stock.usePotentialPlacementsChance(), stock.useAlternateLayer0Chance(),
-                stock.placementsRequireLayer0Alternate(), stock.outerWallDistance(),
-                stock.distributionPoints(), stock.pointOffset(),
-                1023, -1024, stock.noiseMultiplier(), 64);
+        GeodeRunner overflowGeode = makeGeodeRunner(server, 1023, -1024);
         for (int dz = -radius; dz <= radius; ++dz) {
             for (int dy = -radius; dy <= radius; ++dy) {
                 for (int dx = -radius; dx <= radius; ++dx) {
@@ -1449,7 +1570,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
         }
         long t0 = System.nanoTime();
-        check(overflowGeode.place(level, level.getChunkSource().getGenerator(), new LegacyRandomSource(0x6E0DE263L), origin),
+        check(overflowGeode.place(level, new LegacyRandomSource(0x6E0DE263L), origin),
                 "overflowGeode.place() must return true like Vanilla");
         long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
         check(elapsedMs < 2000L, "overflowGeode(1023, -1024) must finish instantly (Vanilla 0-iteration wrap), took " + elapsedMs + "ms");
