@@ -2235,43 +2235,68 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         try {
             Class<?> bootMain = Class.forName("org.bukkit.craftbukkit.bootstrap.Main");
             Method limitM = bootMain.getDeclaredMethod("shouldLimitCompilerThreads",
-                    int.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class);
+                    int.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class, boolean.class);
             Method initM = bootMain.getDeclaredMethod("computeBootInitialHeapMb",
                     long.class, long.class, boolean.class, boolean.class);
+            Method appendM = bootMain.getDeclaredMethod("appendBootTuningFlags",
+                    List.class, StringBuilder.class, boolean.class, long.class);
+            Method originM = bootMain.getDeclaredMethod("isVmOptionDefaultOrErgonomic",
+                    com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
             Method fpM = bootMain.getDeclaredMethod("computeAotFingerprint",
                     String.class, String.class, boolean.class);
             limitM.setAccessible(true);
             initM.setAccessible(true);
+            appendM.setAccessible(true);
+            originM.setAccessible(true);
             fpM.setAccessible(true);
 
-            // CPU counts 1/4/5 and flag overrides
-            check((Boolean) limitM.invoke(null, 1, true, false, true, true, 4, 3), "1-core default should limit compilers");
-            check((Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3), "4-core default should limit compilers");
-            check(!(Boolean) limitM.invoke(null, 5, true, false, true, true, 4, 3), "5-core must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, false, false, true, true, 4, 3), "autoMemory=false must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, true, true, true, 4, 3), "Explicit compiler flag must NOT be overridden");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, false, true, 4, 3), "-Xint/UseCompiler=false must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, false, 4, 3), "-XX:-TieredCompilation must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 1, 3), "TieredStopAtLevel=1 must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 2), "Already <=2 compiler threads must NOT inject flag");
+            // Fail-closed when diagnostic MXBean is unavailable
+            check(!(Boolean) originM.invoke(null, null, "InitialHeapSize"),
+                    "Null HotSpotDiagnosticMXBean must fail closed (treat option origin as unknown)");
 
-            // Heap maxima 255/256/512/1024 MiB & never shrinking larger ergonomic initial heap
+            // CPU counts 1/4/5, JVMCI, and flag overrides
+            check((Boolean) limitM.invoke(null, 1, true, false, true, true, 4, 3, false), "1-core default should limit compilers");
+            check((Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3, false), "4-core default should limit compilers");
+            check(!(Boolean) limitM.invoke(null, 5, true, false, true, true, 4, 3, false), "5-core must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, false, false, true, true, 4, 3, false), "autoMemory=false must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, true, true, true, 4, 3, false), "Explicit compiler flag must NOT be overridden");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, false, true, 4, 3, false), "-Xint/UseCompiler=false must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, false, 4, 3, false), "-XX:-TieredCompilation must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 1, 3, false), "TieredStopAtLevel=1 must NOT limit compilers");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 2, false), "Already <=2 compiler threads must NOT inject flag");
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3, true), "Active JVMCI must NOT inject CICompilerCount=2");
+
+            // Heap maxima 255/256/512/1024 MiB, unknown negative initial heap, & never shrinking larger ergonomic initial heap
             long mib = 1_048_576L;
             check((Long) initM.invoke(null, 255L * mib, 16L * mib, true, false) == 0L, "255 MiB max must skip initial heap");
             check((Long) initM.invoke(null, 256L * mib, 16L * mib, true, false) == 128L, "256 MiB max must target 128 MiB");
             check((Long) initM.invoke(null, 512L * mib, 16L * mib, true, false) == 256L, "512 MiB max must target 256 MiB");
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, false) == 256L, "1024 MiB max must clamp to 256 MiB");
             check((Long) initM.invoke(null, 1024L * mib, 300L * mib, true, false) == 0L, "Must never shrink larger ergonomic initial heap");
+            check((Long) initM.invoke(null, 1024L * mib, -1L, true, false) == 0L, "Unknown negative initial heap must fail closed");
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, false, false) == 0L, "autoMemory=false must skip initial heap");
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, true) == 0L, "Explicit initial heap must skip injection");
 
-            // AOT fingerprint stability & sensitivity to initial heap signature
-            String fpA = (String) fpM.invoke(null, "jarhash", "-Xmx1G+StrDedup-XX:InitialHeapSize=256m", false);
-            String fpB = (String) fpM.invoke(null, "jarhash", "-Xmx1G+StrDedup-XX:InitialHeapSize=256m", false);
-            String fpC = (String) fpM.invoke(null, "jarhash", "-Xmx1G+StrDedup-XX:InitialHeapSize=128m", false);
-            check(fpA.equals(fpB), "AOT fingerprint must be deterministic");
-            check(!fpA.equals(fpC), "AOT fingerprint must reflect initial heap changes");
-            checks += 18;
+            // Actual argument & gcSig construction + AOT fingerprint sensitivity
+            List<String> cmdA = new ArrayList<>();
+            StringBuilder sigA = new StringBuilder("-Xmx1G+StrDedup");
+            appendM.invoke(null, cmdA, sigA, true, 256L);
+            check(cmdA.equals(List.of("-XX:CICompilerCount=2", "-XX:InitialHeapSize=256m")),
+                    "Unexpected appended boot tuning flags: " + cmdA);
+            check(sigA.toString().contains("-XX:InitialHeapSize=256m"),
+                    "gcSig must include injected InitialHeapSize: " + sigA);
+            check(!sigA.toString().contains("CICompilerCount"),
+                    "gcSig should not invalidate AOT archive on CICompilerCount alone: " + sigA);
+
+            List<String> cmdB = new ArrayList<>();
+            StringBuilder sigB = new StringBuilder("-Xmx1G+StrDedup");
+            appendM.invoke(null, cmdB, sigB, false, 128L);
+            String fpA = (String) fpM.invoke(null, "jarhash", sigA.toString(), false);
+            String fpA2 = (String) fpM.invoke(null, "jarhash", sigA.toString(), false);
+            String fpB = (String) fpM.invoke(null, "jarhash", sigB.toString(), false);
+            check(fpA.equals(fpA2), "AOT fingerprint must be deterministic");
+            check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes");
+            checks += 24;
         } catch (ClassNotFoundException ignored) {
             // Direct classpath launch without bundler jar; skip launcher-only helpers cleanly
         }
@@ -2315,15 +2340,37 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process proc = pb.start();
-        String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        check(proc.waitFor(30, TimeUnit.SECONDS), "GovProbe timed out for " + vmFlags);
-        check(proc.exitValue() == 0, "GovProbe failed (exit=" + proc.exitValue() + ") for " + vmFlags + ": " + output);
-        for (String line : output.split("\\R")) {
-            if (line.startsWith("PROBE|")) {
-                return line.trim();
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        Thread drainer = new Thread(() -> {
+            try (InputStream is = proc.getInputStream()) {
+                is.transferTo(baos);
+            } catch (IOException ignored) {
+            }
+        }, "GovProbe-Drainer");
+        drainer.setDaemon(true);
+        drainer.start();
+        try {
+            boolean finished = proc.waitFor(30, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                proc.waitFor(5, TimeUnit.SECONDS);
+                drainer.join(2000);
+                throw new AssertionError("GovProbe timed out for " + vmFlags + ": " + baos.toString(StandardCharsets.UTF_8));
+            }
+            drainer.join(5000);
+            String output = baos.toString(StandardCharsets.UTF_8);
+            check(proc.exitValue() == 0, "GovProbe failed (exit=" + proc.exitValue() + ") for " + vmFlags + ": " + output);
+            for (String line : output.split("\\R")) {
+                if (line.startsWith("PROBE|")) {
+                    return line.trim();
+                }
+            }
+            throw new AssertionError("GovProbe produced no PROBE line for " + vmFlags + ": " + output);
+        } finally {
+            if (proc.isAlive()) {
+                proc.destroyForcibly();
             }
         }
-        throw new AssertionError("GovProbe produced no PROBE line for " + vmFlags + ": " + output);
     }
 
     // 12. Wave 7: Climate.RTree Zero-Waste Construction Differential Parity vs Reference Vanilla Builder
@@ -2455,7 +2502,53 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             threwNpe = (ite.getCause() instanceof NullPointerException);
         }
         check(threwNpe, "All-Long.MAX_VALUE cost split must throw NullPointerException identically to Vanilla");
-        checks++;
+
+        // Independent Leaf parameterSpace parity against ParameterPoint.parameterSpace() + brute-force nonzero-offset check
+        net.minecraft.world.level.biome.Climate.ParameterPoint offsetPtA = net.minecraft.world.level.biome.Climate.parameters(
+                0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.1F);
+        net.minecraft.world.level.biome.Climate.ParameterPoint offsetPtB = net.minecraft.world.level.biome.Climate.parameters(
+                0.15F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
+        Object leafA = leafCtor.newInstance(offsetPtA, "A");
+        net.minecraft.world.level.biome.Climate.Parameter[] leafAPs =
+                (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(leafA);
+        List<net.minecraft.world.level.biome.Climate.Parameter> expectedSpaceA = offsetPtA.parameterSpace();
+        check(Arrays.asList(leafAPs).equals(expectedSpaceA),
+                "Leaf.parameterSpace diverged from ParameterPoint.parameterSpace(): " + Arrays.toString(leafAPs) + " vs " + expectedSpaceA);
+        // At (0,0,0,0,0,0): offsetPtA dist^2 = 1000^2 = 1_000_000; offsetPtB dist^2 = 1500^2 = 2_250_000 -> A MUST win!
+        // (Double-quantizing offset would give A dist^2 = 10_000_000^2 = 10^14 and wrongly pick B!)
+        var offsetList = new net.minecraft.world.level.biome.Climate.ParameterList<>(List.of(
+                com.mojang.datafixers.util.Pair.of(offsetPtA, "A"),
+                com.mojang.datafixers.util.Pair.of(offsetPtB, "B")));
+        var probeTarget = net.minecraft.world.level.biome.Climate.target(0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F);
+        String indexedWinner = offsetList.findValue(probeTarget);
+        String bruteWinner = offsetList.findValueBruteForce(probeTarget);
+        check("A".equals(bruteWinner) && "A".equals(indexedWinner),
+                "Nonzero offset lookup diverged from brute-force: indexed=" + indexedWinner + " brute=" + bruteWinner);
+
+        // Signed-overflow coordinate bounds differential check against reference Vanilla builder
+        List<com.mojang.datafixers.util.Pair<net.minecraft.world.level.biome.Climate.ParameterPoint, Integer>> overflowPts = new ArrayList<>();
+        long[] extremes = {Long.MIN_VALUE / 2L, -1_000_000_000_000L, -3L, 0L, 3L, 1_000_000_000_000L, Long.MAX_VALUE / 2L};
+        for (int i = 0; i < 24; ++i) {
+            net.minecraft.world.level.biome.Climate.Parameter[] ep = new net.minecraft.world.level.biome.Climate.Parameter[6];
+            for (int d = 0; d < 6; ++d) {
+                long lo = extremes[(i + d) % extremes.length];
+                long hi = (lo < Long.MAX_VALUE / 2L) ? (lo + (1L << 40)) : Long.MAX_VALUE;
+                ep[d] = new net.minecraft.world.level.biome.Climate.Parameter(lo, hi);
+            }
+            overflowPts.add(com.mojang.datafixers.util.Pair.of(
+                    new net.minecraft.world.level.biome.Climate.ParameterPoint(ep[0], ep[1], ep[2], ep[3], ep[4], ep[5], (i % 3) * 500L), i));
+        }
+        Object actualOverflowTree = createWithFanout.invoke(null, overflowPts, 7);
+        List<Object> refOverflowLeaves = new ArrayList<>();
+        for (var pair : overflowPts) {
+            refOverflowLeaves.add(leafCtor.newInstance(pair.getFirst(), pair.getSecond()));
+        }
+        Object refOverflowTree = rtreeCtor.newInstance(refVanillaBuildRTree(7, refOverflowLeaves, 7, psField, childrenField, subTreeListCtor));
+        check(Arrays.equals((long[]) flatBoundsField.get(actualOverflowTree), (long[]) flatBoundsField.get(refOverflowTree)),
+                "Signed-overflow RTree flatBounds diverged from Vanilla");
+        check(Arrays.equals((Object[]) flatLeavesField.get(actualOverflowTree), (Object[]) flatLeavesField.get(refOverflowTree)),
+                "Signed-overflow RTree flatLeaves diverged from Vanilla");
+        checks += 4;
         return checks;
     }
 
@@ -2609,22 +2702,31 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             for (Future<byte[]> f : futs) {
                 check(Arrays.equals(refBytes, f.get(15, TimeUnit.SECONDS)), "Concurrent lazy Commodore conversion mismatch");
             }
-            // Concurrent reload + convert race
+            // Concurrent reload + convert + getReroutes race alternating two DISTINCT compatibility snapshots
+            Set<String> compatOff = Set.of();
+            org.bukkit.craftbukkit.util.Commodore eagerOff = new org.bukkit.craftbukkit.util.Commodore(compatOff::contains);
+            byte[] refBytesOff = eagerOff.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatOff);
+            check(!Arrays.equals(refBytes, refBytesOff),
+                    "Synthetic Registry.get test fixture must produce distinct bytecode with/without allow-old-keys-in-registry");
             CountDownLatch start2 = new CountDownLatch(1);
             List<Future<?>> raceFuts = new ArrayList<>();
-            for (int t = 0; t < 4; ++t) {
+            for (int t = 0; t < 3; ++t) {
+                final int tid = t;
                 raceFuts.add(pool.submit(() -> {
                     start2.await();
-                    for (int k = 0; k < 5; ++k) {
-                        raceC.updateRerouteLazy(compatSnap);
+                    for (int k = 0; k < 10; ++k) {
+                        raceC.updateRerouteLazy(((tid + k) & 1) == 0 ? compatSnap : compatOff);
                     }
                     return null;
                 }));
                 raceFuts.add(pool.submit(() -> {
                     start2.await();
-                    for (int k = 0; k < 10; ++k) {
+                    for (int k = 0; k < 15; ++k) {
                         byte[] out = raceC.convert(dummyBytes, "Dummy", org.bukkit.craftbukkit.util.ApiVersion.NONE, compatSnap);
-                        check(Arrays.equals(refBytes, out), "Reload-race Commodore conversion mismatch");
+                        check(Arrays.equals(refBytes, out) || Arrays.equals(refBytesOff, out),
+                                "Reload-race Commodore conversion produced mixed/corrupt bytecode");
+                        List<?> inspected = raceC.getReroutes();
+                        check(inspected.size() == 2, "getReroutes() during reload race must always return materialized size 2, got " + inspected.size());
                     }
                     return null;
                 }));
@@ -2694,7 +2796,19 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(jRes instanceof net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>,
                 "Non-NBT JavaOps grammar must still parse inline SNBT");
 
-        // Error cursor & syntax parity vs fresh SnbtGrammar.createParser
+        // Error cursor & syntax parity vs fresh SnbtGrammar.createParser + float/double suffixes + [B;] empty byte array
+        var fRes = gLoot.parseForCommands(new com.mojang.brigadier.StringReader("{f:1.5f,d:1.5d,def:1.5,ba:[B;]}"));
+        net.minecraft.nbt.CompoundTag fTag = (net.minecraft.nbt.CompoundTag)
+                ((net.minecraft.commands.arguments.ResourceOrIdArgument.InlineResult<?, ?>) fRes).value();
+        check(fTag.get("f") instanceof net.minecraft.nbt.FloatTag && ((net.minecraft.nbt.FloatTag) fTag.get("f")).floatValue() == 1.5F,
+                "SNBT float suffix 1.5f mismatch: " + fTag.get("f"));
+        check(fTag.get("d") instanceof net.minecraft.nbt.DoubleTag && ((net.minecraft.nbt.DoubleTag) fTag.get("d")).doubleValue() == 1.5D,
+                "SNBT double suffix 1.5d mismatch: " + fTag.get("d"));
+        check(fTag.get("def") instanceof net.minecraft.nbt.DoubleTag && ((net.minecraft.nbt.DoubleTag) fTag.get("def")).doubleValue() == 1.5D,
+                "SNBT unsuffixed float 1.5 mismatch: " + fTag.get("def"));
+        check(fTag.get("ba") instanceof net.minecraft.nbt.ByteArrayTag && ((net.minecraft.nbt.ByteArrayTag) fTag.get("ba")).getAsByteArray().length == 0,
+                "SNBT empty [B;] byte array mismatch: " + fTag.get("ba"));
+
         String badSnbt = "{a:[1,2,}";
         int expectedCursor = -1;
         try { freshNbt.parseForCommands(new com.mojang.brigadier.StringReader(badSnbt)); }
@@ -2774,12 +2888,17 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(Identifier.tryParse("Minecraft:stone") == null, "Case-sensitive namespace must reject 'Minecraft'");
         check(Identifier.tryParse("minecraft:BAD") == null, "Invalid path with default namespace must return null");
 
-        // Namespace-first exception text parity
+        // Exact full IdentifierException text parity (namespace-first & path)
         String errMsg = null;
         try { Identifier.parse("BAD:ALSO_BAD"); }
         catch (net.minecraft.IdentifierException ex) { errMsg = ex.getMessage(); }
-        check(errMsg != null && errMsg.contains("namespace of identifier: BAD:ALSO_BAD"),
+        check("Non [a-z0-9_.-] character in namespace of identifier: BAD:ALSO_BAD".equals(errMsg),
                 "Namespace-first exception text mismatch: " + errMsg);
+        String pathErrMsg = null;
+        try { Identifier.parse("minecraft:BAD"); }
+        catch (net.minecraft.IdentifierException ex) { pathErrMsg = ex.getMessage(); }
+        check("Non [a-z0-9/._-] character in path of location: minecraft:BAD".equals(pathErrMsg),
+                "Path exception text mismatch: " + pathErrMsg);
 
         // StringReader cursor restoration on invalid read
         com.mojang.brigadier.StringReader sr = new com.mojang.brigadier.StringReader("..:stone rest");

@@ -1,8 +1,8 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..8d58c86ae 100644
+index 02c6eb198..67abfe1f7 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-@@ -19,14 +19,114 @@ import java.nio.file.StandardCopyOption;
+@@ -19,14 +19,137 @@ import java.nio.file.StandardCopyOption;
  import java.security.DigestOutputStream;
  import java.security.MessageDigest;
  import java.util.ArrayList;
@@ -43,8 +43,8 @@ index 02c6eb198..8d58c86ae 100644
 +    }
 +
 +    // PillowMC start - pure boot tuning helpers (tested by VerifyStartupAndMemory)
-+    static boolean shouldLimitCompilerThreads(int cpus, boolean autoMemory, boolean hasExplicitCompilerFlag, boolean useCompiler, boolean tieredCompilation, int tieredStopAtLevel, int currentCompilerCount) {
-+        if (!autoMemory || hasExplicitCompilerFlag || cpus > 4) {
++    static boolean shouldLimitCompilerThreads(int cpus, boolean autoMemory, boolean hasExplicitCompilerFlag, boolean useCompiler, boolean tieredCompilation, int tieredStopAtLevel, int currentCompilerCount, boolean jvmciActive) {
++        if (!autoMemory || hasExplicitCompilerFlag || cpus > 4 || jvmciActive) {
 +            return false;
 +        }
 +        if (!useCompiler || !tieredCompilation || tieredStopAtLevel < 4) {
@@ -54,7 +54,7 @@ index 02c6eb198..8d58c86ae 100644
 +    }
 +
 +    static long computeBootInitialHeapMb(long maxBytes, long currentInitialBytes, boolean autoMemory, boolean hasExplicitInitialHeapFlag) {
-+        if (!autoMemory || hasExplicitInitialHeapFlag) {
++        if (!autoMemory || hasExplicitInitialHeapFlag || currentInitialBytes < 0L) {
 +            return 0L;
 +        }
 +        long maxMb = maxBytes / 1_048_576L;
@@ -62,21 +62,32 @@ index 02c6eb198..8d58c86ae 100644
 +            return 0L;
 +        }
 +        long targetMb = Math.min(256L, maxMb / 2L);
-+        long currentInitMb = Math.max(0L, currentInitialBytes) / 1_048_576L;
++        long currentInitMb = currentInitialBytes / 1_048_576L;
 +        if (targetMb <= currentInitMb) {
 +            return 0L;
 +        }
 +        return targetMb;
 +    }
 +
++    static void appendBootTuningFlags(List<String> cmd, StringBuilder gcSig, boolean limitCompilers, long bootInitialHeapMb) {
++        if (limitCompilers) {
++            cmd.add("-XX:CICompilerCount=2");
++        }
++        if (bootInitialHeapMb > 0L) {
++            String initArg = "-XX:InitialHeapSize=" + bootInitialHeapMb + "m";
++            cmd.add(initArg);
++            gcSig.append(initArg);
++        }
++    }
++
 +    private static boolean isVmOptionDefaultOrErgonomic(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName) {
 +        if (hs == null) {
-+            return true;
++            return false;
 +        }
 +        try {
 +            com.sun.management.VMOption opt = hs.getVMOption(optionName);
 +            if (opt == null) {
-+                return true;
++                return false;
 +            }
 +            com.sun.management.VMOption.Origin origin = opt.getOrigin();
 +            return origin == com.sun.management.VMOption.Origin.DEFAULT || origin == com.sun.management.VMOption.Origin.ERGONOMIC;
@@ -85,9 +96,21 @@ index 02c6eb198..8d58c86ae 100644
 +        }
 +    }
 +
-+    private static boolean readBoolVmOption(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName, boolean fallback) {
++    private static boolean isOptionalVmFlagTrue(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName) {
 +        if (hs == null) {
-+            return fallback;
++            return false;
++        }
++        try {
++            com.sun.management.VMOption opt = hs.getVMOption(optionName);
++            return opt != null && opt.getValue() != null && Boolean.parseBoolean(opt.getValue().trim());
++        } catch (Throwable ignored) {
++            return false;
++        }
++    }
++
++    private static Boolean readBoolVmOptionOrNull(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName) {
++        if (hs == null) {
++            return null;
 +        }
 +        try {
 +            com.sun.management.VMOption opt = hs.getVMOption(optionName);
@@ -96,12 +119,12 @@ index 02c6eb198..8d58c86ae 100644
 +            }
 +        } catch (Throwable ignored) {
 +        }
-+        return fallback;
++        return null;
 +    }
 +
-+    private static long readLongVmOption(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName, long fallback) {
++    private static Long readLongVmOptionOrNull(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName) {
 +        if (hs == null) {
-+            return fallback;
++            return null;
 +        }
 +        try {
 +            com.sun.management.VMOption opt = hs.getVMOption(optionName);
@@ -110,14 +133,14 @@ index 02c6eb198..8d58c86ae 100644
 +            }
 +        } catch (Throwable ignored) {
 +        }
-+        return fallback;
++        return null;
 +    }
 +    // PillowMC end
 +
      private void run(String[] argv) {
          try {
              String defaultMainClassName = readResource("main-class", BufferedReader::readLine);
-@@ -41,15 +141,27 @@ public class Main {
+@@ -41,15 +164,27 @@ public class Main {
              System.out.println("Unbundling libraries to " + outputDir);
  
              boolean readOnly = Boolean.getBoolean("bundlerReadOnly");
@@ -147,7 +170,7 @@ index 02c6eb198..8d58c86ae 100644
              URLClassLoader classLoader = new URLClassLoader(extractedUrls.toArray(new URL[0]));
  
              System.out.println("Starting server");
-@@ -81,7 +193,7 @@ public class Main {
+@@ -81,7 +216,7 @@ public class Main {
          }
      }
  
@@ -156,7 +179,7 @@ index 02c6eb198..8d58c86ae 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +202,298 @@ public class Main {
+@@ -90,16 +225,298 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -166,9 +189,13 @@ index 02c6eb198..8d58c86ae 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void tryLinuxInPlaceDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
@@ -251,33 +278,40 @@ index 02c6eb198..8d58c86ae 100644
 +            hs = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
 +        } catch (Throwable ignored) {
 +        }
-+        boolean compilerFlagsUntouched = !hasExplicitCompilerFlag
++        boolean compilerFlagsUntouched = hs != null && !hasExplicitCompilerFlag
 +                && isVmOptionDefaultOrErgonomic(hs, "CICompilerCount")
 +                && isVmOptionDefaultOrErgonomic(hs, "CICompilerCountPerCPU")
 +                && isVmOptionDefaultOrErgonomic(hs, "TieredCompilation")
 +                && isVmOptionDefaultOrErgonomic(hs, "TieredStopAtLevel")
 +                && isVmOptionDefaultOrErgonomic(hs, "UseCompiler");
-+        boolean initialHeapFlagsUntouched = !hasExplicitInitialHeapFlag
++        Boolean effUseCompiler = readBoolVmOptionOrNull(hs, "UseCompiler");
++        Boolean effTiered = readBoolVmOptionOrNull(hs, "TieredCompilation");
++        Long effStopLevel = readLongVmOptionOrNull(hs, "TieredStopAtLevel");
++        Long effCompilerCount = readLongVmOptionOrNull(hs, "CICompilerCount");
++        boolean jvmciActive = isOptionalVmFlagTrue(hs, "UseJVMCICompiler") || isOptionalVmFlagTrue(hs, "EnableJVMCI");
++        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
++        boolean limitCompilers = compilerFlagsUntouched
++                && effUseCompiler != null && effTiered != null && effStopLevel != null && effCompilerCount != null
++                && shouldLimitCompilerThreads(
++                        cpus,
++                        autoMemory,
++                        false,
++                        effUseCompiler,
++                        effTiered,
++                        effStopLevel.intValue(),
++                        effCompilerCount.intValue(),
++                        jvmciActive
++                );
++
++        boolean initialHeapFlagsUntouched = hs != null && !hasExplicitInitialHeapFlag
 +                && isVmOptionDefaultOrErgonomic(hs, "InitialHeapSize")
 +                && isVmOptionDefaultOrErgonomic(hs, "MinHeapSize")
 +                && isVmOptionDefaultOrErgonomic(hs, "InitialRAMPercentage")
 +                && isVmOptionDefaultOrErgonomic(hs, "MinRAMPercentage");
-+        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
-+        boolean limitCompilers = shouldLimitCompilerThreads(
-+                cpus,
-+                autoMemory,
-+                !compilerFlagsUntouched,
-+                readBoolVmOption(hs, "UseCompiler", true),
-+                readBoolVmOption(hs, "TieredCompilation", true),
-+                (int) readLongVmOption(hs, "TieredStopAtLevel", 4L),
-+                (int) readLongVmOption(hs, "CICompilerCount", 3L)
-+        );
-+        long bootInitialHeapMb = computeBootInitialHeapMb(
-+                Runtime.getRuntime().maxMemory(),
-+                readLongVmOption(hs, "InitialHeapSize", 0L),
-+                autoMemory,
-+                !initialHeapFlagsUntouched
-+        );
++        Long effInitialHeapBytes = readLongVmOptionOrNull(hs, "InitialHeapSize");
++        long bootInitialHeapMb = (initialHeapFlagsUntouched && effInitialHeapBytes != null)
++                ? computeBootInitialHeapMb(Runtime.getRuntime().maxMemory(), effInitialHeapBytes, autoMemory, false)
++                : 0L;
 +
 +        List<String> cmd = new ArrayList<>();
 +        cmd.add(javaExe);
@@ -292,14 +326,7 @@ index 02c6eb198..8d58c86ae 100644
 +            cmd.add("-XX:+UseStringDeduplication");
 +            gcSig.append("+StrDedup");
 +        }
-+        if (limitCompilers) {
-+            cmd.add("-XX:CICompilerCount=2");
-+        }
-+        if (bootInitialHeapMb > 0L) {
-+            String initArg = "-XX:InitialHeapSize=" + bootInitialHeapMb + "m";
-+            cmd.add(initArg);
-+            gcSig.append(initArg);
-+        }
++        appendBootTuningFlags(cmd, gcSig, limitCompilers, bootInitialHeapMb);
 +        cmd.add("-Dpillowmc.directLaunched=true");
 +
 +        if (autoAot) {
@@ -362,13 +389,9 @@ index 02c6eb198..8d58c86ae 100644
 +            }
 +        } catch (Throwable ignored) {
 +            // Fall back cleanly to standard URLClassLoader launch if execve is unavailable.
-         }
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++        }
++    }
++
 +    private static java.lang.foreign.MemorySegment allocStringArray(java.lang.foreign.Arena arena, List<String> values) {
 +        java.lang.foreign.MemorySegment arr = arena.allocate(java.lang.foreign.ValueLayout.ADDRESS, values.size() + 1L);
 +        for (int i = 0; i < values.size(); i++) {
