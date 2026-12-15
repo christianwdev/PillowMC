@@ -1,8 +1,13 @@
 diff --git a/src/main/java/net/minecraft/network/CompressionEncoder.java b/src/main/java/net/minecraft/network/CompressionEncoder.java
-index 40411fc..b25ca47 100644
+index 40411fc..fe30d57 100644
 --- a/src/main/java/net/minecraft/network/CompressionEncoder.java
 +++ b/src/main/java/net/minecraft/network/CompressionEncoder.java
-@@ -5,15 +5,17 @@ import io.netty.channel.ChannelHandlerContext;
+@@ -1,19 +1,22 @@
+ package net.minecraft.network;
+ 
+ import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
+ import io.netty.channel.ChannelHandlerContext;
  import io.netty.handler.codec.MessageToByteEncoder;
  import java.util.zip.Deflater;
  
@@ -23,7 +28,7 @@ index 40411fc..b25ca47 100644
      }
  
      protected void encode(ChannelHandlerContext ctx, ByteBuf uncompressed, ByteBuf out) {
-@@ -26,25 +28,52 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+@@ -26,25 +29,52 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
                  VarInt.write(out, 0);
                  out.writeBytes(uncompressed);
              } else {
@@ -89,3 +94,49 @@ index 40411fc..b25ca47 100644
      public int getThreshold() {
          return this.threshold;
      }
+@@ -52,4 +82,45 @@ public class CompressionEncoder extends MessageToByteEncoder<ByteBuf> {
+     public void setThreshold(int threshold) {
+         this.threshold = threshold;
+     }
++
++    // PillowMC start - thread-safe shared frame compression matching encode(...) byte-for-byte
++    public static byte @org.jspecify.annotations.Nullable [] encodeSharedToBytes(byte[] encoded, int threshold) {
++        int i = encoded.length;
++        if (i > 8388608) {
++            return null;
++        }
++        if (i < threshold) {
++            int headerLen = VarInt.getByteSize(0);
++            byte[] result = new byte[headerLen + i];
++            System.arraycopy(encoded, 0, result, headerLen, i);
++            return result;
++        }
++        ByteBuf in = Unpooled.wrappedBuffer(encoded);
++        ByteBuf out = Unpooled.buffer(Math.min(Math.max(256, i / 2 + 16), i + 64));
++        try {
++            VarInt.write(out, i);
++            if (!(org.spigotmc.PillowConfig.nativePackets() && PacketDeflater.tryEncode(in, out, i))
++                    && !(FastDeflater.isEnabled() && PacketDeflater.tryEncodeFast(in, out, i))) {
++                Deflater def = new Deflater();
++                byte[] scratch = new byte[8192];
++                try {
++                    def.setInput(encoded, 0, i);
++                    def.finish();
++                    while (!def.finished()) {
++                        int j = def.deflate(scratch);
++                        out.writeBytes(scratch, 0, j);
++                    }
++                } finally {
++                    def.end();
++                }
++            }
++            byte[] result = new byte[out.readableBytes()];
++            out.readBytes(result);
++            return result;
++        } finally {
++            out.release();
++            in.release();
++        }
++    }
++    // PillowMC end
+ }

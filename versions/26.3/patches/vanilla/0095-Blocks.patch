@@ -1,0 +1,101 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/Blocks.java b/src/main/java/net/minecraft/world/level/block/Blocks.java
+index 4f801c2..f931f5a 100644
+--- a/src/main/java/net/minecraft/world/level/block/Blocks.java
++++ b/src/main/java/net/minecraft/world/level/block/Blocks.java
+@@ -2033,19 +2033,88 @@ public class Blocks {
+         return register(id, Block::new, properties);
+     }
+ 
+-    static {
+-        SolidDebugger.runAndDump(() -> {
+-            for (Block block : BuiltInRegistries.BLOCK) {
+-                Iterator iterator = block.getStateDefinition().getPossibleStates().iterator();
++    // PillowMC start - deadlock-free bootstrap-scoped parallel BlockStateBase.initCache()
++    public static final class PillowDeferredCache {
++        static final ThreadLocal<Boolean> DEFER_CACHES = new ThreadLocal<>();
++        static volatile boolean deferredPending;
++        static volatile boolean completed;
++
++        private PillowDeferredCache() {}
+ 
+-                while (((Iterator) iterator).hasNext()) {
+-                    BlockState blockstate = (BlockState) iterator.next();
++        public static void enter() {
++            DEFER_CACHES.set(Boolean.TRUE);
++        }
+ 
++        public static void finish() {
++            DEFER_CACHES.remove();
++            if (!deferredPending || completed) {
++                return;
++            }
++            java.util.ArrayList<Block> list = new java.util.ArrayList<>(BuiltInRegistries.BLOCK.size());
++            for (Block block : BuiltInRegistries.BLOCK) {
++                list.add(block);
++            }
++            Block[] blocks = list.toArray(new Block[0]);
++            int total = blocks.length;
++            int workers = Math.min(Runtime.getRuntime().availableProcessors(), Math.max(1, total / 32));
++            if (workers <= 1 || total == 0) {
++                for (int i = 0; i < total; ++i) {
++                    for (BlockState state : blocks[i].getStateDefinition().getPossibleStates()) {
++                        state.initCache();
++                    }
++                }
++                completed = true;
++                return;
++            }
++            java.util.concurrent.CompletableFuture<?>[] tasks = new java.util.concurrent.CompletableFuture<?>[workers];
++            int chunk = (total + workers - 1) / workers;
++            for (int w = 0; w < workers; ++w) {
++                final int start = w * chunk;
++                final int end = Math.min(total, start + chunk);
++                tasks[w] = java.util.concurrent.CompletableFuture.runAsync(() -> {
++                    for (int i = start; i < end; ++i) {
++                        for (BlockState state : blocks[i].getStateDefinition().getPossibleStates()) {
++                            state.initCache();
++                        }
++                    }
++                }, java.util.concurrent.ForkJoinPool.commonPool());
++            }
++            try {
++                java.util.concurrent.CompletableFuture.allOf(tasks).join();
++            } catch (java.util.concurrent.CompletionException ex) {
++                Throwable cause = ex.getCause();
++                if (cause instanceof RuntimeException re) throw re;
++                if (cause instanceof Error err) throw err;
++                throw new RuntimeException("Parallel BlockStateBase.initCache() failed", cause != null ? cause : ex);
++            }
++            completed = true;
++        }
++    }
++    // PillowMC end
++
++    static {
++        if (Boolean.TRUE.equals(PillowDeferredCache.DEFER_CACHES.get()) && !net.minecraft.SharedConstants.DEBUG_CALCULATE_SOLID) {
++            for (Block block : BuiltInRegistries.BLOCK) {
++                for (BlockState blockstate : block.getStateDefinition().getPossibleStates()) {
+                     Block.BLOCK_STATE_REGISTRY.add(blockstate);
+-                    blockstate.initCache();
+                 }
+             }
++            PillowDeferredCache.deferredPending = true;
++        } else {
++            SolidDebugger.runAndDump(() -> {
++                for (Block block : BuiltInRegistries.BLOCK) {
++                    Iterator iterator = block.getStateDefinition().getPossibleStates().iterator();
++
++                    while (((Iterator) iterator).hasNext()) {
++                        BlockState blockstate = (BlockState) iterator.next();
+ 
+-        });
++                        Block.BLOCK_STATE_REGISTRY.add(blockstate);
++                        blockstate.initCache();
++                    }
++                }
++
++            });
++            PillowDeferredCache.completed = true;
++        }
+     }
+ }

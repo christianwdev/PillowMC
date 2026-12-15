@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
-index 14e7216..28e9772 100644
+index 14e7216..5c56c4d 100644
 --- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 +++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
-@@ -1,14 +1,12 @@
+@@ -1,22 +1,23 @@
  package net.minecraft.network.protocol.game;
  
 -import com.google.common.collect.Lists;
@@ -18,8 +18,28 @@ index 14e7216..28e9772 100644
  import net.minecraft.core.BlockPos;
  import net.minecraft.core.SectionPos;
  import net.minecraft.core.registries.Registries;
-@@ -42,19 +40,25 @@ public class ClientboundLevelChunkPacketData {
+ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.network.FriendlyByteBuf;
++import net.minecraft.network.PacketListener;
++import net.minecraft.network.ProtocolInfo;
+ import net.minecraft.network.RegistryFriendlyByteBuf;
+ import net.minecraft.network.codec.ByteBufCodecs;
+ import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.Packet;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.BlockEntityType;
+ import net.minecraft.world.level.chunk.LevelChunk;
+@@ -40,21 +41,34 @@ public class ClientboundLevelChunkPacketData {
+     private final Map<Heightmap.Types, long[]> heightmaps;
+     private final byte[] buffer;
      private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
++    // PillowMC start - shared wire-frame cache for multi-recipient chunk packets
++    private volatile @Nullable ClientboundLevelChunkWithLightPacket pillowShareOwner;
++    private volatile @Nullable PillowWireCache pillowWireCache;
++
++    private record PillowWireCache(ProtocolInfo<?> protocol, byte[] encoded, int compressedThreshold, byte @Nullable [] compressed) {
++    }
++    // PillowMC end
  
      public ClientboundLevelChunkPacketData(LevelChunk levelChunk) {
 -        this.heightmaps = (Map) levelChunk.getHeightmaps().stream().filter((entry) -> {
@@ -56,7 +76,7 @@ index 14e7216..28e9772 100644
      }
  
      private ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] buffer, List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData) {
-@@ -63,28 +67,44 @@ public class ClientboundLevelChunkPacketData {
+@@ -63,28 +77,44 @@ public class ClientboundLevelChunkPacketData {
          this.blockEntitiesData = blockEntitiesData;
      }
  
@@ -117,7 +137,7 @@ index 14e7216..28e9772 100644
          if (buffer.writerIndex() != buffer.capacity()) {
              int i = buffer.capacity();
  
-@@ -102,9 +122,8 @@ public class ClientboundLevelChunkPacketData {
+@@ -102,9 +132,8 @@ public class ClientboundLevelChunkPacketData {
              int j1 = l + SectionPos.sectionRelative(clientboundlevelchunkpacketdata_blockentityinfo.packedXZ);
  
              blockpos_mutableblockpos.set(i1, clientboundlevelchunkpacketdata_blockentityinfo.y, j1);
@@ -128,3 +148,85 @@ index 14e7216..28e9772 100644
      }
  
      public FriendlyByteBuf getReadBuffer() {
+@@ -115,6 +144,81 @@ public class ClientboundLevelChunkPacketData {
+         return this.heightmaps;
+     }
+ 
++    // PillowMC start - shared wire-frame cache for multi-recipient chunk packets
++    public void markPillowShared(ClientboundLevelChunkWithLightPacket owner) {
++        if (this.pillowShareOwner == null) {
++            this.pillowShareOwner = owner;
++        }
++    }
++
++    public boolean isPillowShared(ClientboundLevelChunkWithLightPacket packet) {
++        return this.pillowShareOwner == packet;
++    }
++
++    public int getPillowEncodedLength(ProtocolInfo<?> protocol) {
++        PillowWireCache cache = this.pillowWireCache;
++        return cache != null && cache.protocol() == protocol ? cache.encoded().length : -1;
++    }
++
++    @SuppressWarnings("unchecked")
++    public <T extends PacketListener> byte[] getOrBuildPillowEncoded(ProtocolInfo<T> protocol, ClientboundLevelChunkWithLightPacket packet) {
++        PillowWireCache cache = this.pillowWireCache;
++        if (cache != null && cache.protocol() == protocol) {
++            return cache.encoded();
++        }
++        synchronized (this) {
++            cache = this.pillowWireCache;
++            if (cache != null && cache.protocol() == protocol) {
++                return cache.encoded();
++            }
++            ByteBuf buf = Unpooled.buffer(Math.max(4096, this.buffer.length + 1024));
++            try {
++                protocol.codec().encode(buf, (Packet<T>) (Object) packet);
++                byte[] encoded = new byte[buf.readableBytes()];
++                buf.readBytes(encoded);
++                this.pillowWireCache = new PillowWireCache(protocol, encoded, -1, null);
++                return encoded;
++            } finally {
++                buf.release();
++            }
++        }
++    }
++
++    @SuppressWarnings("unchecked")
++    public <T extends PacketListener> byte @Nullable [] getOrBuildPillowCompressed(ProtocolInfo<T> protocol, ClientboundLevelChunkWithLightPacket packet, int threshold) {
++        PillowWireCache cache = this.pillowWireCache;
++        if (cache != null && cache.protocol() == protocol && cache.compressedThreshold() == threshold && cache.compressed() != null) {
++            return cache.compressed();
++        }
++        synchronized (this) {
++            cache = this.pillowWireCache;
++            if (cache != null && cache.protocol() == protocol && cache.compressedThreshold() == threshold && cache.compressed() != null) {
++                return cache.compressed();
++            }
++            byte[] encoded;
++            if (cache != null && cache.protocol() == protocol) {
++                encoded = cache.encoded();
++            } else {
++                ByteBuf buf = Unpooled.buffer(Math.max(4096, this.buffer.length + 1024));
++                try {
++                    protocol.codec().encode(buf, (Packet<T>) (Object) packet);
++                    encoded = new byte[buf.readableBytes()];
++                    buf.readBytes(encoded);
++                } finally {
++                    buf.release();
++                }
++            }
++            byte[] compressed = net.minecraft.network.CompressionEncoder.encodeSharedToBytes(encoded, threshold);
++            if (compressed == null) {
++                this.pillowWireCache = new PillowWireCache(protocol, encoded, -1, null);
++                return null;
++            }
++            this.pillowWireCache = new PillowWireCache(protocol, encoded, threshold, compressed);
++            return compressed;
++        }
++    }
++    // PillowMC end
++
+     private static record BlockEntityInfo(byte packedXZ, short y, BlockEntityType<?> type, Optional<CompoundTag> tag) {
+ 
+         public static final StreamCodec<RegistryFriendlyByteBuf, ClientboundLevelChunkPacketData.BlockEntityInfo> STREAM_CODEC = StreamCodec.composite(ByteBufCodecs.BYTE, ClientboundLevelChunkPacketData.BlockEntityInfo::packedXZ, ByteBufCodecs.SHORT, ClientboundLevelChunkPacketData.BlockEntityInfo::y, ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE), ClientboundLevelChunkPacketData.BlockEntityInfo::type, ByteBufCodecs.OPTIONAL_COMPOUND_TAG, ClientboundLevelChunkPacketData.BlockEntityInfo::tag, ClientboundLevelChunkPacketData.BlockEntityInfo::new);

@@ -1,8 +1,18 @@
 diff --git a/src/main/java/net/minecraft/server/Bootstrap.java b/src/main/java/net/minecraft/server/Bootstrap.java
-index ac2f3db95..5bbe29b20 100644
+index ac2f3db95..fec8384b1 100644
 --- a/src/main/java/net/minecraft/server/Bootstrap.java
 +++ b/src/main/java/net/minecraft/server/Bootstrap.java
-@@ -34,7 +34,6 @@ import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
+@@ -25,6 +25,9 @@ import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
+ import net.minecraft.world.flag.FeatureFlags;
+ import net.minecraft.world.item.CreativeModeTabs;
+ import net.minecraft.world.item.Item;
++import net.minecraft.world.item.Items;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.FireBlock;
+ import net.minecraft.world.level.block.state.BlockBehaviour;
+ import net.minecraft.world.level.gamerules.GameRule;
+@@ -34,7 +37,6 @@ import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
  import org.slf4j.Logger;
  
  // CraftBukkit start
@@ -10,7 +20,30 @@ index ac2f3db95..5bbe29b20 100644
  import net.minecraft.util.datafix.fixes.BlockStateData;
  import net.minecraft.util.datafix.fixes.ItemIdFix;
  import net.minecraft.util.datafix.fixes.ItemSpawnEggFix;
-@@ -66,32 +65,24 @@ public class Bootstrap {
+@@ -58,6 +60,22 @@ public class Bootstrap {
+             if (BuiltInRegistries.REGISTRY.keySet().isEmpty()) {
+                 throw new IllegalStateException("Unable to load registries");
+             } else {
++                // PillowMC start - deadlock-free parallel BlockStateBase.initCache() with serial registry/item pre-binding
++                Blocks.PillowDeferredCache.enter();
++                try {
++                    if (Blocks.AIR == null) {
++                        throw new IllegalStateException("Failed loading Blocks");
++                    }
++                    if (Items.AIR == null || EntityType.getKey(EntityTypes.PLAYER) == null) {
++                        throw new IllegalStateException("Failed loading Items/EntityTypes");
++                    }
++                    for (Block block : BuiltInRegistries.BLOCK) {
++                        block.asItem();
++                    }
++                } finally {
++                    Blocks.PillowDeferredCache.finish();
++                }
++                // PillowMC end
+                 FireBlock.bootStrap();
+                 if (EntityType.getKey(EntityTypes.PLAYER) == null) {
+                     throw new IllegalStateException("Failed loading EntityTypes");
+@@ -66,32 +84,24 @@ public class Bootstrap {
                      DispenseItemBehavior.bootStrap();
                      CauldronInteractions.bootStrap();
                      BuiltInRegistries.bootStrap();

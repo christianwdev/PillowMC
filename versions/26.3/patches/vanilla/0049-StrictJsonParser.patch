@@ -1,0 +1,65 @@
+diff --git a/src/main/java/net/minecraft/util/StrictJsonParser.java b/src/main/java/net/minecraft/util/StrictJsonParser.java
+index 832da7b..a89db77 100644
+--- a/src/main/java/net/minecraft/util/StrictJsonParser.java
++++ b/src/main/java/net/minecraft/util/StrictJsonParser.java
+@@ -8,14 +8,60 @@ import com.google.gson.Strictness;
+ import com.google.gson.stream.JsonReader;
+ import com.google.gson.stream.JsonToken;
+ import com.google.gson.stream.MalformedJsonException;
++import java.io.ByteArrayInputStream;
+ import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
+ import java.io.Reader;
++import java.io.SequenceInputStream;
+ import java.io.StringReader;
++import java.nio.charset.StandardCharsets;
+ 
+ public class StrictJsonParser {
+ 
++    // PillowMC: bounded reusable 16 KiB input buffer avoids per-file BufferedReader/StreamDecoder allocations
++    private static final int SCRATCH_BYTES = 16 * 1024;
++
++    private static final class ReadBuf {
++        final byte[] bytes = new byte[SCRATCH_BYTES];
++        boolean inUse;
++    }
++
++    private static final IdleScratch<ReadBuf> READ_BUF = new IdleScratch<>(ReadBuf::new);
++
+     public StrictJsonParser() {}
+ 
++    public static JsonElement parse(InputStream stream) throws JsonIOException, JsonSyntaxException {
++        ReadBuf slot = READ_BUF.get();
++        if (slot.inUse) {
++            return parse(new InputStreamReader(stream, StandardCharsets.UTF_8));
++        }
++        slot.inUse = true;
++        try {
++            byte[] buf = slot.bytes;
++            int len = 0;
++            int n;
++            while (len < buf.length && (n = stream.read(buf, len, buf.length - len)) != -1) {
++                len += n;
++            }
++            if (len == buf.length) {
++                int extra = stream.read();
++                if (extra != -1) {
++                    byte[] overflow = new byte[len + 1];
++                    System.arraycopy(buf, 0, overflow, 0, len);
++                    overflow[len] = (byte) extra;
++                    SequenceInputStream combined = new SequenceInputStream(new ByteArrayInputStream(overflow), stream);
++                    return parse(new InputStreamReader(combined, StandardCharsets.UTF_8));
++                }
++            }
++            return parse(new String(buf, 0, len, StandardCharsets.UTF_8));
++        } catch (IOException ioexception) {
++            throw new JsonIOException(ioexception);
++        } finally {
++            slot.inUse = false;
++        }
++    }
++
+     public static JsonElement parse(Reader reader) throws JsonIOException, JsonSyntaxException {
+         try {
+             JsonReader jsonreader = new JsonReader(reader);

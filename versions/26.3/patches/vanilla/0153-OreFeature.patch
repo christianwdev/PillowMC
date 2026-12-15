@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index 9724af5..53f4cfa 100644
+index 9724af5..b5c632f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -1,17 +1,15 @@
@@ -21,7 +21,7 @@ index 9724af5..53f4cfa 100644
  import net.minecraft.world.level.chunk.LevelChunkSection;
  import net.minecraft.world.level.levelgen.Heightmap;
  import net.minecraft.world.level.levelgen.structure.templatesystem.RuleTest;
-@@ -20,8 +18,124 @@ public class OreFeature extends AbstractOreFeature {
+@@ -20,8 +18,126 @@ public class OreFeature extends AbstractOreFeature {
  
      public static final MapCodec<OreFeature> CODEC = makeCodec(OreFeature::new);
  
@@ -32,6 +32,8 @@ index 9724af5..53f4cfa 100644
 +        double[] coords = new double[256];
 +        final BlockPos.MutableBlockPos orePos = new BlockPos.MutableBlockPos();
 +        final BlockPos.MutableBlockPos neighborPos = new BlockPos.MutableBlockPos();
++        final BulkSectionAccess bulkAccess = new BulkSectionAccess(null);
++        boolean bulkInUse;
 +
 +        long[] clearAndGetBits(int words) {
 +            if (this.visitedBits.length < words) {
@@ -146,7 +148,7 @@ index 9724af5..53f4cfa 100644
      }
  
      public OreFeature(List<BlockReplacement> targetStates, int size) {
-@@ -46,7 +160,6 @@ public class OreFeature extends AbstractOreFeature {
+@@ -46,7 +162,6 @@ public class OreFeature extends AbstractOreFeature {
          double d1 = (double) origin.getX() - Math.sin((double) f) * (double) f1;
          double d2 = (double) origin.getZ() + Math.cos((double) f) * (double) f1;
          double d3 = (double) origin.getZ() - Math.cos((double) f) * (double) f1;
@@ -154,7 +156,7 @@ index 9724af5..53f4cfa 100644
          double d4 = (double) (origin.getY() + random.nextInt(3) - 2);
          double d5 = (double) (origin.getY() + random.nextInt(3) - 2);
          int k = origin.getX() - Mth.ceil(f1) - i;
-@@ -67,39 +180,45 @@ public class OreFeature extends AbstractOreFeature {
+@@ -67,39 +182,45 @@ public class OreFeature extends AbstractOreFeature {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
@@ -222,10 +224,11 @@ index 9724af5..53f4cfa 100644
                              }
                          }
                      }
-@@ -108,67 +227,336 @@ public class OreFeature extends AbstractOreFeature {
+@@ -107,68 +228,353 @@ public class OreFeature extends AbstractOreFeature {
+             }
          }
  
-         try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
+-        try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
 -            for (int j2 = 0; j2 < this.size; ++j2) {
 -                double d15 = adouble[j2 * 4 + 3];
 -
@@ -278,8 +281,23 @@ index 9724af5..53f4cfa 100644
 -                                                }
 -                                            }
 -                                        }
++        BulkSectionAccess bulksectionaccess;
++        boolean pooledBulk = !scratch.bulkInUse;
++        if (pooledBulk) {
++            scratch.bulkInUse = true;
++            bulksectionaccess = scratch.bulkAccess;
++            bulksectionaccess.reset(level);
++        } else {
++            bulksectionaccess = new BulkSectionAccess(level);
++        }
++        try {
 +            placed = this.placeVeinSpheres(level, bulksectionaccess, random, adouble, scratch, visitedBits,
 +                    oreSize, xStart, yStart, zStart, sizeY + 1, rowWords);
++        } finally {
++            bulksectionaccess.close();
++            if (pooledBulk) {
++                scratch.bulkInUse = false;
++            }
 +        }
 +
 +        return placed > 0;
@@ -555,7 +573,7 @@ index 9724af5..53f4cfa 100644
 +                                if (match < 0) continue;
 +                            }
 +                            short replacement = replSids[match];
-+                            if (flat != null && replacement >= 0 && solid[sid]) {
++                            if (flat != null && replacement >= 0 && sid >= 0 && solid[sid]) {
 +                                if (match < 32) {
 +                                    int mbit = 1 << match;
 +                                    if ((cachedIncludedMask & mbit) == 0) {
@@ -566,6 +584,8 @@ index 9724af5..53f4cfa 100644
 +                                } else {
 +                                    section.setFlatId(flat, index, replacement);
                                  }
++                            } else if (flat == null && replacement >= 0 && sid >= 0 && solid[sid]) {
++                                section.setSolidReplacingSolid(lx, ly, lz, replStates[match]);
 +                            } else {
 +                                cachedFlat = placeOreFallback(section, lx, ly, lz, replStates[match]);
 +                                cachedIncludedMask = 0;
@@ -581,8 +601,7 @@ index 9724af5..53f4cfa 100644
          }
 +        return placed;
 +    }
- 
--        return j1 > 0;
++
 +    private int resolveAirExposureMatch(int match, BlockState state, BulkSectionAccess access, LevelChunkSection section,
 +            int lx, int ly, int lz, RandomSource random, BlockPos.MutableBlockPos pos, BlockPos.MutableBlockPos neighborPos) {
 +        if (checkAirExposureFast(access, section, lx, ly, lz, random, pos, neighborPos)) {
@@ -602,7 +621,8 @@ index 9724af5..53f4cfa 100644
 +        section.setBlockState(lx, ly, lz, state, false);
 +        return section.getFlatIdsOrNull();
 +    }
-+
+ 
+-        return j1 > 0;
 +    private int matchTarget(BlockState state, BlockPos pos, RandomSource random) {
 +        for (int t = 0; t < targetStates.size(); ++t) {
 +            if (targetStates.get(t).target().test(state, pos, random)) {
