@@ -43,28 +43,24 @@ public final class PillowNativeSimd {
      */
     public static final int MAX_CRITICAL_VOLUME = 131_072;
     public static final int MAX_CRITICAL_SHIFTED = 65_536;
-    public static final int MAX_CRITICAL_DEFLATE = 131_072;
-
-    private static final int B4_MIN_INTS = 1 << 15;
-    private static final int H3_MIN_INTS = 1 << 14;
 
     private static final boolean AVAILABLE;
     private static final int ISA_MASK;
     private static final String ACTIVE_BACKEND;
+    private static final @org.jspecify.annotations.Nullable SymbolLookup SYMBOL_LOOKUP;
 
     private static final MethodHandle MH_PERLIN_VOL_3D;
     private static final MethodHandle MH_SMEARED_MASKED;
     private static final MethodHandle MH_PERLIN_SHIFTED_Y0;
-    private static final MethodHandle MH_DEFLATE_ZLIB;
 
     static {
         boolean ok = false;
         int isa = 0;
         String backend = "java-scalar";
+        SymbolLookup resolvedLookup = null;
         MethodHandle mhVol = null;
         MethodHandle mhMask = null;
         MethodHandle mhShift = null;
-        MethodHandle mhDeflate = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -78,9 +74,8 @@ public final class PillowNativeSimd {
                     MemorySegment volSym = lookup.find("pillow_perlin_volume_3d").orElse(null);
                     MemorySegment maskSym = lookup.find("pillow_smeared_masked").orElse(null);
                     MemorySegment shiftSym = lookup.find("pillow_perlin_shifted_y0").orElse(null);
-                    MemorySegment defSym = lookup.find("pillow_deflate_zlib").orElse(null);
 
-                    if (infoSym != null && volSym != null && maskSym != null && shiftSym != null && defSym != null) {
+                    if (infoSym != null && volSym != null && maskSym != null && shiftSym != null) {
                         MethodHandle mhInfo = linker.downcallHandle(infoSym, FunctionDescriptor.of(ValueLayout.JAVA_INT));
                         isa = (int) mhInfo.invokeExact();
 
@@ -149,21 +144,7 @@ public final class PillowNativeSimd {
                                 ValueLayout.ADDRESS // g4
                         ), criticalHeap);
 
-                        mhDeflate = linker.downcallHandle(defSym, FunctionDescriptor.of(
-                                ValueLayout.JAVA_INT,
-                                ValueLayout.ADDRESS, // in
-                                ValueLayout.JAVA_INT, // inOff
-                                ValueLayout.JAVA_INT, // inLen
-                                ValueLayout.ADDRESS, // out
-                                ValueLayout.JAVA_INT, // outOff
-                                ValueLayout.JAVA_INT, // outMax
-                                ValueLayout.JAVA_INT, // level
-                                ValueLayout.ADDRESS, // b4
-                                ValueLayout.ADDRESS, // h3
-                                ValueLayout.ADDRESS, // tokens
-                                ValueLayout.ADDRESS // epochInOut
-                        ), criticalHeap);
-
+                        resolvedLookup = lookup;
                         ok = true;
                         if ((isa & ISA_AVX2) != 0) {
                             backend = "native-avx2";
@@ -176,16 +157,21 @@ public final class PillowNativeSimd {
                 }
             } catch (Throwable ignored) {
                 ok = false;
+                resolvedLookup = null;
             }
         }
 
         AVAILABLE = ok;
         ISA_MASK = isa;
         ACTIVE_BACKEND = backend;
+        SYMBOL_LOOKUP = resolvedLookup;
         MH_PERLIN_VOL_3D = mhVol;
         MH_SMEARED_MASKED = mhMask;
         MH_PERLIN_SHIFTED_Y0 = mhShift;
-        MH_DEFLATE_ZLIB = mhDeflate;
+    }
+
+    static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
+        return SYMBOL_LOOKUP;
     }
 
     private PillowNativeSimd() {}
@@ -427,44 +413,6 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(g4));
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_perlin_shifted_y0 failed", t);
-        }
-    }
-
-    public static int deflateZlib(
-            byte[] in, int inOff, int inLen,
-            byte[] out, int outOff, int outMax,
-            int level, int[] b4, int[] h3, int[] tokens, int[] epochInOut) {
-        if (!AVAILABLE || in == null || out == null || b4 == null || tokens == null || epochInOut == null) {
-            return -1;
-        }
-        if (inOff < 0 || inLen < 0 || inLen > MAX_CRITICAL_DEFLATE || inOff > in.length - inLen) {
-            return -1;
-        }
-        if (outOff < 0 || outMax < 16 || outOff > out.length - outMax) {
-            return -1;
-        }
-        int neededTokens = Math.min(inLen, 65535) + 2;
-        if (b4.length < B4_MIN_INTS || tokens.length < neededTokens || epochInOut.length < 1) {
-            return -1;
-        }
-        if (level >= 3 && (h3 == null || h3.length < H3_MIN_INTS)) {
-            return -1;
-        }
-        if (h3 != null && h3.length < H3_MIN_INTS) {
-            return -1;
-        }
-        final MemorySegment h3Seg = h3 != null ? MemorySegment.ofArray(h3) : MemorySegment.NULL;
-        try {
-            return (int) MH_DEFLATE_ZLIB.invokeExact(
-                    MemorySegment.ofArray(in), inOff, inLen,
-                    MemorySegment.ofArray(out), outOff, outMax,
-                    level,
-                    MemorySegment.ofArray(b4),
-                    h3Seg,
-                    MemorySegment.ofArray(tokens),
-                    MemorySegment.ofArray(epochInOut));
-        } catch (Throwable t) {
-            throw new IllegalStateException("pillow_deflate_zlib failed", t);
         }
     }
 

@@ -18,8 +18,9 @@ const tests = {
   SurfaceRules: /Verified 672000 surface gradient decisions with two random factories/,
   PacketCompression: /Verified 1200 compression cases, limit and pipeline removal, exact=false/,
   FastDeflate: /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=(true|false)/,
+  NativeIoCrypto: /NATIVE_IO_CRYPTO_OK/,
   FlatPalette: /39 wire and 107 Anvil palette comparisons passed, including uniform copies and access conflicts, plus isolated save snapshots/,
-  ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=false/,
+  ChunkWrites: /Verified [1-9]\d* scheduled ticks and 12 zlib records, native=(true|false)/,
   PendingWrites: /Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed/,
   RegionFlush: /Verified 19 region flushes/,
   WorldgenScaling: /WORLDGEN_SCALING_OK/,
@@ -107,11 +108,12 @@ export function units(add) {
     }
   });
   add('native', 'NativeWrites', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=true/, ['native'], nativeArgs));
+  add('unit', 'ChunkWritesFallback', cwd => verify(cwd, 'ChunkWrites', /12 zlib records, native=false/, ['java'], ['-Dpillowmc.nativeSimd=false']));
   add('native', 'NativeFastDeflate', cwd => verify(cwd, 'FastDeflate', /FAST_DEFLATE_OK fuzz=[1-9]\d* nativeCrossCheck=true/, ['10000'], nativeArgs));
   add('unit', 'PacketJdkExact', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
-    [], ['-Dpillowmc.fastDeflate=false']));
+    [], ['-Dpillowmc.fastDeflate=false', '-Dpillowmc.nativePackets=false']));
   add('unit', 'PacketFallback', cwd => verify(cwd, 'PacketCompression', /Verified 1200 compression cases, limit and pipeline removal, exact=true/,
-    [], ['-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false']));
+    [], ['-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false', '-Dpillowmc.nativeSimd=false']));
   add('native', 'NativePackets', cwd => verify(cwd, 'PacketCompression', /1200 compression cases, limit and pipeline removal, exact=false/,
     [], [...nativeArgs, '-Dpillowmc.nativePackets=true', '-Dpillowmc.fastDeflate=false', '-Dpillow.test.nativePackets=true']));
 }

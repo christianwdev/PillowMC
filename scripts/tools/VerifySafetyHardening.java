@@ -966,7 +966,7 @@ public final class VerifySafetyHardening {
             check(org.spigotmc.PillowConfig.packetDeflateLevel() == net.minecraft.util.FastDeflater.DEFAULT_LEVEL, "default packetDeflateLevel mismatch");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == Deflater.DEFAULT_COMPRESSION, "default chunkDeflateLevel mismatch");
             check(!org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "default adaptiveChunkDeflate must be false");
-            check(!org.spigotmc.PillowConfig.nativePackets(), "default nativePackets must be false");
+            check(org.spigotmc.PillowConfig.nativePackets(), "default nativePackets must be true");
             check(org.spigotmc.PillowConfig.libdeflatePath() == null, "default libdeflatePath must be null");
             check(!org.spigotmc.PillowConfig.serialFeatures(), "default serialFeatures must be false");
             check(org.spigotmc.PillowConfig.parallelLighting(), "default parallelLighting must be true");
@@ -982,7 +982,7 @@ public final class VerifySafetyHardening {
                     + "    packet-deflate-level: 3\n"
                     + "    chunk-deflate-level: 4\n"
                     + "    adaptive-chunk-deflate: true\n"
-                    + "    native-packets: true\n"
+                    + "    native-packets: false\n"
                     + "  worldgen:\n"
                     + "    serial-features: true\n"
                     + "    parallel-lighting: false\n"
@@ -997,7 +997,7 @@ public final class VerifySafetyHardening {
             check(org.spigotmc.PillowConfig.packetDeflateLevel() == 3, "reloaded packetDeflateLevel must be 3");
             check(org.spigotmc.PillowConfig.chunkDeflateLevel() == 4, "reloaded chunkDeflateLevel must be 4");
             check(org.spigotmc.PillowConfig.adaptiveChunkDeflate(), "reloaded adaptiveChunkDeflate must be true");
-            check(org.spigotmc.PillowConfig.nativePackets(), "reloaded nativePackets must be true");
+            check(!org.spigotmc.PillowConfig.nativePackets(), "reloaded nativePackets must be false");
             check(!org.spigotmc.PillowConfig.serialFeatures(), "serialFeatures must stay latched at startup across reload");
             check(!org.spigotmc.PillowConfig.parallelLighting(), "reloaded parallelLighting must be false");
             check(!org.spigotmc.PillowConfig.tickPacketBatching(), "reloaded tickPacketBatching must be false");

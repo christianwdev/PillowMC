@@ -1,49 +1,97 @@
 diff --git a/src/main/java/net/minecraft/network/CipherBase.java b/src/main/java/net/minecraft/network/CipherBase.java
-index 7abca23..66e5fc8 100644
+index 7abca23..83c91af 100644
 --- a/src/main/java/net/minecraft/network/CipherBase.java
 +++ b/src/main/java/net/minecraft/network/CipherBase.java
-@@ -4,46 +4,105 @@ import io.netty.buffer.ByteBuf;
+@@ -2,48 +2,180 @@ package net.minecraft.network;
+ 
+ import io.netty.buffer.ByteBuf;
  import io.netty.channel.ChannelHandlerContext;
++import java.lang.foreign.MemorySegment;
  import javax.crypto.Cipher;
  import javax.crypto.ShortBufferException;
 +import net.minecraft.util.IdleScratch;
++import net.minecraft.util.PillowNativeAes;
++import org.jspecify.annotations.Nullable;
  
  public class CipherBase {
  
+-    private final Cipher cipher;
+-    private byte[] heapIn = new byte[0];
+-    private byte[] heapOut = new byte[0];
 +    private static final int CHUNK_SIZE = 8192;
 +    private static final IdleScratch<byte[]> SCRATCH_IN = new IdleScratch<>(() -> new byte[CHUNK_SIZE]);
 +    private static final IdleScratch<byte[]> SCRATCH_OUT = new IdleScratch<>(() -> new byte[CHUNK_SIZE + 32]);
-     private final Cipher cipher;
--    private byte[] heapIn = new byte[0];
--    private byte[] heapOut = new byte[0];
++    private final @Nullable Cipher cipher;
++    private final PillowNativeAes.@Nullable Cfb8Cipher nativeCipher;
  
      protected CipherBase(Cipher cipher) {
          this.cipher = cipher;
++        this.nativeCipher = null;
      }
  
 -    private byte[] bufToByte(ByteBuf in) {
 -        int i = in.readableBytes();
--
++    protected CipherBase(PillowNativeAes.Cfb8Cipher nativeCipher) {
++        this.cipher = null;
++        this.nativeCipher = nativeCipher;
++    }
+ 
 -        if (this.heapIn.length < i) {
 -            this.heapIn = new byte[i];
--        }
++    protected void close() {
++        PillowNativeAes.Cfb8Cipher nc = this.nativeCipher;
++        if (nc != null) {
++            nc.close();
+         }
 -
 -        in.readBytes(this.heapIn, 0, i);
 -        return this.heapIn;
--    }
--
-+    // PillowMC: 8 KiB IdleScratch chunking eliminates permanent per-connection heapIn/heapOut arrays
-+    // AND avoids CipherSpi.bufferCrypt temporary byte[] allocations on direct ByteBufs.
+     }
+ 
++    // PillowMC: hardware AES-128/CFB8 zero-copy direct-ByteBuf path (Mbed TLS 3.6 LTS) with 8 KiB
++    // IdleScratch JDK Cipher fallback eliminating permanent per-connection heapIn/heapOut arrays.
      protected ByteBuf decipher(ChannelHandlerContext ctx, ByteBuf in) throws ShortBufferException {
 -        int i = in.readableBytes();
 -        byte[] abyte = this.bufToByte(in);
 -        ByteBuf bytebuf1 = ctx.alloc().heapBuffer(this.cipher.getOutputSize(i));
-+        int readable = in.readableBytes();
-+        int outSize = this.cipher.getOutputSize(readable);
-+        ByteBuf out = ctx.alloc().heapBuffer(outSize);
++        PillowNativeAes.Cfb8Cipher nc = this.nativeCipher;
++        if (nc != null) {
++            int readable = in.readableBytes();
++            ByteBuf out = ctx.alloc().directBuffer(readable);
++            try {
++                if (readable > 0) {
++                    if (in.hasMemoryAddress() && out.hasMemoryAddress()) {
++                        MemorySegment inSeg = MemorySegment.ofAddress(in.memoryAddress() + in.readerIndex()).reinterpret(readable);
++                        MemorySegment outSeg = MemorySegment.ofAddress(out.memoryAddress() + out.writerIndex()).reinterpret(readable);
++                        nc.crypt(inSeg, outSeg, readable);
++                        in.readerIndex(in.readerIndex() + readable);
++                        out.writerIndex(out.writerIndex() + readable);
++                    } else {
++                        byte[] tmpIn = SCRATCH_IN.get();
++                        byte[] tmpOut = SCRATCH_OUT.get();
++                        int remaining = readable;
++                        while (remaining > 0) {
++                            int step = Math.min(remaining, CHUNK_SIZE);
++                            in.readBytes(tmpIn, 0, step);
++                            nc.cryptHeap(tmpIn, 0, tmpOut, 0, step);
++                            out.writeBytes(tmpOut, 0, step);
++                            remaining -= step;
++                        }
++                    }
++                }
++                return out;
++            } catch (Throwable t) {
++                out.release();
++                throw t;
++            }
++        }
  
 -        bytebuf1.writerIndex(this.cipher.update(abyte, 0, i, bytebuf1.array(), bytebuf1.arrayOffset()));
 -        return bytebuf1;
++        int readable = in.readableBytes();
++        int outSize = this.cipher.getOutputSize(readable);
++        ByteBuf out = ctx.alloc().heapBuffer(outSize);
++
 +        try {
 +            if (readable > 0) {
 +                byte[] dst = out.array();
@@ -83,6 +131,31 @@ index 7abca23..66e5fc8 100644
 +        if (readable == 0) {
 +            return;
 +        }
++        PillowNativeAes.Cfb8Cipher nc = this.nativeCipher;
++        if (nc != null) {
++            out.ensureWritable(readable);
++            if (in.hasMemoryAddress() && out.hasMemoryAddress()) {
++                MemorySegment inSeg = MemorySegment.ofAddress(in.memoryAddress() + in.readerIndex()).reinterpret(readable);
++                MemorySegment outSeg = MemorySegment.ofAddress(out.memoryAddress() + out.writerIndex()).reinterpret(readable);
++                nc.crypt(inSeg, outSeg, readable);
++                in.readerIndex(in.readerIndex() + readable);
++                out.writerIndex(out.writerIndex() + readable);
++                return;
++            }
++            byte[] tmpIn = SCRATCH_IN.get();
++            byte[] tmpOut = SCRATCH_OUT.get();
++            int remaining = readable;
++            while (remaining > 0) {
++                int step = Math.min(remaining, CHUNK_SIZE);
++                in.readBytes(tmpIn, 0, step);
++                nc.cryptHeap(tmpIn, 0, tmpOut, 0, step);
++                out.writeBytes(tmpOut, 0, step);
++                remaining -= step;
++            }
++            return;
+         }
+ 
+-        out.writeBytes(this.heapOut, 0, this.cipher.update(abyte, 0, i, this.heapOut));
 +        int outSize = this.cipher.getOutputSize(readable);
 +        out.ensureWritable(outSize);
 +        if (in.hasArray() && out.hasArray()) {
@@ -129,8 +202,6 @@ index 7abca23..66e5fc8 100644
 +            int n = this.cipher.update(tmpIn, 0, step, tmpOut, 0);
 +            out.writeBytes(tmpOut, 0, n);
 +            remaining -= step;
-         }
--
--        out.writeBytes(this.heapOut, 0, this.cipher.update(abyte, 0, i, this.heapOut));
++        }
      }
  }

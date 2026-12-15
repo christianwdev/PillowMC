@@ -66,8 +66,8 @@ public final class PillowConfig {
                 "Anvil chunk zlib compression level (-1=default, 0..9)");
         reg("settings.compression.adaptive-chunk-deflate", "boolean", "false", true, true, "pillowmc.adaptiveDeflate",
                 "Adapt chunk compression level based on payload compressibility");
-        reg("settings.compression.native-packets", "boolean", "false", true, true, "pillowmc.nativePackets",
-                "Use optional native libdeflate for network packets when loaded");
+        reg("settings.compression.native-packets", "boolean", "true", true, true, "pillowmc.nativePackets",
+                "Use bundled native MIT libdeflate for network packets when available");
         reg("settings.compression.libdeflate-path", "string", "", false, false, "pillowmc.libdeflate",
                 "Optional path to native libdeflate shared library (filesystem/JVM-property only, restart required)");
         reg("settings.worldgen.serial-features", "boolean", "false", false, true, "pillowmc.serialFeatures",
@@ -105,7 +105,7 @@ public final class PillowConfig {
     private static volatile int cfgPacketDeflateLevel = FastDeflater.DEFAULT_LEVEL;
     private static volatile int cfgChunkDeflateLevel = Deflater.DEFAULT_COMPRESSION;
     private static volatile boolean cfgAdaptiveChunkDeflate = false;
-    private static volatile boolean cfgNativePackets = false;
+    private static volatile boolean cfgNativePackets = true;
     private static volatile String cfgLibdeflatePath = "";
     private static volatile boolean cfgSerialFeatures = false;
     private static volatile boolean cfgSerialFeaturesLatched = false;
@@ -186,7 +186,7 @@ public final class PillowConfig {
             warnings.add("settings.compression.chunk-deflate-level=" + rawChunkLevel + " out of range -1..9 (using " + chunkLevelVal + ")");
         }
         boolean adaptiveDeflateVal = getBoolean(yaml, "settings.compression.adaptive-chunk-deflate", false);
-        boolean nativePacketsVal = getBoolean(yaml, "settings.compression.native-packets", false);
+        boolean nativePacketsVal = getBoolean(yaml, "settings.compression.native-packets", true);
         String libdeflateVal = getString(yaml, "settings.compression.libdeflate-path", "").trim();
 
         boolean serialFeaturesVal = getBoolean(yaml, "settings.worldgen.serial-features", false);

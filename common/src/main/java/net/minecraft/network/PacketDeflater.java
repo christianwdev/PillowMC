@@ -12,8 +12,9 @@ import org.jspecify.annotations.Nullable;
 /** One bounded workspace shared by the connections on a Netty event loop. */
 final class PacketDeflater {
     private static final int LIMIT = 128 * 1024;
+    private static final int DIRECT_LIMIT = 1024 * 1024;
     private static final int INITIAL_BUF_CAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L ? 32 * 1024 : LIMIT;
-    private static final ThreadLocal<PacketDeflater> LOCAL = ThreadLocal.withInitial(PacketDeflater::create);
+    private static final ThreadLocal<@Nullable PacketDeflater> LOCAL = ThreadLocal.withInitial(PacketDeflater::create);
     private static final IdleScratch<FastScratch> FAST_LOCAL = new IdleScratch<>(FastScratch::new, 6);
 
     private static final class FastScratch {
@@ -53,35 +54,92 @@ final class PacketDeflater {
         }
     }
 
-    private final NativeDeflater compressor;
-    private final MemorySegment input;
-    private final MemorySegment output;
-    private final ByteBuffer source;
-    private final ByteBuffer target;
+    private final Arena arena;
+    // Size-tiered libdeflate compressors for default config (L1 small, L4 medium, L6 chunk/large)
+    private final NativeDeflater level1;
+    private final NativeDeflater level4;
+    private final NativeDeflater level6;
+    private int customLevel = -1;
+    private @Nullable NativeDeflater customCompressor;
+    private @Nullable MemorySegment input;
+    private @Nullable MemorySegment output;
+    private @Nullable ByteBuffer source;
+    private @Nullable ByteBuffer target;
 
-    private PacketDeflater(NativeDeflater compressor, Arena arena) {
-        this.compressor = compressor;
-        input = arena.allocate(LIMIT);
-        output = arena.allocate(LIMIT);
-        source = input.asByteBuffer();
-        target = output.asByteBuffer();
+    private PacketDeflater(Arena arena, NativeDeflater l1, NativeDeflater l4, NativeDeflater l6) {
+        this.arena = arena;
+        this.level1 = l1;
+        this.level4 = l4;
+        this.level6 = l6;
     }
 
     private static @Nullable PacketDeflater create() {
+        if (!NativeDeflater.available()) {
+            return null;
+        }
         Arena arena = Arena.ofAuto();
-        NativeDeflater compressor = NativeDeflater.create(arena, 6);
-        return compressor == null ? null : new PacketDeflater(compressor, arena);
+        NativeDeflater l1 = NativeDeflater.create(arena, 1);
+        NativeDeflater l4 = NativeDeflater.create(arena, 4);
+        NativeDeflater l6 = NativeDeflater.create(arena, 6);
+        return (l1 == null || l4 == null || l6 == null) ? null : new PacketDeflater(arena, l1, l4, l6);
     }
 
-    // Keep very small frames and oversized or incompressible data on the JDK path.
-    // A failed attempt must leave both buffer indexes untouched.
+    private NativeDeflater compressorFor(int length) {
+        int cfg = org.spigotmc.PillowConfig.packetDeflateLevel();
+        if (cfg == FastDeflater.DEFAULT_LEVEL) {
+            if (length < 2048) return this.level1;
+            if (length < 16384) return this.level4;
+            return this.level6;
+        }
+        if (cfg == 1) return this.level1;
+        if (cfg == 4) return this.level4;
+        if (cfg == 6) return this.level6;
+        if (this.customCompressor == null || this.customLevel != cfg) {
+            this.customLevel = cfg;
+            this.customCompressor = NativeDeflater.create(this.arena, cfg);
+        }
+        return this.customCompressor != null ? this.customCompressor : this.level6;
+    }
+
+    private void ensureCopyWorkspace() {
+        if (this.input == null) {
+            this.input = this.arena.allocate(LIMIT);
+            this.output = this.arena.allocate(FastDeflater.maxCompressedSize(LIMIT));
+            this.source = this.input.asByteBuffer();
+            this.target = this.output.asByteBuffer();
+        }
+    }
+
+    // Zero-copy direct ByteBuf -> direct ByteBuf compression with libdeflate v1.27,
+    // falling back to bounded off-heap workspace for heap/composite buffers.
+    // A failed attempt leaves both buffer indexes untouched.
     static boolean tryEncode(ByteBuf in, ByteBuf out, int length) {
-        if (length < 1024 || length > LIMIT) return false;
+        if (length < 128 || length > DIRECT_LIMIT) return false;
         PacketDeflater writer = LOCAL.get();
         if (writer == null) return false;
+        NativeDeflater comp = writer.compressorFor(length);
+
+        if (in.hasMemoryAddress() && out.hasMemoryAddress()) {
+            int maxOut = FastDeflater.maxCompressedSize(length);
+            out.ensureWritable(maxOut);
+            if (out.hasMemoryAddress() && out.writableBytes() >= maxOut) {
+                MemorySegment inSeg = MemorySegment.ofAddress(in.memoryAddress() + in.readerIndex()).reinterpret(length);
+                MemorySegment outSeg = MemorySegment.ofAddress(out.memoryAddress() + out.writerIndex()).reinterpret(maxOut);
+                if (inSeg.asOverlappingSlice(outSeg).isEmpty()) {
+                    long size = comp.compress(inSeg, length, outSeg);
+                    if (size <= 0 || size > maxOut) return false;
+                    out.writerIndex(out.writerIndex() + (int) size);
+                    in.skipBytes(length);
+                    return true;
+                }
+            }
+        }
+
+        if (length > LIMIT) return false;
+        writer.ensureCopyWorkspace();
         in.getBytes(in.readerIndex(), writer.source.clear().limit(length));
-        long size = writer.compressor.compress(writer.input, length, writer.output);
-        if (size == 0) return false;
+        long size = comp.compress(writer.input, length, writer.output);
+        if (size <= 0) return false;
         out.writeBytes(writer.target.clear().limit((int) size));
         in.skipBytes(length);
         return true;

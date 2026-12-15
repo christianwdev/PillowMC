@@ -29,7 +29,9 @@ public final class VerifyChunkWrites {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         try {
-            boolean expectNative = args.length == 1 && args[0].equals("native");
+            boolean expectNative = args.length == 1
+                    ? args[0].equals("native")
+                    : NativeDeflater.available();
             if ((ChunkDeflater.create(6) != null) != expectNative) throw new AssertionError("Unexpected compressor");
             if (expectNative) checkNativeBounds();
             checkSkyLight();
@@ -56,13 +58,13 @@ public final class VerifyChunkWrites {
     private static void checkNativeBounds() {
         try {
             var createM = NativeDeflater.class.getMethod("create", Arena.class, int.class);
-            var compressM = NativeDeflater.class.getMethod("compress", MemorySegment.class, int.class, MemorySegment.class);
+            var compressM = NativeDeflater.class.getMethod("compress", MemorySegment.class, long.class, MemorySegment.class);
             Object compressor;
             try (var arena = Arena.ofConfined()) {
                 compressor = java.util.Objects.requireNonNull(createM.invoke(null, arena, 6));
                 var input = arena.allocate(4096);
                 var output = arena.allocate(4096);
-                for (int length : new int[]{-1, 4097}) {
+                for (long length : new long[]{-1L, 4097L}) {
                     try {
                         compressM.invoke(compressor, input, length, output);
                         throw new AssertionError("Unchecked native length");
@@ -72,19 +74,19 @@ public final class VerifyChunkWrites {
                 }
                 for (var invalid : List.of(input.asSlice(27), output.asReadOnly(), MemorySegment.ofArray(new byte[256]))) {
                     try {
-                        compressM.invoke(compressor, input, 4096, invalid);
+                        compressM.invoke(compressor, input, 4096L, invalid);
                         throw new AssertionError("Invalid native output accepted");
                     } catch (java.lang.reflect.InvocationTargetException ite) {
                         if (!(ite.getCause() instanceof IllegalArgumentException)) throw new RuntimeException(ite.getCause());
                     }
                 }
-                if ((int) compressM.invoke(compressor, input, 4096, output.asSlice(0, 1)) != 0
-                        || (int) compressM.invoke(compressor, input.asReadOnly(), 4096, output) <= 0)
+                if (((Number) compressM.invoke(compressor, input, 4096L, output.asSlice(0, 1))).longValue() != 0L
+                        || ((Number) compressM.invoke(compressor, input.asReadOnly(), 4096L, output)).longValue() <= 0L)
                     throw new AssertionError("Compressor failed to recover from a short buffer");
             }
             try (var arena = Arena.ofConfined()) {
                 try {
-                    compressM.invoke(compressor, arena.allocate(128), 128, arena.allocate(128));
+                    compressM.invoke(compressor, arena.allocate(128), 128L, arena.allocate(128));
                     throw new AssertionError("Accepted released compressor");
                 } catch (java.lang.reflect.InvocationTargetException ite) {
                     if (!(ite.getCause() instanceof IllegalStateException)) throw new RuntimeException(ite.getCause());
