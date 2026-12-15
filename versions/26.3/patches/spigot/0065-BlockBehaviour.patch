@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
-index a538227a2..c34ffe282 100644
+index a538227a2..33c191a41 100644
 --- a/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 +++ b/src/main/java/net/minecraft/world/level/block/state/BlockBehaviour.java
 @@ -104,6 +104,24 @@ public abstract class BlockBehaviour implements FeatureElement {
@@ -370,18 +370,38 @@ index a538227a2..c34ffe282 100644
          }
  
          public Block getBlock() {
-@@ -943,7 +1207,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -943,11 +1207,28 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public VoxelShape getFaceOcclusionShape(Direction direction) {
 -            return this.occlusionShapesByFace[direction.ordinal()];
 +            // The voxel shape already caches each face. Keep canonical empty and full shapes.
 +            if (this.solidRender) return Shapes.block();
-+            return this.occlusionShape.isEmpty() ? Shapes.empty() : this.occlusionShape.getFaceShape(direction);
++            // PillowMC start - ensure deferred initCache() publication if accessed before completion
++            VoxelShape shape = this.occlusionShape;
++            if (shape == null) {
++                net.minecraft.world.level.block.Blocks.PillowDeferredCache.ensureReady();
++                shape = this.occlusionShape;
++                if (this.solidRender) return Shapes.block();
++            }
++            return shape.isEmpty() ? Shapes.empty() : shape.getFaceShape(direction);
++            // PillowMC end
          }
  
          public VoxelShape getOcclusionShape() {
-@@ -993,7 +1259,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+-            return this.occlusionShape;
++            // PillowMC start - ensure deferred initCache() publication if accessed before completion
++            VoxelShape shape = this.occlusionShape;
++            if (shape == null) {
++                net.minecraft.world.level.block.Blocks.PillowDeferredCache.ensureReady();
++                shape = this.occlusionShape;
++            }
++            return shape;
++            // PillowMC end
+         }
+ 
+         public boolean hasLargeCollisionShape() {
+@@ -993,7 +1274,8 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean emissiveRendering() {
@@ -391,7 +411,7 @@ index a538227a2..c34ffe282 100644
          }
  
          public float getShadeBrightness(BlockGetter level, BlockPos pos) {
-@@ -1001,6 +1268,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1001,6 +1283,9 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean isRedstoneConductor(BlockGetter level, BlockPos pos) {
@@ -401,7 +421,7 @@ index a538227a2..c34ffe282 100644
              return this.isRedstoneConductor.test(this.asState(), level, pos);
          }
  
-@@ -1017,11 +1287,16 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1017,11 +1302,16 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public int getSignal(BlockGetter level, BlockPos pos, Direction direction) {
@@ -419,7 +439,7 @@ index a538227a2..c34ffe282 100644
          }
  
          public int getAnalogOutputSignal(Level level, BlockPos pos, Direction direction) {
-@@ -1037,6 +1312,10 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1037,6 +1327,10 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public int getDirectSignal(BlockGetter level, BlockPos pos, Direction direction) {
@@ -430,7 +450,7 @@ index a538227a2..c34ffe282 100644
              return this.getBlock().getDirectSignal(this.asState(), level, pos, direction);
          }
  
-@@ -1111,6 +1390,10 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1111,6 +1405,10 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public void handleNeighborChanged(Level level, BlockPos pos, Block block, @Nullable Orientation orientation, boolean movedByPiston) {
@@ -441,7 +461,7 @@ index a538227a2..c34ffe282 100644
              this.getBlock().neighborChanged(this.asState(), level, pos, block, orientation, movedByPiston);
          }
  
-@@ -1142,11 +1425,20 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1142,11 +1440,20 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public void onPlace(Level level, BlockPos blockpos, BlockState blockstate, boolean flag, @Nullable UseOnContext context) {
@@ -462,7 +482,7 @@ index a538227a2..c34ffe282 100644
              this.getBlock().affectNeighborsAfterRemoval(this.asState(), level, pos, movedByPiston);
          }
  
-@@ -1203,6 +1495,10 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1203,6 +1510,10 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public BlockState updateShape(LevelReader level, ScheduledTickAccess ticks, BlockPos pos, Direction directionToNeighbour, BlockPos neighbourPos, BlockState neighbourState, RandomSource random) {
@@ -473,7 +493,7 @@ index a538227a2..c34ffe282 100644
              return this.getBlock().updateShape(this.asState(), level, ticks, pos, directionToNeighbour, neighbourPos, neighbourState, random);
          }
  
-@@ -1239,7 +1535,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1239,7 +1550,8 @@ public abstract class BlockBehaviour implements FeatureElement {
          }
  
          public boolean hasBlockEntity() {
@@ -483,7 +503,23 @@ index a538227a2..c34ffe282 100644
          }
  
          public boolean shouldChangedStateKeepBlockEntity(BlockState oldState) {
-@@ -1317,12 +1614,55 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1251,7 +1563,14 @@ public abstract class BlockBehaviour implements FeatureElement {
+         }
+ 
+         public FluidState getFluidState() {
+-            return this.fluidState;
++            // PillowMC start - ensure deferred initCache() publication if accessed before completion
++            FluidState fluid = this.fluidState;
++            if (fluid == null) {
++                net.minecraft.world.level.block.Blocks.PillowDeferredCache.ensureReady();
++                fluid = this.fluidState;
++            }
++            return fluid;
++            // PillowMC end
+         }
+ 
+         public boolean isRandomlyTicking() {
+@@ -1317,12 +1636,55 @@ public abstract class BlockBehaviour implements FeatureElement {
          private static final class Cache {
  
              private static final Direction[] DIRECTIONS = Direction.values();
@@ -541,7 +577,7 @@ index a538227a2..c34ffe282 100644
              private Cache(BlockState state) {
                  Block block = state.getBlock();
  
-@@ -1330,29 +1670,74 @@ public abstract class BlockBehaviour implements FeatureElement {
+@@ -1330,29 +1692,74 @@ public abstract class BlockBehaviour implements FeatureElement {
                  if (!this.collisionShape.isEmpty() && state.hasOffsetFunction()) {
                      throw new IllegalStateException(String.format(Locale.ROOT, "%s has a collision shape and an offset type, but is not marked as dynamicShape in its properties.", BuiltInRegistries.BLOCK.getKey(block)));
                  } else {

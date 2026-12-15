@@ -7,11 +7,15 @@ import com.mojang.authlib.GameProfile;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -23,6 +27,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,17 +38,21 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
+import net.minecraft.advancements.AdvancementRequirements;
 import net.minecraft.advancements.CriterionTriggerInstance;
 import net.minecraft.advancements.triggers.CriteriaTriggers;
 import net.minecraft.advancements.triggers.Criterion;
 import net.minecraft.advancements.triggers.CriterionTrigger;
 import net.minecraft.advancements.triggers.ImpossibleTrigger;
+import net.minecraft.commands.CommandBuildContext;
+import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -62,10 +71,12 @@ import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.PlayerAdvancements;
+import net.minecraft.server.ReloadableServerResources;
 import net.minecraft.server.ServerAdvancementManager;
 import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.util.StrictJsonParser;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.biome.Biome;
@@ -77,6 +88,9 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.BulkSectionAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.levelgen.LegacyRandomSource;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.feature.GeodeFeature;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -87,10 +101,12 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 /**
  * Verifier for Wave 5 (RAM & throughput) and Wave 6 (startup speed) optimizations:
- * parallel BlockState cache parity, PlayerAdvancements lazy/CoW/save/SPIGOT-7734 parity,
- * PacketEncoder/CompressionEncoder shared wire-frame exactness & plugin pipeline safety,
- * StrictJsonParser stream parity, Language streaming parity, Biome.getTemperature parity,
- * MultifaceBlock.pack parity, BulkSectionAccess reset/close parity, and ReloadableServerResources parity.
+ * parallel BlockState cache parity + state machine, PlayerAdvancements lazy/CoW/HashMap-order/AND-OR/SPIGOT-7734 parity,
+ * PacketEncoder/CompressionEncoder canonical protocol sharing + bypass + mutation safety,
+ * StrictJsonParser boundary/split-UTF8/throttled/reentrant/IO-recovery parity,
+ * Language whole-doc validation + duplicate-key + stream-ownership parity,
+ * Biome.getTemperature seaLevel & collision parity, Geode bounds normalization,
+ * MultifaceBlock.pack parity, BulkSectionAccess live-reset/close parity, and ReloadableServerResources reload parity.
  */
 public final class VerifyStartupAndMemory extends JavaPlugin {
 
@@ -125,6 +141,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         int jsonChecks = verifyStrictJsonParser();
         int langChecks = verifyLanguageLoadFromJson();
         int biomeChecks = verifyBiomeTemperature(server);
+        int geodeChecks = verifyGeodeBoundsNormalization(server, level);
         int multifaceChecks = verifyMultifacePack();
         int bulkChecks = verifyBulkSectionAccess(level);
         int resourceChecks = verifyReloadableServerResources(server);
@@ -135,12 +152,13 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 + " json=" + jsonChecks
                 + " lang=" + langChecks
                 + " biomes=" + biomeChecks
+                + " geode=" + geodeChecks
                 + " multiface=" + multifaceChecks
                 + " bulk=" + bulkChecks
                 + " resources=" + resourceChecks;
     }
 
-    // 1. Parallel BlockState Cache Parity
+    // 1. Parallel BlockState Cache Parity & State Machine
     private int verifyParallelBlockStateCacheParity() throws Exception {
         int totalStates = Block.BLOCK_STATE_REGISTRY.size();
         check(totalStates > 30000, "Expected > 30000 block states, got " + totalStates);
@@ -150,10 +168,29 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(Block.BLOCK_STATE_REGISTRY.getId(s) == id, "Non-contiguous state id at " + id);
         }
 
-        // Verify deferred parallel init completed and bootstrap intern caches were released
-        Field completedField = Blocks.PillowDeferredCache.class.getDeclaredField("completed");
-        completedField.setAccessible(true);
-        check(completedField.getBoolean(null), "Blocks.PillowDeferredCache.completed must be true");
+        // Prove the deferred parallel branch actually ran during Bootstrap.bootStrap()
+        check(Blocks.PillowDeferredCache.wasDeferred(), "Blocks.PillowDeferredCache.wasDeferred() must be true");
+        check(Blocks.PillowDeferredCache.isCompleted(), "Blocks.PillowDeferredCache.isCompleted() must be true");
+        check(!Blocks.PillowDeferredCache.isWorkerThread(), "Main thread must not be marked as initCache worker");
+
+        // Exercise runParallelInit with single-worker, multi-worker, and failure propagation
+        Block[] sampleBlocks = {Blocks.STONE, Blocks.OAK_STAIRS, Blocks.WATER, Blocks.GLASS};
+        Blocks.PillowDeferredCache.runParallelInit(sampleBlocks, 1, Runnable::run);
+        ExecutorService initPool = Executors.newFixedThreadPool(2);
+        try {
+            Blocks.PillowDeferredCache.runParallelInit(sampleBlocks, 4, initPool);
+        } finally {
+            initPool.shutdownNow();
+        }
+        boolean workerFailedAsExpected = false;
+        try {
+            Blocks.PillowDeferredCache.runParallelInit(sampleBlocks, 2, (r) -> {
+                throw new IllegalStateException("injected-pillow-worker-failure");
+            });
+        } catch (IllegalStateException ex) {
+            workerFailedAsExpected = "injected-pillow-worker-failure".equals(ex.getMessage());
+        }
+        check(workerFailedAsExpected, "runParallelInit must propagate worker/executor failures directly");
 
         Class<?> cacheClass = Class.forName("net.minecraft.world.level.block.state.BlockBehaviour$BlockStateBase$Cache");
         Field activeField = cacheClass.getDeclaredField("bootstrapInternActive");
@@ -202,7 +239,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                         block, state, EmptyBlockGetter.INSTANCE, BlockPos.ZERO, CollisionContext.empty());
                 VoxelShape actualCollision = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
                 check(actualCollision == expectedCollision
-                        || Shapes.joinIsNotEmpty(actualCollision, expectedCollision, net.minecraft.world.phys.shapes.BooleanOp.NOT_SAME) == false,
+                        || !Shapes.joinIsNotEmpty(actualCollision, expectedCollision, net.minecraft.world.phys.shapes.BooleanOp.NOT_SAME),
                         "collisionShape mismatch for " + state);
 
                 boolean expectedFull = Block.isShapeFullBlock(expectedCollision);
@@ -250,14 +287,23 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         return checked;
     }
 
-    // 2. PlayerAdvancements Lazy + CoW Isolation + Save/Reload + SPIGOT-7734 Mutation
+    // 2. PlayerAdvancements Lazy + CoW + Stock HashMap Order + AND/OR/Sole/Empty + Same-Size SPIGOT-7734
     @SuppressWarnings("unchecked")
     private int verifyPlayerAdvancements(MinecraftServer server, ServerLevel level) throws Exception {
         ServerAdvancementManager manager = server.getAdvancements();
         Path tmpDir = Files.createTempDirectory("pillow-adv-verify");
         Identifier syntheticId = Identifier.fromNamespaceAndPath("pillow", "synthetic_spigot7734_test");
+        Identifier andId = Identifier.fromNamespaceAndPath("pillow", "synthetic_and_test");
+        Identifier orId = Identifier.fromNamespaceAndPath("pillow", "synthetic_or_test");
+        Identifier emptyReqId = Identifier.fromNamespaceAndPath("pillow", "synthetic_empty_req_test");
+
         Field progressField = PlayerAdvancements.class.getDeclaredField("progress");
         progressField.setAccessible(true);
+        Field activeTriggersField = PlayerAdvancements.class.getDeclaredField("activeTriggers");
+        activeTriggersField.setAccessible(true);
+        Field emptySentinelField = PlayerAdvancements.class.getDeclaredField("EMPTY_TRIGGER_MAP");
+        emptySentinelField.setAccessible(true);
+        Object emptySentinel = emptySentinelField.get(null);
         Field sharedDefaultsField = ServerAdvancementManager.class.getDeclaredField("pillowSharedDefaults");
         sharedDefaultsField.setAccessible(true);
 
@@ -304,43 +350,48 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapB0 = advB.getTriggerMapForType(targetTrigger);
             check(mapA0 != null && mapA0 == mapB0, "Fresh players must share identical default trigger map reference (==)");
 
-            // Verify LinkedHashMap exact Vanilla iteration order matches manager.getAllAdvancements()
-            List<PlayerAdvancements.TriggerInstanceKey> expectedOrder = new ArrayList<>();
+            // Compare against an independently constructed stock HashMap (exact Vanilla traversal order!)
+            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> stockHashMap = new HashMap<>();
             for (AdvancementHolder h : manager.getAllAdvancements()) {
                 Advancement a = h.value();
                 if (a.criteria().isEmpty() || a.requirements().isEmpty()) continue;
                 Set<String> reqNames = a.requirements().names();
                 for (Map.Entry<String, Criterion<?>> e : a.criteria().entrySet()) {
                     if (reqNames.contains(e.getKey()) && e.getValue().trigger() == targetTrigger) {
-                        expectedOrder.add(new PlayerAdvancements.TriggerInstanceKey(h, e.getKey()));
+                        stockHashMap.put(new PlayerAdvancements.TriggerInstanceKey(h, e.getKey()), e.getValue().triggerInstance());
                     }
                 }
             }
-            List<PlayerAdvancements.TriggerInstanceKey> actualOrder = new ArrayList<>(mapA0.keySet());
-            check(actualOrder.equals(expectedOrder), "Shared default trigger map iteration order diverged from Vanilla");
+            check(new ArrayList<>(mapA0.keySet()).equals(new ArrayList<>(stockHashMap.keySet())),
+                    "Shared default trigger map iteration order diverged from stock HashMap");
 
-            // Award criterion on Player A -> CoW isolation + order preservation
+            // Award criterion on Player A -> CoW isolation + stock HashMap semantics
             PlayerAdvancements.TriggerInstanceKey targetKey = new PlayerAdvancements.TriggerInstanceKey(targetHolder, targetCriterion);
             check(advA.award(targetHolder, targetCriterion), "Awarding criterion on Player A must succeed");
             Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapA1 = advA.getTriggerMapForType(targetTrigger);
             Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapB1 = advB.getTriggerMapForType(targetTrigger);
             check(mapA1 != mapB1, "Player A trigger map must diverge via CoW from Player B");
             check(mapB1 == mapB0, "Player B trigger map must remain shared untouched");
-            check(mapA1 instanceof LinkedHashMap, "Detached CoW trigger map must be LinkedHashMap to preserve iteration order");
+            check(mapA1.getClass() == HashMap.class, "Detached CoW trigger map must be HashMap, got " + mapA1.getClass());
             check(!mapA1.containsKey(targetKey), "Player A trigger map must no longer contain awarded criterion");
             check(mapB1.containsKey(targetKey), "Player B trigger map must STILL contain criterion");
             check(progB.isEmpty(), "Player B progress map must remain lazy empty");
             check(progA.size() == 1, "Player A progress map should have size 1, got " + progA.size());
 
-            // Verify relative order preserved after CoW removal
-            List<PlayerAdvancements.TriggerInstanceKey> expectedAfterAward = new ArrayList<>(expectedOrder);
-            expectedAfterAward.remove(targetKey);
-            check(new ArrayList<>(mapA1.keySet()).equals(expectedAfterAward), "CoW trigger map did not preserve iteration order");
+            // Verify CoW HashMap matches stock HashMap after removal
+            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> stockAfterAward = new HashMap<>(stockHashMap);
+            stockAfterAward.remove(targetKey);
+            check(new ArrayList<>(mapA1.keySet()).equals(new ArrayList<>(stockAfterAward.keySet())),
+                    "CoW detached trigger map diverged from stock HashMap after removal");
 
-            // Revoke on Player A -> trigger must re-register
+            // Revoke on Player A -> trigger must re-register, and save must omit empty progress
             check(advA.revoke(targetHolder, targetCriterion), "Revoking criterion on Player A must succeed");
             Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapA2 = advA.getTriggerMapForType(targetTrigger);
             check(mapA2 != null && mapA2.containsKey(targetKey), "Revoked criterion must re-register listener on Player A");
+            advA.save();
+            String emptyJson = Files.readString(pathA, StandardCharsets.UTF_8);
+            check(!emptyJson.contains(targetHolder.id().toString()),
+                    "Empty advancement progress must not be serialized to JSON");
 
             // Re-award, save to JSON, reload into fresh PlayerAdvancements, verify round-trip + laziness
             check(advA.award(targetHolder, targetCriterion), "Re-awarding criterion must succeed");
@@ -356,26 +407,117 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(mapReloaded != null && !mapReloaded.containsKey(targetKey),
                     "Reloaded player must unregister listener for already-completed criterion");
 
-            // SPIGOT-7734 mutation check: mutate manager.advancements directly, reload, assert SharedDefaults invalidates
+            // Deterministic AND / OR / Empty-requirements / Sole-listener sentinel / SPIGOT-7734 same-size replacement
             Object oldDefaults = sharedDefaultsField.get(manager);
             check(oldDefaults != null, "ServerAdvancementManager.pillowSharedDefaults must be populated");
-            AdvancementHolder syntheticHolder = Advancement.Builder.advancement()
-                    .addCriterion("synth_c", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+
+            // Test sole-listener sentinel on CriteriaTriggers.IMPOSSIBLE
+            ImpossibleTrigger.TriggerInstance inst1 = new ImpossibleTrigger.TriggerInstance();
+            AdvancementHolder soleHolder = Advancement.Builder.advancement()
+                    .addCriterion("sole_c", CriteriaTriggers.IMPOSSIBLE.createCriterion(inst1))
                     .build(syntheticId);
-            manager.advancements.put(syntheticId, syntheticHolder);
+            manager.advancements.put(syntheticId, soleHolder);
             advB.reload(manager);
-            Object newDefaults = sharedDefaultsField.get(manager);
-            check(newDefaults != null && newDefaults != oldDefaults,
-                    "SPIGOT-7734 mutation of manager.advancements must invalidate pillowSharedDefaults");
+            Object defaultsWithSole = sharedDefaultsField.get(manager);
+            check(defaultsWithSole != null && defaultsWithSole != oldDefaults,
+                    "SPIGOT-7734 add must invalidate pillowSharedDefaults");
             Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impMap =
                     advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
-            PlayerAdvancements.TriggerInstanceKey synthKey = new PlayerAdvancements.TriggerInstanceKey(syntheticHolder, "synth_c");
-            check(impMap != null && impMap.containsKey(synthKey),
-                    "Reloaded player must see synthetic SPIGOT-7734 advancement trigger");
+            PlayerAdvancements.TriggerInstanceKey soleKey = new PlayerAdvancements.TriggerInstanceKey(soleHolder, "sole_c");
+            check(impMap != null && impMap.containsKey(soleKey), "Reloaded player must see sole synthetic trigger");
+            int impCountBefore = impMap.size();
+            if (impCountBefore == 1) {
+                check(advB.award(soleHolder, "sole_c"), "Awarding sole IMPOSSIBLE criterion must succeed");
+                Map<CriterionTrigger<?>, ?> rawActive = (Map<CriterionTrigger<?>, ?>) activeTriggersField.get(advB);
+                check(rawActive.get(CriteriaTriggers.IMPOSSIBLE) == emptySentinel,
+                        "Removing sole shared listener must install EMPTY_TRIGGER_MAP sentinel");
+                check(advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE) == null,
+                        "getTriggerMapForType must return null for EMPTY_TRIGGER_MAP sentinel");
+                check(advB.revoke(soleHolder, "sole_c"), "Revoking sole criterion must succeed");
+                check(advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE) != null
+                        && advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE).containsKey(soleKey),
+                        "Revoking sole criterion must restore listener");
+            }
 
-            return 8;
+            // Same-size SPIGOT-7734 replacement: replace holder under SAME Identifier (size unchanged!)
+            ImpossibleTrigger.TriggerInstance inst2 = new ImpossibleTrigger.TriggerInstance();
+            AdvancementHolder replacedHolder = Advancement.Builder.advancement()
+                    .addCriterion("sole_c", CriteriaTriggers.IMPOSSIBLE.createCriterion(inst2))
+                    .build(syntheticId);
+            int sizeBeforeReplace = manager.advancements.size();
+            manager.advancements.put(syntheticId, replacedHolder);
+            check(manager.advancements.size() == sizeBeforeReplace, "Replacement must keep collection size identical");
+            // advA has NOT reloaded yet; keep reference to its sharedDefaults before advB reloads
+            advB.reload(manager);
+            Object defaultsAfterReplace = sharedDefaultsField.get(manager);
+            check(defaultsAfterReplace != null && defaultsAfterReplace != defaultsWithSole,
+                    "Same-size SPIGOT-7734 holder replacement must invalidate pillowSharedDefaults");
+            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impAfterReplace =
+                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
+            PlayerAdvancements.TriggerInstanceKey replacedKey = new PlayerAdvancements.TriggerInstanceKey(replacedHolder, "sole_c");
+            check(impAfterReplace != null && impAfterReplace.get(replacedKey) == inst2,
+                    "Reloaded player must see updated trigger instance after same-size replacement");
+
+            // Deterministic AND / OR criteria + empty requirements check
+            AdvancementHolder andHolder = Advancement.Builder.advancement()
+                    .addCriterion("c1", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .addCriterion("c2", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .requirements(AdvancementRequirements.Strategy.AND)
+                    .build(andId);
+            AdvancementHolder orHolder = Advancement.Builder.advancement()
+                    .addCriterion("o1", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .addCriterion("o2", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .requirements(AdvancementRequirements.Strategy.OR)
+                    .build(orId);
+            AdvancementHolder emptyReqHolder = Advancement.Builder.advancement()
+                    .addCriterion("unused", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
+                    .requirements(AdvancementRequirements.EMPTY)
+                    .build(emptyReqId);
+
+            manager.advancements.put(andId, andHolder);
+            manager.advancements.put(orId, orHolder);
+            manager.advancements.put(emptyReqId, emptyReqHolder);
+            advB.reload(manager);
+
+            // Empty requirements: AdvProgress.isDone() must be false!
+            check(!advB.getOrStartProgress(emptyReqHolder).isDone(),
+                    "Empty AdvancementRequirements must NOT be treated as done");
+
+            // AND partial completion: c1 done -> not done yet, c2 still listening; c2 done -> both unregistered & done
+            check(advB.award(andHolder, "c1"), "Awarding AND c1 must succeed");
+            check(!advB.getOrStartProgress(andHolder).isDone(), "AND advancement must not be done after only c1");
+            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impAnd =
+                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
+            check(impAnd != null && !impAnd.containsKey(new PlayerAdvancements.TriggerInstanceKey(andHolder, "c1"))
+                    && impAnd.containsKey(new PlayerAdvancements.TriggerInstanceKey(andHolder, "c2")),
+                    "AND partial completion must remove c1 while keeping c2");
+            check(advB.award(andHolder, "c2"), "Awarding AND c2 must succeed");
+            check(advB.getOrStartProgress(andHolder).isDone(), "AND advancement must be done after c1+c2");
+            check(!advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE)
+                    .containsKey(new PlayerAdvancements.TriggerInstanceKey(andHolder, "c2")),
+                    "AND completion must unregister c2");
+
+            // OR completion: awarding o1 must complete advancement AND unregister BOTH o1 and o2
+            check(advB.award(orHolder, "o1"), "Awarding OR o1 must succeed");
+            check(advB.getOrStartProgress(orHolder).isDone(), "OR advancement must be done after o1");
+            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impOr =
+                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
+            check(impOr == null
+                    || (!impOr.containsKey(new PlayerAdvancements.TriggerInstanceKey(orHolder, "o1"))
+                    && !impOr.containsKey(new PlayerAdvancements.TriggerInstanceKey(orHolder, "o2"))),
+                    "OR completion must unregister both o1 and o2");
+
+            // clearTriggers() clears all triggers
+            advB.clearTriggers();
+            check(advB.getTriggerMapForType(targetTrigger) == null, "clearTriggers() must clear targetTrigger");
+            check(advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE) == null, "clearTriggers() must clear IMPOSSIBLE");
+
+            return 16;
         } finally {
             manager.advancements.remove(syntheticId);
+            manager.advancements.remove(andId);
+            manager.advancements.remove(orId);
+            manager.advancements.remove(emptyReqId);
             sharedDefaultsField.set(manager, null);
             try (Stream<Path> walk = Files.walk(tmpDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {
@@ -385,7 +527,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
     }
 
-    // 3. PacketEncoder + CompressionEncoder Shared Frame Byte-Exactness + Plugin Pipeline Safety + Concurrency
+    // 3. PacketEncoder + CompressionEncoder Canonical Protocol Sharing + Bypass + Mutation Safety + Concurrency
     private int verifySharedChunkPacketEncoding(MinecraftServer server, ServerLevel level) throws Exception {
         // 3a. CompressionEncoder.encodeSharedToBytes vs CompressionEncoder.encode byte-exactness across 6 sizes + oversized
         int[] sizes = {16, 255, 256, 257, 4096, 32768};
@@ -417,11 +559,13 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(CompressionEncoder.encodeSharedToBytes(new byte[8388609], 256) == null,
                 "Oversized packet (> 8388608) must return null to trigger standard exception path");
 
-        // 3b. Real chunk packet across stock vs plugin-mid vs plugin-after pipelines
-        LevelChunk chunk = level.getChunk(0, 0);
-        ProtocolInfo<ClientGamePacketListener> proto = GameProtocols.CLIENTBOUND_TEMPLATE.bind(
-                RegistryFriendlyByteBuf.decorator(server.registryAccess()));
+        // 3b. Canonical server protocol reuse across multiple independent connections (PROVES cross-player hit!)
+        ProtocolInfo<ClientGamePacketListener> canonicalProto1 = server.getPillowClientboundGameProtocol();
+        ProtocolInfo<ClientGamePacketListener> canonicalProto2 = server.getPillowClientboundGameProtocol();
+        check(canonicalProto1 == canonicalProto2,
+                "MinecraftServer.getPillowClientboundGameProtocol() must return identical canonical instance");
 
+        LevelChunk chunk = level.getChunk(0, 0);
         ClientboundLevelChunkWithLightPacket unsharedPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
         ClientboundLevelChunkWithLightPacket sharedPacket =
@@ -430,18 +574,74 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(sharedPacket.chunkData().isPillowShared(sharedPacket), "isPillowShared must be true for owner");
         check(!sharedPacket.chunkData().isPillowShared(unsharedPacket), "isPillowShared must be false for different packet");
 
-        byte[] unsharedBytes = encodeOnStockPipeline(proto, unsharedPacket, 256);
-        byte[] stockBytes = encodeOnStockPipeline(proto, sharedPacket, 256);
-        check(stockBytes.length > 0, "Stock encoded chunk frame must be non-empty");
-        check(Arrays.equals(stockBytes, unsharedBytes), "Shared wire-cache frame must match unshared frame byte-for-byte");
+        byte[] unsharedBytes256 = encodeOnStockPipeline(canonicalProto1, unsharedPacket, 256);
+        byte[] stockBytesCh1 = encodeOnStockPipeline(canonicalProto1, sharedPacket, 256);
+        byte[] stockBytesCh2 = encodeOnStockPipeline(canonicalProto2, sharedPacket, 256);
+        check(stockBytesCh1.length > 0, "Stock encoded chunk frame must be non-empty");
+        check(Arrays.equals(stockBytesCh1, unsharedBytes256), "Shared wire-cache frame must match unshared frame byte-for-byte");
+        check(Arrays.equals(stockBytesCh2, unsharedBytes256), "Second player channel frame must match unshared frame byte-for-byte");
+        check(sharedPacket.chunkData().getPillowEncodeCount() == 1,
+                "Two stock channels sharing canonical protocol must encode exactly ONCE, got " + sharedPacket.chunkData().getPillowEncodeCount());
+        check(sharedPacket.chunkData().getPillowCompressCount() == 1,
+                "Two stock channels sharing canonical protocol must compress exactly ONCE, got " + sharedPacket.chunkData().getPillowCompressCount());
 
-        // Verify isStockPipeline reflection helper
+        // Alternating threshold (128) reuses encoded bytes, rebuilds compressed once, then hits cache on repeat
+        byte[] unsharedBytes128 = encodeOnStockPipeline(canonicalProto1, unsharedPacket, 128);
+        byte[] stockBytes128a = encodeOnStockPipeline(canonicalProto1, sharedPacket, 128);
+        byte[] stockBytes128b = encodeOnStockPipeline(canonicalProto2, sharedPacket, 128);
+        check(Arrays.equals(stockBytes128a, unsharedBytes128) && Arrays.equals(stockBytes128b, unsharedBytes128),
+                "Alternating threshold 128 frame mismatch");
+        check(sharedPacket.chunkData().getPillowEncodeCount() == 1,
+                "Changing compression threshold must reuse cached encoded bytes (encodeCount=1), got " + sharedPacket.chunkData().getPillowEncodeCount());
+        check(sharedPacket.chunkData().getPillowCompressCount() == 2,
+                "Changing threshold to 128 then repeating must compress once more (compressCount=2), got " + sharedPacket.chunkData().getPillowCompressCount());
+
+        // Uncompressed stock pipeline (no CompressionEncoder) reuses cached encoded bytes without re-encoding
+        byte[] unsharedUncomp = encodeOnUncompressedStockPipeline(canonicalProto1, unsharedPacket);
+        byte[] sharedUncomp = encodeOnUncompressedStockPipeline(canonicalProto2, sharedPacket);
+        check(Arrays.equals(sharedUncomp, unsharedUncomp), "Uncompressed stock frame mismatch");
+        check(sharedPacket.chunkData().getPillowEncodeCount() == 1,
+                "Uncompressed stock pipeline must reuse cached encoded bytes, got " + sharedPacket.chunkData().getPillowEncodeCount());
+
+        // Independently bound protocol (incompatible identity) must isolate and re-encode safely
+        ProtocolInfo<ClientGamePacketListener> customProto = GameProtocols.CLIENTBOUND_TEMPLATE.bind(
+                RegistryFriendlyByteBuf.decorator(server.registryAccess()));
+        check(customProto != canonicalProto1, "Independently bound protocol must have distinct identity");
+        byte[] customProtoBytes = encodeOnStockPipeline(customProto, sharedPacket, 256);
+        check(Arrays.equals(customProtoBytes, unsharedBytes256), "Independently bound protocol output mismatch");
+        check(sharedPacket.chunkData().getPillowEncodeCount() == 2,
+                "Distinct protocol identity must isolate cache and re-encode (encodeCount=2), got " + sharedPacket.chunkData().getPillowEncodeCount());
+
+        // Restore canonical 256 cache state on a fresh packet for plugin bypass tests
+        ClientboundLevelChunkWithLightPacket bypassPacket =
+                new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
+        bypassPacket.chunkData().markPillowShared(bypassPacket);
+
         Method isStockMethod = PacketEncoder.class.getDeclaredMethod("isStockPipeline", ChannelPipeline.class);
         isStockMethod.setAccessible(true);
 
-        // Plugin handler between compress and encoder: must be invoked with uncompressed ByteBuf
+        // 3c. Plugin handler BEFORE prepender: isStockPipeline == false, invoked, cache bypassed (encodeCount stays 0!)
+        AtomicBoolean pluginBeforeInvoked = new AtomicBoolean(false);
+        EmbeddedChannel beforeCh = new EmbeddedChannel();
+        beforeCh.pipeline().addLast("plugin_before", new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+                pluginBeforeInvoked.set(true);
+                super.write(ctx, msg, promise);
+            }
+        });
+        beforeCh.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
+        beforeCh.pipeline().addLast("compress", new CompressionEncoder(256));
+        beforeCh.pipeline().addLast("encoder", new PacketEncoder<>(canonicalProto1));
+        check(!(Boolean) isStockMethod.invoke(null, beforeCh.pipeline()), "isStockPipeline must be false with plugin_before");
+        byte[] beforeFrame = writeAndDrain(beforeCh, bypassPacket);
+        check(pluginBeforeInvoked.get(), "plugin_before handler must be invoked");
+        check(Arrays.equals(beforeFrame, unsharedBytes256), "plugin_before frame mismatch");
+        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+                "plugin_before pipeline must bypass shared cache completely (encodeCount=0)");
+
+        // Plugin handler BETWEEN compress and encoder
         AtomicBoolean pluginMidInvoked = new AtomicBoolean(false);
-        AtomicInteger pluginMidBytes = new AtomicInteger(-1);
         EmbeddedChannel midCh = new EmbeddedChannel();
         midCh.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
         midCh.pipeline().addLast("compress", new CompressionEncoder(256));
@@ -450,24 +650,23 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
                 pluginMidInvoked.set(true);
                 check(msg instanceof ByteBuf, "plugin_mid must receive uncompressed ByteBuf");
-                pluginMidBytes.set(((ByteBuf) msg).readableBytes());
                 super.write(ctx, msg, promise);
             }
         });
-        midCh.pipeline().addLast("encoder", new PacketEncoder<>(proto));
+        midCh.pipeline().addLast("encoder", new PacketEncoder<>(canonicalProto1));
         check(!(Boolean) isStockMethod.invoke(null, midCh.pipeline()), "isStockPipeline must be false with plugin_mid");
-        byte[] midFrame = writeAndDrain(midCh, sharedPacket);
-        check(pluginMidInvoked.get(), "plugin_mid handler must be invoked (not bypassed!)");
-        check(pluginMidBytes.get() == sharedPacket.chunkData().getPillowEncodedLength(proto),
-                "plugin_mid must see exact uncompressed encoded length");
-        check(Arrays.equals(midFrame, stockBytes), "plugin_mid pipeline frame must match stock bytes");
+        byte[] midFrame = writeAndDrain(midCh, bypassPacket);
+        check(pluginMidInvoked.get(), "plugin_mid handler must be invoked");
+        check(Arrays.equals(midFrame, unsharedBytes256), "plugin_mid frame mismatch");
+        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+                "plugin_mid pipeline must bypass shared cache completely (encodeCount=0)");
 
-        // Plugin handler AFTER encoder: isStockPipeline must be false, must not bypass, exact bytes
+        // Plugin handler AFTER encoder
         AtomicBoolean pluginAfterInvoked = new AtomicBoolean(false);
         EmbeddedChannel afterCh = new EmbeddedChannel();
         afterCh.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
         afterCh.pipeline().addLast("compress", new CompressionEncoder(256));
-        afterCh.pipeline().addLast("encoder", new PacketEncoder<>(proto));
+        afterCh.pipeline().addLast("encoder", new PacketEncoder<>(canonicalProto1));
         afterCh.pipeline().addLast("plugin_after", new ChannelOutboundHandlerAdapter() {
             @Override
             public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
@@ -476,11 +675,81 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
         });
         check(!(Boolean) isStockMethod.invoke(null, afterCh.pipeline()), "isStockPipeline must be false with plugin_after");
-        byte[] afterFrame = writeAndDrain(afterCh, sharedPacket);
+        byte[] afterFrame = writeAndDrain(afterCh, bypassPacket);
         check(pluginAfterInvoked.get(), "plugin_after handler must be invoked");
-        check(Arrays.equals(afterFrame, stockBytes), "plugin_after pipeline frame must match stock bytes");
+        check(Arrays.equals(afterFrame, unsharedBytes256), "plugin_after frame mismatch");
+        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+                "plugin_after pipeline must bypass shared cache completely (encodeCount=0)");
 
-        // 3c. Concurrency stress: 8 threads concurrently encoding a fresh shared packet (50 iterations each)
+        // Inbound-only custom handler: must still disqualify stock pipeline
+        EmbeddedChannel inboundCh = new EmbeddedChannel();
+        inboundCh.pipeline().addLast("plugin_inbound", new ChannelInboundHandlerAdapter());
+        inboundCh.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
+        inboundCh.pipeline().addLast("compress", new CompressionEncoder(256));
+        inboundCh.pipeline().addLast("encoder", new PacketEncoder<>(canonicalProto1));
+        check(!(Boolean) isStockMethod.invoke(null, inboundCh.pipeline()), "isStockPipeline must be false with inbound-only plugin");
+        byte[] inboundFrame = writeAndDrain(inboundCh, bypassPacket);
+        check(Arrays.equals(inboundFrame, unsharedBytes256), "inbound-only plugin frame mismatch");
+        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+                "inbound-only plugin pipeline must bypass shared cache completely (encodeCount=0)");
+
+        // Stock handler subclass (subclass of CompressionEncoder): must disqualify stock pipeline!
+        EmbeddedChannel subCh = new EmbeddedChannel();
+        subCh.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
+        subCh.pipeline().addLast("compress", new CompressionEncoder(256) {});
+        subCh.pipeline().addLast("encoder", new PacketEncoder<>(canonicalProto1));
+        check(!(Boolean) isStockMethod.invoke(null, subCh.pipeline()), "isStockPipeline must reject CompressionEncoder subclass");
+        byte[] subFrame = writeAndDrain(subCh, bypassPacket);
+        check(Arrays.equals(subFrame, unsharedBytes256), "CompressionEncoder subclass frame mismatch");
+        check(bypassPacket.chunkData().getPillowEncodeCount() == 0,
+                "CompressionEncoder subclass pipeline must bypass shared cache completely (encodeCount=0)");
+
+        // Packet-mutating handler: appends a marker byte and must NOT contaminate a subsequent stock channel
+        EmbeddedChannel mutCh = new EmbeddedChannel();
+        mutCh.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
+        mutCh.pipeline().addLast("plugin_mutator", new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+                if (msg instanceof ByteBuf buf) {
+                    ByteBuf tagged = Unpooled.buffer(buf.readableBytes() + 1);
+                    tagged.writeBytes(buf);
+                    tagged.writeByte(0x5A);
+                    buf.release();
+                    super.write(ctx, tagged, promise);
+                    return;
+                }
+                super.write(ctx, msg, promise);
+            }
+        });
+        mutCh.pipeline().addLast("compress", new CompressionEncoder(256));
+        mutCh.pipeline().addLast("encoder", new PacketEncoder<>(canonicalProto1));
+        byte[] mutatedFrame = writeAndDrain(mutCh, bypassPacket);
+        check(!Arrays.equals(mutatedFrame, unsharedBytes256), "Mutating handler must alter outbound frame");
+        byte[] cleanStockAfterMut = encodeOnStockPipeline(canonicalProto1, bypassPacket, 256);
+        check(Arrays.equals(cleanStockAfterMut, unsharedBytes256),
+                "Stock channel after mutating plugin channel must remain uncontaminated");
+
+        // 3d. Escaping mutable views via getHeightmaps() / getReadBuffer() must disable sharing immediately
+        ClientboundLevelChunkWithLightPacket mutEscapePacket =
+                new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
+        mutEscapePacket.chunkData().markPillowShared(mutEscapePacket);
+        encodeOnStockPipeline(canonicalProto1, mutEscapePacket, 256);
+        check(mutEscapePacket.chunkData().isPillowShared(mutEscapePacket), "Packet should be shared before escape");
+        mutEscapePacket.chunkData().getHeightmaps().clear();
+        check(!mutEscapePacket.chunkData().isPillowShared(mutEscapePacket),
+                "Calling getHeightmaps() must immediately disable shared wire cache");
+        byte[] afterClearFrame = encodeOnStockPipeline(canonicalProto1, mutEscapePacket, 256);
+        check(!Arrays.equals(afterClearFrame, unsharedBytes256),
+                "Clearing heightmaps after prior cached encode must re-encode reflecting the mutation");
+
+        ClientboundLevelChunkWithLightPacket bufEscapePacket =
+                new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
+        bufEscapePacket.chunkData().markPillowShared(bufEscapePacket);
+        bufEscapePacket.chunkData().getReadBuffer();
+        check(!bufEscapePacket.chunkData().isPillowShared(bufEscapePacket),
+                "Calling getReadBuffer() must immediately disable shared wire cache");
+
+        // 3e. Concurrency stress: 8 threads x 50 encodes using canonical protocol -> encodeCount==1 && compressCount==1
         ClientboundLevelChunkWithLightPacket concurrentPacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
         concurrentPacket.chunkData().markPillowShared(concurrentPacket);
@@ -490,9 +759,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             List<Callable<Integer>> jobs = new ArrayList<>();
             for (int t = 0; t < 8; ++t) {
                 jobs.add(() -> {
+                    ProtocolInfo<ClientGamePacketListener> threadProto = server.getPillowClientboundGameProtocol();
                     for (int iter = 0; iter < 50; ++iter) {
-                        byte[] frame = encodeOnStockPipeline(proto, concurrentPacket, 256);
-                        if (!Arrays.equals(frame, stockBytes)) {
+                        byte[] frame = encodeOnStockPipeline(threadProto, concurrentPacket, 256);
+                        if (!Arrays.equals(frame, unsharedBytes256)) {
                             throw new AssertionError("Concurrent shared frame mismatch on iter " + iter);
                         }
                     }
@@ -504,10 +774,16 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 total += f.get();
             }
             check(total == 400, "Expected 400 concurrent encodes, got " + total);
+            check(concurrentPacket.chunkData().getPillowEncodeCount() == 1,
+                    "400 concurrent encodes on canonical protocol must encode ONCE, got "
+                            + concurrentPacket.chunkData().getPillowEncodeCount());
+            check(concurrentPacket.chunkData().getPillowCompressCount() == 1,
+                    "400 concurrent encodes on canonical protocol must compress ONCE, got "
+                            + concurrentPacket.chunkData().getPillowCompressCount());
         } finally {
             pool.shutdownNow();
         }
-        return sizes.length + 403;
+        return sizes.length + 415;
     }
 
     private static byte[] encodeOnStockPipeline(ProtocolInfo<ClientGamePacketListener> proto,
@@ -515,6 +791,14 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         EmbeddedChannel ch = new EmbeddedChannel();
         ch.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
         ch.pipeline().addLast("compress", new CompressionEncoder(threshold));
+        ch.pipeline().addLast("encoder", new PacketEncoder<>(proto));
+        return writeAndDrain(ch, packet);
+    }
+
+    private static byte[] encodeOnUncompressedStockPipeline(ProtocolInfo<ClientGamePacketListener> proto,
+            ClientboundLevelChunkWithLightPacket packet) {
+        EmbeddedChannel ch = new EmbeddedChannel();
+        ch.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
         ch.pipeline().addLast("encoder", new PacketEncoder<>(proto));
         return writeAndDrain(ch, packet);
     }
@@ -537,7 +821,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
     }
 
-    // 4. StrictJsonParser.parse(InputStream) Parity
+    // 4. StrictJsonParser.parse(InputStream) Parity (Boundaries, Split UTF-8, Throttled, Reentrant, I/O Recovery)
     private int verifyStrictJsonParser() {
         StringBuilder big = new StringBuilder(40 * 1024);
         big.append("{\"items\":[");
@@ -548,9 +832,31 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         big.append("]}");
         check(big.toString().getBytes(StandardCharsets.UTF_8).length > 32 * 1024, "Oversized test JSON must exceed 32 KiB");
 
+        // Exact boundary byte lengths around 16,384 (16383, 16384, 16385)
+        String b16383 = makeExactLengthJson(16383);
+        String b16384 = makeExactLengthJson(16384);
+        String b16385 = makeExactLengthJson(16385);
+        check(b16383.getBytes(StandardCharsets.UTF_8).length == 16383, "b16383 exact byte length");
+        check(b16384.getBytes(StandardCharsets.UTF_8).length == 16384, "b16384 exact byte length");
+        check(b16385.getBytes(StandardCharsets.UTF_8).length == 16385, "b16385 exact byte length");
+
+        // 4-byte UTF-8 emoji straddling the 16,384-byte inline buffer boundary (bytes 16382..16385)
+        StringBuilder splitEmoji = new StringBuilder(16420);
+        splitEmoji.append("{\"s\":\"");
+        while (splitEmoji.length() < 16382) {
+            splitEmoji.append('a');
+        }
+        splitEmoji.append("\uD83D\uDE80tail\"}");
+        byte[] splitEmojiBytes = splitEmoji.toString().getBytes(StandardCharsets.UTF_8);
+        check(splitEmojiBytes.length == 16382 + 4 + 6, "splitEmoji exact boundary alignment");
+
         String[] validCases = {
             "{\"a\":1,\"b\":[true,false,null,\"hello\"]}",
             "{\"utf8\":\"日本語🚀éàüΩ\"}",
+            b16383,
+            b16384,
+            b16385,
+            splitEmoji.toString(),
             big.toString()
         };
         for (String json : validCases) {
@@ -560,7 +866,52 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(fromStream.equals(fromReader), "StrictJsonParser stream vs reader mismatch for len=" + raw.length);
         }
 
-        // UTF-8 BOM parity (must behave identically between parse(InputStream) and parse(Reader))
+        // Throttled 1-byte-at-a-time InputStream across 16385-byte payload
+        byte[] throttledRaw = b16385.getBytes(StandardCharsets.UTF_8);
+        InputStream oneByteStream = new ByteArrayInputStream(throttledRaw) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return super.read(b, off, Math.min(1, len));
+            }
+        };
+        JsonElement throttledParsed = StrictJsonParser.parse(oneByteStream);
+        check(throttledParsed.equals(StrictJsonParser.parse(b16385)), "Throttled 1-byte InputStream mismatch");
+
+        // Nested reentrant parse() inside custom InputStream.read()
+        AtomicBoolean nestedRan = new AtomicBoolean(false);
+        InputStream reentrantStream = new ByteArrayInputStream("{\"outer\":1}".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (nestedRan.compareAndSet(false, true)) {
+                    JsonElement inner = StrictJsonParser.parse(new ByteArrayInputStream("{\"inner\":99}".getBytes(StandardCharsets.UTF_8)));
+                    check(inner.getAsJsonObject().get("inner").getAsInt() == 99, "Nested reentrant parse failed");
+                }
+                return super.read(b, off, len);
+            }
+        };
+        JsonElement outerParsed = StrictJsonParser.parse(reentrantStream);
+        check(nestedRan.get() && outerParsed.getAsJsonObject().get("outer").getAsInt() == 1, "Reentrant parse mismatch");
+
+        // Injected IOException mid-stream followed by scratch recovery
+        InputStream failingStream = new InputStream() {
+            private int count;
+            @Override
+            public int read() throws IOException {
+                if (count++ > 2) throw new IOException("injected-io-boom");
+                return '{';
+            }
+        };
+        boolean ioThrew = false;
+        try {
+            StrictJsonParser.parse(failingStream);
+        } catch (JsonParseException expected) {
+            ioThrew = expected.getCause() instanceof IOException;
+        }
+        check(ioThrew, "Injected IOException must throw JsonParseException wrapping IOException");
+        JsonElement recovered = StrictJsonParser.parse(new ByteArrayInputStream("{\"recovered\":true}".getBytes(StandardCharsets.UTF_8)));
+        check(recovered.getAsJsonObject().get("recovered").getAsBoolean(), "Scratch buffer must recover cleanly after IOException");
+
+        // UTF-8 BOM parity
         byte[] bomBytes = "\uFEFF{\"bom\":42}".getBytes(StandardCharsets.UTF_8);
         JsonElement bomStream = null;
         Throwable bomStreamErr = null;
@@ -583,7 +934,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(bomStreamErr == null && bomReader.equals(bomStream), "BOM parsed element parity mismatch");
         }
 
-        // Trailing garbage must throw JsonSyntaxException
+        // Trailing garbage & malformed JSON
         boolean trailingThrew = false;
         try {
             StrictJsonParser.parse(new ByteArrayInputStream("{\"a\":1} garbage".getBytes(StandardCharsets.UTF_8)));
@@ -592,7 +943,6 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
         check(trailingThrew, "Trailing garbage must throw JsonSyntaxException");
 
-        // Malformed JSON must throw JsonSyntaxException
         boolean malformedThrew = false;
         try {
             StrictJsonParser.parse(new ByteArrayInputStream("{\"a\":".getBytes(StandardCharsets.UTF_8)));
@@ -601,16 +951,34 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
         check(malformedThrew, "Malformed JSON must throw JsonSyntaxException");
 
-        return validCases.length + 3;
+        return validCases.length + 6;
     }
 
-    // 5. Language.loadFromJson Parity
+    private static String makeExactLengthJson(int byteLen) {
+        String prefix = "{\"p\":\"";
+        String suffix = "\"}";
+        int fill = byteLen - prefix.length() - suffix.length();
+        char[] chars = new char[fill];
+        Arrays.fill(chars, 'x');
+        return prefix + new String(chars) + suffix;
+    }
+
+    // 5. Language.loadFromJson Parity (Whole-doc validation, Duplicate-key last-wins, Stream ownership)
     private int verifyLanguageLoadFromJson() {
         check(Language.getInstance().has("block.minecraft.stone"), "Default Language instance must have stone key");
 
         String sample = "{\"plain\":\"Stone\",\"s\":\"Hello %s\",\"d\":\"Count %1$d\",\"f\":\"Val %2$.2f\",\"mix\":\"%1$s has %2$d and %3$.1f\",\"num\":42,\"bool\":true}";
         Map<String, String> out = new LinkedHashMap<>();
-        Language.loadFromJson(new ByteArrayInputStream(sample.getBytes(StandardCharsets.UTF_8)), out::put);
+        AtomicBoolean streamClosed = new AtomicBoolean(false);
+        InputStream trackedOk = new FilterInputStream(new ByteArrayInputStream(sample.getBytes(StandardCharsets.UTF_8))) {
+            @Override
+            public void close() throws IOException {
+                streamClosed.set(true);
+                super.close();
+            }
+        };
+        Language.loadFromJson(trackedOk, out::put);
+        check(!streamClosed.get(), "Language.loadFromJson must NOT close caller-owned InputStream");
         check("Stone".equals(out.get("plain")), "plain mismatch: " + out.get("plain"));
         check("Hello %s".equals(out.get("s")), "%s mismatch: " + out.get("s"));
         check("Count %1$s".equals(out.get("d")), "%1$d mismatch: " + out.get("d"));
@@ -619,35 +987,56 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check("42".equals(out.get("num")), "num mismatch: " + out.get("num"));
         check("true".equals(out.get("bool")), "bool mismatch: " + out.get("bool"));
 
-        String[] invalid = {"[1,2]", "{\"k\":{\"nested\":1}}", "{\"k\":null}", "{\"k\":", "{\"k\":\"v\"} trailing"};
+        // Duplicate keys: must emit final value ONCE (matching former JsonObject semantics)
+        String dupJson = "{\"dup\":\"first\",\"other\":\"ok\",\"dup\":\"second\"}";
+        List<String> dupEvents = new ArrayList<>();
+        Language.loadFromJson(new ByteArrayInputStream(dupJson.getBytes(StandardCharsets.UTF_8)), (k, v) -> dupEvents.add(k + "=" + v));
+        check(dupEvents.equals(List.of("dup=second", "other=ok")),
+                "Duplicate keys must retain final value with single callback, got " + dupEvents);
+
+        // Malformed / trailing inputs: must throw JsonParseException with ZERO consumer side effects and NOT close stream
+        String[] invalid = {"[1,2]", "{\"k\":{\"nested\":1}}", "{\"k\":null}", "{\"ok\":\"1\",\"k\":", "{\"ok\":\"1\"} trailing"};
         for (String bad : invalid) {
+            AtomicInteger callbacks = new AtomicInteger(0);
+            AtomicBoolean badClosed = new AtomicBoolean(false);
+            InputStream trackedBad = new FilterInputStream(new ByteArrayInputStream(bad.getBytes(StandardCharsets.UTF_8))) {
+                @Override
+                public void close() throws IOException {
+                    badClosed.set(true);
+                    super.close();
+                }
+            };
             boolean threw = false;
             try {
-                Language.loadFromJson(new ByteArrayInputStream(bad.getBytes(StandardCharsets.UTF_8)), (k, v) -> {});
+                Language.loadFromJson(trackedBad, (k, v) -> callbacks.incrementAndGet());
             } catch (JsonParseException expected) {
                 threw = true;
             }
             check(threw, "Language.loadFromJson must throw JsonParseException on invalid input: " + bad);
+            check(callbacks.get() == 0, "Malformed/trailing language JSON must invoke consumer 0 times, got " + callbacks.get() + " for " + bad);
+            check(!badClosed.get(), "Language.loadFromJson must not close caller stream on error for " + bad);
         }
-        return out.size() + invalid.length;
+        return out.size() + invalid.length + 2;
     }
 
-    // 6. Biome.getTemperature Parity
+    // 6. Biome.getTemperature Parity (Constant coords + varying seaLevel + forced slot collisions)
     private int verifyBiomeTemperature(MinecraftServer server) throws Exception {
         Registry<Biome> biomeRegistry = server.registryAccess().lookupOrThrow(Registries.BIOME);
         Method refMethod = Biome.class.getDeclaredMethod("getHeightAdjustedTemperature", BlockPos.class, int.class);
         refMethod.setAccessible(true);
 
+        List<Holder.Reference<Biome>> allBiomes = biomeRegistry.listElements().toList();
         int[] ys = {-64, 0, 64, 80, 81, 128, 256};
-        int[] seaLevels = {63, 0};
+        int[] seaLevels = {63, 0, 32, 100};
         int checks = 0;
 
-        for (Holder.Reference<Biome> ref : biomeRegistry.listElements().toList()) {
+        for (Holder.Reference<Biome> ref : allBiomes) {
             Biome biome = ref.value();
-            for (int pass = 0; pass < 2; ++pass) { // pass 0 populates cache, pass 1 exercises cache hits
+            for (int pass = 0; pass < 2; ++pass) {
                 for (int seaLevel : seaLevels) {
                     for (int y : ys) {
-                        BlockPos pos = new BlockPos(123 + y, y, -456 + seaLevel);
+                        // Hold coordinates constant across seaLevel values to verify seaLevel cache key isolation
+                        BlockPos pos = new BlockPos(123 + y, y, -456);
                         float actual = biome.getTemperature(pos, seaLevel);
                         float expected = (Float) refMethod.invoke(biome, pos, seaLevel);
                         check(Float.floatToRawIntBits(actual) == Float.floatToRawIntBits(expected),
@@ -658,11 +1047,167 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 }
             }
         }
-        check(checks > 500, "Expected > 500 biome temperature checks, got " + checks);
+
+        // Force direct-mapped slot collisions between two distinct biomes with different base temperatures
+        Biome b1 = null;
+        Biome b2 = null;
+        for (Holder.Reference<Biome> ref : allBiomes) {
+            Biome b = ref.value();
+            if (b1 == null) {
+                b1 = b;
+            } else if (Float.floatToRawIntBits(b.getBaseTemperature()) != Float.floatToRawIntBits(b1.getBaseTemperature())) {
+                b2 = b;
+                break;
+            }
+        }
+        check(b1 != null && b2 != null, "Need two distinct biomes for collision test");
+        BlockPos p1 = new BlockPos(100, 140, 100);
+        int slot1 = tempCacheSlot(b1, p1, 63);
+        BlockPos p2 = null;
+        for (int dy = 0; dy < 1024; ++dy) {
+            BlockPos cand = new BlockPos(100, 100 + dy, 200);
+            if (tempCacheSlot(b2, cand, 63) == slot1) {
+                p2 = cand;
+                break;
+            }
+        }
+        check(p2 != null, "Could not find direct-mapped slot collision coordinate");
+        float e1 = (Float) refMethod.invoke(b1, p1, 63);
+        float e2 = (Float) refMethod.invoke(b2, p2, 63);
+        for (int iter = 0; iter < 8; ++iter) {
+            check(Float.floatToRawIntBits(b1.getTemperature(p1, 63)) == Float.floatToRawIntBits(e1),
+                    "Slot collision corrupted b1 temperature");
+            check(Float.floatToRawIntBits(b2.getTemperature(p2, 63)) == Float.floatToRawIntBits(e2),
+                    "Slot collision corrupted b2 temperature");
+            checks += 2;
+        }
+        check(checks > 1000, "Expected > 1000 biome temperature checks, got " + checks);
         return checks;
     }
 
-    // 7. MultifaceBlock.pack Parity
+    private static int tempCacheSlot(Biome biome, BlockPos pos, int seaLevel) {
+        long key = pos.asLong();
+        int hash = System.identityHashCode(biome) ^ (int) (key ^ (key >>> 32)) ^ (seaLevel * 0x9E3779B9);
+        hash ^= (hash >>> 16);
+        return hash & 1023;
+    }
+
+    // 7. GeodeFeature Real End-to-End Reversed Bounds Parity & Integer.MAX_VALUE Overflow Safety
+    private int verifyGeodeBoundsNormalization(MinecraftServer server, ServerLevel level) {
+        // 7a. Real GeodeFeature.place() differential check: normal (-4, 4) vs reversed (4, -4) offsets
+        Registry<Feature> featureReg = server.registryAccess().lookupOrThrow(Registries.FEATURE);
+        Feature feature = featureReg.getValue(Identifier.withDefaultNamespace("amethyst_geode"));
+        check(feature instanceof GeodeFeature, "Expected amethyst_geode Feature to be GeodeFeature, got " + feature);
+        GeodeFeature stock = (GeodeFeature) feature;
+
+        GeodeFeature normalGeode = new GeodeFeature(
+                stock.blockSettings(), stock.layerSettings(), stock.crackSettings(),
+                stock.usePotentialPlacementsChance(), stock.useAlternateLayer0Chance(),
+                stock.placementsRequireLayer0Alternate(), stock.outerWallDistance(),
+                stock.distributionPoints(), stock.pointOffset(),
+                -4, 4, stock.noiseMultiplier(), 64);
+        GeodeFeature reversedGeode = new GeodeFeature(
+                stock.blockSettings(), stock.layerSettings(), stock.crackSettings(),
+                stock.usePotentialPlacementsChance(), stock.useAlternateLayer0Chance(),
+                stock.placementsRequireLayer0Alternate(), stock.outerWallDistance(),
+                stock.distributionPoints(), stock.pointOffset(),
+                4, -4, stock.noiseMultiplier(), 64);
+
+        BlockPos origin = new BlockPos(32, 32, 32);
+        int radius = 5;
+        int span = radius * 2 + 1;
+        BlockState[] normalSnap = new BlockState[span * span * span];
+        BlockState[] reversedSnap = new BlockState[span * span * span];
+
+        // Fill box with stone, run normalGeode
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dy = -radius; dy <= radius; ++dy) {
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    level.setBlock(origin.offset(dx, dy, dz), Blocks.STONE.defaultBlockState(), 2);
+                }
+            }
+        }
+        LegacyRandomSource rngNormal = new LegacyRandomSource(0x6E0DE263L);
+        check(normalGeode.place(level, level.getChunkSource().getGenerator(), rngNormal, origin),
+                "normalGeode.place() must return true");
+        long rngAfterNormal = rngNormal.nextLong();
+        int nonStoneCount = 0;
+        int idx = 0;
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dy = -radius; dy <= radius; ++dy) {
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    BlockState s = level.getBlockState(origin.offset(dx, dy, dz));
+                    normalSnap[idx++] = s;
+                    if (s != Blocks.STONE.defaultBlockState()) nonStoneCount++;
+                }
+            }
+        }
+        check(nonStoneCount > 0, "normalGeode must place non-stone blocks");
+
+        // Refill same box with stone, run reversedGeode with identical RNG seed
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dy = -radius; dy <= radius; ++dy) {
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    level.setBlock(origin.offset(dx, dy, dz), Blocks.STONE.defaultBlockState(), 2);
+                }
+            }
+        }
+        LegacyRandomSource rngReversed = new LegacyRandomSource(0x6E0DE263L);
+        check(reversedGeode.place(level, level.getChunkSource().getGenerator(), rngReversed, origin),
+                "reversedGeode.place() must return true");
+        long rngAfterReversed = rngReversed.nextLong();
+        check(rngAfterReversed == rngAfterNormal,
+                "Reversed geode offsets diverged in RNG consumption: " + rngAfterReversed + " vs " + rngAfterNormal);
+        idx = 0;
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dy = -radius; dy <= radius; ++dy) {
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    reversedSnap[idx++] = level.getBlockState(origin.offset(dx, dy, dz));
+                }
+            }
+        }
+        check(Arrays.equals(normalSnap, reversedSnap),
+                "Reversed geode offsets (4, -4) must produce identical block placement to (-4, 4)");
+
+        // 7b. Exact BlockPos.betweenClosed + Integer.MAX_VALUE boundary termination check
+        int[][] cases = {
+            {10, 20, 30, -2, 2},
+            {10, 20, 30, 2, -2},
+            {10, 20, 30, 0, 0},
+            {Integer.MAX_VALUE - 1, Integer.MAX_VALUE - 1, Integer.MAX_VALUE - 1, 0, 1}
+        };
+        int visited = nonStoneCount;
+        for (int[] c : cases) {
+            int ox = c[0], oy = c[1], oz = c[2], minOff = c[3], maxOff = c[4];
+            BlockPos o = new BlockPos(ox, oy, oz);
+            List<BlockPos> expected = new ArrayList<>();
+            for (BlockPos p : BlockPos.betweenClosed(o.offset(minOff, minOff, minOff), o.offset(maxOff, maxOff, maxOff))) {
+                expected.add(p.immutable());
+            }
+            int minX = Math.min(ox + minOff, ox + maxOff);
+            int maxX = Math.max(ox + minOff, ox + maxOff);
+            int minY = Math.min(oy + minOff, oy + maxOff);
+            int maxY = Math.max(oy + minOff, oy + maxOff);
+            int minZ = Math.min(oz + minOff, oz + maxOff);
+            int maxZ = Math.max(oz + minOff, oz + maxOff);
+            List<BlockPos> actual = new ArrayList<>();
+            for (int z = minZ; ; ++z) {
+                for (int y = minY; ; ++y) {
+                    for (int x = minX; ; ++x) {
+                        actual.add(new BlockPos(x, y, z));
+                        if (x == maxX) break;
+                    }
+                    if (y == maxY) break;
+                }
+                if (z == maxZ) break;
+            }
+            check(actual.equals(expected), "Geode normalized bounds diverged from BlockPos.betweenClosed for case " + Arrays.toString(c));
+            visited += actual.size();
+        }
+        return visited;
+    }
+
+    // 8. MultifaceBlock.pack Parity
     private int verifyMultifacePack() {
         Direction[] dirs = Direction.values();
         for (int mask = 0; mask < 64; ++mask) {
@@ -682,7 +1227,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         return 64;
     }
 
-    // 8. BulkSectionAccess.reset() & close() Parity
+    // 9. BulkSectionAccess.reset() (including live unclosed reset) & close() Parity
     private int verifyBulkSectionAccess(ServerLevel level) throws Exception {
         Field levelField = BulkSectionAccess.class.getDeclaredField("level");
         Field inlineCountField = BulkSectionAccess.class.getDeclaredField("inlineCount");
@@ -696,7 +1241,6 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         acquiredSectionsField.setAccessible(true);
 
         BulkSectionAccess access = new BulkSectionAccess(level);
-        // Probe 6 distinct sections (4 inline + 2 overflow)
         BlockPos[] probes = {
             new BlockPos(0, 0, 0),
             new BlockPos(0, 16, 0),
@@ -719,18 +1263,33 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         Map<?, ?> overflow = (Map<?, ?>) acquiredSectionsField.get(access);
         check(overflow == null || overflow.isEmpty(), "BulkSectionAccess.close() must clear acquiredSections");
 
-        // Reset and reuse
+        // Reset after close and acquire 6 sections again
         access.reset(level);
         for (BlockPos p : probes) {
             check(access.getBlockState(p) == level.getBlockState(p), "BulkSectionAccess reuse mismatch at " + p);
         }
+        check(inlineCountField.getInt(access) == 4, "Expected 4 inline acquisitions before live reset");
+        Map<?, ?> overflowBeforeLiveReset = (Map<?, ?>) acquiredSectionsField.get(access);
+        check(overflowBeforeLiveReset != null && overflowBeforeLiveReset.size() == 2,
+                "Expected 2 overflow acquisitions before live reset");
+
+        // Live reset WITHOUT prior close(): must release prior acquisitions and clear overflow map cleanly
+        access.reset(level);
+        check(inlineCountField.getInt(access) == 0, "Live reset() must zero inlineCount");
+        for (int i = 0; i < inlineArr.length; ++i) {
+            check(inlineArr[i] == null, "Live reset() must clear inlineSections[" + i + "]");
+        }
+        check(overflowBeforeLiveReset.isEmpty(), "Live reset() must clear overflow acquiredSections");
+        for (BlockPos p : probes) {
+            check(access.getBlockState(p) == level.getBlockState(p), "BulkSectionAccess post-live-reset mismatch at " + p);
+        }
         access.close();
-        check(levelField.get(access) == null, "BulkSectionAccess second close() must clear level ref");
-        return probes.length * 2;
+        check(levelField.get(access) == null, "BulkSectionAccess final close() must clear level ref");
+        return probes.length * 3;
     }
 
-    // 9. ReloadableServerResources Parity
-    private int verifyReloadableServerResources(MinecraftServer server) {
+    // 10. ReloadableServerResources Real Parallel Composition Parity (single-thread executor deadlock check)
+    private int verifyReloadableServerResources(MinecraftServer server) throws Exception {
         int recipes = server.getRecipeManager().getRecipes().size();
         int advancements = server.getAdvancements().getAllAdvancements().size();
         int commands = server.getCommands().getDispatcher().getRoot().getChildren().size();
@@ -738,7 +1297,34 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(recipes > 1000, "Expected > 1000 recipes, got " + recipes);
         check(advancements > 1000, "Expected > 1000 advancements, got " + advancements);
         check(commands > 30, "Expected > 30 root commands, got " + commands);
-        check(blockTags > 50, "Expected > 50 block tags, got " + blockTags);
+        check(blockTags > 100, "Expected > 100 block tags, got " + blockTags);
+
+        // Execute real ReloadableServerResources.loadResources() on a single-thread executor to prove no nested blocking joins
+        ExecutorService singleExec = Executors.newSingleThreadExecutor();
+        try {
+            ReloadableServerResources reloaded = ReloadableServerResources.loadResources(
+                    server.getResourceManager(),
+                    server.registries(),
+                    List.of(),
+                    server.getWorldData().enabledFeatures(),
+                    Commands.CommandSelection.DEDICATED,
+                    LevelBasedPermissionSet.GAMEMASTER,
+                    singleExec,
+                    Runnable::run
+            ).get(30, TimeUnit.SECONDS);
+            check(reloaded.getRecipeManager() != null && reloaded.getCommands() != null && reloaded.getAdvancements() != null,
+                    "ReloadableServerResources.loadResources() produced null subsystem");
+            int expectedVanillaCommands = new Commands(
+                    Commands.CommandSelection.DEDICATED,
+                    CommandBuildContext.simple(reloaded.fullRegistries().lookup(), server.getWorldData().enabledFeatures()))
+                    .getDispatcher().getRoot().getChildren().size();
+            check(reloaded.getCommands().getDispatcher().getRoot().getChildren().size() == expectedVanillaCommands,
+                    "Reloaded vanilla commands root count diverged: "
+                            + reloaded.getCommands().getDispatcher().getRoot().getChildren().size()
+                            + " vs " + expectedVanillaCommands);
+        } finally {
+            singleExec.shutdownNow();
+        }
         return recipes + advancements + commands + (int) blockTags;
     }
 }

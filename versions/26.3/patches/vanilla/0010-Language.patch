@@ -1,17 +1,43 @@
 diff --git a/src/main/java/net/minecraft/locale/Language.java b/src/main/java/net/minecraft/locale/Language.java
-index 6e56145..f91d597 100644
+index 6e56145..8a4b856 100644
 --- a/src/main/java/net/minecraft/locale/Language.java
 +++ b/src/main/java/net/minecraft/locale/Language.java
-@@ -5,6 +5,8 @@ import com.google.gson.Gson;
- import com.google.gson.JsonElement;
- import com.google.gson.JsonObject;
+@@ -1,16 +1,16 @@
+ package net.minecraft.locale;
+ 
+ import com.google.common.collect.ImmutableList;
+-import com.google.gson.Gson;
+-import com.google.gson.JsonElement;
+-import com.google.gson.JsonObject;
  import com.google.gson.JsonParseException;
 +import com.google.gson.stream.JsonReader;
 +import com.google.gson.stream.JsonToken;
  import com.mojang.logging.LogUtils;
  import java.io.IOException;
  import java.io.InputStream;
-@@ -83,14 +85,35 @@ public abstract class Language {
+ import java.io.InputStreamReader;
+ import java.nio.charset.StandardCharsets;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Objects;
+@@ -20,14 +20,12 @@ import java.util.regex.Pattern;
+ import net.minecraft.network.chat.FormattedText;
+ import net.minecraft.network.chat.Style;
+ import net.minecraft.util.FormattedCharSequence;
+-import net.minecraft.util.GsonHelper;
+ import net.minecraft.util.StringDecomposer;
+ import org.slf4j.Logger;
+ 
+ public abstract class Language {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
+-    private static final Gson GSON = new Gson();
+     private static final Pattern UNSUPPORTED_FORMAT_PATTERN = Pattern.compile("%(\\d+\\$)?[\\d.]*[df]");
+     public static final String DEFAULT = "en_us";
+     public static final Language DEFAULT_INSTANCE = loadDefault();
+@@ -83,14 +81,39 @@ public abstract class Language {
      }
  
      public static void loadFromJson(InputStream stream, BiConsumer<String, String> output) {
@@ -21,8 +47,10 @@ index 6e56145..f91d597 100644
 -            String s = Language.UNSUPPORTED_FORMAT_PATTERN.matcher(GsonHelper.convertToString((JsonElement) map_entry.getValue(), (String) map_entry.getKey())).replaceAll("%$1s");
 -
 -            output.accept((String) map_entry.getKey(), s);
-+        // PillowMC: stream key/value pairs directly via JsonReader (no intermediate JsonObject/LinkedTreeMap) + '%' fast path
-+        try (JsonReader reader = new JsonReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
++        // PillowMC start - stream via JsonReader with whole-document validation, duplicate-key last-wins, and caller-owned stream
++        LinkedHashMap<String, String> parsed = new LinkedHashMap<>(256);
++        try {
++            JsonReader reader = new JsonReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
 +            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
 +                throw new JsonParseException("Expected JSON object for language file, got " + reader.peek());
 +            }
@@ -41,7 +69,7 @@ index 6e56145..f91d597 100644
 +                String value = raw.indexOf('%') >= 0
 +                        ? Language.UNSUPPORTED_FORMAT_PATTERN.matcher(raw).replaceAll("%$1s")
 +                        : raw;
-+                output.accept(key, value);
++                parsed.put(key, value);
 +            }
 +            reader.endObject();
 +            if (reader.peek() != JsonToken.END_DOCUMENT) {
@@ -51,6 +79,8 @@ index 6e56145..f91d597 100644
 +            throw new JsonParseException(ex);
          }
 -
++        parsed.forEach(output);
++        // PillowMC end
      }
  
      public static Language getInstance() {

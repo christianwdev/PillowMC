@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/PlayerAdvancements.java b/src/main/java/net/minecraft/server/PlayerAdvancements.java
-index 427079671..e26d5c80f 100644
+index 427079671..ba3222cff 100644
 --- a/src/main/java/net/minecraft/server/PlayerAdvancements.java
 +++ b/src/main/java/net/minecraft/server/PlayerAdvancements.java
 @@ -16,6 +16,9 @@ import java.nio.charset.StandardCharsets;
@@ -120,14 +120,15 @@ index 427079671..e26d5c80f 100644
                  }
              }
  
-@@ -331,16 +346,16 @@ public class PlayerAdvancements {
+@@ -331,16 +346,17 @@ public class PlayerAdvancements {
  
      private void updateTreeVisibility(AdvancementNode root, Set<AdvancementNode> added, Set<Identifier> removed) {
          AdvancementVisibilityEvaluator.evaluateVisibility(root, (advancementnode1) -> {
 -            return this.getOrStartProgress(advancementnode1.holder()).isDone();
-+            AdvancementHolder holder = advancementnode1.holder();
-+            AdvancementProgress advancementprogress = (AdvancementProgress) this.progress.get(holder);
-+            return advancementprogress != null ? advancementprogress.isDone() : holder.value().requirements().isEmpty();
++            // PillowMC start - missing lazy progress is never done (AdvancementRequirements.test() is false when empty)
++            AdvancementProgress advancementprogress = (AdvancementProgress) this.progress.get(advancementnode1.holder());
++            return advancementprogress != null && advancementprogress.isDone();
++            // PillowMC end
          }, (advancementnode1, flag) -> {
              AdvancementHolder advancementholder = advancementnode1.holder();
  
@@ -141,7 +142,7 @@ index 427079671..e26d5c80f 100644
                  }
              } else if (this.visible.remove(advancementholder)) {
                  removed.add(advancementholder.id());
-@@ -349,30 +364,170 @@ public class PlayerAdvancements {
+@@ -349,31 +365,173 @@ public class PlayerAdvancements {
          });
      }
  
@@ -159,6 +160,7 @@ index 427079671..e26d5c80f 100644
 +        return new PlayerAdvancements.TriggerInstanceKey(holder, criterion);
 +    }
 +
++    // PillowMC start - CoW default trigger maps preserving stock HashMap traversal order
 +    @SuppressWarnings("unchecked")
      private <T extends CriterionTriggerInstance> Map<PlayerAdvancements.TriggerInstanceKey, T> getOrCreateTriggerMapForType(CriterionTrigger<T> type) {
 -        return (Map) this.activeTriggers.computeIfAbsent(type, (criteriontrigger1) -> {
@@ -168,12 +170,12 @@ index 427079671..e26d5c80f 100644
 +        if (local != null && local != EMPTY_TRIGGER_MAP) {
 +            return (Map<PlayerAdvancements.TriggerInstanceKey, T>) local;
 +        }
-+        LinkedHashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy;
++        HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy;
 +        if (local == null && this.sharedDefaults != null) {
 +            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> shared = this.sharedDefaults.defaultTriggers.get(type);
-+            copy = shared != null ? new LinkedHashMap<>(shared) : new LinkedHashMap<>();
++            copy = shared != null ? new HashMap<>(shared) : new HashMap<>();
 +        } else {
-+            copy = new LinkedHashMap<>();
++            copy = new HashMap<>();
 +        }
 +        this.activeTriggers.put(type, copy);
 +        return (Map<PlayerAdvancements.TriggerInstanceKey, T>) copy;
@@ -228,7 +230,7 @@ index 427079671..e26d5c80f 100644
 +                this.activeTriggers.put(type, EMPTY_TRIGGER_MAP);
 +                return;
 +            }
-+            LinkedHashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = new LinkedHashMap<>(shared);
++            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = new HashMap<>(shared);
 +            copy.remove(criterion);
 +            this.activeTriggers.put(type, copy);
 +            return;
@@ -267,7 +269,7 @@ index 427079671..e26d5c80f 100644
 +            this.tree = tree;
 +            AdvancementHolder[] arr = all.toArray(new AdvancementHolder[0]);
 +            this.snapshot = arr;
-+            IdentityHashMap<CriterionTrigger<?>, LinkedHashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> builders = new IdentityHashMap<>();
++            IdentityHashMap<CriterionTrigger<?>, HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> builders = new IdentityHashMap<>();
 +            IdentityHashMap<AdvancementHolder, Map<String, PlayerAdvancements.TriggerInstanceKey>> keys = new IdentityHashMap<>(arr.length);
 +            List<AdvancementHolder> auto = new ArrayList<>();
 +
@@ -291,7 +293,7 @@ index 427079671..e26d5c80f 100644
 +                    Criterion<?> criterion = entry.getValue();
 +                    PlayerAdvancements.TriggerInstanceKey key = new PlayerAdvancements.TriggerInstanceKey(holder, name);
 +                    holderKeys.put(name, key);
-+                    builders.computeIfAbsent(criterion.trigger(), (k) -> new LinkedHashMap<>()).put(key, criterion.triggerInstance());
++                    builders.computeIfAbsent(criterion.trigger(), (k) -> new HashMap<>()).put(key, criterion.triggerInstance());
 +                }
 +                if (!holderKeys.isEmpty()) {
 +                    keys.put(holder, holderKeys);
@@ -299,7 +301,7 @@ index 427079671..e26d5c80f 100644
 +            }
 +
 +            IdentityHashMap<CriterionTrigger<?>, Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> frozen = new IdentityHashMap<>(builders.size());
-+            for (Map.Entry<CriterionTrigger<?>, LinkedHashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> entry : builders.entrySet()) {
++            for (Map.Entry<CriterionTrigger<?>, HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> entry : builders.entrySet()) {
 +                frozen.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
 +            }
 +            this.defaultTriggers = frozen;
@@ -320,5 +322,7 @@ index 427079671..e26d5c80f 100644
 +            return true;
 +        }
      }
++    // PillowMC end
  
      public static record TriggerInstanceKey(AdvancementHolder advancement, String criterion) {
+ 

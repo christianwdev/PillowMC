@@ -1,12 +1,11 @@
 diff --git a/src/main/java/net/minecraft/network/PacketEncoder.java b/src/main/java/net/minecraft/network/PacketEncoder.java
-index 1afe5d7..38ed797 100644
+index 1afe5d7..f1dbc78 100644
 --- a/src/main/java/net/minecraft/network/PacketEncoder.java
 +++ b/src/main/java/net/minecraft/network/PacketEncoder.java
-@@ -2,11 +2,21 @@ package net.minecraft.network;
+@@ -2,11 +2,20 @@ package net.minecraft.network;
  
  import com.mojang.logging.LogUtils;
  import io.netty.buffer.ByteBuf;
-+import io.netty.buffer.Unpooled;
 +import io.netty.channel.ChannelHandler;
  import io.netty.channel.ChannelHandlerContext;
 +import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -24,7 +23,7 @@ index 1afe5d7..38ed797 100644
  import org.slf4j.Logger;
  
  public class PacketEncoder<T extends PacketListener> extends MessageToByteEncoder<Packet<T>> {
-@@ -18,11 +28,121 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
+@@ -18,11 +27,122 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
          this.protocolInfo = protocolInfo;
      }
  
@@ -95,14 +94,14 @@ index 1afe5d7..38ed797 100644
 +                CompressionEncoder compressor = (CompressionEncoder) compressCtx.handler();
 +                int threshold = compressor.getThreshold();
 +                PacketType<? extends Packet<? super T>> packettype = (PacketType<? extends Packet<? super T>>) (PacketType<?>) chunkPacket.type();
-+                byte[] compressed = null;
++                net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.PillowCompressedFrame frame = null;
 +                boolean fellBack = false;
 +                try {
-+                    compressed = chunkPacket.chunkData().getOrBuildPillowCompressed(this.protocolInfo, chunkPacket, threshold);
-+                    if (compressed == null) {
++                    frame = chunkPacket.chunkData().getOrBuildPillowCompressed(this.protocolInfo, chunkPacket, threshold);
++                    if (frame == null) {
 +                        fellBack = true;
 +                    } else {
-+                        int encodedLen = chunkPacket.chunkData().getPillowEncodedLength(this.protocolInfo);
++                        int encodedLen = frame.uncompressedLength();
 +                        if (PacketEncoder.LOGGER.isDebugEnabled()) {
 +                            PacketEncoder.LOGGER.debug(Connection.PACKET_SENT_MARKER, "OUT: [{}:{}] {} -> {} bytes", new Object[]{this.protocolInfo.id().id(), packettype, chunkPacket.getClass().getName(), encodedLen});
 +                        }
@@ -123,7 +122,7 @@ index 1afe5d7..38ed797 100644
 +                    super.write(ctx, msg, promise);
 +                    return;
 +                }
-+                compressCtx.write(Unpooled.wrappedBuffer(compressed), promise);
++                compressCtx.write(frame.asReadOnlyBuffer(), promise);
 +                return;
 +            }
 +        }
@@ -136,14 +135,15 @@ index 1afe5d7..38ed797 100644
  
          try {
 -            this.protocolInfo.codec().encode(output, packet);
++            // PillowMC start - share serialized wire bytes across stock pipelines when compression is disabled
 +            if (packet instanceof ClientboundLevelChunkWithLightPacket chunkPacket
 +                    && chunkPacket.chunkData().isPillowShared(chunkPacket)
 +                    && isStockPipeline(ctx.pipeline())) {
-+                byte[] encoded = chunkPacket.chunkData().getOrBuildPillowEncoded(this.protocolInfo, chunkPacket);
-+                output.writeBytes(encoded);
++                chunkPacket.chunkData().writePillowEncoded(this.protocolInfo, chunkPacket, output);
 +            } else {
 +                this.protocolInfo.codec().encode(output, packet);
 +            }
++            // PillowMC end
              int i = output.readableBytes();
  
              if (PacketEncoder.LOGGER.isDebugEnabled()) {

@@ -1,8 +1,24 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
-index 7095540..9d5dd44 100644
+index 7095540..7bad5d9 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
-@@ -50,10 +50,8 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+@@ -1,7 +1,6 @@
+ package net.minecraft.world.level.levelgen.feature;
+ 
+ import com.google.common.collect.Lists;
+-import com.mojang.datafixers.util.Pair;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+@@ -10,7 +9,6 @@ import java.util.function.Predicate;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.core.HolderSet;
+-import net.minecraft.core.Vec3i;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.util.Util;
+@@ -50,10 +48,8 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
  
      @Override
      public boolean place(WorldGenLevel level, ChunkGenerator chunkGenerator, RandomSource random, BlockPos origin) {
@@ -13,7 +29,7 @@ index 7095540..9d5dd44 100644
          double d0 = (double) i / (double) this.outerWallDistance.maxInclusive();
          double d1 = 1.0D / Math.sqrt(this.layerSettings.filling);
          double d2 = 1.0D / Math.sqrt(this.layerSettings.innerLayer + d0);
-@@ -63,12 +61,26 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+@@ -63,12 +59,26 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
          boolean flag = (double) random.nextFloat() < this.crackSettings.generateCrackChance;
          int j = 0;
  
@@ -42,7 +58,7 @@ index 7095540..9d5dd44 100644
  
              if (blockstate.isAir() || blockstate.is(this.blockSettings.invalidBlocks())) {
                  ++j;
-@@ -77,30 +89,32 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+@@ -77,30 +87,32 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
                  }
              }
  
@@ -94,7 +110,7 @@ index 7095540..9d5dd44 100644
          }
  
          List<BlockPos> list2 = Lists.newArrayList();
-@@ -109,51 +123,73 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
+@@ -109,55 +121,94 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
              return !blockstate1.is(holderset);
          };
  
@@ -114,18 +130,25 @@ index 7095540..9d5dd44 100644
 -
 -                    for (BlockPos blockpos3 : list1) {
 -                        d8 += Mth.invSqrt(blockpos2.distSqr(blockpos3) + (double) this.crackSettings.crackPointOffset) + d6;
-+        final int minX = ox + this.minGenOffset;
-+        final int minY = oy + this.minGenOffset;
-+        final int minZ = oz + this.minGenOffset;
-+        final int maxX = ox + this.maxGenOffset;
-+        final int maxY = oy + this.maxGenOffset;
-+        final int maxZ = oz + this.maxGenOffset;
++        // PillowMC start - normalize endpoints like BlockPos.betweenClosed and avoid int overflow at Integer.MAX_VALUE
++        final int xA = ox + this.minGenOffset;
++        final int xB = ox + this.maxGenOffset;
++        final int yA = oy + this.minGenOffset;
++        final int yB = oy + this.maxGenOffset;
++        final int zA = oz + this.minGenOffset;
++        final int zB = oz + this.maxGenOffset;
++        final int minX = Math.min(xA, xB);
++        final int maxX = Math.max(xA, xB);
++        final int minY = Math.min(yA, yB);
++        final int maxY = Math.max(yA, yB);
++        final int minZ = Math.min(zA, zB);
++        final int maxZ = Math.max(zA, zB);
 +        final double crackOff = (double) this.crackSettings.crackPointOffset;
 +
 +        // Preserve exact BlockPos.betweenClosed iteration order: Z outer, Y middle, X inner
-+        for (int z = minZ; z <= maxZ; ++z) {
-+            for (int y = minY; y <= maxY; ++y) {
-+                for (int x = minX; x <= maxX; ++x) {
++        for (int z = minZ; ; ++z) {
++            for (int y = minY; ; ++y) {
++                for (int x = minX; ; ++x) {
 +                    double d6 = (double) noise.get((double) x, (double) y, (double) z) * this.noiseMultiplier;
 +                    double d7 = 0.0D;
 +
@@ -206,9 +229,23 @@ index 7095540..9d5dd44 100644
 -                    } else if (d7 >= d4) {
 -                        this.safeSetBlock(level, blockpos2, ((BlockStateProvider) this.blockSettings.outerLayerProvider().value()).getState(level, random, blockpos2), predicate);
                      }
++                    if (x == maxX) {
++                        break;
++                    }
++                }
++                if (y == maxY) {
++                    break;
                  }
              }
-@@ -169,15 +205,15 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
++            if (z == maxZ) {
++                break;
++            }
+         }
++        // PillowMC end
+ 
+         List<BlockState> list3 = this.blockSettings.innerPlacements();
+ 
+@@ -169,15 +220,15 @@ public record GeodeFeature(GeodeBlockSettings blockSettings, GeodeLayerSettings
                      blockstate1 = (BlockState) blockstate1.setValue(BlockStateProperties.FACING, direction1);
                  }
  

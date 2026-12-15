@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/packs/FixedPathPackResources.java b/src/main/java/net/minecraft/server/packs/FixedPathPackResources.java
-index e80d59d..e6db465 100644
+index e80d59d..2c2f115 100644
 --- a/src/main/java/net/minecraft/server/packs/FixedPathPackResources.java
 +++ b/src/main/java/net/minecraft/server/packs/FixedPathPackResources.java
 @@ -36,13 +36,30 @@ public class FixedPathPackResources implements PackResources {
@@ -149,7 +149,7 @@ index e80d59d..e6db465 100644
          }
  
          private static List<Path> copyAndReverse(Collection<Path> input) {
-@@ -225,4 +255,159 @@ public class FixedPathPackResources implements PackResources {
+@@ -225,4 +255,185 @@ public class FixedPathPackResources implements PackResources {
              return List.copyOf(list);
          }
      }
@@ -166,6 +166,8 @@ index e80d59d..e6db465 100644
 +        private final java.util.zip.ZipFile zipFile;
 +        private volatile @Nullable Map<String, List<BucketEntry>> dirBuckets;
 +        private volatile java.util.concurrent.@Nullable CompletableFuture<Void> prewarmFuture;
++        // PillowMC start - generation guard prevents concurrent prewarm from repopulating evicted caches
++        private long generation;
 +
 +        private JarResourceIndex(java.io.File file) {
 +            this.file = file;
@@ -192,22 +194,26 @@ index e80d59d..e6db465 100644
 +                if (this.dirBuckets != null || this.prewarmFuture != null) {
 +                    return;
 +                }
-+                this.prewarmFuture = java.util.concurrent.CompletableFuture.runAsync(this::getOrBuildBuckets, executor);
++                final long expectedGen = this.generation;
++                this.prewarmFuture = java.util.concurrent.CompletableFuture.runAsync(() -> this.getOrBuildBucketsForGeneration(expectedGen), executor);
 +            }
 +        }
 +
 +        static void evictAllListingCaches() {
 +            for (JarResourceIndex idx : INSTANCES.values()) {
-+                java.util.concurrent.CompletableFuture<Void> fut = idx.prewarmFuture;
++                java.util.concurrent.CompletableFuture<Void> fut;
++                synchronized (idx) {
++                    idx.generation++;
++                    idx.dirBuckets = null;
++                    fut = idx.prewarmFuture;
++                    idx.prewarmFuture = null;
++                }
 +                if (fut != null) {
 +                    try {
 +                        fut.join();
-+                    } catch (Throwable ignored) {
++                    } catch (java.util.concurrent.CompletionException | java.util.concurrent.CancellationException ex) {
++                        FixedPathPackResources.LOGGER.warn("Ignoring failed vanilla JAR index prewarm during cache eviction for {}", idx.file, ex);
 +                    }
-+                }
-+                synchronized (idx) {
-+                    idx.prewarmFuture = null;
-+                    idx.dirBuckets = null;
 +                }
 +            }
 +        }
@@ -220,6 +226,39 @@ index e80d59d..e6db465 100644
 +            return IoSupplier.create(this.zipFile, entry);
 +        }
 +
++        private void getOrBuildBucketsForGeneration(long expectedGen) {
++            synchronized (this) {
++                if (this.generation != expectedGen || this.dirBuckets != null) {
++                    return;
++                }
++            }
++            Map<String, List<BucketEntry>> built = buildBuckets();
++            synchronized (this) {
++                if (this.generation == expectedGen && this.dirBuckets == null) {
++                    this.dirBuckets = built;
++                }
++            }
++        }
++
++        private Map<String, List<BucketEntry>> buildBuckets() {
++            Map<String, List<BucketEntry>> built = new HashMap<>(64);
++            java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = this.zipFile.entries();
++            while (entries.hasMoreElements()) {
++                java.util.zip.ZipEntry e = entries.nextElement();
++                if (e.isDirectory()) continue;
++                String name = e.getName();
++                if (!name.startsWith("data/") && !name.startsWith("assets/")) continue;
++                int s1 = name.indexOf('/');
++                int s2 = name.indexOf('/', s1 + 1);
++                if (s2 < 0) continue;
++                int s3 = name.indexOf('/', s2 + 1);
++                String bucketKey = s3 < 0 ? name.substring(0, s2 + 1) : name.substring(0, s3);
++                String rel = name.substring(s2 + 1);
++                built.computeIfAbsent(bucketKey, (k) -> new ArrayList<>()).add(new BucketEntry(rel, e));
++            }
++            return built;
++        }
++
 +        private Map<String, List<BucketEntry>> getOrBuildBuckets() {
 +            Map<String, List<BucketEntry>> buckets = this.dirBuckets;
 +            if (buckets != null) {
@@ -230,25 +269,12 @@ index e80d59d..e6db465 100644
 +                if (buckets != null) {
 +                    return buckets;
 +                }
-+                Map<String, List<BucketEntry>> built = new HashMap<>(64);
-+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = this.zipFile.entries();
-+                while (entries.hasMoreElements()) {
-+                    java.util.zip.ZipEntry e = entries.nextElement();
-+                    if (e.isDirectory()) continue;
-+                    String name = e.getName();
-+                    if (!name.startsWith("data/") && !name.startsWith("assets/")) continue;
-+                    int s1 = name.indexOf('/');
-+                    int s2 = name.indexOf('/', s1 + 1);
-+                    if (s2 < 0) continue;
-+                    int s3 = name.indexOf('/', s2 + 1);
-+                    String bucketKey = s3 < 0 ? name.substring(0, s2 + 1) : name.substring(0, s3);
-+                    String rel = name.substring(s2 + 1);
-+                    built.computeIfAbsent(bucketKey, (k) -> new ArrayList<>()).add(new BucketEntry(rel, e));
-+                }
-+                this.dirBuckets = built;
-+                return built;
++                buckets = buildBuckets();
++                this.dirBuckets = buckets;
++                return buckets;
 +            }
 +        }
++        // PillowMC end
 +
 +        void listResources(PackType type, String namespace, String directory, PackResources.ResourceOutput output) {
 +            Map<String, List<BucketEntry>> buckets = this.getOrBuildBuckets();

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..8c2a6f498 100644
+index 4545f039c..736808a1a 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -245,3 +245,35 @@ index 4545f039c..8c2a6f498 100644
      }
  
      @Override
+@@ -2537,6 +2658,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.worldData;
+     }
+ 
++    // PillowMC start - canonical clientbound game ProtocolInfo shared across player connections for wire-frame caching
++    private record PillowBoundProtocol(RegistryAccess.Frozen registry, net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> protocol) {}
++    private volatile @Nullable PillowBoundProtocol pillowClientboundGameProtocol;
++
++    public net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> getPillowClientboundGameProtocol() {
++        RegistryAccess.Frozen current = this.registryAccess();
++        PillowBoundProtocol cached = this.pillowClientboundGameProtocol;
++        if (cached != null && cached.registry() == current) {
++            return cached.protocol();
++        }
++        synchronized (this) {
++            current = this.registryAccess();
++            cached = this.pillowClientboundGameProtocol;
++            if (cached != null && cached.registry() == current) {
++                return cached.protocol();
++            }
++            net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> bound =
++                    net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE.bind(
++                            net.minecraft.network.RegistryFriendlyByteBuf.decorator(current));
++            this.pillowClientboundGameProtocol = new PillowBoundProtocol(current, bound);
++            return bound;
++        }
++    }
++    // PillowMC end
++
+     public RegistryAccess.Frozen registryAccess() {
+         return this.registries.compositeAccess();
+     }
