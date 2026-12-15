@@ -368,14 +368,28 @@ public final class VerifyTerrainKernels {
             float[] bigMask = new float[gx * gy * gz];
             for (int i = 0; i < bigMask.length; i += 3) bigMask[i] = 1.0F;
             int bigPop = activeMask.populate(bigMask, gx, gy, gz, 0.0F);
-            if (bigPop != (bigMask.length + 2) / 3 || activeMask.activeCount(0) <= 0 || activeMask.activeY(0) != 0) {
+            int c0 = activeMask.activeCount(0);
+            if (bigPop != (bigMask.length + 2) / 3 || c0 <= 0 || c0 >= gy || activeMask.activeY(0) != 0) {
                 throw new AssertionError("ActiveMask growth/reuse failed: " + bigPop);
             }
-            // Failed repopulation must invalidate previous (10, 32, 10) dimensions (fail-closed against the SAME dims!)
+            // Out-of-range column and inactive tail slot must reject stale reads
+            boolean oobCol = false;
+            try { activeMask.activeCount(gx * gz); } catch (IndexOutOfBoundsException expected) { oobCol = true; }
+            if (!oobCol) throw new AssertionError("Expected IndexOutOfBoundsException for activeCount(cols)");
+            boolean oobSlot = false;
+            try { activeMask.activeY(c0); } catch (IndexOutOfBoundsException expected) { oobSlot = true; }
+            if (!oobSlot) throw new AssertionError("Expected IndexOutOfBoundsException for inactive activeY tail slot");
+            // Failed repopulation must invalidate previous (10, 32, 10) dimensions AND reject stale activeCount/activeY reads
             expectIae(() -> activeMask.populate(new float[10], 4, 16, 4, 0.0F), "failed ActiveMask repopulation");
             if (activeMask.totalActive() != 0) {
                 throw new AssertionError("Failed repopulation must reset totalActive to 0");
             }
+            boolean invCount = false;
+            try { activeMask.activeCount(0); } catch (IllegalStateException expected) { invCount = true; }
+            if (!invCount) throw new AssertionError("Expected IllegalStateException for activeCount(0) after failed repopulation");
+            boolean invY = false;
+            try { activeMask.activeY(0); } catch (IllegalStateException expected) { invY = true; }
+            if (!invY) throw new AssertionError("Expected IllegalStateException for activeY(0) after failed repopulation");
             expectIae(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
                     new float[gx * gy * gz], perm512, pgx, pgy, pgz,
                     new int[gx], new int[gx], new float[gx], new float[gx],

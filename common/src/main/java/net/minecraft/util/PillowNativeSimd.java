@@ -287,18 +287,18 @@ public final class PillowNativeSimd {
         private final Thread owner = Thread.currentThread();
         private int[] counts = new int[64];
         private int[] activeY = new int[2048];
-        private int sizeX;
-        private int sizeY;
-        private int sizeZ;
+        private int sizeX = -1;
+        private int sizeY = -1;
+        private int sizeZ = -1;
         private int totalActive;
 
         public int populate(float[] mask, int sizeX, int sizeY, int sizeZ, float skipValue) {
             if (Thread.currentThread() != this.owner) {
                 throw new IllegalStateException("ActiveMask is thread-confined");
             }
-            this.sizeX = 0;
-            this.sizeY = 0;
-            this.sizeZ = 0;
+            this.sizeX = -1;
+            this.sizeY = -1;
+            this.sizeZ = -1;
             this.totalActive = 0;
             Objects.requireNonNull(mask, "mask");
             if (sizeX < 0 || sizeY < 0 || sizeZ < 0) {
@@ -341,12 +341,31 @@ public final class PillowNativeSimd {
             if (Thread.currentThread() != this.owner) {
                 throw new IllegalStateException("ActiveMask is thread-confined");
             }
+            if (this.sizeX < 0 || this.sizeY < 0 || this.sizeZ < 0) {
+                throw new IllegalStateException("ActiveMask is unpopulated or invalidated");
+            }
+            int cols = this.sizeX * this.sizeZ;
+            if (col < 0 || col >= cols) {
+                throw new IndexOutOfBoundsException("ActiveMask column out of bounds: " + col + " (cols=" + cols + ")");
+            }
             return this.counts[col];
         }
 
         public int activeY(int index) {
             if (Thread.currentThread() != this.owner) {
                 throw new IllegalStateException("ActiveMask is thread-confined");
+            }
+            if (this.sizeX < 0 || this.sizeY < 0 || this.sizeZ < 0) {
+                throw new IllegalStateException("ActiveMask is unpopulated or invalidated");
+            }
+            int total = this.sizeX * this.sizeY * this.sizeZ;
+            if (index < 0 || index >= total) {
+                throw new IndexOutOfBoundsException("ActiveMask index out of bounds: " + index + " (total=" + total + ")");
+            }
+            int col = index / this.sizeY;
+            int slot = index - col * this.sizeY;
+            if (slot >= this.counts[col]) {
+                throw new IndexOutOfBoundsException("ActiveMask inactive slot: col=" + col + " slot=" + slot + " count=" + this.counts[col]);
             }
             return this.activeY[index];
         }
