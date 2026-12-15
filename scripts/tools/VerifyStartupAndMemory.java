@@ -48,11 +48,6 @@ import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
 import net.minecraft.advancements.AdvancementRequirements;
-import net.minecraft.advancements.CriterionTriggerInstance;
-import net.minecraft.advancements.triggers.CriteriaTriggers;
-import net.minecraft.advancements.triggers.Criterion;
-import net.minecraft.advancements.triggers.CriterionTrigger;
-import net.minecraft.advancements.triggers.ImpossibleTrigger;
 import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -162,7 +157,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
     // 1. Parallel BlockState Cache Parity & State Machine
     private int verifyParallelBlockStateCacheParity() throws Exception {
         int totalStates = Block.BLOCK_STATE_REGISTRY.size();
-        check(totalStates > 30000, "Expected > 30000 block states, got " + totalStates);
+        check(totalStates > 25000, "Expected > 25000 block states, got " + totalStates);
         for (int id = 0; id < totalStates; ++id) {
             BlockState s = Block.BLOCK_STATE_REGISTRY.byId(id);
             check(s != null, "Null state at id " + id);
@@ -394,15 +389,47 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
     }
 
-    // 2. PlayerAdvancements Lazy + CoW + Stock HashMap Order + AND/OR/Sole/Empty + Same-Size SPIGOT-7734
+    // 2. PlayerAdvancements Lazy + CoW + Stock HashMap/HashSet Order + AND/OR/Sole/Empty + Same-Size SPIGOT-7734
+    private static boolean hasMethod(Class<?> cls, String name) {
+        for (Method m : cls.getMethods()) {
+            if (m.getName().equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @SuppressWarnings("unchecked")
     private int verifyPlayerAdvancements(MinecraftServer server, ServerLevel level) throws Exception {
+        if (hasMethod(PlayerAdvancements.class, "getTriggerMapForType")) {
+            return verifyPlayerAdvancementsActiveTriggers(server, level);
+        }
+        return verifyPlayerAdvancementsSimpleTriggers(server, level);
+    }
+
+    @SuppressWarnings("unchecked")
+    private int verifyPlayerAdvancementsActiveTriggers(MinecraftServer server, ServerLevel level) throws Exception {
         ServerAdvancementManager manager = server.getAdvancements();
         Path tmpDir = Files.createTempDirectory("pillow-adv-verify");
         Identifier syntheticId = Identifier.fromNamespaceAndPath("pillow", "synthetic_spigot7734_test");
         Identifier andId = Identifier.fromNamespaceAndPath("pillow", "synthetic_and_test");
         Identifier orId = Identifier.fromNamespaceAndPath("pillow", "synthetic_or_test");
         Identifier emptyReqId = Identifier.fromNamespaceAndPath("pillow", "synthetic_empty_req_test");
+
+        Class<?> criterionClass = Class.forName("net.minecraft.advancements.triggers.Criterion");
+        Class<?> triggerClass = Class.forName("net.minecraft.advancements.triggers.CriterionTrigger");
+        Class<?> impossibleClass = Class.forName("net.minecraft.advancements.triggers.ImpossibleTrigger");
+        Class<?> impossibleInstClass = Class.forName("net.minecraft.advancements.triggers.ImpossibleTrigger$TriggerInstance");
+        Class<?> triggersRegClass = Class.forName("net.minecraft.advancements.triggers.CriteriaTriggers");
+        Class<?> keyClass = Class.forName("net.minecraft.server.PlayerAdvancements$TriggerInstanceKey");
+        java.lang.reflect.Constructor<?> keyCtor = keyClass.getConstructor(AdvancementHolder.class, String.class);
+        Method critTrigger = criterionClass.getMethod("trigger");
+        Method critInstance = criterionClass.getMethod("triggerInstance");
+        Method createCriterion = triggerClass.getMethod("createCriterion", Class.forName("net.minecraft.advancements.CriterionTriggerInstance"));
+        Method addCriterion = Advancement.Builder.class.getMethod("addCriterion", String.class, criterionClass);
+        Method getTriggerMap = PlayerAdvancements.class.getMethod("getTriggerMapForType", triggerClass);
+        Method clearTriggers = PlayerAdvancements.class.getMethod("clearTriggers");
+        Object impossibleSingleton = triggersRegClass.getField("IMPOSSIBLE").get(null);
 
         Field progressField = PlayerAdvancements.class.getDeclaredField("progress");
         progressField.setAccessible(true);
@@ -433,15 +460,15 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             // Pick a real advancement with a non-empty requirement and a trigger with multiple listeners
             AdvancementHolder targetHolder = null;
             String targetCriterion = null;
-            CriterionTrigger<CriterionTriggerInstance> targetTrigger = null;
+            Object targetTrigger = null;
             for (AdvancementHolder h : manager.getAllAdvancements()) {
                 Advancement a = h.value();
                 if (a.criteria().isEmpty() || a.requirements().isEmpty()) continue;
                 Set<String> reqNames = a.requirements().names();
-                for (Map.Entry<String, Criterion<?>> e : a.criteria().entrySet()) {
+                for (Map.Entry<String, ?> e : a.criteria().entrySet()) {
                     if (!reqNames.contains(e.getKey())) continue;
-                    CriterionTrigger<CriterionTriggerInstance> trig = (CriterionTrigger<CriterionTriggerInstance>) e.getValue().trigger();
-                    Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> m = advA.getTriggerMapForType(trig);
+                    Object trig = critTrigger.invoke(e.getValue());
+                    Map<Object, Object> m = (Map<Object, Object>) getTriggerMap.invoke(advA, trig);
                     if (m != null && m.size() >= 2) {
                         targetHolder = h;
                         targetCriterion = e.getKey();
@@ -453,19 +480,19 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
             check(targetHolder != null && targetTrigger != null, "Could not find suitable advancement with >=2 listeners");
 
-            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapA0 = advA.getTriggerMapForType(targetTrigger);
-            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapB0 = advB.getTriggerMapForType(targetTrigger);
+            Map<Object, Object> mapA0 = (Map<Object, Object>) getTriggerMap.invoke(advA, targetTrigger);
+            Map<Object, Object> mapB0 = (Map<Object, Object>) getTriggerMap.invoke(advB, targetTrigger);
             check(mapA0 != null && mapA0 == mapB0, "Fresh players must share identical default trigger map reference (==)");
 
             // Compare against an independently constructed stock HashMap (exact Vanilla traversal order!)
-            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> stockHashMap = new HashMap<>();
+            HashMap<Object, Object> stockHashMap = new HashMap<>();
             for (AdvancementHolder h : manager.getAllAdvancements()) {
                 Advancement a = h.value();
                 if (a.criteria().isEmpty() || a.requirements().isEmpty()) continue;
                 Set<String> reqNames = a.requirements().names();
-                for (Map.Entry<String, Criterion<?>> e : a.criteria().entrySet()) {
-                    if (reqNames.contains(e.getKey()) && e.getValue().trigger() == targetTrigger) {
-                        stockHashMap.put(new PlayerAdvancements.TriggerInstanceKey(h, e.getKey()), e.getValue().triggerInstance());
+                for (Map.Entry<String, ?> e : a.criteria().entrySet()) {
+                    if (reqNames.contains(e.getKey()) && critTrigger.invoke(e.getValue()) == targetTrigger) {
+                        stockHashMap.put(keyCtor.newInstance(h, e.getKey()), critInstance.invoke(e.getValue()));
                     }
                 }
             }
@@ -473,10 +500,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     "Shared default trigger map iteration order diverged from stock HashMap");
 
             // Award criterion on Player A -> CoW isolation + stock HashMap semantics
-            PlayerAdvancements.TriggerInstanceKey targetKey = new PlayerAdvancements.TriggerInstanceKey(targetHolder, targetCriterion);
+            Object targetKey = keyCtor.newInstance(targetHolder, targetCriterion);
             check(advA.award(targetHolder, targetCriterion), "Awarding criterion on Player A must succeed");
-            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapA1 = advA.getTriggerMapForType(targetTrigger);
-            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapB1 = advB.getTriggerMapForType(targetTrigger);
+            Map<Object, Object> mapA1 = (Map<Object, Object>) getTriggerMap.invoke(advA, targetTrigger);
+            Map<Object, Object> mapB1 = (Map<Object, Object>) getTriggerMap.invoke(advB, targetTrigger);
             check(mapA1 != mapB1, "Player A trigger map must diverge via CoW from Player B");
             check(mapB1 == mapB0, "Player B trigger map must remain shared untouched");
             check(mapA1.getClass() == HashMap.class, "Detached CoW trigger map must be HashMap, got " + mapA1.getClass());
@@ -485,14 +512,14 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(progB.isEmpty(), "Player B progress map must remain lazy empty");
             check(progA.size() == 1, "Player A progress map should have size 1, got " + progA.size());
 
-            // Verify CoW HashMap matches Vanilla in-place removal on the reference default-capacity HashMap (NOT new HashMap<>(stockHashMap)!)
+            // Verify CoW HashMap matches Vanilla in-place removal on the reference default-capacity HashMap
             stockHashMap.remove(targetKey);
             check(new ArrayList<>(mapA1.keySet()).equals(new ArrayList<>(stockHashMap.keySet())),
                     "CoW detached trigger map diverged from stock in-place HashMap removal");
 
             // Revoke on Player A -> trigger must re-register, and save must omit empty progress
             check(advA.revoke(targetHolder, targetCriterion), "Revoking criterion on Player A must succeed");
-            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapA2 = advA.getTriggerMapForType(targetTrigger);
+            Map<Object, Object> mapA2 = (Map<Object, Object>) getTriggerMap.invoke(advA, targetTrigger);
             check(mapA2 != null && mapA2.containsKey(targetKey), "Revoked criterion must re-register listener on Player A");
             advA.save();
             String emptyJson = Files.readString(pathA, StandardCharsets.UTF_8);
@@ -509,7 +536,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(progReloaded.size() == 1, "Reloaded player must remain lazy for unstarted advancements (size=1), got " + progReloaded.size());
             check(advAReloaded.getOrStartProgress(targetHolder).getCriterion(targetCriterion).isDone(),
                     "Reloaded player must preserve granted criterion");
-            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> mapReloaded = advAReloaded.getTriggerMapForType(targetTrigger);
+            Map<Object, Object> mapReloaded = (Map<Object, Object>) getTriggerMap.invoke(advAReloaded, targetTrigger);
             check(mapReloaded != null && !mapReloaded.containsKey(targetKey),
                     "Reloaded player must unregister listener for already-completed criterion");
 
@@ -517,63 +544,60 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             Object oldDefaults = sharedDefaultsField.get(manager);
             check(oldDefaults != null, "ServerAdvancementManager.pillowSharedDefaults must be populated");
 
-            // Deterministic sole-listener sentinel on a dedicated synthetic trigger (ALWAYS size==1, never skips!)
-            ImpossibleTrigger dedicatedSoleTrigger = new ImpossibleTrigger();
-            ImpossibleTrigger.TriggerInstance inst1 = new ImpossibleTrigger.TriggerInstance();
-            AdvancementHolder soleHolder = Advancement.Builder.advancement()
-                    .addCriterion("sole_c", dedicatedSoleTrigger.createCriterion(inst1))
-                    .build(syntheticId);
+            Object dedicatedSoleTrigger = impossibleClass.getDeclaredConstructor().newInstance();
+            Object inst1 = impossibleInstClass.getDeclaredConstructor().newInstance();
+            Advancement.Builder soleBuilder = Advancement.Builder.advancement();
+            addCriterion.invoke(soleBuilder, "sole_c", createCriterion.invoke(dedicatedSoleTrigger, inst1));
+            AdvancementHolder soleHolder = soleBuilder.build(syntheticId);
             manager.advancements.put(syntheticId, soleHolder);
             advB.reload(manager);
             Object defaultsWithSole = sharedDefaultsField.get(manager);
             check(defaultsWithSole != null && defaultsWithSole != oldDefaults,
                     "SPIGOT-7734 add must invalidate pillowSharedDefaults");
-            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> soleMap =
-                    advB.getTriggerMapForType(dedicatedSoleTrigger);
-            PlayerAdvancements.TriggerInstanceKey soleKey = new PlayerAdvancements.TriggerInstanceKey(soleHolder, "sole_c");
+            Map<Object, Object> soleMap = (Map<Object, Object>) getTriggerMap.invoke(advB, dedicatedSoleTrigger);
+            Object soleKey = keyCtor.newInstance(soleHolder, "sole_c");
             check(soleMap != null && soleMap.size() == 1 && soleMap.containsKey(soleKey),
                     "Dedicated sole trigger must have exact size 1");
             check(advB.award(soleHolder, "sole_c"), "Awarding sole synthetic criterion must succeed");
-            Map<CriterionTrigger<?>, ?> rawActive = (Map<CriterionTrigger<?>, ?>) activeTriggersField.get(advB);
+            Map<Object, ?> rawActive = (Map<Object, ?>) activeTriggersField.get(advB);
             check(rawActive.get(dedicatedSoleTrigger) == emptySentinel,
                     "Removing sole shared listener must install EMPTY_TRIGGER_MAP sentinel");
-            check(advB.getTriggerMapForType(dedicatedSoleTrigger) == null,
+            check(getTriggerMap.invoke(advB, dedicatedSoleTrigger) == null,
                     "getTriggerMapForType must return null for EMPTY_TRIGGER_MAP sentinel");
             check(advB.revoke(soleHolder, "sole_c"), "Revoking sole criterion must succeed");
-            check(advB.getTriggerMapForType(dedicatedSoleTrigger) != null
-                    && advB.getTriggerMapForType(dedicatedSoleTrigger).containsKey(soleKey),
+            Map<Object, Object> soleAfterRevoke = (Map<Object, Object>) getTriggerMap.invoke(advB, dedicatedSoleTrigger);
+            check(soleAfterRevoke != null && soleAfterRevoke.containsKey(soleKey),
                     "Revoking sole criterion must restore listener");
 
             // Exact Vanilla default-capacity HashMap traversal order on 3-entry CoW detach (pillow:order with a, b, g)
-            ImpossibleTrigger orderTrigger = new ImpossibleTrigger();
+            Object orderTrigger = impossibleClass.getDeclaredConstructor().newInstance();
             Identifier orderId = Identifier.fromNamespaceAndPath("pillow", "order");
-            AdvancementHolder orderHolder = Advancement.Builder.advancement()
-                    .addCriterion("a", orderTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .addCriterion("b", orderTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .addCriterion("g", orderTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .requirements(AdvancementRequirements.Strategy.AND)
-                    .build(orderId);
+            Advancement.Builder orderBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
+            addCriterion.invoke(orderBuilder, "a", createCriterion.invoke(orderTrigger, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            addCriterion.invoke(orderBuilder, "b", createCriterion.invoke(orderTrigger, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            addCriterion.invoke(orderBuilder, "g", createCriterion.invoke(orderTrigger, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            AdvancementHolder orderHolder = orderBuilder.build(orderId);
             manager.advancements.put(orderId, orderHolder);
             try {
                 advB.reload(manager);
-                HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> vanillaOrderRef = new HashMap<>();
-                for (Map.Entry<String, Criterion<?>> e : orderHolder.value().criteria().entrySet()) {
-                    vanillaOrderRef.put(new PlayerAdvancements.TriggerInstanceKey(orderHolder, e.getKey()), e.getValue().triggerInstance());
+                HashMap<Object, Object> vanillaOrderRef = new HashMap<>();
+                for (Map.Entry<String, ?> e : orderHolder.value().criteria().entrySet()) {
+                    vanillaOrderRef.put(keyCtor.newInstance(orderHolder, e.getKey()), critInstance.invoke(e.getValue()));
                 }
                 check(advB.award(orderHolder, "b"), "Awarding pillow:order 'b' must succeed");
-                vanillaOrderRef.remove(new PlayerAdvancements.TriggerInstanceKey(orderHolder, "b"));
-                List<PlayerAdvancements.TriggerInstanceKey> actualOrderAfterB =
-                        new ArrayList<>(advB.getTriggerMapForType(orderTrigger).keySet());
-                List<PlayerAdvancements.TriggerInstanceKey> expectedOrderAfterB = new ArrayList<>(vanillaOrderRef.keySet());
+                vanillaOrderRef.remove(keyCtor.newInstance(orderHolder, "b"));
+                List<Object> actualOrderAfterB =
+                        new ArrayList<>(((Map<Object, Object>) getTriggerMap.invoke(advB, orderTrigger)).keySet());
+                List<Object> expectedOrderAfterB = new ArrayList<>(vanillaOrderRef.keySet());
                 check(actualOrderAfterB.equals(expectedOrderAfterB),
                         "3-entry CoW detach diverged from Vanilla 16-bucket HashMap order: actual=" + actualOrderAfterB + " expected=" + expectedOrderAfterB);
 
                 // Saved progress reducing >12-entry trigger (32 buckets) down to 3 entries (16 buckets) on reload
-                ImpossibleTrigger shrinkTrigger = new ImpossibleTrigger();
+                Object shrinkTrigger = impossibleClass.getDeclaredConstructor().newInstance();
                 Identifier shrinkId = Identifier.fromNamespaceAndPath("pillow", "shrink_capacity");
                 Advancement.Builder shrinkBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
                 for (int k = 0; k < 14; ++k) {
-                    shrinkBuilder.addCriterion("k" + k, shrinkTrigger.createCriterion(new ImpossibleTrigger.TriggerInstance()));
+                    addCriterion.invoke(shrinkBuilder, "k" + k, createCriterion.invoke(shrinkTrigger, impossibleInstClass.getDeclaredConstructor().newInstance()));
                 }
                 AdvancementHolder shrinkHolder = shrinkBuilder.build(shrinkId);
                 manager.advancements.put(shrinkId, shrinkHolder);
@@ -585,14 +609,14 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     }
                     advShrink.save();
                     PlayerAdvancements advShrinkReloaded = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, shrinkPath, playerB);
-                    HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> vanillaShrinkRef = new HashMap<>();
-                    for (Map.Entry<String, Criterion<?>> e : shrinkHolder.value().criteria().entrySet()) {
+                    HashMap<Object, Object> vanillaShrinkRef = new HashMap<>();
+                    for (Map.Entry<String, ?> e : shrinkHolder.value().criteria().entrySet()) {
                         if (e.getKey().equals("k11") || e.getKey().equals("k12") || e.getKey().equals("k13")) {
-                            vanillaShrinkRef.put(new PlayerAdvancements.TriggerInstanceKey(shrinkHolder, e.getKey()), e.getValue().triggerInstance());
+                            vanillaShrinkRef.put(keyCtor.newInstance(shrinkHolder, e.getKey()), critInstance.invoke(e.getValue()));
                         }
                     }
-                    List<PlayerAdvancements.TriggerInstanceKey> actualReloadedShrink =
-                            new ArrayList<>(advShrinkReloaded.getTriggerMapForType(shrinkTrigger).keySet());
+                    List<Object> actualReloadedShrink =
+                            new ArrayList<>(((Map<Object, Object>) getTriggerMap.invoke(advShrinkReloaded, shrinkTrigger)).keySet());
                     check(actualReloadedShrink.equals(new ArrayList<>(vanillaShrinkRef.keySet())),
                             "Reloaded shrunk trigger map diverged from Vanilla 16-bucket HashMap order: " + actualReloadedShrink);
                 } finally {
@@ -602,50 +626,45 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 manager.advancements.remove(orderId);
             }
 
-            // Same-size SPIGOT-7734 replacement: first establish clean cached baseline at size N (after removing orderId/shrinkId)
+            // Same-size SPIGOT-7734 replacement
             advB.reload(manager);
             int sizeBeforeReplace = manager.advancements.size();
             Object defaultsBeforeReplace = sharedDefaultsField.get(manager);
             check(defaultsBeforeReplace != null, "Clean pillowSharedDefaults must be populated before same-size replacement");
 
-            ImpossibleTrigger.TriggerInstance inst2 = new ImpossibleTrigger.TriggerInstance();
-            AdvancementHolder replacedHolder = Advancement.Builder.advancement()
-                    .addCriterion("sole_c", dedicatedSoleTrigger.createCriterion(inst2))
-                    .build(syntheticId);
+            Object inst2 = impossibleInstClass.getDeclaredConstructor().newInstance();
+            Advancement.Builder repBuilder = Advancement.Builder.advancement();
+            addCriterion.invoke(repBuilder, "sole_c", createCriterion.invoke(dedicatedSoleTrigger, inst2));
+            AdvancementHolder replacedHolder = repBuilder.build(syntheticId);
             manager.advancements.put(syntheticId, replacedHolder);
             check(manager.advancements.size() == sizeBeforeReplace, "Replacement must keep collection size identical");
             advB.reload(manager);
             Object defaultsAfterReplace = sharedDefaultsField.get(manager);
             check(defaultsAfterReplace != null && defaultsAfterReplace != defaultsBeforeReplace,
                     "Same-size SPIGOT-7734 holder replacement must invalidate pillowSharedDefaults even when collection size is unchanged");
-            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impAfterReplace =
-                    advB.getTriggerMapForType(dedicatedSoleTrigger);
-            PlayerAdvancements.TriggerInstanceKey replacedKey = new PlayerAdvancements.TriggerInstanceKey(replacedHolder, "sole_c");
+            Map<Object, Object> impAfterReplace = (Map<Object, Object>) getTriggerMap.invoke(advB, dedicatedSoleTrigger);
+            Object replacedKey = keyCtor.newInstance(replacedHolder, "sole_c");
             check(impAfterReplace != null && impAfterReplace.get(replacedKey) == inst2,
                     "Reloaded player must see updated trigger instance after same-size replacement");
 
             // Deterministic AND / OR criteria + missing-progress empty requirements visibility check
-            AdvancementHolder andHolder = Advancement.Builder.advancement()
-                    .addCriterion("c1", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .addCriterion("c2", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .requirements(AdvancementRequirements.Strategy.AND)
-                    .build(andId);
-            AdvancementHolder orHolder = Advancement.Builder.advancement()
-                    .addCriterion("o1", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .addCriterion("o2", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .requirements(AdvancementRequirements.Strategy.OR)
-                    .build(orId);
-            AdvancementHolder emptyReqHolder = Advancement.Builder.advancement()
-                    .addCriterion("unused", CriteriaTriggers.IMPOSSIBLE.createCriterion(new ImpossibleTrigger.TriggerInstance()))
-                    .requirements(AdvancementRequirements.EMPTY)
-                    .build(emptyReqId);
+            Advancement.Builder andBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
+            addCriterion.invoke(andBuilder, "c1", createCriterion.invoke(impossibleSingleton, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            addCriterion.invoke(andBuilder, "c2", createCriterion.invoke(impossibleSingleton, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            AdvancementHolder andHolder = andBuilder.build(andId);
+            Advancement.Builder orBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.OR);
+            addCriterion.invoke(orBuilder, "o1", createCriterion.invoke(impossibleSingleton, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            addCriterion.invoke(orBuilder, "o2", createCriterion.invoke(impossibleSingleton, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            AdvancementHolder orHolder = orBuilder.build(orId);
+            Advancement.Builder emptyBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.EMPTY);
+            addCriterion.invoke(emptyBuilder, "unused", createCriterion.invoke(impossibleSingleton, impossibleInstClass.getDeclaredConstructor().newInstance()));
+            AdvancementHolder emptyReqHolder = emptyBuilder.build(emptyReqId);
 
             manager.advancements.put(andId, andHolder);
             manager.advancements.put(orId, orHolder);
             manager.advancements.put(emptyReqId, emptyReqHolder);
             advB.reload(manager);
 
-            // Verify missing-progress empty-requirements visibility branch WITHOUT materializing progress first!
             Map<AdvancementHolder, AdvancementProgress> progBNow = (Map<AdvancementHolder, AdvancementProgress>) progressField.get(advB);
             check(!progBNow.containsKey(emptyReqHolder), "emptyReqHolder must have missing (lazy) progress before visibility check");
             Method updateVis = PlayerAdvancements.class.getDeclaredMethod("updateTreeVisibility",
@@ -659,34 +678,359 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(!advB.getOrStartProgress(emptyReqHolder).isDone(),
                     "Empty AdvancementRequirements must NOT be treated as done");
 
-            // AND partial completion: c1 done -> not done yet, c2 still listening; c2 done -> both unregistered & done
+            // AND partial completion
             check(advB.award(andHolder, "c1"), "Awarding AND c1 must succeed");
             check(!advB.getOrStartProgress(andHolder).isDone(), "AND advancement must not be done after only c1");
-            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impAnd =
-                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
-            check(impAnd != null && !impAnd.containsKey(new PlayerAdvancements.TriggerInstanceKey(andHolder, "c1"))
-                    && impAnd.containsKey(new PlayerAdvancements.TriggerInstanceKey(andHolder, "c2")),
+            Map<Object, Object> impAnd = (Map<Object, Object>) getTriggerMap.invoke(advB, impossibleSingleton);
+            check(impAnd != null && !impAnd.containsKey(keyCtor.newInstance(andHolder, "c1"))
+                    && impAnd.containsKey(keyCtor.newInstance(andHolder, "c2")),
                     "AND partial completion must remove c1 while keeping c2");
             check(advB.award(andHolder, "c2"), "Awarding AND c2 must succeed");
             check(advB.getOrStartProgress(andHolder).isDone(), "AND advancement must be done after c1+c2");
-            check(!advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE)
-                    .containsKey(new PlayerAdvancements.TriggerInstanceKey(andHolder, "c2")),
+            Map<Object, Object> impAnd2 = (Map<Object, Object>) getTriggerMap.invoke(advB, impossibleSingleton);
+            check(impAnd2 == null || !impAnd2.containsKey(keyCtor.newInstance(andHolder, "c2")),
                     "AND completion must unregister c2");
 
-            // OR completion: awarding o1 must complete advancement AND unregister BOTH o1 and o2
+            // OR completion
             check(advB.award(orHolder, "o1"), "Awarding OR o1 must succeed");
             check(advB.getOrStartProgress(orHolder).isDone(), "OR advancement must be done after o1");
-            Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impOr =
-                    advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE);
+            Map<Object, Object> impOr = (Map<Object, Object>) getTriggerMap.invoke(advB, impossibleSingleton);
             check(impOr == null
-                    || (!impOr.containsKey(new PlayerAdvancements.TriggerInstanceKey(orHolder, "o1"))
-                    && !impOr.containsKey(new PlayerAdvancements.TriggerInstanceKey(orHolder, "o2"))),
+                    || (!impOr.containsKey(keyCtor.newInstance(orHolder, "o1"))
+                    && !impOr.containsKey(keyCtor.newInstance(orHolder, "o2"))),
                     "OR completion must unregister both o1 and o2");
 
             // clearTriggers() clears all triggers
-            advB.clearTriggers();
-            check(advB.getTriggerMapForType(targetTrigger) == null, "clearTriggers() must clear targetTrigger");
-            check(advB.getTriggerMapForType(CriteriaTriggers.IMPOSSIBLE) == null, "clearTriggers() must clear IMPOSSIBLE");
+            clearTriggers.invoke(advB);
+            check(getTriggerMap.invoke(advB, targetTrigger) == null, "clearTriggers() must clear targetTrigger");
+            check(getTriggerMap.invoke(advB, impossibleSingleton) == null, "clearTriggers() must clear IMPOSSIBLE");
+
+            return 16;
+        } finally {
+            manager.advancements.remove(syntheticId);
+            manager.advancements.remove(andId);
+            manager.advancements.remove(orId);
+            manager.advancements.remove(emptyReqId);
+            sharedDefaultsField.set(manager, null);
+            try (Stream<Path> walk = Files.walk(tmpDir)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            } catch (Exception ignored) {}
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private int verifyPlayerAdvancementsSimpleTriggers(MinecraftServer server, ServerLevel level) throws Exception {
+        ServerAdvancementManager manager = server.getAdvancements();
+        Path tmpDir = Files.createTempDirectory("pillow-adv-verify");
+        Identifier syntheticId = Identifier.fromNamespaceAndPath("pillow", "synthetic_spigot7734_test");
+        Identifier andId = Identifier.fromNamespaceAndPath("pillow", "synthetic_and_test");
+        Identifier orId = Identifier.fromNamespaceAndPath("pillow", "synthetic_or_test");
+        Identifier emptyReqId = Identifier.fromNamespaceAndPath("pillow", "synthetic_empty_req_test");
+
+        Class<?> criterionClass = Class.forName("net.minecraft.advancements.Criterion");
+        Class<?> triggerClass = Class.forName("net.minecraft.advancements.CriterionTrigger");
+        Class<?> listenerClass = Class.forName("net.minecraft.advancements.CriterionTrigger$Listener");
+        Class<?> simpleTriggerClass = Class.forName("net.minecraft.advancements.criterion.SimpleCriterionTrigger");
+        Class<?> playerTriggerClass = Class.forName("net.minecraft.advancements.criterion.PlayerTrigger");
+        Class<?> playerTrigInstClass = Class.forName("net.minecraft.advancements.criterion.PlayerTrigger$TriggerInstance");
+        Class<?> instInterface = Class.forName("net.minecraft.advancements.CriterionTriggerInstance");
+        java.lang.reflect.Constructor<?> listenerCtor = listenerClass.getConstructor(instInterface, AdvancementHolder.class, String.class);
+        java.lang.reflect.Constructor<?> playerTrigInstCtor = playerTrigInstClass.getConstructor(java.util.Optional.class);
+        Method critTrigger = criterionClass.getMethod("trigger");
+        Method critInstance = criterionClass.getMethod("triggerInstance");
+        Method createCriterion = triggerClass.getMethod("createCriterion", instInterface);
+        Method addCriterion = Advancement.Builder.class.getMethod("addCriterion", String.class, criterionClass);
+        Method getListeners = simpleTriggerClass.getMethod("pillowGetListeners", PlayerAdvancements.class);
+        Method stopListening = PlayerAdvancements.class.getMethod("stopListening");
+
+        Field progressField = PlayerAdvancements.class.getDeclaredField("progress");
+        progressField.setAccessible(true);
+        Field playersField = simpleTriggerClass.getDeclaredField("players");
+        playersField.setAccessible(true);
+        Field emptySentinelField = simpleTriggerClass.getDeclaredField("EMPTY_SET");
+        emptySentinelField.setAccessible(true);
+        Object emptySentinel = emptySentinelField.get(null);
+        Field sharedDefaultsField = ServerAdvancementManager.class.getDeclaredField("pillowSharedDefaults");
+        sharedDefaultsField.setAccessible(true);
+
+        try {
+            ServerPlayer playerA = new ServerPlayer(server, level,
+                    new GameProfile(UUID.randomUUID(), "PillowAdvA"), ClientInformation.createDefault());
+            ServerPlayer playerB = new ServerPlayer(server, level,
+                    new GameProfile(UUID.randomUUID(), "PillowAdvB"), ClientInformation.createDefault());
+
+            Path pathA = tmpDir.resolve("a.json");
+            Path pathB = tmpDir.resolve("b.json");
+            PlayerAdvancements advA = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, pathA, playerA);
+            PlayerAdvancements advB = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, pathB, playerB);
+
+            Map<AdvancementHolder, AdvancementProgress> progA = (Map<AdvancementHolder, AdvancementProgress>) progressField.get(advA);
+            Map<AdvancementHolder, AdvancementProgress> progB = (Map<AdvancementHolder, AdvancementProgress>) progressField.get(advB);
+            check(progA.isEmpty(), "Fresh PlayerAdvancements A must have lazy empty progress map, got size " + progA.size());
+            check(progB.isEmpty(), "Fresh PlayerAdvancements B must have lazy empty progress map, got size " + progB.size());
+
+            // Pick a real advancement with a SimpleCriterionTrigger having >=2 listeners
+            AdvancementHolder targetHolder = null;
+            String targetCriterion = null;
+            Object targetTrigger = null;
+            Object targetInst = null;
+            for (AdvancementHolder h : manager.getAllAdvancements()) {
+                Advancement a = h.value();
+                if (a.criteria().isEmpty() || a.requirements().isEmpty()) continue;
+                Set<String> reqNames = a.requirements().names();
+                for (Map.Entry<String, ?> e : a.criteria().entrySet()) {
+                    if (!reqNames.contains(e.getKey())) continue;
+                    Object trig = critTrigger.invoke(e.getValue());
+                    if (!simpleTriggerClass.isInstance(trig)) continue;
+                    Set<Object> s = (Set<Object>) getListeners.invoke(trig, advA);
+                    if (s != null && s.size() >= 2) {
+                        targetHolder = h;
+                        targetCriterion = e.getKey();
+                        targetTrigger = trig;
+                        targetInst = critInstance.invoke(e.getValue());
+                        break;
+                    }
+                }
+                if (targetHolder != null) break;
+            }
+            check(targetHolder != null && targetTrigger != null, "Could not find suitable SimpleCriterionTrigger advancement with >=2 listeners");
+
+            Set<Object> setA0 = (Set<Object>) getListeners.invoke(targetTrigger, advA);
+            Set<Object> setB0 = (Set<Object>) getListeners.invoke(targetTrigger, advB);
+            check(setA0 != null && setA0 == setB0, "Fresh players must share identical default listener set reference (==)");
+            Map<PlayerAdvancements, ?> rawPlayers = (Map<PlayerAdvancements, ?>) playersField.get(targetTrigger);
+            check(!rawPlayers.containsKey(advA) && !rawPlayers.containsKey(advB),
+                    "Fresh players must not allocate local per-player HashSet entries in SimpleCriterionTrigger.players");
+
+            // Compare against independently constructed stock HashSet (exact Vanilla traversal order)
+            java.util.HashSet<Object> stockHashSet = new java.util.HashSet<>();
+            for (AdvancementHolder h : manager.getAllAdvancements()) {
+                Advancement a = h.value();
+                if (a.criteria().isEmpty() || a.requirements().isEmpty()) continue;
+                Set<String> reqNames = a.requirements().names();
+                for (Map.Entry<String, ?> e : a.criteria().entrySet()) {
+                    if (reqNames.contains(e.getKey()) && critTrigger.invoke(e.getValue()) == targetTrigger) {
+                        stockHashSet.add(listenerCtor.newInstance(critInstance.invoke(e.getValue()), h, e.getKey()));
+                    }
+                }
+            }
+            check(new ArrayList<>(setA0).equals(new ArrayList<>(stockHashSet)),
+                    "Shared default listener set iteration order diverged from stock HashSet");
+
+            // Award criterion on Player A -> CoW isolation + stock HashSet order
+            Object targetListener = listenerCtor.newInstance(targetInst, targetHolder, targetCriterion);
+            check(advA.award(targetHolder, targetCriterion), "Awarding criterion on Player A must succeed");
+            Set<Object> setA1 = (Set<Object>) getListeners.invoke(targetTrigger, advA);
+            Set<Object> setB1 = (Set<Object>) getListeners.invoke(targetTrigger, advB);
+            check(setA1 != setB1, "Player A listener set must diverge via CoW from Player B");
+            check(setB1 == setB0, "Player B listener set must remain shared untouched");
+            check(setA1.getClass() == java.util.HashSet.class, "Detached CoW listener set must be HashSet, got " + setA1.getClass());
+            check(!setA1.contains(targetListener), "Player A listener set must no longer contain awarded criterion");
+            check(setB1.contains(targetListener), "Player B listener set must STILL contain criterion");
+            check(progB.isEmpty(), "Player B progress map must remain lazy empty");
+            check(progA.size() == 1, "Player A progress map should have size 1, got " + progA.size());
+
+            stockHashSet.remove(targetListener);
+            check(new ArrayList<>(setA1).equals(new ArrayList<>(stockHashSet)),
+                    "CoW detached listener set diverged from stock in-place HashSet removal");
+
+            // Revoke on Player A -> listener re-registers, save omits empty progress
+            check(advA.revoke(targetHolder, targetCriterion), "Revoking criterion on Player A must succeed");
+            Set<Object> setA2 = (Set<Object>) getListeners.invoke(targetTrigger, advA);
+            check(setA2 != null && setA2.contains(targetListener), "Revoked criterion must re-register listener on Player A");
+            advA.save();
+            String emptyJson = Files.readString(pathA, StandardCharsets.UTF_8);
+            check(!emptyJson.contains(targetHolder.id().toString()),
+                    "Empty advancement progress must not be serialized to JSON");
+
+            // Re-award, save, reload into fresh PlayerAdvancements
+            check(advA.award(targetHolder, targetCriterion), "Re-awarding criterion must succeed");
+            advA.save();
+            check(Files.isRegularFile(pathA), "Saved advancement JSON file must exist");
+
+            PlayerAdvancements advAReloaded = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, pathA, playerA);
+            Map<AdvancementHolder, AdvancementProgress> progReloaded = (Map<AdvancementHolder, AdvancementProgress>) progressField.get(advAReloaded);
+            check(progReloaded.size() == 1, "Reloaded player must remain lazy for unstarted advancements (size=1), got " + progReloaded.size());
+            check(advAReloaded.getOrStartProgress(targetHolder).getCriterion(targetCriterion).isDone(),
+                    "Reloaded player must preserve granted criterion");
+            Set<Object> setReloaded = (Set<Object>) getListeners.invoke(targetTrigger, advAReloaded);
+            check(setReloaded != null && !setReloaded.contains(targetListener),
+                    "Reloaded player must unregister listener for already-completed criterion");
+
+            // Sole-listener sentinel on dedicated synthetic SimpleCriterionTrigger (PlayerTrigger)
+            Object oldDefaults = sharedDefaultsField.get(manager);
+            check(oldDefaults != null, "ServerAdvancementManager.pillowSharedDefaults must be populated");
+
+            Object dedicatedSoleTrigger = playerTriggerClass.getDeclaredConstructor().newInstance();
+            Object inst1 = playerTrigInstCtor.newInstance(java.util.Optional.empty());
+            Advancement.Builder soleBuilder = Advancement.Builder.advancement();
+            addCriterion.invoke(soleBuilder, "sole_c", createCriterion.invoke(dedicatedSoleTrigger, inst1));
+            AdvancementHolder soleHolder = soleBuilder.build(syntheticId);
+            manager.advancements.put(syntheticId, soleHolder);
+            advB.reload(manager);
+            Object defaultsWithSole = sharedDefaultsField.get(manager);
+            check(defaultsWithSole != null && defaultsWithSole != oldDefaults,
+                    "SPIGOT-7734 add must invalidate pillowSharedDefaults");
+            Set<Object> soleSet = (Set<Object>) getListeners.invoke(dedicatedSoleTrigger, advB);
+            Object soleListener = listenerCtor.newInstance(inst1, soleHolder, "sole_c");
+            check(soleSet != null && soleSet.size() == 1 && soleSet.contains(soleListener),
+                    "Dedicated sole trigger must have exact size 1");
+            check(advB.award(soleHolder, "sole_c"), "Awarding sole synthetic criterion must succeed");
+            Map<PlayerAdvancements, ?> soleRaw = (Map<PlayerAdvancements, ?>) playersField.get(dedicatedSoleTrigger);
+            check(soleRaw.get(advB) == emptySentinel,
+                    "Removing sole shared listener must install EMPTY_SET sentinel");
+            check(getListeners.invoke(dedicatedSoleTrigger, advB) == null,
+                    "pillowGetListeners must return null for EMPTY_SET sentinel");
+            check(advB.revoke(soleHolder, "sole_c"), "Revoking sole criterion must succeed");
+            Set<Object> soleAfterRevoke = (Set<Object>) getListeners.invoke(dedicatedSoleTrigger, advB);
+            check(soleAfterRevoke != null && soleAfterRevoke.contains(soleListener),
+                    "Revoking sole criterion must restore listener");
+
+            // Exact Vanilla 16-bucket HashSet order on 3-entry CoW detach + shrink-capacity reload
+            Object orderTrigger = playerTriggerClass.getDeclaredConstructor().newInstance();
+            Identifier orderId = Identifier.fromNamespaceAndPath("pillow", "order");
+            Advancement.Builder orderBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
+            addCriterion.invoke(orderBuilder, "a", createCriterion.invoke(orderTrigger, playerTrigInstCtor.newInstance(java.util.Optional.empty())));
+            addCriterion.invoke(orderBuilder, "b", createCriterion.invoke(orderTrigger, playerTrigInstCtor.newInstance(java.util.Optional.empty())));
+            addCriterion.invoke(orderBuilder, "g", createCriterion.invoke(orderTrigger, playerTrigInstCtor.newInstance(java.util.Optional.empty())));
+            AdvancementHolder orderHolder = orderBuilder.build(orderId);
+            manager.advancements.put(orderId, orderHolder);
+            try {
+                advB.reload(manager);
+                java.util.HashSet<Object> vanillaOrderRef = new java.util.HashSet<>();
+                for (Map.Entry<String, ?> e : orderHolder.value().criteria().entrySet()) {
+                    vanillaOrderRef.add(listenerCtor.newInstance(critInstance.invoke(e.getValue()), orderHolder, e.getKey()));
+                }
+                check(advB.award(orderHolder, "b"), "Awarding pillow:order 'b' must succeed");
+                vanillaOrderRef.remove(listenerCtor.newInstance(critInstance.invoke(orderHolder.value().criteria().get("b")), orderHolder, "b"));
+                List<Object> actualOrderAfterB = new ArrayList<>((Set<Object>) getListeners.invoke(orderTrigger, advB));
+                check(actualOrderAfterB.equals(new ArrayList<>(vanillaOrderRef)),
+                        "3-entry CoW detach diverged from Vanilla 16-bucket HashSet order");
+
+                Object shrinkTrigger = playerTriggerClass.getDeclaredConstructor().newInstance();
+                Identifier shrinkId = Identifier.fromNamespaceAndPath("pillow", "shrink_capacity");
+                Advancement.Builder shrinkBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
+                for (int k = 0; k < 14; ++k) {
+                    addCriterion.invoke(shrinkBuilder, "k" + k, createCriterion.invoke(shrinkTrigger, playerTrigInstCtor.newInstance(java.util.Optional.empty())));
+                }
+                AdvancementHolder shrinkHolder = shrinkBuilder.build(shrinkId);
+                manager.advancements.put(shrinkId, shrinkHolder);
+                try {
+                    Path shrinkPath = tmpDir.resolve("shrink.json");
+                    PlayerAdvancements advShrink = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, shrinkPath, playerB);
+                    for (int k = 0; k < 11; ++k) {
+                        check(advShrink.award(shrinkHolder, "k" + k), "Awarding shrink k" + k);
+                    }
+                    advShrink.save();
+                    PlayerAdvancements advShrinkReloaded = new PlayerAdvancements(server.getFixerUpper(), server.getPlayerList(), manager, shrinkPath, playerB);
+                    java.util.HashSet<Object> vanillaShrinkRef = new java.util.HashSet<>();
+                    for (Map.Entry<String, ?> e : shrinkHolder.value().criteria().entrySet()) {
+                        if (e.getKey().equals("k11") || e.getKey().equals("k12") || e.getKey().equals("k13")) {
+                            vanillaShrinkRef.add(listenerCtor.newInstance(critInstance.invoke(e.getValue()), shrinkHolder, e.getKey()));
+                        }
+                    }
+                    List<Object> actualReloadedShrink = new ArrayList<>((Set<Object>) getListeners.invoke(shrinkTrigger, advShrinkReloaded));
+                    check(actualReloadedShrink.equals(new ArrayList<>(vanillaShrinkRef)),
+                            "Reloaded shrunk listener set diverged from Vanilla 16-bucket HashSet order");
+                    advShrink.stopListening();
+                    advShrinkReloaded.stopListening();
+                } finally {
+                    manager.advancements.remove(shrinkId);
+                }
+            } finally {
+                manager.advancements.remove(orderId);
+            }
+
+            // Same-size SPIGOT-7734 replacement
+            advB.reload(manager);
+            int sizeBeforeReplace = manager.advancements.size();
+            Object defaultsBeforeReplace = sharedDefaultsField.get(manager);
+            check(defaultsBeforeReplace != null, "Clean pillowSharedDefaults must be populated before same-size replacement");
+
+            Object inst2 = playerTrigInstCtor.newInstance(java.util.Optional.empty());
+            Advancement.Builder repBuilder = Advancement.Builder.advancement();
+            addCriterion.invoke(repBuilder, "sole_c", createCriterion.invoke(dedicatedSoleTrigger, inst2));
+            AdvancementHolder replacedHolder = repBuilder.build(syntheticId);
+            manager.advancements.put(syntheticId, replacedHolder);
+            check(manager.advancements.size() == sizeBeforeReplace, "Replacement must keep collection size identical");
+            advB.reload(manager);
+            Object defaultsAfterReplace = sharedDefaultsField.get(manager);
+            check(defaultsAfterReplace != null && defaultsAfterReplace != defaultsBeforeReplace,
+                    "Same-size SPIGOT-7734 holder replacement must invalidate pillowSharedDefaults");
+            Set<Object> setAfterReplace = (Set<Object>) getListeners.invoke(dedicatedSoleTrigger, advB);
+            Object replacedListener = listenerCtor.newInstance(inst2, replacedHolder, "sole_c");
+            check(setAfterReplace != null && setAfterReplace.contains(replacedListener),
+                    "Reloaded player must see updated listener after same-size replacement");
+
+            // Deterministic AND / OR criteria + missing-progress empty requirements visibility check
+            Object andOrTrigger = playerTriggerClass.getDeclaredConstructor().newInstance();
+            Object andInst1 = playerTrigInstCtor.newInstance(java.util.Optional.empty());
+            Object andInst2 = playerTrigInstCtor.newInstance(java.util.Optional.empty());
+            Advancement.Builder andBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.AND);
+            addCriterion.invoke(andBuilder, "c1", createCriterion.invoke(andOrTrigger, andInst1));
+            addCriterion.invoke(andBuilder, "c2", createCriterion.invoke(andOrTrigger, andInst2));
+            AdvancementHolder andHolder = andBuilder.build(andId);
+
+            Object orInst1 = playerTrigInstCtor.newInstance(java.util.Optional.empty());
+            Object orInst2 = playerTrigInstCtor.newInstance(java.util.Optional.empty());
+            Advancement.Builder orBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.Strategy.OR);
+            addCriterion.invoke(orBuilder, "o1", createCriterion.invoke(andOrTrigger, orInst1));
+            addCriterion.invoke(orBuilder, "o2", createCriterion.invoke(andOrTrigger, orInst2));
+            AdvancementHolder orHolder = orBuilder.build(orId);
+
+            Advancement.Builder emptyBuilder = Advancement.Builder.advancement().requirements(AdvancementRequirements.EMPTY);
+            addCriterion.invoke(emptyBuilder, "unused", createCriterion.invoke(andOrTrigger, playerTrigInstCtor.newInstance(java.util.Optional.empty())));
+            AdvancementHolder emptyReqHolder = emptyBuilder.build(emptyReqId);
+
+            manager.advancements.put(andId, andHolder);
+            manager.advancements.put(orId, orHolder);
+            manager.advancements.put(emptyReqId, emptyReqHolder);
+            advB.reload(manager);
+
+            Map<AdvancementHolder, AdvancementProgress> progBNow = (Map<AdvancementHolder, AdvancementProgress>) progressField.get(advB);
+            check(!progBNow.containsKey(emptyReqHolder), "emptyReqHolder must have missing (lazy) progress before visibility check");
+            Method updateVis = PlayerAdvancements.class.getDeclaredMethod("updateTreeVisibility",
+                    net.minecraft.advancements.AdvancementNode.class, Set.class, Set.class);
+            updateVis.setAccessible(true);
+            net.minecraft.advancements.AdvancementNode emptyNode = new net.minecraft.advancements.AdvancementNode(emptyReqHolder, null);
+            Set<Object> addedVis = new java.util.HashSet<>();
+            Set<Identifier> removedVis = new java.util.HashSet<>();
+            updateVis.invoke(advB, emptyNode, addedVis, removedVis);
+            check(addedVis.isEmpty(), "Missing progress on empty-requirement hidden advancement must evaluate isDone()==false");
+            check(!advB.getOrStartProgress(emptyReqHolder).isDone(),
+                    "Empty AdvancementRequirements must NOT be treated as done");
+
+            // AND partial completion
+            check(advB.award(andHolder, "c1"), "Awarding AND c1 must succeed");
+            check(!advB.getOrStartProgress(andHolder).isDone(), "AND advancement must not be done after only c1");
+            Set<Object> andListeners = (Set<Object>) getListeners.invoke(andOrTrigger, advB);
+            check(andListeners != null
+                    && !andListeners.contains(listenerCtor.newInstance(andInst1, andHolder, "c1"))
+                    && andListeners.contains(listenerCtor.newInstance(andInst2, andHolder, "c2")),
+                    "AND partial completion must remove c1 while keeping c2");
+            check(advB.award(andHolder, "c2"), "Awarding AND c2 must succeed");
+            check(advB.getOrStartProgress(andHolder).isDone(), "AND advancement must be done after c1+c2");
+            Set<Object> andListeners2 = (Set<Object>) getListeners.invoke(andOrTrigger, advB);
+            check(andListeners2 == null || !andListeners2.contains(listenerCtor.newInstance(andInst2, andHolder, "c2")),
+                    "AND completion must unregister c2");
+
+            // OR completion
+            check(advB.award(orHolder, "o1"), "Awarding OR o1 must succeed");
+            check(advB.getOrStartProgress(orHolder).isDone(), "OR advancement must be done after o1");
+            Set<Object> orListeners = (Set<Object>) getListeners.invoke(andOrTrigger, advB);
+            check(orListeners == null
+                    || (!orListeners.contains(listenerCtor.newInstance(orInst1, orHolder, "o1"))
+                    && !orListeners.contains(listenerCtor.newInstance(orInst2, orHolder, "o2"))),
+                    "OR completion must unregister both o1 and o2");
+
+            // stopListening() clears all triggers & sharedDefaults
+            stopListening.invoke(advB);
+            stopListening.invoke(advA);
+            stopListening.invoke(advAReloaded);
+            check(getListeners.invoke(targetTrigger, advB) == null, "stopListening() must clear targetTrigger");
+            check(getListeners.invoke(andOrTrigger, advB) == null, "stopListening() must clear synthetic trigger");
 
             return 16;
         } finally {

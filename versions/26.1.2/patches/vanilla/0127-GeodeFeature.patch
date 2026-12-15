@@ -1,0 +1,291 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
+index 5842ec5..ca1e60b 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
+@@ -1,13 +1,11 @@
+ package net.minecraft.world.level.levelgen.feature;
+ 
+ import com.google.common.collect.Lists;
+-import com.mojang.datafixers.util.Pair;
+ import com.mojang.serialization.Codec;
+ import java.util.List;
+ import java.util.function.Predicate;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+-import net.minecraft.core.Vec3i;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.util.Util;
+@@ -41,11 +39,9 @@ public class GeodeFeature extends Feature<GeodeConfiguration> {
+         WorldGenLevel worldgenlevel = context.level();
+         int i = geodeconfiguration.minGenOffset;
+         int j = geodeconfiguration.maxGenOffset;
+-        List<Pair<BlockPos, Integer>> list = Lists.newLinkedList();
+         int k = geodeconfiguration.distributionPoints.sample(randomsource);
+         WorldgenRandom worldgenrandom = new WorldgenRandom(new LegacyRandomSource(worldgenlevel.getSeed()));
+         NormalNoise normalnoise = NormalNoise.create(worldgenrandom, -4, 1.0D);
+-        List<BlockPos> list1 = Lists.newLinkedList();
+         double d0 = (double) k / (double) geodeconfiguration.outerWallDistance.maxInclusive();
+         GeodeLayerSettings geodelayersettings = geodeconfiguration.geodeLayerSettings;
+         GeodeBlockSettings geodeblocksettings = geodeconfiguration.geodeBlockSettings;
+@@ -58,12 +54,26 @@ public class GeodeFeature extends Feature<GeodeConfiguration> {
+         boolean flag = (double) randomsource.nextFloat() < geodecracksettings.generateCrackChance;
+         int l = 0;
+ 
++        // PillowMC start - primitive coordinate arrays + reusable MutableBlockPos eliminate LinkedList/Pair/BlockPos churn
++        final int ox = blockpos.getX();
++        final int oy = blockpos.getY();
++        final int oz = blockpos.getZ();
++        final int[] ptX = new int[k];
++        final int[] ptY = new int[k];
++        final int[] ptZ = new int[k];
++        final int[] ptOff = new int[k];
++        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++        final BlockPos.MutableBlockPos relPos = new BlockPos.MutableBlockPos();
++
+         for (int i1 = 0; i1 < k; ++i1) {
+             int j1 = geodeconfiguration.outerWallDistance.sample(randomsource);
+             int k1 = geodeconfiguration.outerWallDistance.sample(randomsource);
+             int l1 = geodeconfiguration.outerWallDistance.sample(randomsource);
+-            BlockPos blockpos1 = blockpos.offset(j1, k1, l1);
+-            BlockState blockstate = worldgenlevel.getBlockState(blockpos1);
++            int px = ox + j1;
++            int py = oy + k1;
++            int pz = oz + l1;
++            pos.set(px, py, pz);
++            BlockState blockstate = worldgenlevel.getBlockState(pos);
+ 
+             if (blockstate.isAir() || blockstate.is(geodeblocksettings.invalidBlocks)) {
+                 ++l;
+@@ -72,81 +82,79 @@ public class GeodeFeature extends Feature<GeodeConfiguration> {
+                 }
+             }
+ 
+-            list.add(Pair.of(blockpos1, geodeconfiguration.pointOffset.sample(randomsource)));
++            ptX[i1] = px;
++            ptY[i1] = py;
++            ptZ[i1] = pz;
++            ptOff[i1] = geodeconfiguration.pointOffset.sample(randomsource);
+         }
+ 
++        final int[] crackX;
++        final int[] crackY;
++        final int[] crackZ;
+         if (flag) {
++            crackX = new int[3];
++            crackY = new int[3];
++            crackZ = new int[3];
+             int i2 = randomsource.nextInt(4);
+             int j2 = k * 2 + 1;
+-
+-            if (i2 == 0) {
+-                list1.add(blockpos.offset(j2, 7, 0));
+-                list1.add(blockpos.offset(j2, 5, 0));
+-                list1.add(blockpos.offset(j2, 1, 0));
+-            } else if (i2 == 1) {
+-                list1.add(blockpos.offset(0, 7, j2));
+-                list1.add(blockpos.offset(0, 5, j2));
+-                list1.add(blockpos.offset(0, 1, j2));
+-            } else if (i2 == 2) {
+-                list1.add(blockpos.offset(j2, 7, j2));
+-                list1.add(blockpos.offset(j2, 5, j2));
+-                list1.add(blockpos.offset(j2, 1, j2));
+-            } else {
+-                list1.add(blockpos.offset(0, 7, 0));
+-                list1.add(blockpos.offset(0, 5, 0));
+-                list1.add(blockpos.offset(0, 1, 0));
+-            }
++            int cxOff = (i2 == 0 || i2 == 2) ? j2 : 0;
++            int czOff = (i2 == 1 || i2 == 2) ? j2 : 0;
++            crackX[0] = crackX[1] = crackX[2] = ox + cxOff;
++            crackZ[0] = crackZ[1] = crackZ[2] = oz + czOff;
++            crackY[0] = oy + 7;
++            crackY[1] = oy + 5;
++            crackY[2] = oy + 1;
++        } else {
++            crackX = null;
++            crackY = null;
++            crackZ = null;
+         }
+ 
+         List<BlockPos> list2 = Lists.newArrayList();
+         Predicate<BlockState> predicate = isReplaceable(geodeconfiguration.geodeBlockSettings.cannotReplace);
+ 
+-        for (BlockPos blockpos2 : BlockPos.betweenClosed(blockpos.offset(i, i, i), blockpos.offset(j, j, j))) {
+-            double d6 = normalnoise.getValue((double) blockpos2.getX(), (double) blockpos2.getY(), (double) blockpos2.getZ()) * geodeconfiguration.noiseMultiplier;
+-            double d7 = 0.0D;
+-            double d8 = 0.0D;
+-
+-            for (Pair<BlockPos, Integer> pair : list) {
+-                d7 += Mth.invSqrt(blockpos2.distSqr((Vec3i) pair.getFirst()) + (double) (Integer) pair.getSecond()) + d6;
+-            }
+-
+-            for (BlockPos blockpos3 : list1) {
+-                d8 += Mth.invSqrt(blockpos2.distSqr(blockpos3) + (double) geodecracksettings.crackPointOffset) + d6;
+-            }
+-
+-            if (d7 >= d4) {
+-                if (flag && d8 >= d5 && d7 < d1) {
+-                    this.safeSetBlock(worldgenlevel, blockpos2, Blocks.AIR.defaultBlockState(), predicate);
+-
+-                    for (Direction direction : GeodeFeature.DIRECTIONS) {
+-                        BlockPos blockpos4 = blockpos2.relative(direction);
+-                        FluidState fluidstate = worldgenlevel.getFluidState(blockpos4);
+-
+-                        if (!fluidstate.isEmpty()) {
+-                            worldgenlevel.scheduleTick(blockpos4, fluidstate.getType(), 0);
++        final int xA = ox + i;
++        final int xB = ox + j;
++        final int yA = oy + i;
++        final int yB = oy + j;
++        final int zA = oz + i;
++        final int zB = oz + j;
++        final int minX = Math.min(xA, xB);
++        final int maxX = Math.max(xA, xB);
++        final int minY = Math.min(yA, yB);
++        final int maxY = Math.max(yA, yB);
++        final int minZ = Math.min(zA, zB);
++        final int maxZ = Math.max(zA, zB);
++        final long spanX = (long) maxX - (long) minX + 1L;
++        final long spanY = (long) maxY - (long) minY + 1L;
++        final long spanZ = (long) maxZ - (long) minZ + 1L;
++        final double crackOff = (double) geodecracksettings.crackPointOffset;
++
++        if (spanX > 0L && spanY > 0L && spanZ > 0L
++                && spanX <= 1024L && spanY <= 1024L && spanZ <= 1024L
++                && (spanX * spanY * spanZ) <= Integer.MAX_VALUE) {
++            for (int z = minZ; ; ++z) {
++                for (int y = minY; ; ++y) {
++                    for (int x = minX; ; ++x) {
++                        this.pillowVisitGeodeVoxel(worldgenlevel, randomsource, normalnoise, geodeconfiguration, geodeblocksettings, x, y, z, k, ptX, ptY, ptZ, ptOff, flag, crackX, crackY, crackZ, crackOff, d1, d2, d3, d4, d5, pos, relPos, list2, predicate);
++                        if (x == maxX) {
++                            break;
+                         }
+                     }
+-                } else if (d7 >= d1) {
+-                    this.safeSetBlock(worldgenlevel, blockpos2, geodeblocksettings.fillingProvider.getState(worldgenlevel, randomsource, blockpos2), predicate);
+-                } else if (d7 >= d2) {
+-                    boolean flag1 = (double) randomsource.nextFloat() < geodeconfiguration.useAlternateLayer0Chance;
+-
+-                    if (flag1) {
+-                        this.safeSetBlock(worldgenlevel, blockpos2, geodeblocksettings.alternateInnerLayerProvider.getState(worldgenlevel, randomsource, blockpos2), predicate);
+-                    } else {
+-                        this.safeSetBlock(worldgenlevel, blockpos2, geodeblocksettings.innerLayerProvider.getState(worldgenlevel, randomsource, blockpos2), predicate);
+-                    }
+-
+-                    if ((!geodeconfiguration.placementsRequireLayer0Alternate || flag1) && (double) randomsource.nextFloat() < geodeconfiguration.usePotentialPlacementsChance) {
+-                        list2.add(blockpos2.immutable());
++                    if (y == maxY) {
++                        break;
+                     }
+-                } else if (d7 >= d3) {
+-                    this.safeSetBlock(worldgenlevel, blockpos2, geodeblocksettings.middleLayerProvider.getState(worldgenlevel, randomsource, blockpos2), predicate);
+-                } else if (d7 >= d4) {
+-                    this.safeSetBlock(worldgenlevel, blockpos2, geodeblocksettings.outerLayerProvider.getState(worldgenlevel, randomsource, blockpos2), predicate);
+                 }
++                if (z == maxZ) {
++                    break;
++                }
++            }
++        } else {
++            for (BlockPos blockpos3 : BlockPos.betweenClosed(blockpos.offset(i, i, i), blockpos.offset(j, j, j))) {
++                this.pillowVisitGeodeVoxel(worldgenlevel, randomsource, normalnoise, geodeconfiguration, geodeblocksettings, blockpos3.getX(), blockpos3.getY(), blockpos3.getZ(), k, ptX, ptY, ptZ, ptOff, flag, crackX, crackY, crackZ, crackOff, d1, d2, d3, d4, d5, pos, relPos, list2, predicate);
+             }
+         }
++        // PillowMC end
+ 
+         List<BlockState> list3 = geodeblocksettings.innerPlacements;
+ 
+@@ -158,15 +166,15 @@ public class GeodeFeature extends Feature<GeodeConfiguration> {
+                     blockstate1 = (BlockState) blockstate1.setValue(BlockStateProperties.FACING, direction1);
+                 }
+ 
+-                BlockPos blockpos6 = blockpos5.relative(direction1);
+-                BlockState blockstate2 = worldgenlevel.getBlockState(blockpos6);
++                relPos.setWithOffset(blockpos5, direction1);
++                BlockState blockstate2 = worldgenlevel.getBlockState(relPos);
+ 
+                 if (blockstate1.hasProperty(BlockStateProperties.WATERLOGGED)) {
+                     blockstate1 = (BlockState) blockstate1.setValue(BlockStateProperties.WATERLOGGED, blockstate2.getFluidState().isSource());
+                 }
+ 
+                 if (BuddingAmethystBlock.canClusterGrowAtState(blockstate2)) {
+-                    this.safeSetBlock(worldgenlevel, blockpos6, blockstate1, predicate);
++                    this.safeSetBlock(worldgenlevel, relPos, blockstate1, predicate);
+                     break;
+                 }
+             }
+@@ -174,4 +182,73 @@ public class GeodeFeature extends Feature<GeodeConfiguration> {
+ 
+         return true;
+     }
++
++    // PillowMC start - shared geode voxel evaluator for fast-box and overflowing BlockPos.betweenClosed fallback
++    private void pillowVisitGeodeVoxel(
++            WorldGenLevel worldgenlevel, RandomSource randomsource, NormalNoise normalnoise,
++            GeodeConfiguration geodeconfiguration, GeodeBlockSettings geodeblocksettings,
++            int x, int y, int z, int distCount,
++            int[] ptX, int[] ptY, int[] ptZ, int[] ptOff,
++            boolean hasCrack, int[] crackX, int[] crackY, int[] crackZ, double crackOff,
++            double d1, double d2, double d3, double d4, double d5,
++            BlockPos.MutableBlockPos pos, BlockPos.MutableBlockPos relPos,
++            List<BlockPos> potentialPlacements, Predicate<BlockState> predicate) {
++        double d6 = normalnoise.getValue((double) x, (double) y, (double) z) * geodeconfiguration.noiseMultiplier;
++        double d7 = 0.0D;
++
++        for (int p = 0; p < distCount; ++p) {
++            double dx = (double) x - (double) ptX[p];
++            double dy = (double) y - (double) ptY[p];
++            double dz = (double) z - (double) ptZ[p];
++            d7 += Mth.invSqrt(dx * dx + dy * dy + dz * dz + (double) ptOff[p]) + d6;
++        }
++
++        if (d7 >= d4) {
++            pos.set(x, y, z);
++            if (d7 >= d1) {
++                this.safeSetBlock(worldgenlevel, pos, geodeblocksettings.fillingProvider.getState(worldgenlevel, randomsource, pos), predicate);
++            } else {
++                double d8 = 0.0D;
++
++                if (hasCrack) {
++                    for (int c = 0; c < 3; ++c) {
++                        double dx = (double) x - (double) crackX[c];
++                        double dy = (double) y - (double) crackY[c];
++                        double dz = (double) z - (double) crackZ[c];
++                        d8 += Mth.invSqrt(dx * dx + dy * dy + dz * dz + crackOff) + d6;
++                    }
++                }
++
++                if (hasCrack && d8 >= d5) {
++                    this.safeSetBlock(worldgenlevel, pos, Blocks.AIR.defaultBlockState(), predicate);
++
++                    for (Direction direction : GeodeFeature.DIRECTIONS) {
++                        relPos.setWithOffset(pos, direction);
++                        FluidState fluidstate = worldgenlevel.getFluidState(relPos);
++
++                        if (!fluidstate.isEmpty()) {
++                            worldgenlevel.scheduleTick(relPos.immutable(), fluidstate.getType(), 0);
++                        }
++                    }
++                } else if (d7 >= d2) {
++                    boolean flag1 = (double) randomsource.nextFloat() < geodeconfiguration.useAlternateLayer0Chance;
++
++                    if (flag1) {
++                        this.safeSetBlock(worldgenlevel, pos, geodeblocksettings.alternateInnerLayerProvider.getState(worldgenlevel, randomsource, pos), predicate);
++                    } else {
++                        this.safeSetBlock(worldgenlevel, pos, geodeblocksettings.innerLayerProvider.getState(worldgenlevel, randomsource, pos), predicate);
++                    }
++
++                    if ((!geodeconfiguration.placementsRequireLayer0Alternate || flag1) && (double) randomsource.nextFloat() < geodeconfiguration.usePotentialPlacementsChance) {
++                        potentialPlacements.add(pos.immutable());
++                    }
++                } else if (d7 >= d3) {
++                    this.safeSetBlock(worldgenlevel, pos, geodeblocksettings.middleLayerProvider.getState(worldgenlevel, randomsource, pos), predicate);
++                } else if (d7 >= d4) {
++                    this.safeSetBlock(worldgenlevel, pos, geodeblocksettings.outerLayerProvider.getState(worldgenlevel, randomsource, pos), predicate);
++                }
++            }
++        }
++    }
++    // PillowMC end
+ }

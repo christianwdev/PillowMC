@@ -1,0 +1,200 @@
+diff --git a/src/main/java/org/bukkit/inventory/ItemStack.java b/src/main/java/org/bukkit/inventory/ItemStack.java
+index 8d9c3090..9b8d79d9 100644
+--- a/src/main/java/org/bukkit/inventory/ItemStack.java
++++ b/src/main/java/org/bukkit/inventory/ItemStack.java
+@@ -5,6 +5,7 @@ import com.google.common.collect.ImmutableMap;
+ import java.util.LinkedHashMap;
+ import java.util.Locale;
+ import java.util.Map;
++import java.util.function.Consumer;
+ import org.bukkit.Bukkit;
+ import org.bukkit.Material;
+ import org.bukkit.NamespacedKey;
+@@ -16,6 +17,7 @@ import org.bukkit.enchantments.Enchantment;
+ import org.bukkit.inventory.meta.Damageable;
+ import org.bukkit.inventory.meta.ItemMeta;
+ import org.bukkit.material.MaterialData;
++import org.bukkit.persistence.PersistentDataContainer;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
+ 
+@@ -626,4 +628,179 @@ public class ItemStack implements Cloneable, ConfigurationSerializable, Translat
+     public String getTranslationKey() {
+         return Bukkit.getUnsafe().getTranslationKey(this);
+     }
++
++    // PillowMC start - Developer Experience ItemStack ergonomics & binary serialization
++    /**
++     * Checks whether this stack represents an empty item (air material or non-positive amount).
++     *
++     * @return {@code true} if empty
++     */
++    public boolean isEmpty() {
++        return getType().isAir() || getAmount() <= 0;
++    }
++
++    /**
++     * Returns an independent clone of this stack with a quantity of {@code 1}.
++     *
++     * @return cloned stack with quantity 1
++     */
++    @NotNull
++    public ItemStack asOne() {
++        return asQuantity(1);
++    }
++
++    /**
++     * Returns an independent clone of this stack with the requested quantity.
++     *
++     * @param qty new non-negative quantity
++     * @return cloned stack with the specified quantity
++     * @throws IllegalArgumentException if {@code qty < 0}
++     */
++    @NotNull
++    public ItemStack asQuantity(int qty) {
++        Preconditions.checkArgument(qty >= 0, "qty must be >= 0");
++        ItemStack clone = clone();
++        clone.setAmount(qty);
++        return clone;
++    }
++
++    /**
++     * Increments this stack's quantity by {@code 1}, clamped to its effective stack limit.
++     *
++     * @return {@code this} stack
++     */
++    @NotNull
++    public ItemStack add() {
++        return add(1);
++    }
++
++    /**
++     * Increments this stack's quantity by {@code qty}, clamped to its effective stack limit
++     * (preserving existing overstacked amounts if already above {@link #getMaxStackSize()}).
++     *
++     * @param qty non-negative amount to add
++     * @return {@code this} stack
++     * @throws IllegalArgumentException if {@code qty < 0}
++     */
++    @NotNull
++    public ItemStack add(int qty) {
++        Preconditions.checkArgument(qty >= 0, "qty must be >= 0");
++        if (qty == 0 || isEmpty()) {
++            return this;
++        }
++        int current = getAmount();
++        int cap = Math.max(current, getMaxStackSize());
++        long next = (long) current + (long) qty;
++        setAmount((int) Math.min(next, (long) cap));
++        return this;
++    }
++
++    /**
++     * Decrements this stack's quantity by {@code 1}, floored at {@code 0}.
++     *
++     * @return {@code this} stack
++     */
++    @NotNull
++    public ItemStack subtract() {
++        return subtract(1);
++    }
++
++    /**
++     * Decrements this stack's quantity by {@code qty}, floored at {@code 0}.
++     *
++     * <p>Note that on server-backed stacks, reducing the quantity to {@code 0} clears the
++     * underlying item handle and cannot be restored by a later {@link #setAmount(int)} call.
++     *
++     * @param qty non-negative amount to subtract
++     * @return {@code this} stack
++     * @throws IllegalArgumentException if {@code qty < 0}
++     */
++    @NotNull
++    public ItemStack subtract(int qty) {
++        Preconditions.checkArgument(qty >= 0, "qty must be >= 0");
++        if (qty == 0 || isEmpty()) {
++            return this;
++        }
++        long next = Math.max(0L, (long) getAmount() - (long) qty);
++        setAmount((int) next);
++        return this;
++    }
++
++    /**
++     * Edits this item's {@link ItemMeta} in place via a detached copy and re-applies it automatically.
++     *
++     * <p>If the consumer throws an exception, no changes are committed to this stack.
++     * Retaining or mutating the passed {@link ItemMeta} after the callback returns is unsupported.
++     *
++     * @param consumer callback modifying the item meta
++     * @return {@code true} if meta was obtained and re-applied successfully, {@code false} if this stack is empty or has no meta
++     */
++    public boolean editMeta(@NotNull Consumer<? super ItemMeta> consumer) {
++        return editMeta(ItemMeta.class, consumer);
++    }
++
++    /**
++     * Edits this item's {@link ItemMeta} if it is an instance of {@code metaClass} and re-applies it automatically.
++     *
++     * <p>If the consumer throws an exception, no changes are committed to this stack.
++     * Retaining or mutating the passed {@link ItemMeta} after the callback returns is unsupported.
++     *
++     * @param metaClass expected {@link ItemMeta} subtype
++     * @param consumer callback modifying the typed meta
++     * @param <M> expected meta type
++     * @return {@code true} if meta matched {@code metaClass} and was re-applied successfully
++     */
++    public <M extends ItemMeta> boolean editMeta(@NotNull Class<M> metaClass, @NotNull Consumer<? super M> consumer) {
++        Preconditions.checkArgument(metaClass != null, "metaClass cannot be null");
++        Preconditions.checkArgument(consumer != null, "consumer cannot be null");
++        if (isEmpty()) {
++            return false;
++        }
++        ItemMeta meta = getItemMeta();
++        if (!metaClass.isInstance(meta)) {
++            return false;
++        }
++        consumer.accept(metaClass.cast(meta));
++        return setItemMeta(meta);
++    }
++
++    /**
++     * Edits this item's {@link PersistentDataContainer} via its {@link ItemMeta} and re-applies it automatically.
++     *
++     * <p>If the consumer throws an exception, no changes are committed to this stack.
++     *
++     * @param consumer callback modifying the persistent data container
++     * @return {@code true} if the persistent data container was updated and re-applied
++     */
++    public boolean editPersistentDataContainer(@NotNull Consumer<PersistentDataContainer> consumer) {
++        Preconditions.checkArgument(consumer != null, "consumer cannot be null");
++        return editMeta(meta -> consumer.accept(meta.getPersistentDataContainer()));
++    }
++
++    /**
++     * Serializes this non-empty item stack to a compressed binary NBT payload with {@code DataVersion}.
++     *
++     * @return compressed NBT bytes representing this stack
++     * @throws IllegalArgumentException if this stack is empty or cannot be encoded
++     */
++    @NotNull
++    public byte[] serializeAsBytes() {
++        return Bukkit.getUnsafe().serializeItem(this);
++    }
++
++    /**
++     * Deserializes an {@link ItemStack} previously produced by {@link #serializeAsBytes()},
++     * upgrading older {@code DataVersion} payloads through the server's data fixer and enforcing
++     * bounded memory and nesting limits.
++     *
++     * @param bytes compressed NBT item payload
++     * @return an independently owned deserialized {@link ItemStack}
++     * @throws IllegalArgumentException if {@code bytes} is null, empty, oversized, malformed,
++     *     uses an unsupported future data version, or fails codec decoding
++     */
++    @NotNull
++    public static ItemStack deserializeBytes(@NotNull byte[] bytes) {
++        return Bukkit.getUnsafe().deserializeItem(bytes);
++    }
++    // PillowMC end
+ }
