@@ -2511,7 +2511,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         Object leafA = leafCtor.newInstance(offsetPtA, "A");
         net.minecraft.world.level.biome.Climate.Parameter[] leafAPs =
                 (net.minecraft.world.level.biome.Climate.Parameter[]) psField.get(leafA);
-        List<net.minecraft.world.level.biome.Climate.Parameter> expectedSpaceA = offsetPtA.parameterSpace();
+        Method paramSpaceMethod = net.minecraft.world.level.biome.Climate.ParameterPoint.class.getDeclaredMethod("parameterSpace");
+        paramSpaceMethod.setAccessible(true);
+        List<net.minecraft.world.level.biome.Climate.Parameter> expectedSpaceA =
+                (List<net.minecraft.world.level.biome.Climate.Parameter>) paramSpaceMethod.invoke(offsetPtA);
         check(Arrays.asList(leafAPs).equals(expectedSpaceA),
                 "Leaf.parameterSpace diverged from ParameterPoint.parameterSpace(): " + Arrays.toString(leafAPs) + " vs " + expectedSpaceA);
         // At (0,0,0,0,0,0): offsetPtA dist^2 = 1000^2 = 1_000_000; offsetPtB dist^2 = 1500^2 = 2_250_000 -> A MUST win!
