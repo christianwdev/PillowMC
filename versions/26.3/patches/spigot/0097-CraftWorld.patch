@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 24b42220e..d012597ba 100644
+index 24b42220e..81d344509 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 @@ -20,6 +20,7 @@ import java.util.Objects;
@@ -10,7 +10,16 @@ index 24b42220e..d012597ba 100644
  import java.util.concurrent.ExecutionException;
  import java.util.function.Consumer;
  import java.util.function.Predicate;
-@@ -156,6 +157,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -33,6 +34,8 @@ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.nbt.Tag;
+ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+ import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
++import net.minecraft.network.protocol.game.ClientboundSetChunkCacheRadiusPacket;
++import net.minecraft.network.protocol.game.ClientboundSetSimulationDistancePacket;
+ import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
+ import net.minecraft.network.protocol.game.ClientboundSoundPacket;
+ import net.minecraft.resources.Identifier;
+@@ -156,6 +159,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      private static final CraftPersistentDataTypeRegistry DATA_TYPE_REGISTRY = new CraftPersistentDataTypeRegistry();
  
      private final ServerLevel world;
@@ -18,7 +27,7 @@ index 24b42220e..d012597ba 100644
      private WorldBorder worldBorder;
      private Environment environment;
      private final CraftServer server = (CraftServer) Bukkit.getServer();
-@@ -238,6 +240,39 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -238,6 +242,39 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          return getChunkAt(block.getX() >> 4, block.getZ() >> 4);
      }
  
@@ -58,7 +67,7 @@ index 24b42220e..d012597ba 100644
      @Override
      public boolean isChunkLoaded(int x, int z) {
          return world.getChunkSource().isChunkLoaded(x, z);
-@@ -255,7 +290,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -255,7 +292,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      @Override
      public Chunk[] getLoadedChunks() {
          Long2ObjectLinkedOpenHashMap<ChunkHolder> chunks = world.getChunkSource().chunkMap.visibleChunkMap;
@@ -74,7 +83,7 @@ index 24b42220e..d012597ba 100644
      }
  
      @Override
-@@ -371,10 +413,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -371,10 +415,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
              return Collections.emptySet();
          }
  
@@ -93,7 +102,7 @@ index 24b42220e..d012597ba 100644
      }
  
      @Override
-@@ -911,17 +957,47 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -911,17 +959,47 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          Preconditions.checkArgument(boundingBox != null, "BoundingBox cannot be null");
  
          AABB bb = new AABB(boundingBox.getMinX(), boundingBox.getMinY(), boundingBox.getMinZ(), boundingBox.getMaxX(), boundingBox.getMaxY(), boundingBox.getMaxZ());
@@ -149,7 +158,69 @@ index 24b42220e..d012597ba 100644
      }
  
      @Override
-@@ -1218,13 +1294,23 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -1102,6 +1180,61 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         return world.getChunkSource().chunkMap.getDistanceManager().simulationDistance;
+     }
+ 
++    // PillowMC start - Developer Experience World APIs
++    @Override
++    public Entity getEntity(UUID uuid) {
++        Preconditions.checkArgument(uuid != null, "uuid cannot be null");
++        net.minecraft.world.entity.Entity entity = world.getEntity(uuid);
++        return entity == null ? null : entity.getBukkitEntity();
++    }
++
++    @Override
++    public int getPlayerCount() {
++        return world.players().size();
++    }
++
++    @Override
++    public int getEntityCount() {
++        return world.entityManager.count();
++    }
++
++    @Override
++    public void setViewDistance(int viewDistance) {
++        org.spigotmc.AsyncCatcher.catchOp("setViewDistance");
++        Preconditions.checkArgument(viewDistance >= 2 && viewDistance <= 32,
++                "viewDistance must be between 2 and 32, got %s", viewDistance);
++        if (viewDistance == this.getViewDistance() && world.spigotConfig.viewDistance == viewDistance) {
++            return;
++        }
++        world.spigotConfig.viewDistance = viewDistance;
++        world.getChunkSource().setViewDistance(viewDistance);
++        ClientboundSetChunkCacheRadiusPacket packet = new ClientboundSetChunkCacheRadiusPacket(viewDistance);
++        for (ServerPlayer player : world.players()) {
++            if (player.connection != null) {
++                player.connection.send(packet);
++            }
++        }
++    }
++
++    @Override
++    public void setSimulationDistance(int simulationDistance) {
++        org.spigotmc.AsyncCatcher.catchOp("setSimulationDistance");
++        Preconditions.checkArgument(simulationDistance >= 2 && simulationDistance <= 32,
++                "simulationDistance must be between 2 and 32, got %s", simulationDistance);
++        if (simulationDistance == this.getSimulationDistance() && world.spigotConfig.simulationDistance == simulationDistance) {
++            return;
++        }
++        world.spigotConfig.simulationDistance = simulationDistance;
++        world.getChunkSource().setSimulationDistance(simulationDistance);
++        ClientboundSetSimulationDistancePacket packet = new ClientboundSetSimulationDistancePacket(simulationDistance);
++        for (ServerPlayer player : world.players()) {
++            if (player.connection != null) {
++                player.connection.send(packet);
++            }
++        }
++    }
++    // PillowMC end
++
+     public BlockMetadataStore getBlockMetadata() {
+         return blockMetadata;
+     }
+@@ -1218,13 +1351,23 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          int distance;
          radius *= radius;
  

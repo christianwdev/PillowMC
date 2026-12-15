@@ -57,6 +57,7 @@ Run `/pillow` (alias `/pillowmc`) from the console or as an operator (full [Comm
 | --- | --- | --- |
 | `/pillow status` | `pillowmc.status` | Inspect live TPS, completed-tick MSPT percentiles (avg/p50/p95/p99/max), memory, GC, loaded chunks/entities, and active settings. |
 | `/pillow worlds [world]` | `pillowmc.status` | Per-world loaded chunks, force-loaded chunks, players, distances, and entity breakdown. |
+| `/pillow plugins [plugin]` | `pillowmc.status` | Live plugin inspector showing listener counts, sync/async scheduler tasks, workers, classloader, and commands. |
 | `/pillow memory` | `pillowmc.status` | Heap pools, Metaspace, off-heap buffers, GC pause totals, and low-RAM mode status. |
 | `/pillow doctor` | `pillowmc.status` | Automated JVM, hardware, low-RAM flag, and `pillow.yml` health check. |
 | `/pillow config [list\|get\|set]` | `pillowmc.config` | Inspect or live-edit `pillow.yml` off-thread with atomic persistence (`libdeflate-path` restricted to file/JVM property). |
@@ -123,7 +124,7 @@ Rates are **saved chunks per second** on Minecraft 26.3 with the same Ryzen 9 99
 
 ## Development
 
-PillowMC uses a multi-version repository layout separating version-independent shared classes ([common/src/main/java](common/src/main/java)) from per-version patches and NMS adapters ([versions/26.3](versions/26.3), registered in [versions.json](versions.json)). After building, run `node scripts/audit-report.mjs --all --check` and `node scripts/test.mjs` with Node.js 22 and JDK 25. See the [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
+PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/26.3](versions/26.3), registered in [versions.json](versions.json)). After building, run `node scripts/audit-report.mjs --all --check` and `node scripts/test.mjs` with Node.js 22 and JDK 25. See the [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
 
 ## License
 

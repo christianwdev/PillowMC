@@ -13,8 +13,9 @@ function unique(values, label) {
   return [...seen].sort();
 }
 
-export function validate(areas, sources, tests, tools) {
+export function validate(areas, sources, tests, tools, skipped = []) {
   const registered = new Set(tests);
+  const skipSet = new Set(skipped);
   const used = new Set();
   const mapped = [];
   for (const [area, group] of Object.entries(areas)) {
@@ -26,7 +27,9 @@ export function validate(areas, sources, tests, tools) {
     mapped.push(...group.sources);
   }
   for (const name of tools) assert.ok(registered.has(name), 'Unregistered Java verifier ' + name);
-  for (const name of registered) assert.ok(used.has(name), 'No source area assigned to test ' + name);
+  for (const name of registered) {
+    if (!skipSet.has(name)) assert.ok(used.has(name), 'No source area assigned to test ' + name);
+  }
   assert.deepEqual(unique(mapped, 'mapping'), unique(sources, 'source'),
     'Update versions/<ver>/coverage.json for added, removed or renamed sources');
 }
@@ -65,9 +68,19 @@ export function audit(cases, versionId = null) {
   }
   sources.push(...originals);
 
+  // Merge opt-in shared API sources (common-api/src/main/java -> api/<rel>)
+  const apiOriginals = new Set();
+  for (const { dir } of cfg.sharedApiSrcDirs) {
+    if (!existsSync(dir)) continue;
+    for (const f of files(dir).filter(x => x.endsWith('.java'))) {
+      apiOriginals.add('api/' + relative(dir, f).split(sep).join('/'));
+    }
+  }
+  sources.push(...apiOriginals);
+
   const tools = files(at('scripts/tools')).filter(f => /^Verify.+\.java$/.test(basename(f)));
   const areas = JSON.parse(read(cfg.coveragePath));
-  validate(areas, sources, cases.keys(), tools.map(f => basename(f, '.java').slice(6)));
+  validate(areas, sources, cases.keys(), tools.map(f => basename(f, '.java').slice(6)), cfg.skipVerifiers);
   for (const [area, { sources: areaSources, checks }] of Object.entries(areas)) {
     console.log('  ' + area + ' (' + areaSources.length + ') → ' + checks.join(', '));
   }

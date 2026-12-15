@@ -109,9 +109,11 @@ function copyDir(src, dst) {
 }
 
 const dstServerSrc = path.join(args.toBt, 'Spigot/Spigot-Server/src/main/java');
+const dstApiSrc = path.join(args.toBt, 'Spigot/Spigot-API/src/main/java');
 let origCount = copyDir(cfg.commonSrcDir, dstServerSrc);
 for (const s of cfg.sharedSrcDirs) origCount += copyDir(s.dir, dstServerSrc);
 origCount += copyDir(cfg.versionSrcDir, dstServerSrc);
+for (const s of cfg.sharedApiSrcDirs) origCount += copyDir(s.dir, dstApiSrc);
 
 const report = {
   api: { identical: 0, auto: 0, conflicts: [], missing: [] },

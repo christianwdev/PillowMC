@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 4545f039c..c71dcbbbc 100644
+index 4545f039c..8c2a6f498 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -93,7 +93,35 @@ index 4545f039c..c71dcbbbc 100644
                  JvmProfiler.INSTANCE.onServerTick(this.smoothedTickTimeMillis);
              }
          } catch (Throwable throwable2) {
-@@ -1424,7 +1452,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1403,6 +1431,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         SpigotTimings.serverTickTimer.startTiming(); // Spigot
+         ++this.tickCount;
++        // PillowMC start - ServerTickStartEvent (zero steady-state allocation when unused)
++        if (dev.pillowmc.api.event.server.ServerTickStartEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            this.server.getPluginManager().callEvent(new dev.pillowmc.api.event.server.ServerTickStartEvent(this.tickCount));
++        }
++        // PillowMC end
+         this.tickRateManager.tick();
+         this.tickChildren(haveTime);
+         if (i - this.lastServerStatus >= MinecraftServer.STATUS_EXPIRE_TIME_NANOS) {
+@@ -1415,6 +1448,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             this.autoSave();
+         }
+ 
++        // PillowMC start - ServerTickEndEvent (zero steady-state allocation when unused)
++        if (dev.pillowmc.api.event.server.ServerTickEndEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            long pillowEndNanos = Util.getNanos();
++            double pillowDurationMs = (pillowEndNanos - i) * 1.0E-6D;
++            long pillowRemainingNanos = this.nextTickTimeNanos - pillowEndNanos;
++            this.server.getPluginManager().callEvent(new dev.pillowmc.api.event.server.ServerTickEndEvent(this.tickCount, pillowDurationMs, pillowRemainingNanos));
++        }
++        // PillowMC end
++
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("tallying");
+@@ -1424,7 +1466,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.aggregatedTickTimesNanos -= this.tickTimesNanos[l];
          this.aggregatedTickTimesNanos += k;
          this.tickTimesNanos[l] = k;
@@ -111,7 +139,7 @@ index 4545f039c..c71dcbbbc 100644
          this.logTickMethodTime(i);
          profilerfiller.pop();
          SpigotTimings.serverTickTimer.stopTiming(); // Spigot
-@@ -1615,9 +1653,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1615,9 +1667,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          profilerfiller.popPush("send chunks");
  
@@ -133,7 +161,7 @@ index 4545f039c..c71dcbbbc 100644
          }
  
          profilerfiller.pop();
-@@ -1792,11 +1839,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1792,11 +1853,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.singleplayerProfile != null;
      }
  
@@ -172,7 +200,7 @@ index 4545f039c..c71dcbbbc 100644
          } catch (CryptException cryptexception) {
              throw new IllegalStateException("Failed to generate key pair", cryptexception);
          }
-@@ -1985,9 +2058,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1985,9 +2072,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return 29999984;
      }
  

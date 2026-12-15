@@ -55,6 +55,19 @@ test('common/src/main/java contains only version-independent classes with zero e
       assert.ok(commonFqcns.has(m[1]), `common/${rel} must not import version-coupled NMS class ${m[1]}`);
     }
   }
+
+  assert.ok(cfg.sharedApiSrcDirs.length >= 1, 'Expected 26.3 to opt into sharedApiGroups');
+  let apiFileCount = 0;
+  for (const { dir } of cfg.sharedApiSrcDirs) {
+    for (const rel of walk(dir)) {
+      apiFileCount++;
+      const src = readFileSync(join(dir, rel), 'utf8');
+      const stripped = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\r\n]*/g, '');
+      assert.ok(!/\b(net\.minecraft\.|org\.bukkit\.craftbukkit\.)/.test(stripped),
+        `common-api/${rel} must not reference NMS or CraftBukkit classes`);
+    }
+  }
+  assert.ok(apiFileCount >= 5, `Expected at least 5 shared API classes in common-api/, got ${apiFileCount}`);
 });
 
 test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () => {
@@ -103,6 +116,11 @@ test('audit-report.mjs --all --check passes cleanly across all active versions',
       assert.equal(v.summary.byKind.common, 8);
       assert.equal(v.summary.byKind.shared, 5);
       assert.ok(v.summary.byKind.version >= 1);
+      if (v.version === '26.3') {
+        assert.ok(v.summary.byKind.commonApi >= 5);
+      } else {
+        assert.equal(v.summary.byKind.commonApi, 0);
+      }
     }
     assert.equal(v.summary.errors.length, 0);
   }

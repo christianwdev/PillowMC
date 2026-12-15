@@ -56,10 +56,14 @@ export function scaffoldVersion({
   }
 
   let inheritedSharedGroups = [];
+  let inheritedSharedApiGroups = [];
+  let inheritedApiFeatures = [];
   let inheritedSkipVerifiers = [];
   if (from) {
     const srcCfg = getVersionConfig(from, root);
     if (Array.isArray(srcCfg.descriptor.sharedGroups)) inheritedSharedGroups = [...srcCfg.descriptor.sharedGroups];
+    if (Array.isArray(srcCfg.descriptor.sharedApiGroups)) inheritedSharedApiGroups = [...srcCfg.descriptor.sharedApiGroups];
+    if (Array.isArray(srcCfg.descriptor.apiFeatures)) inheritedApiFeatures = [...srcCfg.descriptor.apiFeatures];
     if (Array.isArray(srcCfg.descriptor.skipVerifiers)) inheritedSkipVerifiers = [...srcCfg.descriptor.skipVerifiers];
   }
   const descriptor = {
@@ -77,6 +81,8 @@ export function scaffoldVersion({
       coverage: 'coverage.json'
     },
     ...(inheritedSharedGroups.length ? { sharedGroups: inheritedSharedGroups } : {}),
+    ...(inheritedSharedApiGroups.length ? { sharedApiGroups: inheritedSharedApiGroups } : {}),
+    ...(inheritedApiFeatures.length ? { apiFeatures: inheritedApiFeatures } : {}),
     ...(inheritedSkipVerifiers.length ? { skipVerifiers: inheritedSkipVerifiers } : {}),
     overrides: []
   };

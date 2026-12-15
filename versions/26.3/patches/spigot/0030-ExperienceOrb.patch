@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/entity/ExperienceOrb.java b/src/main/java/net/minecraft/world/entity/ExperienceOrb.java
-index 36b8a2c36..3f3a335d7 100644
+index 36b8a2c36..e3240ba54 100644
 --- a/src/main/java/net/minecraft/world/entity/ExperienceOrb.java
 +++ b/src/main/java/net/minecraft/world/entity/ExperienceOrb.java
 @@ -198,11 +198,17 @@ public class ExperienceOrb extends Entity {
@@ -33,4 +33,65 @@ index 36b8a2c36..3f3a335d7 100644
 +            for (ExperienceOrb experienceorb : this.level().getEntitiesOfClassOrEmpty(ExperienceOrb.class, this.getBoundingBox().inflate(0.5D), this::canMerge)) {
                  this.merge(experienceorb);
              }
+         }
+@@ -314,22 +320,48 @@ public class ExperienceOrb extends Entity {
+         this.count = (Integer) input.read("Count", ExtraCodecs.POSITIVE_INT).orElse(1);
+     }
+ 
++    // PillowMC start - Reentrancy guard for PlayerPickupExperienceEvent
++    private boolean pillowPickingUp;
++    // PillowMC end
++
+     @Override
+     public void playerTouch(Player player) {
+         if (player instanceof ServerPlayer serverplayer) {
+-            if (player.takeXpDelay == 0) {
+-                player.takeXpDelay = CraftEventFactory.callPlayerXpCooldownEvent(serverplayer, 2, PlayerExpCooldownChangeEvent.ChangeReason.PICKUP_ORB).getNewCooldown(); // CraftBukkit - entityhuman.takeXpDelay = 2;
+-                player.take(this, 1);
+-                int i = this.repairPlayerItems(serverplayer, this.getValue());
+-
+-                if (i > 0) {
+-                    player.giveExperiencePoints(CraftEventFactory.callPlayerExpChangeEvent(serverplayer, i).getAmount()); // CraftBukkit - this.value -> event.getAmount()
+-                }
+-
+-                --this.count;
+-                if (this.count == 0) {
+-                    this.discard(EntityRemoveEvent.Cause.PICKUP); // CraftBukkit - add Bukkit remove cause
++            if (player.takeXpDelay == 0 && !this.pillowPickingUp && !this.isRemoved() && this.count > 0) {
++                // PillowMC start - Keep per-orb reentrancy guard active across entire pickup lifecycle
++                this.pillowPickingUp = true;
++                try {
++                    if (dev.pillowmc.api.event.player.PlayerPickupExperienceEvent.getHandlerList().getRegisteredListeners().length != 0) {
++                        dev.pillowmc.api.event.player.PlayerPickupExperienceEvent pickupEvent =
++                                new dev.pillowmc.api.event.player.PlayerPickupExperienceEvent(
++                                        serverplayer.getBukkitEntity(),
++                                        (org.bukkit.entity.ExperienceOrb) this.getBukkitEntity()
++                                );
++                        this.level().getCraftServer().getPluginManager().callEvent(pickupEvent);
++                        if (pickupEvent.isCancelled()) {
++                            return;
++                        }
++                        if (this.isRemoved() || this.count <= 0 || !serverplayer.isAlive() || serverplayer.isRemoved()
++                                || serverplayer.level() != this.level() || player.takeXpDelay != 0) {
++                            return;
++                        }
++                    }
++                    player.takeXpDelay = CraftEventFactory.callPlayerXpCooldownEvent(serverplayer, 2, PlayerExpCooldownChangeEvent.ChangeReason.PICKUP_ORB).getNewCooldown(); // CraftBukkit - entityhuman.takeXpDelay = 2;
++                    player.take(this, 1);
++                    int i = this.repairPlayerItems(serverplayer, this.getValue());
++
++                    if (i > 0) {
++                        player.giveExperiencePoints(CraftEventFactory.callPlayerExpChangeEvent(serverplayer, i).getAmount()); // CraftBukkit - this.value -> event.getAmount()
++                    }
++
++                    --this.count;
++                    if (this.count == 0) {
++                        this.discard(EntityRemoveEvent.Cause.PICKUP); // CraftBukkit - add Bukkit remove cause
++                    }
++                } finally {
++                    this.pillowPickingUp = false;
+                 }
++                // PillowMC end
+             }
+ 
          }

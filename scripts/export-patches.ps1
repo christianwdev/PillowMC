@@ -52,11 +52,14 @@ $vanillaPatchDir = Join-Path $patchesRoot "vanilla"
 $apiPatchDir = Join-Path $patchesRoot "api"
 New-Item -ItemType Directory -Force -Path $spigotPatchDir, $vanillaPatchDir, $apiPatchDir | Out-Null
 
-# Clean previous patches
-Get-ChildItem $spigotPatchDir -Filter "*.patch" | Remove-Item -Force
-Get-ChildItem $vanillaPatchDir -Filter "*.patch" | Remove-Item -Force
-Get-ChildItem $apiPatchDir -Filter "*.patch" | Remove-Item -Force
+# Stage exported patches in a temporary directory so a failure never deletes previous patches
+$stageRoot = Join-Path ([IO.Path]::GetTempPath()) ("pillow-export-" + [Guid]::NewGuid().ToString("N"))
+$stageSpigot = Join-Path $stageRoot "spigot"
+$stageVanilla = Join-Path $stageRoot "vanilla"
+$stageApi = Join-Path $stageRoot "api"
+New-Item -ItemType Directory -Force -Path $stageSpigot, $stageVanilla, $stageApi | Out-Null
 
+try {
 # 1. Export Spigot-tracked modified files (diff vs stock-base, including pom.xml)
 $modifiedSpigotRaw = @(git -C $spigotSrv diff --name-only refs/tags/stock-base)
 if ($LASTEXITCODE -ne 0) { throw "git diff --name-only failed for Spigot-Server" }
@@ -65,7 +68,7 @@ $idx = 1
 foreach ($rel in $modifiedSpigot) {
     $cls = [IO.Path]::GetFileNameWithoutExtension($rel)
     $patchName = "{0:D4}-{1}.patch" -f $idx, $cls
-    $patchPath = Join-Path $spigotPatchDir $patchName
+    $patchPath = Join-Path $stageSpigot $patchName
     $diffLines = git -C $spigotSrv diff --binary refs/tags/stock-base -- $rel
     if ($LASTEXITCODE -ne 0) { throw "git diff failed for Spigot-Server file $rel" }
     [IO.File]::WriteAllText($patchPath, (($diffLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
@@ -85,7 +88,7 @@ foreach ($rel in $untracked) {
     if (Test-Path $decompilePath) {
         $cls = [IO.Path]::GetFileNameWithoutExtension($rel)
         $patchName = "{0:D4}-{1}.patch" -f $vIdx, $cls
-        $patchPath = Join-Path $vanillaPatchDir $patchName
+        $patchPath = Join-Path $stageVanilla $patchName
 
         $prevErr = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -164,7 +167,7 @@ $aIdx = 1
 foreach ($rel in $modifiedApi) {
     $cls = [IO.Path]::GetFileNameWithoutExtension($rel)
     $patchName = "{0:D4}-{1}.patch" -f $aIdx, $cls
-    $patchPath = Join-Path $apiPatchDir $patchName
+    $patchPath = Join-Path $stageApi $patchName
     $diffLines = git -C $spigotApi diff --binary refs/tags/stock-base -- $rel
     if ($LASTEXITCODE -ne 0) { throw "git diff failed for Spigot-API file $rel" }
     [IO.File]::WriteAllText($patchPath, (($diffLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
@@ -172,7 +175,94 @@ foreach ($rel in $modifiedApi) {
     $aIdx++
 }
 
-$manifestPath = Join-Path $vanillaPatchDir "manifest.txt"
-[IO.File]::WriteAllText($manifestPath, (($vanillaManifest -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+# 3b. Sync untracked original PillowMC API classes under approved dev/pillowmc/api/ namespace back to sharedApiGroups
+$untrackedApi = @(git -C $spigotApi ls-files --others --exclude-standard src/main/java | Where-Object { $_ -like "*.java" } | Sort-Object)
+$sharedApiSynced = 0
+foreach ($rel in $untrackedApi) {
+    $subRel = $rel.Substring("src/main/java/".Length)
+    if (-not $subRel.StartsWith("dev/pillowmc/api/")) {
+        throw "Unexpected untracked Spigot-API source outside approved dev/pillowmc/api/ namespace: $subRel"
+    }
+    if (-not ($descriptor.sharedApiGroups -and $registry.sharedApiSourceDirs)) {
+        throw "Untracked PillowMC API source $subRel found, but version $Version has no sharedApiGroups configured"
+    }
+    $relWin = $subRel -replace '/', '\'
+    $dst = $null
+    $scope = $null
+    foreach ($grp in $descriptor.sharedApiGroups) {
+        $grpProp = $registry.sharedApiSourceDirs.PSObject.Properties[$grp]
+        if ($grpProp) {
+            $cand = Join-Path (Join-Path $repoRoot ($grpProp.Value -replace '/', '\')) $relWin
+            if (Test-Path $cand) {
+                $dst = $cand
+                $scope = "sharedApi:$grp"
+                break
+            }
+        }
+    }
+    if (-not $dst) {
+        $firstGrp = $descriptor.sharedApiGroups[0]
+        $firstProp = $registry.sharedApiSourceDirs.PSObject.Properties[$firstGrp]
+        $dst = Join-Path (Join-Path $repoRoot ($firstProp.Value -replace '/', '\')) $relWin
+        $scope = "sharedApi:$firstGrp (new)"
+    }
+    $livePath = Join-Path $spigotApi ($rel -replace '/', '\')
+    New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+    Copy-Item $livePath $dst -Force
+    $sharedApiSynced++
+    Write-Host "Synced original PillowMC API class [$scope]: $subRel"
+}
+
+$stageManifest = Join-Path $stageVanilla "manifest.txt"
+[IO.File]::WriteAllText($stageManifest, (($vanillaManifest -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+
+# All exports succeeded: validate staged outputs, then swap atomically with rollback protection
+$stageDirs = @(
+    @{ Name = "spigot";  Stage = $stageSpigot;  Dest = $spigotPatchDir;  Expected = ($idx - 1) },
+    @{ Name = "vanilla"; Stage = $stageVanilla; Dest = $vanillaPatchDir; Expected = ($vIdx - 1) },
+    @{ Name = "api";     Stage = $stageApi;     Dest = $apiPatchDir;     Expected = ($aIdx - 1) }
+)
+foreach ($d in $stageDirs) {
+    $actual = @(Get-ChildItem $d.Stage -Filter "*.patch" -ErrorAction Stop).Count
+    if ($actual -ne $d.Expected) {
+        throw "Staged $($d.Name) patch count mismatch (expected $($d.Expected), got $actual)"
+    }
+}
+
+$backupRoot = Join-Path ([IO.Path]::GetTempPath()) ("pillow-export-bak-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $backupRoot | Out-Null
+$swapped = New-Object System.Collections.Generic.List[object]
+try {
+    foreach ($d in $stageDirs) {
+        $bakDir = Join-Path $backupRoot $d.Name
+        if (Test-Path $d.Dest) {
+            Move-Item -LiteralPath $d.Dest -Destination $bakDir -ErrorAction Stop
+        }
+        $swapped.Add(@{ Dest = $d.Dest; Backup = $bakDir })
+        Move-Item -LiteralPath $d.Stage -Destination $d.Dest -ErrorAction Stop
+    }
+} catch {
+    # Roll back any swapped patch directories so previous patches are never lost
+    for ($i = $swapped.Count - 1; $i -ge 0; $i--) {
+        $entry = $swapped[$i]
+        if (Test-Path $entry.Dest) {
+            Remove-Item -LiteralPath $entry.Dest -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $entry.Backup) {
+            Move-Item -LiteralPath $entry.Backup -Destination $entry.Dest -ErrorAction SilentlyContinue
+        }
+    }
+    throw
+} finally {
+    if (Test-Path $backupRoot) {
+        Remove-Item $backupRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host ""
-Write-Host "Export complete [$Version]: $($idx - 1) spigot patches, $($vIdx - 1) vanilla patches, $($aIdx - 1) api patches, manifest written to versions/$Version/patches/vanilla/manifest.txt."
+Write-Host "Export complete [$Version]: $($idx - 1) spigot patches, $($vIdx - 1) vanilla patches, $($aIdx - 1) api patches, $sharedApiSynced shared api classes, manifest written to versions/$Version/patches/vanilla/manifest.txt."
+} finally {
+    if (Test-Path $stageRoot) {
+        Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

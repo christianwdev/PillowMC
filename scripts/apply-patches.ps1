@@ -96,6 +96,32 @@ foreach ($p in $apiPatches) {
     }
 }
 
+# 2c. Copy opt-in shared API classes declared in version.json sharedApiGroups (e.g. common-api/src/main/java/)
+$sharedApiCount = 0
+if ($descriptor.sharedApiGroups -and $registry.sharedApiSourceDirs) {
+    foreach ($grp in $descriptor.sharedApiGroups) {
+        $grpProp = $registry.sharedApiSourceDirs.PSObject.Properties[$grp]
+        if (-not $grpProp) { throw "Unknown sharedApiGroup '$grp' in $descriptorPath" }
+        $grpRoot = Join-Path $repoRoot ($grpProp.Value -replace '/', '\')
+        if (Test-Path $grpRoot) {
+            $grpFiles = Get-ChildItem -Recurse -File $grpRoot -Filter "*.java"
+            foreach ($f in $grpFiles) {
+                $rel = $f.FullName.Substring($grpRoot.Length).TrimStart('\', '/')
+                $relGit = "src/main/java/" + ($rel -replace '\\', '/')
+                $trackedMatch = @(git -C $spigotApi ls-files -- $relGit)
+                if ($trackedMatch.Count -gt 0) {
+                    throw "Shared API class [$grp] $rel collides with tracked upstream Spigot-API file $relGit"
+                }
+                $dst = Join-Path "$spigotApi\src\main\java" $rel
+                New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+                Copy-Item $f.FullName $dst -Force
+                $sharedApiCount++
+                Write-Host "Copied shared PillowMC API class [$grp]: $rel"
+            }
+        }
+    }
+}
+
 # 3a. Copy version-independent shared PillowMC classes from common/src/main/java/
 if (Test-Path $commonSrcRoot) {
     $commonFiles = Get-ChildItem -Recurse -File $commonSrcRoot -Filter "*.java"
@@ -139,7 +165,7 @@ if (Test-Path $versionSrcRoot) {
     }
 }
 
-Write-Host "All PillowMC $Version patches applied cleanly! ($($allPatches.Count) server patches, $($apiPatches.Count) api patches)"
+Write-Host "All PillowMC $Version patches applied cleanly! ($($allPatches.Count) server patches, $($apiPatches.Count) api patches, $sharedApiCount shared api classes)"
 
 if (-not $SkipBuild) {
     $jdkFolder = ".tools\jdk$($descriptor.java)"
@@ -152,8 +178,11 @@ if (-not $SkipBuild) {
         $env:PATH = "$($localJdk.FullName)\bin;$env:PATH"
     }
     $mvn = (Get-ChildItem "$bt\apache-maven-*\bin\mvn.cmd" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    if (-not $mvn) {
+        $mvn = (Get-ChildItem (Join-Path $repoRoot ".tools\buildtools-*\apache-maven-*\bin\mvn.cmd") -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    }
     if (-not $mvn) { $mvn = "mvn" }
-    if ($apiPatches.Count -gt 0) {
+    if ($apiPatches.Count -gt 0 -or $sharedApiCount -gt 0) {
         Write-Host "Installing patched Spigot-API..."
         & $mvn -f "$spigotApi\pom.xml" install -DskipTests -T 1C
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

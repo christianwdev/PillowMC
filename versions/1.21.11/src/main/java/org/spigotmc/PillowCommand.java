@@ -40,7 +40,12 @@ import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginDescriptionFile;
+import org.bukkit.plugin.RegisteredListener;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.scheduler.BukkitWorker;
 
 /**
  * PillowMC built-in server command (/pillow, alias /pillowmc).
@@ -68,8 +73,8 @@ public class PillowCommand extends Command {
 
     public PillowCommand(String name) {
         super(name);
-        this.description = "PillowMC diagnostics, doctor, config, memory, worlds, dumps, AOT, region compaction, and pregen";
-        this.usageMessage = "/pillow <status | worlds [world] | memory | doctor | config [list|get|set] | dump | reload | aot | compact [world] | pregen ...>";
+        this.description = "PillowMC diagnostics, doctor, plugins, config, memory, worlds, dumps, AOT, region compaction, and pregen";
+        this.usageMessage = "/pillow <status | worlds [world] | plugins [plugin] | memory | doctor | config [list|get|set] | dump | reload | aot | compact [world] | pregen ...>";
         this.setAliases(List.of("pillowmc"));
     }
 
@@ -101,6 +106,7 @@ public class PillowCommand extends Command {
             sender.sendMessage(ChatColor.GOLD + "[PillowMC] Commands:");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow status" + ChatColor.GRAY + " - TPS, MSPT percentiles, memory, GC, worlds, and active config");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow worlds [world]" + ChatColor.GRAY + " - Per-world chunks, entities, distances, and entity breakdown");
+            sender.sendMessage(ChatColor.YELLOW + "  /pillow plugins [plugin]" + ChatColor.GRAY + " - Inspect loaded plugins, registered listeners, and scheduler tasks");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow memory" + ChatColor.GRAY + " - Heap pools, off-heap buffers, GC pauses, and low-RAM status");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow doctor" + ChatColor.GRAY + " - Automated JVM, hardware, and pillow.yml health check");
             sender.sendMessage(ChatColor.YELLOW + "  /pillow config [list|get <key>|set <key> <val>]" + ChatColor.GRAY + " - Inspect or live-edit pillow.yml");
@@ -120,6 +126,11 @@ public class PillowCommand extends Command {
         if (sub.equals("worlds") || sub.equals("world")) {
             if (!requireSubPermission(sender, "pillowmc.status")) return true;
             executeWorlds(sender, args);
+            return true;
+        }
+        if (sub.equals("plugins") || sub.equals("plugin")) {
+            if (!requireSubPermission(sender, "pillowmc.status")) return true;
+            executePlugins(sender, args);
             return true;
         }
         if (sub.equals("memory") || sub.equals("mem")) {
@@ -246,6 +257,7 @@ public class PillowCommand extends Command {
             String prefix = args[0].toLowerCase(Locale.ROOT);
             if (canStatus && "status".startsWith(prefix)) out.add("status");
             if (canStatus && "worlds".startsWith(prefix)) out.add("worlds");
+            if (canStatus && "plugins".startsWith(prefix)) out.add("plugins");
             if (canStatus && "memory".startsWith(prefix)) out.add("memory");
             if (canStatus && "doctor".startsWith(prefix)) out.add("doctor");
             if (canConfig && "config".startsWith(prefix)) out.add("config");
@@ -261,6 +273,15 @@ public class PillowCommand extends Command {
             for (World world : Bukkit.getWorlds()) {
                 if (world.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
                     out.add(world.getName());
+                }
+            }
+        } else if (args.length == 2 && (args[0].equalsIgnoreCase("plugins") || args[0].equalsIgnoreCase("plugin")) && canStatus) {
+            if (Bukkit.getServer() != null) {
+                String prefix = args[1].toLowerCase(Locale.ROOT);
+                for (Plugin plugin : Bukkit.getPluginManager().getPlugins()) {
+                    if (plugin.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                        out.add(plugin.getName());
+                    }
                 }
             }
         } else if (args.length == 2 && args[0].equalsIgnoreCase("config") && canConfig) {
@@ -603,6 +624,153 @@ public class PillowCommand extends Command {
                     w.getViewDistance(), w.getSimulationDistance()));
         }
         sender.sendMessage(ChatColor.GRAY + "  Tip: Run '/pillow worlds <world>' for top entity types.");
+    }
+
+    private static void executePlugins(CommandSender sender, String[] args) {
+        if (Bukkit.getServer() == null) {
+            sender.sendMessage(ChatColor.RED + "[PillowMC] Server is not initialized.");
+            return;
+        }
+        Plugin[] allPlugins = Bukkit.getPluginManager().getPlugins();
+        List<BukkitTask> pendingTasks = Bukkit.getScheduler().getPendingTasks();
+        List<BukkitWorker> activeWorkers = Bukkit.getScheduler().getActiveWorkers();
+
+        if (args.length >= 2) {
+            String query = args[1];
+            Plugin target = Bukkit.getPluginManager().getPlugin(query);
+            if (target == null) {
+                for (Plugin candidate : allPlugins) {
+                    if (candidate.getName().equalsIgnoreCase(query)) {
+                        target = candidate;
+                        break;
+                    }
+                }
+            }
+            if (target == null) {
+                sender.sendMessage(ChatColor.RED + "[PillowMC] Unknown plugin: " + query);
+                return;
+            }
+            PluginDescriptionFile desc = target.getDescription();
+            List<RegisteredListener> listeners = HandlerList.getRegisteredListeners(target);
+            Map<String, Integer> listenersByClass = new HashMap<>();
+            for (RegisteredListener rl : listeners) {
+                listenersByClass.merge(rl.getListener().getClass().getName(), 1, Integer::sum);
+            }
+            int syncTasks = 0;
+            int asyncTasks = 0;
+            for (BukkitTask task : pendingTasks) {
+                if (target.equals(task.getOwner())) {
+                    if (task.isSync()) {
+                        syncTasks++;
+                    } else {
+                        asyncTasks++;
+                    }
+                }
+            }
+            int runningWorkers = 0;
+            for (BukkitWorker worker : activeWorkers) {
+                if (target.equals(worker.getOwner())) {
+                    runningWorkers++;
+                }
+            }
+
+            String stateColor = target.isEnabled() ? ChatColor.GREEN.toString() : ChatColor.RED.toString();
+            sender.sendMessage(ChatColor.GOLD + "[PillowMC] Plugin: " + stateColor + target.getName()
+                    + ChatColor.GRAY + " v" + desc.getVersion()
+                    + " (" + (target.isEnabled() ? "enabled" : "disabled") + ")");
+            sender.sendMessage(ChatColor.GRAY + "  Main: " + ChatColor.WHITE + desc.getMain()
+                    + ChatColor.GRAY + " | API: " + ChatColor.WHITE + (desc.getAPIVersion() != null ? desc.getAPIVersion() : "legacy")
+                    + ChatColor.GRAY + " | Loader: " + ChatColor.WHITE + target.getClass().getClassLoader().getClass().getSimpleName());
+            if (!desc.getAuthors().isEmpty()) {
+                sender.sendMessage(ChatColor.GRAY + "  Authors: " + ChatColor.WHITE + String.join(", ", desc.getAuthors()));
+            }
+            if (!desc.getDepend().isEmpty() || !desc.getSoftDepend().isEmpty()) {
+                sender.sendMessage(ChatColor.GRAY + "  Depend: " + ChatColor.WHITE
+                        + (desc.getDepend().isEmpty() ? "-" : String.join(", ", desc.getDepend()))
+                        + ChatColor.GRAY + " | Soft: " + ChatColor.WHITE
+                        + (desc.getSoftDepend().isEmpty() ? "-" : String.join(", ", desc.getSoftDepend())));
+            }
+            sender.sendMessage(String.format(Locale.ROOT,
+                    "%s  Listeners: %s%d%s (%d classes) | Tasks: %s%d sync, %d async%s | Active workers: %s%d",
+                    ChatColor.GRAY, ChatColor.WHITE, listeners.size(), ChatColor.GRAY, listenersByClass.size(),
+                    ChatColor.WHITE, syncTasks, asyncTasks, ChatColor.GRAY, ChatColor.WHITE, runningWorkers));
+            if (!listenersByClass.isEmpty()) {
+                List<Map.Entry<String, Integer>> top = new ArrayList<>(listenersByClass.entrySet());
+                top.sort((a, b) -> {
+                    int cmp = Integer.compare(b.getValue(), a.getValue());
+                    return cmp != 0 ? cmp : a.getKey().compareTo(b.getKey());
+                });
+                StringBuilder sb = new StringBuilder();
+                int limit = Math.min(5, top.size());
+                for (int i = 0; i < limit; i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(top.get(i).getKey()).append('(').append(top.get(i).getValue()).append(')');
+                }
+                sender.sendMessage(ChatColor.GRAY + "  Top listeners: " + ChatColor.WHITE + sb);
+            }
+            if (!desc.getCommands().isEmpty()) {
+                List<String> cmds = new ArrayList<>(desc.getCommands().keySet());
+                cmds.sort(String.CASE_INSENSITIVE_ORDER);
+                sender.sendMessage(ChatColor.GRAY + "  Commands (" + cmds.size() + "): " + ChatColor.WHITE + String.join(", ", cmds));
+            }
+            return;
+        }
+
+        Map<Plugin, Integer> syncTaskCounts = new HashMap<>();
+        Map<Plugin, Integer> asyncTaskCounts = new HashMap<>();
+        for (BukkitTask task : pendingTasks) {
+            Plugin owner = task.getOwner();
+            if (owner != null) {
+                if (task.isSync()) {
+                    syncTaskCounts.merge(owner, 1, Integer::sum);
+                } else {
+                    asyncTaskCounts.merge(owner, 1, Integer::sum);
+                }
+            }
+        }
+        Map<Plugin, Integer> workerCounts = new HashMap<>();
+        for (BukkitWorker worker : activeWorkers) {
+            Plugin owner = worker.getOwner();
+            if (owner != null) {
+                workerCounts.merge(owner, 1, Integer::sum);
+            }
+        }
+
+        // Aggregate listeners by plugin owner in a single traversal of all HandlerLists
+        Map<Plugin, Integer> listenerCounts = new HashMap<>();
+        int totalListeners = 0;
+        for (HandlerList hl : HandlerList.getHandlerLists()) {
+            for (RegisteredListener rl : hl.getRegisteredListeners()) {
+                Plugin owner = rl.getPlugin();
+                if (owner != null) {
+                    listenerCounts.merge(owner, 1, Integer::sum);
+                    totalListeners++;
+                }
+            }
+        }
+
+        Plugin[] sorted = Arrays.copyOf(allPlugins, allPlugins.length);
+        Arrays.sort(sorted, Comparator.comparing(Plugin::getName, String.CASE_INSENSITIVE_ORDER));
+        int enabledCount = 0;
+        for (Plugin p : sorted) {
+            if (p.isEnabled()) enabledCount++;
+        }
+        sender.sendMessage(String.format(Locale.ROOT,
+                "%s[PillowMC] Plugins (%d enabled / %d total) | Pending tasks: %d | Active workers: %d",
+                ChatColor.GOLD, enabledCount, sorted.length, pendingTasks.size(), activeWorkers.size()));
+        for (Plugin p : sorted) {
+            int lCount = listenerCounts.getOrDefault(p, 0);
+            int sTasks = syncTaskCounts.getOrDefault(p, 0);
+            int aTasks = asyncTaskCounts.getOrDefault(p, 0);
+            int wCount = workerCounts.getOrDefault(p, 0);
+            ChatColor color = p.isEnabled() ? ChatColor.GREEN : ChatColor.RED;
+            sender.sendMessage(String.format(Locale.ROOT,
+                    "  %s%-20s%s v%-12s | listeners=%d | tasks=%ds/%da | workers=%d",
+                    color, p.getName(), ChatColor.GRAY, p.getDescription().getVersion(),
+                    lCount, sTasks, aTasks, wCount));
+        }
+        sender.sendMessage(ChatColor.GRAY + "  Total listeners: " + totalListeners
+                + " | Tip: Run '/pillow plugins <name>' for detailed classloader, listener, and command breakdown.");
     }
 
     private static void executeMemory(CommandSender sender) {

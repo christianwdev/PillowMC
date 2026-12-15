@@ -6,11 +6,15 @@ Start with the [source build](../README.md#build-from-source). Keep an unmodifie
 
 | Location | Purpose |
 | --- | --- |
-| [Spigot patches](../patches/spigot) | Changes to files tracked by Spigot, including the server build |
-| [Vanilla manifest](../patches/vanilla/manifest.txt) and [patches](../patches/vanilla) | Files copied from the local BuildTools decompile tree, then patched |
-| [PillowMC sources](../src/main/java) | New classes copied into the server during the build |
+| [Shared API sources](../common-api/src/main/java) | Pure Bukkit/Spigot API classes (Java 17+, zero NMS/CraftBukkit) shared across opt-in versions |
+| [Shared server core](../common/src/main/java) | Pure-Java server helpers shared across all versions |
+| [Shared Mojang NMS](../common-mojang/src/main/java) | Shared Mojang-mapped NMS utilities across unobfuscated versions |
+| [Spigot patches](../versions/26.3/patches/spigot) | Changes to files tracked by Spigot, including the server build |
+| [API patches](../versions/26.3/patches/api) | Surgical patches to upstream Spigot-API files |
+| [Vanilla manifest](../versions/26.3/patches/vanilla/manifest.txt) and [patches](../versions/26.3/patches/vanilla) | Files copied from the local BuildTools decompile tree, then patched |
+| [Version-specific sources](../versions/26.3/src/main/java) | New version-specific classes copied into the server during the build |
 | [ChunkBench](../benchmarks/plugin) | Test plugin for world generation, plugin callbacks and runtime workloads |
-| [Standalone checks](../scripts/tools) | Checks for storage, palettes, noise, lighting and concurrency |
+| [Standalone checks](../scripts/tools) | Checks for storage, palettes, noise, lighting, developer APIs and concurrency |
 
 The [pregenerator](../common-mojang/src/main/java/org/spigotmc/PillowCommand.java) processes a bounded set of tiles. Generation uses [spatial locks](../common-mojang/src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) to coordinate neighboring work. The [block state index](../common-mojang/src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) stores frequently used properties by state ID. The [noise kernel](../common/src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) is optional. On 26.3, [PillowMemoryGovernor](../versions/26.3/src/main/java/net/minecraft/util/PillowMemoryGovernor.java) applies zero-config HotSpot GC free-ratio/periodic-uncommit tuning, Netty arena caps, Linux glibc `malloc_trim(0)`, and post-spawn scratch/JAR-index eviction, while `org.bukkit.craftbukkit.bootstrap.Main` handles POSIX `execve()` in-place direct-classpath Auto-AOT on Linux/macOS.
 

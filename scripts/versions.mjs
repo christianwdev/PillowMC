@@ -61,6 +61,14 @@ export function getVersionConfig(versionId = null, root = repoRoot) {
     if (!rel) throw new Error(`Unknown sharedGroup "${group}" in ${descriptorPath}`);
     return { group, dir: resolve(root, rel) };
   });
+  const sharedApiGroups = Array.isArray(descriptor.sharedApiGroups) ? descriptor.sharedApiGroups : [];
+  const sharedApiDirMap = (registry.sharedApiSourceDirs && typeof registry.sharedApiSourceDirs === 'object') ? registry.sharedApiSourceDirs : {};
+  const sharedApiSrcDirs = sharedApiGroups.map(group => {
+    const rel = sharedApiDirMap[group];
+    if (!rel) throw new Error(`Unknown sharedApiGroup "${group}" in ${descriptorPath}`);
+    return { group, dir: resolve(root, rel) };
+  });
+  const apiFeatures = Array.isArray(descriptor.apiFeatures) ? descriptor.apiFeatures : [];
   return {
     id,
     root,
@@ -71,6 +79,8 @@ export function getVersionConfig(versionId = null, root = repoRoot) {
     versionDir,
     commonSrcDir,
     sharedSrcDirs,
+    sharedApiSrcDirs,
+    apiFeatures,
     versionSrcDir: join(versionDir, srcRel),
     patchesDir,
     spigotPatchDir: join(patchesDir, 'spigot'),

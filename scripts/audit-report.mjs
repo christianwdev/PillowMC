@@ -102,12 +102,47 @@ function auditVersion(versionId) {
   }
 
   // 3. API patches
+  const apiPatchTargets = new Set();
   if (existsSync(cfg.apiPatchDir)) {
     for (const f of readdirSync(cfg.apiPatchDir).filter(x => x.endsWith('.patch')).sort()) {
       const text = read(join(cfg.apiPatchDir, f));
       const m = text.match(/^--- a\/(.+)$/m);
       const target = 'api/' + (m ? m[1].replace(/^src\/main\/java\//, '') : f);
+      apiPatchTargets.add(target);
       entries.push({ kind: 'api', patch: f, target, ...parsePatchStats(text) });
+    }
+  }
+
+  // 3b. Opt-in shared API sources (common-api/src/main/java -> Spigot-API)
+  const seenSharedApi = new Map();
+  for (const { group, dir } of cfg.sharedApiSrcDirs) {
+    for (const rel of listFiles(dir).filter(x => x.endsWith('.java')).sort()) {
+      const target = 'api/' + rel;
+      if (apiPatchTargets.has(target)) {
+        errors.push(`[${versionId}] Shared API source api:${group}/${rel} collides with patched upstream API file ${target}`);
+      }
+      if (seenSharedApi.has(rel)) {
+        errors.push(`[${versionId}] Duplicate shared API source ${rel} across groups ${seenSharedApi.get(rel)} and ${group}`);
+      }
+      seenSharedApi.set(rel, group);
+      const srcPath = join(dir, rel);
+      const text = read(srcPath);
+      const stripped = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\r\n]*/g, '');
+      for (const m of stripped.matchAll(/\b(net\.minecraft\.[A-Za-z0-9_.]+|org\.bukkit\.craftbukkit\.[A-Za-z0-9_.]+)/g)) {
+        errors.push(`[${versionId}] common-api/${rel} references implementation class ${m[1]}`);
+      }
+      const lines = text.split(/\r?\n/).length;
+      let synced = null;
+      if (isDefault) {
+        const liveCopy = join('buildtools/Spigot/Spigot-API/src/main/java', rel);
+        if (existsSync(liveCopy)) {
+          synced = sha256(srcPath) === sha256(liveCopy);
+          if (!synced) {
+            errors.push(`[${versionId}] Drift between sharedApi:${group}/${rel} and ${liveCopy}`);
+          }
+        }
+      }
+      entries.push({ kind: 'commonApi', patch: null, target, hunks: 1, added: lines, removed: 0, synced });
     }
   }
 
@@ -195,6 +230,7 @@ function auditVersion(versionId) {
         spigot: entries.filter(e => e.kind === 'spigot').length,
         vanilla: entries.filter(e => e.kind === 'vanilla').length,
         api: entries.filter(e => e.kind === 'api').length,
+        commonApi: entries.filter(e => e.kind === 'commonApi').length,
         common: entries.filter(e => e.kind === 'common').length,
         shared: entries.filter(e => e.kind === 'shared').length,
         version: entries.filter(e => e.kind === 'version').length,
@@ -222,7 +258,7 @@ if (jsonMode) {
 } else {
   for (const { version, summary, entries } of reports) {
     console.log(`PillowMC Audit Report [${version}]`);
-    console.log(`  Modified files: ${summary.totalFiles} (spigot=${summary.byKind.spigot}, vanilla=${summary.byKind.vanilla}, api=${summary.byKind.api}, common=${summary.byKind.common}, shared=${summary.byKind.shared}, version=${summary.byKind.version})`);
+    console.log(`  Modified files: ${summary.totalFiles} (spigot=${summary.byKind.spigot}, vanilla=${summary.byKind.vanilla}, api=${summary.byKind.api}, commonApi=${summary.byKind.commonApi}, common=${summary.byKind.common}, shared=${summary.byKind.shared}, version=${summary.byKind.version})`);
     console.log(`  Patch surface:  ${summary.totalHunks} hunks, +${summary.totalAdded} / -${summary.totalRemoved} lines`);
     console.log(`  Test inventory: ${summary.verifiers} Java verifiers across ${summary.coverageGroups} coverage groups`);
     console.log(`  Coverage map:   ${summary.mappedFiles}/${summary.totalFiles} mapped (${summary.unmappedFiles} unmapped)`);
