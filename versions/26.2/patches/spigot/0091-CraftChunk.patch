@@ -1,0 +1,152 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftChunk.java b/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
+index 92ab1ee63..b76c4e473 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftChunk.java
+@@ -56,6 +56,7 @@ public class CraftChunk implements Chunk {
+     private final int x;
+     private final int z;
+     private static final PalettedContainer<net.minecraft.world.level.block.state.BlockState> emptyBlockIDs = new PalettedContainer<>(Blocks.AIR.defaultBlockState(), Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY));
++    private static final LoadLevel[] LOAD_LEVELS = LoadLevel.values(); // PillowMC: avoid enum array clone
+     private static final byte[] FULL_LIGHT = new byte[2048];
+     private static final byte[] EMPTY_LIGHT = new byte[2048];
+ 
+@@ -128,9 +129,7 @@ public class CraftChunk implements Chunk {
+         long pair = ChunkPos.pack(x, z);
+ 
+         if (entityManager.areEntitiesLoaded(pair)) {
+-            return entityManager.getEntities(new ChunkPos(x, z)).stream()
+-                    .map(net.minecraft.world.entity.Entity::getBukkitEntity)
+-                    .filter(Objects::nonNull).toArray(Entity[]::new);
++            return toBukkitEntityArray(entityManager.getEntities(new ChunkPos(x, z)));
+         }
+ 
+         entityManager.ensureChunkQueuedForLoad(pair); // Start entity loading
+@@ -166,9 +165,23 @@ public class CraftChunk implements Chunk {
+             }
+         }
+ 
+-        return entityManager.getEntities(new ChunkPos(x, z)).stream()
+-                .map(net.minecraft.world.entity.Entity::getBukkitEntity)
+-                .filter(Objects::nonNull).toArray(Entity[]::new);
++        return toBukkitEntityArray(entityManager.getEntities(new ChunkPos(x, z)));
++    }
++
++    private static Entity[] toBukkitEntityArray(java.util.List<net.minecraft.world.entity.Entity> nmsEntities) {
++        int size = nmsEntities.size();
++        if (size == 0) {
++            return new Entity[0];
++        }
++        Entity[] result = new Entity[size];
++        int count = 0;
++        for (int i = 0; i < size; i++) {
++            Entity bukkit = nmsEntities.get(i).getBukkitEntity();
++            if (bukkit != null) {
++                result[count++] = bukkit;
++            }
++        }
++        return count == size ? result : Arrays.copyOf(result, count);
+     }
+ 
+     @Override
+@@ -182,7 +195,7 @@ public class CraftChunk implements Chunk {
+         BlockState[] entities = new BlockState[chunk.blockEntities.size()];
+ 
+         for (BlockPos position : chunk.blockEntities.keySet()) {
+-            entities[index++] = worldServer.getWorld().getBlockAt(position.getX(), position.getY(), position.getZ()).getState();
++            entities[index++] = CraftBlock.at(worldServer, position).getState();
+         }
+ 
+         return entities;
+@@ -291,6 +304,11 @@ public class CraftChunk implements Chunk {
+         return false;
+     }
+ 
++    private static byte[] snapshotLight(DataLayer layer, byte[] fallback) {
++        // getData() would expand a compact layer in the published light map.
++        return layer == null ? fallback : layer.copyData();
++    }
++
+     @Override
+     public ChunkSnapshot getChunkSnapshot() {
+         return getChunkSnapshot(true, false, false);
+@@ -307,35 +325,24 @@ public class CraftChunk implements Chunk {
+         boolean[] sectionEmpty = new boolean[cs.length];
+         PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>>[] biome = (includeBiome || includeBiomeTempRain) ? new PalettedContainer[cs.length] : null;
+ 
+-        PalettedContainerFactory palettedcontainerfactory = worldServer.palettedContainerFactory();
+-        Codec<PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>>> biomeCodec = palettedcontainerfactory.biomeContainerCodec();
++        // PillowMC: compacted deep-copy of PalettedContainers (preserves exact contains() semantics without DFU Codec+NBT)
++        LevelLightEngine lightengine = worldServer.getLightEngine();
++        var skyLightListener = lightengine.getLayerListener(LightLayer.SKY);
++        var blockLightListener = lightengine.getLayerListener(LightLayer.BLOCK);
++        boolean hasSkyLight = worldServer.dimensionType().hasSkyLight();
+ 
+         for (int i = 0; i < cs.length; i++) {
+-            CompoundTag data = new CompoundTag();
+-
+-            data.put("block_states", palettedcontainerfactory.blockStatesContainerCodec().encodeStart(NbtOps.INSTANCE, cs[i].getStates()).getOrThrow());
+-            sectionBlockIDs[i] = palettedcontainerfactory.blockStatesContainerCodec().parse(NbtOps.INSTANCE, data.getCompoundOrEmpty("block_states")).getOrThrow(SerializableChunkData.ChunkReadException::new);
+-            sectionEmpty[i] = cs[i].hasOnlyAir();
++            LevelChunkSection section = cs[i];
++            sectionBlockIDs[i] = section.getStates().copyCompacted();
++            sectionEmpty[i] = section.hasOnlyAir();
+ 
+-            LevelLightEngine lightengine = worldServer.getLightEngine();
+-            DataLayer skyLightArray = lightengine.getLayerListener(LightLayer.SKY).getDataLayerData(SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z)); // SPIGOT-7498: Convert section index
+-            if (skyLightArray == null) {
+-                sectionSkyLights[i] = worldServer.dimensionType().hasSkyLight() ? FULL_LIGHT : EMPTY_LIGHT;
+-            } else {
+-                sectionSkyLights[i] = new byte[2048];
+-                System.arraycopy(skyLightArray.getData(), 0, sectionSkyLights[i], 0, 2048);
+-            }
+-            DataLayer emitLightArray = lightengine.getLayerListener(LightLayer.BLOCK).getDataLayerData(SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z)); // SPIGOT-7498: Convert section index
+-            if (emitLightArray == null) {
+-                sectionEmitLights[i] = EMPTY_LIGHT;
+-            } else {
+-                sectionEmitLights[i] = new byte[2048];
+-                System.arraycopy(emitLightArray.getData(), 0, sectionEmitLights[i], 0, 2048);
+-            }
++            SectionPos sectionPos = SectionPos.of(x, chunk.getSectionYFromSectionIndex(i), z); // SPIGOT-7498: Convert section index
++            sectionSkyLights[i] = snapshotLight(skyLightListener.getDataLayerData(sectionPos), hasSkyLight ? FULL_LIGHT : EMPTY_LIGHT);
++            sectionEmitLights[i] = snapshotLight(blockLightListener.getDataLayerData(sectionPos), EMPTY_LIGHT);
+ 
+             if (biome != null) {
+-                data.put("biomes", biomeCodec.encodeStart(NbtOps.INSTANCE, cs[i].getBiomes()).getOrThrow());
+-                biome[i] = biomeCodec.parse(NbtOps.INSTANCE, data.getCompoundOrEmpty("biomes")).getOrThrow(SerializableChunkData.ChunkReadException::new);
++                PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>> srcBiomes = section.getBiomes();
++                biome[i] = srcBiomes instanceof PalettedContainer<Holder<net.minecraft.world.level.biome.Biome>> pc ? pc.copyCompacted() : srcBiomes.copy();
+             }
+         }
+ 
+@@ -361,7 +368,7 @@ public class CraftChunk implements Chunk {
+         if (levelchunk == null) {
+             return LoadLevel.UNLOADED;
+         }
+-        return LoadLevel.values()[levelchunk.getFullStatus().ordinal()];
++        return LOAD_LEVELS[levelchunk.getFullStatus().ordinal()];
+     }
+ 
+     @Override
+@@ -408,17 +415,18 @@ public class CraftChunk implements Chunk {
+         byte[][] skyLight = new byte[hSection][];
+         byte[][] emitLight = new byte[hSection][];
+         boolean[] empty = new boolean[hSection];
+-        PalettedContainer<Holder<net.minecraft.world.level.biome.Biome>>[] biome = (includeBiome || includeBiomeTempRain) ? new PalettedContainer[hSection] : null;
+-        Codec<PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>>> biomeCodec = world.getHandle().palettedContainerFactory().biomeContainerCodec();
++        PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>>[] biome = (includeBiome || includeBiomeTempRain) ? new PalettedContainer[hSection] : null;
++        byte[] defaultSkyLight = world.getHandle().dimensionType().hasSkyLight() ? FULL_LIGHT : EMPTY_LIGHT;
+ 
+         for (int i = 0; i < hSection; i++) {
+             blockIDs[i] = emptyBlockIDs;
+-            skyLight[i] = world.getHandle().dimensionType().hasSkyLight() ? FULL_LIGHT : EMPTY_LIGHT;
++            skyLight[i] = defaultSkyLight;
+             emitLight[i] = EMPTY_LIGHT;
+             empty[i] = true;
+ 
+             if (biome != null) {
+-                biome[i] = (PalettedContainer<Holder<net.minecraft.world.level.biome.Biome>>) biomeCodec.parse(NbtOps.INSTANCE, biomeCodec.encodeStart(NbtOps.INSTANCE, actual.getSection(i).getBiomes()).getOrThrow()).getOrThrow(SerializableChunkData.ChunkReadException::new);
++                PalettedContainerRO<Holder<net.minecraft.world.level.biome.Biome>> srcBiomes = actual.getSection(i).getBiomes();
++                biome[i] = srcBiomes instanceof PalettedContainer<Holder<net.minecraft.world.level.biome.Biome>> pc ? pc.copyCompacted() : srcBiomes.copy();
+             }
+         }
+ 

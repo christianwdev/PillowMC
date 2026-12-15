@@ -1,0 +1,309 @@
+diff --git a/src/main/java/net/minecraft/core/component/PatchedDataComponentMap.java b/src/main/java/net/minecraft/core/component/PatchedDataComponentMap.java
+index 90b4154..0eb151e 100644
+--- a/src/main/java/net/minecraft/core/component/PatchedDataComponentMap.java
++++ b/src/main/java/net/minecraft/core/component/PatchedDataComponentMap.java
+@@ -22,18 +22,106 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+     private final DataComponentMap prototype;
+     private Reference2ObjectMap<DataComponentType<?>, Optional<?>> patch;
+     private boolean copyOnWrite;
++    // PillowMC: 128-bit patch presence mask + overflow flag
++    private long patchMask0;
++    private long patchMask1;
++    private boolean patchMaskOverflow;
+ 
+     public PatchedDataComponentMap(DataComponentMap prototype) {
+-        this(prototype, Reference2ObjectMaps.emptyMap(), true);
++        this.prototype = prototype;
++        this.patch = Reference2ObjectMaps.emptyMap();
++        this.copyOnWrite = true;
+     }
+ 
+     private PatchedDataComponentMap(DataComponentMap prototype, Reference2ObjectMap<DataComponentType<?>, Optional<?>> patch, boolean copyOnWrite) {
+         this.prototype = prototype;
+         this.patch = patch;
+         this.copyOnWrite = copyOnWrite;
++        if (!patch.isEmpty()) {
++            this.rebuildPatchMask();
++        }
++    }
++
++    private PatchedDataComponentMap(DataComponentMap prototype, Reference2ObjectMap<DataComponentType<?>, Optional<?>> patch, boolean copyOnWrite,
++                                    long patchMask0, long patchMask1, boolean patchMaskOverflow) {
++        this.prototype = prototype;
++        this.patch = patch;
++        this.copyOnWrite = copyOnWrite;
++        this.patchMask0 = patchMask0;
++        this.patchMask1 = patchMask1;
++        this.patchMaskOverflow = patchMaskOverflow;
++    }
++
++    private void rebuildPatchMask() {
++        long m0 = 0L;
++        long m1 = 0L;
++        boolean overflow = false;
++        ObjectIterator<Reference2ObjectMap.Entry<DataComponentType<?>, Optional<?>>> it = Reference2ObjectMaps.fastIterable(this.patch).iterator();
++        while (it.hasNext()) {
++            int id = it.next().getKey().pillowComponentId();
++            if ((id & ~127) == 0) {
++                if (id < 64) {
++                    m0 |= 1L << id;
++                } else {
++                    m1 |= 1L << (id - 64);
++                }
++            } else {
++                overflow = true;
++            }
++        }
++        this.patchMask0 = m0;
++        this.patchMask1 = m1;
++        this.patchMaskOverflow = overflow;
++    }
++
++    private void markPatchPresent(DataComponentType<?> type) {
++        int id = type.pillowComponentId();
++        if ((id & ~127) == 0) {
++            if (id < 64) {
++                this.patchMask0 |= 1L << id;
++            } else {
++                this.patchMask1 |= 1L << (id - 64);
++            }
++        } else {
++            this.patchMaskOverflow = true;
++        }
++    }
++
++    private void markPatchRemoved(DataComponentType<?> type) {
++        if (this.patch.isEmpty()) {
++            this.patch = Reference2ObjectMaps.emptyMap();
++            this.copyOnWrite = true;
++            this.patchMask0 = 0L;
++            this.patchMask1 = 0L;
++            this.patchMaskOverflow = false;
++            return;
++        }
++        int id = type.pillowComponentId();
++        if ((id & ~127) == 0) {
++            if (id < 64) {
++                this.patchMask0 &= ~(1L << id);
++            } else {
++                this.patchMask1 &= ~(1L << (id - 64));
++            }
++        }
++    }
++
++    private boolean isInPatchMask(DataComponentType<?> type) {
++        int id = type.pillowComponentId();
++        if ((id & ~127) == 0) {
++            return id < 64 ? (this.patchMask0 & (1L << id)) != 0L : (this.patchMask1 & (1L << (id - 64))) != 0L;
++        }
++        return this.patchMaskOverflow;
++    }
++
++    public boolean isPatchEmpty() {
++        return this.patch.isEmpty();
+     }
+ 
+     public static PatchedDataComponentMap fromPatch(DataComponentMap prototype, DataComponentPatch patch) {
++        if (patch.map.isEmpty()) {
++            return new PatchedDataComponentMap(prototype);
++        }
+         if (isPatchSanitized(prototype, patch.map)) {
+             return new PatchedDataComponentMap(prototype, patch.map, true);
+         } else {
+@@ -66,24 +154,43 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+ 
+     @Override
+     public <T> @Nullable T get(DataComponentType<? extends T> type) {
+-        return (T) DataComponentPatch.getFromPatchAndPrototype(this.patch, this.prototype, type);
++        if (this.patch.isEmpty() || !this.isInPatchMask(type)) {
++            return this.prototype.get(type);
++        }
++        Optional<? extends T> optional = (Optional) this.patch.get(type);
++        return (T) (optional != null ? optional.orElse(null) : this.prototype.get(type));
++    }
++
++    @Override
++    public boolean has(DataComponentType<?> type) {
++        if (this.patch.isEmpty() || !this.isInPatchMask(type)) {
++            return this.prototype.has(type);
++        }
++        Optional<?> optional = (Optional) this.patch.get(type);
++        return optional != null ? optional.isPresent() : this.prototype.has(type);
+     }
+ 
+     public boolean hasNonDefault(DataComponentType<?> type) {
+-        return this.patch.containsKey(type);
++        return !this.patch.isEmpty() && this.isInPatchMask(type) && this.patch.containsKey(type);
+     }
+ 
+     public <T> @Nullable T set(DataComponentType<T> type, @Nullable T value) {
+-        this.ensureMapOwnership();
+         T t1 = (T) this.prototype.get(type);
+-        Optional<T> optional;
+-
+         if (Objects.equals(value, t1)) {
+-            optional = (Optional) this.patch.remove(type);
+-        } else {
+-            optional = (Optional) this.patch.put(type, Optional.ofNullable(value));
++            if (this.patch.isEmpty() || !this.isInPatchMask(type)) {
++                return t1;
++            }
++            this.ensureMapOwnership();
++            Optional<T> optional = (Optional) this.patch.remove(type);
++            if (optional != null) {
++                this.markPatchRemoved(type);
++                return (T) optional.orElse(t1);
++            }
++            return t1;
+         }
+-
++        this.ensureMapOwnership();
++        Optional<T> optional = (Optional) this.patch.put(type, Optional.ofNullable(value));
++        this.markPatchPresent(type);
+         return (T) (optional != null ? optional.orElse(t1) : t1);
+     }
+ 
+@@ -92,20 +199,29 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+     }
+ 
+     public <T> @Nullable T remove(DataComponentType<? extends T> type) {
+-        this.ensureMapOwnership();
+         T t0 = (T) this.prototype.get(type);
+-        Optional<? extends T> optional;
+-
+         if (t0 != null) {
+-            optional = (Optional) this.patch.put(type, Optional.empty());
+-        } else {
+-            optional = (Optional) this.patch.remove(type);
++            this.ensureMapOwnership();
++            Optional<? extends T> optional = (Optional) this.patch.put(type, Optional.empty());
++            this.markPatchPresent(type);
++            return (T) (optional != null ? optional.orElse(null) : t0);
+         }
+-
+-        return (T) (optional != null ? optional.orElse((Object) null) : t0);
++        if (this.patch.isEmpty() || !this.isInPatchMask(type)) {
++            return null;
++        }
++        this.ensureMapOwnership();
++        Optional<? extends T> optional = (Optional) this.patch.remove(type);
++        if (optional != null) {
++            this.markPatchRemoved(type);
++            return (T) optional.orElse(null);
++        }
++        return null;
+     }
+ 
+     public void applyPatch(DataComponentPatch patch) {
++        if (patch.map.isEmpty()) {
++            return;
++        }
+         this.ensureMapOwnership();
+         ObjectIterator objectiterator = Reference2ObjectMaps.fastIterable(patch.map).iterator();
+ 
+@@ -114,7 +230,15 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+ 
+             this.applyPatch((DataComponentType) map_entry.getKey(), (Optional) map_entry.getValue());
+         }
+-
++        if (this.patch.isEmpty()) {
++            this.patch = Reference2ObjectMaps.emptyMap();
++            this.copyOnWrite = true;
++            this.patchMask0 = 0L;
++            this.patchMask1 = 0L;
++            this.patchMaskOverflow = false;
++        } else {
++            this.rebuildPatchMask();
++        }
+     }
+ 
+     private void applyPatch(DataComponentType<?> type, Optional<?> value) {
+@@ -135,14 +259,21 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+     }
+ 
+     public void restorePatch(DataComponentPatch patch) {
+-        this.ensureMapOwnership();
+-        this.patch.clear();
+-        this.patch.putAll(patch.map);
++        if (patch.map.isEmpty()) {
++            this.clearPatch();
++            return;
++        }
++        this.patch = patch.map;
++        this.copyOnWrite = true;
++        this.rebuildPatchMask();
+     }
+ 
+     public void clearPatch() {
+-        this.ensureMapOwnership();
+-        this.patch.clear();
++        this.patch = Reference2ObjectMaps.emptyMap();
++        this.copyOnWrite = true;
++        this.patchMask0 = 0L;
++        this.patchMask1 = 0L;
++        this.patchMaskOverflow = false;
+     }
+ 
+     public void setAll(DataComponentMap components) {
+@@ -212,6 +343,9 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+     @Override
+     public int size() {
+         int i = this.prototype.size();
++        if (this.patch.isEmpty()) {
++            return i;
++        }
+         ObjectIterator objectiterator = Reference2ObjectMaps.fastIterable(this.patch).iterator();
+ 
+         while (objectiterator.hasNext()) {
+@@ -238,7 +372,8 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+ 
+     public PatchedDataComponentMap copy() {
+         this.copyOnWrite = true;
+-        return new PatchedDataComponentMap(this.prototype, this.patch, true);
++        return new PatchedDataComponentMap(this.prototype, this.patch, true,
++                this.patchMask0, this.patchMask1, this.patchMaskOverflow);
+     }
+ 
+     public DataComponentMap toImmutableMap() {
+@@ -248,25 +383,27 @@ public final class PatchedDataComponentMap implements DataComponentMap {
+     public boolean equals(Object obj) {
+         if (this == obj) {
+             return true;
+-        } else {
+-            boolean flag;
+-
+-            if (obj instanceof PatchedDataComponentMap) {
+-                PatchedDataComponentMap patcheddatacomponentmap = (PatchedDataComponentMap) obj;
+-
+-                if (this.prototype.equals(patcheddatacomponentmap.prototype) && this.patch.equals(patcheddatacomponentmap.patch)) {
+-                    flag = true;
+-                    return flag;
+-                }
++        }
++        if (obj instanceof PatchedDataComponentMap other) {
++            if (this.patchMask0 != other.patchMask0 || this.patchMask1 != other.patchMask1) {
++                return false;
+             }
+-
+-            flag = false;
+-            return flag;
++            if (this.prototype != other.prototype && !this.prototype.equals(other.prototype)) {
++                return false;
++            }
++            if (this.patch == other.patch) {
++                return true;
++            }
++            if (this.patch.isEmpty() && other.patch.isEmpty()) {
++                return true;
++            }
++            return this.patch.equals(other.patch);
+         }
++        return false;
+     }
+ 
+     public int hashCode() {
+-        return this.prototype.hashCode() + this.patch.hashCode() * 31;
++        return this.patch.isEmpty() ? this.prototype.hashCode() : this.prototype.hashCode() + this.patch.hashCode() * 31;
+     }
+ 
+     public String toString() {

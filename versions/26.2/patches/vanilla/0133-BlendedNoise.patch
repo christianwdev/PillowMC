@@ -1,0 +1,177 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
+index d67bea5..10daf82 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
+@@ -11,6 +11,7 @@ import net.minecraft.util.Mth;
+ import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.levelgen.DensityFunction;
+ import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
++import org.jspecify.annotations.Nullable;
+ 
+ public class BlendedNoise implements DensityFunction.SimpleFunction {
+ 
+@@ -29,14 +30,31 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+         })).apply(instance, BlendedNoise::createUnseeded);
+     });
+     public static final KeyDispatchDataCodec<BlendedNoise> CODEC = KeyDispatchDataCodec.<BlendedNoise>of(BlendedNoise.DATA_CODEC);
++    private static final double[] OCTAVE_SCALES = new double[16];
++    private static final double[] OCTAVE_INV_SCALES = new double[16];
++
++    static {
++        double scale = 1.0D;
++        for (int i = 0; i < 16; ++i) {
++            OCTAVE_SCALES[i] = scale;
++            OCTAVE_INV_SCALES[i] = 1.0D / scale;
++            scale /= 2.0D;
++        }
++    }
++
+     private final PerlinNoise minLimitNoise;
+     private final PerlinNoise maxLimitNoise;
+     private final PerlinNoise mainNoise;
++    private final @Nullable ImprovedNoise[] mainOctaves;
++    private final @Nullable ImprovedNoise[] minOctaves;
++    private final @Nullable ImprovedNoise[] maxOctaves;
+     private final double xzMultiplier;
+     private final double yMultiplier;
+     private final double xzFactor;
+     private final double yFactor;
+     private final double smearScaleMultiplier;
++    private final double smearYMultiplier;
++    private final double mainSmearYMultiplier;
+     private final double maxValue;
+     private final double xzScale;
+     private final double yScale;
+@@ -49,6 +67,16 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+         this.minLimitNoise = minLimitNoise;
+         this.maxLimitNoise = maxLimitNoise;
+         this.mainNoise = mainNoise;
++        this.mainOctaves = new ImprovedNoise[8];
++        for (int i = 0; i < 8; ++i) {
++            this.mainOctaves[i] = mainNoise.getOctaveNoise(i);
++        }
++        this.minOctaves = new ImprovedNoise[16];
++        this.maxOctaves = new ImprovedNoise[16];
++        for (int i = 0; i < 16; ++i) {
++            this.minOctaves[i] = minLimitNoise.getOctaveNoise(i);
++            this.maxOctaves[i] = maxLimitNoise.getOctaveNoise(i);
++        }
+         this.xzScale = xzScale;
+         this.yScale = yScale;
+         this.xzFactor = xzFactor;
+@@ -56,6 +84,8 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+         this.smearScaleMultiplier = smearScaleMultiplier;
+         this.xzMultiplier = 684.412D * this.xzScale;
+         this.yMultiplier = 684.412D * this.yScale;
++        this.smearYMultiplier = this.yMultiplier * this.smearScaleMultiplier;
++        this.mainSmearYMultiplier = this.smearYMultiplier / this.yFactor;
+         this.maxValue = minLimitNoise.maxBrokenValue(this.yMultiplier);
+     }
+ 
+@@ -76,56 +106,72 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+         double d3 = d0 / this.xzFactor;
+         double d4 = d1 / this.yFactor;
+         double d5 = d2 / this.xzFactor;
+-        double d6 = this.yMultiplier * this.smearScaleMultiplier;
+-        double d7 = d6 / this.yFactor;
+-        double d8 = 0.0D;
+-        double d9 = 0.0D;
++        double d6 = this.smearYMultiplier;
++        double d7 = this.mainSmearYMultiplier;
++
++        double[] scales = OCTAVE_SCALES;
++        double[] invScales = OCTAVE_INV_SCALES;
++        ImprovedNoise[] main = this.mainOctaves;
+         double d10 = 0.0D;
+-        boolean flag = true;
+-        double d11 = 1.0D;
+ 
+         for (int i = 0; i < 8; ++i) {
+-            ImprovedNoise improvednoise = this.mainNoise.getOctaveNoise(i);
+-
++            ImprovedNoise improvednoise = main[i];
+             if (improvednoise != null) {
+-                d10 += improvednoise.noise(PerlinNoise.wrap(d3 * d11), PerlinNoise.wrap(d4 * d11), PerlinNoise.wrap(d5 * d11), d7 * d11, d4 * d11) / d11;
++                double scale = scales[i];
++                double scaledY = d4 * scale;
++                d10 += improvednoise.noise(PerlinNoise.wrap(d3 * scale), PerlinNoise.wrap(scaledY), PerlinNoise.wrap(d5 * scale), d7 * scale, scaledY) * invScales[i];
+             }
+-
+-            d11 /= 2.0D;
+         }
+ 
+-        double d12 = (d10 / 10.0D + 1.0D) / 2.0D;
++        double d12 = (d10 / 10.0D + 1.0D) * 0.5D;
+         boolean flag1 = d12 >= 1.0D;
+         boolean flag2 = d12 <= 0.0D;
++        double d8 = 0.0D;
++        double d9 = 0.0D;
+ 
+-        d11 = 1.0D;
+-
+-        for (int j = 0; j < 16; ++j) {
+-            double d13 = PerlinNoise.wrap(d0 * d11);
+-            double d14 = PerlinNoise.wrap(d1 * d11);
+-            double d15 = PerlinNoise.wrap(d2 * d11);
+-            double d16 = d6 * d11;
+-
+-            if (!flag1) {
+-                ImprovedNoise improvednoise1 = this.minLimitNoise.getOctaveNoise(j);
+-
+-                if (improvednoise1 != null) {
+-                    d8 += improvednoise1.noise(d13, d14, d15, d16, d1 * d11) / d11;
++        if (!flag1 && !flag2) {
++            ImprovedNoise[] minArr = this.minOctaves;
++            ImprovedNoise[] maxArr = this.maxOctaves;
++            for (int j = 0; j < 16; ++j) {
++                double scale = scales[j];
++                double invScale = invScales[j];
++                double scaledY = d1 * scale;
++                double d13 = PerlinNoise.wrap(d0 * scale);
++                double d14 = PerlinNoise.wrap(scaledY);
++                double d15 = PerlinNoise.wrap(d2 * scale);
++                double d16 = d6 * scale;
++                ImprovedNoise minNoise = minArr[j];
++                if (minNoise != null) {
++                    d8 += minNoise.noise(d13, d14, d15, d16, scaledY) * invScale;
++                }
++                ImprovedNoise maxNoise = maxArr[j];
++                if (maxNoise != null) {
++                    d9 += maxNoise.noise(d13, d14, d15, d16, scaledY) * invScale;
+                 }
+             }
+-
+-            if (!flag2) {
+-                ImprovedNoise improvednoise2 = this.maxLimitNoise.getOctaveNoise(j);
+-
+-                if (improvednoise2 != null) {
+-                    d9 += improvednoise2.noise(d13, d14, d15, d16, d1 * d11) / d11;
++        } else if (!flag1) {
++            ImprovedNoise[] minArr = this.minOctaves;
++            for (int j = 0; j < 16; ++j) {
++                ImprovedNoise minNoise = minArr[j];
++                if (minNoise != null) {
++                    double scale = scales[j];
++                    double scaledY = d1 * scale;
++                    d8 += minNoise.noise(PerlinNoise.wrap(d0 * scale), PerlinNoise.wrap(scaledY), PerlinNoise.wrap(d2 * scale), d6 * scale, scaledY) * invScales[j];
++                }
++            }
++        } else if (!flag2) {
++            ImprovedNoise[] maxArr = this.maxOctaves;
++            for (int j = 0; j < 16; ++j) {
++                ImprovedNoise maxNoise = maxArr[j];
++                if (maxNoise != null) {
++                    double scale = scales[j];
++                    double scaledY = d1 * scale;
++                    d9 += maxNoise.noise(PerlinNoise.wrap(d0 * scale), PerlinNoise.wrap(scaledY), PerlinNoise.wrap(d2 * scale), d6 * scale, scaledY) * invScales[j];
+                 }
+             }
+-
+-            d11 /= 2.0D;
+         }
+ 
+-        return Mth.clampedLerp(d12, d8 / 512.0D, d9 / 512.0D) / 128.0D;
++        return Mth.clampedLerp(d12, d8 * (1.0D / 512.0D), d9 * (1.0D / 512.0D)) * (1.0D / 128.0D);
+     }
+ 
+     @Override

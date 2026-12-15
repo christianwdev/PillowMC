@@ -1,0 +1,36 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/OreVeinifier.java b/src/main/java/net/minecraft/world/level/levelgen/OreVeinifier.java
+index 773c2a5..be32fbd 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/OreVeinifier.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/OreVeinifier.java
+@@ -21,11 +21,18 @@ public final class OreVeinifier {
+     private OreVeinifier() {}
+ 
+     static NoiseChunk.BlockStateFiller create(DensityFunction veinToggle, DensityFunction veinRidged, DensityFunction veinGap, PositionalRandomFactory oreVeinsPositionalRandomFactory) {
+-        BlockState blockstate = SharedConstants.DEBUG_ORE_VEINS ? Blocks.AIR.defaultBlockState() : null;
++        final BlockState blockstate = SharedConstants.DEBUG_ORE_VEINS ? Blocks.AIR.defaultBlockState() : null;
++        final XoroshiroRandomSource.XoroshiroPositionalRandomFactory xoroshiroFactory =
++                oreVeinsPositionalRandomFactory instanceof XoroshiroRandomSource.XoroshiroPositionalRandomFactory factory ? factory : null;
++        final XoroshiroRandomSource reusableRandom = xoroshiroFactory != null ? new XoroshiroRandomSource(0L, 0L) : null;
+ 
+         return (densityfunction_functioncontext) -> {
+-            double d0 = veinToggle.compute(densityfunction_functioncontext);
+             int i = densityfunction_functioncontext.blockY();
++            // PillowMC: early Y-range reject before veinToggle.compute (COPPER is [0..50], IRON is [-60..-8])
++            if (i < -60 || i > 50 || (i > -8 && i < 0)) {
++                return blockstate;
++            }
++            double d0 = veinToggle.compute(densityfunction_functioncontext);
+             OreVeinifier.VeinType oreveinifier_veintype = d0 > 0.0D ? OreVeinifier.VeinType.COPPER : OreVeinifier.VeinType.IRON;
+             double d1 = Math.abs(d0);
+             int j = oreveinifier_veintype.maxY - i;
+@@ -38,7 +45,9 @@ public final class OreVeinifier {
+                 if (d1 + d2 < (double) 0.4F) {
+                     return blockstate;
+                 } else {
+-                    RandomSource randomsource = oreVeinsPositionalRandomFactory.at(densityfunction_functioncontext.blockX(), i, densityfunction_functioncontext.blockZ());
++                    RandomSource randomsource = xoroshiroFactory != null
++                            ? xoroshiroFactory.atInto(densityfunction_functioncontext.blockX(), i, densityfunction_functioncontext.blockZ(), reusableRandom)
++                            : oreVeinsPositionalRandomFactory.at(densityfunction_functioncontext.blockX(), i, densityfunction_functioncontext.blockZ());
+ 
+                     if (randomsource.nextFloat() > 0.7F) {
+                         return blockstate;

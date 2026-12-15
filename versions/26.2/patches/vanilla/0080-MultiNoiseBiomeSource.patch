@@ -1,0 +1,59 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
+index 361d5f8..eab7965 100644
+--- a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
++++ b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
+@@ -13,6 +13,7 @@ import net.minecraft.core.Holder;
+ import net.minecraft.core.QuartPos;
+ import net.minecraft.resources.ResourceKey;
+ import net.minecraft.util.VisibleForDebug;
++import net.minecraft.world.level.levelgen.DensityFunction;
+ import net.minecraft.world.level.levelgen.NoiseRouterData;
+ 
+ public class MultiNoiseBiomeSource extends BiomeSource {
+@@ -24,6 +25,7 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+         return multinoisebiomesource.parameters;
+     });
+     private final Either<Climate.ParameterList<Holder<Biome>>, Holder<MultiNoiseBiomeSourceParameterList>> parameters;
++    private volatile Climate.ParameterList<Holder<Biome>> cachedParameters;
+ 
+     private MultiNoiseBiomeSource(Either<Climate.ParameterList<Holder<Biome>>, Holder<MultiNoiseBiomeSourceParameterList>> parameters) {
+         this.parameters = parameters;
+@@ -38,11 +40,16 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+     }
+ 
+     private Climate.ParameterList<Holder<Biome>> parameters() {
+-        return (Climate.ParameterList) this.parameters.map((climate_parameterlist) -> {
+-            return climate_parameterlist;
+-        }, (holder) -> {
+-            return ((MultiNoiseBiomeSourceParameterList) holder.value()).parameters();
+-        });
++        Climate.ParameterList<Holder<Biome>> cached = this.cachedParameters;
++        if (cached == null) {
++            cached = (Climate.ParameterList) this.parameters.map((climate_parameterlist) -> {
++                return climate_parameterlist;
++            }, (holder) -> {
++                return ((MultiNoiseBiomeSourceParameterList) holder.value()).parameters();
++            });
++            this.cachedParameters = cached;
++        }
++        return cached;
+     }
+ 
+     @Override
+@@ -63,7 +70,15 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+ 
+     @Override
+     public Holder<Biome> getNoiseBiome(int quartX, int quartY, int quartZ, Climate.Sampler sampler) {
+-        return this.getNoiseBiome(sampler.sample(quartX, quartY, quartZ));
++        DensityFunction.SinglePointContext ctx = new DensityFunction.SinglePointContext(
++                QuartPos.toBlock(quartX), QuartPos.toBlock(quartY), QuartPos.toBlock(quartZ));
++        return this.parameters().findValueRaw(
++                Climate.quantizeCoord((float) sampler.temperature().compute(ctx)),
++                Climate.quantizeCoord((float) sampler.humidity().compute(ctx)),
++                Climate.quantizeCoord((float) sampler.continentalness().compute(ctx)),
++                Climate.quantizeCoord((float) sampler.erosion().compute(ctx)),
++                Climate.quantizeCoord((float) sampler.depth().compute(ctx)),
++                Climate.quantizeCoord((float) sampler.weirdness().compute(ctx)));
+     }
+ 
+     @VisibleForDebug

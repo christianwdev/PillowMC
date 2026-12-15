@@ -118,13 +118,31 @@ foreach ($rel in $untracked) {
         Write-Host "Exported vanilla patch: $patchName ($subRel)"
         $vIdx++
     } else {
-        # Original PillowMC class: sync back to version-specific dir if present/new, or common/ if owned by common/
+        # Original PillowMC class: sync back to version-specific dir if present, else sharedGroup dir, else common/, else version-specific (new)
         $relWin = $subRel -replace '/', '\'
         $verDst = Join-Path $versionSrcRoot $relWin
         $commonDst = Join-Path $commonSrcRoot $relWin
+        $sharedMatch = $null
+        $sharedGroupName = $null
+        if ($descriptor.sharedGroups -and $registry.sharedSourceDirs) {
+            foreach ($grp in $descriptor.sharedGroups) {
+                $grpProp = $registry.sharedSourceDirs.PSObject.Properties[$grp]
+                if ($grpProp) {
+                    $cand = Join-Path (Join-Path $repoRoot ($grpProp.Value -replace '/', '\')) $relWin
+                    if (Test-Path $cand) {
+                        $sharedMatch = $cand
+                        $sharedGroupName = $grp
+                        break
+                    }
+                }
+            }
+        }
         if (Test-Path $verDst) {
             $dst = $verDst
             $scope = "version $Version"
+        } elseif ($sharedMatch) {
+            $dst = $sharedMatch
+            $scope = "shared:$sharedGroupName"
         } elseif (Test-Path $commonDst) {
             $dst = $commonDst
             $scope = "common"

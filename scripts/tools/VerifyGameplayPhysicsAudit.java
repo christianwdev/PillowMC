@@ -49,7 +49,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.AbortableIterationConsumer;
 import net.minecraft.util.ClassInstanceMultiMap;
-import net.minecraft.util.Continuation;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
@@ -77,8 +76,6 @@ import net.minecraft.world.entity.schedule.Activity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.component.BrewingFuel;
-import net.minecraft.world.item.component.MobVisibility;
 import net.minecraft.world.item.crafting.AbstractCookingRecipe;
 import net.minecraft.world.item.crafting.CookingBookCategory;
 import net.minecraft.world.item.crafting.Ingredient;
@@ -118,7 +115,6 @@ import net.minecraft.world.level.block.entity.HopperBatch;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
-import net.minecraft.world.level.blockscan.BlockScanUtils;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -441,7 +437,13 @@ public final class VerifyGameplayPhysicsAudit {
     private static final class DummyLiving extends LivingEntity {
         List<ItemStack> dropped;
         protected DummyLiving() { super(null, null); }
-        @Override public ItemEntity createItemStackToDrop(ItemStack stack, boolean dropAround, boolean includeThrowerName) {
+        // 26.3+: EntityEquipment.dropAll calls createItemStackToDrop
+        public ItemEntity createItemStackToDrop(ItemStack stack, boolean dropAround, boolean includeThrowerName) {
+            dropped.add(stack);
+            return null;
+        }
+        // 26.2: EntityEquipment.dropAll calls drop(ItemStack, boolean, boolean)
+        public ItemEntity drop(ItemStack stack, boolean dropAround, boolean includeThrowerName) {
             dropped.add(stack);
             return null;
         }
@@ -573,6 +575,17 @@ public final class VerifyGameplayPhysicsAudit {
                         cob.getfield(thisDesc, "state", stateDesc);
                         cob.areturn();
                     });
+            try {
+                Class<?> pbCls = Class.forName("net.minecraft.world.item.alchemy.PotionBrewing");
+                var pbDesc = java.lang.constant.ClassDesc.ofDescriptor(pbCls.descriptorString());
+                cb.withMethodBody("potionBrewing", java.lang.constant.MethodTypeDesc.of(pbDesc),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                            cob.getstatic(pbDesc, "EMPTY", pbDesc);
+                            cob.areturn();
+                        });
+            } catch (ClassNotFoundException ignored) {
+                // MC 26.3+ removed PotionBrewing
+            }
             for (Method m : StubServerLevelState.class.getDeclaredMethods()) {
                 if (m.isSynthetic() || m.isBridge() || !java.lang.reflect.Modifier.isPublic(m.getModifiers())) continue;
                 var retType = m.getReturnType();
@@ -672,7 +685,17 @@ public final class VerifyGameplayPhysicsAudit {
                 return Registries.RECIPE.equals(key) ? Optional.of((HolderLookup.RegistryLookup<T>) emptyLookup) : Optional.empty();
             }
         };
-        return new RecipeManager(provider);
+        RecipeManager mgr = new RecipeManager(provider);
+        try {
+            // MC 26.2 initializes RecipeManager.recipes to immutable RecipeMap.EMPTY
+            Method createIterable = RecipeMap.class.getMethod("create", Iterable.class);
+            mgr.recipes = (RecipeMap) createIterable.invoke(null, List.of());
+        } catch (NoSuchMethodException ignored) {
+            // MC 26.3+ RecipeManager(provider) already initializes a mutable RecipeMap
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+        return mgr;
     }
 
     private static ServerLevel newStubLevel() throws Exception {
@@ -684,7 +707,7 @@ public final class VerifyGameplayPhysicsAudit {
         Field randomF = Level.class.getDeclaredField("random");
         randomF.setAccessible(true);
         randomF.set(lvl, new net.minecraft.world.level.levelgen.LegacyRandomSource(42L));
-        ServerChunkCache nullScc = (ServerChunkCache) UNSAFE.allocateInstance(ChunkNowStubCache.class);
+        ServerChunkCache nullScc = allocateChunkNowStubCache(null);
         Field csF = ServerLevel.class.getDeclaredField("chunkSource");
         csF.setAccessible(true);
         csF.set(lvl, nullScc);
@@ -1567,8 +1590,7 @@ public final class VerifyGameplayPhysicsAudit {
             beMap.put(new BlockPos(0, 65, 0), chest);
             beMapF.set(chunk, beMap);
 
-            ServerChunkCache stubScc = (ServerChunkCache) UNSAFE.allocateInstance(ChunkNowStubCache.class);
-            ((ChunkNowStubCache) stubScc).onlyChunk = chunk;
+            ServerChunkCache stubScc = allocateChunkNowStubCache(chunk);
             Field chunkSourceF = ServerLevel.class.getDeclaredField("chunkSource");
             chunkSourceF.setAccessible(true);
             chunkSourceF.set(compLevel, stubScc);
@@ -1772,10 +1794,42 @@ public final class VerifyGameplayPhysicsAudit {
                 "Reading slot 0 on deferred HopperBatch must auto-release and flush 2 items, got " + readSlot0 + " / " + bbAuto.getItem(0));
     }
 
-    private static final class ChunkNowStubCache extends ServerChunkCache {
-        LevelChunk onlyChunk;
-        ChunkNowStubCache() { super(null, null, null, null, null, null, 0, 0, false, null); }
-        @Override public LevelChunk getChunkNow(int cx, int cz) { return (cx == 0 && cz == 0) ? onlyChunk : null; }
+    private static volatile Class<?> CHUNK_NOW_STUB_CACHE_CLASS;
+
+    private static ServerChunkCache allocateChunkNowStubCache(LevelChunk onlyChunk) throws Exception {
+        Class<?> cls = CHUNK_NOW_STUB_CACHE_CLASS;
+        if (cls == null) {
+            var thisDesc = java.lang.constant.ClassDesc.of("VerifyGameplayPhysicsAudit$DynChunkNowStubCache");
+            var superDesc = java.lang.constant.ClassDesc.ofDescriptor(ServerChunkCache.class.descriptorString());
+            var chunkDesc = java.lang.constant.ClassDesc.ofDescriptor(LevelChunk.class.descriptorString());
+            byte[] bytes = java.lang.classfile.ClassFile.of().build(thisDesc, cb -> {
+                cb.withFlags(java.lang.reflect.AccessFlag.PUBLIC, java.lang.reflect.AccessFlag.FINAL);
+                cb.withSuperclass(superDesc);
+                cb.withField("onlyChunk", chunkDesc, java.lang.classfile.ClassFile.ACC_PUBLIC);
+                cb.withMethodBody("getChunkNow",
+                        java.lang.constant.MethodTypeDesc.of(chunkDesc, java.lang.constant.ConstantDescs.CD_int, java.lang.constant.ConstantDescs.CD_int),
+                        java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                            var retNull = cob.newLabel();
+                            cob.iload(1);
+                            cob.ifne(retNull);
+                            cob.iload(2);
+                            cob.ifne(retNull);
+                            cob.aload(0);
+                            cob.getfield(thisDesc, "onlyChunk", chunkDesc);
+                            cob.areturn();
+                            cob.labelBinding(retNull);
+                            cob.aconst_null();
+                            cob.areturn();
+                        });
+            });
+            cls = java.lang.invoke.MethodHandles.lookup()
+                    .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                    .lookupClass();
+            CHUNK_NOW_STUB_CACHE_CLASS = cls;
+        }
+        ServerChunkCache scc = (ServerChunkCache) UNSAFE.allocateInstance(cls);
+        cls.getField("onlyChunk").set(scc, onlyChunk);
+        return scc;
     }
 
     // 7. Furnace burn() & serverTick(): FurnaceStartSmeltEvent mirror mutation, FurnaceSmeltEvent mirror/input/output
@@ -1965,7 +2019,7 @@ public final class VerifyGameplayPhysicsAudit {
                 return Registries.RECIPE.equals(key) ? Optional.of((HolderLookup.RegistryLookup<T>) emptyLookup) : Optional.empty();
             }
         };
-        RecipeManager mgr = new RecipeManager(provider);
+        RecipeManager mgr = newEmptyRecipeManager();
         RecipeMap map = mgr.recipes;
 
         ResourceKey<Recipe<?>> k1 = ResourceKey.create(Registries.RECIPE, Identifier.fromNamespaceAndPath("pillow", "iter_smelt_1"));
@@ -2170,23 +2224,21 @@ public final class VerifyGameplayPhysicsAudit {
         EntitySection<EntityAccess> sec2 = new EntitySection<>(EntityAccess.class, Visibility.TICKING);
         sec2.add(e1); sec2.add(e2); sec2.add(e3);
         seen.clear();
-        sec2.getEntities(new AABB(0, 0, 0, 2, 2, 2), e -> {
+        sec2.getEntities(new AABB(0, 0, 0, 2, 2, 2), AbortableIterationConsumer.forConsumer(e -> {
             seen.add(e.getId());
             if (e.getId() == 1) { sec2.remove(e1); sec2.add(e4); }
-            return Continuation.CONTINUE;
-        });
+        }));
         check(seen.equals(List.of(1, 2, 3)), "getEntities(AABB) remove-A+add-D must visit [1,2,3], seen=" + seen);
 
         // 3. getEntities(EntityTypeTest): (a) callback add bounded, (b) custom tryCast removing A and returning null on [A,B,C]!
         EntitySection<EntityAccess> sec3 = new EntitySection<>(EntityAccess.class, Visibility.TICKING);
         sec3.add(e1); sec3.add(e2);
         seen.clear();
-        sec3.getEntities(EntityTypeTest.forClass(StubAccess.class), new AABB(0, 0, 0, 2, 2, 2), e -> {
+        sec3.getEntities(EntityTypeTest.forClass(StubAccess.class), new AABB(0, 0, 0, 2, 2, 2), AbortableIterationConsumer.forConsumer(e -> {
             seen.add(e.getId());
             if (seen.size() > 20) throw new AssertionError("Infinite loop in getEntities(TypeTest)!");
             sec3.add(new StubAccess(nextId.incrementAndGet(), UUID.randomUUID(), unit));
-            return Continuation.CONTINUE;
-        });
+        }));
         check(seen.equals(List.of(1, 2)), "getEntities(TypeTest) callback-add must terminate in bounded steps, seen=" + seen);
 
         EntitySection<EntityAccess> secTryCast = new EntitySection<>(EntityAccess.class, Visibility.TICKING);
@@ -2206,10 +2258,9 @@ public final class VerifyGameplayPhysicsAudit {
                 return StubAccess.class;
             }
         };
-        secTryCast.getEntities(mutatingTypeTest, new AABB(0, 0, 0, 2, 2, 2), e -> {
+        secTryCast.getEntities(mutatingTypeTest, new AABB(0, 0, 0, 2, 2, 2), AbortableIterationConsumer.forConsumer(e -> {
             seen.add(e.getId());
-            return Continuation.CONTINUE;
-        });
+        }));
         check(seen.equals(List.of(2, 3)),
                 "getEntities(EntityTypeTest) where tryCast(A) removes A and returns null must still visit [2,3] with zero IOOBE! seen=" + seen);
 
@@ -2488,7 +2539,32 @@ public final class VerifyGameplayPhysicsAudit {
     }
 
     // 12. BlockScanUtils: SingleValuePalette, SEPARATE same-palette row refresh, SEPARATE palette-growth, and flat-array path
-    private static void verifyBlockScanUtilsMutationSafety() {
+    private static void verifyBlockScanUtilsMutationSafety() throws Exception {
+        Class<?> scanUtilsClass;
+        Class<?> consumerClass;
+        Method findInSection;
+        Object contContinue;
+        try {
+            scanUtilsClass = Class.forName("net.minecraft.world.level.blockscan.BlockScanUtils");
+            consumerClass = Class.forName("net.minecraft.world.level.blockscan.BlockStateConsumer");
+            findInSection = scanUtilsClass.getMethod("findBlocksInSection",
+                    LevelChunkSection.class, BlockPos.class,
+                    int.class, int.class, int.class, int.class, int.class, int.class,
+                    java.util.function.Predicate.class, consumerClass);
+            contContinue = Class.forName("net.minecraft.util.Continuation").getField("CONTINUE").get(null);
+        } catch (ClassNotFoundException ignored) {
+            // MC 26.2 does not have BlockScanUtils / Continuation
+            return;
+        }
+        java.util.function.Function<java.util.function.BiConsumer<BlockPos, BlockState>, Object> wrapConsumer =
+                cb -> Proxy.newProxyInstance(consumerClass.getClassLoader(), new Class<?>[]{consumerClass},
+                        (proxy, method, args) -> {
+                            if (args != null && args.length == 2 && args[0] instanceof BlockPos p && args[1] instanceof BlockState s) {
+                                cb.accept(p, s);
+                                return contContinue;
+                            }
+                            return null;
+                        });
         Strategy<BlockState> strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
 
         // Case 1: SingleValuePalette mutated mid-scan
@@ -2496,15 +2572,14 @@ public final class VerifyGameplayPhysicsAudit {
         LevelChunkSection singleSec = new LevelChunkSection(singleContainer, null);
         check(singleSec.getSingleBlockState() == Blocks.STONE.defaultBlockState(), "Expected SingleValuePalette");
         List<BlockPos> visitedSingle = new ArrayList<>();
-        BlockScanUtils.findBlocksInSection(singleSec, BlockPos.ZERO, 0, 0, 0, 3, 0, 0,
-                bs -> bs.is(Blocks.STONE),
-                (pos, bs) -> {
+        findInSection.invoke(null, singleSec, BlockPos.ZERO, 0, 0, 0, 3, 0, 0,
+                (java.util.function.Predicate<BlockState>) bs -> bs.is(Blocks.STONE),
+                wrapConsumer.apply((pos, bs) -> {
                     visitedSingle.add(pos.immutable());
                     if (pos.getX() == 0) {
                         singleSec.setBlockState(1, 0, 0, Blocks.AIR.defaultBlockState(), false);
                     }
-                    return Continuation.CONTINUE;
-                });
+                }));
         check(visitedSingle.equals(List.of(new BlockPos(0, 0, 0), new BlockPos(2, 0, 0), new BlockPos(3, 0, 0))),
                 "SingleValuePalette scan must observe consumer mutation at (1,0,0), got " + visitedSingle);
 
@@ -2517,16 +2592,15 @@ public final class VerifyGameplayPhysicsAudit {
         samePalSec.setBlockState(4, 0, 0, Blocks.DIRT.defaultBlockState(), false);
         int palSizeBefore = samePalContainer.fastPaletteSize();
         List<BlockPos> visitedSamePal = new ArrayList<>();
-        BlockScanUtils.findBlocksInSection(samePalSec, BlockPos.ZERO, 0, 0, 0, 4, 0, 0,
-                bs -> bs.is(Blocks.STONE),
-                (pos, bs) -> {
+        findInSection.invoke(null, samePalSec, BlockPos.ZERO, 0, 0, 0, 4, 0, 0,
+                (java.util.function.Predicate<BlockState>) bs -> bs.is(Blocks.STONE),
+                wrapConsumer.apply((pos, bs) -> {
                     visitedSamePal.add(pos.immutable());
                     if (pos.getX() == 0) {
                         // Mutate (1,0,0) to existing palette entry DIRT (no palette growth!)
                         samePalSec.setBlockState(1, 0, 0, Blocks.DIRT.defaultBlockState(), false);
                     }
-                    return Continuation.CONTINUE;
-                });
+                }));
         check(samePalContainer.fastPaletteSize() == palSizeBefore, "Same-palette test must NOT grow palette");
         check(visitedSamePal.equals(List.of(new BlockPos(0, 0, 0), new BlockPos(2, 0, 0))),
                 "4-bit SWAR same-palette row refresh must observe mutation at (1,0,0), got " + visitedSamePal);
@@ -2539,15 +2613,14 @@ public final class VerifyGameplayPhysicsAudit {
         growPalSec.setBlockState(2, 0, 0, Blocks.STONE.defaultBlockState(), false);
         int palSizeGrowBefore = growPalContainer.fastPaletteSize();
         List<BlockPos> visitedGrowPal = new ArrayList<>();
-        BlockScanUtils.findBlocksInSection(growPalSec, BlockPos.ZERO, 0, 0, 0, 3, 0, 0,
-                bs -> bs.is(Blocks.STONE),
-                (pos, bs) -> {
+        findInSection.invoke(null, growPalSec, BlockPos.ZERO, 0, 0, 0, 3, 0, 0,
+                (java.util.function.Predicate<BlockState>) bs -> bs.is(Blocks.STONE),
+                wrapConsumer.apply((pos, bs) -> {
                     visitedGrowPal.add(pos.immutable());
                     if (pos.getX() == 0) {
                         growPalSec.setBlockState(1, 0, 0, Blocks.GOLD_BLOCK.defaultBlockState(), false);
                     }
-                    return Continuation.CONTINUE;
-                });
+                }));
         check(growPalContainer.fastPaletteSize() > palSizeGrowBefore, "Palette-growth test must actually grow palette");
         check(visitedGrowPal.equals(List.of(new BlockPos(0, 0, 0), new BlockPos(2, 0, 0))),
                 "4-bit SWAR palette-growth fallback must observe mutation at (1,0,0), got " + visitedGrowPal);
@@ -2562,9 +2635,9 @@ public final class VerifyGameplayPhysicsAudit {
         flatSec.setBlockState(3, 0, 0, Blocks.STONE.defaultBlockState(), false);
         check(flatSec.getFlatIdsOrNull() != null, "Expected active flat short[4096] staging array");
         List<BlockPos> visitedFlat = new ArrayList<>();
-        BlockScanUtils.findBlocksInSection(flatSec, BlockPos.ZERO, 0, 0, 0, 3, 0, 0,
-                bs -> bs.is(Blocks.STONE),
-                (pos, bs) -> {
+        findInSection.invoke(null, flatSec, BlockPos.ZERO, 0, 0, 0, 3, 0, 0,
+                (java.util.function.Predicate<BlockState>) bs -> bs.is(Blocks.STONE),
+                wrapConsumer.apply((pos, bs) -> {
                     visitedFlat.add(pos.immutable());
                     if (pos.getX() == 0) {
                         flatSec.setBlockState(1, 0, 0, Blocks.DIRT.defaultBlockState(), false);
@@ -2573,8 +2646,7 @@ public final class VerifyGameplayPhysicsAudit {
                         check(flatSec.getFlatIdsOrNull() == null, "getStates() must pack flat array");
                         flatSec.setBlockState(2, 0, 0, Blocks.GOLD_BLOCK.defaultBlockState(), false);
                     }
-                    return Continuation.CONTINUE;
-                });
+                }));
         check(visitedFlat.equals(List.of(new BlockPos(0, 0, 0), new BlockPos(3, 0, 0))),
                 "Flat-array scan must observe mutations and flat->packed transition, got " + visitedFlat);
     }
@@ -2777,16 +2849,13 @@ public final class VerifyGameplayPhysicsAudit {
             ServerLevel brewLevel = newStubLevel();
             BlockPos pos = new BlockPos(0, 64, 0);
             BlockState standState = Blocks.BREWING_STAND.defaultBlockState();
-            BrewingStandBlockEntity stand = new BrewingStandBlockEntity(pos, standState) {
-                @Override protected int getUses(ServerLevel level, BrewingFuel brewingFuel) { return 20; }
-                @Override protected float getSpeedMultiplier(ServerLevel level, BrewingFuel brewingFuel) { return 1.0F; }
-            };
+            BrewingStandBlockEntity stand = createBrewingStandCompat(pos, standState);
             stand.setLevel(brewLevel);
             stand.fuel = 0;
             stand.brewTime = 0;
 
             ItemStack fuelStack = new ItemStack(Items.BLAZE_POWDER, 1);
-            fuelStack.set(DataComponents.BREWING_FUEL, (BrewingFuel) UNSAFE.allocateInstance(BrewingFuel.class));
+            attachBrewingFuelCompat(fuelStack);
 
             Field itemsF = BrewingStandBlockEntity.class.getDeclaredField("items");
             itemsF.setAccessible(true);
@@ -2908,11 +2977,11 @@ public final class VerifyGameplayPhysicsAudit {
         // Allocate an exact ServerPlayer (so candidate.getClass() == ServerPlayer.class!)
         ServerPlayer player = (ServerPlayer) UNSAFE.allocateInstance(ServerPlayer.class);
         EntityEquipment playerEq = new EntityEquipment();
-        // Give player WHEAT in main hand AND a helmet with MOB_VISIBILITY = 6.0F for EntityTypes.COW!
+        // Give player WHEAT in main hand AND (on 26.3+) a helmet with MOB_VISIBILITY = 6.0F for EntityTypes.COW!
         playerEq.set(EquipmentSlot.MAINHAND, new ItemStack(Items.WHEAT, 1));
         ItemStack visHelmet = new ItemStack(Items.LEATHER_HELMET, 1);
         visHelmet.set(DataComponents.EQUIPPABLE, Equippable.builder(EquipmentSlot.HEAD).build());
-        visHelmet.set(DataComponents.MOB_VISIBILITY, new MobVisibility(HolderSet.direct(EntityTypes.COW.builtInRegistryHolder()), 6.0F));
+        boolean hasMobVisibility = setMobVisibilityCompat(visHelmet, HolderSet.direct(EntityTypes.COW.builtInRegistryHolder()), 6.0F);
         playerEq.set(EquipmentSlot.HEAD, visHelmet);
 
         Field eqF = LivingEntity.class.getDeclaredField("equipment");
@@ -2997,16 +3066,18 @@ public final class VerifyGameplayPhysicsAudit {
         check(farResult == null && predicateCalls.get() == 0,
                 "TemptGoal must reject equipped ServerPlayer beyond 10*range BEFORE invoking item predicate! calls=" + predicateCalls.get());
 
-        // Case 2: Equipped player at x=50 (between range=10 and 6*range=60) -> MUST be tempted via MOB_VISIBILITY=6.0!
-        posF.set(player, new Vec3(50.0, 64.0, 0.0));
-        predicateCalls.set(0);
-        Player midResult = (Player) findNearest.invoke(goal, level, 10.0D);
-        check(midResult == player && predicateCalls.get() > 0,
-                "TemptGoal must tempt equipped ServerPlayer at 50 blocks with MOB_VISIBILITY=6.0! matched=" + (midResult == player) + " calls=" + predicateCalls.get());
+        if (hasMobVisibility) {
+            // Case 2: Equipped player at x=50 (between range=10 and 6*range=60) -> MUST be tempted via MOB_VISIBILITY=6.0!
+            posF.set(player, new Vec3(50.0, 64.0, 0.0));
+            predicateCalls.set(0);
+            Player midResult = (Player) findNearest.invoke(goal, level, 10.0D);
+            check(midResult == player && predicateCalls.get() > 0,
+                    "TemptGoal must tempt equipped ServerPlayer at 50 blocks with MOB_VISIBILITY=6.0! matched=" + (midResult == player) + " calls=" + predicateCalls.get());
 
-        posF.set(player, new Vec3(61.0, 64.0, 0.0));
-        check(findNearest.invoke(goal, level, 10.0D) == null,
-                "TemptGoal must still enforce the actual 6x visibility range inside the 10x bound");
+            posF.set(player, new Vec3(61.0, 64.0, 0.0));
+            check(findNearest.invoke(goal, level, 10.0D) == null,
+                    "TemptGoal must still enforce the actual 6x visibility range inside the 10x bound");
+        }
 
         // Case 3 & 4: Unequipped ServerPlayer (real PlayerEquipment with empty hands/armor -> getNonEmptyEquipmentMask() == 0)
         // Must be capped at max(range, 2.0) BEFORE calling item predicate, and NOT rejected inside max(range, 2.0)!
@@ -3043,12 +3114,100 @@ public final class VerifyGameplayPhysicsAudit {
         check(unequipMinFloor == player && unequipPredCalls.get() > 0,
                 "TemptGoal must honor max(range, 2.0) minimum distance floor for unequipped player!");
 
-        // Construct this last because MobVisibility tracks non-finite components for the lifetime of the JVM.
-        visHelmet.set(DataComponents.MOB_VISIBILITY, new MobVisibility(HolderSet.direct(EntityTypes.COW.builtInRegistryHolder()), Float.NaN));
-        emptyPlayerEq.set(EquipmentSlot.HEAD, visHelmet);
-        posF.set(player, new Vec3(105.0, 64.0, 0.0));
-        check(Double.isNaN(player.getVisibilityPercent(level, mob)), "Expected NaN visibility from the equipped helmet");
-        check(findNearest.invoke(anyItemGoal, level, 10.0D) == player,
-                "TemptGoal must preserve the vanilla distance comparison for NaN visibility beyond 10x range");
+        if (hasMobVisibility) {
+            // Construct this last because MobVisibility tracks non-finite components for the lifetime of the JVM.
+            setMobVisibilityCompat(visHelmet, HolderSet.direct(EntityTypes.COW.builtInRegistryHolder()), Float.NaN);
+            emptyPlayerEq.set(EquipmentSlot.HEAD, visHelmet);
+            posF.set(player, new Vec3(105.0, 64.0, 0.0));
+            check(Double.isNaN(getVisibilityPercentCompat(player, level, mob)), "Expected NaN visibility from the equipped helmet");
+            check(findNearest.invoke(anyItemGoal, level, 10.0D) == player,
+                    "TemptGoal must preserve the vanilla distance comparison for NaN visibility beyond 10x range");
+        }
+    }
+
+    private static BrewingStandBlockEntity createBrewingStandCompat(BlockPos pos, BlockState state) throws Exception {
+        Class<?> fuelCls;
+        try {
+            fuelCls = Class.forName("net.minecraft.world.item.component.BrewingFuel");
+        } catch (ClassNotFoundException ignored) {
+            return new BrewingStandBlockEntity(pos, state);
+        }
+        var thisDesc = java.lang.constant.ClassDesc.of("VerifyGameplayPhysicsAudit$DynBrewingStand");
+        var superDesc = java.lang.constant.ClassDesc.ofDescriptor(BrewingStandBlockEntity.class.descriptorString());
+        var posDesc = java.lang.constant.ClassDesc.ofDescriptor(BlockPos.class.descriptorString());
+        var stateDesc = java.lang.constant.ClassDesc.ofDescriptor(BlockState.class.descriptorString());
+        var levelDesc = java.lang.constant.ClassDesc.ofDescriptor(ServerLevel.class.descriptorString());
+        var fuelDesc = java.lang.constant.ClassDesc.ofDescriptor(fuelCls.descriptorString());
+        byte[] bytes = java.lang.classfile.ClassFile.of().build(thisDesc, cb -> {
+            cb.withFlags(java.lang.reflect.AccessFlag.PUBLIC, java.lang.reflect.AccessFlag.FINAL);
+            cb.withSuperclass(superDesc);
+            cb.withMethodBody("<init>",
+                    java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, posDesc, stateDesc),
+                    java.lang.classfile.ClassFile.ACC_PUBLIC, cob -> {
+                        cob.aload(0);
+                        cob.aload(1);
+                        cob.aload(2);
+                        cob.invokespecial(superDesc, "<init>",
+                                java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, posDesc, stateDesc));
+                        cob.return_();
+                    });
+            cb.withMethodBody("getUses",
+                    java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_int, levelDesc, fuelDesc),
+                    java.lang.classfile.ClassFile.ACC_PROTECTED, cob -> {
+                        cob.bipush(20);
+                        cob.ireturn();
+                    });
+            cb.withMethodBody("getSpeedMultiplier",
+                    java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_float, levelDesc, fuelDesc),
+                    java.lang.classfile.ClassFile.ACC_PROTECTED, cob -> {
+                        cob.fconst_1();
+                        cob.freturn();
+                    });
+        });
+        Class<?> cls = java.lang.invoke.MethodHandles.lookup()
+                .defineHiddenClass(bytes, true, java.lang.invoke.MethodHandles.Lookup.ClassOption.NESTMATE)
+                .lookupClass();
+        return (BrewingStandBlockEntity) cls.getConstructor(BlockPos.class, BlockState.class).newInstance(pos, state);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void attachBrewingFuelCompat(ItemStack fuelStack) throws Exception {
+        try {
+            Class<?> fuelCls = Class.forName("net.minecraft.world.item.component.BrewingFuel");
+            net.minecraft.core.component.DataComponentType type =
+                    (net.minecraft.core.component.DataComponentType) DataComponents.class.getField("BREWING_FUEL").get(null);
+            fuelStack.set(type, UNSAFE.allocateInstance(fuelCls));
+        } catch (ClassNotFoundException | NoSuchFieldException ignored) {
+            // MC 26.2 checks ItemTags.BREWING_FUEL; bind the tag on BLAZE_POWDER for standalone runs without datapacks
+            Object tagKey = net.minecraft.tags.ItemTags.class.getField("BREWING_FUEL").get(null);
+            Holder.Reference<?> holder = Items.BLAZE_POWDER.builtInRegistryHolder();
+            Method bindTags = Holder.Reference.class.getDeclaredMethod("bindTags", java.util.Collection.class);
+            bindTags.setAccessible(true);
+            bindTags.invoke(holder, List.of(tagKey));
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static boolean setMobVisibilityCompat(ItemStack stack, HolderSet<?> types, float multiplier) throws Exception {
+        try {
+            Class<?> visCls = Class.forName("net.minecraft.world.item.component.MobVisibility");
+            net.minecraft.core.component.DataComponentType type =
+                    (net.minecraft.core.component.DataComponentType) DataComponents.class.getField("MOB_VISIBILITY").get(null);
+            Object vis = visCls.getConstructor(HolderSet.class, float.class).newInstance(types, multiplier);
+            stack.set(type, vis);
+            return true;
+        } catch (ClassNotFoundException | NoSuchFieldException ignored) {
+            return false;
+        }
+    }
+
+    private static double getVisibilityPercentCompat(LivingEntity target, ServerLevel level, Entity looking) throws Exception {
+        try {
+            return (Double) LivingEntity.class.getMethod("getVisibilityPercent", ServerLevel.class, Entity.class)
+                    .invoke(target, level, looking);
+        } catch (NoSuchMethodException ignored) {
+            return (Double) LivingEntity.class.getMethod("getVisibilityPercent", Entity.class)
+                    .invoke(target, looking);
+        }
     }
 }

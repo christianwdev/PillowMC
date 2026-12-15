@@ -1,0 +1,246 @@
+diff --git a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 79c215b..1cbb1aa 100644
+--- a/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/src/main/java/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -35,6 +35,32 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     @Override
+     public void shapeUpdate(Direction direction, BlockState neighborState, BlockPos pos, BlockPos neighborPos, @Block.UpdateFlags int updateFlags, int updateLimit) {
++        // PillowMC: non-loading zero-allocation fast exit for top-level no-op shape updates (e.g. stone/air/andesite during bulk edits).
++        // Uses getChunkNow + UNKNOWN ticket epoch check so unloaded or unticketed chunks always go through addAndRun at count==1.
++        if (this.count == 0 && this.debugListener == null && this.maxChainedNeighborUpdates != 0
++                && this.level.getClass() == net.minecraft.server.level.ServerLevel.class
++                && pos != null && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)
++                && neighborPos != null && (neighborPos.getClass() == BlockPos.class || neighborPos.getClass() == BlockPos.MutableBlockPos.class)) {
++            net.minecraft.server.level.ServerLevel sl = (net.minecraft.server.level.ServerLevel) this.level;
++            if (!sl.captureTreeGeneration && !sl.captureBlockStates && !sl.isDebug()
++                    && sl.isInValidBounds(pos) && Thread.currentThread() == sl.thread) {
++                int bx = pos.getX();
++                int by = pos.getY();
++                int bz = pos.getZ();
++                net.minecraft.server.level.ServerChunkCache cache = sl.getChunkSource();
++                net.minecraft.world.level.chunk.LevelChunk chunk = cache.getChunkNow(bx >> 4, bz >> 4);
++                if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class
++                        && chunk.pillowUnknownTicketEpoch == cache.ticketStorage.pillowUnknownTicketEpoch) {
++                    net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                    BlockState target = section.hasOnlyAir()
++                            ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                            : section.getBlockState(bx & 15, by & 15, bz & 15);
++                    if (target.getClass() == BlockState.class && !target.pillowOverridesUpdateShape()) {
++                        return;
++                    }
++                }
++            }
++        }
+         this.addAndRun(pos, new CollectingNeighborUpdater.ShapeUpdate(direction, neighborState, pos.immutable(), neighborPos.immutable(), updateFlags, updateLimit));
+     }
+ 
+@@ -50,7 +76,7 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     @Override
+     public void updateNeighborsAtExceptFromFacing(BlockPos pos, Block block, @Nullable Direction skipDirection, @Nullable Orientation orientation) {
+-        this.addAndRun(pos, new CollectingNeighborUpdater.MultiNeighborUpdate(pos.immutable(), block, orientation, skipDirection));
++        this.addAndRun(pos, new CollectingNeighborUpdater.MultiNeighborUpdate(this, pos.immutable(), block, orientation, skipDirection));
+     }
+ 
+     private void addAndRun(BlockPos pos, CollectingNeighborUpdater.NeighborUpdates update) {
+@@ -103,13 +129,38 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     }
+ 
++    private static void executeNeighborWithSection(Level level, BlockPos pos, Block sourceBlock, @Nullable Orientation orientation) {
++        long ver = level.pillowBlockChangeCount;
++        if (level.getClass() == net.minecraft.server.level.ServerLevel.class
++                && !level.captureTreeGeneration && !level.captureBlockStates
++                && !level.isDebug()
++                && level.isInValidBounds(pos)
++                && Thread.currentThread() == level.thread) {
++            net.minecraft.server.level.ServerLevel sl = (net.minecraft.server.level.ServerLevel) level;
++            net.minecraft.world.level.chunk.LevelChunk chunk = sl.getChunkSource().getFullChunkFast(pos.getX() >> 4, pos.getZ() >> 4);
++            if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class) {
++                int by = pos.getY();
++                net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(sl.getSectionIndex(by));
++                if (section.getFlatIdsOrNull() == null) {
++                    net.minecraft.world.level.chunk.PalettedContainer<BlockState> states = section.getStates();
++                    long statesVer = states.pillowModVersion;
++                    BlockState blockstate = section.hasOnlyAir()
++                            ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                            : section.getBlockState(pos.getX() & 15, by & 15, pos.getZ() & 15);
++                    NeighborUpdater.executeUpdate(level, blockstate, ver, states, statesVer, pos, sourceBlock, orientation, false);
++                    return;
++                }
++            }
++        }
++        BlockState blockstate = level.getBlockState(pos);
++        NeighborUpdater.executeUpdate(level, blockstate, ver, pos, sourceBlock, orientation, false);
++    }
++
+     private static record SimpleNeighborUpdate(BlockPos pos, Block block, @Nullable Orientation orientation) implements CollectingNeighborUpdater.NeighborUpdates {
+ 
+         @Override
+         public boolean runNext(Level level) {
+-            BlockState blockstate = level.getBlockState(this.pos);
+-
+-            NeighborUpdater.executeUpdate(level, blockstate, this.pos, this.block, this.orientation, false);
++            executeNeighborWithSection(level, this.pos, this.block, this.orientation);
+             return false;
+         }
+ 
+@@ -135,13 +186,23 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     private static final class MultiNeighborUpdate implements CollectingNeighborUpdater.NeighborUpdates {
+ 
++        private final CollectingNeighborUpdater updater;
+         private final BlockPos sourcePos;
+         private final Block sourceBlock;
+         private @Nullable Orientation orientation;
+         private final @Nullable Direction skipDirection;
+         private int idx = 0;
+-
+-        public MultiNeighborUpdate(BlockPos sourcePos, Block sourceBlock, @Nullable Orientation orientation, @Nullable Direction skipDirection) {
++        // PillowMC: reuse cached chunk & section across the 6 neighbor directions when pillowBlockChangeCount is unchanged
++        private net.minecraft.world.level.chunk.@Nullable LevelChunk cachedChunk;
++        private int cachedChunkX = Integer.MIN_VALUE;
++        private int cachedChunkZ = Integer.MIN_VALUE;
++        private net.minecraft.world.level.chunk.@Nullable LevelChunkSection cachedSection;
++        private int cachedSecIdx = Integer.MIN_VALUE;
++        private long cachedVer = Long.MIN_VALUE;
++        private int cachedTicketEpoch = Integer.MIN_VALUE;
++
++        public MultiNeighborUpdate(CollectingNeighborUpdater updater, BlockPos sourcePos, Block sourceBlock, @Nullable Orientation orientation, @Nullable Direction skipDirection) {
++            this.updater = updater;
+             this.sourcePos = sourcePos;
+             this.sourceBlock = sourceBlock;
+             this.orientation = orientation;
+@@ -154,25 +215,116 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+         @Override
+         public boolean runNext(Level level) {
+-            Direction direction = NeighborUpdater.UPDATE_ORDER[this.idx++];
+-            BlockPos blockpos = this.sourcePos.relative(direction);
+-            BlockState blockstate = level.getBlockState(blockpos);
+-            Orientation orientation = null;
+-
+-            if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
+-                if (this.orientation == null) {
+-                    this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
++            boolean exactServerLevel = level.getClass() == net.minecraft.server.level.ServerLevel.class;
++            boolean exactSourcePos = this.sourcePos.getClass() == BlockPos.class;
++            int sx = 0;
++            int sy = 0;
++            int sz = 0;
++            if (exactSourcePos) {
++                sx = this.sourcePos.getX();
++                sy = this.sourcePos.getY();
++                sz = this.sourcePos.getZ();
++            }
++            while (this.idx < NeighborUpdater.UPDATE_ORDER.length) {
++                Direction direction = NeighborUpdater.UPDATE_ORDER[this.idx++];
++                int bx = 0;
++                int by = 0;
++                int bz = 0;
++                if (exactSourcePos) {
++                    bx = sx + direction.getStepX();
++                    by = sy + direction.getStepY();
++                    bz = sz + direction.getStepZ();
++                }
++                long ver = level.pillowBlockChangeCount;
++                net.minecraft.world.level.chunk.PalettedContainer<BlockState> states = null;
++                long statesVer = 0L;
++                BlockState blockstate = null;
++                if (exactServerLevel && exactSourcePos
++                        && !level.captureTreeGeneration && !level.captureBlockStates
++                        && !level.isDebug()
++                        && bx >= -30_000_000 && bx < 30_000_000 && bz >= -30_000_000 && bz < 30_000_000
++                        && !level.isOutsideBuildHeight(by)
++                        && Thread.currentThread() == level.thread) {
++                    net.minecraft.server.level.ServerLevel sl = (net.minecraft.server.level.ServerLevel) level;
++                    int ticketEpoch = sl.getChunkSource().ticketStorage.pillowUnknownTicketEpoch;
++                    int cx = bx >> 4;
++                    int cz = bz >> 4;
++                    int secIdx = sl.getSectionIndex(by);
++                    net.minecraft.world.level.chunk.LevelChunkSection section;
++                    if (this.cachedSection != null && this.cachedVer == ver && this.cachedTicketEpoch == ticketEpoch && this.cachedChunkX == cx && this.cachedChunkZ == cz && this.cachedSecIdx == secIdx) {
++                        section = this.cachedSection;
++                    } else {
++                        net.minecraft.world.level.chunk.LevelChunk chunk = (this.cachedChunk != null && this.cachedVer == ver && this.cachedTicketEpoch == ticketEpoch && this.cachedChunkX == cx && this.cachedChunkZ == cz)
++                                ? this.cachedChunk
++                                : sl.getChunkSource().getFullChunkFast(cx, cz);
++                        if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class) {
++                            section = chunk.getSection(secIdx);
++                            this.cachedChunk = chunk;
++                            this.cachedChunkX = cx;
++                            this.cachedChunkZ = cz;
++                            this.cachedSection = section;
++                            this.cachedSecIdx = secIdx;
++                            this.cachedVer = ver;
++                            this.cachedTicketEpoch = ticketEpoch;
++                        } else {
++                            section = null;
++                        }
++                    }
++                    if (section != null && section.getFlatIdsOrNull() == null) {
++                        states = section.getStates();
++                        statesVer = states.pillowModVersion;
++                        blockstate = section.hasOnlyAir()
++                                ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                                : section.getBlockState(bx & 15, by & 15, bz & 15);
++                        // PillowMC: skip BlockPos allocation + executeUpdate for no-op neighbor blocks (air/stone/etc.)
++                        // when BlockPhysicsEvent has no listeners and REDSTONE_EXPERIMENTS won't need initialOrientation RNG.
++                        if (blockstate.getClass() == BlockState.class && !blockstate.pillowHasNeighborChanged()
++                                && (this.orientation != null || !level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS))) {
++                            boolean skip = sl.populating;
++                            if (!skip) {
++                                org.bukkit.craftbukkit.CraftWorld cworld = sl.getWorld();
++                                skip = cworld == null || (sl.getCraftServer().isPrimaryThread()
++                                        && org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0);
++                            }
++                            if (skip) {
++                                if (this.idx < NeighborUpdater.UPDATE_ORDER.length && NeighborUpdater.UPDATE_ORDER[this.idx] == this.skipDirection) {
++                                    ++this.idx;
++                                }
++                                // Yield to runUpdates() if synchronous chunk load during getFullChunkFast queued nested updates
++                                if (!this.updater.addedThisLayer.isEmpty()) {
++                                    return this.idx < NeighborUpdater.UPDATE_ORDER.length;
++                                }
++                                continue;
++                            }
++                        }
++                    }
+                 }
++                BlockPos blockpos = exactSourcePos ? new BlockPos(bx, by, bz) : this.sourcePos.relative(direction);
++                if (blockstate == null) {
++                    blockstate = level.getBlockState(blockpos);
++                }
++                Orientation orientation = null;
+ 
+-                orientation = this.orientation.withFront(direction);
+-            }
++                if (level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS)) {
++                    if (this.orientation == null) {
++                        this.orientation = ExperimentalRedstoneUtils.initialOrientation(level, this.skipDirection == null ? null : this.skipDirection.getOpposite(), (Direction) null);
++                    }
+ 
+-            NeighborUpdater.executeUpdate(level, blockstate, blockpos, this.sourceBlock, orientation, false);
+-            if (this.idx < NeighborUpdater.UPDATE_ORDER.length && NeighborUpdater.UPDATE_ORDER[this.idx] == this.skipDirection) {
+-                ++this.idx;
+-            }
++                    orientation = this.orientation.withFront(direction);
++                }
++
++                if (states != null) {
++                    NeighborUpdater.executeUpdate(level, blockstate, ver, states, statesVer, blockpos, this.sourceBlock, orientation, false);
++                } else {
++                    NeighborUpdater.executeUpdate(level, blockstate, ver, blockpos, this.sourceBlock, orientation, false);
++                }
++                if (this.idx < NeighborUpdater.UPDATE_ORDER.length && NeighborUpdater.UPDATE_ORDER[this.idx] == this.skipDirection) {
++                    ++this.idx;
++                }
+ 
+-            return this.idx < NeighborUpdater.UPDATE_ORDER.length;
++                return this.idx < NeighborUpdater.UPDATE_ORDER.length;
++            }
++            return false;
+         }
+ 
+         @Override

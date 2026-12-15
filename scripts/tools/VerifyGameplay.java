@@ -969,10 +969,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
                 BlockPos bp = new BlockPos(bx, 70, bz);
                 var biome = level.getBiome(bp);
                 record(biome.unwrapKey().map(k -> k.identifier().hashCode()).orElse(0));
-                var spawnsPos = level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS, bp);
-                var spawnsVec = level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS, net.minecraft.world.phys.Vec3.atCenterOf(bp));
-                check(spawnsPos.equals(spawnsVec), "EnvironmentAttributeSystem BlockPos vs Vec3 parity");
-                record(spawnsPos.getMobsToSpawn(net.minecraft.world.entity.MobCategory.MONSTER).unwrap().size());
+                record(verifyEnvAttributeParityCompat(level, bp));
             }
         }
 
@@ -980,7 +977,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         Pig spPig1 = world.spawn(new Location(world, 6.5, 72.0, 6.5), Pig.class, p -> p.setAI(false));
         Pig spPig2 = world.spawn(new Location(world, 7.5, 72.0, 6.5), Pig.class, p -> p.setAI(false));
         var localCap = new net.minecraft.world.level.LocalMobCapCalculator(level.getChunkSource().chunkMap);
-        var spawnState = net.minecraft.world.level.NaturalSpawner.createState(1, level, (ck, cb) -> {
+        var spawnState = createSpawnStateCompat(1, level, (ck, cb) -> {
             var ch = level.getChunkSource().getChunkNow(net.minecraft.world.level.ChunkPos.getX(ck), net.minecraft.world.level.ChunkPos.getZ(ck));
             if (ch != null) cb.accept(ch);
         }, localCap);
@@ -1122,7 +1119,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         var poolReg = regAccess.lookupOrThrow(net.minecraft.core.registries.Registries.TEMPLATE_POOL);
         var chunkGen = level.getChunkSource().getGenerator();
         var randomState = level.getChunkSource().randomState();
-        var tplMgr = level.getStructureTemplateManager();
+        var tplMgr = getStructureTemplateManagerCompat(level);
         String[][] jigsawCases = {
             {"minecraft:village/plains/town_centers", "6", "128"},
             {"minecraft:ancient_city/city_center", "7", "116"},
@@ -1139,9 +1136,8 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
             int maxDist = Integer.parseInt(jigsawCases[ci][2]);
             var wgr = new net.minecraft.world.level.levelgen.WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(0L));
             wgr.setLargeFeatureSeed(987654321L + ci * 1337L, ci * 4, -ci * 3);
-            var genCtx = new net.minecraft.world.level.levelgen.structure.Structure.GenerationContext(
+            var genCtx = createGenerationContextCompat(
                     regAccess, chunkGen, chunkGen.getBiomeSource(),
-                    randomState.createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.EMPTY_UNCACHED),
                     randomState, tplMgr, 987654321L, new net.minecraft.world.level.ChunkPos(ci * 4, -ci * 3), level, b -> true);
             var stubOpt = net.minecraft.world.level.levelgen.structure.pools.JigsawPlacement.addPieces(
                     genCtx, poolOpt.get(), java.util.Optional.empty(), depth, new BlockPos(ci * 64, 64, -ci * 48),
@@ -1406,7 +1402,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
             check(first == second, "sensing cache mismatch");
             record(first ? 1 : 0);
         }
-        record((int) Math.round(nmsVil.getVisibilityPercent(level, ((CraftEntity) p1).getHandle()) * 1000));
+        record((int) Math.round(getVisibilityPercentCompat(nmsVil, level, ((CraftEntity) p1).getHandle()) * 1000));
 
         // 5. GateBehavior doStop/exitErasedMemories + BehaviorBuilder pure-memory vs TriggerWrapper side-effect parity on live Villager
         nmsVil.getBrain().setMemory(MemoryModuleType.HEARD_BELL_TIME, 123L);
@@ -1693,6 +1689,153 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
             var tpl = ctor.newInstance();
             loadM.invoke(tpl, blocks, tag);
             return tpl;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static int verifyEnvAttributeParityCompat(net.minecraft.server.level.ServerLevel level, BlockPos bp) {
+        try {
+            java.lang.reflect.Field f = net.minecraft.world.attribute.EnvironmentAttributes.class.getField("NATURAL_MOB_SPAWNS");
+            net.minecraft.world.attribute.EnvironmentAttribute attr = (net.minecraft.world.attribute.EnvironmentAttribute) f.get(null);
+            Object spawnsPos = level.environmentAttributes().getValue(attr, bp);
+            Object spawnsVec = level.environmentAttributes().getValue(attr, net.minecraft.world.phys.Vec3.atCenterOf(bp));
+            check(spawnsPos.equals(spawnsVec), "EnvironmentAttributeSystem BlockPos vs Vec3 parity");
+            Object weighted = spawnsPos.getClass().getMethod("getMobsToSpawn", net.minecraft.world.entity.MobCategory.class)
+                    .invoke(spawnsPos, net.minecraft.world.entity.MobCategory.MONSTER);
+            java.util.List<?> unwrapped = (java.util.List<?>) weighted.getClass().getMethod("unwrap").invoke(weighted);
+            return unwrapped.size();
+        } catch (NoSuchFieldException ignored) {
+            // MC 26.2 does not define NATURAL_MOB_SPAWNS; verify BlockPos vs Vec3 parity on FOG_COLOR
+            var fogPos = level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.FOG_COLOR, bp);
+            var fogVec = level.environmentAttributes().getValue(net.minecraft.world.attribute.EnvironmentAttributes.FOG_COLOR, net.minecraft.world.phys.Vec3.atCenterOf(bp));
+            check(java.util.Objects.equals(fogPos, fogVec), "EnvironmentAttributeSystem BlockPos vs Vec3 parity");
+            return fogPos != null ? fogPos.hashCode() : 0;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static net.minecraft.world.level.NaturalSpawner.SpawnState createSpawnStateCompat(
+            int spawnableChunkCount,
+            net.minecraft.server.level.ServerLevel level,
+            net.minecraft.world.level.NaturalSpawner.ChunkGetter chunkGetter,
+            net.minecraft.world.level.LocalMobCapCalculator localCap) {
+        try {
+            try {
+                java.lang.reflect.Method m = net.minecraft.world.level.NaturalSpawner.class.getMethod(
+                        "createState", int.class, net.minecraft.server.level.ServerLevel.class,
+                        net.minecraft.world.level.NaturalSpawner.ChunkGetter.class,
+                        net.minecraft.world.level.LocalMobCapCalculator.class);
+                return (net.minecraft.world.level.NaturalSpawner.SpawnState) m.invoke(null, spawnableChunkCount, level, chunkGetter, localCap);
+            } catch (NoSuchMethodException ignored) {
+                java.lang.reflect.Method m = net.minecraft.world.level.NaturalSpawner.class.getMethod(
+                        "createState", int.class, Iterable.class,
+                        net.minecraft.world.level.NaturalSpawner.ChunkGetter.class,
+                        net.minecraft.world.level.LocalMobCapCalculator.class);
+                return (net.minecraft.world.level.NaturalSpawner.SpawnState) m.invoke(null, spawnableChunkCount, level.getAllEntities(), chunkGetter, localCap);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager getStructureTemplateManagerCompat(
+            net.minecraft.server.level.ServerLevel level) {
+        try {
+            try {
+                return (net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager)
+                        net.minecraft.server.level.ServerLevel.class.getMethod("getStructureTemplateManager").invoke(level);
+            } catch (NoSuchMethodException ignored) {
+                return (net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager)
+                        net.minecraft.server.level.ServerLevel.class.getMethod("getStructureManager").invoke(level);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static net.minecraft.world.level.levelgen.structure.Structure.GenerationContext createGenerationContextCompat(
+            net.minecraft.core.RegistryAccess regAccess,
+            net.minecraft.world.level.chunk.ChunkGenerator chunkGen,
+            net.minecraft.world.level.biome.BiomeSource biomeSource,
+            net.minecraft.world.level.levelgen.RandomState randomState,
+            net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager tplMgr,
+            long seed,
+            net.minecraft.world.level.ChunkPos chunkPos,
+            net.minecraft.world.level.LevelHeightAccessor heightAccessor,
+            java.util.function.Predicate<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> validBiome) {
+        try {
+            Class<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> cls =
+                    net.minecraft.world.level.levelgen.structure.Structure.GenerationContext.class;
+            try {
+                java.lang.reflect.Constructor<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> ctor10 =
+                        cls.getConstructor(
+                                net.minecraft.core.RegistryAccess.class,
+                                net.minecraft.world.level.chunk.ChunkGenerator.class,
+                                net.minecraft.world.level.biome.BiomeSource.class,
+                                net.minecraft.world.level.biome.Climate.Sampler.class,
+                                net.minecraft.world.level.levelgen.RandomState.class,
+                                net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class,
+                                long.class,
+                                net.minecraft.world.level.ChunkPos.class,
+                                net.minecraft.world.level.LevelHeightAccessor.class,
+                                java.util.function.Predicate.class);
+                return ctor10.newInstance(regAccess, chunkGen, biomeSource, createClimateSamplerCompat(randomState),
+                        randomState, tplMgr, seed, chunkPos, heightAccessor, validBiome);
+            } catch (NoSuchMethodException ignored) {
+                java.lang.reflect.Constructor<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> ctor9 =
+                        cls.getConstructor(
+                                net.minecraft.core.RegistryAccess.class,
+                                net.minecraft.world.level.chunk.ChunkGenerator.class,
+                                net.minecraft.world.level.biome.BiomeSource.class,
+                                net.minecraft.world.level.levelgen.RandomState.class,
+                                net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class,
+                                long.class,
+                                net.minecraft.world.level.ChunkPos.class,
+                                net.minecraft.world.level.LevelHeightAccessor.class,
+                                java.util.function.Predicate.class);
+                return ctor9.newInstance(regAccess, chunkGen, biomeSource,
+                        randomState, tplMgr, seed, chunkPos, heightAccessor, validBiome);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static net.minecraft.world.level.biome.Climate.Sampler createClimateSamplerCompat(
+            net.minecraft.world.level.levelgen.RandomState randomState) {
+        try {
+            try {
+                Class<?> ctxCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.SamplerContext");
+                Object emptyUncached = ctxCls.getField("EMPTY_UNCACHED").get(null);
+                return (net.minecraft.world.level.biome.Climate.Sampler)
+                        net.minecraft.world.level.levelgen.RandomState.class.getMethod("createClimateSampler", ctxCls)
+                                .invoke(randomState, emptyUncached);
+            } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+                return (net.minecraft.world.level.biome.Climate.Sampler)
+                        net.minecraft.world.level.levelgen.RandomState.class.getMethod("sampler").invoke(randomState);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static double getVisibilityPercentCompat(
+            net.minecraft.world.entity.LivingEntity target,
+            net.minecraft.server.level.ServerLevel level,
+            net.minecraft.world.entity.Entity lookingEntity) {
+        try {
+            try {
+                java.lang.reflect.Method m = net.minecraft.world.entity.LivingEntity.class.getMethod(
+                        "getVisibilityPercent", net.minecraft.server.level.ServerLevel.class, net.minecraft.world.entity.Entity.class);
+                return (Double) m.invoke(target, level, lookingEntity);
+            } catch (NoSuchMethodException ignored) {
+                java.lang.reflect.Method m = net.minecraft.world.entity.LivingEntity.class.getMethod(
+                        "getVisibilityPercent", net.minecraft.world.entity.Entity.class);
+                return (Double) m.invoke(target, lookingEntity);
+            }
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }

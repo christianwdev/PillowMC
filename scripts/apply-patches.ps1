@@ -104,11 +104,30 @@ if (Test-Path $commonSrcRoot) {
         $dst = Join-Path "$spigotSrv\src\main\java" $rel
         New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
         Copy-Item $f.FullName $dst -Force
-        Write-Host "Copied shared PillowMC class: $rel"
+        Write-Host "Copied shared PillowMC class [common]: $rel"
     }
 }
 
-# 3b. Copy version-specific PillowMC classes from versions/<ver>/src/main/java/ (overlays common/ if overriding)
+# 3b. Copy shared group classes declared in version.json sharedGroups (e.g. common-mojang/src/main/java/)
+if ($descriptor.sharedGroups -and $registry.sharedSourceDirs) {
+    foreach ($grp in $descriptor.sharedGroups) {
+        $grpProp = $registry.sharedSourceDirs.PSObject.Properties[$grp]
+        if (-not $grpProp) { throw "Unknown sharedGroup '$grp' in $descriptorPath" }
+        $grpRoot = Join-Path $repoRoot ($grpProp.Value -replace '/', '\')
+        if (Test-Path $grpRoot) {
+            $grpFiles = Get-ChildItem -Recurse -File $grpRoot -Filter "*.java"
+            foreach ($f in $grpFiles) {
+                $rel = $f.FullName.Substring($grpRoot.Length).TrimStart('\', '/')
+                $dst = Join-Path "$spigotSrv\src\main\java" $rel
+                New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+                Copy-Item $f.FullName $dst -Force
+                Write-Host "Copied shared PillowMC class [$grp]: $rel"
+            }
+        }
+    }
+}
+
+# 3c. Copy version-specific PillowMC classes from versions/<ver>/src/main/java/ (overlays shared dirs if overriding)
 if (Test-Path $versionSrcRoot) {
     $origFiles = Get-ChildItem -Recurse -File $versionSrcRoot -Filter "*.java"
     foreach ($f in $origFiles) {

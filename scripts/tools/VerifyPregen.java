@@ -36,7 +36,7 @@ public class VerifyPregen {
             // Motion-blocking predicates depend on vanilla data pack tags.
             var registries = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
             try (var resources = new MultiPackResourceManager(PackType.SERVER_DATA,
-                    List.of(ServerPacksSource.createVanillaPackSource().fullResources()))) {
+                    List.of(vanillaPackResourcesCompat()))) {
                 for (var tags : TagLoader.loadTagsForExistingRegistries(resources, registries)) tags.apply();
             }
         }
@@ -44,6 +44,17 @@ public class VerifyPregen {
             verifyRegion(args, portable || heights, heights);
         } finally {
             if (heights) net.minecraft.util.Util.shutdownExecutors();
+        }
+    }
+
+    private static net.minecraft.server.packs.PackResources vanillaPackResourcesCompat() {
+        Object pack = ServerPacksSource.createVanillaPackSource();
+        try {
+            return (net.minecraft.server.packs.PackResources) pack.getClass().getMethod("fullResources").invoke(pack);
+        } catch (NoSuchMethodException ignored) {
+            return (net.minecraft.server.packs.PackResources) pack;
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
         }
     }
 

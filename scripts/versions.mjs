@@ -53,6 +53,14 @@ export function getVersionConfig(versionId = null, root = repoRoot) {
   const srcRel = descriptor.paths?.src || 'src/main/java';
   const coverageRel = descriptor.paths?.coverage || 'coverage.json';
   const patchesDir = join(versionDir, patchesRel);
+  const commonSrcDir = resolve(root, registry.commonSourceDir || 'common/src/main/java');
+  const sharedGroups = Array.isArray(descriptor.sharedGroups) ? descriptor.sharedGroups : [];
+  const sharedDirMap = (registry.sharedSourceDirs && typeof registry.sharedSourceDirs === 'object') ? registry.sharedSourceDirs : {};
+  const sharedSrcDirs = sharedGroups.map(group => {
+    const rel = sharedDirMap[group];
+    if (!rel) throw new Error(`Unknown sharedGroup "${group}" in ${descriptorPath}`);
+    return { group, dir: resolve(root, rel) };
+  });
   return {
     id,
     root,
@@ -61,7 +69,8 @@ export function getVersionConfig(versionId = null, root = repoRoot) {
     descriptor,
     descriptorPath,
     versionDir,
-    commonSrcDir: resolve(root, registry.commonSourceDir || 'common/src/main/java'),
+    commonSrcDir,
+    sharedSrcDirs,
     versionSrcDir: join(versionDir, srcRel),
     patchesDir,
     spigotPatchDir: join(patchesDir, 'spigot'),
@@ -69,6 +78,7 @@ export function getVersionConfig(versionId = null, root = repoRoot) {
     apiPatchDir: join(patchesDir, 'api'),
     manifestPath: join(patchesDir, 'vanilla', 'manifest.txt'),
     coveragePath: join(versionDir, coverageRel),
-    overrides: Array.isArray(descriptor.overrides) ? descriptor.overrides : []
+    overrides: Array.isArray(descriptor.overrides) ? descriptor.overrides : [],
+    skipVerifiers: Array.isArray(descriptor.skipVerifiers) ? descriptor.skipVerifiers : []
   };
 }

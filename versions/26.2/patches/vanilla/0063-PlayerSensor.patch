@@ -1,0 +1,102 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/sensing/PlayerSensor.java b/src/main/java/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+index 50a4a79..8e7f9ab 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
++++ b/src/main/java/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+@@ -26,26 +26,79 @@ public class PlayerSensor extends Sensor<LivingEntity> {
+ 
+     @Override
+     protected void doTick(ServerLevel level, LivingEntity body) {
+-        Stream stream = level.players().stream().filter(EntitySelector.NO_SPECTATORS).filter((serverplayer) -> {
+-            return body.closerThan(serverplayer, this.getFollowDistance(body));
+-        });
+-
+-        Objects.requireNonNull(body);
+-        List<Player> list = (List) stream.sorted(Comparator.comparingDouble(body::distanceToSqr)).collect(Collectors.toList());
++        // PillowMC: zero-stream indexed collection + 64x64 spatial player grid on high-player servers
+         Brain<?> brain = body.getBrain();
+-
++        if (level.players().isEmpty()) {
++            brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, List.of());
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, (Player) null);
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, List.of());
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, (Player) null);
++            return;
++        }
++        double followDist = this.getFollowDistance(body);
++        java.util.ArrayList<Player> list = new java.util.ArrayList<>(4);
++        boolean gridSourced = level.collectNearbyPlayersForSensor(body, followDist, list);
++        int n = list.size();
++        if (n == 0) {
++            brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, List.of());
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, (Player) null);
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, List.of());
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, (Player) null);
++            return;
++        }
++        if (n == 1) {
++            Player p0 = list.get(0);
++            brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, list);
++            if (isEntityTargetable(level, body, p0)) {
++                brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, p0);
++                if (isEntityAttackable(level, body, p0)) {
++                    brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, List.of(p0));
++                    brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, p0);
++                } else {
++                    brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, List.of());
++                    brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, (Player) null);
++                }
++            } else {
++                brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, (Player) null);
++                brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, List.of());
++                brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, (Player) null);
++            }
++            return;
++        }
++        if (gridSourced) {
++            list.sort((a, b) -> {
++                int cmp = Double.compare(body.distanceToSqr(a), body.distanceToSqr(b));
++                return cmp != 0 ? cmp : Integer.compare(level.getPillowPlayerListIndex(a), level.getPillowPlayerListIndex(b));
++            });
++        } else {
++            list.sort(Comparator.comparingDouble(body::distanceToSqr));
++        }
+         brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, list);
+-        List<Player> list1 = (List) list.stream().filter((player) -> {
+-            return isEntityTargetable(level, body, player);
+-        }).collect(Collectors.toList());
+-
+-        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, list1.isEmpty() ? null : (Player) list1.get(0));
+-        List<Player> list2 = list1.stream().filter((player) -> {
+-            return isEntityAttackable(level, body, player);
+-        }).toList();
+-
+-        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, list2);
+-        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, list2.isEmpty() ? null : (Player) list2.get(0));
++        Player firstVisible = null;
++        java.util.ArrayList<Player> attackable = null;
++        for (int i = 0; i < n; ++i) {
++            Player p = list.get(i);
++            if (isEntityTargetable(level, body, p)) {
++                if (firstVisible == null) {
++                    firstVisible = p;
++                }
++                if (isEntityAttackable(level, body, p)) {
++                    if (attackable == null) {
++                        attackable = new java.util.ArrayList<>(4);
++                    }
++                    attackable.add(p);
++                }
++            }
++        }
++        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_PLAYER, firstVisible);
++        if (attackable == null) {
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, List.of());
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, (Player) null);
++        } else {
++            List<Player> immutableAttackable = List.copyOf(attackable);
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYERS, immutableAttackable);
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, immutableAttackable.get(0));
++        }
+     }
+ 
+     protected double getFollowDistance(LivingEntity body) {

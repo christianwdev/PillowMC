@@ -14,7 +14,6 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.blockscan.BlockScanUtils;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.Strategy;
@@ -67,7 +66,7 @@ public final class VerifyParallelGeneration {
         }
     }
 
-    private static void checkRowScans() {
+    private static void checkRowScans() throws Exception {
         var palette = java.util.List.of(Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(),
                 Blocks.DIRT.defaultBlockState(), Blocks.WATER.defaultBlockState());
         var strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
@@ -80,11 +79,28 @@ public final class VerifyParallelGeneration {
         if (states.packedRows() == null) throw new AssertionError("Expected row dictionary");
         var section = new LevelChunkSection(states, null);
         BlockPos origin = new BlockPos(-48, -64, 160);
+        Class<?> scanUtilsClass = null;
+        Class<?> consumerClass = null;
+        Method findInSection = null;
+        Method abortIfMethod = null;
+        try {
+            scanUtilsClass = Class.forName("net.minecraft.world.level.blockscan.BlockScanUtils");
+            consumerClass = Class.forName("net.minecraft.world.level.blockscan.BlockStateConsumer");
+            findInSection = scanUtilsClass.getMethod("findBlocksInSection",
+                    LevelChunkSection.class, BlockPos.class,
+                    int.class, int.class, int.class, int.class, int.class, int.class,
+                    java.util.function.Predicate.class, consumerClass);
+            abortIfMethod = Class.forName("net.minecraft.util.Continuation").getMethod("abortIf", boolean.class);
+        } catch (ClassNotFoundException ignored) {
+            // MC 26.2 does not have BlockScanUtils / Continuation
+        }
         for (boolean changed : new boolean[]{false, true}) {
             if (changed) {
                 section.setBlockState(3, 2, 1, Blocks.STONE.defaultBlockState());
                 if (states.packedRows() != null) throw new AssertionError("Row edit did not expand");
             }
+            if (findInSection == null) continue;
+            final Method abortIf = abortIfMethod;
             for (int mask = 0; mask < 16; mask++) {
                 int selected = mask;
                 java.util.function.Predicate<BlockState> match = state -> (selected & (1 << palette.indexOf(state))) != 0;
@@ -94,12 +110,19 @@ public final class VerifyParallelGeneration {
                 }
                 for (int limit : new int[]{7,4097}) {
                     int[] seen = {0};
-                    boolean stopped = BlockScanUtils.findBlocksInSection(section, origin, 3,2,1,13,14,15,match,(pos,state) -> {
-                        if (!expected.get(seen[0]++).equals(pos) || state != section.getBlockState(
-                                pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15))
-                            throw new AssertionError("Incorrect row traversal");
-                        return net.minecraft.util.Continuation.abortIf(seen[0] == limit);
-                    });
+                    Object consumer = java.lang.reflect.Proxy.newProxyInstance(
+                            consumerClass.getClassLoader(),
+                            new Class<?>[]{consumerClass},
+                            (proxy, method, args) -> {
+                                if (args != null && args.length == 2 && args[0] instanceof BlockPos pos && args[1] instanceof BlockState state) {
+                                    if (!expected.get(seen[0]++).equals(pos) || state != section.getBlockState(
+                                            pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15))
+                                        throw new AssertionError("Incorrect row traversal");
+                                    return abortIf.invoke(null, seen[0] == limit);
+                                }
+                                return null;
+                            });
+                    boolean stopped = (Boolean) findInSection.invoke(null, section, origin, 3, 2, 1, 13, 14, 15, match, consumer);
                     if (stopped != (expected.size() >= limit) || seen[0] != Math.min(limit, expected.size()))
                         throw new AssertionError("Scan termination");
                 }

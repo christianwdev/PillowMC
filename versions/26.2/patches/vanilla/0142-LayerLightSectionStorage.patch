@@ -1,0 +1,451 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java b/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
+index 6b7526e..25da7fa 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
++++ b/src/main/java/net/minecraft/world/level/lighting/LayerLightSectionStorage.java
+@@ -3,7 +3,6 @@ package net.minecraft.world.level.lighting;
+ import it.unimi.dsi.fastutil.longs.Long2ByteMap;
+ import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap.Entry;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.LongIterator;
+@@ -29,19 +28,66 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+     protected final LongSet changedSections = new LongOpenHashSet();
+     protected final LongSet sectionsAffectedByLightUpdates = new LongOpenHashSet();
+     protected final Long2ObjectMap<DataLayer> queuedSections = Long2ObjectMaps.synchronize(new Long2ObjectOpenHashMap());
++    // Keep the original readable until the writable copy has been published.
++    private final Long2ObjectMap<DataLayer> promotedSections = new Long2ObjectOpenHashMap<>();
++    // Limit reconciliation to dirty keys instead of scanning the entire queue.
++    private final LongSet queuedCandidates = new LongOpenHashSet();
+     private final LongSet columnsToRetainQueuedDataFor = new LongOpenHashSet();
+     private final LongSet toRemove = new LongOpenHashSet();
+     protected volatile boolean hasInconsistencies;
++    private static final int WRITE_CACHE_SIZE = 512;
++    private static final int WRITE_CACHE_SHIFT = Long.SIZE - Integer.numberOfTrailingZeros(WRITE_CACHE_SIZE);
++    private long lastWriteSecKey = Long.MAX_VALUE;
++    private @Nullable DataLayer lastWriteLayer = null;
++    private int writeCacheGen = 1;
++    private final int[] writeCacheGens = new int[WRITE_CACHE_SIZE];
++    private final long[] writeCacheKeys = new long[WRITE_CACHE_SIZE];
++    private final @Nullable DataLayer[] writeCacheLayers = new DataLayer[WRITE_CACHE_SIZE];
++    // Within one publication batch, every block in the same section with
++    // the same boundary faces notifies the same set of sections. Keep the
++    // first insertion order in the original set, including edges and corners.
++    private final it.unimi.dsi.fastutil.longs.LongConsumer affectedAdder = this.sectionsAffectedByLightUpdates::add;
++    private static final int[] BOUNDARY_BITS = createBoundaryBits();
++    private final long[] affectedKeys = new long[WRITE_CACHE_SIZE];
++    private final int[] affectedMasks = new int[WRITE_CACHE_SIZE];
++
++    private static int[] createBoundaryBits() {
++        int[] bits = new int[4096];
++        for (int i = 0; i < bits.length; i++) {
++            int x = i & 15, y = i >> 8, z = (i >> 4) & 15;
++            // Base three per axis: interior, negative face, positive face.
++            int face = (x == 0 ? 1 : x == 15 ? 2 : 0)
++                    + (y == 0 ? 3 : y == 15 ? 6 : 0)
++                    + (z == 0 ? 9 : z == 15 ? 18 : 0);
++            bits[i] = 1 << face;
++        }
++        return bits;
++    }
+ 
+     protected LayerLightSectionStorage(LightLayer layer, LightChunkGetter chunkSource, M initialMap) {
+         this.layer = layer;
+         this.chunkSource = chunkSource;
+         this.updatingSectionData = initialMap;
+-        this.visibleSectionData = ((DataLayerStorageMap) initialMap).copy();
+-        this.visibleSectionData.disableCache();
++        this.visibleSectionData = initialMap.copy();
++        this.visibleSectionData.markVisible();
+         this.sectionStates.defaultReturnValue((byte) 0);
+     }
+ 
++    private void invalidateWriteCache() {
++        this.lastWriteSecKey = Long.MAX_VALUE;
++        this.lastWriteLayer = null;
++        if (++this.writeCacheGen == 0) {
++            this.writeCacheGen = 1;
++            java.util.Arrays.fill(this.writeCacheGens, 0);
++        }
++    }
++
++    private static int writeCacheSlot(long key) {
++        long h = key * 0x9E3779B97F4A7C15L;
++        // Section X starts at bit 42, so use the high bits of the product.
++        return (int) (h >>> WRITE_CACHE_SHIFT);
++    }
++
+     protected boolean storingLightForSection(long sectionNode) {
+         return this.getDataLayer(sectionNode, true) != null;
+     }
+@@ -55,6 +101,16 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+     }
+ 
+     protected @Nullable DataLayer getDataLayerToWrite(long sectionNode) {
++        if (sectionNode == this.lastWriteSecKey) {
++            return this.lastWriteLayer;
++        }
++        int slot = writeCacheSlot(sectionNode);
++        if (this.writeCacheGens[slot] == this.writeCacheGen && sectionNode == this.writeCacheKeys[slot]) {
++            DataLayer hit = this.writeCacheLayers[slot];
++            this.lastWriteSecKey = sectionNode;
++            this.lastWriteLayer = hit;
++            return hit;
++        }
+         DataLayer datalayer = this.updatingSectionData.getLayer(sectionNode);
+ 
+         if (datalayer == null) {
+@@ -63,19 +119,58 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+             if (this.changedSections.add(sectionNode)) {
+                 datalayer = datalayer.copy();
+                 this.updatingSectionData.setLayer(sectionNode, datalayer);
+-                this.updatingSectionData.clearCache();
+             }
+-
++            this.writeCacheGens[slot] = this.writeCacheGen;
++            this.writeCacheKeys[slot] = sectionNode;
++            this.writeCacheLayers[slot] = datalayer;
++            this.lastWriteSecKey = sectionNode;
++            this.lastWriteLayer = datalayer;
+             return datalayer;
+         }
+     }
+ 
++    protected void markAffectedFast(long secKey, int lx, int ly, int lz, long blockNode) {
++        int slot = writeCacheSlot(secKey);
++        int mask = this.affectedKeys[slot] == secKey ? this.affectedMasks[slot] : 0;
++        int bit = BOUNDARY_BITS[(ly << 8) | (lz << 4) | lx];
++        if ((mask & bit) != 0) return;
++        if (mask == 0) {
++            this.affectedKeys[slot] = secKey;
++            this.sectionsAffectedByLightUpdates.add(secKey);
++        }
++        this.affectedMasks[slot] = mask | bit | 1; // Every category includes the interior.
++        if (bit != 1) SectionPos.aroundAndAtBlockPos(blockNode, this.affectedAdder);
++    }
++
+     public @Nullable DataLayer getDataLayerData(long sectionNode) {
+-        DataLayer datalayer = (DataLayer) this.queuedSections.get(sectionNode);
++        DataLayer datalayer = this.queuedSections.get(sectionNode);
+ 
+         return datalayer != null ? datalayer : this.getDataLayer(sectionNode, false);
+     }
+ 
++    // A full packet needs every section. Snapshot queued overrides first, then read
++    // the published column under one lock. Never nest the queue and publication locks.
++    void readPacketColumn(int x, int z, int minY, DataLayer[] layers) {
++        boolean queued = !this.queuedSections.isEmpty();
++        if (queued) {
++            for (int i = 0; i < layers.length; i++) {
++                layers[i] = this.queuedSections.get(SectionPos.asLong(x, minY + i, z));
++            }
++        }
++        M visible = this.visibleSectionData;
++        var lock = visible.rwLock.readLock();
++        lock.lock();
++        try {
++            for (int i = 0; i < layers.length; i++) {
++                if (!queued || layers[i] == null) {
++                    layers[i] = visible.map.get(SectionPos.asLong(x, minY + i, z));
++                }
++            }
++        } finally {
++            lock.unlock();
++        }
++    }
++
+     protected abstract int getLightValue(long blockNode);
+ 
+     protected int getStoredLevel(long blockNode) {
+@@ -87,22 +182,18 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+ 
+     protected void setStoredLevel(long blockNode, int level) {
+         long k = SectionPos.blockToSection(blockNode);
+-        DataLayer datalayer;
+-
+-        if (this.changedSections.add(k)) {
+-            datalayer = this.updatingSectionData.copyDataLayer(k);
+-        } else {
+-            datalayer = this.getDataLayer(k, true);
+-        }
+-
+-        datalayer.set(SectionPos.sectionRelative(BlockPos.getX(blockNode)), SectionPos.sectionRelative(BlockPos.getY(blockNode)), SectionPos.sectionRelative(BlockPos.getZ(blockNode)), level);
+-        LongSet longset = this.sectionsAffectedByLightUpdates;
+-
+-        Objects.requireNonNull(this.sectionsAffectedByLightUpdates);
+-        SectionPos.aroundAndAtBlockPos(blockNode, longset::add);
++        DataLayer datalayer = this.getDataLayerToWrite(k);
++        int lx = SectionPos.sectionRelative(BlockPos.getX(blockNode));
++        int ly = SectionPos.sectionRelative(BlockPos.getY(blockNode));
++        int lz = SectionPos.sectionRelative(BlockPos.getZ(blockNode));
++        datalayer.set(lx, ly, lz, level);
++        this.markAffectedFast(k, lx, ly, lz, blockNode);
+     }
+ 
+     protected void markSectionAndNeighborsAsAffected(long sectionNode) {
++        int slot = writeCacheSlot(sectionNode);
++        this.affectedKeys[slot] = sectionNode;
++        this.affectedMasks[slot] = -1; // All 27 sections are covered below.
+         int j = SectionPos.x(sectionNode);
+         int k = SectionPos.y(sectionNode);
+         int l = SectionPos.z(sectionNode);
+@@ -114,13 +205,12 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+                 }
+             }
+         }
+-
+     }
+ 
+     protected DataLayer createDataLayer(long sectionNode) {
+-        DataLayer datalayer = (DataLayer) this.queuedSections.get(sectionNode);
++        DataLayer datalayer = this.queuedSections.get(sectionNode);
+ 
+-        return datalayer != null ? datalayer : new DataLayer();
++        return datalayer != null ? datalayer.copy() : new DataLayer();
+     }
+ 
+     protected boolean hasInconsistencies() {
+@@ -133,16 +223,20 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+             LongIterator longiterator = this.toRemove.iterator();
+ 
+             while (longiterator.hasNext()) {
+-                long i = (Long) longiterator.next();
+-                DataLayer datalayer = (DataLayer) this.queuedSections.remove(i);
++                long i = longiterator.nextLong();
++                this.promotedSections.remove(i);
+                 DataLayer datalayer1 = this.updatingSectionData.removeLayer(i);
++                // An invalidated slot may still own the last copy of a removed layer.
++                int slot = writeCacheSlot(i);
++                if (this.writeCacheKeys[slot] == i) {
++                    this.writeCacheGens[slot] = 0;
++                    this.writeCacheLayers[slot] = null;
++                }
+ 
+                 if (this.columnsToRetainQueuedDataFor.contains(SectionPos.getZeroNode(i))) {
+-                    if (datalayer != null) {
+-                        this.queuedSections.put(i, datalayer);
+-                    } else if (datalayer1 != null) {
+-                        this.queuedSections.put(i, datalayer1);
+-                    }
++                    if (datalayer1 != null) this.queuedSections.putIfAbsent(i, datalayer1);
++                } else {
++                    this.queuedSections.remove(i);
+                 }
+             }
+ 
+@@ -150,32 +244,32 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+             longiterator = this.toRemove.iterator();
+ 
+             while (longiterator.hasNext()) {
+-                long j = (Long) longiterator.next();
++                long j = longiterator.nextLong();
+ 
+                 this.onNodeRemoved(j);
+                 this.changedSections.add(j);
+             }
+ 
+             this.toRemove.clear();
+-            ObjectIterator<Long2ObjectMap.Entry<DataLayer>> objectiterator = Long2ObjectMaps.fastIterator(this.queuedSections);
+-
+-            while (objectiterator.hasNext()) {
+-                Long2ObjectMap.Entry<DataLayer> long2objectmap_entry = (Entry) objectiterator.next();
+-                long k = long2objectmap_entry.getLongKey();
+-
+-                if (this.storingLightForSection(k)) {
+-                    DataLayer datalayer2 = (DataLayer) long2objectmap_entry.getValue();
+-
+-                    if (this.updatingSectionData.getLayer(k) != datalayer2) {
+-                        this.updatingSectionData.setLayer(k, datalayer2);
+-                        this.changedSections.add(k);
++            // Fork optimization: only inspect dirty candidate keys instead of scanning all 50,000+ queuedSections via boxing EntryIterator!
++            if (!this.queuedCandidates.isEmpty()) {
++                LongIterator candIt = this.queuedCandidates.iterator();
++                while (candIt.hasNext()) {
++                    long k = candIt.nextLong();
++                    if (this.storingLightForSection(k)) {
++                        DataLayer queued = this.queuedSections.get(k);
++                        // An initialized copy may already contain this batch's writes.
++                        if (queued != null && this.promotedSections.put(k, queued) != queued) {
++                            this.updatingSectionData.setLayer(k, queued.copy());
++                            this.changedSections.add(k);
++                        }
+                     }
+-
+-                    objectiterator.remove();
+                 }
++                this.queuedCandidates.clear();
+             }
+ 
+             this.updatingSectionData.clearCache();
++            this.invalidateWriteCache();
+         }
+     }
+ 
+@@ -189,7 +283,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+         } else {
+             this.columnsWithSources.remove(zeroNode);
+         }
+-
+     }
+ 
+     protected boolean lightOnInSection(long sectionNode) {
+@@ -208,17 +301,16 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+         } else {
+             this.columnsToRetainQueuedDataFor.remove(zeroNode);
+         }
+-
+     }
+ 
+     protected void queueSectionData(long sectionNode, @Nullable DataLayer data) {
+         if (data != null) {
+             this.queuedSections.put(sectionNode, data);
++            this.queuedCandidates.add(sectionNode);
+             this.hasInconsistencies = true;
+         } else {
+             this.queuedSections.remove(sectionNode);
+         }
+-
+     }
+ 
+     protected void updateSectionStatus(long sectionNode, boolean sectionEmpty) {
+@@ -241,7 +333,6 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+                     }
+                 }
+             }
+-
+         }
+     }
+ 
+@@ -253,18 +344,21 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+         } else if (this.sectionStates.remove(sectionNode) != 0) {
+             this.removeSection(sectionNode);
+         }
+-
+     }
+ 
+     private void initializeSection(long sectionNode) {
++        DataLayer queued = this.queuedSections.get(sectionNode);
++        if (queued != null) {
++            this.queuedCandidates.add(sectionNode);
++        }
+         if (!this.toRemove.remove(sectionNode)) {
+             this.updatingSectionData.setLayer(sectionNode, this.createDataLayer(sectionNode));
++            if (queued != null) this.promotedSections.put(sectionNode, queued);
+             this.changedSections.add(sectionNode);
+             this.onNodeAdded(sectionNode);
+             this.markSectionAndNeighborsAsAffected(sectionNode);
+             this.hasInconsistencies = true;
+         }
+-
+     }
+ 
+     private void removeSection(long sectionNode) {
+@@ -273,12 +367,30 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+     }
+ 
+     protected void swapSectionMap() {
++        this.invalidateWriteCache();
+         if (!this.changedSections.isEmpty()) {
+-            M m0 = this.updatingSectionData.copy();
+-
+-            m0.disableCache();
+-            this.visibleSectionData = m0;
++            // PillowMC: re-compact expanded 2 KiB light layers produced by parallel merges/edits before publishing to visibleSectionData.
++            LongIterator compactIt = this.changedSections.iterator();
++            while (compactIt.hasNext()) {
++                long secKey = compactIt.nextLong();
++                DataLayer dl = this.updatingSectionData.getLayer(secKey);
++                if (dl != null) {
++                    DataLayer compacted = dl.compactIfExpanded();
++                    if (compacted != dl) {
++                        this.updatingSectionData.setLayer(secKey, compacted);
++                    }
++                }
++            }
++            // Fork optimization: incremental delta update instead of cloning entire world light map!
++            this.visibleSectionData.applyDelta(this.changedSections, this.updatingSectionData);
+             this.changedSections.clear();
++            // Readers consult queuedSections first. Retire only the exact override
++            // we published, after releasing the visible map's write lock.
++            if (!this.promotedSections.isEmpty()) {
++                Long2ObjectMaps.fastForEach(this.promotedSections, entry ->
++                        this.queuedSections.remove(entry.getLongKey(), entry.getValue()));
++                this.promotedSections.clear();
++            }
+         }
+ 
+         if (!this.sectionsAffectedByLightUpdates.isEmpty()) {
+@@ -291,8 +403,72 @@ public abstract class LayerLightSectionStorage<M extends DataLayerStorageMap<M>>
+             }
+ 
+             this.sectionsAffectedByLightUpdates.clear();
++            java.util.Arrays.fill(this.affectedMasks, 0);
+         }
++    }
++
++    // PillowMC: install a precomputed DataLayer directly into updatingSectionData without propagation
++    void installPrecomputedSection(long secKey, DataLayer layer) {
++        if (this.storingLightForSection(secKey)) {
++            this.updatingSectionData.setLayer(secKey, layer);
++            this.changedSections.add(secKey);
++            this.markSectionAndNeighborsAsAffected(secKey);
++            if (this.lastWriteSecKey == secKey) {
++                this.lastWriteLayer = layer;
++            }
++            int slot = writeCacheSlot(secKey);
++            if (this.writeCacheGens[slot] == this.writeCacheGen && this.writeCacheKeys[slot] == secKey) {
++                this.writeCacheLayers[slot] = layer;
++            }
++        }
++    }
++
++    // PillowMC: monotone max-merge of a parallel-computed self-source DataLayer into updatingSectionData
++    void mergePrecomputedSection(long secKey, DataLayer layer) {
++        if (layer.isEmpty() || !this.storingLightForSection(secKey)) {
++            return;
++        }
++        DataLayer existing = this.getDataLayer(secKey, true);
++        if (existing == null || existing.isAllFilledWith15()) {
++            return;
++        }
++        boolean changed;
++        if (existing.isEmpty() || layer.isDefinitelyFilledWith(15)) {
++            this.updatingSectionData.setLayer(secKey, layer);
++            this.changedSections.add(secKey);
++            if (this.lastWriteSecKey == secKey) {
++                this.lastWriteLayer = layer;
++            }
++            int slot = writeCacheSlot(secKey);
++            if (this.writeCacheGens[slot] == this.writeCacheGen && this.writeCacheKeys[slot] == secKey) {
++                this.writeCacheLayers[slot] = layer;
++            }
++            changed = true;
++        } else {
++            DataLayer writable = this.getDataLayerToWrite(secKey);
++            changed = writable.mergeMaxFrom(layer);
++        }
++        if (changed) {
++            this.markSectionAndNeighborsAsAffected(secKey);
++        }
++    }
+ 
++    void clearForReuse() {
++        this.sectionStates.clear();
++        this.columnsWithSources.clear();
++        this.updatingSectionData.map.clear();
++        this.updatingSectionData.releaseCachedLayers();
++        this.changedSections.clear();
++        this.sectionsAffectedByLightUpdates.clear();
++        this.queuedSections.clear();
++        this.promotedSections.clear();
++        this.queuedCandidates.clear();
++        this.columnsToRetainQueuedDataFor.clear();
++        this.toRemove.clear();
++        this.hasInconsistencies = false;
++        this.invalidateWriteCache();
++        java.util.Arrays.fill(this.writeCacheLayers, null);
++        java.util.Arrays.fill(this.affectedMasks, 0);
+     }
+ 
+     public LayerLightSectionStorage.SectionType getDebugSectionType(long sectionNode) {

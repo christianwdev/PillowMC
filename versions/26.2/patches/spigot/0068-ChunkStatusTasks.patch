@@ -1,0 +1,213 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
+index fa01ecc92..02d8e73fe 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
++++ b/src/main/java/net/minecraft/world/level/chunk/status/ChunkStatusTasks.java
+@@ -11,6 +11,7 @@ import net.minecraft.server.level.ThreadedLevelLightEngine;
+ import net.minecraft.server.level.WorldGenRegion;
+ import net.minecraft.util.ProblemReporter;
+ import net.minecraft.util.StaticCache2D;
++import net.minecraft.util.Util;
+ import net.minecraft.world.entity.EntitySpawnReason;
+ import net.minecraft.world.entity.EntityType;
+ import net.minecraft.world.level.ChunkPos;
+@@ -28,6 +29,12 @@ import org.slf4j.Logger;
+ public class ChunkStatusTasks {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
++    // Match Spigot's worldgen dispatcher for plugin generators, including shouldGenerateDecorations.
++    public static final boolean SERIAL_FEATURES = Boolean.getBoolean("pillowmc.serialFeatures");
++
++    public static boolean useSerialFeatures(WorldGenContext context) {
++        return SERIAL_FEATURES || org.spigotmc.PillowConfig.serialFeatures() || context.generator() instanceof org.bukkit.craftbukkit.generator.CustomChunkGenerator;
++    }
+ 
+     public ChunkStatusTasks() {}
+ 
+@@ -41,13 +48,35 @@ public class ChunkStatusTasks {
+ 
+     public static CompletableFuture<ChunkAccess> generateStructureStarts(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+         ServerLevel serverlevel = context.level();
+-
+-        if (serverlevel.getWorldGenSettings().options().generateStructures()) { // CraftBukkit
+-            context.generator().createStructures(serverlevel.registryAccess(), serverlevel.getChunkSource().getGeneratorState(), serverlevel.structureManager(), chunk, context.structureManager(), serverlevel.dimension());
++        boolean genStructures = serverlevel.getWorldGenSettings().options().generateStructures(); // CraftBukkit
++        if (genStructures) {
++            CompletableFuture<Void> ringsReady = serverlevel.getChunkSource().getGeneratorState().ensureStructuresGeneratedAsync();
++            if (!ringsReady.isDone()) {
++                return ringsReady.thenApplyAsync((ignored) -> {
++                    try {
++                        context.generator().createStructures(serverlevel.registryAccess(), serverlevel.getChunkSource().getGeneratorState(), serverlevel.structureManager(), chunk, context.structureManager(), serverlevel.dimension());
++                        serverlevel.onStructureStartsAvailable(chunk);
++                        return chunk;
++                    } catch (Throwable t) {
++                        ChunkStatusTasks.LOGGER.error("[PillowMC] generateStructureStarts failed at {}", chunk.getPos(), t);
++                        throw t;
++                    }
++                }, Util.backgroundExecutor().forName("structureStarts"));
++            }
+         }
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                if (genStructures) {
++                    context.generator().createStructures(serverlevel.registryAccess(), serverlevel.getChunkSource().getGeneratorState(), serverlevel.structureManager(), chunk, context.structureManager(), serverlevel.dimension());
++                }
+ 
+-        serverlevel.onStructureStartsAvailable(chunk);
+-        return CompletableFuture.completedFuture(chunk);
++                serverlevel.onStructureStartsAvailable(chunk);
++                return chunk;
++            } catch (Throwable t) {
++                ChunkStatusTasks.LOGGER.error("[PillowMC] generateStructureStarts failed at {}", chunk.getPos(), t);
++                throw t;
++            }
++        }, Util.backgroundExecutor().forName("structureStarts"));
+     }
+ 
+     public static CompletableFuture<ChunkAccess> loadStructureStarts(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache, ChunkAccess chunk) {
+@@ -57,10 +86,17 @@ public class ChunkStatusTasks {
+ 
+     public static CompletableFuture<ChunkAccess> generateStructureReferences(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+         ServerLevel serverlevel = context.level();
+-        WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
+-
+-        context.generator().createReferences(worldgenregion, serverlevel.structureManager().forWorldGenRegion(worldgenregion), chunk);
+-        return CompletableFuture.completedFuture(chunk);
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
++
++                context.generator().createReferences(worldgenregion, serverlevel.structureManager().forWorldGenRegion(worldgenregion), chunk);
++                return chunk;
++            } catch (Throwable t) {
++                ChunkStatusTasks.LOGGER.error("[PillowMC] generateStructureReferences failed at {}", chunk.getPos(), t);
++                throw t;
++            }
++        }, Util.backgroundExecutor().forName("structureRefs"));
+     }
+ 
+     public static CompletableFuture<ChunkAccess> generateBiomes(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+@@ -112,37 +148,79 @@ public class ChunkStatusTasks {
+ 
+     public static CompletableFuture<ChunkAccess> generateFeatures(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+         ServerLevel serverlevel = context.level();
++        if (useSerialFeatures(context)) {
++            Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
++            WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
++            if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
++                context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
++            }
++            Blender.generateBorderTicks(worldgenregion, chunk);
++            return CompletableFuture.completedFuture(chunk);
++        }
++        ChunkPos pos = chunk.getPos();
+ 
+-        Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
+-        WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
++        return serverlevel.getChunkSource().chunkMap.worldgenLock.runWithWriteLock(pos.x(), pos.z(), 1, Util.backgroundExecutor().forName("features"), () -> {
++            Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
++            WorldGenRegion worldgenregion = new WorldGenRegion(serverlevel, chunks, step, chunk);
+ 
+-        if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
+-            context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
+-        }
++            if (!SharedConstants.DEBUG_DISABLE_FEATURES) {
++                context.generator().applyBiomeDecoration(worldgenregion, chunk, serverlevel.structureManager().forWorldGenRegion(worldgenregion));
++            }
+ 
+-        Blender.generateBorderTicks(worldgenregion, chunk);
+-        return CompletableFuture.completedFuture(chunk);
++            Blender.generateBorderTicks(worldgenregion, chunk);
++            return chunk;
++        });
+     }
+ 
+     public static CompletableFuture<ChunkAccess> initializeLight(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+         ThreadedLevelLightEngine threadedlevellightengine = context.lightEngine();
+-
+-        chunk.initializeLightSources();
+-        ((ProtoChunk) chunk).setLightEngine(threadedlevellightengine);
+         boolean flag = isLighted(chunk);
+-
+-        return threadedlevellightengine.initializeLight(chunk, flag);
++        if (flag) {
++            chunk.initializeLightSources();
++            ((ProtoChunk) chunk).setLightEngine(threadedlevellightengine);
++            return threadedlevellightengine.initializeLight(chunk, true);
++        }
++        ChunkPos pos = chunk.getPos();
++        // PillowMC: initializeLight only reads blocks, so use shared read lock (r=0) so it never blocks neighboring LIGHT tasks
++        return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(pos.x(), pos.z(), 0, Runnable::run, () -> {
++            chunk.initializeLightSources();
++            ((ProtoChunk) chunk).setLightEngine(threadedlevellightengine);
++            return threadedlevellightengine.initializeLight(chunk, false);
++        });
+     }
+ 
+     public static CompletableFuture<ChunkAccess> light(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+         boolean flag = isLighted(chunk);
+-
+-        return context.lightEngine().lightChunk(chunk, flag);
++        if (flag) {
++            return context.lightEngine().lightChunk(chunk, true);
++        }
++        ChunkPos pos = chunk.getPos();
++        if (!org.spigotmc.PillowConfig.parallelLighting() || useSerialFeatures(context) || Runtime.getRuntime().availableProcessors() <= 1) {
++            return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(
++                    pos.x(), pos.z(), 1, Runnable::run, () -> context.lightEngine().lightChunk(chunk, false));
++        }
++        // PillowMC: compute exact self-source sky & block light in parallel on background workers under 3x3 read lock,
++        // then max-merge only the touched sections into ThreadedLevelLightEngine (100% bit-exact with Vanilla, including unlit borders).
++        return context.level().getChunkSource().chunkMap.worldgenLock.runWithReadLockAsync(
++                pos.x(), pos.z(), 1, Util.backgroundExecutor().forName("light"), () -> {
++                    net.minecraft.world.level.lighting.ParallelChunkLighter.SelfSourceResult precomputed =
++                            net.minecraft.world.level.lighting.ParallelChunkLighter.lightChunkSelfSources(context.lightEngine(), chunks, chunk);
++                    if (precomputed != null) {
++                        return context.lightEngine().installPrecomputedSelfSources(chunk, precomputed);
++                    }
++                    return context.lightEngine().lightChunk(chunk, false);
++                });
+     }
+ 
+     public static CompletableFuture<ChunkAccess> generateSpawn(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> chunks, ChunkAccess chunk) {
+         if (!chunk.isUpgrading()) {
+-            context.generator().spawnOriginalMobs(new WorldGenRegion(context.level(), chunks, step, chunk));
++            ChunkPos pos = chunk.getPos();
++            return context.level().getChunkSource().chunkMap.worldgenLock.runWithWriteLock(pos.x(), pos.z(), 0, Util.backgroundExecutor().forName("spawn"), () -> {
++                context.generator().spawnOriginalMobs(new WorldGenRegion(context.level(), chunks, step, chunk));
++                // PillowMC: pack flat working sections in parallel under exclusive WriteLock(r=0) so zero LIGHT readers are active and buffers safely recycle
++                chunk.packFlatSections(true);
++                return chunk;
++            });
+         }
+ 
+         return CompletableFuture.completedFuture(chunk);
+@@ -152,7 +230,10 @@ public class ChunkStatusTasks {
+         ChunkPos chunkpos = chunk.getPos();
+         GenerationChunkHolder generationchunkholder = chunks.get(chunkpos.x(), chunkpos.z());
+ 
+-        return CompletableFuture.supplyAsync(() -> {
++        // PillowMC: coordinate FULL promotion with worldgenLock(r=0) so no concurrent parallel LIGHT reader
++        // can observe a promoted live LevelChunk sharing sections/skyLightSources while it is still computing.
++        return context.level().getChunkSource().chunkMap.worldgenLock.runWithWriteLock(
++                chunkpos.x(), chunkpos.z(), 0, context.mainThreadExecutor(), () -> {
+             ProtoChunk protochunk = (ProtoChunk) chunk;
+             ServerLevel serverlevel = context.level();
+             LevelChunk levelchunk;
+@@ -160,6 +241,8 @@ public class ChunkStatusTasks {
+             if (protochunk instanceof ImposterProtoChunk imposterprotochunk) {
+                 levelchunk = imposterprotochunk.getWrapped();
+             } else {
++                // PillowMC: safety net for upgrading/custom chunks that skipped generateSpawn
++                protochunk.packFlatSections(false);
+                 levelchunk = new LevelChunk(serverlevel, protochunk, (levelchunk1) -> {
+                     try (ProblemReporter.ScopedCollector problemreporter_scopedcollector = new ProblemReporter.ScopedCollector(chunk.problemPath(), ChunkStatusTasks.LOGGER)) {
+                         postLoadProtoChunk(serverlevel, TagValueInput.create(problemreporter_scopedcollector, serverlevel.registryAccess(), protochunk.getEntities()));
+@@ -177,7 +260,7 @@ public class ChunkStatusTasks {
+             levelchunk.registerTickContainerInLevel(serverlevel);
+             levelchunk.setUnsavedListener(context.unsavedListener());
+             return levelchunk;
+-        }, context.mainThreadExecutor());
++        });
+     }
+ 
+     private static void postLoadProtoChunk(ServerLevel level, ValueInput.ValueInputList entities) {

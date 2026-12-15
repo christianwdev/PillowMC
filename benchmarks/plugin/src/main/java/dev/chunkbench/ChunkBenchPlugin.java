@@ -712,11 +712,12 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 + ", center=(" + centerX + "," + centerZ + "), radius=" + radius + ")...");
         level.getServer().tickRateManager().setFrozen(true);
 
-        // Generate all chunks to TERRAIN in parallel using ChunkMap scheduling, then verify every block/biome/heightmap/structure
+        net.minecraft.world.level.chunk.status.ChunkStatus terrainStatus = terrainParityStatus();
+        // Generate all chunks to TERRAIN (26.3+) / SURFACE (26.2) in parallel using ChunkMap scheduling, then verify every block/biome/heightmap/structure
         List<CompletableFuture<?>> futures = new ArrayList<>();
         for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
             for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
-                futures.add(chunkSource.getChunkFuture(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN, true));
+                futures.add(chunkSource.getChunkFuture(cx, cz, terrainStatus, true));
             }
         }
         CompletableFuture<?> all = CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
@@ -739,7 +740,7 @@ public class ChunkBenchPlugin extends JavaPlugin {
             int totalChunks = 0;
             for (int cx = centerX - radius; cx <= centerX + radius; cx++) {
                 for (int cz = centerZ - radius; cz <= centerZ + radius; cz++) {
-                    var chunk = chunkSource.getChunk(cx, cz, net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN, false);
+                    var chunk = chunkSource.getChunk(cx, cz, terrainStatus, false);
                     if (chunk == null) throw new IllegalStateException("Missing TERRAIN chunk " + cx + "," + cz);
                     int baseX = cx << 4, baseZ = cz << 4;
                     for (int y = minY; y < maxY; y++) {
@@ -961,7 +962,8 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
                     // 7. Exact chunk & light packet payload
                     ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
-                    Map<Heightmap.Types, long[]> pktHms = pkt.chunkData().getHeightmaps();
+                    var cData = chunkDataOf(pkt);
+                    Map<Heightmap.Types, long[]> pktHms = cData.getHeightmaps();
                     for (Heightmap.Types ht : Heightmap.Types.values()) {
                         long[] vals = pktHms.get(ht);
                         if (vals != null) {
@@ -975,12 +977,12 @@ public class ChunkBenchPlugin extends JavaPlugin {
                             }
                         }
                     }
-                    var secBuf = pkt.chunkData().getReadBuffer();
+                    var secBuf = cData.getReadBuffer();
                     byte[] secBytes = new byte[secBuf.readableBytes()];
                     secBuf.readBytes(secBytes);
                     md.update(secBytes); pktDigest.update(secBytes);
                     rawBuf.clear();
-                    net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
+                    encodeLightData(regBuf, lightDataOf(pkt));
                     byte[] lightBytes = new byte[rawBuf.readableBytes()];
                     rawBuf.readBytes(lightBytes);
                     md.update(lightBytes); pktDigest.update(lightBytes);
@@ -1646,7 +1648,8 @@ public class ChunkBenchPlugin extends JavaPlugin {
 
                             // 7. Exact chunk & light packet payload (deterministic across JVM runs regardless of Enum HashMap iteration order)
                             ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null);
-                            Map<Heightmap.Types, long[]> pktHms = pkt.chunkData().getHeightmaps();
+                            var cData = chunkDataOf(pkt);
+                            Map<Heightmap.Types, long[]> pktHms = cData.getHeightmaps();
                             for (Heightmap.Types ht : Heightmap.Types.values()) {
                                 long[] vals = pktHms.get(ht);
                                 if (vals != null) {
@@ -1658,12 +1661,12 @@ public class ChunkBenchPlugin extends JavaPlugin {
                                     }
                                 }
                             }
-                            var secBuf = pkt.chunkData().getReadBuffer();
+                            var secBuf = cData.getReadBuffer();
                             byte[] secBytes = new byte[secBuf.readableBytes()];
                             secBuf.readBytes(secBytes);
                             md.update(secBytes);
                             rawBuf.clear();
-                            net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
+                            encodeLightData(regBuf, lightDataOf(pkt));
                             byte[] lightBytes = new byte[rawBuf.readableBytes()];
                             rawBuf.readBytes(lightBytes);
                             md.update(lightBytes);
@@ -1916,11 +1919,9 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 return sb.build();
             };
 
-            var batches = net.minecraft.gametest.framework.GameTestBatchFactory.divideIntoBatches(tests, decorator, server);
+            var batches = divideGameTestBatches(tests, decorator, server, level);
             BlockPos origin = new BlockPos(0, 64, 0);
-            var runner = net.minecraft.gametest.framework.GameTestRunner.Builder.fromBatches(batches, server)
-                    .newStructureSpawner(new net.minecraft.gametest.framework.StructureGridSpawner(rk -> origin, 8, false))
-                    .build();
+            var runner = buildGameTestRunner(batches, server, level, origin);
             var tracker = new net.minecraft.gametest.framework.MultipleTestTracker(runner.getTestInfos());
 
             getLogger().info("[ChunkBench] [GameTest] Starting " + tracker.getTotalCount()
@@ -2081,6 +2082,149 @@ public class ChunkBenchPlugin extends JavaPlugin {
         } catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private static net.minecraft.world.level.chunk.status.ChunkStatus terrainParityStatus() {
+        for (String name : new String[]{"TERRAIN", "SURFACE"}) {
+            try {
+                return (net.minecraft.world.level.chunk.status.ChunkStatus) net.minecraft.world.level.chunk.status.ChunkStatus.class.getField(name).get(null);
+            } catch (ReflectiveOperationException ignored) {
+            }
+        }
+        throw new IllegalStateException("Neither ChunkStatus.TERRAIN nor ChunkStatus.SURFACE found");
+    }
+
+    static int packetXOf(ClientboundLevelChunkWithLightPacket pkt) {
+        try {
+            return (int) pkt.getClass().getMethod("x").invoke(pkt);
+        } catch (NoSuchMethodException e) {
+            try { return (int) pkt.getClass().getMethod("getX").invoke(pkt); } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    static int packetZOf(ClientboundLevelChunkWithLightPacket pkt) {
+        try {
+            return (int) pkt.getClass().getMethod("z").invoke(pkt);
+        } catch (NoSuchMethodException e) {
+            try { return (int) pkt.getClass().getMethod("getZ").invoke(pkt); } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    static net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData chunkDataOf(ClientboundLevelChunkWithLightPacket pkt) {
+        try {
+            return (net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData) pkt.getClass().getMethod("chunkData").invoke(pkt);
+        } catch (NoSuchMethodException e) {
+            try { return (net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData) pkt.getClass().getMethod("getChunkData").invoke(pkt); } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    static net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData lightDataOf(ClientboundLevelChunkWithLightPacket pkt) {
+        try {
+            return (net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData) pkt.getClass().getMethod("lightData").invoke(pkt);
+        } catch (NoSuchMethodException e) {
+            try { return (net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData) pkt.getClass().getMethod("getLightData").invoke(pkt); } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    @SuppressWarnings("unchecked")
+    static void encodeLightData(RegistryFriendlyByteBuf buf, net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData data) {
+        try {
+            var codec = (net.minecraft.network.codec.StreamCodec<net.minecraft.network.FriendlyByteBuf, net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData>)
+                    net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData.class.getField("STREAM_CODEC").get(null);
+            codec.encode(buf, data);
+        } catch (NoSuchFieldException e) {
+            try {
+                data.getClass().getMethod("write", net.minecraft.network.FriendlyByteBuf.class).invoke(data, buf);
+            } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    @SuppressWarnings("unchecked")
+    static net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData roundTripChunkData(
+            RegistryFriendlyByteBuf buf, net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData data, int cx, int cz) {
+        try {
+            var codec = (net.minecraft.network.codec.StreamCodec<RegistryFriendlyByteBuf, net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData>)
+                    net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.class.getField("STREAM_CODEC").get(null);
+            codec.encode(buf, data);
+            return codec.decode(buf);
+        } catch (NoSuchFieldException e) {
+            try {
+                data.getClass().getMethod("write", RegistryFriendlyByteBuf.class).invoke(data, buf);
+                return net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.class
+                        .getConstructor(RegistryFriendlyByteBuf.class, int.class, int.class)
+                        .newInstance(buf, cx, cz);
+            } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    static void forEachBlockEntityTagCompat(
+            net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData data, int cx, int cz,
+            net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput out) {
+        try {
+            data.getClass().getMethod("forEachBlockEntityTag", int.class, int.class,
+                    net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput.class)
+                    .invoke(data, cx, cz, out);
+        } catch (NoSuchMethodException e) {
+            try {
+                @SuppressWarnings("unchecked")
+                var consumer = (java.util.function.Consumer<net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.BlockEntityTagOutput>)
+                        data.getClass().getMethod("getBlockEntitiesTagsConsumer", int.class, int.class).invoke(data, cx, cz);
+                consumer.accept(out);
+            } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Collection<net.minecraft.gametest.framework.GameTestBatch> divideGameTestBatches(
+            java.util.Collection<Holder.Reference<net.minecraft.gametest.framework.GameTestInstance>> tests,
+            net.minecraft.gametest.framework.GameTestBatchFactory.TestDecorator decorator,
+            net.minecraft.server.MinecraftServer server, ServerLevel level) {
+        try {
+            return (java.util.Collection<net.minecraft.gametest.framework.GameTestBatch>)
+                    net.minecraft.gametest.framework.GameTestBatchFactory.class
+                            .getMethod("divideIntoBatches", java.util.Collection.class,
+                                    net.minecraft.gametest.framework.GameTestBatchFactory.TestDecorator.class,
+                                    net.minecraft.server.MinecraftServer.class)
+                            .invoke(null, tests, decorator, server);
+        } catch (NoSuchMethodException e) {
+            try {
+                return (java.util.Collection<net.minecraft.gametest.framework.GameTestBatch>)
+                        net.minecraft.gametest.framework.GameTestBatchFactory.class
+                                .getMethod("divideIntoBatches", java.util.Collection.class,
+                                        net.minecraft.gametest.framework.GameTestBatchFactory.TestDecorator.class,
+                                        ServerLevel.class)
+                                .invoke(null, tests, decorator, level);
+            } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
+    }
+
+    private static net.minecraft.gametest.framework.GameTestRunner buildGameTestRunner(
+            java.util.Collection<net.minecraft.gametest.framework.GameTestBatch> batches,
+            net.minecraft.server.MinecraftServer server, ServerLevel level, BlockPos origin) {
+        try {
+            var builder = (net.minecraft.gametest.framework.GameTestRunner.Builder)
+                    net.minecraft.gametest.framework.GameTestRunner.Builder.class
+                            .getMethod("fromBatches", java.util.Collection.class, net.minecraft.server.MinecraftServer.class)
+                            .invoke(null, batches, server);
+            java.util.function.Function<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, BlockPos> fn = rk -> origin;
+            var spawner = (net.minecraft.gametest.framework.GameTestRunner.StructureSpawner)
+                    net.minecraft.gametest.framework.StructureGridSpawner.class
+                            .getConstructor(java.util.function.Function.class, int.class, boolean.class)
+                            .newInstance(fn, 8, false);
+            return builder.newStructureSpawner(spawner).build();
+        } catch (NoSuchMethodException e) {
+            try {
+                var builder = (net.minecraft.gametest.framework.GameTestRunner.Builder)
+                        net.minecraft.gametest.framework.GameTestRunner.Builder.class
+                                .getMethod("fromBatches", java.util.Collection.class, ServerLevel.class)
+                                .invoke(null, batches, level);
+                var spawner = (net.minecraft.gametest.framework.GameTestRunner.StructureSpawner)
+                        net.minecraft.gametest.framework.StructureGridSpawner.class
+                                .getConstructor(BlockPos.class, int.class, boolean.class)
+                                .newInstance(origin, 8, false);
+                return builder.newStructureSpawner(spawner).build();
+            } catch (ReflectiveOperationException e2) { throw new RuntimeException(e2); }
+        } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
     }
 
     private record GcSnapshot(long count, long timeMs) {

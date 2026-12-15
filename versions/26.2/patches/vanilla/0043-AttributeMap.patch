@@ -1,0 +1,235 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index f683a7f..9c454d2 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/src/main/java/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -3,79 +3,156 @@ package net.minecraft.world.entity.ai.attributes;
+ import com.google.common.collect.Multimap;
+ import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
++import java.util.AbstractSet;
+ import java.util.ArrayList;
+ import java.util.Collection;
++import java.util.Collections;
++import java.util.Iterator;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+-import java.util.stream.Collectors;
++import java.util.function.Consumer;
+ import net.minecraft.core.Holder;
+ import net.minecraft.resources.Identifier;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class AttributeMap {
+ 
+-    private final Map<Holder<Attribute>, AttributeInstance> attributes = new Object2ObjectOpenHashMap();
+-    private final Set<AttributeInstance> attributesToSync = new ObjectOpenHashSet();
+-    private final Set<AttributeInstance> attributesToUpdate = new ObjectOpenHashSet();
++    // PillowMC: lazy-allocate attribute maps/sets & reuse onDirty callback (saves ~600B per unmodified living entity + eliminates lambda alloc on miss)
++    private @Nullable Map<Holder<Attribute>, AttributeInstance> attributes;
++    private @Nullable Set<AttributeInstance> attributesToSync;
++    private @Nullable Set<AttributeInstance> attributesToUpdate;
+     private final AttributeSupplier supplier;
++    private final Consumer<AttributeInstance> onDirtyCallback = this::onAttributeModified;
++    // PillowMC: direct caches for waypoint transmit/receive range queried O(players^2) per tick in ServerWaypointManager
++    private @Nullable AttributeInstance pillowWaypointTransmit;
++    private @Nullable AttributeInstance pillowWaypointReceive;
++    private double pillowDefaultWaypointTransmit = Double.NaN;
++    private double pillowDefaultWaypointReceive = Double.NaN;
+ 
+     public AttributeMap(AttributeSupplier supplier) {
+         this.supplier = supplier;
+     }
+ 
+     private void onAttributeModified(AttributeInstance attributeInstance) {
++        if (this.attributesToUpdate == null) {
++            this.attributesToUpdate = new ObjectOpenHashSet<>(4);
++        }
+         this.attributesToUpdate.add(attributeInstance);
+         if (((Attribute) attributeInstance.getAttribute().value()).isClientSyncable()) {
++            if (this.attributesToSync == null) {
++                this.attributesToSync = new ObjectOpenHashSet<>(4);
++            }
+             this.attributesToSync.add(attributeInstance);
+         }
++    }
+ 
++    public boolean hasAttributesToSync() {
++        return this.attributesToSync != null && !this.attributesToSync.isEmpty();
+     }
+ 
+     public Set<AttributeInstance> getAttributesToSync() {
++        if (this.attributesToSync == null) {
++            this.attributesToSync = new ObjectOpenHashSet<>(4);
++        }
+         return this.attributesToSync;
+     }
+ 
+     public Set<AttributeInstance> getAttributesToUpdate() {
++        if (this.attributesToUpdate == null) {
++            this.attributesToUpdate = new ObjectOpenHashSet<>(4);
++        }
+         return this.attributesToUpdate;
+     }
+ 
+     public Collection<AttributeInstance> getSyncableAttributes() {
+-        return (Collection) this.attributes.values().stream().filter((attributeinstance) -> {
+-            return ((Attribute) attributeinstance.getAttribute().value()).isClientSyncable();
+-        }).collect(Collectors.toList());
++        if (this.attributes == null || this.attributes.isEmpty()) {
++            return new ArrayList<>(0);
++        }
++        List<AttributeInstance> list = null;
++        for (AttributeInstance inst : this.attributes.values()) {
++            if (((Attribute) inst.getAttribute().value()).isClientSyncable()) {
++                if (list == null) {
++                    list = new ArrayList<>();
++                }
++                list.add(inst);
++            }
++        }
++        return list == null ? new ArrayList<>(0) : list;
+     }
+ 
+     public @Nullable AttributeInstance getInstance(Holder<Attribute> attribute) {
+-        return (AttributeInstance) this.attributes.computeIfAbsent(attribute, (holder1) -> {
+-            return this.supplier.createInstance(this::onAttributeModified, holder1);
+-        });
++        if (this.attributes != null) {
++            AttributeInstance existing = this.attributes.get(attribute);
++            if (existing != null) {
++                return existing;
++            }
++        }
++        AttributeInstance created = this.supplier.createInstance(this.onDirtyCallback, attribute);
++        if (created != null) {
++            if (this.attributes == null) {
++                this.attributes = new Object2ObjectOpenHashMap<>(4);
++            }
++            this.attributes.put(attribute, created);
++            if (attribute == Attributes.WAYPOINT_TRANSMIT_RANGE || Attributes.WAYPOINT_TRANSMIT_RANGE.equals(attribute)) {
++                this.pillowWaypointTransmit = created;
++            } else if (attribute == Attributes.WAYPOINT_RECEIVE_RANGE || Attributes.WAYPOINT_RECEIVE_RANGE.equals(attribute)) {
++                this.pillowWaypointReceive = created;
++            }
++        }
++        return created;
+     }
+ 
+     public boolean hasAttribute(Holder<Attribute> attribute) {
+-        return this.attributes.get(attribute) != null || this.supplier.hasAttribute(attribute);
++        return (this.attributes != null && this.attributes.get(attribute) != null) || this.supplier.hasAttribute(attribute);
+     }
+ 
+     public boolean hasModifier(Holder<Attribute> attribute, Identifier id) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(attribute);
++        AttributeInstance attributeinstance = this.attributes == null ? null : this.attributes.get(attribute);
+ 
+         return attributeinstance != null ? attributeinstance.getModifier(id) != null : this.supplier.hasModifier(attribute, id);
+     }
+ 
+     public double getValue(Holder<Attribute> attribute) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(attribute);
++        if (attribute == Attributes.WAYPOINT_TRANSMIT_RANGE) {
++            AttributeInstance inst = this.pillowWaypointTransmit;
++            if (inst != null) {
++                return inst.getValue();
++            }
++            double def = this.pillowDefaultWaypointTransmit;
++            if (!Double.isNaN(def)) {
++                return def;
++            }
++            double val = this.supplier.getValue(attribute);
++            this.pillowDefaultWaypointTransmit = val;
++            return val;
++        }
++        if (attribute == Attributes.WAYPOINT_RECEIVE_RANGE) {
++            AttributeInstance inst = this.pillowWaypointReceive;
++            if (inst != null) {
++                return inst.getValue();
++            }
++            double def = this.pillowDefaultWaypointReceive;
++            if (!Double.isNaN(def)) {
++                return def;
++            }
++            double val = this.supplier.getValue(attribute);
++            this.pillowDefaultWaypointReceive = val;
++            return val;
++        }
++        AttributeInstance attributeinstance = this.attributes == null ? null : this.attributes.get(attribute);
+ 
+         return attributeinstance != null ? attributeinstance.getValue() : this.supplier.getValue(attribute);
+     }
+ 
+     public double getBaseValue(Holder<Attribute> attribute) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(attribute);
++        AttributeInstance attributeinstance = this.attributes == null ? null : this.attributes.get(attribute);
+ 
+         return attributeinstance != null ? attributeinstance.getBaseValue() : this.supplier.getBaseValue(attribute);
+     }
+ 
+     public double getModifierValue(Holder<Attribute> attribute, Identifier id) {
+-        AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(attribute);
++        AttributeInstance attributeinstance = this.attributes == null ? null : this.attributes.get(attribute);
+ 
+         return attributeinstance != null ? attributeinstance.getModifier(id).amount() : this.supplier.getModifierValue(attribute, id);
+     }
+@@ -93,6 +170,9 @@ public class AttributeMap {
+     }
+ 
+     public void removeAttributeModifiers(Multimap<Holder<Attribute>, AttributeModifier> modifiers) {
++        if (this.attributes == null || this.attributes.isEmpty()) {
++            return;
++        }
+         modifiers.asMap().forEach((holder, collection) -> {
+             AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(holder);
+ 
+@@ -106,6 +186,9 @@ public class AttributeMap {
+     }
+ 
+     public void assignAllValues(AttributeMap other) {
++        if (other.attributes == null || other.attributes.isEmpty()) {
++            return;
++        }
+         other.attributes.values().forEach((attributeinstance) -> {
+             AttributeInstance attributeinstance1 = this.getInstance(attributeinstance.getAttribute());
+ 
+@@ -117,6 +200,9 @@ public class AttributeMap {
+     }
+ 
+     public void assignBaseValues(AttributeMap other) {
++        if (other.attributes == null || other.attributes.isEmpty()) {
++            return;
++        }
+         other.attributes.values().forEach((attributeinstance) -> {
+             AttributeInstance attributeinstance1 = this.getInstance(attributeinstance.getAttribute());
+ 
+@@ -128,6 +214,9 @@ public class AttributeMap {
+     }
+ 
+     public void assignPermanentModifiers(AttributeMap other) {
++        if (other.attributes == null || other.attributes.isEmpty()) {
++            return;
++        }
+         other.attributes.values().forEach((attributeinstance) -> {
+             AttributeInstance attributeinstance1 = this.getInstance(attributeinstance.getAttribute());
+ 
+@@ -142,7 +231,7 @@ public class AttributeMap {
+         if (!this.supplier.hasAttribute(attribute)) {
+             return false;
+         } else {
+-            AttributeInstance attributeinstance = (AttributeInstance) this.attributes.get(attribute);
++            AttributeInstance attributeinstance = this.attributes == null ? null : this.attributes.get(attribute);
+ 
+             if (attributeinstance != null) {
+                 attributeinstance.setBaseValue(this.supplier.getBaseValue(attribute));
+@@ -153,6 +242,9 @@ public class AttributeMap {
+     }
+ 
+     public List<AttributeInstance.Packed> pack() {
++        if (this.attributes == null || this.attributes.isEmpty()) {
++            return new ArrayList<>(0);
++        }
+         List<AttributeInstance.Packed> list = new ArrayList(this.attributes.values().size());
+ 
+         for (AttributeInstance attributeinstance : this.attributes.values()) {

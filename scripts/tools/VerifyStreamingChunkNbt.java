@@ -369,14 +369,15 @@ public final class VerifyStreamingChunkNbt {
         dos.writeByte(10); dos.writeUTF("block_states");
         dos.writeByte(9); dos.writeUTF("palette");
         dos.writeByte(10); dos.writeInt(2);
-        // entry 0: wrapped default string
-        dos.writeByte(8); dos.writeUTF(""); dos.writeUTF("minecraft:air"); dos.writeByte(0);
-        // entry 1: properties BEFORE id!
-        dos.writeByte(10); dos.writeUTF("properties");
+        boolean legacyPalette = curVer < 5000;
+        // entry 0: default air (MC 26.2 uses {"Name":"minecraft:air"}, MC 26.3+ uses wrapped default string {"":"minecraft:air"})
+        dos.writeByte(8); dos.writeUTF(legacyPalette ? "Name" : ""); dos.writeUTF("minecraft:air"); dos.writeByte(0);
+        // entry 1: Properties/properties BEFORE Name/id!
+        dos.writeByte(10); dos.writeUTF(legacyPalette ? "Properties" : "properties");
         dos.writeByte(8); dos.writeUTF("facing"); dos.writeUTF("west");
         dos.writeByte(8); dos.writeUTF("half"); dos.writeUTF("top");
         dos.writeByte(0);
-        dos.writeByte(8); dos.writeUTF("id"); dos.writeUTF("minecraft:oak_stairs");
+        dos.writeByte(8); dos.writeUTF(legacyPalette ? "Name" : "id"); dos.writeUTF("minecraft:oak_stairs");
         dos.writeByte(0);
         dos.writeByte(12); dos.writeUTF("data"); dos.writeInt(256);
         for (int i = 0; i < 256; i++) dos.writeLong(i == 0 ? 1L : 0L);
@@ -455,12 +456,12 @@ public final class VerifyStreamingChunkNbt {
         dupDos.writeByte(10); dupDos.writeUTF("block_states");
         dupDos.writeByte(9); dupDos.writeUTF("palette");
         dupDos.writeByte(10); dupDos.writeInt(2);
-        dupDos.writeByte(8); dupDos.writeUTF(""); dupDos.writeUTF("minecraft:air"); dupDos.writeByte(0);
-        dupDos.writeByte(8); dupDos.writeUTF("id"); dupDos.writeUTF("minecraft:oak_stairs");
-        dupDos.writeByte(10); dupDos.writeUTF("properties");
+        dupDos.writeByte(8); dupDos.writeUTF(legacyPalette ? "Name" : ""); dupDos.writeUTF("minecraft:air"); dupDos.writeByte(0);
+        dupDos.writeByte(8); dupDos.writeUTF(legacyPalette ? "Name" : "id"); dupDos.writeUTF("minecraft:oak_stairs");
+        dupDos.writeByte(10); dupDos.writeUTF(legacyPalette ? "Properties" : "properties");
         dupDos.writeByte(8); dupDos.writeUTF("half"); dupDos.writeUTF("top");
         dupDos.writeByte(0);
-        dupDos.writeByte(10); dupDos.writeUTF("properties"); // second empty properties must clear half=top!
+        dupDos.writeByte(10); dupDos.writeUTF(legacyPalette ? "Properties" : "properties"); // second empty properties must clear half=top!
         dupDos.writeByte(0);
         dupDos.writeByte(0);
         dupDos.writeByte(12); dupDos.writeUTF("data"); dupDos.writeInt(256);
@@ -561,7 +562,8 @@ public final class VerifyStreamingChunkNbt {
         ProblemReporter grandChild = child.forChild(new ProblemReporter.IndexedPathElement(2));
 
         if (!collectorIsEmpty(root)) throw new AssertionError("Fresh root must be empty");
-        if (collectorHasFatalOrErrors(root)) throw new AssertionError("Fresh root must not have fatal problems");
+        Boolean hasFatal0 = collectorHasFatalOrErrors(root);
+        if (hasFatal0 != null && hasFatal0) throw new AssertionError("Fresh root must not have fatal problems");
         if (!root.getReport().isEmpty()) throw new AssertionError("Fresh root getReport must be empty");
         if (!root.getTreeReport().isEmpty()) throw new AssertionError("Fresh root getTreeReport must be empty");
         int[] visited = { 0 };
@@ -571,7 +573,8 @@ public final class VerifyStreamingChunkNbt {
         // Report via deeply nested child BEFORE root ever allocated a set
         grandChild.report(makeProblem("missing tag", false));
         if (collectorIsEmpty(root)) throw new AssertionError("Root must be non-empty after child report");
-        if (collectorHasFatalOrErrors(root)) throw new AssertionError("Non-fatal problem should not mark fatal");
+        Boolean hasFatal1 = collectorHasFatalOrErrors(root);
+        if (hasFatal1 != null && hasFatal1) throw new AssertionError("Non-fatal problem should not mark fatal");
         String rep = root.getReport();
         if (!rep.contains("root.items[2]: missing tag") && !rep.contains("root.items[2]: WARNING: missing tag")) {
             throw new AssertionError("Unexpected getReport: " + rep);
@@ -583,7 +586,8 @@ public final class VerifyStreamingChunkNbt {
 
         // Report a fatal problem on root
         root.report(makeProblem("corrupt", true));
-        if (!collectorHasFatalOrErrors(root)) throw new AssertionError("Expected fatal problem");
+        Boolean hasFatal2 = collectorHasFatalOrErrors(root);
+        if (hasFatal2 != null && !hasFatal2) throw new AssertionError("Expected fatal problem");
         root.forEach((p, prob) -> visited[0]++);
         if (visited[0] != 2) throw new AssertionError("Expected 2 problems visited, got " + visited[0]);
     }
@@ -594,6 +598,13 @@ public final class VerifyStreamingChunkNbt {
             return (PalettedContainerFactory) PalettedContainerFactory.class
                     .getMethod("create", net.minecraft.core.Registry.class)
                     .invoke(null, biomeRegistry);
+        } catch (NoSuchMethodException ignored) {
+        }
+        try {
+            var regAccess = new net.minecraft.core.RegistryAccess.ImmutableRegistryAccess(List.of(biomeRegistry));
+            return (PalettedContainerFactory) PalettedContainerFactory.class
+                    .getMethod("create", net.minecraft.core.RegistryAccess.class)
+                    .invoke(null, regAccess);
         } catch (NoSuchMethodException ignored) {
         }
         var ctor = PalettedContainerFactory.class.getDeclaredConstructors()[0];
@@ -626,6 +637,13 @@ public final class VerifyStreamingChunkNbt {
                             lightCorrect, sections, entities, blockEntities, structures, pdc);
                 }
                 if (n == 19) {
+                    if (ctor.getParameterTypes()[9] == long[].class) {
+                        // MC 26.2: 19-arg ctor includes long[] carvingMask at index 9
+                        return (SerializableChunkData) ctor.newInstance(factory, pos, minSectionY, lastUpdateTime, inhabitedTime,
+                                status, blendingData, retroGen, upgradeData, null, heightmaps, packedTicks, postProc,
+                                lightCorrect, sections, entities, blockEntities, structures, pdc);
+                    }
+                    // MC 26.4: 19-arg ctor includes noiseBiomeChunk at index 14
                     return (SerializableChunkData) ctor.newInstance(factory, pos, minSectionY, lastUpdateTime, inhabitedTime,
                             status, blendingData, retroGen, upgradeData, heightmaps, packedTicks, postProc,
                             lightCorrect, sections, null, entities, blockEntities, structures, pdc);
@@ -668,12 +686,16 @@ public final class VerifyStreamingChunkNbt {
         }
     }
 
-    private static boolean collectorHasFatalOrErrors(ProblemReporter.Collector root) {
+    private static Boolean collectorHasFatalOrErrors(ProblemReporter.Collector root) {
         try {
             try {
-                return (boolean) ProblemReporter.Collector.class.getMethod("hasFatalProblems").invoke(root);
+                return (Boolean) ProblemReporter.Collector.class.getMethod("hasFatalProblems").invoke(root);
             } catch (NoSuchMethodException e) {
-                return (boolean) ProblemReporter.Collector.class.getMethod("hasErrors").invoke(root);
+                try {
+                    return (Boolean) ProblemReporter.Collector.class.getMethod("hasErrors").invoke(root);
+                } catch (NoSuchMethodException e2) {
+                    return null; // MC 26.2 ProblemReporter has no fatal/warning distinction
+                }
             }
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);

@@ -1,0 +1,46 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/ChestBlock.java b/src/main/java/net/minecraft/world/level/block/ChestBlock.java
+index 5e9fcd011..2b562a738 100644
+--- a/src/main/java/net/minecraft/world/level/block/ChestBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/ChestBlock.java
+@@ -296,7 +296,40 @@ public class ChestBlock extends AbstractChestBlock<ChestBlockEntity> implements
+     }
+ 
+     public static @Nullable Container getContainer(ChestBlock block, BlockState state, Level level, BlockPos pos, boolean ignoreBeingBlocked) {
+-        return (Container) ((Optional) block.combine(state, level, pos, ignoreBeingBlocked).apply(ChestBlock.CHEST_COMBINER)).orElse((Object) null);
++        return getContainer(block, state, level, pos, ignoreBeingBlocked, true);
++    }
++
++    public static @Nullable Container getContainer(ChestBlock block, BlockState state, Level level, BlockPos pos, boolean ignoreBeingBlocked, boolean loadNeighborChunk) {
++        if (!ignoreBeingBlocked && isChestBlockedAt(level, pos)) {
++            return null;
++        }
++        BlockEntityType<? extends ChestBlockEntity> beType = block.blockEntityType.get();
++        ChestBlockEntity first = beType.getBlockEntity(level, pos);
++        if (first == null) {
++            return null;
++        }
++        ChestType chesttype = (ChestType) state.getValue(ChestBlock.TYPE);
++        if (chesttype == ChestType.SINGLE) {
++            return first;
++        }
++        BlockPos neighborPos = pos.relative(getConnectedDirection(state));
++        if (!loadNeighborChunk && !level.hasChunkAt(neighborPos)) {
++            return null;
++        }
++        BlockState neighborState = level.getBlockState(neighborPos);
++        if (neighborState.is(state.getBlock())) {
++            DoubleBlockCombiner.BlockType neighborType = getBlockType(neighborState);
++            if (neighborType != DoubleBlockCombiner.BlockType.SINGLE && getBlockType(state) != neighborType && neighborState.getValue(ChestBlock.FACING) == state.getValue(ChestBlock.FACING)) {
++                if (!ignoreBeingBlocked && isChestBlockedAt(level, neighborPos)) {
++                    return null;
++                }
++                ChestBlockEntity second = beType.getBlockEntity(level, neighborPos);
++                if (second != null) {
++                    return chesttype == ChestType.RIGHT ? new CompoundContainer(first, second) : new CompoundContainer(second, first);
++                }
++            }
++        }
++        return first;
+     }
+ 
+     @Override

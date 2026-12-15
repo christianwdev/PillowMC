@@ -6,25 +6,31 @@ PillowMC separates **version-independent core infrastructure** from **Minecraft-
 
 ```text
 PillowMC/
-├── versions.json                    # Central registry of supported versions & defaultVersion
+├── versions.json                    # Central registry of supported versions, shared groups & defaultVersion
 ├── common/
-│   └── src/main/java/               # Shared pure-Java & Bukkit-API classes (zero NMS coupling)
+│   └── src/main/java/               # Tier 1: pure-Java & Bukkit-API classes (zero NMS imports, all versions)
+├── common-mojang/
+│   └── src/main/java/               # Tier 2: shared Mojang-mapped NMS utilities (all unobfuscated versions)
 └── versions/
-    └── 26.3/
-        ├── version.json             # BuildTools rev, JDK version, JAR names, protocol version, overrides
+    ├── 26.2/                        # Legacy worldgen family (DensityFunctions + SurfaceRules)
+    ├── 26.3/                        # Default baseline (DensityVolume + MaterialRule)
+    └── 26.4/                        # Forward port (DensityVolume + MaterialRule + ChunkTerrainBuilder)
+        ├── version.json             # BuildTools rev, JDK version, sharedGroups, skipVerifiers, overrides
         ├── coverage.json            # 100% file-to-verifier coverage map for this version
-        ├── src/main/java/           # NMS/CraftBukkit classes specific to 26.3
+        ├── src/main/java/           # Truly version-specific classes (e.g. FastChunkDeserializer.java)
         └── patches/
             ├── api/                 # Spigot-API unified patches
             ├── spigot/              # Spigot-Server unified patches
             └── vanilla/             # Mojang decompile patches + manifest.txt
 ```
 
-### Shared Core Purity (`common/src/main/java/`)
+### 2-Tier Shared Core (`common/` + `common-mojang/`)
 
-Files under `common/src/main/java/` are copied into every supported Minecraft version before `versions/<ver>/src/main/java/` is overlaid. Both `scripts/audit-report.mjs --all --check` and `scripts/tests/versions.test.mjs` enforce that `common/` classes never import version-coupled `net.minecraft.*` classes outside `common/`.
+- **`common/src/main/java/`** (8 classes: `FastDeflater`, `NativeDeflater`, `IdleScratch`, `PacketDeflater`, `ChunkDeflater`, `Avx2NoiseVectorKernel`, `NoiseVectorOps`, `PillowConfig`) contains zero version-coupled `net.minecraft.*` imports and is applied to every version. Both `scripts/audit-report.mjs --all --check` and `scripts/tests/versions.test.mjs` enforce strict NMS purity here.
+- **`common-mojang/src/main/java/`** (5 classes: `ChunkWorldgenLock`, `FlatBlockStateIndex`, `HopperBatch`, `ParallelChunkLighter`, `PillowCommand`) holds NMS utilities shared identically across all unobfuscated Mojang-mapped versions (`sharedGroups: ["mojang"]`).
+- **`versions/<ver>/src/main/java/`** holds only truly version-specific original classes (currently just `FastChunkDeserializer.java` due to per-version Anvil NBT palette/schema differences).
 
-If an older backport ever requires a version-specific variant of a `common/` file (for example, `javax.annotation.Nullable` instead of `org.jspecify.annotations.Nullable`), place the override in `versions/<ver>/src/main/java/<rel>` and declare `<rel>` in `versions/<ver>/version.json` under `"overrides"`.
+If an older backport ever requires a version-specific variant of a shared file (for example, `javax.annotation.Nullable` instead of `org.jspecify.annotations.Nullable`), place the override in `versions/<ver>/src/main/java/<rel>` and declare `<rel>` in `versions/<ver>/version.json` under `"overrides"`.
 
 ## Building & Exporting a Specific Version
 
@@ -34,8 +40,9 @@ If an older backport ever requires a version-specific variant of a `common/` fil
 
 # Apply patches & build a specific version target
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-26.4 -Version 26.4
+.\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-26.2 -Version 26.2
 
-# Export updated patches & sync modified original classes (auto-routed to common/ or versions/<ver>/src/)
+# Export updated patches & sync modified original classes (auto-routed to common/, common-mojang/, or versions/<ver>/src/)
 .\scripts\export-patches.ps1 -BuildToolsDir .\buildtools -Version 26.3
 ```
 
@@ -43,9 +50,10 @@ If an older backport ever requires a version-specific variant of a `common/` fil
 
 | Version | Status | Java | Mappings | Worldgen Engine | Notes |
 |---|---|---:|---|---|---|
-| **`26.4`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` + `ChunkTerrainBuilder` | Full port (`343` files: `108` Spigot, `213` Vanilla, `8` API, `8` common, `6` version). Bit-exact worldgen & lighting parity verified against Stock `26.4`. |
+| **`26.4`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` + `ChunkTerrainBuilder` | Full port (`343` files: `108` Spigot, `213` Vanilla, `8` API, `8` common, `5` shared, `1` version). Bit-exact worldgen & lighting parity verified against Stock `26.4`. |
 | **`26.3`** | **Active** (default) | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` | Primary baseline (`345` files), released as `v26.3-b2`. |
-| **`26.2` / `26.1.2` / `1.21.11`** | **Boundary (Worldgen Rewrite)** | 25 (`1.21.11`: 21+) | Unobfuscated Mojang (`toolsVersion: 197`) | Legacy `DensityFunctions` + `SurfaceRules` / `SurfaceSystem` | Missing 47 `26.3+` worldgen classes (`densityfunction/*`, `material/*`, `GradientNoise`, `NoiseStack`, `SmearedPerlinNoise`, `FeaturePlacer`, etc.). Non-worldgen runtime optimizations (networking, RAM, hoppers, redstone, entity tracking, storage, events, Paper API) are largely portable without rewriting worldgen. |
+| **`26.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`302` files: `109` Spigot, `171` Vanilla, `8` API, `8` common, `5` shared, `1` version) including dedicated bit-exact legacy worldgen optimizations (`ImprovedNoise`, `PerlinNoise`, `NormalNoise`, `BlendedNoise`, `DensityFunctions`, lazy `NoiseInterpolator`, flat-section `doFill`, `SurfaceSystem`/`SurfaceRules`, `OreVeinifier`). `4.05×` Stock `26.2` worldgen (`165.2` vs `40.8 c/s`), `2.16×` runtime parity, `100%` bit-exact terrain/runtime/gameplay parity. |
+| **`26.1.2` / `1.21.11`** | **Backport Targets** | 25 (`1.21.11`: 21+) | Unobfuscated Mojang (`toolsVersion: 197`) | Legacy `DensityFunctions` + `SurfaceRules` | Same legacy worldgen engine & Mojang mappings as `26.2` — backports directly from `versions/26.2/` + `common/` + `common-mojang/`. |
 | **`1.21.10` and older** | **Boundary (Mappings Rewrite)** | 21 | Spigot-obfuscated (`SpecialSource-2`, `toolsVersion: 181`) | Legacy `DensityFunctions` + `SurfaceRules` | NMS method/field names are Spigot-obfuscated; requires remapped patches or Mojang-mapped tooling. |
 
 ## Adding a Future Version (Forward Port, e.g. 26.5)

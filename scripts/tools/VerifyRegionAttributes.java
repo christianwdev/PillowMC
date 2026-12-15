@@ -36,7 +36,7 @@ public final class VerifyRegionAttributes extends JavaPlugin {
                     var level = ((CraftLimitedRegion) region).getHandle();
                     var actual = level.environmentAttributes();
                     if (actual != level.environmentAttributes()) throw new AssertionError("Unstable attribute reader");
-                    var expected = EnvironmentAttributeSystem.builder().addStaticLayers(level).build();
+                    var expected = expectedAttributesCompat(level);
                     // Cross section and chunk edges while remaining inside the region.
                     for (int i = -1; i <= 16; i++) {
                         var pos = new BlockPos(x * 16 + i, 32 + i * 4, z * 16 + 15 - i);
@@ -61,6 +61,19 @@ public final class VerifyRegionAttributes extends JavaPlugin {
             getLogger().info("Verified " + comparisons.get() + " region attribute queries");
         } finally {
             world.getPopulators().remove(probe);
+        }
+    }
+
+    private static net.minecraft.world.attribute.EnvironmentAttributeReader expectedAttributesCompat(
+            net.minecraft.world.level.WorldGenLevel level) throws Exception {
+        var builder = EnvironmentAttributeSystem.builder();
+        try {
+            var addStatic = builder.getClass().getMethod("addStaticLayers", net.minecraft.world.level.LevelAccessor.class);
+            addStatic.invoke(builder, level);
+            return builder.build();
+        } catch (NoSuchMethodException ignored) {
+            // MC 26.2 WorldGenRegion.environmentAttributes() returns EnvironmentAttributeReader.EMPTY
+            return net.minecraft.world.attribute.EnvironmentAttributeReader.EMPTY;
         }
     }
 }

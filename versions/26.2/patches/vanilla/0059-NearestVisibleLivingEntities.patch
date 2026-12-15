@@ -1,0 +1,137 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java b/src/main/java/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
+index 716801a..00ab513 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
++++ b/src/main/java/net/minecraft/world/entity/ai/memory/NearestVisibleLivingEntities.java
+@@ -1,7 +1,6 @@
+ package net.minecraft.world.entity.ai.memory;
+ 
+ import com.google.common.collect.Iterables;
+-import it.unimi.dsi.fastutil.objects.Object2BooleanOpenHashMap;
+ import java.util.List;
+ import java.util.Optional;
+ import java.util.function.Predicate;
+@@ -10,30 +9,55 @@ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.util.VisibleForDebug;
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.sensing.Sensor;
++import org.jspecify.annotations.Nullable;
+ 
+ public class NearestVisibleLivingEntities {
+ 
+     private static final NearestVisibleLivingEntities EMPTY = new NearestVisibleLivingEntities();
+     private final List<LivingEntity> nearbyEntities;
+-    private final Predicate<LivingEntity> lineOfSightTest;
++    private final @Nullable ServerLevel level;
++    private final @Nullable LivingEntity body;
++    private byte @Nullable [] visCache; // 0 = unknown, 1 = false, 2 = true
+ 
+     private NearestVisibleLivingEntities() {
+         this.nearbyEntities = List.of();
+-        this.lineOfSightTest = (livingentity) -> {
+-            return false;
+-        };
++        this.level = null;
++        this.body = null;
+     }
+ 
+     public NearestVisibleLivingEntities(ServerLevel level, LivingEntity body, List<LivingEntity> livingEntities) {
+         this.nearbyEntities = livingEntities;
+-        Object2BooleanOpenHashMap<LivingEntity> object2booleanopenhashmap = new Object2BooleanOpenHashMap(livingEntities.size());
+-        Predicate<LivingEntity> predicate = (livingentity1) -> {
+-            return Sensor.isEntityTargetable(level, body, livingentity1);
+-        };
+-
+-        this.lineOfSightTest = (livingentity1) -> {
+-            return object2booleanopenhashmap.computeIfAbsent(livingentity1, predicate);
+-        };
++        this.level = level;
++        this.body = body;
++    }
++
++    private boolean isVisibleAt(int index, LivingEntity target) {
++        if (this.level == null || this.body == null) {
++            return false;
++        }
++        byte[] cache = this.visCache;
++        if (cache == null) {
++            cache = new byte[this.nearbyEntities.size()];
++            this.visCache = cache;
++        }
++        if (index < cache.length) {
++            byte state = cache[index];
++            if (state != 0) {
++                return state == 2;
++            }
++            boolean visible = Sensor.isEntityTargetable(this.level, this.body, target);
++            cache[index] = (byte) (visible ? 2 : 1);
++            return visible;
++        }
++        return Sensor.isEntityTargetable(this.level, this.body, target);
++    }
++
++    private boolean isVisible(LivingEntity target) {
++        int index = this.nearbyEntities.indexOf(target);
++        if (index >= 0) {
++            return this.isVisibleAt(index, target);
++        }
++        return this.level != null && this.body != null && Sensor.isEntityTargetable(this.level, this.body, target);
+     }
+ 
+     public static NearestVisibleLivingEntities empty() {
+@@ -46,8 +70,12 @@ public class NearestVisibleLivingEntities {
+     }
+ 
+     public Optional<LivingEntity> findClosest(Predicate<LivingEntity> filter) {
+-        for (LivingEntity livingentity : this.nearbyEntities) {
+-            if (filter.test(livingentity) && this.lineOfSightTest.test(livingentity)) {
++        List<LivingEntity> list = this.nearbyEntities;
++
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            LivingEntity livingentity = list.get(i);
++
++            if (filter.test(livingentity) && this.isVisibleAt(i, livingentity)) {
+                 return Optional.of(livingentity);
+             }
+         }
+@@ -56,24 +84,36 @@ public class NearestVisibleLivingEntities {
+     }
+ 
+     public Iterable<LivingEntity> findAll(Predicate<LivingEntity> filter) {
++        if (this.nearbyEntities.isEmpty()) {
++            return List.of();
++        }
+         return Iterables.filter(this.nearbyEntities, (livingentity) -> {
+-            return filter.test(livingentity) && this.lineOfSightTest.test(livingentity);
++            return filter.test(livingentity) && this.isVisible(livingentity);
+         });
+     }
+ 
+     public Stream<LivingEntity> find(Predicate<LivingEntity> filter) {
++        if (this.nearbyEntities.isEmpty()) {
++            return Stream.empty();
++        }
+         return this.nearbyEntities.stream().filter((livingentity) -> {
+-            return filter.test(livingentity) && this.lineOfSightTest.test(livingentity);
++            return filter.test(livingentity) && this.isVisible(livingentity);
+         });
+     }
+ 
+     public boolean contains(LivingEntity targetEntity) {
+-        return this.nearbyEntities.contains(targetEntity) && this.lineOfSightTest.test(targetEntity);
++        int index = this.nearbyEntities.indexOf(targetEntity);
++
++        return index >= 0 && this.isVisibleAt(index, targetEntity);
+     }
+ 
+     public boolean contains(Predicate<LivingEntity> filter) {
+-        for (LivingEntity livingentity : this.nearbyEntities) {
+-            if (filter.test(livingentity) && this.lineOfSightTest.test(livingentity)) {
++        List<LivingEntity> list = this.nearbyEntities;
++
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            LivingEntity livingentity = list.get(i);
++
++            if (filter.test(livingentity) && this.isVisibleAt(i, livingentity)) {
+                 return true;
+             }
+         }

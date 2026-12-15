@@ -1,0 +1,85 @@
+diff --git a/src/main/java/net/minecraft/world/level/SignalGetter.java b/src/main/java/net/minecraft/world/level/SignalGetter.java
+index 11ee61f..e161c67 100644
+--- a/src/main/java/net/minecraft/world/level/SignalGetter.java
++++ b/src/main/java/net/minecraft/world/level/SignalGetter.java
+@@ -18,27 +18,27 @@ public interface SignalGetter extends BlockGetter {
+     default int getDirectSignalTo(BlockPos pos) {
+         int i = 0;
+ 
+-        i = Math.max(i, this.getDirectSignal(pos.below(), Direction.DOWN));
++        i = Math.max(i, this.getDirectSignal(SignalPositions.neighbor(pos, Direction.DOWN), Direction.DOWN));
+         if (i >= 15) {
+             return i;
+         } else {
+-            i = Math.max(i, this.getDirectSignal(pos.above(), Direction.UP));
++            i = Math.max(i, this.getDirectSignal(SignalPositions.neighbor(pos, Direction.UP), Direction.UP));
+             if (i >= 15) {
+                 return i;
+             } else {
+-                i = Math.max(i, this.getDirectSignal(pos.north(), Direction.NORTH));
++                i = Math.max(i, this.getDirectSignal(SignalPositions.neighbor(pos, Direction.NORTH), Direction.NORTH));
+                 if (i >= 15) {
+                     return i;
+                 } else {
+-                    i = Math.max(i, this.getDirectSignal(pos.south(), Direction.SOUTH));
++                    i = Math.max(i, this.getDirectSignal(SignalPositions.neighbor(pos, Direction.SOUTH), Direction.SOUTH));
+                     if (i >= 15) {
+                         return i;
+                     } else {
+-                        i = Math.max(i, this.getDirectSignal(pos.west(), Direction.WEST));
++                        i = Math.max(i, this.getDirectSignal(SignalPositions.neighbor(pos, Direction.WEST), Direction.WEST));
+                         if (i >= 15) {
+                             return i;
+                         } else {
+-                            i = Math.max(i, this.getDirectSignal(pos.east(), Direction.EAST));
++                            i = Math.max(i, this.getDirectSignal(SignalPositions.neighbor(pos, Direction.EAST), Direction.EAST));
+                             return i >= 15 ? i : i;
+                         }
+                     }
+@@ -71,14 +71,19 @@ public interface SignalGetter extends BlockGetter {
+     }
+ 
+     default boolean hasNeighborSignal(BlockPos blockPos) {
+-        return this.getSignal(blockPos.below(), Direction.DOWN) > 0 ? true : (this.getSignal(blockPos.above(), Direction.UP) > 0 ? true : (this.getSignal(blockPos.north(), Direction.NORTH) > 0 ? true : (this.getSignal(blockPos.south(), Direction.SOUTH) > 0 ? true : (this.getSignal(blockPos.west(), Direction.WEST) > 0 ? true : this.getSignal(blockPos.east(), Direction.EAST) > 0))));
++        return this.getSignal(SignalPositions.neighbor(blockPos, Direction.DOWN), Direction.DOWN) > 0
++                || this.getSignal(SignalPositions.neighbor(blockPos, Direction.UP), Direction.UP) > 0
++                || this.getSignal(SignalPositions.neighbor(blockPos, Direction.NORTH), Direction.NORTH) > 0
++                || this.getSignal(SignalPositions.neighbor(blockPos, Direction.SOUTH), Direction.SOUTH) > 0
++                || this.getSignal(SignalPositions.neighbor(blockPos, Direction.WEST), Direction.WEST) > 0
++                || this.getSignal(SignalPositions.neighbor(blockPos, Direction.EAST), Direction.EAST) > 0;
+     }
+ 
+     default int getBestNeighborSignal(BlockPos pos) {
+         int i = 0;
+ 
+         for (Direction direction : SignalGetter.DIRECTIONS) {
+-            int j = this.getSignal(pos.relative(direction), direction);
++            int j = this.getSignal(SignalPositions.neighbor(pos, direction), direction);
+ 
+             if (j >= 15) {
+                 return 15;
+@@ -92,3 +97,24 @@ public interface SignalGetter extends BlockGetter {
+         return i;
+     }
+ }
++
++// PillowMC: reuse immutable coordinates only. Signal values and block states
++// must be queried again after every neighbor notification or plugin callback.
++final class SignalPositions {
++    private static final java.util.concurrent.atomic.AtomicReferenceArray<BlockPos> SLOTS =
++            new java.util.concurrent.atomic.AtomicReferenceArray<>(1024);
++
++    static BlockPos neighbor(BlockPos origin, Direction side) {
++        return of(origin.getX() + side.getStepX(), origin.getY() + side.getStepY(), origin.getZ() + side.getStepZ());
++    }
++
++    static BlockPos of(int x, int y, int z) {
++        int slot = (x * 71 + y * 31 + z) & (SLOTS.length() - 1);
++        BlockPos pos = SLOTS.get(slot);
++        if (pos == null || pos.getX() != x || pos.getY() != y || pos.getZ() != z) {
++            pos = new BlockPos(x, y, z);
++            SLOTS.set(slot, pos);
++        }
++        return pos;
++    }
++}

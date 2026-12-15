@@ -55,9 +55,9 @@ export function audit(cases, versionId = null) {
     sources.push(...paths);
   }
 
-  // Merge common/ + versions/<ver>/src/ (version-specific classes may override common/ if declared)
+  // Merge common/ + sharedGroups + versions/<ver>/src/ (version-specific classes may override shared dirs if declared)
   const originals = new Set();
-  for (const dir of [cfg.commonSrcDir, cfg.versionSrcDir]) {
+  for (const dir of [cfg.commonSrcDir, ...cfg.sharedSrcDirs.map(s => s.dir), cfg.versionSrcDir]) {
     if (!existsSync(dir)) continue;
     for (const f of files(dir).filter(x => x.endsWith('.java'))) {
       originals.add(relative(dir, f).split(sep).join('/'));

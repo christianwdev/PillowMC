@@ -111,9 +111,15 @@ function auditVersion(versionId) {
     }
   }
 
-  // 4. Shared common/ + version-specific original PillowMC Java files
+  // 4. Shared common/ + sharedGroups (e.g. common-mojang/) + version-specific original PillowMC Java files
   const commonFiles = listFiles(cfg.commonSrcDir).filter(x => x.endsWith('.java')).sort();
   const commonFqcns = new Set(commonFiles.map(rel => rel.replace(/\.java$/, '').replace(/\//g, '.')));
+  const sharedGroupEntries = [];
+  for (const { group, dir } of cfg.sharedSrcDirs) {
+    for (const rel of listFiles(dir).filter(x => x.endsWith('.java')).sort()) {
+      sharedGroupEntries.push({ group, rel, path: join(dir, rel) });
+    }
+  }
   const versionFiles = listFiles(cfg.versionSrcDir).filter(x => x.endsWith('.java')).sort();
   const versionSet = new Set(versionFiles);
   const allowedOverrides = new Set(cfg.overrides);
@@ -131,9 +137,15 @@ function auditVersion(versionId) {
       errors.push(`[${versionId}] Duplicate source ${rel} in both common/ and versions/${versionId}/src/ (add to version.json overrides if intentional)`);
     }
   }
+  for (const { group, rel } of sharedGroupEntries) {
+    if (versionSet.has(rel) && !allowedOverrides.has(rel)) {
+      errors.push(`[${versionId}] Duplicate source ${rel} in both shared:${group} and versions/${versionId}/src/ (add to version.json overrides if intentional)`);
+    }
+  }
 
   const effectiveOriginals = new Map();
   for (const rel of commonFiles) effectiveOriginals.set(rel, { scope: 'common', path: join(cfg.commonSrcDir, rel) });
+  for (const { group, rel, path: srcPath } of sharedGroupEntries) effectiveOriginals.set(rel, { scope: `shared:${group}`, path: srcPath });
   for (const rel of versionFiles) effectiveOriginals.set(rel, { scope: 'version', path: join(cfg.versionSrcDir, rel) });
 
   for (const rel of [...effectiveOriginals.keys()].sort()) {
@@ -149,7 +161,8 @@ function auditVersion(versionId) {
         }
       }
     }
-    entries.push({ kind: scope === 'common' ? 'common' : 'version', patch: null, target: rel, hunks: 1, added: lines, removed: 0, synced });
+    const kind = scope === 'common' ? 'common' : (scope.startsWith('shared:') ? 'shared' : 'version');
+    entries.push({ kind, patch: null, target: rel, hunks: 1, added: lines, removed: 0, synced });
   }
 
   let unmapped = 0;
@@ -183,6 +196,7 @@ function auditVersion(versionId) {
         vanilla: entries.filter(e => e.kind === 'vanilla').length,
         api: entries.filter(e => e.kind === 'api').length,
         common: entries.filter(e => e.kind === 'common').length,
+        shared: entries.filter(e => e.kind === 'shared').length,
         version: entries.filter(e => e.kind === 'version').length,
       },
       totalHunks,
@@ -208,7 +222,7 @@ if (jsonMode) {
 } else {
   for (const { version, summary, entries } of reports) {
     console.log(`PillowMC Audit Report [${version}]`);
-    console.log(`  Modified files: ${summary.totalFiles} (spigot=${summary.byKind.spigot}, vanilla=${summary.byKind.vanilla}, api=${summary.byKind.api}, common=${summary.byKind.common}, version=${summary.byKind.version})`);
+    console.log(`  Modified files: ${summary.totalFiles} (spigot=${summary.byKind.spigot}, vanilla=${summary.byKind.vanilla}, api=${summary.byKind.api}, common=${summary.byKind.common}, shared=${summary.byKind.shared}, version=${summary.byKind.version})`);
     console.log(`  Patch surface:  ${summary.totalHunks} hunks, +${summary.totalAdded} / -${summary.totalRemoved} lines`);
     console.log(`  Test inventory: ${summary.verifiers} Java verifiers across ${summary.coverageGroups} coverage groups`);
     console.log(`  Coverage map:   ${summary.mappedFiles}/${summary.totalFiles} mapped (${summary.unmappedFiles} unmapped)`);

@@ -1,0 +1,44 @@
+diff --git a/src/main/java/net/minecraft/world/inventory/AbstractContainerMenu.java b/src/main/java/net/minecraft/world/inventory/AbstractContainerMenu.java
+index 5a3e5e972..a36eee3aa 100644
+--- a/src/main/java/net/minecraft/world/inventory/AbstractContainerMenu.java
++++ b/src/main/java/net/minecraft/world/inventory/AbstractContainerMenu.java
+@@ -263,14 +263,36 @@ public abstract class AbstractContainerMenu {
+     }
+ 
+     public void broadcastChanges() {
++        // PillowMC: avoid per-slot Suppliers.memoize(itemstack::copy) allocation on every tick when slots are unchanged
+         for (int i = 0; i < this.slots.size(); ++i) {
+             ItemStack itemstack = ((Slot) this.slots.get(i)).getItem();
+ 
+             Objects.requireNonNull(itemstack);
+-            Supplier<ItemStack> supplier = Suppliers.memoize(itemstack::copy);
++            ItemStack cachedCopy = null;
++
++            ItemStack lastSlot = this.lastSlots.get(i);
++            if (!ItemStack.matches(lastSlot, itemstack)) {
++                cachedCopy = itemstack.copy();
++                this.lastSlots.set(i, cachedCopy);
++                if (!this.containerListeners.isEmpty()) {
++                    for (ContainerListener containerlistener : this.containerListeners) {
++                        containerlistener.slotChanged(this, i, cachedCopy);
++                    }
++                }
++            }
+ 
+-            this.triggerSlotListeners(i, itemstack, supplier);
+-            this.synchronizeSlotToRemote(i, itemstack, supplier);
++            if (!this.suppressRemoteUpdates) {
++                RemoteSlot remoteslot = this.remoteSlots.get(i);
++                if (!remoteslot.matches(itemstack)) {
++                    remoteslot.force(itemstack);
++                    if (this.synchronizer != null) {
++                        if (cachedCopy == null) {
++                            cachedCopy = itemstack.copy();
++                        }
++                        this.synchronizer.sendSlotChange(this, i, cachedCopy);
++                    }
++                }
++            }
+         }
+ 
+         this.synchronizeCarriedToRemote();

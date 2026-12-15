@@ -1,0 +1,102 @@
+diff --git a/src/main/java/net/minecraft/core/component/DataComponentMap.java b/src/main/java/net/minecraft/core/component/DataComponentMap.java
+index 6e1c21d..44a288f 100644
+--- a/src/main/java/net/minecraft/core/component/DataComponentMap.java
++++ b/src/main/java/net/minecraft/core/component/DataComponentMap.java
+@@ -176,26 +176,71 @@ public interface DataComponentMap extends Iterable<TypedDataComponent<?>>, DataC
+             return (DataComponentMap) (map.isEmpty() ? DataComponentMap.EMPTY : (map.size() < 8 ? new DataComponentMap.Builder.SimpleMap(new Reference2ObjectArrayMap(map)) : new DataComponentMap.Builder.SimpleMap(new Reference2ObjectOpenHashMap(map))));
+         }
+ 
+-        private static record SimpleMap(Reference2ObjectMap<DataComponentType<?>, Object> map) implements DataComponentMap {
++        private static final class SimpleMap implements DataComponentMap {
++
++            private final Reference2ObjectMap<DataComponentType<?>, Object> map;
++            private final Set<DataComponentType<?>> unmodifiableKeySet;
++            // PillowMC: O(1) flat direct table by dense component ID
++            private final Object @Nullable [] directById;
++
++            private SimpleMap(Reference2ObjectMap<DataComponentType<?>, Object> map) {
++                this.map = map;
++                this.unmodifiableKeySet = Collections.unmodifiableSet(map.keySet());
++                int maxId = -1;
++                boolean allIndexed = true;
++                for (DataComponentType<?> key : map.keySet()) {
++                    int id = key.pillowComponentId();
++                    if (id < 0 || id >= 256) {
++                        allIndexed = false;
++                        break;
++                    }
++                    if (id > maxId) {
++                        maxId = id;
++                    }
++                }
++                if (allIndexed && maxId >= 0) {
++                    Object[] arr = new Object[maxId + 1];
++                    for (Reference2ObjectMap.Entry<DataComponentType<?>, Object> e : Reference2ObjectMaps.fastIterable(map)) {
++                        arr[e.getKey().pillowComponentId()] = e.getValue();
++                    }
++                    this.directById = arr;
++                } else {
++                    this.directById = null;
++                }
++            }
+ 
+             @Override
+             public <T> @Nullable T get(DataComponentType<? extends T> type) {
++                Object[] arr = this.directById;
++                if (arr != null) {
++                    int id = type.pillowComponentId();
++                    if (id >= 0) {
++                        return id < arr.length ? (T) arr[id] : null;
++                    }
++                }
+                 return (T) this.map.get(type);
+             }
+ 
+             @Override
+             public boolean has(DataComponentType<?> type) {
++                Object[] arr = this.directById;
++                if (arr != null) {
++                    int id = type.pillowComponentId();
++                    if (id >= 0) {
++                        return id < arr.length && arr[id] != null;
++                    }
++                }
+                 return this.map.containsKey(type);
+             }
+ 
+             @Override
+             public Set<DataComponentType<?>> keySet() {
+-                return this.map.keySet();
++                return this.unmodifiableKeySet;
+             }
+ 
+             @Override
+             public Iterator<TypedDataComponent<?>> iterator() {
+-                return Iterators.transform(Reference2ObjectMaps.fastIterator(this.map), TypedDataComponent::fromEntryUnchecked);
++                return Iterators.unmodifiableIterator(Iterators.transform(Reference2ObjectMaps.fastIterator(this.map), TypedDataComponent::fromEntryUnchecked));
+             }
+ 
+             @Override
+@@ -203,6 +248,22 @@ public interface DataComponentMap extends Iterable<TypedDataComponent<?>>, DataC
+                 return this.map.size();
+             }
+ 
++            @Override
++            public boolean equals(Object obj) {
++                if (this == obj) {
++                    return true;
++                }
++                if (obj instanceof SimpleMap other) {
++                    return this.map.equals(other.map);
++                }
++                return false;
++            }
++
++            @Override
++            public int hashCode() {
++                return this.map.hashCode();
++            }
++
+             public String toString() {
+                 return this.map.toString();
+             }

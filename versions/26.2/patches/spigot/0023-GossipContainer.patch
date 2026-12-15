@@ -1,0 +1,254 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/gossip/GossipContainer.java b/src/main/java/net/minecraft/world/entity/ai/gossip/GossipContainer.java
+index eada44190..4a83e909a 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/gossip/GossipContainer.java
++++ b/src/main/java/net/minecraft/world/entity/ai/gossip/GossipContainer.java
+@@ -52,7 +52,7 @@ public class GossipContainer {
+ 
+     private GossipContainer(List<GossipContainer.GossipEntry> entries) {
+         entries.forEach((gossipcontainer_gossipentry) -> {
+-            this.getOrCreate(gossipcontainer_gossipentry.target).entries.put(gossipcontainer_gossipentry.type, gossipcontainer_gossipentry.value);
++            this.getOrCreate(gossipcontainer_gossipentry.target).put(gossipcontainer_gossipentry.type, gossipcontainer_gossipentry.value);
+         });
+     }
+ 
+@@ -63,7 +63,7 @@ public class GossipContainer {
+         this.gossips.keySet().forEach((uuid) -> {
+             GossipContainer.EntityGossips gossipcontainer_entitygossips = (GossipContainer.EntityGossips) this.gossips.get(uuid);
+ 
+-            map.put(uuid, gossipcontainer_entitygossips.entries);
++            map.put(uuid, gossipcontainer_entitygossips.toObject2IntMap());
+         });
+         return map;
+     }
+@@ -156,9 +156,15 @@ public class GossipContainer {
+     }
+ 
+     public long getCountForType(GossipType type, DoublePredicate valueTest) {
+-        return this.gossips.values().stream().filter((gossipcontainer_entitygossips) -> {
+-            return valueTest.test((double) (gossipcontainer_entitygossips.entries.getOrDefault(type, 0) * type.weight));
+-        }).count();
++        long count = 0L;
++        int ord = type.ordinal();
++        int weight = type.weight;
++        for (GossipContainer.EntityGossips eg : this.gossips.values()) {
++            if (valueTest.test((double) (eg.getOrZero(ord) * weight))) {
++                ++count;
++            }
++        }
++        return count;
+     }
+ 
+     public void add(UUID target, GossipType type, int amountToAdd) {
+@@ -170,17 +176,17 @@ public class GossipContainer {
+         // CraftBukkit end
+         GossipContainer.EntityGossips gossipcontainer_entitygossips = this.getOrCreate(target);
+ 
+-        int oldValue = gossipcontainer_entitygossips.entries.getInt(type); // CraftBukkit - store old value
+-        gossipcontainer_entitygossips.entries.mergeInt(type, amountToAdd, (j, k) -> {
+-            return this.mergeValuesForAddition(type, j, k);
+-        });
++        boolean hadEntry = gossipcontainer_entitygossips.contains(type);
++        int oldValue = hadEntry ? gossipcontainer_entitygossips.getInt(type) : 0; // CraftBukkit - store old value
++        int merged = hadEntry ? this.mergeValuesForAddition(type, oldValue, amountToAdd) : amountToAdd;
+         // CraftBukkit start - fire reputation change event
+-        int newValue = gossipcontainer_entitygossips.entries.getInt(type);
+-        newValue = Math.max(0, Math.min(newValue, type.max));
+-        gossipcontainer_entitygossips.entries.replace(type, oldValue); // restore old value until the event completed processing
++        int newValue = Math.max(0, Math.min(merged, type.max));
++        if (!hadEntry) {
++            gossipcontainer_entitygossips.put(type, oldValue); // preserve Spigot's pre-event entry presence & replace() semantics
++        }
+         VillagerReputationChangeEvent event = CraftEventFactory.callVillagerReputationChangeEvent(villager, target, changeReason, CraftReputationType.minecraftToBukkit(type), oldValue, newValue, type.max);
+-        if (!event.isCancelled()) {
+-            gossipcontainer_entitygossips.entries.replace(type, event.getNewValue());
++        if (!event.isCancelled() && gossipcontainer_entitygossips.contains(type)) {
++            gossipcontainer_entitygossips.put(type, event.getNewValue());
+             gossipcontainer_entitygossips.makeSureValueIsntTooLowOrTooHigh(type);
+         }
+         // CraftBukkit end
+@@ -250,7 +256,7 @@ public class GossipContainer {
+ 
+     public void putAll(GossipContainer container) {
+         container.gossips.forEach((uuid, gossipcontainer_entitygossips) -> {
+-            this.getOrCreate(uuid).entries.putAll(gossipcontainer_entitygossips.entries);
++            this.getOrCreate(uuid).putAll(gossipcontainer_entitygossips);
+         });
+     }
+ 
+@@ -284,43 +290,112 @@ public class GossipContainer {
+ 
+     private static class EntityGossips {
+ 
+-        private final Object2IntMap<GossipType> entries = new Object2IntOpenHashMap();
++        // PillowMC: flat 5-slot primitive array + 5-bit mask replaces Object2IntOpenHashMap + Stream allocations per villager
++        private static final GossipType[] TYPES = GossipType.values();
++        private final int[] values = new int[TYPES.length];
++        private int presentMask;
+ 
+         private EntityGossips() {}
+ 
++        boolean contains(GossipType type) {
++            return (this.presentMask & (1 << type.ordinal())) != 0;
++        }
++
++        int getInt(GossipType type) {
++            return this.getOrZero(type.ordinal());
++        }
++
++        int getOrZero(int ord) {
++            return (this.presentMask & (1 << ord)) != 0 ? this.values[ord] : 0;
++        }
++
++        void put(GossipType type, int value) {
++            int ord = type.ordinal();
++            this.values[ord] = value;
++            this.presentMask |= (1 << ord);
++        }
++
++        void putAll(EntityGossips other) {
++            int mask = other.presentMask;
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                mask &= mask - 1;
++                this.values[ord] = other.values[ord];
++                this.presentMask |= (1 << ord);
++            }
++        }
++
++        Object2IntMap<GossipType> toObject2IntMap() {
++            Object2IntOpenHashMap<GossipType> map = new Object2IntOpenHashMap<>(Integer.bitCount(this.presentMask));
++            int mask = this.presentMask;
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                mask &= mask - 1;
++                map.put(TYPES[ord], this.values[ord]);
++            }
++            return map;
++        }
++
+         public int weightedValue(Predicate<GossipType> types) {
+-            return this.entries.object2IntEntrySet().stream().filter((entry) -> {
+-                return types.test((GossipType) entry.getKey());
+-            }).mapToInt((entry) -> {
+-                return entry.getIntValue() * ((GossipType) entry.getKey()).weight;
+-            }).sum();
++            int sum = 0;
++            int mask = this.presentMask;
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                mask &= mask - 1;
++                GossipType type = TYPES[ord];
++                if (types.test(type)) {
++                    sum += this.values[ord] * type.weight;
++                }
++            }
++            return sum;
+         }
+ 
+         // CraftBukkit start
+         public int unweightedValue(Predicate<GossipType> predicate) {
+-            return this.entries.object2IntEntrySet().stream().filter((entry) -> {
+-                return predicate.test((GossipType) entry.getKey());
+-            }).mapToInt((entry) -> {
+-                return entry.getIntValue();
+-            }).sum();
++            int sum = 0;
++            int mask = this.presentMask;
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                mask &= mask - 1;
++                if (predicate.test(TYPES[ord])) {
++                    sum += this.values[ord];
++                }
++            }
++            return sum;
+         }
+         // CraftBukkit end
+ 
+         public Stream<GossipContainer.GossipEntry> unpack(UUID target) {
+-            return this.entries.object2IntEntrySet().stream().map((entry) -> {
+-                return new GossipContainer.GossipEntry(target, (GossipType) entry.getKey(), entry.getIntValue());
+-            });
++            int count = Integer.bitCount(this.presentMask);
++            if (count == 0) {
++                return Stream.empty();
++            }
++            GossipContainer.GossipEntry[] arr = new GossipContainer.GossipEntry[count];
++            int idx = 0;
++            int mask = this.presentMask;
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                mask &= mask - 1;
++                arr[idx++] = new GossipContainer.GossipEntry(target, TYPES[ord], this.values[ord]);
++            }
++            return Arrays.stream(arr);
+         }
+ 
+         public void decay(Villager villager, UUID uuid) { // CraftBukkit - add villager and entity uuid parameters
+-            ObjectIterator<Object2IntMap.Entry<GossipType>> objectiterator = this.entries.object2IntEntrySet().iterator();
+-
+-            while (objectiterator.hasNext()) {
+-                Object2IntMap.Entry<GossipType> object2intmap_entry = (Entry) objectiterator.next();
+-                int i = object2intmap_entry.getIntValue() - ((GossipType) object2intmap_entry.getKey()).decayPerDay;
++            int mask = this.presentMask;
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                int bit = 1 << ord;
++                mask &= mask - 1;
++                if ((this.presentMask & bit) == 0) {
++                    continue;
++                }
++                GossipType type = TYPES[ord];
++                int cur = this.values[ord];
++                int i = cur - type.decayPerDay;
+                 // CraftBukkit start - fire event
+-                VillagerReputationChangeEvent event = CraftEventFactory.callVillagerReputationChangeEvent(villager, uuid, org.bukkit.entity.Villager.ReputationEvent.DECAY, CraftReputationType.minecraftToBukkit(object2intmap_entry.getKey()), object2intmap_entry.getIntValue(), i, object2intmap_entry.getKey().max);
+-                if (event.isCancelled()) {
++                VillagerReputationChangeEvent event = CraftEventFactory.callVillagerReputationChangeEvent(villager, uuid, org.bukkit.entity.Villager.ReputationEvent.DECAY, CraftReputationType.minecraftToBukkit(type), cur, i, type.max);
++                if (event.isCancelled() || (this.presentMask & bit) == 0) {
+                     continue;
+                 } else {
+                     i = event.getNewValue();
+@@ -328,23 +403,26 @@ public class GossipContainer {
+                 // CraftBukkit end
+ 
+                 if (i < 2) {
+-                    objectiterator.remove();
++                    this.presentMask &= ~bit;
++                    this.values[ord] = 0;
+                 } else {
+-                    object2intmap_entry.setValue(i);
++                    this.values[ord] = i;
+                 }
+             }
+ 
+         }
+ 
+         public boolean isEmpty() {
+-            return this.entries.isEmpty();
++            return this.presentMask == 0;
+         }
+ 
+         public void makeSureValueIsntTooLowOrTooHigh(GossipType type) {
+-            int i = this.entries.getInt(type);
++            int ord = type.ordinal();
++            int i = (this.presentMask & (1 << ord)) != 0 ? this.values[ord] : 0;
+ 
+             if (i > type.max) {
+-                this.entries.put(type, type.max);
++                this.values[ord] = type.max;
++                this.presentMask |= (1 << ord);
+             }
+ 
+             if (i < 2) {
+@@ -354,7 +432,9 @@ public class GossipContainer {
+         }
+ 
+         public void remove(GossipType type) {
+-            this.entries.removeInt(type);
++            int ord = type.ordinal();
++            this.presentMask &= ~(1 << ord);
++            this.values[ord] = 0;
+         }
+     }
+ }

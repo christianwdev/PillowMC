@@ -635,7 +635,7 @@ public final class RuntimeBenchSuite {
                 if (pass == 14) {
                     onePass += rawBuf.readableBytes();
                     var decoded = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(regBuf);
-                    if (rawBuf.isReadable() || decoded.x() != pkt.x() || decoded.z() != pkt.z())
+                    if (rawBuf.isReadable() || ChunkBenchPlugin.packetXOf(decoded) != ChunkBenchPlugin.packetXOf(pkt) || ChunkBenchPlugin.packetZOf(decoded) != ChunkBenchPlugin.packetZOf(pkt))
                         throw new IllegalStateException("Bad packet framing for " + lc.getPos());
                 }
             }
@@ -992,8 +992,7 @@ public final class RuntimeBenchSuite {
                 if (lc == null) throw new IllegalStateException("Missing chunk " + cx + "," + cz);
                 rawBuf.clear();
                 ClientboundLevelChunkWithLightPacket pkt = new ClientboundLevelChunkWithLightPacket(lc, lightEngine, null, null);
-                ClientboundLevelChunkPacketData.STREAM_CODEC.encode(regBuf, pkt.chunkData());
-                ClientboundLevelChunkPacketData decoded = ClientboundLevelChunkPacketData.STREAM_CODEC.decode(regBuf);
+                ClientboundLevelChunkPacketData decoded = ChunkBenchPlugin.roundTripChunkData(regBuf, ChunkBenchPlugin.chunkDataOf(pkt), cx, cz);
                 // Hash canonical heightmaps (EnumMap order)
                 for (var entry : decoded.getHeightmaps().entrySet()) {
                     intBuf.clear();
@@ -1033,7 +1032,7 @@ public final class RuntimeBenchSuite {
                 if (secBuf.readableBytes() != 0) {
                     throw new IllegalStateException("Trailing chunk section bytes: " + secBuf.readableBytes());
                 }
-                decoded.forEachBlockEntityTag(cx, cz, (bp, type, tag) -> {
+                ChunkBenchPlugin.forEachBlockEntityTagCompat(decoded, cx, cz, (bp, type, tag) -> {
                     intBuf.clear();
                     intBuf.putLong(bp.asLong());
                     mdChunk.update(intBuf.array(), 0, 8);
@@ -1043,7 +1042,7 @@ public final class RuntimeBenchSuite {
                 });
 
                 rawBuf.clear();
-                ClientboundLightUpdatePacketData.STREAM_CODEC.encode(regBuf, pkt.lightData());
+                ChunkBenchPlugin.encodeLightData(regBuf, ChunkBenchPlugin.lightDataOf(pkt));
                 byte[] lightBytes = new byte[rawBuf.readableBytes()];
                 rawBuf.readBytes(lightBytes);
                 mdLight.update(lightBytes);

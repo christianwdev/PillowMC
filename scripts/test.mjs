@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { candidate, compile, dir, hash, native, nativeArgs, parity, prune, scratch, serverProfile, setup, stock } from './tests/harness.mjs';
 import { audit } from './tests/coverage.mjs';
+import { getVersionConfig } from './versions.mjs';
 import { units } from './tests/unit.mjs';
 import { integration } from './tests/integration.mjs';
 import { flight } from './tests/flight.mjs';
@@ -40,6 +41,9 @@ for (const arg of rawArgs) {
 assert.ok(Number.isInteger(jobs) && jobs >= 1, 'Invalid --jobs value: ' + jobs);
 const sources = audit(cases, targetVersion);
 if (selected.length === 1 && selected[0] === '--audit') process.exit(0);
+const versionCfg = getVersionConfig(targetVersion);
+const skippedVerifiers = new Set(versionCfg.skipVerifiers);
+const compileSources = sources.filter(f => !skippedVerifiers.has(basename(f, '.java').slice(6)));
 const names = [...cases.keys()];
 const groups = [...new Set([...cases.values()].map(item => item.group))];
 const include = group => !selected.length || selected.includes(group);
@@ -88,14 +92,19 @@ async function runPool(items, concurrency, fn) {
   await Promise.all(workers);
 }
 
-const withStock = plan.some(name => cases.get(name).group === 'parity');
+const withStock = plan.some(name => cases.get(name).group === 'parity' && !skippedVerifiers.has(name));
 if (await check('Compile', () => {
   report.sha256 = hash(candidate);
   if (withStock) report.stock = {path:stock, sha256:hash(stock)};
-  return compile(withStock, sources);
+  return compile(withStock, compileSources);
 })) {
   const runCase = async name => {
     const { group, action } = cases.get(name);
+    if (skippedVerifiers.has(name)) {
+      console.log('SKIPPED', name, `(not applicable on ${versionCfg.id})`);
+      results.push({name, status:'skipped'});
+      return;
+    }
     if (group === 'native' && !native && !selected.length) {
       console.log('SKIPPED', name, '(set PILLOW_LIBDEFLATE)');
       results.push({name, status:'skipped'});

@@ -1755,14 +1755,15 @@ public final class VerifySafetyHardening {
             @Override
             public int getQueueLevel() { return 35; }
         };
+        net.minecraft.world.level.chunk.status.ChunkStatus terrainStatus = terrainOrSurfaceStatus();
         Field startedF = net.minecraft.server.level.GenerationChunkHolder.class.getDeclaredField("startedWork");
         startedF.setAccessible(true);
         ((java.util.concurrent.atomic.AtomicReference<Object>) startedF.get(holder))
-                .set(net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN);
+                .set(terrainStatus);
         Field completedF = net.minecraft.server.level.GenerationChunkHolder.class.getDeclaredField("completedChunks");
         completedF.setAccessible(true);
         ((java.util.concurrent.atomic.AtomicReferenceArray<Object>) completedF.get(holder))
-                .set(net.minecraft.world.level.chunk.status.ChunkStatus.TERRAIN.getIndex(), proto);
+                .set(terrainStatus.getIndex(), proto);
 
         holder.increaseGenerationRefCount();
         holder.increaseGenerationRefCount();
@@ -1950,14 +1951,14 @@ public final class VerifySafetyHardening {
         // 14c. Fused redstone evaluation (interior, section boundaries ly==0/15, short-circuit 15,
         //      mutation fallback -(best+2), custom non-default conductor fallback -(best+2),
         //      and shouldSignal disabled BEFORE chunk acquisition & preserved on exception)
-        net.minecraft.world.level.block.RedstoneWireBlock rw = (net.minecraft.world.level.block.RedstoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE;
-        check(rw.pillowShouldSignal(), "RedstoneWireBlock shouldSignal default must be true");
-        rw.pillowSetShouldSignal(false);
-        check(!rw.pillowShouldSignal(), "RedstoneWireBlock pillowSetShouldSignal(false) failed");
-        rw.pillowSetShouldSignal(true);
-        check(rw.pillowShouldSignal(), "RedstoneWireBlock pillowSetShouldSignal(true) failed");
+        net.minecraft.world.level.block.Block rw = net.minecraft.world.level.block.Blocks.REDSTONE_WIRE;
+        check(rwShouldSignal(rw), "RedstoneWireBlock shouldSignal default must be true");
+        rwSetShouldSignal(rw, false);
+        check(!rwShouldSignal(rw), "RedstoneWireBlock pillowSetShouldSignal(false) failed");
+        rwSetShouldSignal(rw, true);
+        check(rwShouldSignal(rw), "RedstoneWireBlock pillowSetShouldSignal(true) failed");
         net.minecraft.world.level.Level stubLvl = (net.minecraft.world.level.Level) UNSAFE.allocateInstance(stubLevelClass());
-        check(stubLvl.pillowCalculateWireTargetStrength(net.minecraft.core.BlockPos.ZERO, rw) == -1,
+        check(calcWireTargetStrength(stubLvl, net.minecraft.core.BlockPos.ZERO, rw) == -1,
                 "non-exact ServerLevel subclass must return -1 from pillowCalculateWireTargetStrength");
 
         // Construct an exact ServerLevel + ServerChunkCache + LevelChunk fixture (sections y=0..63, 4 sections)
@@ -2007,33 +2008,33 @@ public final class VerifySafetyHardening {
         setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastChunk", fakeChunk);
 
         // 14c-i. Interior horizontal wire power 12 -> fused returns 11
-        net.minecraft.world.level.block.state.BlockState wire12 = wire.setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 12);
-        net.minecraft.world.level.block.state.BlockState wire10 = wire.setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 10);
-        net.minecraft.world.level.block.state.BlockState wire9 = wire.setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 9);
+        net.minecraft.world.level.block.state.BlockState wire12 = wire.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER, 12);
+        net.minecraft.world.level.block.state.BlockState wire10 = wire.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER, 10);
+        net.minecraft.world.level.block.state.BlockState wire9 = wire.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER, 9);
         fakeSecs[1].setBlockState(5, 5, 5, wire, false);
         fakeSecs[1].setBlockState(6, 5, 5, wire12, false);
-        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw) == 11,
+        check(calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(5, 21, 5), rw) == 11,
                 "fused interior horizontal wire power 12 must yield 11");
-        check(rw.pillowShouldSignal(), "shouldSignal must be restored to true after fused evaluation");
+        check(rwShouldSignal(rw), "shouldSignal must be restored to true after fused evaluation");
 
         // 14c-ii. Section boundary ly == 15 diagonal-up wire power 10 -> fused returns 9
         fakeSecs[1].setBlockState(8, 15, 8, wire, false);
         fakeSecs[1].setBlockState(9, 15, 8, stone, false); // east conductor
         fakeSecs[2].setBlockState(9, 0, 8, wire10, false); // east-up wire in next section (ly==0)
-        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(8, 31, 8), rw) == 9,
+        check(calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(8, 31, 8), rw) == 9,
                 "fused ly==15 diagonal-up wire power 10 must yield 9");
 
         // 14c-iii. Section boundary ly == 0 diagonal-down wire power 9 -> fused returns 8
         fakeSecs[2].setBlockState(4, 0, 10, wire, false);
         fakeSecs[1].setBlockState(4, 15, 9, wire9, false); // north-down wire in previous section (ly==15)
-        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(4, 32, 10), rw) == 8,
+        check(calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(4, 32, 10), rw) == 8,
                 "fused ly==0 diagonal-down wire power 9 must yield 8");
 
         // 14c-iv. Direct REDSTONE_BLOCK neighbor short-circuits to 15
         fakeSecs[1].setBlockState(5, 5, 4, net.minecraft.world.level.block.Blocks.REDSTONE_BLOCK.defaultBlockState(), false);
-        check(fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw) == 15,
+        check(calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(5, 21, 5), rw) == 15,
                 "fused REDSTONE_BLOCK neighbor must short-circuit to 15");
-        check(rw.pillowShouldSignal(), "shouldSignal must be restored to true after 15 short-circuit");
+        check(rwShouldSignal(rw), "shouldSignal must be restored to true after 15 short-circuit");
         fakeSecs[1].setBlockState(5, 5, 4, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), false);
 
         // 14c-v. Non-default conductor (custom isRedstoneConductor predicate) returns -(best+2) without re-running Phase 1
@@ -2045,11 +2046,13 @@ public final class VerifySafetyHardening {
                 net.minecraft.world.level.block.state.BlockBehaviour.Properties.of().isRedstoneConductor((s, g, p) -> false));
         net.minecraft.world.level.block.state.BlockState customBlockState = makeSyntheticBlockState(customBlock);
         fakeSecs[1].setBlockState(5, 5, 6, customBlockState, false);
-        int encoded = fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw);
+        int encoded = calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(5, 21, 5), rw);
         check(encoded == -(6 + 2), "non-default conductor must return -(best+2), got " + encoded);
         check(customSigCalls.get() == 1, "Phase 1 must call custom getSignal exactly once");
         // Verify DefaultRedstoneWireEvaluator.calculateTargetStrength handles -(best+2) WITHOUT re-calling getBlockSignal!
-        net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator eval = new net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator(rw);
+        net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator eval =
+                net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator.class
+                        .getConstructor(rw.getClass()).newInstance(rw);
         Method calcTargetM = net.minecraft.world.level.redstone.DefaultRedstoneWireEvaluator.class
                 .getDeclaredMethod("calculateTargetStrength", net.minecraft.world.level.Level.class, net.minecraft.core.BlockPos.class);
         calcTargetM.setAccessible(true);
@@ -2067,7 +2070,7 @@ public final class VerifySafetyHardening {
                 net.minecraft.world.level.block.state.BlockBehaviour.Properties.of());
         net.minecraft.world.level.block.state.BlockState mutBlockState = makeSyntheticBlockState(mutBlock);
         fakeSecs[1].setBlockState(5, 5, 6, mutBlockState, false);
-        int mutEncoded = fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw);
+        int mutEncoded = calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(5, 21, 5), rw);
         check(mutEncoded == -(4 + 2), "mutation during Phase 1 must return -(best+2), got " + mutEncoded);
         fakeSecs[1].setBlockState(5, 5, 6, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), false);
 
@@ -2076,13 +2079,13 @@ public final class VerifySafetyHardening {
         setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastChunk", null);
         boolean chunkExCaught = false;
         try {
-            fakeSl.pillowCalculateWireTargetStrength(new net.minecraft.core.BlockPos(5, 21, 5), rw);
+            calcWireTargetStrength(fakeSl, new net.minecraft.core.BlockPos(5, 21, 5), rw);
         } catch (NullPointerException expected) {
             chunkExCaught = true;
         }
-        check(chunkExCaught && !rw.pillowShouldSignal(),
+        check(chunkExCaught && !rwShouldSignal(rw),
                 "shouldSignal must be disabled before chunk acquisition and remain disabled on exception");
-        rw.pillowSetShouldSignal(true);
+        rwSetShouldSignal(rw, true);
         // Restore L1 cache for subsequent tests
         setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastX", 0);
         setField(fakeScc, net.minecraft.server.level.ServerChunkCache.class, "lastFastZ", 0);
@@ -2286,8 +2289,7 @@ public final class VerifySafetyHardening {
         net.minecraft.server.level.ServerEntity dummySe =
                 (net.minecraft.server.level.ServerEntity) UNSAFE.allocateInstance(net.minecraft.server.level.ServerEntity.class);
         setField(dummySe, net.minecraft.server.level.ServerEntity.class, "entity", vertEnt);
-        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "updateInterval", net.minecraft.world.entity.UpdateInterval.NEVER);
-        setField(dummySe, net.minecraft.server.level.ServerEntity.class, "interpolationTracker", net.minecraft.world.entity.InterpolationTracker.NO_OP);
+        configureDummyServerEntityCompat(dummySe);
         setField(dummySe, net.minecraft.server.level.ServerEntity.class, "positionCodec", new net.minecraft.network.protocol.game.VecDeltaCodec());
         setField(dummySe, net.minecraft.server.level.ServerEntity.class, "tickCount", 1);
         setField(dummySe, net.minecraft.server.level.ServerEntity.class, "lastPassengers", java.util.Collections.emptyList());
@@ -2942,6 +2944,56 @@ public final class VerifySafetyHardening {
         return (net.minecraft.world.level.chunk.PalettedContainerFactory) ctor.newInstance(
                 blockStrategy, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), null,
                 defaultBiome, noiseBiomeStrategy, null, biomeStrategy, null, null);
+    }
+
+    private static net.minecraft.world.level.chunk.status.ChunkStatus terrainOrSurfaceStatus() throws Exception {
+        try {
+            return (net.minecraft.world.level.chunk.status.ChunkStatus)
+                    net.minecraft.world.level.chunk.status.ChunkStatus.class.getField("TERRAIN").get(null);
+        } catch (NoSuchFieldException ignored) {
+            return (net.minecraft.world.level.chunk.status.ChunkStatus)
+                    net.minecraft.world.level.chunk.status.ChunkStatus.class.getField("SURFACE").get(null);
+        }
+    }
+
+    private static boolean rwShouldSignal(net.minecraft.world.level.block.Block rw) throws Exception {
+        return (Boolean) rw.getClass().getMethod("pillowShouldSignal").invoke(rw);
+    }
+
+    private static void rwSetShouldSignal(net.minecraft.world.level.block.Block rw, boolean value) throws Exception {
+        rw.getClass().getMethod("pillowSetShouldSignal", boolean.class).invoke(rw, value);
+    }
+
+    private static int calcWireTargetStrength(
+            net.minecraft.world.level.Level level,
+            net.minecraft.core.BlockPos pos,
+            net.minecraft.world.level.block.Block rw) throws Exception {
+        try {
+            return (Integer) net.minecraft.world.level.Level.class
+                    .getMethod("pillowCalculateWireTargetStrength", net.minecraft.core.BlockPos.class, rw.getClass())
+                    .invoke(level, pos, rw);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            if (e.getCause() instanceof RuntimeException re) throw re;
+            if (e.getCause() instanceof Error err) throw err;
+            throw e;
+        }
+    }
+
+    private static void configureDummyServerEntityCompat(net.minecraft.server.level.ServerEntity dummySe) throws Exception {
+        Field updateIntervalF = net.minecraft.server.level.ServerEntity.class.getDeclaredField("updateInterval");
+        if (updateIntervalF.getType() == int.class) {
+            setField(dummySe, net.minecraft.server.level.ServerEntity.class, "updateInterval", Integer.MAX_VALUE);
+        } else {
+            Object never = Class.forName("net.minecraft.world.entity.UpdateInterval").getField("NEVER").get(null);
+            setField(dummySe, net.minecraft.server.level.ServerEntity.class, "updateInterval", never);
+        }
+        try {
+            net.minecraft.server.level.ServerEntity.class.getDeclaredField("interpolationTracker");
+            Object noop = Class.forName("net.minecraft.world.entity.InterpolationTracker").getField("NO_OP").get(null);
+            setField(dummySe, net.minecraft.server.level.ServerEntity.class, "interpolationTracker", noop);
+        } catch (NoSuchFieldException ignored) {
+            // MC 26.2 ServerEntity has no interpolationTracker field
+        }
     }
 
     private static net.minecraft.world.level.levelgen.structure.StructureStart sentinelStructureStart() throws Exception {

@@ -1,0 +1,85 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/SpigotTimings.java b/src/main/java/org/bukkit/craftbukkit/SpigotTimings.java
+index 56b644e27..846b250a5 100644
+--- a/src/main/java/org/bukkit/craftbukkit/SpigotTimings.java
++++ b/src/main/java/org/bukkit/craftbukkit/SpigotTimings.java
+@@ -72,27 +72,54 @@ public class SpigotTimings {
+         } else {
+             name += "(Single)";
+         }
+-        CustomTimingsHandler result = pluginTaskTimingMap.get(name);
+-        if (result == null) {
+-            result = new CustomTimingsHandler(name, SpigotTimings.schedulerSyncTimer);
+-            pluginTaskTimingMap.put(name, result);
++        CustomTimingsHandler result;
++        synchronized (pluginTaskTimingMap) {
++            result = pluginTaskTimingMap.get(name);
++            if (result == null) {
++                result = new CustomTimingsHandler(name, SpigotTimings.schedulerSyncTimer);
++                pluginTaskTimingMap.put(name, result);
++            }
+         }
+         return result;
+     }
+ 
++    private static final ClassValue<CustomTimingsHandler> ENTITY_TIMING_CACHE = new ClassValue<>() {
++        @Override
++        protected CustomTimingsHandler computeValue(Class<?> type) {
++            String entityType = type.getName();
++            synchronized (entityTypeTimingMap) {
++                CustomTimingsHandler result = entityTypeTimingMap.get(entityType);
++                if (result == null) {
++                    result = new CustomTimingsHandler("** tickEntity - " + type.getSimpleName(), activatedEntityTimer);
++                    entityTypeTimingMap.put(entityType, result);
++                }
++                return result;
++            }
++        }
++    };
++
++    private static final ClassValue<CustomTimingsHandler> TILE_ENTITY_TIMING_CACHE = new ClassValue<>() {
++        @Override
++        protected CustomTimingsHandler computeValue(Class<?> type) {
++            String entityType = type.getName();
++            synchronized (tileEntityTypeTimingMap) {
++                CustomTimingsHandler result = tileEntityTypeTimingMap.get(entityType);
++                if (result == null) {
++                    result = new CustomTimingsHandler("** tickTileEntity - " + type.getSimpleName(), tickTileEntityTimer);
++                    tileEntityTypeTimingMap.put(entityType, result);
++                }
++                return result;
++            }
++        }
++    };
++
+     /**
+      * Get a named timer for the specified entity type to track type specific timings.
+      * @param entity
+      * @return
+      */
+     public static CustomTimingsHandler getEntityTimings(Entity entity) {
+-        String entityType = entity.getClass().getName();
+-        CustomTimingsHandler result = entityTypeTimingMap.get(entityType);
+-        if (result == null) {
+-            result = new CustomTimingsHandler("** tickEntity - " + entity.getClass().getSimpleName(), activatedEntityTimer);
+-            entityTypeTimingMap.put(entityType, result);
+-        }
+-        return result;
++        return ENTITY_TIMING_CACHE.get(entity.getClass());
+     }
+ 
+     /**
+@@ -101,13 +128,7 @@ public class SpigotTimings {
+      * @return
+      */
+     public static CustomTimingsHandler getTileEntityTimings(BlockEntity entity) {
+-        String entityType = entity.getClass().getName();
+-        CustomTimingsHandler result = tileEntityTypeTimingMap.get(entityType);
+-        if (result == null) {
+-            result = new CustomTimingsHandler("** tickTileEntity - " + entity.getClass().getSimpleName(), tickTileEntityTimer);
+-            tileEntityTypeTimingMap.put(entityType, result);
+-        }
+-        return result;
++        return TILE_ENTITY_TIMING_CACHE.get(entity.getClass());
+     }
+ 
+     /**

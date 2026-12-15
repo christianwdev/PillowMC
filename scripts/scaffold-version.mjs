@@ -55,6 +55,13 @@ export function scaffoldVersion({
     writeFileSync(join(versionDir, 'coverage.json'), '{}\n');
   }
 
+  let inheritedSharedGroups = [];
+  let inheritedSkipVerifiers = [];
+  if (from) {
+    const srcCfg = getVersionConfig(from, root);
+    if (Array.isArray(srcCfg.descriptor.sharedGroups)) inheritedSharedGroups = [...srcCfg.descriptor.sharedGroups];
+    if (Array.isArray(srcCfg.descriptor.skipVerifiers)) inheritedSkipVerifiers = [...srcCfg.descriptor.skipVerifiers];
+  }
   const descriptor = {
     minecraft: version,
     status,
@@ -69,6 +76,8 @@ export function scaffoldVersion({
       src: 'src/main/java',
       coverage: 'coverage.json'
     },
+    ...(inheritedSharedGroups.length ? { sharedGroups: inheritedSharedGroups } : {}),
+    ...(inheritedSkipVerifiers.length ? { skipVerifiers: inheritedSkipVerifiers } : {}),
     overrides: []
   };
   writeFileSync(join(versionDir, 'version.json'), JSON.stringify(descriptor, null, 2) + '\n');

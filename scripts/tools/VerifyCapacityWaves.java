@@ -712,8 +712,8 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         world.getBlockAt(rsX + 2, 63, rsZ).setType(Material.REDSTONE_WIRE, true); // steps DOWN across y=64 -> y=63!
         BlockPos p64 = new BlockPos(rsX + 1, 64, rsZ);
         BlockPos p63 = new BlockPos(rsX + 2, 63, rsZ);
-        rsM.append(level.getBlockState(p64).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
-           .append(level.getBlockState(p63).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+        rsM.append(level.getBlockState(p64).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
+           .append(level.getBlockState(p63).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
            .append(level.getBestNeighborSignal(p64)).append(':')
            .append(level.getDirectSignalTo(new BlockPos(rsX + 1, 63, rsZ))).append('|');
         for (net.minecraft.core.Direction d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
@@ -722,7 +722,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         // Isolated redstone dot at y=64 (power=12, all sides NONE) vs cross at y=64: test getSignal in all 4 directions
         BlockPos dotPos = new BlockPos(rsX, 64, rsZ + 2);
         net.minecraft.world.level.block.state.BlockState dotState = net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState()
-                .setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 12);
+                .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER, 12);
         level.setBlock(dotPos, dotState, 2);
         rsM.append('|');
         for (net.minecraft.core.Direction d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
@@ -742,8 +742,8 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         BlockPos p79 = new BlockPos(rsX + 1, 79, rsZ);
         BlockPos p80 = new BlockPos(rsX + 2, 80, rsZ);
         rsM.append('|')
-           .append(level.getBlockState(p79).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
-           .append(level.getBlockState(p80).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+           .append(level.getBlockState(p79).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
+           .append(level.getBlockState(p80).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
            .append(level.getBestNeighborSignal(p80)).append(':')
            .append(level.getDirectSignalTo(new BlockPos(rsX + 2, 79, rsZ)));
         for (int dx = -3; dx <= 3; dx++) {
@@ -821,9 +821,9 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         BlockPos cornerPos = new BlockPos(63, 64, 31);
         BlockPos eastChunkPos = new BlockPos(64, 64, 31);
         BlockPos southChunkPos = new BlockPos(63, 64, 32);
-        rsN.append(level.getBlockState(cornerPos).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
-           .append(level.getBlockState(eastChunkPos).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
-           .append(level.getBlockState(southChunkPos).getValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER)).append(':')
+        rsN.append(level.getBlockState(cornerPos).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
+           .append(level.getBlockState(eastChunkPos).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
+           .append(level.getBlockState(southChunkPos).getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER)).append(':')
            .append(level.getBestNeighborSignal(cornerPos)).append(':')
            .append(level.getBestNeighborSignal(eastChunkPos)).append(':')
            .append(level.getDirectSignalTo(new BlockPos(63, 63, 31)));
@@ -1010,7 +1010,7 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
         BlockPos sigPos = new BlockPos(36, 70, 20);
         for (int p = 0; p <= 15; p++) {
             net.minecraft.world.level.block.state.BlockState ws = net.minecraft.world.level.block.Blocks.REDSTONE_WIRE.defaultBlockState()
-                    .setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, p);
+                    .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.POWER, p);
             int upSig = ws.getSignal(level, sigPos, net.minecraft.core.Direction.UP);
             check(upSig == p, "Wave O RedstoneWireBlock.getSignal(UP) mismatch for power " + p + ": " + upSig);
             if (powerField != null) {
@@ -1167,13 +1167,13 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                 });
             } catch (NoSuchMethodException ignored) {
                 // Stock Spigot does not have forEachActivationEntity; run equivalent section AABB query for parity
-                sec.getEntities(new net.minecraft.world.phys.AABB(38.0D, 64.0D, 22.0D, 39.0D, 65.0D, 23.0D), (e) -> {
-                    if (e == nmsBbB) {
-                        foundB[0] = true;
-                        nmsBbB.activatedTick = probeTick;
-                    }
-                    return net.minecraft.util.Continuation.CONTINUE;
-                });
+                sec.getEntities(new net.minecraft.world.phys.AABB(38.0D, 64.0D, 22.0D, 39.0D, 65.0D, 23.0D),
+                        net.minecraft.util.AbortableIterationConsumer.forConsumer((e) -> {
+                            if (e == nmsBbB) {
+                                foundB[0] = true;
+                                nmsBbB.activatedTick = probeTick;
+                            }
+                        }));
             }
             activationHitB = foundB[0] && nmsBbB.activatedTick == probeTick;
         } catch (ReflectiveOperationException e) {

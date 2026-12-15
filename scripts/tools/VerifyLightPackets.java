@@ -26,6 +26,41 @@ public final class VerifyLightPackets implements LightChunkGetter {
     private static final ChunkPos POS = new ChunkPos(-1874999, 1874998);
     private static final int MIN = -5;
 
+    private static final java.lang.reflect.Method M_SKY_Y_MASK = pktAccessor("skyYMask", "getSkyYMask");
+    private static final java.lang.reflect.Method M_EMPTY_SKY_Y_MASK = pktAccessor("emptySkyYMask", "getEmptySkyYMask");
+    private static final java.lang.reflect.Method M_SKY_UPDATES = pktAccessor("skyUpdates", "getSkyUpdates");
+    private static final java.lang.reflect.Method M_BLOCK_Y_MASK = pktAccessor("blockYMask", "getBlockYMask");
+    private static final java.lang.reflect.Method M_EMPTY_BLOCK_Y_MASK = pktAccessor("emptyBlockYMask", "getEmptyBlockYMask");
+    private static final java.lang.reflect.Method M_BLOCK_UPDATES = pktAccessor("blockUpdates", "getBlockUpdates");
+
+    private static java.lang.reflect.Method pktAccessor(String v263, String v262) {
+        try {
+            return ClientboundLightUpdatePacketData.class.getMethod(v263);
+        } catch (NoSuchMethodException ignored) {
+            try {
+                return ClientboundLightUpdatePacketData.class.getMethod(v262);
+            } catch (NoSuchMethodException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T invokePkt(java.lang.reflect.Method m, ClientboundLightUpdatePacketData pkt) {
+        try {
+            return (T) m.invoke(pkt);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static BitSet skyYMask(ClientboundLightUpdatePacketData p) { return invokePkt(M_SKY_Y_MASK, p); }
+    private static BitSet emptySkyYMask(ClientboundLightUpdatePacketData p) { return invokePkt(M_EMPTY_SKY_Y_MASK, p); }
+    private static List<byte[]> skyUpdates(ClientboundLightUpdatePacketData p) { return invokePkt(M_SKY_UPDATES, p); }
+    private static BitSet blockYMask(ClientboundLightUpdatePacketData p) { return invokePkt(M_BLOCK_Y_MASK, p); }
+    private static BitSet emptyBlockYMask(ClientboundLightUpdatePacketData p) { return invokePkt(M_EMPTY_BLOCK_Y_MASK, p); }
+    private static List<byte[]> blockUpdates(ClientboundLightUpdatePacketData p) { return invokePkt(M_BLOCK_UPDATES, p); }
+
     private LevelLightEngine engine(boolean sky, boolean block, int count) {
         return new LevelLightEngine(this, block, sky) {
             public int getMinLightSection() { return MIN; }
@@ -104,8 +139,8 @@ public final class VerifyLightPackets implements LightChunkGetter {
                     var sky = filter(random, count, cycle % 5);
                     var block = filter(random, count, (cycle / 5) % 5);
                     var pkt = new ClientboundLightUpdatePacketData(POS, engine, sky, block);
-                    check(engine, POS, LightLayer.SKY, sky, pkt.skyYMask(), pkt.emptySkyYMask(), pkt.skyUpdates());
-                    check(engine, POS, LightLayer.BLOCK, block, pkt.blockYMask(), pkt.emptyBlockYMask(), pkt.blockUpdates());
+                    check(engine, POS, LightLayer.SKY, sky, skyYMask(pkt), emptySkyYMask(pkt), skyUpdates(pkt));
+                    check(engine, POS, LightLayer.BLOCK, block, blockYMask(pkt), emptyBlockYMask(pkt), blockUpdates(pkt));
                 }
             }
         }
@@ -140,8 +175,8 @@ public final class VerifyLightPackets implements LightChunkGetter {
                     }
                 }
                 var pkt = new ClientboundLightUpdatePacketData(pos, level, null, null);
-                check(level, pos, LightLayer.SKY, null, pkt.skyYMask(), pkt.emptySkyYMask(), pkt.skyUpdates());
-                check(level, pos, LightLayer.BLOCK, null, pkt.blockYMask(), pkt.emptyBlockYMask(), pkt.blockUpdates());
+                check(level, pos, LightLayer.SKY, null, skyYMask(pkt), emptySkyYMask(pkt), skyUpdates(pkt));
+                check(level, pos, LightLayer.BLOCK, null, blockYMask(pkt), emptyBlockYMask(pkt), blockUpdates(pkt));
             }
         }
     }
@@ -168,9 +203,10 @@ public final class VerifyLightPackets implements LightChunkGetter {
                 start.await();
                 for (int round = 0; round < 1000; round++) {
                     var pkt = new ClientboundLightUpdatePacketData(POS, engine, null, null);
-                    if (pkt.blockUpdates().size() != 26 || pkt.blockYMask().cardinality() != 26)
+                    List<byte[]> updates = blockUpdates(pkt);
+                    if (updates.size() != 26 || blockYMask(pkt).cardinality() != 26)
                         throw new AssertionError("Missing concurrent light");
-                    for (byte[] bytes : pkt.blockUpdates()) {
+                    for (byte[] bytes : updates) {
                         if (bytes.length != 2048 || bytes[0] == 0 || (bytes[0] & 255) % 17 != 0)
                             throw new AssertionError("Invalid layer");
                         for (byte b : bytes) if (b != bytes[0]) throw new AssertionError("Torn light");

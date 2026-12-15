@@ -1,0 +1,106 @@
+diff --git a/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java b/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java
+index 971c71c..459d1a1 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java
++++ b/src/main/java/net/minecraft/server/level/ChunkTaskDispatcher.java
+@@ -1,12 +1,11 @@
+ package net.minecraft.server.level;
+ 
+ import com.mojang.logging.LogUtils;
+-import java.util.concurrent.CompletableFuture;
++import java.util.List;
+ import java.util.concurrent.Executor;
+ import java.util.function.IntConsumer;
+ import java.util.function.IntSupplier;
+ import net.minecraft.SharedConstants;
+-import net.minecraft.util.Unit;
+ import net.minecraft.util.thread.PriorityConsecutiveExecutor;
+ import net.minecraft.util.thread.StrictQueue;
+ import net.minecraft.util.thread.TaskScheduler;
+@@ -22,6 +21,8 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+     private final TaskScheduler<Runnable> executor;
+     private final PriorityConsecutiveExecutor dispatcher;
+     protected boolean sleeping;
++    // PillowMC: priority-0 urgent async chunk promotion (accessed exclusively on dispatcher thread)
++    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet urgentPositions = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+ 
+     public ChunkTaskDispatcher(TaskScheduler<Runnable> executor, Executor dispatcherExecutor) {
+         this.queue = new ChunkTaskPriorityQueue(executor.name() + "_queue");
+@@ -43,11 +44,29 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+                 ChunkTaskDispatcher.LOGGER.debug("RES {} {} -> {}", new Object[]{pos, j, newLevel});
+             }
+ 
+-            this.queue.resortChunkTasks(j, pos, newLevel);
++            if (!this.urgentPositions.contains(pos.pack())) {
++                this.queue.resortChunkTasks(j, pos, newLevel);
++            }
+             setQueueLevel.accept(newLevel);
+         }));
+     }
+ 
++    // PillowMC start - urgent async chunk priority promotion
++    public void setUrgent(ChunkPos pos, IntSupplier currentLevel, boolean urgent) {
++        this.dispatcher.schedule(new StrictQueue.RunnableWithPriority(0, () -> {
++            long key = pos.pack();
++            int cur = Math.min(ChunkLevel.MAX_LEVEL + 1, Math.max(0, currentLevel.getAsInt()));
++            if (urgent) {
++                if (this.urgentPositions.add(key)) {
++                    this.queue.resortChunkTasks(cur, pos, 0);
++                }
++            } else if (this.urgentPositions.remove(key)) {
++                this.queue.resortChunkTasks(0, pos, cur);
++            }
++        }));
++    }
++    // PillowMC end
++
+     public void release(long pos, Runnable whenReleased, boolean clearQueue) {
+         this.dispatcher.schedule(new StrictQueue.RunnableWithPriority(1, () -> {
+             this.queue.release(pos, clearQueue);
+@@ -63,7 +82,7 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+ 
+     public void submit(Runnable task, long pos, IntSupplier level) {
+         this.dispatcher.schedule(new StrictQueue.RunnableWithPriority(2, () -> {
+-            int j = level.getAsInt();
++            int j = this.urgentPositions.contains(pos) ? 0 : level.getAsInt();
+ 
+             if (SharedConstants.DEBUG_VERBOSE_SERVER_EVENTS) {
+                 ChunkTaskDispatcher.LOGGER.debug("SUB {} {} {} {}", new Object[]{ChunkPos.unpack(pos), j, this.executor, this.queue});
+@@ -74,7 +93,6 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+                 this.sleeping = false;
+                 this.pollTask();
+             }
+-
+         }));
+     }
+ 
+@@ -87,20 +105,20 @@ public class ChunkTaskDispatcher implements ChunkHolder.LevelChangeListener, Aut
+             } else {
+                 this.scheduleForExecution(chunktaskpriorityqueue_tasksforchunk);
+             }
+-
+         }));
+     }
+ 
+     protected void scheduleForExecution(ChunkTaskPriorityQueue.TasksForChunk tasksForChunk) {
+-        CompletableFuture.allOf((CompletableFuture[]) tasksForChunk.tasks().stream().map((runnable) -> {
+-            return this.executor.scheduleWithResult((completablefuture) -> {
+-                runnable.run();
+-                completablefuture.complete(Unit.INSTANCE);
+-            });
+-        }).toArray((i) -> {
+-            return new CompletableFuture[i];
+-        })).thenAccept((ovoid) -> {
+-            this.pollTask();
++        // Fork optimization: run all tasks for this chunk in a single scheduled batch without Stream + CompletableFuture.allOf overhead
++        List<Runnable> tasks = tasksForChunk.tasks();
++        this.executor.schedule(() -> {
++            try {
++                for (int i = 0, len = tasks.size(); i < len; ++i) {
++                    tasks.get(i).run();
++                }
++            } finally {
++                this.pollTask();
++            }
+         });
+     }
+ 
