@@ -18,12 +18,16 @@ function exactVersionRegex(version) {
   return new RegExp(`Starting minecraft server version ${version.replaceAll('.', '\\.')}(?:\\s|$)`);
 }
 
-function assertEngineIdentity(text, expectedEngine) {
+const STOCK_SPIGOT_BANNER_RX = /This server is running (?:Spigot version\b|CraftBukkit version [^\r\n]*-Spigot-)/;
+
+export function assertEngineIdentity(text, expectedEngine) {
   if (expectedEngine === 'pillow') {
     assert.ok(text.includes('[PillowMC] Ready on Java'), 'Expected PillowMC Ready banner');
   } else if (expectedEngine === 'stock') {
-    assert.ok(text.includes('This server is running Spigot'), 'Expected Stock Spigot version banner');
+    assert.ok(STOCK_SPIGOT_BANNER_RX.test(text), 'Expected Stock Spigot version banner');
     assert.ok(!text.includes('[PillowMC]'), 'Stock Spigot boot unexpectedly emitted [PillowMC] output');
+  } else {
+    throw new Error(`Unknown expectedEngine: ${expectedEngine}`);
   }
 }
 

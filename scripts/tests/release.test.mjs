@@ -16,7 +16,7 @@ import {
   validateReleaseChannelAndTag,
   verifyReleaseReport
 } from '../release/common.mjs';
-import { compileRegionScanner } from '../release/gates.mjs';
+import { assertEngineIdentity, compileRegionScanner } from '../release/gates.mjs';
 
 function buildMinimalTerrainNbt({ xPos = 0, zPos = 0, status = 'minecraft:full', emptySections = false, duplicateKey = false } = {}) {
   const parts = [];
@@ -65,6 +65,53 @@ function writeMcaWithChunk(path, cx, cz, { payload, scheme = 2, offset = 2, coun
   payload.copy(buf, pos + 5);
   writeFileSync(path, buf);
 }
+
+test('assertEngineIdentity accepts 26.x and 1.21.11 Stock Spigot banners and fails closed on non-Spigot or PillowMC output', () => {
+  assert.doesNotThrow(() => assertEngineIdentity(
+    '[Server thread/INFO]: [PillowMC] Ready on Java 25.0.5.1 (amd64, 16 CPUs, 2048 MiB max heap)',
+    'pillow'
+  ));
+  assert.throws(() => assertEngineIdentity(
+    '[Server thread/INFO]: This server is running Spigot version 4601-Spigot-abc123 (MC: 26.3)',
+    'pillow'
+  ), /Expected PillowMC Ready banner/);
+
+  // 26.1.2-26.4 Stock Spigot banner
+  assert.doesNotThrow(() => assertEngineIdentity(
+    '[Server thread/INFO]: This server is running Spigot version 4601-Spigot-abc123 (MC: 26.3) (Implementing API version 26.3-R0.1-SNAPSHOT)',
+    'stock'
+  ));
+  // 1.21.11 Stock Spigot banner (CraftBukkit name with -Spigot- version)
+  assert.doesNotThrow(() => assertEngineIdentity(
+    '[Server thread/INFO]: This server is running CraftBukkit version 4598-Spigot-56165ca-d74c5d8 (MC: 1.21.11 Unobfuscated) (Implementing API version 1.21.11-R0.2-SNAPSHOT)',
+    'stock'
+  ));
+
+  // Must reject PillowMC output during stock boot (both banner styles)
+  assert.throws(() => assertEngineIdentity(
+    'This server is running Spigot version 4601-Spigot-abc123\n[PillowMC] Ready on Java 25',
+    'stock'
+  ), /unexpectedly emitted \[PillowMC\]/);
+  assert.throws(() => assertEngineIdentity(
+    'This server is running CraftBukkit version 4598-Spigot-56165ca-d74c5d8\n[PillowMC] Ready on Java 21',
+    'stock'
+  ), /unexpectedly emitted \[PillowMC\]/);
+
+  // Must reject non-Spigot / plain CraftBukkit / cross-line spoof / unknown engine
+  assert.throws(() => assertEngineIdentity(
+    'This server is running CraftBukkit version 4598-Bukkit-56165ca (MC: 1.21.11)',
+    'stock'
+  ), /Expected Stock Spigot version banner/);
+  assert.throws(() => assertEngineIdentity(
+    'This server is running Paper version 1.21.11-123',
+    'stock'
+  ), /Expected Stock Spigot version banner/);
+  assert.throws(() => assertEngineIdentity(
+    'This server is running CraftBukkit version 4598-Bukkit\nother-line-Spigot-fake',
+    'stock'
+  ), /Expected Stock Spigot version banner/);
+  assert.throws(() => assertEngineIdentity('anything', 'unknown'), /Unknown expectedEngine/);
+});
 
 test('validateReleaseChannelAndTag enforces channel-specific tag formats and prerelease flags', () => {
   assert.deepEqual(
