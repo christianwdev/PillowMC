@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
-index a50adba..5fc9a20 100644
+index a50adba..a9dfc2c 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
-@@ -12,8 +12,114 @@ public class PerlinNoise extends GradientNoise {
+@@ -12,8 +12,126 @@ public class PerlinNoise extends GradientNoise {
      public static final Interval RANGE = Interval.ofSymmetric(2.0F);
      public static final double STANDARD_DEVIATION = 0.2702247831245211D;
  
@@ -25,6 +25,9 @@ index a50adba..5fc9a20 100644
 +        int[] xPerm1 = new int[64];
 +        float[] xFrac = new float[64];
 +        float[] xSmooth = new float[64];
++        int[] zFloor = new int[64];
++        float[] zFrac = new float[64];
++        float[] zSmooth = new float[64];
 +        int[] colActiveCount = new int[64];
 +        int[] colActiveY = new int[2048];
 +
@@ -63,6 +66,15 @@ index a50adba..5fc9a20 100644
 +                this.xPerm1 = new int[n];
 +                this.xFrac = new float[n];
 +                this.xSmooth = new float[n];
++            }
++        }
++
++        void ensureZ(int sizeZ) {
++            if (this.zFloor.length < sizeZ) {
++                int n = Math.max(sizeZ, this.zFloor.length << 1);
++                this.zFloor = new int[n];
++                this.zFrac = new float[n];
++                this.zSmooth = new float[n];
 +            }
 +        }
 +    }
@@ -117,7 +129,7 @@ index a50adba..5fc9a20 100644
      }
  
      @Override
-@@ -23,11 +129,99 @@ public class PerlinNoise extends GradientNoise {
+@@ -23,11 +141,103 @@ public class PerlinNoise extends GradientNoise {
  
      @Override
      public float get(double x, double y) {
@@ -171,6 +183,10 @@ index a50adba..5fc9a20 100644
 +        final int[] p1 = table.p1;
 +        final double ox = this.offsetX;
 +        final double oz = this.offsetZ;
++        if (net.minecraft.util.PillowNativeSimd.isAvailable() && count >= 16) {
++            net.minecraft.util.PillowNativeSimd.perlinShiftedY0(xs, zs, out, count, freq, amp, ox, oz, this.y0Smooth, p0, p1, g4);
++            return;
++        }
 +        final float ys = this.y0Smooth;
 +
 +        for (int n = 0; n < count; ++n) {
@@ -218,7 +234,7 @@ index a50adba..5fc9a20 100644
          double d3 = wrap(_x) + this.offsetX;
          double d4 = wrap(_y) + this.offsetY;
          double d5 = wrap(_z) + this.offsetZ;
-@@ -56,20 +250,36 @@ public class PerlinNoise extends GradientNoise {
+@@ -56,20 +266,36 @@ public class PerlinNoise extends GradientNoise {
      }
  
      protected float sampleAndLerp(int x, int y, int z, float relativeX, float relativeY, float relativeZ, float originalRelativeY) {
@@ -269,7 +285,7 @@ index a50adba..5fc9a20 100644
          float f12 = Mth.smoothstep(relativeX);
          float f13 = Mth.smoothstep(originalRelativeY);
          float f14 = Mth.smoothstep(relativeZ);
-@@ -79,122 +289,286 @@ public class PerlinNoise extends GradientNoise {
+@@ -79,122 +305,307 @@ public class PerlinNoise extends GradientNoise {
  
      @Override
      public void addToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
@@ -365,6 +381,27 @@ index a50adba..5fc9a20 100644
 +        }
 +        if (runCount > 0) {
 +            runEnd[runCount - 1] = sizeY;
++        }
++
++        // PillowMC: zero-config native AVX2/NEON/SSE2 full-octave 3D Perlin evaluation (bit-exact 0.0 ULP!)
++        if (net.minecraft.util.PillowNativeSimd.isAvailable() && sizeX * sizeY * sizeZ >= 256) {
++            scratch.ensureZ(sizeZ);
++            final int[] zFloor = scratch.zFloor;
++            final float[] zFrac = scratch.zFrac;
++            final float[] zSmooth = scratch.zSmooth;
++            for (int j = 0; j < sizeZ; ++j) {
++                double d2 = wrap((double) (minBZ + j * stepBZ) * xzScale) + this.offsetZ;
++                int k = Mth.floor(d2);
++                float f17 = (float) (d2 - (double) k);
++                zFloor[j] = k & 255;
++                zFrac[j] = f17;
++                zSmooth[j] = Mth.smoothstep(f17);
++            }
++            net.minecraft.util.PillowNativeSimd.perlinVolume3d(
++                    raw, p, pgx, pgy, pgz, xPerm0, xPerm1, xFrac, xSmooth,
++                    zFloor, zFrac, zSmooth, yFrac, ySmooth, runYFloor, runEnd,
++                    sizeX, sizeY, sizeZ, runCount, amplitude);
++            return;
 +        }
 +
 +        if (runCount == sizeY && sizeY >= 8) {
@@ -527,7 +564,9 @@ index a50adba..5fc9a20 100644
 +                    float f9 = pgy[idx0];
 +                    float f5 = pgx[idx0 + 1] * f19 + pgz[idx0 + 1] * f17m1;
 +                    float f13 = pgy[idx0 + 1];
-+
+ 
+-                    buffer.addTo(i, amplitude * Mth.lerp3(f20, f22, f18, f1 + f9 * f21, f2 + f10 * f21, f3 + f11 * (f21 - 1.0F), f4 + f12 * (f21 - 1.0F), f5 + f13 * f21, f6 + f14 * f21, f7 + f15 * (f21 - 1.0F), f8 + f16 * (f21 - 1.0F)));
+-                    ++i;
 +                    float f2 = pgx[idx1] * f19m1 + pgz[idx1] * f17;
 +                    float f10 = pgy[idx1];
 +                    float f6 = pgx[idx1 + 1] * f19m1 + pgz[idx1 + 1] * f17m1;
@@ -537,9 +576,7 @@ index a50adba..5fc9a20 100644
 +                    float f11 = pgy[idx2];
 +                    float f7 = pgx[idx2 + 1] * f19 + pgz[idx2 + 1] * f17m1;
 +                    float f15 = pgy[idx2 + 1];
- 
--                    buffer.addTo(i, amplitude * Mth.lerp3(f20, f22, f18, f1 + f9 * f21, f2 + f10 * f21, f3 + f11 * (f21 - 1.0F), f4 + f12 * (f21 - 1.0F), f5 + f13 * f21, f6 + f14 * f21, f7 + f15 * (f21 - 1.0F), f8 + f16 * (f21 - 1.0F)));
--                    ++i;
++
 +                    float f4 = pgx[idx3] * f19m1 + pgz[idx3] * f17;
 +                    float f12 = pgy[idx3];
 +                    float f8 = pgx[idx3 + 1] * f19m1 + pgz[idx3 + 1] * f17m1;
@@ -658,7 +695,7 @@ index a50adba..5fc9a20 100644
          float f17 = Mth.lerp2(f12, f13, f4 - f3, f6 - f5, f8 - f7, f10 - f9);
          float f18 = Mth.lerp2(f13, f11, f5 - f3, f9 - f7, f6 - f4, f10 - f8);
          float f19 = Mth.lerp2(f11, f12, f7 - f3, f8 - f4, f9 - f5, f10 - f6);
-@@ -211,6 +585,60 @@ public class PerlinNoise extends GradientNoise {
+@@ -211,6 +622,60 @@ public class PerlinNoise extends GradientNoise {
          return Mth.lerp3(f11, f12, f13, f3, f4, f5, f6, f7, f8, f9, f10);
      }
  

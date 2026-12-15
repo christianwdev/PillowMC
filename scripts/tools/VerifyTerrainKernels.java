@@ -138,7 +138,7 @@ public final class VerifyTerrainKernels {
         }
     }
 
-    private static void verify() {
+    private static void verify() throws ReflectiveOperationException {
         verifyShiftedVolumes();
         Random rng = new Random(53);
         int[] ranks = new int[12];
@@ -160,7 +160,136 @@ public final class VerifyTerrainKernels {
                 new SmearedPerlinNoise(RandomSource.create(1923), 0.125)}) {
             samples += verifyVolumes(noise);
         }
-        System.out.println("Verified 100000 aquifer rankings and " + samples + " exact noise samples");
+        samples += verifyMaskedSmearedVolumes();
+        verifyFusedDensityAndSplines();
+        System.out.println("Verified 100000 aquifer rankings and " + samples + " exact noise samples (nativeSimd="
+                + net.minecraft.util.PillowNativeSimd.isAvailable() + ":" + net.minecraft.util.PillowNativeSimd.backendName() + ")");
+    }
+
+    private static int verifyMaskedSmearedVolumes() {
+        var noise = new SmearedPerlinNoise(RandomSource.create(424242L), 0.125);
+        var stack = NoiseStack.builder().add(noise, 1.0, -0.42F).build();
+        int samples = 0;
+        var rng = new Random(9911);
+        for (double scale : new double[]{0.03125, 0.125, 0.5, 1.25}) {
+            for (int height : new int[]{16, 49, 128}) {
+                var volume = new DensityVolume(5, height, 5, -311, -64, 719, 4, 2, 4);
+                int total = volume.size();
+                float[] mask = new float[total];
+                for (int i = 0; i < total; i++) {
+                    int col = i / height;
+                    mask[i] = (col % 5 == 0 || rng.nextInt(3) == 0) ? 0.0F : 1.0F;
+                }
+                DensityBuffer out = DensityBuffer.createUnpooled(total);
+                out.fill(0.5F);
+                stack.addToVolumeMasked(out, volume, 0.031, scale, 1.0F, mask, 0.0F);
+                for (int x = 0; x < volume.sizeX(); x++) {
+                    for (int z = 0; z < volume.sizeZ(); z++) {
+                        for (int y = 0; y < height; y++) {
+                            int idx = volume.indexUnchecked(x, y, z);
+                            float expected = mask[idx] == 0.0F
+                                    ? 0.5F
+                                    : 0.5F + -0.42F * noise.get(volume.blockX(x) * 0.031, volume.blockY(y) * scale, volume.blockZ(z) * 0.031);
+                            if (Float.floatToRawIntBits(out.get(idx)) != Float.floatToRawIntBits(expected)) {
+                                throw new AssertionError("Masked smeared mismatch at " + x + "," + y + "," + z + " scale=" + scale);
+                            }
+                            samples++;
+                        }
+                    }
+                }
+            }
+        }
+        return samples;
+    }
+
+    private static void verifyFusedDensityAndSplines() {
+        var ctx = SamplerContext.builder().build();
+        var vol = new DensityVolume(5, 33, 5, -17, -32, 43, 4, 4, 4);
+        var noise = new PerlinNoise(RandomSource.create(777L));
+        net.minecraft.world.level.levelgen.densityfunction.DensityFunction noiseFn = new net.minecraft.world.level.levelgen.densityfunction.DensityFunction() {
+            @Override
+            public DensitySampler compileSampler(CompileContext c) {
+                return new DensitySampler() {
+                    @Override public float sampleValue(SamplerContext s, int x, int y, int z) { return noise.get(x * 0.05, y * 0.05, z * 0.05); }
+                    @Override public void sampleVolume(SamplerContext s, DensityBuffer o, DensityVolume v) {
+                        o.fill(0.0F);
+                        noise.addToVolume(o, v, 0.05, 0.05, 1.0F);
+                    }
+                };
+            }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(2.0F); }
+            @Override public int domainAxes() { return AXIS_X | AXIS_Y | AXIS_Z; }
+            @Override public net.minecraft.world.level.levelgen.densityfunction.DensityFunction rewriteChildren(net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule rule) { return this; }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+
+        // 1. Verify fused Squeeze(ConstMul(x, mul))
+        var mulFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.MUL,
+                noiseFn,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.64F));
+        var squeezeMulFn = new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, mulFn);
+        var sqSampler = squeezeMulFn.compileSampler(null);
+        var sqBuf = DensityBuffer.createUnpooled(vol.size());
+        sqSampler.sampleVolume(ctx, sqBuf, vol);
+        for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
+            int bx = vol.blockX(x), by = vol.blockY(y), bz = vol.blockZ(z);
+            float base = noise.get(bx * 0.05, by * 0.05, bz * 0.05) * 0.64F;
+            float clamped = Math.clamp(base, -1.0F, 1.0F);
+            float expected = clamped / 2.0F - clamped * clamped * clamped / 24.0F;
+            if (Float.floatToRawIntBits(sqBuf.get(vol.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)
+                    || Float.floatToRawIntBits(sqSampler.sampleValue(ctx, bx, by, bz)) != Float.floatToRawIntBits(expected)) {
+                throw new AssertionError("Fused SqueezeMul mismatch at " + bx + "," + by + "," + bz);
+            }
+        }
+
+        // 2. Verify fused ConstAdd(ConstMul(x, mul), add)
+        var affineFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.ADD,
+                mulFn,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(-0.125F));
+        var affSampler = affineFn.compileSampler(null);
+        var affBuf = DensityBuffer.createUnpooled(vol.size());
+        affSampler.sampleVolume(ctx, affBuf, vol);
+        for (int x = 0; x < vol.sizeX(); x++) for (int z = 0; z < vol.sizeZ(); z++) for (int y = 0; y < vol.sizeY(); y++) {
+            int bx = vol.blockX(x), by = vol.blockY(y), bz = vol.blockZ(z);
+            float expected = noise.get(bx * 0.05, by * 0.05, bz * 0.05) * 0.64F + (-0.125F);
+            if (Float.floatToRawIntBits(affBuf.get(vol.indexUnchecked(x, y, z))) != Float.floatToRawIntBits(expected)
+                    || Float.floatToRawIntBits(affSampler.sampleValue(ctx, bx, by, bz)) != Float.floatToRawIntBits(expected)) {
+                throw new AssertionError("Fused ConstAffine mismatch at " + bx + "," + by + "," + bz);
+            }
+        }
+
+        // 3. Verify compiled CubicSpline.asSampler (both constant leaves and nested non-constant leaves) matches CubicSpline.sample bit-for-bit
+        net.minecraft.util.BoundedFloatFunction<float[]> coord0 = new net.minecraft.util.BoundedFloatFunction<>() {
+            @Override public float apply(float[] in) { return in[0]; }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(2.0F); }
+        };
+        net.minecraft.util.BoundedFloatFunction<float[]> coord1 = new net.minecraft.util.BoundedFloatFunction<>() {
+            @Override public float apply(float[] in) { return in[1]; }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(2.0F); }
+        };
+        var innerSpline = net.minecraft.util.CubicSpline.builder(coord1)
+                .addPoint(-1.0F, 0.2F, 0.5F)
+                .addPoint(0.0F, 1.1F, -0.3F)
+                .addPoint(1.0F, -0.4F, 0.25F)
+                .build();
+        var outerSpline = net.minecraft.util.CubicSpline.builder(coord0)
+                .addPoint(-0.8F, -0.5F, 0.1F)
+                .addPoint(0.0F, innerSpline)
+                .addPoint(0.75F, 2.25F, -0.4F)
+                .build();
+        var compiledSpline = net.minecraft.util.CubicSpline.asSampler(outerSpline);
+        var rng = new Random(12345L);
+        for (int i = 0; i < 4096; i++) {
+            float[] pt = {rng.nextFloat(-1.5F, 1.5F), rng.nextFloat(-1.5F, 1.5F)};
+            float expected = net.minecraft.util.CubicSpline.sample(outerSpline, pt);
+            float actual = compiledSpline.apply(pt);
+            if (Float.floatToRawIntBits(actual) != Float.floatToRawIntBits(expected)) {
+                throw new AssertionError("CubicSpline compiled mismatch at " + Arrays.toString(pt));
+            }
+        }
     }
 
     private static int verifyVolumes(PerlinNoise noise) {

@@ -134,6 +134,19 @@ if (Test-Path $commonSrcRoot) {
     }
 }
 
+# 3a-res. Copy version-independent shared PillowMC resources (e.g. bundled native SIMD libs) from common/src/main/resources/
+$commonResRoot = Join-Path (Split-Path $commonSrcRoot -Parent) "resources"
+if (Test-Path $commonResRoot) {
+    $commonResFiles = Get-ChildItem -Recurse -File $commonResRoot
+    foreach ($f in $commonResFiles) {
+        $rel = $f.FullName.Substring($commonResRoot.Length).TrimStart('\', '/')
+        $dst = Join-Path "$spigotSrv\src\main\resources" $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+        Copy-Item $f.FullName $dst -Force
+        Write-Host "Copied shared PillowMC resource [common]: $rel"
+    }
+}
+
 # 3b. Copy shared group classes declared in version.json sharedGroups (e.g. common-mojang/src/main/java/)
 if ($descriptor.sharedGroups -and $registry.sharedSourceDirs) {
     foreach ($grp in $descriptor.sharedGroups) {

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..4a28ffa30 100644
+index 02c6eb198..65c4accd3 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,137 @@ import java.nio.file.StandardCopyOption;
@@ -179,7 +179,7 @@ index 02c6eb198..4a28ffa30 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +225,317 @@ public class Main {
+@@ -90,16 +225,322 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -189,9 +189,13 @@ index 02c6eb198..4a28ffa30 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void tryLinuxInPlaceDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
@@ -217,6 +221,7 @@ index 02c6eb198..4a28ffa30 100644
 +        boolean hasDebugOrJfr = false;
 +        boolean hasExplicitCompilerFlag = false;
 +        boolean hasExplicitInitialHeapFlag = false;
++        boolean hasNativeAccessFlag = false;
 +        StringBuilder gcSig = new StringBuilder();
 +        for (String arg : vmArgs) {
 +            if (arg.startsWith("-XX:AOT") || arg.startsWith("-XX:SharedArchiveFile")) hasUserAot = true;
@@ -234,6 +239,7 @@ index 02c6eb198..4a28ffa30 100644
 +                }
 +            }
 +            if (arg.startsWith("-XX:TrimNativeHeapInterval=")) hasTrimFlag = true;
++            if (arg.startsWith("--enable-native-access")) hasNativeAccessFlag = true;
 +            if (arg.contains("UseStringDeduplication")) hasStringDedupFlag = true;
 +            if ("-XX:+UseSerialGC".equals(arg) || "-XX:+UseParallelGC".equals(arg)) nonDedupGc = true;
 +            if ("-Xint".equals(arg) || "-Xcomp".equals(arg)
@@ -336,6 +342,9 @@ index 02c6eb198..4a28ffa30 100644
 +        }
 +        if (isLinux && !hasTrimFlag) {
 +            cmd.add("-XX:TrimNativeHeapInterval=2000");
++        }
++        if (!hasNativeAccessFlag && Runtime.version().feature() >= 24) {
++            cmd.add("--enable-native-access=ALL-UNNAMED");
 +        }
 +        if (!hasStringDedupFlag && !nonDedupGc) {
 +            cmd.add("-XX:+UseStringDeduplication");
@@ -469,7 +478,7 @@ index 02c6eb198..4a28ffa30 100644
 +        Map<String, String> map = new HashMap<>();
 +        if (!Files.isRegularFile(stampFile)) {
 +            return map;
-         }
++        }
 +        try {
 +            for (String line : Files.readAllLines(stampFile, StandardCharsets.UTF_8)) {
 +                int eq = line.indexOf('=');
@@ -481,12 +490,8 @@ index 02c6eb198..4a28ffa30 100644
 +            map.clear();
 +        }
 +        return map;
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++    }
++
 +    private static void saveStampCache(Path outputDir, Map<String, String> stamps) {
 +        Path stampFile = outputDir.resolve(".pillow-stamp");
 +        Path tmpFile = outputDir.resolve(".pillow-stamp.tmp");

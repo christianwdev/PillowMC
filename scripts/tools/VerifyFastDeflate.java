@@ -51,9 +51,11 @@ public final class VerifyFastDeflate {
             verifyEpochWraparound();
             verifyAdversarialDos(nativeInflater, nativeIn, nativeOut, nativeActual);
             verifyFuzz(fuzzCount, nativeInflater, nativeIn, nativeOut, nativeActual);
+            verifyNativeSimdDeflateStress();
             verifyConcurrency();
 
-            System.out.println("FAST_DEFLATE_OK fuzz=" + fuzzCount + " nativeCrossCheck=" + (nativeInflater != null));
+            System.out.println("FAST_DEFLATE_OK fuzz=" + fuzzCount + " nativeCrossCheck=" + (nativeInflater != null)
+                    + " pillowSimd=" + PillowNativeSimd.isAvailable() + ":" + PillowNativeSimd.backendName());
         }
     }
 
@@ -622,6 +624,57 @@ public final class VerifyFastDeflate {
             }
             // Cross-check EVERY fuzz iteration (all levels 0..9) against libdeflate when available
             verifyZlibRoundTrip(defs[level], buf, off, len, nativeInf, nIn, nOut, nAct);
+        }
+    }
+
+    private static void verifyNativeSimdDeflateStress() throws Exception {
+        // 1. Fibonacci-skewed frequencies (forces Huffman tree depth > 15 bits -> Kraft clamping!)
+        int[] fib = new int[22];
+        fib[0] = 1;
+        fib[1] = 1;
+        for (int i = 2; i < fib.length; i++) fib[i] = fib[i - 1] + fib[i - 2];
+        int totalFib = 0;
+        for (int f : fib) totalFib += f;
+        byte[] fibData = new byte[totalFib];
+        int pos = 0;
+        for (int sym = 0; sym < fib.length; sym++) {
+            Arrays.fill(fibData, pos, pos + fib[sym], (byte) sym);
+            pos += fib[sym];
+        }
+        // Shuffle to prevent RLE from collapsing all frequencies
+        Random rng = new Random(0xF1B0L);
+        for (int i = fibData.length - 1; i > 0; i--) {
+            int j = rng.nextInt(i + 1);
+            byte tmp = fibData[i]; fibData[i] = fibData[j]; fibData[j] = tmp;
+        }
+        for (int lvl = 1; lvl <= 6; lvl++) {
+            FastDeflater def = new FastDeflater(lvl);
+            verifyZlibRoundTrip(def, fibData, 0, fibData.length, null, null, null, null);
+        }
+
+        // 2. Interleaved short (<128B Java path) and long (>=128B native SIMD path) calls on ONE FastDeflater (epoch coherence)
+        FastDeflater mixed = new FastDeflater(4);
+        byte[] tiny = "short-nbt-payload-under-128-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] big = new byte[65536];
+        for (int i = 0; i < big.length; i++) big[i] = (byte) ((i * 7 + (i >> 6)) & 63);
+        for (int iter = 0; iter < 50; iter++) {
+            verifyZlibRoundTrip(mixed, tiny, 0, tiny.length, null, null, null, null);
+            verifyZlibRoundTrip(mixed, big, 0, big.length, null, null, null, null);
+        }
+
+        // 3. Tight outMax fallback check on PillowNativeSimd.deflateZlib directly
+        if (PillowNativeSimd.isAvailable()) {
+            byte[] rnd = new byte[4096];
+            rng.nextBytes(rnd);
+            byte[] tinyOut = new byte[12];
+            int[] b4 = new int[1 << 15];
+            int[] h3 = new int[1 << 14];
+            int[] tok = new int[65537];
+            int[] ep = {0};
+            int res = PillowNativeSimd.deflateZlib(rnd, 0, rnd.length, tinyOut, 0, tinyOut.length, 4, b4, h3, tok, ep);
+            if (res != -1) {
+                throw new AssertionError("Expected -1 on insufficient outMax, got " + res);
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
-index 51cf799..9afa64d 100644
+index 51cf799..e7334d3 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
 @@ -1,6 +1,8 @@
@@ -42,7 +42,7 @@ index 51cf799..9afa64d 100644
  
      private static final int HOW_FAR_BELOW_PRELIMINARY_SURFACE_LEVEL_TO_BUILD_SURFACE = 8;
      private final MaterialSystem system;
-@@ -35,8 +50,18 @@ public final class MaterialRuleContext {
+@@ -35,8 +50,20 @@ public final class MaterialRuleContext {
      private final DensityVolume expectedVolume;
      private final DensitySamplerSet densitySamplers;
      private final Function<BlockPos, Holder<Biome>> biomeGetter;
@@ -56,12 +56,14 @@ index 51cf799..9afa64d 100644
      private final WorldGenerationContext context;
      private final @Nullable Set<Holder<Biome>> possibleBiomes;
 +    private final @Nullable Holder<Biome> singleBiome;
++    private @Nullable Set<Holder<Biome>> compileBiomeOverride;
++    private boolean sawBiomeCondition;
 +    private final @Nullable DensityBufferPool bufferPool;
 +    private @Nullable List<ScopedDensityBuffer> pooledBuffers;
      private final DensityVolume preliminarySurfaceVolume;
      private @Nullable DensityBuffer preliminarySurfaceBuffer;
      private final Map<ResourceKey<NormalNoise>, DoubleSupplier> noiseSamplers2d = new IdentityHashMap();
-@@ -58,8 +83,19 @@ public final class MaterialRuleContext {
+@@ -58,8 +85,19 @@ public final class MaterialRuleContext {
      private int waterHeight;
      private int stoneDepthBelow;
      private int stoneDepthAbove;
@@ -81,7 +83,7 @@ index 51cf799..9afa64d 100644
          this.lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
          this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
          this.lastUpdateY = -9223372036854775807L;
-@@ -69,11 +105,66 @@ public final class MaterialRuleContext {
+@@ -69,11 +107,66 @@ public final class MaterialRuleContext {
          this.expectedVolume = expectedVolume;
          this.densitySamplers = densitySamplers;
          this.biomeGetter = biomeGetter;
@@ -148,7 +150,7 @@ index 51cf799..9afa64d 100644
      void updateXZ(int blockX, int blockZ, int surfaceGradientX, int surfaceGradientZ) {
          ++this.lastUpdateXZ;
          ++this.lastUpdateY;
-@@ -84,6 +175,56 @@ public final class MaterialRuleContext {
+@@ -84,6 +177,56 @@ public final class MaterialRuleContext {
          this.surfaceDepth = this.system.getSurfaceDepth(blockX, blockZ);
      }
  
@@ -205,7 +207,7 @@ index 51cf799..9afa64d 100644
      void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight, int blockY) {
          ++this.lastUpdateY;
          this.biome = null;
-@@ -93,6 +234,77 @@ public final class MaterialRuleContext {
+@@ -93,6 +236,77 @@ public final class MaterialRuleContext {
          this.stoneDepthAbove = stoneDepthAbove;
      }
  
@@ -283,7 +285,7 @@ index 51cf799..9afa64d 100644
      public double getSurfaceSecondary() {
          if (this.lastSurfaceDepth2Update != this.lastUpdateXZ) {
              this.lastSurfaceDepth2Update = this.lastUpdateXZ;
-@@ -103,8 +315,41 @@ public final class MaterialRuleContext {
+@@ -103,8 +317,41 @@ public final class MaterialRuleContext {
      }
  
      public Holder<Biome> getBiome() {
@@ -326,7 +328,7 @@ index 51cf799..9afa64d 100644
          }
  
          return this.biome;
-@@ -122,7 +367,7 @@ public final class MaterialRuleContext {
+@@ -122,7 +369,7 @@ public final class MaterialRuleContext {
  
              if (i != -1) {
                  if (this.preliminarySurfaceBuffer == null) {
@@ -335,7 +337,7 @@ index 51cf799..9afa64d 100644
                      this.densitySamplers.get(this.system.preliminarySurfaceFunction()).sampleVolume(this.preliminarySurfaceBuffer, this.preliminarySurfaceVolume);
                  }
  
-@@ -195,9 +440,28 @@ public final class MaterialRuleContext {
+@@ -195,9 +442,28 @@ public final class MaterialRuleContext {
          DensitySampler.Bound densitysampler_bound = this.densitySamplers.get(function);
  
          if (prefill) {
@@ -365,7 +367,29 @@ index 51cf799..9afa64d 100644
              return () -> {
                  int i = this.expectedVolume.indexOfBlock(this.blockX, this.blockY, this.blockZ);
  
-@@ -219,7 +483,50 @@ public final class MaterialRuleContext {
+@@ -210,8 +476,20 @@ public final class MaterialRuleContext {
+         }
+     }
+ 
++    public void markSawBiomeCondition() {
++        this.sawBiomeCondition = true;
++    }
++
++    boolean sawBiomeCondition() {
++        return this.sawBiomeCondition;
++    }
++
++    void setCompileBiomeOverride(@Nullable Holder<Biome> biome) {
++        this.compileBiomeOverride = biome == null ? null : Set.of(biome);
++    }
++
+     public @Nullable Set<Holder<Biome>> possibleBiomes() {
+-        return this.possibleBiomes;
++        return this.compileBiomeOverride != null ? this.compileBiomeOverride : this.possibleBiomes;
+     }
+ 
+     public int stoneDepthAbove() {
+@@ -219,7 +497,50 @@ public final class MaterialRuleContext {
      }
  
      public int stoneDepthBelow() {
@@ -417,7 +441,7 @@ index 51cf799..9afa64d 100644
      }
  
      public int surfaceDepth() {
-@@ -266,7 +573,7 @@ public final class MaterialRuleContext {
+@@ -266,7 +587,7 @@ public final class MaterialRuleContext {
  
          protected final MaterialRuleContext context;
          private long lastUpdate;
@@ -426,7 +450,7 @@ index 51cf799..9afa64d 100644
  
          protected LazyXZCondition(MaterialRuleContext context) {
              this.context = context;
-@@ -278,11 +585,7 @@ public final class MaterialRuleContext {
+@@ -278,11 +599,7 @@ public final class MaterialRuleContext {
              long i = this.context.lastUpdateXZ;
  
              if (i == this.lastUpdate) {
@@ -439,7 +463,7 @@ index 51cf799..9afa64d 100644
              } else {
                  this.lastUpdate = i;
                  this.result = this.compute();
-@@ -297,7 +600,7 @@ public final class MaterialRuleContext {
+@@ -297,7 +614,7 @@ public final class MaterialRuleContext {
  
          protected final MaterialRuleContext context;
          private long lastUpdate;
@@ -448,7 +472,7 @@ index 51cf799..9afa64d 100644
  
          protected LazyYCondition(MaterialRuleContext context) {
              this.context = context;
-@@ -309,11 +612,7 @@ public final class MaterialRuleContext {
+@@ -309,11 +626,7 @@ public final class MaterialRuleContext {
              long i = this.context.lastUpdateY;
  
              if (i == this.lastUpdate) {
