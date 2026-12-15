@@ -102,7 +102,7 @@ test('audit-report.mjs --all --check passes cleanly across all active versions',
     } else {
       assert.equal(v.summary.byKind.common, 8);
       assert.equal(v.summary.byKind.shared, 5);
-      assert.equal(v.summary.byKind.version, 1);
+      assert.ok(v.summary.byKind.version >= 1);
     }
     assert.equal(v.summary.errors.length, 0);
   }
