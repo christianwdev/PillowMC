@@ -284,9 +284,10 @@ public final class PillowMemoryGovernor {
         if (!tracked) {
             return;
         }
-        if (ACTIVE_WORLDGEN.decrementAndGet() <= 0) {
-            lastWorldgenEndNanos = System.nanoTime();
-        }
+        // Record timestamp BEFORE seq-cst decrement so any thread observing ACTIVE_WORLDGEN == 0
+        // is guaranteed to observe the fresh completion time.
+        lastWorldgenEndNanos = System.nanoTime();
+        ACTIVE_WORLDGEN.decrementAndGet();
     }
 
     private static boolean recordWorldgenBurstStart() {
@@ -340,6 +341,15 @@ public final class PillowMemoryGovernor {
                     || (nowNanos - lastWorldgenEndNanos) < WORLDGEN_BURST_COOLDOWN_NANOS) {
                 return;
             }
+            // Dekker publish-then-recheck: clear worldgenBurstRelaxed BEFORE re-reading ACTIVE_WORLDGEN.
+            // Any concurrent onWorldgenChunkStart() either incremented ACTIVE_WORLDGEN before this read
+            // (so we abort the exit) or observes worldgenBurstRelaxed == false and waits on GC_LOCK
+            // to immediately re-enter burst once we finish restoring idle settings.
+            worldgenBurstRelaxed = false;
+            if (ACTIVE_WORLDGEN.get() > 0) {
+                worldgenBurstRelaxed = true;
+                return;
+            }
             HotSpotDiagnosticMXBean hs = getHotSpotBean();
             if (hs != null) {
                 // Lower MinHeapFreeRatio BEFORE MaxHeapFreeRatio so Min <= Max always holds.
@@ -354,7 +364,6 @@ public final class PillowMemoryGovernor {
                     setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
                 }
             }
-            worldgenBurstRelaxed = false;
             burstWindowCount = 0;
             exited = true;
         }

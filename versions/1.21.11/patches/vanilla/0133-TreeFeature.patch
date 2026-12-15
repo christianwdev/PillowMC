@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
-index c92d71e..b3cf380 100644
+index c92d71e..8e16c00 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
-@@ -175,62 +175,239 @@ public class TreeFeature extends Feature<TreeConfiguration> {
+@@ -175,62 +175,259 @@ public class TreeFeature extends Feature<TreeConfiguration> {
          }
      }
  
@@ -67,8 +67,13 @@ index c92d71e..b3cf380 100644
 -        int k = 0;
 +    private static final class LeafSectionReader {
 +        final net.minecraft.server.level.WorldGenRegion wgr;
++        final int minWriteChunkX;
++        final int maxWriteChunkX;
++        final int minWriteChunkZ;
++        final int maxWriteChunkZ;
 +        final BlockState[] byId;
 +        final byte[] leafDistLut;
++        final BlockPos.MutableBlockPos fallbackPos = new BlockPos.MutableBlockPos();
 +        int secX = Integer.MIN_VALUE;
 +        int secY = Integer.MIN_VALUE;
 +        int secZ = Integer.MIN_VALUE;
@@ -79,29 +84,44 @@ index c92d71e..b3cf380 100644
 +
 +        LeafSectionReader(net.minecraft.server.level.WorldGenRegion wgr, BlockState[] byId, byte[] leafDistLut) {
 +            this.wgr = wgr;
++            this.minWriteChunkX = wgr.pillowMinWriteBlockX() >> 4;
++            this.maxWriteChunkX = wgr.pillowMaxWriteBlockX() >> 4;
++            this.minWriteChunkZ = wgr.pillowMinWriteBlockZ() >> 4;
++            this.maxWriteChunkZ = wgr.pillowMaxWriteBlockZ() >> 4;
 +            this.byId = byId;
 +            this.leafDistLut = leafDistLut;
 +        }
  
 -        ((Set) list.get(0)).addAll(logs);
 +        private void loadSection(int sx, int sy, int sz, int y) {
++            if (sx < this.minWriteChunkX || sx > this.maxWriteChunkX || sz < this.minWriteChunkZ || sz > this.maxWriteChunkZ) {
++                this.secX = Integer.MIN_VALUE;
++                this.sec = null;
++                this.flat = null;
++                this.single = null;
++                return;
++            }
 +            net.minecraft.world.level.chunk.ChunkAccess chunk = this.wgr.getChunk(sx, sz);
-+            int sIdx = chunk.getSectionIndex(y);
-+            net.minecraft.world.level.chunk.LevelChunkSection[] secs = chunk.getSections();
++            if (chunk.getClass() != net.minecraft.world.level.chunk.ProtoChunk.class || chunk.isOutsideBuildHeight(y)) {
++                this.secX = Integer.MIN_VALUE;
++                this.sec = null;
++                this.flat = null;
++                this.single = null;
++                return;
++            }
++            net.minecraft.world.level.chunk.LevelChunkSection s = chunk.getSection(chunk.getSectionIndex(y));
 +            this.secX = sx;
 +            this.secY = sy;
 +            this.secZ = sz;
-+            if (sIdx >= 0 && sIdx < secs.length) {
-+                net.minecraft.world.level.chunk.LevelChunkSection s = secs[sIdx];
-+                this.sec = s;
++            this.sec = s;
++            if (s.hasOnlyAir()) {
++                this.flat = null;
++                this.single = Blocks.AIR.defaultBlockState();
++                this.singleDistCode = lookupLeafDistState(this.leafDistLut, this.single);
++            } else {
 +                this.flat = s.getFlatIdsOrNull();
 +                this.single = this.flat == null ? s.getSingleBlockState() : null;
 +                this.singleDistCode = this.single != null ? lookupLeafDistState(this.leafDistLut, this.single) : 0;
-+            } else {
-+                this.sec = null;
-+                this.flat = null;
-+                this.single = Blocks.VOID_AIR.defaultBlockState();
-+                this.singleDistCode = 1;
 +            }
 +        }
  
@@ -116,6 +136,9 @@ index c92d71e..b3cf380 100644
 +            int sz = z >> 4;
 +            if (sx != this.secX || sy != this.secY || sz != this.secZ) {
 +                this.loadSection(sx, sy, sz, y);
++            }
++            if (this.sec == null) {
++                return this.wgr.getBlockState(this.fallbackPos.set(x, y, z));
 +            }
 +            if (this.flat != null) {
 +                return this.byId[this.flat[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] & 0xFFFF];
@@ -135,6 +158,9 @@ index c92d71e..b3cf380 100644
 +            if (sx != this.secX || sy != this.secY || sz != this.secZ) {
 +                this.loadSection(sx, sy, sz, y);
 +            }
++            if (this.sec == null) {
++                return lookupLeafDistState(this.leafDistLut, this.wgr.getBlockState(this.fallbackPos.set(x, y, z)));
++            }
 +            if (this.flat != null) {
 +                int sid = this.flat[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] & 0xFFFF;
 +                return lookupLeafDistCode(this.leafDistLut, this.byId, sid);
@@ -149,12 +175,9 @@ index c92d71e..b3cf380 100644
 -                if (bounds.isInside(blockpos1)) {
 -                    if (k != 0) {
 -                        BlockState blockstate = level.getBlockState(blockpos1);
-+        void refreshAfterWrite() {
-+            if (this.sec != null) {
-+                this.flat = this.sec.getFlatIdsOrNull();
-+                this.single = this.flat == null ? this.sec.getSingleBlockState() : null;
-+                this.singleDistCode = this.single != null ? lookupLeafDistState(this.leafDistLut, this.single) : 0;
-+            }
++        void invalidate() {
++            this.secX = Integer.MIN_VALUE;
++            this.sec = null;
 +        }
 +    }
  
@@ -229,12 +252,9 @@ index c92d71e..b3cf380 100644
 +            if (lx >= 0 && lx < xSpan && ly >= 0 && ly < ySpan && lz >= 0 && lz < zSpan) {
 +                if (k != 0) {
 +                    BlockState blockstate = reader != null ? reader.getState(bx, by, bz) : level.getBlockState(blockpos1);
-+                    BlockState updated = blockstate.setValue(BlockStateProperties.DISTANCE, k);
-+                    if (reader == null || updated != blockstate) {
-+                        setBlockKnownShape(level, blockpos1, updated);
-+                        if (reader != null) {
-+                            reader.refreshAfterWrite();
-+                        }
++                    setBlockKnownShape(level, blockpos1, blockstate.setValue(BlockStateProperties.DISTANCE, k));
++                    if (reader != null) {
++                        reader.invalidate();
 +                    }
 +                }
 +
@@ -282,7 +302,7 @@ index c92d71e..b3cf380 100644
                                      }
                                  }
                              }
-@@ -238,9 +415,8 @@ public class TreeFeature extends Feature<TreeConfiguration> {
+@@ -238,9 +435,8 @@ public class TreeFeature extends Feature<TreeConfiguration> {
                      }
                  }
              }

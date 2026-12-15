@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index f0e14c4..7dd7d17 100644
+index f0e14c4..1c1a51b 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -1,22 +1,244 @@
@@ -35,7 +35,7 @@ index f0e14c4..7dd7d17 100644
 +        final BlockPos.MutableBlockPos neighborPos = new BlockPos.MutableBlockPos();
 +        // PillowMC start - pool BulkSectionAccess per OreScratch with reentrancy guard
 +        final BulkSectionAccess bulkAccess = new BulkSectionAccess(null);
-+        boolean bulkInUse;
++        boolean inUse;
 +        // PillowMC: reusable section cache held in thread-local OreScratch to cut live locals in placeVeinSpheres()
 +        int secX = Integer.MIN_VALUE;
 +        int secY = Integer.MIN_VALUE;
@@ -250,7 +250,7 @@ index f0e14c4..7dd7d17 100644
      public OreFeature(Codec<OreConfiguration> codec) {
          super(codec);
      }
-@@ -55,40 +277,50 @@ public class OreFeature extends Feature<OreConfiguration> {
+@@ -55,110 +277,471 @@ public class OreFeature extends Feature<OreConfiguration> {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, OreConfiguration config, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
@@ -262,40 +262,18 @@ index f0e14c4..7dd7d17 100644
 -
 -        for (int l1 = 0; l1 < k1; ++l1) {
 -            float f = (float) l1 / (float) k1;
-+        final int oreSize = config.size;
-+        if (oreSize <= 0) {
-+            return false;
-+        }
-+        final OreConfigCache cfg = getConfigCache(config);
-+        final OreScratch scratch = SCRATCH.get();
-+        // One bit per Z coordinate. Pad the rows so each can be masked independently.
-+        int rowWords = (sizeXZ >>> 6) + 1;
-+        final long[] visitedBits = scratch.clearAndGetBits((sizeXZ + 1) * (sizeY + 1) * rowWords);
-+        final double[] adouble = scratch.getCoords(oreSize * 4);
-+        final float[] fractions = cfg.fractions;
-+        final float[] radiusFactors = cfg.radiusFactors;
-+
-+        for (int k1 = 0; k1 < oreSize; ++k1) {
-+            float f = fractions[k1];
-             double d6 = Mth.lerp((double) f, x0, x1);
-             double d7 = Mth.lerp((double) f, y0, y1);
-             double d8 = Mth.lerp((double) f, z0, z1);
+-            double d6 = Mth.lerp((double) f, x0, x1);
+-            double d7 = Mth.lerp((double) f, y0, y1);
+-            double d8 = Mth.lerp((double) f, z0, z1);
 -            double d9 = random.nextDouble() * (double) k1 / 16.0D;
 -            double d10 = ((double) (Mth.sin((double) ((float) Math.PI * f)) + 1.0F) * d9 + 1.0D) / 2.0D;
-+            double d9 = random.nextDouble() * (double) oreSize / 16.0D;
-+            double d10 = ((double) radiusFactors[k1] * d9 + 1.0D) / 2.0D;
- 
+-
 -            adouble[l1 * 4 + 0] = d6;
 -            adouble[l1 * 4 + 1] = d7;
 -            adouble[l1 * 4 + 2] = d8;
 -            adouble[l1 * 4 + 3] = d10;
-+            int base = k1 << 2;
-+            adouble[base] = d6;
-+            adouble[base + 1] = d7;
-+            adouble[base + 2] = d8;
-+            adouble[base + 3] = d10;
-         }
- 
+-        }
+-
 -        for (int i2 = 0; i2 < k1 - 1; ++i2) {
 -            if (adouble[i2 * 4 + 3] > 0.0D) {
 -                for (int j2 = i2 + 1; j2 < k1; ++j2) {
@@ -304,30 +282,105 @@ index f0e14c4..7dd7d17 100644
 -                        double d12 = adouble[i2 * 4 + 1] - adouble[j2 * 4 + 1];
 -                        double d13 = adouble[i2 * 4 + 2] - adouble[j2 * 4 + 2];
 -                        double d14 = adouble[i2 * 4 + 3] - adouble[j2 * 4 + 3];
-+        for (int l1 = 0; l1 < oreSize - 1; ++l1) {
-+            int b1 = l1 << 2;
-+            if (adouble[b1 + 3] > 0.0D) {
-+                for (int i2 = l1 + 1; i2 < oreSize; ++i2) {
-+                    int b2 = i2 << 2;
-+                    if (adouble[b2 + 3] > 0.0D) {
-+                        double d11 = adouble[b1] - adouble[b2];
-+                        double d12 = adouble[b1 + 1] - adouble[b2 + 1];
-+                        double d13 = adouble[b1 + 2] - adouble[b2 + 2];
-+                        double d14 = adouble[b1 + 3] - adouble[b2 + 3];
- 
-                         if (d14 * d14 > d11 * d11 + d12 * d12 + d13 * d13) {
-                             if (d14 > 0.0D) {
+-
+-                        if (d14 * d14 > d11 * d11 + d12 * d12 + d13 * d13) {
+-                            if (d14 > 0.0D) {
 -                                adouble[j2 * 4 + 3] = -1.0D;
-+                                adouble[b2 + 3] = -1.0D;
-                             } else {
+-                            } else {
 -                                adouble[i2 * 4 + 3] = -1.0D;
-+                                adouble[b1 + 3] = -1.0D;
++        final int oreSize = config.size;
++        if (oreSize <= 0) {
++            return false;
++        }
++        final OreConfigCache cfg = getConfigCache(config);
++        // PillowMC: lease entire OreScratch so reentrant/nested plugin RuleTest ore placements
++        // allocate an isolated scratch instance and can never corrupt outer buffers or section caches.
++        final OreScratch pooled = SCRATCH.get();
++        final boolean ownsScratch = !pooled.inUse;
++        final OreScratch scratch;
++        if (ownsScratch) {
++            pooled.inUse = true;
++            scratch = pooled;
++        } else {
++            scratch = new OreScratch();
++        }
++        final BulkSectionAccess bulksectionaccess = scratch.bulkAccess;
++        bulksectionaccess.reset(level);
++        try {
++            // One bit per Z coordinate. Pad the rows so each can be masked independently.
++            int rowWords = (sizeXZ >>> 6) + 1;
++            final long[] visitedBits = scratch.clearAndGetBits((sizeXZ + 1) * (sizeY + 1) * rowWords);
++            final double[] adouble = scratch.getCoords(oreSize * 4);
++            final float[] fractions = cfg.fractions;
++            final float[] radiusFactors = cfg.radiusFactors;
++
++            for (int k1 = 0; k1 < oreSize; ++k1) {
++                float f = fractions[k1];
++                double d6 = Mth.lerp((double) f, x0, x1);
++                double d7 = Mth.lerp((double) f, y0, y1);
++                double d8 = Mth.lerp((double) f, z0, z1);
++                double d9 = random.nextDouble() * (double) oreSize / 16.0D;
++                double d10 = ((double) radiusFactors[k1] * d9 + 1.0D) / 2.0D;
++
++                int base = k1 << 2;
++                adouble[base] = d6;
++                adouble[base + 1] = d7;
++                adouble[base + 2] = d8;
++                adouble[base + 3] = d10;
++            }
++
++            for (int l1 = 0; l1 < oreSize - 1; ++l1) {
++                int b1 = l1 << 2;
++                if (adouble[b1 + 3] > 0.0D) {
++                    for (int i2 = l1 + 1; i2 < oreSize; ++i2) {
++                        int b2 = i2 << 2;
++                        if (adouble[b2 + 3] > 0.0D) {
++                            double d11 = adouble[b1] - adouble[b2];
++                            double d12 = adouble[b1 + 1] - adouble[b2 + 1];
++                            double d13 = adouble[b1 + 2] - adouble[b2 + 2];
++                            double d14 = adouble[b1 + 3] - adouble[b2 + 3];
++
++                            if (d14 * d14 > d11 * d11 + d12 * d12 + d13 * d13) {
++                                if (d14 > 0.0D) {
++                                    adouble[b2 + 3] = -1.0D;
++                                } else {
++                                    adouble[b1 + 3] = -1.0D;
++                                }
                              }
                          }
                      }
-@@ -96,69 +328,420 @@ public class OreFeature extends Feature<OreConfiguration> {
+                 }
              }
++
++            int placed = this.placeVeinSpheres(level, bulksectionaccess, random, cfg, adouble, scratch, visitedBits,
++                    oreSize, xStart, yStart, zStart, sizeY + 1, rowWords);
++            return placed > 0;
++        } finally {
++            bulksectionaccess.close();
++            if (ownsScratch) {
++                scratch.resetSecCache();
++                pooled.inUse = false;
++            }
          }
++    }
++
++    private int placeVeinSpheres(
++            WorldGenLevel level, BulkSectionAccess access, RandomSource random,
++            OreConfigCache cfg, double[] spheres, OreScratch scratch, long[] visitedBits,
++            int oreSize, int xStart, int yStart, int zStart, int rowsPerX, int rowWords) {
++        final BlockPos.MutableBlockPos pos = scratch.orePos;
++        final List<OreConfiguration.TargetBlockState> targetStates = cfg.config.targetStates;
++        final float discardChanceOnAirExposure = cfg.config.discardChanceOnAirExposure;
++        final BlockState[] replStates = cfg.replStates;
++        final MatchCache cache = cfg.currentMatchCache();
++        final int[] matches = cache != null ? cache.entries : null;
++        final boolean skipAirSections = cache != null && cache.skipAirSections;
++        final short[] replSids = cfg.getOrInitReplPlainSids();
++        final BlockState[] byId = FlatBlockStateIndex.byIdTable();
++        final boolean[] solid = FlatBlockStateIndex.plainSolidTable();
++        final int minBuildY = level.getMinY();
++        final int maxBuildY = level.getMaxY();
++        final boolean noYBounds = cfg.yBoundCount == 0;
  
 -        try (BulkSectionAccess bulksectionaccess = new BulkSectionAccess(level)) {
 -            for (int k2 = 0; k2 < k1; ++k2) {
@@ -382,49 +435,6 @@ index f0e14c4..7dd7d17 100644
 -                                                }
 -                                            }
 -                                        }
-+        int placed;
-+        // PillowMC start - reuse pooled BulkSectionAccess with live-reset safety
-+        BulkSectionAccess bulksectionaccess;
-+        boolean pooledBulk = !scratch.bulkInUse;
-+        if (pooledBulk) {
-+            scratch.bulkInUse = true;
-+            bulksectionaccess = scratch.bulkAccess;
-+            bulksectionaccess.reset(level);
-+        } else {
-+            bulksectionaccess = new BulkSectionAccess(level);
-+        }
-+        try {
-+            placed = this.placeVeinSpheres(level, bulksectionaccess, random, cfg, adouble, scratch, visitedBits,
-+                    oreSize, xStart, yStart, zStart, sizeY + 1, rowWords);
-+        } finally {
-+            bulksectionaccess.close();
-+            if (pooledBulk) {
-+                scratch.bulkInUse = false;
-+            }
-+        }
-+        // PillowMC end
-+
-+        return placed > 0;
-+    }
-+
-+    private int placeVeinSpheres(
-+            WorldGenLevel level, BulkSectionAccess access, RandomSource random,
-+            OreConfigCache cfg, double[] spheres, OreScratch scratch, long[] visitedBits,
-+            int oreSize, int xStart, int yStart, int zStart, int rowsPerX, int rowWords) {
-+        final BlockPos.MutableBlockPos pos = scratch.orePos;
-+        final List<OreConfiguration.TargetBlockState> targetStates = cfg.config.targetStates;
-+        final float discardChanceOnAirExposure = cfg.config.discardChanceOnAirExposure;
-+        final BlockState[] replStates = cfg.replStates;
-+        final MatchCache cache = cfg.currentMatchCache();
-+        final int[] matches = cache != null ? cache.entries : null;
-+        final boolean skipAirSections = cache != null && cache.skipAirSections;
-+        final short[] replSids = cfg.getOrInitReplPlainSids();
-+        final BlockState[] byId = FlatBlockStateIndex.byIdTable();
-+        final boolean[] solid = FlatBlockStateIndex.plainSolidTable();
-+        final int minBuildY = level.getMinY();
-+        final int maxBuildY = level.getMaxY();
-+        final boolean noYBounds = cfg.yBoundCount == 0;
-+
 +        // PillowMC: when writing through exact WorldGenRegion (non-upgrading), hoist exact writable XZ bounds
 +        // once instead of calling level.ensureCanWrite(pos) on every single block inside every sphere.
 +        final boolean hasRegionBounds;
@@ -717,8 +727,7 @@ index f0e14c4..7dd7d17 100644
 +        }
 +        return checkAirExposureFast(sectionAccess, section, lx, ly, lz, random, discardChanceOnAirExposure, orePos, neighborScratch);
 +    }
- 
--        return j1 > 0;
++
 +    private static boolean checkAirExposureFast(BulkSectionAccess sectionAccess, LevelChunkSection section,
 +            int lx, int ly, int lz, RandomSource random, float discardChanceOnAirExposure,
 +            BlockPos.MutableBlockPos orePos, BlockPos.MutableBlockPos neighborScratch) {
@@ -784,7 +793,8 @@ index f0e14c4..7dd7d17 100644
 +        if (lx == 15 && sectionAccess.getBlockState(neighborScratch.set(ox + 1, oy, oz)).isAir()) return false;
 +        return true;
 +    }
-+
+ 
+-        return j1 > 0;
 +    private static short @org.jspecify.annotations.Nullable [] placeOreFallback(LevelChunkSection section, int lx, int ly, int lz, BlockState state) {
 +        section.setBlockState(lx, ly, lz, state, false);
 +        return section.getFlatIdsOrNull();

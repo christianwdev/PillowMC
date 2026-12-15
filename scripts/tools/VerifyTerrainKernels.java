@@ -300,7 +300,7 @@ public final class VerifyTerrainKernels {
                     new double[overShift], new double[overShift], new float[overShift], overShift,
                     1.0, 1.0F, 0.0, 0.0, 0.5F, new int[257], new int[257], new float[2048]), "critical", "shifted > MAX_CRITICAL_SHIFTED");
 
-            // 4. Wave 10: PillowNativeSimd.ActiveMask safety (dimension checks, thread-confinement, bit-exact parity)
+            // 4. Wave 10: PillowNativeSimd.ActiveMask safety (dimension checks, failed repop, accessor confinement, both layouts, bounds, bit-exact parity)
             var activeMask = new net.minecraft.util.PillowNativeSimd.ActiveMask();
             expectIae(() -> activeMask.populate(new float[7], 2, 2, 2, 0.0F), "short ActiveMask input");
             float[] maskVals = new float[256];
@@ -323,7 +323,7 @@ public final class VerifyTerrainKernels {
             if (populated != expectedActive || activeMask.totalActive() != expectedActive) {
                 throw new AssertionError("ActiveMask totalActive mismatch: " + populated + " vs " + expectedActive);
             }
-            // Verify ActiveMask smearedMasked matches raw-array smearedMasked bit-for-bit
+            // Verify ActiveMask smearedMasked matches raw-array smearedMasked bit-for-bit on BOTH layouts (xOuter=false & xOuter=true)
             int[] perm512 = new int[512];
             float[] pgx = new float[512];
             float[] pgy = new float[512];
@@ -343,31 +343,72 @@ public final class VerifyTerrainKernels {
             for (int i = 0; i < 16; ++i) {
                 yf[i] = i; yfu[i] = 0.05F * i; ys2[i] = yfu[i];
             }
-            float[] outMask = new float[256];
-            float[] outRaw = new float[256];
-            net.minecraft.util.PillowNativeSimd.smearedMasked(
-                    outMask, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
-                    activeMask, 4, 16, 4, 0.75F, false);
-            net.minecraft.util.PillowNativeSimd.smearedMasked(
-                    outRaw, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
-                    refCounts, refActiveY, 4, 16, 4, 0.75F, false);
-            for (int i = 0; i < 256; ++i) {
-                if (Float.floatToRawIntBits(outMask[i]) != Float.floatToRawIntBits(outRaw[i])) {
-                    throw new AssertionError("ActiveMask smearedMasked mismatch at " + i + ": " + outMask[i] + " vs " + outRaw[i]);
+            for (boolean xOuter : new boolean[]{false, true}) {
+                float[] outMask = new float[256];
+                float[] outRaw = new float[256];
+                net.minecraft.util.PillowNativeSimd.smearedMasked(
+                        outMask, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
+                        activeMask, 4, 16, 4, 0.75F, xOuter);
+                net.minecraft.util.PillowNativeSimd.smearedMasked(
+                        outRaw, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
+                        refCounts, refActiveY, 4, 16, 4, 0.75F, xOuter);
+                for (int i = 0; i < 256; ++i) {
+                    if (Float.floatToRawIntBits(outMask[i]) != Float.floatToRawIntBits(outRaw[i])) {
+                        throw new AssertionError("ActiveMask smearedMasked(xOuter=" + xOuter + ") mismatch at " + i + ": " + outMask[i] + " vs " + outRaw[i]);
+                    }
                 }
             }
             // Dimension mismatch must throw IllegalArgumentException
+            float[] outProbe = new float[256];
             expectIae(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
-                    outMask, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
+                    outProbe, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
                     activeMask, 4, 8, 4, 0.75F, false), "ActiveMask dimension mismatch");
-            // Cross-thread access must throw IllegalStateException
-            final Throwable[] crossErr = new Throwable[1];
+            // Growth & reuse across larger dimensions (> initial 64 cols / 2048 total)
+            int gx = 10, gy = 32, gz = 10; // 100 cols, 3200 total
+            float[] bigMask = new float[gx * gy * gz];
+            for (int i = 0; i < bigMask.length; i += 3) bigMask[i] = 1.0F;
+            int bigPop = activeMask.populate(bigMask, gx, gy, gz, 0.0F);
+            if (bigPop != (bigMask.length + 2) / 3 || activeMask.activeCount(0) <= 0 || activeMask.activeY(0) != 0) {
+                throw new AssertionError("ActiveMask growth/reuse failed: " + bigPop);
+            }
+            // Failed repopulation must invalidate previous dimensions (fail-closed)
+            expectIae(() -> activeMask.populate(new float[10], 4, 16, 4, 0.0F), "failed ActiveMask repopulation");
+            if (activeMask.totalActive() != 0) {
+                throw new AssertionError("Failed repopulation must reset totalActive to 0");
+            }
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
+                    outProbe, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
+                    activeMask, 4, 16, 4, 0.75F, false), "invalidated ActiveMask after failed repop");
+            // ActiveMask arithmetic overflow and MAX_CRITICAL_VOLUME + 1 boundary
+            boolean maskOverflow = false;
+            try {
+                activeMask.populate(new float[1], 10000, 10000, 10000, 0.0F);
+            } catch (ArithmeticException expected) {
+                maskOverflow = true;
+            }
+            if (!maskOverflow) {
+                throw new AssertionError("Expected ArithmeticException for overflowing ActiveMask dimensions");
+            }
+            float[] overMaskVals = new float[overVol];
+            overMaskVals[0] = 1.0F;
+            activeMask.populate(overMaskVals, 1, 1, overVol, 0.0F);
+            expectIaeContaining(() -> net.minecraft.util.PillowNativeSimd.smearedMasked(
+                    new float[overVol], p512, g512, g512, g512, ok1, ok1, okf1, okf1,
+                    new int[overVol], new float[overVol], new float[overVol], ok1, okf1, okf1,
+                    activeMask, 1, 1, overVol, 1.0F, false), "critical", "ActiveMask volume > MAX_CRITICAL_VOLUME");
+            // Repopulate valid 4x16x4 and verify cross-thread rejection across populate, all read accessors, AND smearedMasked downcall
+            activeMask.populate(maskVals, 4, 16, 4, 0.0F);
+            final Throwable[] crossErrs = new Throwable[5];
             Thread other = new Thread(() -> {
+                try { activeMask.populate(maskVals, 4, 16, 4, 0.0F); } catch (Throwable t) { crossErrs[0] = t; }
+                try { activeMask.activeCount(0); } catch (Throwable t) { crossErrs[1] = t; }
+                try { activeMask.activeY(0); } catch (Throwable t) { crossErrs[2] = t; }
+                try { activeMask.totalActive(); } catch (Throwable t) { crossErrs[3] = t; }
                 try {
-                    activeMask.populate(maskVals, 4, 16, 4, 0.0F);
-                } catch (Throwable t) {
-                    crossErr[0] = t;
-                }
+                    net.minecraft.util.PillowNativeSimd.smearedMasked(
+                            outProbe, perm512, pgx, pgy, pgz, xp0, xp1, xf, xs2, zf, zfr, zs2, yf, yfu, ys2,
+                            activeMask, 4, 16, 4, 0.75F, false);
+                } catch (Throwable t) { crossErrs[4] = t; }
             });
             other.start();
             try {
@@ -375,8 +416,11 @@ public final class VerifyTerrainKernels {
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
-            if (!(crossErr[0] instanceof IllegalStateException)) {
-                throw new AssertionError("Expected IllegalStateException on cross-thread ActiveMask.populate, got: " + crossErr[0]);
+            String[] opNames = {"populate", "activeCount", "activeY", "totalActive", "smearedMasked"};
+            for (int i = 0; i < crossErrs.length; ++i) {
+                if (!(crossErrs[i] instanceof IllegalStateException)) {
+                    throw new AssertionError("Expected IllegalStateException on cross-thread ActiveMask." + opNames[i] + ", got: " + crossErrs[i]);
+                }
             }
         }
     }

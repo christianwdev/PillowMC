@@ -338,14 +338,23 @@ public final class PillowNativeSimd {
         }
 
         public int activeCount(int col) {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
             return this.counts[col];
         }
 
         public int activeY(int index) {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
             return this.activeY[index];
         }
 
         public int totalActive() {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
             return this.totalActive;
         }
     }
