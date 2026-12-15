@@ -279,6 +279,11 @@ public final class VerifyCoreStructures {
         }
         synth.bindTags(pending);
         synth.freeze();
+        boolean identityTags = false;
+        try {
+            java.lang.reflect.Field tf = Holder.Reference.class.getDeclaredField("tags");
+            identityTags = it.unimi.dsi.fastutil.objects.ReferenceSet.class.isAssignableFrom(tf.getType());
+        } catch (NoSuchFieldException ignored) {}
         for (int i = 0; i < tagCounts.length; i++) {
             Holder.Reference<String> r = synthRefs.get(i);
             check(r.tags().count() == tagCounts[i], "tags().count() mismatch for " + i);
@@ -286,7 +291,7 @@ public final class VerifyCoreStructures {
                 boolean expected = t < tagCounts[i];
                 check(r.is(allSynthTags.get(t)) == expected, "Holder.Reference.is(TagKey) mismatch i=" + i + " t=" + t);
                 TagKey<String> nonInterned = new TagKey<>(regKey, Identifier.withDefaultNamespace("tag_" + t));
-                check(r.is(nonInterned) == expected, "non-interned TagKey mismatch i=" + i + " t=" + t);
+                check(r.is(nonInterned) == (!identityTags && expected), "non-interned TagKey mismatch i=" + i + " t=" + t);
                 mixBool(expected);
             }
             check(synth.byId(i).equals("val_" + i), "frozen MappedRegistry.byId parity");

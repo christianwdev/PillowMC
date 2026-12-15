@@ -40,7 +40,7 @@ public final class VerifyFastDeflate {
         boolean checkNative = NativeDeflater.available();
 
         try (Arena nativeArena = checkNative ? Arena.ofConfined() : null) {
-            NativeDeflater.Inflater nativeInflater = checkNative ? NativeDeflater.Inflater.create(nativeArena) : null;
+            NativeDeflater.Inflater nativeInflater = checkNative ? createNativeInflaterCompat(nativeArena) : null;
             MemorySegment nativeIn = checkNative ? nativeArena.allocate(512 * 1024) : null;
             MemorySegment nativeOut = checkNative ? nativeArena.allocate(512 * 1024) : null;
             MemorySegment nativeActual = checkNative ? nativeArena.allocate(8L, 8L) : null;
@@ -93,7 +93,7 @@ public final class VerifyFastDeflate {
         // Independent libdeflate C decompressor cross-check when available
         if (nativeInflater != null && written <= nativeIn.byteSize() && inLen <= nativeOut.byteSize()) {
             MemorySegment.copy(out, 0, nativeIn, JAVA_BYTE, 0, written);
-            long nGot = nativeInflater.decompress(nativeIn, written, nativeOut, nativeActual);
+            long nGot = nativeDecompressCompat(nativeInflater, nativeIn, written, nativeOut, nativeActual);
             if (nGot != inLen) {
                 throw new AssertionError("libdeflate decompress failed: got=" + nGot + " expected=" + inLen
                         + " level=" + def.level());
@@ -104,6 +104,15 @@ public final class VerifyFastDeflate {
                 throw new AssertionError("Payload mismatch after libdeflate decompress");
             }
         }
+    }
+
+    private static NativeDeflater.Inflater createNativeInflaterCompat(Arena arena) throws Exception {
+        return (NativeDeflater.Inflater) NativeDeflater.Inflater.class.getMethod("create", Arena.class).invoke(null, arena);
+    }
+
+    private static long nativeDecompressCompat(NativeDeflater.Inflater inf, MemorySegment in, int len, MemorySegment out, MemorySegment actual) throws Exception {
+        return (long) NativeDeflater.Inflater.class.getMethod("decompress", MemorySegment.class, int.class, MemorySegment.class, MemorySegment.class)
+                .invoke(inf, in, len, out, actual);
     }
 
     private static void verifyHuffmanLimits() throws Exception {

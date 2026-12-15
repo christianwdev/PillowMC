@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { connectClient, loopbackPort, decode, varint } from './client.mjs';
+import { connectClient, loopbackPort, decode, varint, playPackets } from './client.mjs';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { requireLine, server } from './harness.mjs';
+import { protocol, regionDir, requireLine, server } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
 import { verify } from './unit.mjs';
 
@@ -50,6 +50,7 @@ export function flightClock() {
 }
 
 export async function flight(cwd, radius, speed, quota, multiplier = 20, threshold = -1, flags = []) {
+  const pkt = playPackets(protocol);
   await installPlugin(cwd, 'ChunkSender');
   const port = await loopbackPort();
   const seen = new Set();
@@ -64,7 +65,7 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
     // Collapse catch-up ticks. Never queue seconds of movement in a stalled server tick.
     if (!canMove) return;
     canMove = false;
-    send(13); // CLIENT_TICK_END
+    send(pkt.sbTickEnd); // CLIENT_TICK_END
     tick++;
     if (phase === 'spawn') {
       phase = 'teleport';
@@ -77,7 +78,7 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
       pos.writeDoubleBE(x);
       pos.writeDoubleBE(y, 8);
       pos.writeDoubleBE(z, 16);
-      send(30, pos);
+      send(pkt.sbMovePos, pos);
       moved++;
       if (moved === 96) phase = 'back';
       if (moved === 192) phase = 'settle';
@@ -108,8 +109,8 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
   }
 
   function packet(id, p, compressed) {
-    if (compressed && id === 46) compressedChunks++;
-    if (id === 73) {
+    if (compressed && id === pkt.cbChunk) compressedChunks++;
+    if (id === pkt.cbPlayerPos) {
       const [tp, i] = decode(p);
       x = p.readDoubleBE(i);
       y = p.readDoubleBE(i + 8);
@@ -120,27 +121,27 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
         assert.deepEqual([x,y,z], [-0.5,180,-0.5]);
       }
       clock.position(() => {
-        send(0, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+        send(pkt.sbAcceptTp, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
         if (!timer) {
-          send(44);
+          send(pkt.sbPlayerLoaded);
           timer = setInterval(() => { try { move(); } catch (e) { fail(e); } }, 50);
         } else {
           home = '-1,-1';
           phase = 'out';
         }
       });
-    } else if (id === 105 && clock.pulse(p)) {
+    } else if (id === pkt.cbSetXp && clock.pulse(p)) {
       canMove = true;
-    } else if (id === 96) {
+    } else if (id === pkt.cbChunkCenter) {
       const [a,i] = decode(p);
       cx = a;
       cz = decode(p,i)[0];
       if (cx <= -Math.floor(90 * speed / 16) && cz > 0) turn = true;
       if (turn && key(cx,cz) === home) returned = true;
-    } else if (id === 12) {
+    } else if (id === pkt.cbBatchStart) {
       assert.equal(batch, null, 'Nested chunk batch');
       batch = 0;
-    } else if (id === 46) {
+    } else if (id === pkt.cbChunk) {
       const px = p.readInt32BE(0), pz = p.readInt32BE(4);
       const pos = key(px, pz);
       assert.ok(inView(px - cx, pz - cz, radius), 'Stale delivery ' + pos + ' at tick ' + tick);
@@ -149,23 +150,23 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
       seen.add(pos);
       received++;
       batch++;
-    } else if (id === 38) {
+    } else if (id === pkt.cbForgetChunk) {
       // Forget packets encode a packed long, reversing the x/z wire order.
       const px = p.readInt32BE(4), pz = p.readInt32BE(0);
       const pos = key(px, pz);
       assert.ok(!inView(px - cx, pz - cz, radius), 'In-view unload ' + pos + ' at tick ' + tick);
       assert.ok(seen.delete(pos), 'Unload before delivery ' + pos + ' at tick ' + tick);
       forgotten++;
-    } else if (id === 11) {
+    } else if (id === pkt.cbBatchDone) {
       assert.equal(decode(p)[0], batch, 'Incorrect batch size');
       assert.ok(batch > 0 && batch <= (batches ? quota : 9), 'Batch exceeds client quota ' + batch);
       batches++;
       batch = null;
       const ack = Buffer.alloc(4);
       ack.writeFloatBE(quota);
-      send(11,ack);
-    } else if (id === 45) send(28,p);
-    else if (id === 32) throw new Error('Disconnected ' + p.toString().slice(0,150));
+      send(pkt.sbBatchAck,ack);
+    } else if (id === pkt.cbKeepAlive) send(pkt.sbKeepAlive,p);
+    else if (id === pkt.cbDisconnect) throw new Error('Disconnected ' + p.toString().slice(0,150));
   }
 
   const output = await server(cwd, {
@@ -176,7 +177,7 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
       if (text.includes('Done (') && !socket) {
         fail = reject;
         command = sendCommand;
-        ({socket, send} = connectClient({port, name:'FlyProbe', index:0, radius, threshold, fail,
+        ({socket, send} = connectClient({port, name:'FlyProbe', index:0, radius, threshold, protocol, fail,
           done:() => phase === 'done', play:packet}));
       }
     },
@@ -190,5 +191,5 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
   const positions = join(cwd, 'view.txt');
   writeFileSync(positions, [...seen].join('\n') + '\n');
   await verify(cwd, 'Pregen', new RegExp('Verified ' + seen.size + ' FULL chunks after flight'),
-    [join(cwd, 'world/dimensions/minecraft/overworld/region'), '--view', positions]);
+    [regionDir(cwd), '--view', positions]);
 }

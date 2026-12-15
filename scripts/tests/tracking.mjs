@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { connectClient, loopbackPort, decode, varint } from './client.mjs';
-import { server, requireLine } from './harness.mjs';
+import { connectClient, loopbackPort, decode, varint, playPackets } from './client.mjs';
+import { protocol, server, requireLine } from './harness.mjs';
 import { installPlugin } from './integration.mjs';
 
 export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joinIntervalMs = 0, probe) {
+  const pkt = playPackets(protocol);
   await installPlugin(cwd, 'Tracking');
   const port = await loopbackPort();
   const clients = [];
@@ -14,21 +15,21 @@ export async function tracking(cwd, jar, count = 2, stands = 32, flags = [], joi
     function record(id, event) {
       events.set(id, (events.get(id) || '') + event);
     }
-    const {socket, send} = connectClient({port, name:'View' + index, index, radius:6, fail, done:() => done,
+    const {socket, send} = connectClient({port, name:'View' + index, index, radius:6, protocol, fail, done:() => done,
       play(id, p) {
-        if (id === 73) {
+        if (id === pkt.cbPlayerPos) {
           const [tp, i] = decode(p);
-          send(0, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
-          if (!ready) send(44);
+          send(pkt.sbAcceptTp, varint(tp), p.subarray(i, i + 24), Buffer.alloc(8));
+          if (!ready) send(pkt.sbPlayerLoaded);
           ready = true;
-        } else if (id === 11) {
+        } else if (id === pkt.cbBatchDone) {
           const quota = Buffer.alloc(4);
           quota.writeFloatBE(24);
-          send(11, quota);
-        } else if (id === 45) send(28, p);
-        else if (id === 32) throw new Error('Disconnected ' + p.toString().slice(0,150));
-        else if (id === 1) record(decode(p)[0], '+');
-        else if (id === 78) {
+          send(pkt.sbBatchAck, quota);
+        } else if (id === pkt.cbKeepAlive) send(pkt.sbKeepAlive, p);
+        else if (id === pkt.cbDisconnect) throw new Error('Disconnected ' + p.toString().slice(0,150));
+        else if (id === pkt.cbAddEntity) record(decode(p)[0], '+');
+        else if (id === pkt.cbRemoveEntities) {
           let [remaining, offset] = decode(p);
           while (remaining-- > 0) {
             const [entity, next] = decode(p, offset);

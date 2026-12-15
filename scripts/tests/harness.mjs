@@ -14,7 +14,12 @@ export const dir = path => { mkdirSync(path, { recursive: true }); return path; 
 export const files = path => readdirSync(path, {recursive: true}).map(f => join(path, f));
 const windows = process.platform === 'win32';
 const cliVersionArg = process.argv.find(a => a.startsWith('--version='));
-const activeVersion = getVersionConfig(cliVersionArg ? cliVersionArg.slice('--version='.length) : null);
+export const activeVersion = getVersionConfig(cliVersionArg ? cliVersionArg.slice('--version='.length) : null);
+export const protocol = activeVersion.descriptor.protocolVersion || 777;
+export const regionDir = cwd => {
+  const modern = join(cwd, 'world/dimensions/minecraft/overworld/region');
+  return existsSync(modern) ? modern : join(cwd, 'world/region');
+};
 const local = at('.tools/jdk' + activeVersion.descriptor.java);
 const local25 = at('.tools/jdk25');
 const jdk = process.env.PILLOW_TEST_JDK || (existsSync(local) && filesIn(local)[0]) || (existsSync(local25) && filesIn(local25)[0]) || process.env.JAVA_HOME;
@@ -24,6 +29,8 @@ function filesIn(path) {
 export const bin = tool => jdk ? join(jdk, 'bin', tool + (windows ? '.exe' : '')) : tool;
 export const candidate = resolve(process.env.PILLOW_JAR || at('buildtools/Spigot/Spigot-Server/target', activeVersion.descriptor.bootstrapJar));
 export const stock = resolve(process.env.SPIGOT_JAR || at('buildtools', activeVersion.descriptor.stockJar));
+export const candidateUnit = process.env.PILLOW_UNIT_JAR ? resolve(process.env.PILLOW_UNIT_JAR) : null;
+export const stockUnit = process.env.SPIGOT_UNIT_JAR ? resolve(process.env.SPIGOT_UNIT_JAR) : null;
 export let scratch, classes, testPath;
 export function setup() {
   scratch = mkdtempSync(join(dir(at('.tools/tests')), 'run-'));
@@ -51,7 +58,13 @@ export function prune(cwd, extraDirectories = []) {
   }
   if (existsSync(cwd)) visit(cwd);
 }
-export const classpath = name => ['versions', 'libraries'].map(d => join(scratch, name, 'META-INF', d, '*')).join(delimiter);
+export const classpath = name => {
+  const unitJar = name === 'pillow' ? candidateUnit : name === 'stock' ? stockUnit : null;
+  if (unitJar) {
+    return [unitJar, join(scratch, name, 'META-INF', 'libraries', '*')].join(delimiter);
+  }
+  return ['versions', 'libraries'].map(d => join(scratch, name, 'META-INF', d, '*')).join(delimiter);
+};
 export const vector = '--add-modules=jdk.incubator.vector';
 export const native = process.env.PILLOW_LIBDEFLATE && resolve(process.env.PILLOW_LIBDEFLATE);
 export const nativeArgs = native ? ['--enable-native-access=ALL-UNNAMED', '-Dpillowmc.libdeflate=' + native] : [];

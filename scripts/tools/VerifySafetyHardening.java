@@ -1622,15 +1622,15 @@ public final class VerifySafetyHardening {
         };
         for (ChunkPos cp : edgeCoords) {
             sender.markChunkPendingToSend(cp);
-            expected.add(cp.pack());
+            expected.add(packChunkPos(cp));
             // Duplicate add must be a no-op
             sender.markChunkPendingToSend(cp);
             for (ChunkPos probe : edgeCoords) {
-                check(sender.isPending(probe.pack()) == expected.contains(probe.pack()),
+                check(sender.isPending(packChunkPos(probe)) == expected.contains(packChunkPos(probe)),
                         "PlayerChunkSender mismatch after add " + cp + " probing " + probe);
             }
-            check(!sender.isPending(ChunkPos.pack(999999, 999999)), "far out-of-bounds chunk must not be pending");
-            check(!sender.isPending(ChunkPos.pack(-999999, -999999)), "far negative out-of-bounds chunk must not be pending");
+            check(!sender.isPending(packChunkPos(999999, 999999)), "far out-of-bounds chunk must not be pending");
+            check(!sender.isPending(packChunkPos(-999999, -999999)), "far negative out-of-bounds chunk must not be pending");
         }
         // Grow past 768 to exercise > PENDING_BLOOM_MAX path, then shrink back through 768 -> 5 -> 4 -> 1 -> 0
         Random rng = new Random(0xC0FFEE55L);
@@ -1638,16 +1638,16 @@ public final class VerifySafetyHardening {
         for (int i = 0; i < 820; i++) {
             ChunkPos cp = new ChunkPos(rng.nextInt(400) - 200, rng.nextInt(400) - 200);
             sender.markChunkPendingToSend(cp);
-            if (expected.add(cp.pack())) {
+            if (expected.add(packChunkPos(cp))) {
                 added.add(cp);
             }
         }
         check(expected.size() > 768, "expected > 768 pending chunks for overflow test");
         for (ChunkPos cp : added) {
-            check(sender.isPending(cp.pack()), "missing pending chunk in >768 mode: " + cp);
+            check(sender.isPending(packChunkPos(cp)), "missing pending chunk in >768 mode: " + cp);
         }
         for (int i = 0; i < 200; i++) {
-            long p = ChunkPos.pack(rng.nextInt(500) - 250, rng.nextInt(500) - 250);
+            long p = packChunkPos(rng.nextInt(500) - 250, rng.nextInt(500) - 250);
             check(sender.isPending(p) == expected.contains(p), "mismatch in >768 mode for " + p);
         }
         // Shrink down step-by-step past 768, 5, 4, 1, 0
@@ -1655,15 +1655,15 @@ public final class VerifySafetyHardening {
         for (int target : checkpoints) {
             while (expected.size() > target) {
                 ChunkPos cp = added.remove(added.size() - 1);
-                rawPending.remove(cp.pack());
-                expected.remove(cp.pack());
+                rawPending.remove(packChunkPos(cp));
+                expected.remove(packChunkPos(cp));
             }
             rebuildM.invoke(sender);
             for (ChunkPos cp : added) {
-                check(sender.isPending(cp.pack()), "missing pending chunk at size=" + target + ": " + cp);
+                check(sender.isPending(packChunkPos(cp)), "missing pending chunk at size=" + target + ": " + cp);
             }
             for (int i = 0; i < 100; i++) {
-                long p = ChunkPos.pack(rng.nextInt(500) - 250, rng.nextInt(500) - 250);
+                long p = packChunkPos(rng.nextInt(500) - 250, rng.nextInt(500) - 250);
                 check(sender.isPending(p) == expected.contains(p), "mismatch at size=" + target);
             }
             check(sender.hasNoPendingChunks() == (target == 0), "hasNoPendingChunks mismatch at size=" + target);
@@ -1808,7 +1808,7 @@ public final class VerifySafetyHardening {
         net.minecraft.server.level.GeneratingChunkMap fakeMap = new net.minecraft.server.level.GeneratingChunkMap() {
             @Override
             public net.minecraft.server.level.GenerationChunkHolder acquireGeneration(long chunkNode) {
-                net.minecraft.server.level.GenerationChunkHolder h = new net.minecraft.server.level.GenerationChunkHolder(ChunkPos.unpack(chunkNode)) {
+                net.minecraft.server.level.GenerationChunkHolder h = new net.minecraft.server.level.GenerationChunkHolder(new ChunkPos(ChunkPos.getX(chunkNode), ChunkPos.getZ(chunkNode))) {
                     @Override protected void addSaveDependency(CompletableFuture<?> sync) {}
                     @Override public int getTicketLevel() { return 35; }
                     @Override public int getQueueLevel() { return 35; }
@@ -2251,7 +2251,7 @@ public final class VerifySafetyHardening {
         Field keyF = teCls.getDeclaredField("indexedChunkKey");
         keyF.setAccessible(true);
 
-        long ck23 = ChunkPos.pack(2, 3);
+        long ck23 = packChunkPos(2, 3);
         indexNowM.invoke(fakeCm, t0, ck23, false);
         indexNowM.invoke(fakeCm, t1, ck23, false);
         indexNowM.invoke(fakeCm, t2, ck23, false);
@@ -2266,11 +2266,11 @@ public final class VerifySafetyHardening {
         Field teEntF = teCls.getDeclaredField("entity");
         teEntF.setAccessible(true);
         chunkPosF.set(teEntF.get(t1), new ChunkPos(4, 5));
-        reindexM.invoke(fakeCm, t1, ChunkPos.pack(4, 5), false);
+        reindexM.invoke(fakeCm, t1, packChunkPos(4, 5), false);
         check(keyF.getLong(t1) == ck23, "reindexTrackedEntity must defer mutation while spatialScanDepth > 0");
         setField(fakeCm, net.minecraft.server.level.ChunkMap.class, "spatialScanDepth", 0);
         flushDefM.invoke(fakeCm);
-        check(keyF.getLong(t1) == ChunkPos.pack(4, 5) && slotF.getInt(t1) == 0 && buckets.size() == 2,
+        check(keyF.getLong(t1) == packChunkPos(4, 5) && slotF.getInt(t1) == 0 && buckets.size() == 2,
                 "flushDeferredSpatialOps must apply deferred reindex and keep slots consistent");
         // Vertical-only movement in ChunkMap.tick() (oldSx==newSx && oldSz==newSz && oldSy!=newSy):
         // must skip reindexTrackedEntity (leaving trackedEntitiesByChunk untouched) while still updating lastSectionPos!
@@ -2296,7 +2296,7 @@ public final class VerifySafetyHardening {
         setField(t1, teCls, "lastSx", 4);
         setField(t1, teCls, "lastSy", 1);
         setField(t1, teCls, "lastSz", 5);
-        setField(t1, teCls, "lastChunkKey", ChunkPos.pack(4, 5));
+        setField(t1, teCls, "lastChunkKey", packChunkPos(4, 5));
         setField(t1, teCls, "seenBy", new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>());
         net.minecraft.server.level.ServerEntity dummySe =
                 (net.minecraft.server.level.ServerEntity) UNSAFE.allocateInstance(net.minecraft.server.level.ServerEntity.class);
@@ -2909,8 +2909,21 @@ public final class VerifySafetyHardening {
     private static net.minecraft.world.level.block.state.BlockState makeSyntheticBlockState(net.minecraft.world.level.block.Block blk) throws Exception {
         setField(blk, net.minecraft.world.level.block.Block.class, "builtInRegistryHolder",
                 net.minecraft.world.level.block.Blocks.STONE.builtInRegistryHolder());
-        net.minecraft.world.level.block.state.BlockState bs = new net.minecraft.world.level.block.state.BlockState(
-                blk, new net.minecraft.world.level.block.state.properties.Property<?>[0], new Comparable<?>[0]);
+        net.minecraft.world.level.block.state.BlockState bs;
+        try {
+            var ctor = net.minecraft.world.level.block.state.BlockState.class.getConstructor(
+                    net.minecraft.world.level.block.Block.class,
+                    net.minecraft.world.level.block.state.properties.Property[].class,
+                    Comparable[].class);
+            bs = ctor.newInstance(blk, new net.minecraft.world.level.block.state.properties.Property<?>[0], new Comparable<?>[0]);
+        } catch (NoSuchMethodException e) {
+            var ctor = net.minecraft.world.level.block.state.BlockState.class.getConstructor(
+                    net.minecraft.world.level.block.Block.class,
+                    it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap.class,
+                    com.mojang.serialization.MapCodec.class);
+            bs = ctor.newInstance(blk, new it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap<>(),
+                    com.mojang.serialization.MapCodec.unit(null));
+        }
         bs.initCache();
         return bs;
     }
@@ -3048,6 +3061,22 @@ public final class VerifySafetyHardening {
         return cls;
     }
 
+    private static long packChunkPos(int x, int z) {
+        return ((long) x & 4294967295L) | (((long) z & 4294967295L) << 32);
+    }
+
+    private static long packChunkPos(ChunkPos cp) {
+        try {
+            try {
+                return (long) ChunkPos.class.getMethod("pack").invoke(cp);
+            } catch (NoSuchMethodException e) {
+                return (long) ChunkPos.class.getMethod("toLong").invoke(cp);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     private static RegionFileStorage newRegionFileStorage(RegionStorageInfo info, Path dir, boolean sync) throws Exception {
         Constructor<RegionFileStorage> ctor = RegionFileStorage.class.getDeclaredConstructor(RegionStorageInfo.class, Path.class, boolean.class);
         ctor.setAccessible(true);
@@ -3072,8 +3101,8 @@ public final class VerifySafetyHardening {
                         net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0);
             else if (t == net.minecraft.world.level.dimension.DimensionType.Skybox.class)
                 args[i] = net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD;
-            else if (t == net.minecraft.world.level.CardinalLighting.Type.class)
-                args[i] = net.minecraft.world.level.CardinalLighting.Type.DEFAULT;
+            else if (t.isEnum())
+                args[i] = t.getEnumConstants()[0];
             else if (t == net.minecraft.world.attribute.EnvironmentAttributeMap.class)
                 args[i] = net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY;
             else if (t == java.util.Optional.class) args[i] = java.util.Optional.empty();

@@ -103,4 +103,15 @@ public final class IdleScratch<T> {
             return false;
         });
     }
+
+    /** Immediately detaches all cached scratch buffers (e.g. right after spawn generation). */
+    public static void evictAll() {
+        ++epoch;
+        SLOTS.removeIf(ref -> {
+            Slot<?> slot = ref.get();
+            if (slot == null) return true;
+            if (slot.value != null) slot.evict();
+            return false;
+        });
+    }
 }

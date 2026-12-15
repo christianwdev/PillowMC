@@ -36,8 +36,41 @@ export async function loopbackPort() {
   return port;
 }
 
+export function playPackets(protocol = 777) {
+  if (protocol === 778) {
+    return {
+      sbAcceptTp: 0, sbBatchAck: 11, sbTickEnd: 13, sbKeepAlive: 28, sbMovePos: 30, sbPlayerLoaded: 44,
+      cbAddEntity: 1, cbBatchDone: 12, cbBatchStart: 13, cbDisconnect: 33, cbForgetChunk: 39,
+      cbKeepAlive: 46, cbChunk: 47, cbPlayerPos: 74, cbRemoveEntities: 79, cbChunkCenter: 97, cbSetXp: 106
+    };
+  }
+  if (protocol === 777) {
+    return {
+      sbAcceptTp: 0, sbBatchAck: 11, sbTickEnd: 13, sbKeepAlive: 28, sbMovePos: 30, sbPlayerLoaded: 44,
+      cbAddEntity: 1, cbBatchDone: 11, cbBatchStart: 12, cbDisconnect: 32, cbForgetChunk: 38,
+      cbKeepAlive: 45, cbChunk: 46, cbPlayerPos: 73, cbRemoveEntities: 78, cbChunkCenter: 96, cbSetXp: 105
+    };
+  }
+  if (protocol === 776 || protocol === 775) {
+    return {
+      sbAcceptTp: 0, sbBatchAck: 11, sbTickEnd: 13, sbKeepAlive: 28, sbMovePos: 30, sbPlayerLoaded: 44,
+      cbAddEntity: 1, cbBatchDone: 11, cbBatchStart: 12, cbDisconnect: 32, cbForgetChunk: 37,
+      cbKeepAlive: 44, cbChunk: 45, cbPlayerPos: 72, cbRemoveEntities: 77, cbChunkCenter: 94, cbSetXp: 103
+    };
+  }
+  if (protocol === 774) {
+    return {
+      sbAcceptTp: 0, sbBatchAck: 10, sbTickEnd: 12, sbKeepAlive: 27, sbMovePos: 29, sbPlayerLoaded: 43,
+      cbAddEntity: 1, cbBatchDone: 11, cbBatchStart: 12, cbDisconnect: 32, cbForgetChunk: 37,
+      cbKeepAlive: 43, cbChunk: 44, cbPlayerPos: 70, cbRemoveEntities: 75, cbChunkCenter: 92, cbSetXp: 101
+    };
+  }
+  throw new Error('Unsupported protocol version: ' + protocol);
+}
+
 export function connectClient({port, name, index, radius, threshold = -1, protocol = 777, fail, done, play}) {
-  assert.ok(protocol === 777 || protocol === 778);
+  assert.ok([774, 775, 776, 777, 778].includes(protocol), 'Unsupported protocol ' + protocol);
+  const knownPacksId = protocol >= 777 ? 15 : 14;
   let state = 'login', compression = -1, offered = -1, buffer = Buffer.alloc(0);
   function send(id, ...payload) {
     let body = Buffer.concat([varint(id), ...payload]);
@@ -56,21 +89,21 @@ export function connectClient({port, name, index, radius, threshold = -1, protoc
         assert.ok(value >= 0);
         assert.equal(value, threshold);
         offered = value;
-        if (protocol === 777) compression = value;
+        if (protocol <= 777) compression = value;
         return;
       }
       assert.equal(offered, threshold, 'Missing compression negotiation');
       assert.equal(id, 2, 'Login failed ' + p.toString().slice(0,100));
       send(3);
       // 26.4 applies connection options after the uncompressed login acknowledgement.
-      if (protocol === 778) {
+      if (protocol >= 778) {
         assert.equal(p.at(-1) & 2, threshold < 0 ? 0 : 2, 'Unexpected compression flag');
         compression = offered;
       }
       state = 'config';
       send(0, utf('en_us'), Buffer.from([radius,0,1,127,1,0,1,0]));
     } else if (state === 'config') {
-      if (id === 15) send(7, varint(0)); // request full registry data
+      if (id === knownPacksId) send(7, varint(0)); // request full registry data
       if (id === 4) send(4,p);
       if (id === 3) { send(3); state = 'play'; }
       if (id === 2) throw new Error('Configuration disconnected');

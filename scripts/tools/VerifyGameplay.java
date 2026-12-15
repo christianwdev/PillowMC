@@ -1769,36 +1769,37 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         try {
             Class<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> cls =
                     net.minecraft.world.level.levelgen.structure.Structure.GenerationContext.class;
-            try {
-                java.lang.reflect.Constructor<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> ctor10 =
-                        cls.getConstructor(
-                                net.minecraft.core.RegistryAccess.class,
-                                net.minecraft.world.level.chunk.ChunkGenerator.class,
-                                net.minecraft.world.level.biome.BiomeSource.class,
-                                net.minecraft.world.level.biome.Climate.Sampler.class,
-                                net.minecraft.world.level.levelgen.RandomState.class,
-                                net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class,
-                                long.class,
-                                net.minecraft.world.level.ChunkPos.class,
-                                net.minecraft.world.level.LevelHeightAccessor.class,
-                                java.util.function.Predicate.class);
-                return ctor10.newInstance(regAccess, chunkGen, biomeSource, createClimateSamplerCompat(randomState),
-                        randomState, tplMgr, seed, chunkPos, heightAccessor, validBiome);
-            } catch (NoSuchMethodException ignored) {
-                java.lang.reflect.Constructor<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> ctor9 =
-                        cls.getConstructor(
-                                net.minecraft.core.RegistryAccess.class,
-                                net.minecraft.world.level.chunk.ChunkGenerator.class,
-                                net.minecraft.world.level.biome.BiomeSource.class,
-                                net.minecraft.world.level.levelgen.RandomState.class,
-                                net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class,
-                                long.class,
-                                net.minecraft.world.level.ChunkPos.class,
-                                net.minecraft.world.level.LevelHeightAccessor.class,
-                                java.util.function.Predicate.class);
-                return ctor9.newInstance(regAccess, chunkGen, biomeSource,
-                        randomState, tplMgr, seed, chunkPos, heightAccessor, validBiome);
+            for (Class<?> accessType : new Class<?>[]{net.minecraft.core.HolderGetter.Provider.class, net.minecraft.core.RegistryAccess.class}) {
+                try {
+                    java.lang.reflect.Constructor<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> ctor10 =
+                            cls.getConstructor(
+                                    accessType,
+                                    net.minecraft.world.level.chunk.ChunkGenerator.class,
+                                    net.minecraft.world.level.biome.BiomeSource.class,
+                                    net.minecraft.world.level.biome.Climate.Sampler.class,
+                                    net.minecraft.world.level.levelgen.RandomState.class,
+                                    net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class,
+                                    long.class,
+                                    net.minecraft.world.level.ChunkPos.class,
+                                    net.minecraft.world.level.LevelHeightAccessor.class,
+                                    java.util.function.Predicate.class);
+                    return ctor10.newInstance(regAccess, chunkGen, biomeSource, createClimateSamplerCompat(randomState),
+                            randomState, tplMgr, seed, chunkPos, heightAccessor, validBiome);
+                } catch (NoSuchMethodException ignored) {}
             }
+            java.lang.reflect.Constructor<net.minecraft.world.level.levelgen.structure.Structure.GenerationContext> ctor9 =
+                    cls.getConstructor(
+                            net.minecraft.core.RegistryAccess.class,
+                            net.minecraft.world.level.chunk.ChunkGenerator.class,
+                            net.minecraft.world.level.biome.BiomeSource.class,
+                            net.minecraft.world.level.levelgen.RandomState.class,
+                            net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class,
+                            long.class,
+                            net.minecraft.world.level.ChunkPos.class,
+                            net.minecraft.world.level.LevelHeightAccessor.class,
+                            java.util.function.Predicate.class);
+            return ctor9.newInstance(regAccess, chunkGen, biomeSource,
+                    randomState, tplMgr, seed, chunkPos, heightAccessor, validBiome);
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }

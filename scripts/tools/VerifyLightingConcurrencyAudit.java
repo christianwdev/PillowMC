@@ -579,7 +579,7 @@ public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
         var worker = new ConsecutiveExecutor(work::add, "closing");
         var dispatcher = new ChunkTaskDispatcher(worker, dispatch::add);
         var accepted = worker.<Integer>scheduleWithResult(f -> f.complete(7));
-        dispatcher.submit(calls::incrementAndGet, POS.pack(), () -> 0);
+        dispatcher.submit(calls::incrementAndGet, 0L, () -> 0);
         dispatcher.close();
         while (!dispatch.isEmpty()) dispatch.remove().run();
         while (!work.isEmpty()) work.remove().run();

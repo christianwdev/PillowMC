@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { candidate, compile, dir, hash, native, nativeArgs, parity, prune, scratch, serverProfile, setup, stock } from './tests/harness.mjs';
+import { at, candidate, compile, dir, files, hash, native, nativeArgs, parity, prune, scratch, serverProfile, setup, stock } from './tests/harness.mjs';
 import { audit } from './tests/coverage.mjs';
 import { getVersionConfig } from './versions.mjs';
 import { units } from './tests/unit.mjs';
@@ -28,18 +28,23 @@ for (const suite of ['terrain','lighting','plugins']) add('parity', suite, cwd =
 const rawArgs = process.argv.slice(2);
 let jobs = Number(process.env.PILLOW_TEST_JOBS || 1);
 let targetVersion = process.env.PILLOW_MC_VERSION || null;
+let skipAudit = false;
 const selected = [];
 for (const arg of rawArgs) {
   if (arg.startsWith('--jobs=')) {
     jobs = Number(arg.slice('--jobs='.length));
   } else if (arg.startsWith('--version=')) {
     targetVersion = arg.slice('--version='.length);
+  } else if (arg === '--skip-audit') {
+    skipAudit = true;
   } else {
     selected.push(arg);
   }
 }
 assert.ok(Number.isInteger(jobs) && jobs >= 1, 'Invalid --jobs value: ' + jobs);
-const sources = audit(cases, targetVersion);
+const sources = skipAudit
+  ? files(at('scripts/tools')).filter(f => /^Verify.+\.java$/.test(basename(f)))
+  : audit(cases, targetVersion);
 if (selected.length === 1 && selected[0] === '--audit') process.exit(0);
 const versionCfg = getVersionConfig(targetVersion);
 const skippedVerifiers = new Set(versionCfg.skipVerifiers);

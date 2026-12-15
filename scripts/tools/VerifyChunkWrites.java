@@ -54,32 +54,44 @@ public final class VerifyChunkWrites {
     }
 
     private static void checkNativeBounds() {
-        NativeDeflater compressor;
-        try (var arena = Arena.ofConfined()) {
-            compressor = java.util.Objects.requireNonNull(NativeDeflater.create(arena, 6));
-            var input = arena.allocate(4096);
-            var output = arena.allocate(4096);
-            for (int length : new int[]{-1, 4097}) {
-                try {
-                    compressor.compress(input, length, output);
-                    throw new AssertionError("Unchecked native length");
-                } catch (IndexOutOfBoundsException expected) {}
+        try {
+            var createM = NativeDeflater.class.getMethod("create", Arena.class, int.class);
+            var compressM = NativeDeflater.class.getMethod("compress", MemorySegment.class, int.class, MemorySegment.class);
+            Object compressor;
+            try (var arena = Arena.ofConfined()) {
+                compressor = java.util.Objects.requireNonNull(createM.invoke(null, arena, 6));
+                var input = arena.allocate(4096);
+                var output = arena.allocate(4096);
+                for (int length : new int[]{-1, 4097}) {
+                    try {
+                        compressM.invoke(compressor, input, length, output);
+                        throw new AssertionError("Unchecked native length");
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        if (!(ite.getCause() instanceof IndexOutOfBoundsException)) throw new RuntimeException(ite.getCause());
+                    }
+                }
+                for (var invalid : List.of(input.asSlice(27), output.asReadOnly(), MemorySegment.ofArray(new byte[256]))) {
+                    try {
+                        compressM.invoke(compressor, input, 4096, invalid);
+                        throw new AssertionError("Invalid native output accepted");
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        if (!(ite.getCause() instanceof IllegalArgumentException)) throw new RuntimeException(ite.getCause());
+                    }
+                }
+                if ((int) compressM.invoke(compressor, input, 4096, output.asSlice(0, 1)) != 0
+                        || (int) compressM.invoke(compressor, input.asReadOnly(), 4096, output) <= 0)
+                    throw new AssertionError("Compressor failed to recover from a short buffer");
             }
-            for (var invalid : List.of(input.asSlice(27), output.asReadOnly(), MemorySegment.ofArray(new byte[256]))) {
+            try (var arena = Arena.ofConfined()) {
                 try {
-                    compressor.compress(input, 4096, invalid);
-                    throw new AssertionError("Invalid native output accepted");
-                } catch (IllegalArgumentException expected) {}
+                    compressM.invoke(compressor, arena.allocate(128), 128, arena.allocate(128));
+                    throw new AssertionError("Accepted released compressor");
+                } catch (java.lang.reflect.InvocationTargetException ite) {
+                    if (!(ite.getCause() instanceof IllegalStateException)) throw new RuntimeException(ite.getCause());
+                }
             }
-            if (compressor.compress(input, 4096, output.asSlice(0, 1)) != 0
-                    || compressor.compress(input.asReadOnly(), 4096, output) <= 0)
-                throw new AssertionError("Compressor failed to recover from a short buffer");
-        }
-        try (var arena = Arena.ofConfined()) {
-            try {
-                compressor.compress(arena.allocate(128), 128, arena.allocate(128));
-                throw new AssertionError("Accepted released compressor");
-            } catch (IllegalStateException expected) {}
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
         }
     }
 

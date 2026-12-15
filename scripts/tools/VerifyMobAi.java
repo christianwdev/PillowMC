@@ -15,7 +15,6 @@ import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.ai.goal.Goal.Flag;
 import net.minecraft.world.entity.ai.goal.GoalSelector;
-import net.minecraft.world.entity.ai.memory.MemorySlot;
 
 /** Run unchanged against stock and PillowMC. Exercise mutations between and inside callbacks. */
 public final class VerifyMobAi {
@@ -32,29 +31,14 @@ public final class VerifyMobAi {
         if (!value) throw new AssertionError(reason);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         try {
             for (var flag : Flag.values()) verifyFlag(flag);
             verifyVisibility();
             verifySelectorGrowth();
-            var memory = MemorySlot.<Object>create();
-            var value = new Object();
-            memory.set(value, 1);
-            memory.tick();
-            check(memory.value() == value && memory.hasExpired(), "Expiry boundary");
-            memory.set(value, 2);
-            memory.tick();
-            check(memory.timeToLive() == 1, "Refresh same reference");
-            memory.tick();
-            memory.tick();
-            check(!memory.hasValue() && memory.value() == null, "Expired value retained");
-            memory.set(value);
-            memory.tick();
-            check(!memory.canExpire() && memory.value() == value, "Permanent memory lost");
-            memory.clear();
-            check(memory.value() == null, "Stale memory after clear");
+            verifyMemorySlotCompat();
 
             var key = Attributes.MAX_HEALTH;
             var defaults = AttributeSupplier.builder().add(key, 20).build();
@@ -169,5 +153,38 @@ public final class VerifyMobAi {
         lateFlags.addGoal(2, later);
         lateFlags.tick();
         check(later.starts == 0, "Flag acquired in canUse was not locked");
+    }
+
+    private static void verifyMemorySlotCompat() throws Exception {
+        Class<?> slotCls;
+        try {
+            slotCls = Class.forName("net.minecraft.world.entity.ai.memory.MemorySlot");
+        } catch (ClassNotFoundException e) {
+            return; // MemorySlot introduced in 26.1
+        }
+        Object memory = slotCls.getMethod("create").invoke(null);
+        Object value = new Object();
+        var setTtl = slotCls.getMethod("set", Object.class, long.class);
+        var setPerm = slotCls.getMethod("set", Object.class);
+        var tick = slotCls.getMethod("tick");
+        var getVal = slotCls.getMethod("value");
+        var hasExp = slotCls.getMethod("hasExpired");
+        var ttl = slotCls.getMethod("timeToLive");
+        var hasVal = slotCls.getMethod("hasValue");
+        var canExp = slotCls.getMethod("canExpire");
+        setTtl.invoke(memory, value, 1L);
+        tick.invoke(memory);
+        check(getVal.invoke(memory) == value && (boolean) hasExp.invoke(memory), "Expiry boundary");
+        setTtl.invoke(memory, value, 2L);
+        tick.invoke(memory);
+        check((long) ttl.invoke(memory) == 1L, "Refresh same reference");
+        tick.invoke(memory);
+        tick.invoke(memory);
+        check(!(boolean) hasVal.invoke(memory) && getVal.invoke(memory) == null, "Expired value retained");
+        setPerm.invoke(memory, value);
+        tick.invoke(memory);
+        check(!(boolean) canExp.invoke(memory) && getVal.invoke(memory) == value, "Permanent memory lost");
+        slotCls.getMethod("clear").invoke(memory);
+        check(getVal.invoke(memory) == null, "Stale memory after clear");
     }
 }

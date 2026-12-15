@@ -1,0 +1,272 @@
+package net.minecraft.util;
+
+import com.sun.management.HotSpotDiagnosticMXBean;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.management.ManagementFactory;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Zero-config automatic memory governance for PillowMC.
+ *
+ * <p>Applies safe runtime defaults without requiring operators to pass JVM flags:
+ * <ul>
+ *   <li>Caps Netty pooled allocator arenas and chunk order before Netty initializes.</li>
+ *   <li>Tunes HotSpot manageable G1 heap-free ratios ({@code MinHeapFreeRatio=5},
+ *       {@code MaxHeapFreeRatio=20}) and adaptive {@code G1PeriodicGCInterval} via
+ *       {@link HotSpotDiagnosticMXBean} so committed heap shrinks back to the OS once idle
+ *       while pausing periodic GC automatically under heavy tick load.</li>
+ *   <li>Invokes Linux glibc {@code malloc_trim(0)} off-thread via Java 25 Panama FFM when
+ *       available to reclaim native allocator arenas automatically.</li>
+ * </ul>
+ *
+ * <p>Explicit JVM CLI flags and system properties always take precedence. Set
+ * {@code -Dpillowmc.autoMemory=false} to disable automatic memory governance completely.
+ */
+public final class PillowMemoryGovernor {
+
+    private static final String DISABLE_PROP = "pillowmc.autoMemory";
+    private static final String PERIODIC_MS_ACTIVE = "2000";
+    private static final long NATIVE_TRIM_MIN_INTERVAL_NANOS = 10_000_000_000L; // 10s
+
+    private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
+    private static final AtomicBoolean TRIM_IN_FLIGHT = new AtomicBoolean(false);
+
+    private static volatile boolean enabled;
+    private static volatile boolean gcManaged;
+    private static volatile boolean periodicManaged;
+    private static volatile boolean periodicPaused;
+    private static volatile boolean nettyCapped;
+    private static volatile boolean nativeTrimAvailable;
+    private static volatile @org.jspecify.annotations.Nullable MethodHandle mallocTrimHandle;
+    private static volatile long lastNativeTrimNanos;
+    private static volatile @org.jspecify.annotations.Nullable ExecutorService trimExecutor;
+
+    private PillowMemoryGovernor() {}
+
+    /**
+     * Must be invoked as early as possible (before Netty, Log4j, or Minecraft bootstrap).
+     * Idempotent across bootstrap and main entrypoints.
+     */
+    public static void initEarly() {
+        if (!INITIALIZED.compareAndSet(false, true)) {
+            return;
+        }
+        if ("false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
+            enabled = false;
+            return;
+        }
+        enabled = true;
+        applyNettyAndLoggingCaps();
+        applyHotSpotManageableOptions();
+        initNativeTrimHandle();
+    }
+
+    private static void applyNettyAndLoggingCaps() {
+        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int arenas = Math.max(2, Math.min(4, cpus / 4));
+        boolean changed = false;
+        changed |= setDefaultProp("io.netty.allocator.numDirectArenas", Integer.toString(arenas));
+        changed |= setDefaultProp("io.netty.allocator.numHeapArenas", Integer.toString(arenas));
+        // maxOrder=9 -> 2 MiB pool chunks instead of Netty's 16 MiB default (pageSize=8 KiB << 9)
+        changed |= setDefaultProp("io.netty.allocator.maxOrder", "9");
+        // Avoid pinning per-thread ByteBuf caches on 50+ non-Netty worker threads
+        changed |= setDefaultProp("io.netty.allocator.useCacheForAllThreads", "false");
+        setDefaultProp("log4j2.disable.jmx", "true");
+        nettyCapped = changed;
+    }
+
+    private static boolean setDefaultProp(String key, String value) {
+        if (System.getProperty(key) == null) {
+            System.setProperty(key, value);
+            return true;
+        }
+        return false;
+    }
+
+    private static void applyHotSpotManageableOptions() {
+        try {
+            List<String> vmArgs = ManagementFactory.getRuntimeMXBean().getInputArguments();
+            HotSpotDiagnosticMXBean hs = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+            if (hs == null) {
+                return;
+            }
+            boolean anySet = false;
+            if (!hasVmFlag(vmArgs, "MinHeapFreeRatio")) {
+                hs.setVMOption("MinHeapFreeRatio", "5");
+                anySet = true;
+            }
+            if (!hasVmFlag(vmArgs, "MaxHeapFreeRatio")) {
+                hs.setVMOption("MaxHeapFreeRatio", "20");
+                anySet = true;
+            }
+            if (!hasVmFlag(vmArgs, "G1PeriodicGCInterval")) {
+                hs.setVMOption("G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
+                periodicManaged = true;
+                periodicPaused = false;
+                anySet = true;
+            }
+            gcManaged = anySet;
+        } catch (Throwable ignored) {
+            // Non-HotSpot JVM or restricted management permission; degrade silently.
+        }
+    }
+
+    private static boolean hasVmFlag(List<String> vmArgs, String optionName) {
+        String needle = "-XX:" + optionName + "=";
+        for (String arg : vmArgs) {
+            if (arg.startsWith(needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void initNativeTrimHandle() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("linux")) {
+            return;
+        }
+        try {
+            Linker linker = Linker.nativeLinker();
+            Optional<MemorySegment> sym = linker.defaultLookup().find("malloc_trim");
+            if (sym.isPresent()) {
+                mallocTrimHandle = linker.downcallHandle(
+                        sym.get(),
+                        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+                );
+                nativeTrimAvailable = true;
+            }
+        } catch (Throwable ignored) {
+            // Native access disabled or non-glibc (e.g. musl); stay silent and safe.
+            nativeTrimAvailable = false;
+        }
+    }
+
+    /**
+     * Called once the server finishes spawn preparation and enters its ready state.
+     * Immediately drops spawn-generation scratch buffers before G1 locks in steady-state sizing.
+     */
+    public static void onServerReady() {
+        if (!enabled) {
+            return;
+        }
+        IdleScratch.evictAll();
+        requestNativeTrimAsync();
+    }
+
+    /**
+     * Lightweight per-tick hook. Runs only once every 20 ticks with zero allocations.
+     * Pauses periodic G1 uncommit cycles during heavy tick load and re-enables them once healthy.
+     */
+    public static void onServerTick(float smoothedTickMs, int tickCount) {
+        if (!enabled || (tickCount & 31) != 0) {
+            return;
+        }
+        if (periodicManaged) {
+            if (!periodicPaused && smoothedTickMs >= 30.0F) {
+                setPeriodicGcInterval("0");
+                periodicPaused = true;
+            } else if (periodicPaused && smoothedTickMs <= 20.0F) {
+                setPeriodicGcInterval(PERIODIC_MS_ACTIVE);
+                periodicPaused = false;
+            }
+        }
+        if (nativeTrimAvailable && smoothedTickMs <= 20.0F && (tickCount & 255) == 0) {
+            requestNativeTrimAsync();
+        }
+    }
+
+    private static void setPeriodicGcInterval(String value) {
+        try {
+            HotSpotDiagnosticMXBean hs = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+            if (hs != null) {
+                hs.setVMOption("G1PeriodicGCInterval", value);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void requestNativeTrimAsync() {
+        MethodHandle mh = mallocTrimHandle;
+        if (!nativeTrimAvailable || mh == null) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - lastNativeTrimNanos < NATIVE_TRIM_MIN_INTERVAL_NANOS) {
+            return;
+        }
+        if (!TRIM_IN_FLIGHT.compareAndSet(false, true)) {
+            return;
+        }
+        lastNativeTrimNanos = now;
+        ExecutorService exec = getTrimExecutor();
+        exec.execute(() -> {
+            try {
+                int ignored = (int) mh.invokeExact(0L);
+            } catch (Throwable t) {
+                nativeTrimAvailable = false;
+                mallocTrimHandle = null;
+            } finally {
+                TRIM_IN_FLIGHT.set(false);
+            }
+        });
+    }
+
+    private static ExecutorService getTrimExecutor() {
+        ExecutorService exec = trimExecutor;
+        if (exec != null) {
+            return exec;
+        }
+        synchronized (PillowMemoryGovernor.class) {
+            if (trimExecutor == null) {
+                trimExecutor = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "PillowMC-MemTrim");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            return trimExecutor;
+        }
+    }
+
+    public static boolean isEnabled() {
+        return enabled;
+    }
+
+    public static boolean isGcManaged() {
+        return gcManaged;
+    }
+
+    public static boolean isNettyCapped() {
+        return nettyCapped;
+    }
+
+    public static boolean isNativeTrimAvailable() {
+        return nativeTrimAvailable;
+    }
+
+    public static String statusSummary() {
+        if (!enabled) {
+            return "off";
+        }
+        StringBuilder sb = new StringBuilder("on(");
+        sb.append(gcManaged ? (periodicPaused ? "5%/20%,periodic=paused" : "5%/20%,periodic=2s") : "custom-gc");
+        if (nettyCapped) {
+            sb.append(",netty-capped");
+        }
+        if (nativeTrimAvailable) {
+            sb.append(",glibc-trim");
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+}

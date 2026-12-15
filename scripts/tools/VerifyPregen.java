@@ -127,7 +127,7 @@ public class VerifyPregen {
             if (actualX != x || actualZ != z) {
                 throw new IOException("Expected chunk " + x + "," + z + ", found " + actualX + "," + actualZ);
             }
-            String status = tag.getStringOr("Status", "<missing>");
+            String status = tag.getString("status").orElseGet(() -> tag.getStringOr("Status", "<missing>"));
             if (!"minecraft:full".equals(status)) {
                 throw new IOException("Incomplete chunk at " + x + "," + z + " with status " + status);
             }

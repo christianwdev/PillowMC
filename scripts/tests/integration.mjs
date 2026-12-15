@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { copyFileSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { bin, candidate, classes, classpath, dir, nativeArgs, read, requireLine, run, scratch, server, stock } from './harness.mjs';
+import { activeVersion, bin, candidate, classes, classpath, dir, nativeArgs, read, regionDir, requireLine, run, scratch, server, stock } from './harness.mjs';
 import { verifier, verify } from './unit.mjs';
 
 export async function installPlugin(cwd, name) {
@@ -12,7 +12,8 @@ export async function installPlugin(cwd, name) {
   for (const file of readdirSync(source)) {
     if (file.split(/[.$]/)[0] === 'Verify' + name) copyFileSync(join(source,file), join(destination,file));
   }
-  writeFileSync(join(stage, 'plugin.yml'), "name: Verify" + name + "\nversion: 1.0\napi-version: '26.1'\nmain: " + verifier(name) + '\n');
+  const apiVer = activeVersion.descriptor.minecraft.startsWith('1.21') ? '1.21' : '26.1';
+  writeFileSync(join(stage, 'plugin.yml'), "name: Verify" + name + "\nversion: 1.0\napi-version: '" + apiVer + "'\nmain: " + verifier(name) + '\n');
   await run(cwd, bin('jar'), ['cf', join(dir(join(cwd,'plugins')), 'Verify.jar'), '-C', stage, '.']);
 }
 
@@ -54,8 +55,7 @@ async function runtime(cwd) {
 async function pregen(cwd, adaptive = false) {
   let stage = 'start';
   let verification;
-  const region = join(cwd, 'world/dimensions/minecraft/overworld/region');
-  const bounds = [region, -62499, 62493, -62493, 62499];
+  const bounds = () => [regionDir(cwd), -62499, 62493, -62493, 62499];
   let poll;
   const output = await server(cwd, {
     flags:adaptive ? [...nativeArgs, '-Dpillowmc.adaptiveDeflate=true'] : [],
@@ -88,8 +88,8 @@ async function pregen(cwd, adaptive = false) {
         assert.match(text, /done: 49 chunks/);
         stage = 'verify';
         // Read disk while the server is still running. Shutdown must not rescue a partial flush.
-        verification = verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds)
-          .then(() => adaptive && verify(cwd, 'AdaptiveDeflate', /records=49 /, bounds, nativeArgs))
+        verification = verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds())
+          .then(() => adaptive && verify(cwd, 'AdaptiveDeflate', /records=49 /, bounds(), nativeArgs))
           .then(() => {
             stage = 'query';
             send('forceload query -999936 999936');
@@ -108,8 +108,8 @@ async function pregen(cwd, adaptive = false) {
   assert.match(output, /Cancelled pregen job\.[\s\S]*No active pregen job\.[\s\S]*Pregen world started: 49 chunks/);
   requireLine(output, /Pregen world done: 49 chunks/);
   if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk (?:I\/O|saves)/);
-  await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds);
-  return bounds;
+  await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds());
+  return bounds();
 }
 
 // Both readers get an untouched snapshot, including the same entities and lighting.

@@ -88,14 +88,13 @@ public final class VerifyWorldgenAndIO {
                 DensityVolume vol = new DensityVolume(5, 48, 5, -16, -64, 32, 4, 4, 4);
                 DensityBuffer buf = DensityBuffer.createUnpooled(vol.size());
                 noise.addToVolume(buf, vol, xzs, ys, 0.5F);
-                int idx = 0;
                 for (int z = 0; z < vol.sizeZ(); z++) {
                     double wz = vol.blockZ(z) * xzs;
                     for (int x = 0; x < vol.sizeX(); x++) {
                         double wx = vol.blockX(x) * xzs;
                         for (int y = 0; y < vol.sizeY(); y++) {
                             double wy = vol.blockY(y) * ys;
-                            float actual = buf.get(idx++);
+                            float actual = buf.get(vol.indexUnchecked(x, y, z));
                             float expected = 0.5F * noise.get(wx, wy, wz);
                             if (Float.floatToRawIntBits(actual) != Float.floatToRawIntBits(expected)) {
                                 if (Math.abs(actual - expected) > 1.0E-5F) {

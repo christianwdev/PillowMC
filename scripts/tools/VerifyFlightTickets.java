@@ -43,7 +43,7 @@ final class FlightManager extends DistanceManager {
     }
 
     private static boolean loaded(TicketStorage storage, SectionPos pos) {
-        return storage.getTickets(pos.chunk().pack()).stream()
+        return storage.getTickets((((long) pos.x()) & 4294967295L) | ((((long) pos.z()) & 4294967295L) << 32)).stream()
                 .anyMatch(ticket -> ticket.getType() == TicketType.PLAYER_LOADING);
     }
 
