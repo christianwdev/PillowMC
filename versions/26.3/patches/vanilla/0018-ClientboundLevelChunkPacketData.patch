@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
-index 14e7216..5549ac1 100644
+index 14e7216..c810147 100644
 --- a/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 +++ b/src/main/java/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 @@ -1,22 +1,23 @@
@@ -29,7 +29,7 @@ index 14e7216..5549ac1 100644
  import net.minecraft.world.level.block.entity.BlockEntity;
  import net.minecraft.world.level.block.entity.BlockEntityType;
  import net.minecraft.world.level.chunk.LevelChunk;
-@@ -40,21 +41,104 @@ public class ClientboundLevelChunkPacketData {
+@@ -40,21 +41,126 @@ public class ClientboundLevelChunkPacketData {
      private final Map<Heightmap.Types, long[]> heightmaps;
      private final byte[] buffer;
      private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
@@ -67,58 +67,80 @@ index 14e7216..5549ac1 100644
 +        }
 +
 +        public void writeTo(ByteBuf dst) {
-+            dst.writeBytes(this.compressed);
++            // Pass a read-only ByteBuffer view (hasArray()==false) so overridable writeBytes(byte[]) cannot steal the private array
++            dst.writeBytes(java.nio.ByteBuffer.wrap(this.compressed).asReadOnlyBuffer());
 +        }
 +    }
 +
-+    private record PillowLightFingerprint(long crc32c, long fnv64, int skyCount, int blockCount) {
-+        static PillowLightFingerprint of(ClientboundLightUpdatePacketData light) {
-+            java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
-+            long fnv = 0xcbf29ce484222325L;
-+            fnv = mixBitSet(crc, fnv, light.skyYMask());
-+            fnv = mixBitSet(crc, fnv, light.blockYMask());
-+            fnv = mixBitSet(crc, fnv, light.emptySkyYMask());
-+            fnv = mixBitSet(crc, fnv, light.emptyBlockYMask());
-+            List<byte[]> sky = light.skyUpdates();
-+            List<byte[]> block = light.blockUpdates();
-+            fnv = mixUpdates(crc, fnv, sky);
-+            fnv = mixUpdates(crc, fnv, block);
-+            return new PillowLightFingerprint(crc.getValue(), fnv, sky.size(), block.size());
++    private record PillowLightSnapshot(long[] skyYMask, long[] blockYMask, long[] emptySkyYMask, long[] emptyBlockYMask, byte[][] skyUpdates, byte[][] blockUpdates) {
++        static PillowLightSnapshot capture(ClientboundLightUpdatePacketData light) {
++            long[] skyM = light.skyYMask().toLongArray();
++            long[] blockM = light.blockYMask().toLongArray();
++            long[] emptySkyM = light.emptySkyYMask().toLongArray();
++            long[] emptyBlockM = light.emptyBlockYMask().toLongArray();
++            List<byte[]> skyList = light.skyUpdates();
++            byte[][] skyCopy = new byte[skyList.size()][];
++            for (int i = 0; i < skyCopy.length; ++i) {
++                skyCopy[i] = skyList.get(i).clone();
++            }
++            List<byte[]> blockList = light.blockUpdates();
++            byte[][] blockCopy = new byte[blockList.size()][];
++            for (int i = 0; i < blockCopy.length; ++i) {
++                blockCopy[i] = blockList.get(i).clone();
++            }
++            return new PillowLightSnapshot(skyM, blockM, emptySkyM, emptyBlockM, skyCopy, blockCopy);
 +        }
  
 -        for (Map.Entry<BlockPos, BlockEntity> map_entry : levelChunk.getBlockEntities().entrySet()) {
 -            this.blockEntitiesData.add(ClientboundLevelChunkPacketData.BlockEntityInfo.create((BlockEntity) map_entry.getValue()));
-+        private static long mixBitSet(java.util.zip.CRC32C crc, long fnv, java.util.BitSet bits) {
-+            long[] words = bits.toLongArray();
-+            crc.update(words.length);
-+            fnv = (fnv ^ words.length) * 0x100000001b3L;
-+            for (long w : words) {
-+                for (int shift = 0; shift < 64; shift += 8) {
-+                    int b = (int) (w >>> shift) & 0xFF;
-+                    crc.update(b);
-+                    fnv = (fnv ^ b) * 0x100000001b3L;
++        boolean matches(ClientboundLightUpdatePacketData light) {
++            List<byte[]> skyList = light.skyUpdates();
++            if (skyList.size() != this.skyUpdates.length) {
++                return false;
++            }
++            List<byte[]> blockList = light.blockUpdates();
++            if (blockList.size() != this.blockUpdates.length) {
++                return false;
++            }
++            if (!java.util.Arrays.equals(this.skyYMask, light.skyYMask().toLongArray())
++                    || !java.util.Arrays.equals(this.blockYMask, light.blockYMask().toLongArray())
++                    || !java.util.Arrays.equals(this.emptySkyYMask, light.emptySkyYMask().toLongArray())
++                    || !java.util.Arrays.equals(this.emptyBlockYMask, light.emptyBlockYMask().toLongArray())) {
++                return false;
++            }
++            for (int i = 0; i < this.skyUpdates.length; ++i) {
++                if (!java.util.Arrays.equals(this.skyUpdates[i], skyList.get(i))) {
++                    return false;
 +                }
 +            }
-+            return fnv;
++            for (int i = 0; i < this.blockUpdates.length; ++i) {
++                if (!java.util.Arrays.equals(this.blockUpdates[i], blockList.get(i))) {
++                    return false;
++                }
++            }
++            return true;
          }
  
-+        private static long mixUpdates(java.util.zip.CRC32C crc, long fnv, List<byte[]> updates) {
-+            int sz = updates.size();
-+            crc.update(sz);
-+            fnv = (fnv ^ sz) * 0x100000001b3L;
-+            for (int i = 0; i < sz; ++i) {
-+                byte[] arr = updates.get(i);
-+                crc.update(arr.length);
-+                crc.update(arr, 0, arr.length);
-+                fnv = (fnv ^ arr.length) * 0x100000001b3L;
-+                int h = java.util.Arrays.hashCode(arr);
-+                fnv = (fnv ^ h) * 0x100000001b3L;
++        ClientboundLightUpdatePacketData toImmutableLightData() {
++            List<byte[]> sky = new ArrayList<>(this.skyUpdates.length);
++            for (byte[] arr : this.skyUpdates) {
++                sky.add(arr);
 +            }
-+            return fnv;
++            List<byte[]> block = new ArrayList<>(this.blockUpdates.length);
++            for (byte[] arr : this.blockUpdates) {
++                block.add(arr);
++            }
++            return new ClientboundLightUpdatePacketData(
++                    java.util.BitSet.valueOf(this.skyYMask),
++                    java.util.BitSet.valueOf(this.blockYMask),
++                    java.util.BitSet.valueOf(this.emptySkyYMask),
++                    java.util.BitSet.valueOf(this.emptyBlockYMask),
++                    sky,
++                    block);
 +        }
 +    }
 +
-+    private record PillowWireCache(ProtocolInfo<?> protocol, PillowLightFingerprint lightFingerprint, byte[] encoded, int compressedThreshold, @Nullable PillowCompressedFrame compressed) {
++    private record PillowWireCache(ProtocolInfo<?> protocol, PillowLightSnapshot lightSnapshot, byte[] encoded, int compressedThreshold, @Nullable PillowCompressedFrame compressed) {
 +    }
 +    // PillowMC end
 +
@@ -145,7 +167,7 @@ index 14e7216..5549ac1 100644
      }
  
      private ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] buffer, List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData) {
-@@ -63,28 +147,44 @@ public class ClientboundLevelChunkPacketData {
+@@ -63,28 +169,44 @@ public class ClientboundLevelChunkPacketData {
          this.blockEntitiesData = blockEntitiesData;
      }
  
@@ -205,7 +227,7 @@ index 14e7216..5549ac1 100644
          if (buffer.writerIndex() != buffer.capacity()) {
              int i = buffer.capacity();
  
-@@ -93,6 +193,9 @@ public class ClientboundLevelChunkPacketData {
+@@ -93,6 +215,9 @@ public class ClientboundLevelChunkPacketData {
      }
  
      public void forEachBlockEntityTag(int chunkX, int chunkZ, ClientboundLevelChunkPacketData.BlockEntityTagOutput output) {
@@ -215,7 +237,7 @@ index 14e7216..5549ac1 100644
          int k = 16 * chunkX;
          int l = 16 * chunkZ;
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
-@@ -102,19 +205,139 @@ public class ClientboundLevelChunkPacketData {
+@@ -102,19 +227,143 @@ public class ClientboundLevelChunkPacketData {
              int j1 = l + SectionPos.sectionRelative(clientboundlevelchunkpacketdata_blockentityinfo.packedXZ);
  
              blockpos_mutableblockpos.set(i1, clientboundlevelchunkpacketdata_blockentityinfo.y, j1);
@@ -265,11 +287,10 @@ index 14e7216..5549ac1 100644
 +
 +    @SuppressWarnings("unchecked")
 +    public <T extends PacketListener> int writePillowEncoded(ProtocolInfo<T> protocol, ClientboundLevelChunkWithLightPacket packet, ByteBuf output) {
-+        PillowLightFingerprint lightFp = PillowLightFingerprint.of(packet.lightData());
 +        PillowWireCache cache = this.pillowWireCache;
-+        if (!this.pillowCacheDisabled && cache != null && cache.protocol() == protocol && cache.lightFingerprint().equals(lightFp)) {
++        if (!this.pillowCacheDisabled && cache != null && cache.protocol() == protocol && cache.lightSnapshot().matches(packet.lightData())) {
 +            byte[] encoded = cache.encoded();
-+            output.writeBytes(encoded);
++            output.writeBytes(java.nio.ByteBuffer.wrap(encoded).asReadOnlyBuffer());
 +            return encoded.length;
 +        }
 +        synchronized (this) {
@@ -278,23 +299,25 @@ index 14e7216..5549ac1 100644
 +                protocol.codec().encode(output, (Packet<T>) (Object) packet);
 +                return output.writerIndex() - before;
 +            }
-+            lightFp = PillowLightFingerprint.of(packet.lightData());
 +            cache = this.pillowWireCache;
-+            if (cache != null && cache.protocol() == protocol && cache.lightFingerprint().equals(lightFp)) {
++            if (cache != null && cache.protocol() == protocol && cache.lightSnapshot().matches(packet.lightData())) {
 +                byte[] encoded = cache.encoded();
-+                output.writeBytes(encoded);
++                output.writeBytes(java.nio.ByteBuffer.wrap(encoded).asReadOnlyBuffer());
 +                return encoded.length;
 +            }
++            PillowLightSnapshot snapshot = PillowLightSnapshot.capture(packet.lightData());
++            ClientboundLevelChunkWithLightPacket snapshotPacket =
++                    new ClientboundLevelChunkWithLightPacket(packet.x(), packet.z(), this, snapshot.toImmutableLightData());
 +            ByteBuf buf = Unpooled.buffer(Math.max(4096, this.buffer.length + 1024));
 +            try {
-+                protocol.codec().encode(buf, (Packet<T>) (Object) packet);
++                protocol.codec().encode(buf, (Packet<T>) (Object) snapshotPacket);
 +                byte[] encoded = new byte[buf.readableBytes()];
 +                buf.readBytes(encoded);
 +                this.pillowEncodeCount++;
 +                if (!this.pillowCacheDisabled) {
-+                    this.pillowWireCache = new PillowWireCache(protocol, lightFp, encoded, -1, null);
++                    this.pillowWireCache = new PillowWireCache(protocol, snapshot, encoded, -1, null);
 +                }
-+                output.writeBytes(encoded);
++                output.writeBytes(java.nio.ByteBuffer.wrap(encoded).asReadOnlyBuffer());
 +                return encoded.length;
 +            } finally {
 +                buf.release();
@@ -307,29 +330,32 @@ index 14e7216..5549ac1 100644
 +        if (this.pillowCacheDisabled) {
 +            return null;
 +        }
-+        PillowLightFingerprint lightFp = PillowLightFingerprint.of(packet.lightData());
 +        PillowWireCache cache = this.pillowWireCache;
-+        if (cache != null && cache.protocol() == protocol && cache.lightFingerprint().equals(lightFp)
-+                && cache.compressedThreshold() == threshold && cache.compressed() != null) {
++        if (cache != null && cache.protocol() == protocol && cache.compressedThreshold() == threshold
++                && cache.compressed() != null && cache.lightSnapshot().matches(packet.lightData())) {
 +            return cache.compressed();
 +        }
 +        synchronized (this) {
 +            if (this.pillowCacheDisabled) {
 +                return null;
 +            }
-+            lightFp = PillowLightFingerprint.of(packet.lightData());
 +            cache = this.pillowWireCache;
-+            if (cache != null && cache.protocol() == protocol && cache.lightFingerprint().equals(lightFp)
-+                    && cache.compressedThreshold() == threshold && cache.compressed() != null) {
++            if (cache != null && cache.protocol() == protocol && cache.compressedThreshold() == threshold
++                    && cache.compressed() != null && cache.lightSnapshot().matches(packet.lightData())) {
 +                return cache.compressed();
 +            }
++            PillowLightSnapshot snapshot;
 +            byte[] encoded;
-+            if (cache != null && cache.protocol() == protocol && cache.lightFingerprint().equals(lightFp)) {
++            if (cache != null && cache.protocol() == protocol && cache.lightSnapshot().matches(packet.lightData())) {
++                snapshot = cache.lightSnapshot();
 +                encoded = cache.encoded();
 +            } else {
++                snapshot = PillowLightSnapshot.capture(packet.lightData());
++                ClientboundLevelChunkWithLightPacket snapshotPacket =
++                        new ClientboundLevelChunkWithLightPacket(packet.x(), packet.z(), this, snapshot.toImmutableLightData());
 +                ByteBuf buf = Unpooled.buffer(Math.max(4096, this.buffer.length + 1024));
 +                try {
-+                    protocol.codec().encode(buf, (Packet<T>) (Object) packet);
++                    protocol.codec().encode(buf, (Packet<T>) (Object) snapshotPacket);
 +                    encoded = new byte[buf.readableBytes()];
 +                    buf.readBytes(encoded);
 +                    this.pillowEncodeCount++;
@@ -340,14 +366,14 @@ index 14e7216..5549ac1 100644
 +            byte[] compressed = net.minecraft.network.CompressionEncoder.encodeSharedToBytes(encoded, threshold);
 +            if (compressed == null) {
 +                if (!this.pillowCacheDisabled) {
-+                    this.pillowWireCache = new PillowWireCache(protocol, lightFp, encoded, -1, null);
++                    this.pillowWireCache = new PillowWireCache(protocol, snapshot, encoded, -1, null);
 +                }
 +                return null;
 +            }
 +            this.pillowCompressCount++;
 +            PillowCompressedFrame frame = new PillowCompressedFrame(compressed, encoded.length);
 +            if (!this.pillowCacheDisabled) {
-+                this.pillowWireCache = new PillowWireCache(protocol, lightFp, encoded, threshold, frame);
++                this.pillowWireCache = new PillowWireCache(protocol, snapshot, encoded, threshold, frame);
 +            }
 +            return frame;
 +        }

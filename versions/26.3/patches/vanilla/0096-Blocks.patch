@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/block/Blocks.java b/src/main/java/net/minecraft/world/level/block/Blocks.java
-index 4f801c2..81bd0ad 100644
+index 4f801c2..b5b64ac 100644
 --- a/src/main/java/net/minecraft/world/level/block/Blocks.java
 +++ b/src/main/java/net/minecraft/world/level/block/Blocks.java
-@@ -2033,19 +2033,366 @@ public class Blocks {
+@@ -2033,19 +2033,372 @@ public class Blocks {
          return register(id, Block::new, properties);
      }
  
@@ -32,6 +32,8 @@ index 4f801c2..81bd0ad 100644
 +                synchronized (this.lock) {
 +                    if (this.state == STATE_UNSTARTED) {
 +                        this.ownerThread = Thread.currentThread();
++                        // Activate publication barrier BEFORE Blocks.<clinit> registers any block in BuiltInRegistries.BLOCK
++                        this.state = STATE_DEFERRED;
 +                    }
 +                }
 +                this.deferCaches.set(Boolean.TRUE);
@@ -44,9 +46,7 @@ index 4f801c2..81bd0ad 100644
 +            public boolean isWorkerThread() {
 +                return Boolean.TRUE.equals(this.inWorker.get());
 +            }
- 
--                while (((Iterator) iterator).hasNext()) {
--                    BlockState blockstate = (BlockState) iterator.next();
++
 +            public boolean wasDeferred() {
 +                return this.deferredUsed;
 +            }
@@ -58,17 +58,14 @@ index 4f801c2..81bd0ad 100644
 +            public int state() {
 +                return this.state;
 +            }
- 
--                    Block.BLOCK_STATE_REGISTRY.add(blockstate);
--                    blockstate.initCache();
++
 +            public void markDeferred() {
 +                synchronized (this.lock) {
 +                    this.deferredUsed = true;
 +                    this.state = STATE_DEFERRED;
-                 }
-             }
- 
--        });
++                }
++            }
++
 +            public void markCompleted() {
 +                synchronized (this.lock) {
 +                    this.state = STATE_COMPLETED;
@@ -138,7 +135,7 @@ index 4f801c2..81bd0ad 100644
 +                }
 +            }
 +
-+            public void finishWith(java.util.function.Supplier<Block[]> blockSupplier, int workerCount, java.util.concurrent.@org.jspecify.annotations.Nullable Executor executor) {
++            public void finishWith(java.util.function.Supplier<Block[]> blockSupplier, int workerCount, java.util.concurrent.@org.jspecify.annotations.Nullable Executor executor, java.util.function.@org.jspecify.annotations.Nullable Consumer<Block[]> postInit) {
 +                synchronized (this.lock) {
 +                    if (this.state != STATE_DEFERRED) {
 +                        return;
@@ -151,11 +148,9 @@ index 4f801c2..81bd0ad 100644
 +                        runParallelInit(blocks, workerCount, executor);
 +                    } else {
 +                        runEphemeralParallelInit(blocks, workerCount);
-+                        for (Block block : blocks) {
-+                            for (BlockState blockstate : block.getStateDefinition().getPossibleStates()) {
-+                                Block.BLOCK_STATE_REGISTRY.add(blockstate);
-+                            }
-+                        }
++                    }
++                    if (postInit != null) {
++                        postInit.accept(blocks);
 +                    }
 +                    markCompleted();
 +                } catch (Throwable t) {
@@ -165,7 +160,9 @@ index 4f801c2..81bd0ad 100644
 +                    throw new RuntimeException("Parallel BlockStateBase.initCache() failed", t);
 +                }
 +            }
-+
+ 
+-                while (((Iterator) iterator).hasNext()) {
+-                    BlockState blockstate = (BlockState) iterator.next();
 +            private void runEphemeralParallelInit(Block[] blocks, int workerCount) {
 +                int total = blocks.length;
 +                int workers = Math.max(1, Math.min(workerCount, total));
@@ -238,7 +235,9 @@ index 4f801c2..81bd0ad 100644
 +                    throw new RuntimeException("Parallel BlockStateBase.initCache() failed", err);
 +                }
 +            }
-+
+ 
+-                    Block.BLOCK_STATE_REGISTRY.add(blockstate);
+-                    blockstate.initCache();
 +            public void runParallelInit(Block[] blocks, int workerCount, java.util.concurrent.Executor executor) {
 +                int total = blocks.length;
 +                int workers = Math.max(1, Math.min(workerCount, total));
@@ -306,8 +305,8 @@ index 4f801c2..81bd0ad 100644
 +                    if (callerError instanceof RuntimeException re) throw re;
 +                    if (callerError instanceof Error err) throw err;
 +                    throw new RuntimeException("Parallel BlockStateBase.initCache() failed", callerError);
-+                }
-+            }
+                 }
+             }
 +        }
 +
 +        private static final StateMachine INSTANCE = new StateMachine();
@@ -317,7 +316,8 @@ index 4f801c2..81bd0ad 100644
 +        public static void enter() {
 +            INSTANCE.enter();
 +        }
-+
+ 
+-        });
 +        public static boolean isWorkerThread() {
 +            return INSTANCE.isWorkerThread();
 +        }
@@ -342,7 +342,13 @@ index 4f801c2..81bd0ad 100644
 +                    list.add(block);
 +                }
 +                return list.toArray(new Block[0]);
-+            }, maxWorkers, null);
++            }, maxWorkers, null, (blocks) -> {
++                for (Block block : blocks) {
++                    for (BlockState blockstate : block.getStateDefinition().getPossibleStates()) {
++                        Block.BLOCK_STATE_REGISTRY.add(blockstate);
++                    }
++                }
++            });
 +        }
 +
 +        public static void exitScope(@org.jspecify.annotations.Nullable Throwable caughtFailure) {

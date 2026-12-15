@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/PlayerAdvancements.java b/src/main/java/net/minecraft/server/PlayerAdvancements.java
-index 427079671..f965fce15 100644
+index 427079671..cf0eec362 100644
 --- a/src/main/java/net/minecraft/server/PlayerAdvancements.java
 +++ b/src/main/java/net/minecraft/server/PlayerAdvancements.java
 @@ -16,6 +16,9 @@ import java.nio.charset.StandardCharsets;
@@ -193,7 +193,7 @@ index 427079671..f965fce15 100644
                  }
              } else if (this.visible.remove(advancementholder)) {
                  removed.add(advancementholder.id());
-@@ -349,31 +416,182 @@ public class PlayerAdvancements {
+@@ -349,31 +416,193 @@ public class PlayerAdvancements {
          });
      }
  
@@ -211,12 +211,15 @@ index 427079671..f965fce15 100644
 +        return new PlayerAdvancements.TriggerInstanceKey(holder, criterion);
 +    }
 +
-+    // PillowMC start - CoW default trigger maps preserving stock default-capacity HashMap traversal order
-+    private static HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copyAsDefaultCapacityHashMap(
-+            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> shared) {
++    // PillowMC start - CoW default trigger maps replaying exact original insertion order into default-capacity HashMap
++    private static HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copyFromInsertionOrder(
++            @Nullable List<Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> entries) {
 +        HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = new HashMap<>();
-+        for (Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> entry : shared.entrySet()) {
-+            copy.put(entry.getKey(), entry.getValue());
++        if (entries != null) {
++            for (int i = 0, n = entries.size(); i < n; ++i) {
++                Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> entry = entries.get(i);
++                copy.put(entry.getKey(), entry.getValue());
++            }
 +        }
 +        return copy;
 +    }
@@ -232,8 +235,7 @@ index 427079671..f965fce15 100644
 +        }
 +        HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy;
 +        if (local == null && this.sharedDefaults != null) {
-+            Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> shared = this.sharedDefaults.defaultTriggers.get(type);
-+            copy = shared != null ? copyAsDefaultCapacityHashMap(shared) : new HashMap<>();
++            copy = copyFromInsertionOrder(this.sharedDefaults.defaultInsertionOrder.get(type));
 +        } else {
 +            copy = new HashMap<>();
 +        }
@@ -290,7 +292,8 @@ index 427079671..f965fce15 100644
 +                this.activeTriggers.put(type, EMPTY_TRIGGER_MAP);
 +                return;
 +            }
-+            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy = copyAsDefaultCapacityHashMap(shared);
++            HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance> copy =
++                    copyFromInsertionOrder(this.sharedDefaults.defaultInsertionOrder.get(type));
 +            copy.remove(criterion);
 +            this.activeTriggers.put(type, copy);
 +            return;
@@ -316,12 +319,13 @@ index 427079671..f965fce15 100644
 +        manager.pillowSharedDefaults = built;
 +        return built;
 +    }
- 
++
 +    private static final class SharedDefaults {
 +
 +        final AdvancementTree tree;
 +        final AdvancementHolder[] snapshot;
 +        final IdentityHashMap<CriterionTrigger<?>, Map<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> defaultTriggers;
++        final IdentityHashMap<CriterionTrigger<?>, List<Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>>> defaultInsertionOrder;
 +        final IdentityHashMap<AdvancementHolder, Map<String, PlayerAdvancements.TriggerInstanceKey>> internedKeys;
 +        final List<AdvancementHolder> autoTriggerAdvancements;
 +
@@ -330,6 +334,7 @@ index 427079671..f965fce15 100644
 +            AdvancementHolder[] arr = all.toArray(new AdvancementHolder[0]);
 +            this.snapshot = arr;
 +            IdentityHashMap<CriterionTrigger<?>, HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> builders = new IdentityHashMap<>();
++            IdentityHashMap<CriterionTrigger<?>, ArrayList<Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>>> orderBuilders = new IdentityHashMap<>();
 +            IdentityHashMap<AdvancementHolder, Map<String, PlayerAdvancements.TriggerInstanceKey>> keys = new IdentityHashMap<>(arr.length);
 +            List<AdvancementHolder> auto = new ArrayList<>();
 +
@@ -354,6 +359,7 @@ index 427079671..f965fce15 100644
 +                    PlayerAdvancements.TriggerInstanceKey key = new PlayerAdvancements.TriggerInstanceKey(holder, name);
 +                    holderKeys.put(name, key);
 +                    builders.computeIfAbsent(criterion.trigger(), (k) -> new HashMap<>()).put(key, criterion.triggerInstance());
++                    orderBuilders.computeIfAbsent(criterion.trigger(), (k) -> new ArrayList<>()).add(Map.entry(key, criterion.triggerInstance()));
 +                }
 +                if (!holderKeys.isEmpty()) {
 +                    keys.put(holder, holderKeys);
@@ -364,11 +370,16 @@ index 427079671..f965fce15 100644
 +            for (Map.Entry<CriterionTrigger<?>, HashMap<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>> entry : builders.entrySet()) {
 +                frozen.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
 +            }
++            IdentityHashMap<CriterionTrigger<?>, List<Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>>> frozenOrder = new IdentityHashMap<>(orderBuilders.size());
++            for (Map.Entry<CriterionTrigger<?>, ArrayList<Map.Entry<PlayerAdvancements.TriggerInstanceKey, CriterionTriggerInstance>>> entry : orderBuilders.entrySet()) {
++                frozenOrder.put(entry.getKey(), List.copyOf(entry.getValue()));
++            }
 +            this.defaultTriggers = frozen;
++            this.defaultInsertionOrder = frozenOrder;
 +            this.internedKeys = keys;
 +            this.autoTriggerAdvancements = List.copyOf(auto);
 +        }
-+
+ 
 +        boolean matchesExact(Collection<AdvancementHolder> all) {
 +            if (all.size() != this.snapshot.length) {
 +                return false;

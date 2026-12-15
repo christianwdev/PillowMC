@@ -275,11 +275,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
     }
 
     private static void verifyDeferredStateMachine() throws Exception {
-        // 1a. External reader blocks during DEFERRED, owner does not, unblocks on COMPLETED
+        // 1a. External reader blocks immediately upon enter() (BEFORE registration/markDeferred), owner does not, unblocks on COMPLETED
         Blocks.PillowDeferredCache.StateMachine smDeferred = new Blocks.PillowDeferredCache.StateMachine();
         smDeferred.enter();
-        smDeferred.markDeferred();
-        smDeferred.ensureReady(); // owner thread must not block
+        smDeferred.ensureReady(); // owner thread must not block during registration
         CountDownLatch readerEntered = new CountDownLatch(1);
         CountDownLatch readerDone = new CountDownLatch(1);
         Thread extReader1 = new Thread(() -> {
@@ -289,7 +288,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }, "PillowTest-DeferredReader");
         extReader1.start();
         check(readerEntered.await(5, TimeUnit.SECONDS), "Deferred reader failed to start");
-        check(!readerDone.await(40, TimeUnit.MILLISECONDS), "External reader must block while state is DEFERRED");
+        check(!readerDone.await(40, TimeUnit.MILLISECONDS), "External reader must block immediately after enter() during registration");
+        smDeferred.markDeferred();
+        check(!readerDone.await(20, TimeUnit.MILLISECONDS), "External reader must remain blocked in DEFERRED");
         smDeferred.markCompleted();
         check(readerDone.await(5, TimeUnit.SECONDS), "External reader must unblock on COMPLETED");
         smDeferred.exitScope(null);
@@ -313,10 +314,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(runDone.await(5, TimeUnit.SECONDS), "External reader must unblock after RUNNING -> COMPLETED");
         smRunning.exitScope(null);
 
-        // 1c. External reader wakes with IllegalStateException(cause) when exitScope fails a DEFERRED bootstrap
+        // 1c. Early bootstrap failure (after enter(), before markDeferred/finish) wakes blocked external readers with cause
         Blocks.PillowDeferredCache.StateMachine smFailed = new Blocks.PillowDeferredCache.StateMachine();
         smFailed.enter();
-        smFailed.markDeferred();
         CountDownLatch failEntered = new CountDownLatch(1);
         CountDownLatch failDone = new CountDownLatch(1);
         AtomicReference<Throwable> readerErr = new AtomicReference<>();
@@ -332,14 +332,14 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }, "PillowTest-FailedReader");
         extReader3.start();
         check(failEntered.await(5, TimeUnit.SECONDS), "Failed reader failed to start");
-        check(!failDone.await(40, TimeUnit.MILLISECONDS), "External reader must block before FAILED");
-        RuntimeException rootBoom = new RuntimeException("prebind-boom");
+        check(!failDone.await(40, TimeUnit.MILLISECONDS), "External reader must block before early failure");
+        RuntimeException rootBoom = new RuntimeException("early-registration-boom");
         smFailed.exitScope(rootBoom);
         check(failDone.await(5, TimeUnit.SECONDS), "External reader must wake up on FAILED");
         check(readerErr.get() instanceof IllegalStateException && readerErr.get().getCause() == rootBoom,
                 "Failed reader must observe IllegalStateException wrapping root failure, got " + readerErr.get());
 
-        // 1d. Partial executor rejection must drain already-accepted workers before publishing failure
+        // 1d. Partial executor rejection must drain already-accepted workers before publishing failure (race-free flag before r.run())
         Blocks.PillowDeferredCache.StateMachine smDrain = new Blocks.PillowDeferredCache.StateMachine();
         Block[] sampleBlocks = {Blocks.STONE, Blocks.OAK_STAIRS, Blocks.WATER, Blocks.GLASS};
         AtomicBoolean acceptedWorkerFinished = new AtomicBoolean(false);
@@ -353,13 +353,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     if (idx == 0) {
                         backingPool.execute(() -> {
                             try {
-                                Thread.sleep(30);
-                                r.run();
+                                Thread.sleep(40);
                             } catch (InterruptedException ignored) {
                                 Thread.currentThread().interrupt();
-                            } finally {
-                                acceptedWorkerFinished.set(true);
                             }
+                            acceptedWorkerFinished.set(true);
+                            r.run();
                         });
                     } else {
                         throw new IllegalStateException("second-submission-rejected");
@@ -597,19 +596,22 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 manager.advancements.remove(orderId);
             }
 
-            // Same-size SPIGOT-7734 replacement: replace holder under SAME Identifier (size unchanged!)
+            // Same-size SPIGOT-7734 replacement: first establish clean cached baseline at size N (after removing orderId/shrinkId)
+            advB.reload(manager);
+            int sizeBeforeReplace = manager.advancements.size();
+            Object defaultsBeforeReplace = sharedDefaultsField.get(manager);
+            check(defaultsBeforeReplace != null, "Clean pillowSharedDefaults must be populated before same-size replacement");
+
             ImpossibleTrigger.TriggerInstance inst2 = new ImpossibleTrigger.TriggerInstance();
             AdvancementHolder replacedHolder = Advancement.Builder.advancement()
                     .addCriterion("sole_c", dedicatedSoleTrigger.createCriterion(inst2))
                     .build(syntheticId);
-            int sizeBeforeReplace = manager.advancements.size();
             manager.advancements.put(syntheticId, replacedHolder);
             check(manager.advancements.size() == sizeBeforeReplace, "Replacement must keep collection size identical");
-            Object defaultsBeforeReplace = sharedDefaultsField.get(manager);
             advB.reload(manager);
             Object defaultsAfterReplace = sharedDefaultsField.get(manager);
             check(defaultsAfterReplace != null && defaultsAfterReplace != defaultsBeforeReplace,
-                    "Same-size SPIGOT-7734 holder replacement must invalidate pillowSharedDefaults");
+                    "Same-size SPIGOT-7734 holder replacement must invalidate pillowSharedDefaults even when collection size is unchanged");
             Map<PlayerAdvancements.TriggerInstanceKey, ImpossibleTrigger.TriggerInstance> impAfterReplace =
                     advB.getTriggerMapForType(dedicatedSoleTrigger);
             PlayerAdvancements.TriggerInstanceKey replacedKey = new PlayerAdvancements.TriggerInstanceKey(replacedHolder, "sole_c");
@@ -946,19 +948,47 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     "Mutating lightData().skyUpdates() must trigger re-encode (encodeCount=3), got " + lightMutPacket.chunkData().getPillowEncodeCount());
         }
 
-        // Verify PillowCompressedFrame.writeTo writes to an isolated destination buffer without exposing backing array
+        // Verify PillowCompressedFrame.writeTo and writePillowEncoded never pass private byte[] to overridable writeBytes(byte[])
         net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.PillowCompressedFrame frameObj =
                 sharedPacket.chunkData().getOrBuildPillowCompressed(canonicalProto1, sharedPacket, 256);
         check(frameObj != null && frameObj.compressedLength() > 0, "PillowCompressedFrame must be non-null");
-        ByteBuf copy1 = Unpooled.buffer(frameObj.compressedLength());
+        AtomicBoolean byteArrayMethodCalled = new AtomicBoolean(false);
+        AtomicBoolean readOnlyByteBufferSeen = new AtomicBoolean(false);
+        ByteBuf hostileDst = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer(frameObj.compressedLength())) {
+            @Override
+            public net.minecraft.network.FriendlyByteBuf writeBytes(byte[] src) {
+                byteArrayMethodCalled.set(true);
+                return super.writeBytes(src);
+            }
+
+            @Override
+            public net.minecraft.network.FriendlyByteBuf writeBytes(byte[] src, int srcIndex, int length) {
+                byteArrayMethodCalled.set(true);
+                return super.writeBytes(src, srcIndex, length);
+            }
+
+            @Override
+            public net.minecraft.network.FriendlyByteBuf writeBytes(java.nio.ByteBuffer src) {
+                check(src.isReadOnly() && !src.hasArray(), "Destination must receive read-only ByteBuffer with hasArray()==false");
+                readOnlyByteBufferSeen.set(true);
+                return super.writeBytes(src);
+            }
+        };
         ByteBuf copy2 = Unpooled.buffer(frameObj.compressedLength());
         try {
-            frameObj.writeTo(copy1);
-            copy1.setByte(0, copy1.getByte(0) ^ 0xFF); // mutate copy1
+            frameObj.writeTo(hostileDst);
+            check(!byteArrayMethodCalled.get() && readOnlyByteBufferSeen.get(),
+                    "PillowCompressedFrame.writeTo must use read-only ByteBuffer (never expose private byte[])");
+            hostileDst.setByte(0, hostileDst.getByte(0) ^ 0xFF);
             frameObj.writeTo(copy2);
-            check(copy1.getByte(0) != copy2.getByte(0), "Mutating destination ByteBuf must NOT corrupt PillowCompressedFrame");
+            check(hostileDst.getByte(0) != copy2.getByte(0), "Mutating destination ByteBuf must NOT corrupt PillowCompressedFrame");
+            readOnlyByteBufferSeen.set(false);
+            hostileDst.clear();
+            sharedPacket.chunkData().writePillowEncoded(canonicalProto1, sharedPacket, hostileDst);
+            check(!byteArrayMethodCalled.get() && readOnlyByteBufferSeen.get(),
+                    "writePillowEncoded must use read-only ByteBuffer (never expose private byte[])");
         } finally {
-            copy1.release();
+            hostileDst.release();
             copy2.release();
         }
 
