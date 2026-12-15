@@ -1,0 +1,390 @@
+diff --git a/src/main/java/net/minecraft/server/PlayerAdvancements.java b/src/main/java/net/minecraft/server/PlayerAdvancements.java
+index 04bc17ace..0ae2ba5a0 100644
+--- a/src/main/java/net/minecraft/server/PlayerAdvancements.java
++++ b/src/main/java/net/minecraft/server/PlayerAdvancements.java
+@@ -16,9 +16,14 @@ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+ import java.nio.file.LinkOption;
+ import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.IdentityHashMap;
+ import java.util.LinkedHashMap;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Map.Entry;
+ import java.util.Set;
+@@ -32,6 +37,8 @@ import net.minecraft.advancements.Criterion;
+ import net.minecraft.advancements.CriterionProgress;
+ import net.minecraft.advancements.CriterionTrigger;
+ import net.minecraft.advancements.CriterionTriggerInstance;
++import net.minecraft.advancements.criterion.ImpossibleTrigger;
++import net.minecraft.advancements.criterion.SimpleCriterionTrigger;
+ import net.minecraft.core.registries.BuiltInRegistries;
+ import net.minecraft.network.protocol.game.ClientboundSelectAdvancementsTabPacket;
+ import net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket;
+@@ -61,6 +68,9 @@ public class PlayerAdvancements {
+     private @Nullable AdvancementHolder lastSelectedTab;
+     private boolean isFirstPacket = true;
+     private final Codec<PlayerAdvancements.Data> codec;
++    // PillowMC start - shared default listener sets across players with zero per-player trigger map churn
++    private @Nullable SharedDefaults sharedDefaults;
++    // PillowMC end
+ 
+     public PlayerAdvancements(DataFixer dataFixer, PlayerList playerList, ServerAdvancementManager manager, Path playerSavePath, ServerPlayer player) {
+         this.playerList = playerList;
+@@ -78,6 +88,9 @@ public class PlayerAdvancements {
+     }
+ 
+     public void stopListening() {
++        // PillowMC start
++        this.sharedDefaults = null;
++        // PillowMC end
+         for (CriterionTrigger<?> criteriontrigger : BuiltInRegistries.TRIGGER_TYPES) {
+             criteriontrigger.removePlayerListeners(this);
+         }
+@@ -96,15 +109,9 @@ public class PlayerAdvancements {
+         this.load(manager);
+     }
+ 
+-    private void registerListeners(ServerAdvancementManager manager) {
+-        for (AdvancementHolder advancementholder : manager.getAllAdvancements()) {
+-            this.registerListeners(advancementholder);
+-        }
+-
+-    }
+-
+-    private void checkForAutomaticTriggers(ServerAdvancementManager manager) {
+-        for (AdvancementHolder advancementholder : manager.getAllAdvancements()) {
++    // PillowMC start - prefiltered automatic triggers from SharedDefaults
++    private void checkForAutomaticTriggers(PlayerAdvancements.SharedDefaults defaults) {
++        for (AdvancementHolder advancementholder : defaults.autoTriggerAdvancements) {
+             Advancement advancement = advancementholder.value();
+ 
+             if (advancement.criteria().isEmpty()) {
+@@ -114,6 +121,7 @@ public class PlayerAdvancements {
+         }
+ 
+     }
++    // PillowMC end
+ 
+     private void load(ServerAdvancementManager manager) {
+         if (Files.isRegularFile(this.playerSavePath, new LinkOption[0])) {
+@@ -129,8 +137,98 @@ public class PlayerAdvancements {
+             }
+         }
+ 
+-        this.checkForAutomaticTriggers(manager);
+-        this.registerListeners(manager);
++        // PillowMC start - lazy shared default advancement triggers + affected-only rebuild matching Vanilla HashSet order
++        PlayerAdvancements.SharedDefaults defaults = getSharedDefaults(manager);
++        this.checkForAutomaticTriggers(defaults);
++        this.sharedDefaults = defaults;
++        if (!this.progress.isEmpty()) {
++            IdentityHashMap<SimpleCriterionTrigger<?>, HashSet<CriterionTrigger.Listener<?>>> affected = new IdentityHashMap<>();
++            for (Map.Entry<AdvancementHolder, AdvancementProgress> entry : this.progress.entrySet()) {
++                AdvancementProgress prog = entry.getValue();
++                if (!prog.hasProgress() && !prog.isDone()) {
++                    continue;
++                }
++                Advancement adv = entry.getKey().value();
++                if (adv.criteria().isEmpty() || adv.requirements().isEmpty()) {
++                    continue;
++                }
++                Set<String> reqNames = adv.requirements().names();
++                for (Map.Entry<String, Criterion<?>> ce : adv.criteria().entrySet()) {
++                    if (reqNames.contains(ce.getKey()) && ce.getValue().trigger() instanceof SimpleCriterionTrigger<?> simple) {
++                        affected.putIfAbsent(simple, new HashSet<>());
++                    }
++                }
++            }
++            if (!affected.isEmpty()) {
++                for (AdvancementHolder holder : defaults.snapshot) {
++                    AdvancementProgress prog = this.progress.get(holder);
++                    if (prog != null && prog.isDone()) {
++                        continue;
++                    }
++                    Advancement adv = holder.value();
++                    Map<String, Criterion<?>> criteria = adv.criteria();
++                    if (criteria.isEmpty() || adv.requirements().isEmpty()) {
++                        continue;
++                    }
++                    Set<String> reqNames = adv.requirements().names();
++                    for (Map.Entry<String, Criterion<?>> ce : criteria.entrySet()) {
++                        String name = ce.getKey();
++                        if (!reqNames.contains(name)) {
++                            continue;
++                        }
++                        Criterion<?> criterion = ce.getValue();
++                        if (!(criterion.trigger() instanceof SimpleCriterionTrigger<?> simple)) {
++                            continue;
++                        }
++                        HashSet<CriterionTrigger.Listener<?>> targetSet = affected.get(simple);
++                        if (targetSet == null) {
++                            continue;
++                        }
++                        if (prog != null) {
++                            CriterionProgress cp = prog.getCriterion(name);
++                            if (cp != null && cp.isDone()) {
++                                continue;
++                            }
++                        }
++                        targetSet.add(this.internedListener(holder, name, criterion));
++                    }
++                }
++                for (Map.Entry<SimpleCriterionTrigger<?>, HashSet<CriterionTrigger.Listener<?>>> ae : affected.entrySet()) {
++                    ae.getKey().pillowInstallListeners(this, ae.getValue());
++                }
++            }
++        }
++        if (defaults.hasCustomTriggers) {
++            for (AdvancementHolder holder : defaults.snapshot) {
++                AdvancementProgress prog = this.progress.get(holder);
++                if (prog != null && prog.isDone()) {
++                    continue;
++                }
++                Advancement adv = holder.value();
++                if (adv.criteria().isEmpty() || adv.requirements().isEmpty()) {
++                    continue;
++                }
++                Set<String> reqNames = adv.requirements().names();
++                for (Map.Entry<String, Criterion<?>> ce : adv.criteria().entrySet()) {
++                    String name = ce.getKey();
++                    if (!reqNames.contains(name)) {
++                        continue;
++                    }
++                    Criterion<?> criterion = ce.getValue();
++                    if (criterion.trigger() instanceof SimpleCriterionTrigger<?> || criterion.trigger() instanceof ImpossibleTrigger) {
++                        continue;
++                    }
++                    if (prog != null) {
++                        CriterionProgress cp = prog.getCriterion(name);
++                        if (cp != null && cp.isDone()) {
++                            continue;
++                        }
++                    }
++                    this.registerListener(holder, name, (Criterion) criterion);
++                }
++            }
++        }
++        // PillowMC end
+     }
+ 
+     public void save() {
+@@ -247,11 +345,16 @@ public class PlayerAdvancements {
+     }
+ 
+     private <T extends CriterionTriggerInstance> void registerListener(AdvancementHolder holder, String key, Criterion<T> criterion) {
+-        criterion.trigger().addPlayerListener(this, new CriterionTrigger.Listener(criterion.triggerInstance(), holder, key));
++        criterion.trigger().addPlayerListener(this, this.internedListener(holder, key, criterion));
+     }
+ 
+     private void unregisterListeners(AdvancementHolder holder) {
+-        AdvancementProgress advancementprogress = this.getOrStartProgress(holder);
++        // PillowMC start - lazy progress: untouched advancements have no completed criteria to unregister
++        AdvancementProgress advancementprogress = this.progress.get(holder);
++        if (advancementprogress == null) {
++            return;
++        }
++        // PillowMC end
+ 
+         for (Map.Entry<String, Criterion<?>> map_entry : holder.value().criteria().entrySet()) {
+             CriterionProgress criterionprogress = advancementprogress.getCriterion((String) map_entry.getKey());
+@@ -264,7 +367,7 @@ public class PlayerAdvancements {
+     }
+ 
+     private <T extends CriterionTriggerInstance> void removeListener(AdvancementHolder holder, String key, Criterion<T> criterion) {
+-        criterion.trigger().removePlayerListener(this, new CriterionTrigger.Listener(criterion.triggerInstance(), holder, key));
++        criterion.trigger().removePlayerListener(this, this.internedListener(holder, key, criterion));
+     }
+ 
+     public void flushDirty(ServerPlayer player, boolean showAdvancements) {
+@@ -281,7 +384,14 @@ public class PlayerAdvancements {
+ 
+             for (AdvancementHolder advancementholder : this.progressChanged) {
+                 if (this.visible.contains(advancementholder)) {
+-                    map.put(advancementholder.id(), (AdvancementProgress) this.progress.get(advancementholder));
++                    // PillowMC start - synthesize untouched progress on wire without polluting progress map
++                    AdvancementProgress advancementprogress = (AdvancementProgress) this.progress.get(advancementholder);
++                    if (advancementprogress == null) {
++                        advancementprogress = new AdvancementProgress();
++                        advancementprogress.update(advancementholder.value().requirements());
++                    }
++                    map.put(advancementholder.id(), advancementprogress);
++                    // PillowMC end
+                 }
+             }
+ 
+@@ -327,16 +437,17 @@ public class PlayerAdvancements {
+ 
+     private void updateTreeVisibility(AdvancementNode root, Set<AdvancementHolder> added, Set<Identifier> removed) {
+         AdvancementVisibilityEvaluator.evaluateVisibility(root, (advancementnode1) -> {
+-            return this.getOrStartProgress(advancementnode1.holder()).isDone();
++            // PillowMC start - missing lazy progress is never done
++            AdvancementProgress advancementprogress = (AdvancementProgress) this.progress.get(advancementnode1.holder());
++            return advancementprogress != null && advancementprogress.isDone();
++            // PillowMC end
+         }, (advancementnode1, flag) -> {
+             AdvancementHolder advancementholder = advancementnode1.holder();
+ 
+             if (flag) {
+                 if (this.visible.add(advancementholder)) {
+                     added.add(advancementholder);
+-                    if (this.progress.containsKey(advancementholder)) {
+-                        this.progressChanged.add(advancementholder);
+-                    }
++                    this.progressChanged.add(advancementholder);
+                 }
+             } else if (this.visible.remove(advancementholder)) {
+                 removed.add(advancementholder.id());
+@@ -345,6 +456,147 @@ public class PlayerAdvancements {
+         });
+     }
+ 
++    // PillowMC start - shared default listener sets & CoW helpers for SimpleCriterionTrigger
++    @SuppressWarnings("unchecked")
++    private <T extends CriterionTriggerInstance> CriterionTrigger.Listener<T> internedListener(AdvancementHolder holder, String criterion, Criterion<T> crit) {
++        PlayerAdvancements.SharedDefaults defaults = this.sharedDefaults;
++        if (defaults != null) {
++            Map<String, CriterionTrigger.Listener<?>> holderListeners = defaults.internedListeners.get(holder);
++            if (holderListeners != null) {
++                CriterionTrigger.Listener<?> listener = holderListeners.get(criterion);
++                if (listener != null && listener.trigger() == crit.triggerInstance()) {
++                    return (CriterionTrigger.Listener<T>) listener;
++                }
++            }
++        }
++        return new CriterionTrigger.Listener<>(crit.triggerInstance(), holder, criterion);
++    }
++
++    @SuppressWarnings("unchecked")
++    public <T extends CriterionTriggerInstance> @Nullable Set<CriterionTrigger.Listener<T>> pillowGetSharedListeners(CriterionTrigger<T> trigger) {
++        PlayerAdvancements.SharedDefaults defaults = this.sharedDefaults;
++        if (defaults == null) {
++            return null;
++        }
++        return (Set<CriterionTrigger.Listener<T>>) (Set<?>) defaults.defaultListeners.get(trigger);
++    }
++
++    public boolean pillowHasSharedListeners(CriterionTrigger<?> trigger) {
++        PlayerAdvancements.SharedDefaults defaults = this.sharedDefaults;
++        return defaults != null && defaults.defaultListeners.containsKey(trigger);
++    }
++
++    @SuppressWarnings("unchecked")
++    public <T extends CriterionTriggerInstance> HashSet<CriterionTrigger.Listener<T>> pillowCopyDefaultListeners(CriterionTrigger<T> trigger) {
++        HashSet<CriterionTrigger.Listener<T>> copy = new HashSet<>();
++        PlayerAdvancements.SharedDefaults defaults = this.sharedDefaults;
++        if (defaults != null) {
++            List<CriterionTrigger.Listener<?>> entries = defaults.defaultInsertionOrder.get(trigger);
++            if (entries != null) {
++                for (int i = 0, n = entries.size(); i < n; ++i) {
++                    copy.add((CriterionTrigger.Listener<T>) entries.get(i));
++                }
++            }
++        }
++        return copy;
++    }
++
++    private static PlayerAdvancements.SharedDefaults getSharedDefaults(ServerAdvancementManager manager) {
++        AdvancementTree tree = manager.tree();
++        Collection<AdvancementHolder> all = manager.getAllAdvancements();
++        Object raw = manager.pillowSharedDefaults;
++        if (raw instanceof PlayerAdvancements.SharedDefaults cached && cached.tree == tree && cached.matchesExact(all)) {
++            return cached;
++        }
++        PlayerAdvancements.SharedDefaults built = new PlayerAdvancements.SharedDefaults(tree, all);
++        manager.pillowSharedDefaults = built;
++        return built;
++    }
++
++    private static final class SharedDefaults {
++
++        final AdvancementTree tree;
++        final AdvancementHolder[] snapshot;
++        final IdentityHashMap<CriterionTrigger<?>, Set<CriterionTrigger.Listener<?>>> defaultListeners;
++        final IdentityHashMap<CriterionTrigger<?>, List<CriterionTrigger.Listener<?>>> defaultInsertionOrder;
++        final IdentityHashMap<AdvancementHolder, Map<String, CriterionTrigger.Listener<?>>> internedListeners;
++        final List<AdvancementHolder> autoTriggerAdvancements;
++        final boolean hasCustomTriggers;
++
++        @SuppressWarnings({"unchecked", "rawtypes"})
++        SharedDefaults(AdvancementTree tree, Collection<AdvancementHolder> all) {
++            this.tree = tree;
++            AdvancementHolder[] arr = all.toArray(new AdvancementHolder[0]);
++            this.snapshot = arr;
++            IdentityHashMap<CriterionTrigger<?>, HashSet<CriterionTrigger.Listener<?>>> builders = new IdentityHashMap<>();
++            IdentityHashMap<CriterionTrigger<?>, ArrayList<CriterionTrigger.Listener<?>>> orderBuilders = new IdentityHashMap<>();
++            IdentityHashMap<AdvancementHolder, Map<String, CriterionTrigger.Listener<?>>> listeners = new IdentityHashMap<>(arr.length);
++            List<AdvancementHolder> auto = new ArrayList<>();
++            boolean custom = false;
++
++            for (AdvancementHolder holder : arr) {
++                Advancement adv = holder.value();
++                Map<String, Criterion<?>> criteria = adv.criteria();
++                if (criteria.isEmpty()) {
++                    auto.add(holder);
++                    continue;
++                }
++                if (adv.requirements().isEmpty()) {
++                    continue;
++                }
++                Set<String> reqNames = adv.requirements().names();
++                Map<String, CriterionTrigger.Listener<?>> holderListeners = new HashMap<>(criteria.size());
++                for (Map.Entry<String, Criterion<?>> entry : criteria.entrySet()) {
++                    String name = entry.getKey();
++                    if (!reqNames.contains(name)) {
++                        continue;
++                    }
++                    Criterion<?> criterion = entry.getValue();
++                    CriterionTrigger.Listener<?> listener = new CriterionTrigger.Listener(criterion.triggerInstance(), holder, name);
++                    holderListeners.put(name, listener);
++                    CriterionTrigger<?> trigger = criterion.trigger();
++                    if (trigger instanceof SimpleCriterionTrigger<?>) {
++                        builders.computeIfAbsent(trigger, (k) -> new HashSet<>()).add(listener);
++                        orderBuilders.computeIfAbsent(trigger, (k) -> new ArrayList<>()).add(listener);
++                    } else if (!(trigger instanceof ImpossibleTrigger)) {
++                        custom = true;
++                    }
++                }
++                if (!holderListeners.isEmpty()) {
++                    listeners.put(holder, holderListeners);
++                }
++            }
++
++            IdentityHashMap<CriterionTrigger<?>, Set<CriterionTrigger.Listener<?>>> frozen = new IdentityHashMap<>(builders.size());
++            for (Map.Entry<CriterionTrigger<?>, HashSet<CriterionTrigger.Listener<?>>> entry : builders.entrySet()) {
++                frozen.put(entry.getKey(), Collections.unmodifiableSet(entry.getValue()));
++            }
++            IdentityHashMap<CriterionTrigger<?>, List<CriterionTrigger.Listener<?>>> frozenOrder = new IdentityHashMap<>(orderBuilders.size());
++            for (Map.Entry<CriterionTrigger<?>, ArrayList<CriterionTrigger.Listener<?>>> entry : orderBuilders.entrySet()) {
++                frozenOrder.put(entry.getKey(), List.copyOf(entry.getValue()));
++            }
++            this.defaultListeners = frozen;
++            this.defaultInsertionOrder = frozenOrder;
++            this.internedListeners = listeners;
++            this.autoTriggerAdvancements = List.copyOf(auto);
++            this.hasCustomTriggers = custom;
++        }
++
++        boolean matchesExact(Collection<AdvancementHolder> all) {
++            if (all.size() != this.snapshot.length) {
++                return false;
++            }
++            int idx = 0;
++            for (AdvancementHolder holder : all) {
++                if (this.snapshot[idx++] != holder) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    }
++    // PillowMC end
++
+     private static record Data(Map<Identifier, AdvancementProgress> map) {
+ 
+         public static final Codec<PlayerAdvancements.Data> CODEC = Codec.unboundedMap(Identifier.CODEC, AdvancementProgress.CODEC).xmap(PlayerAdvancements.Data::new, PlayerAdvancements.Data::map);

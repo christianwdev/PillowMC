@@ -486,7 +486,19 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
             itemSensor.tick(level, nmsFarm);
         }
         var vis = nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES).orElse(NearestVisibleLivingEntities.empty());
-        record(vis.nearbyEntities().size());
+        int nearbyCount;
+        try {
+            try {
+                nearbyCount = ((List<?>) NearestVisibleLivingEntities.class.getMethod("nearbyEntities").invoke(vis)).size();
+            } catch (NoSuchMethodException ignored) {
+                var f = NearestVisibleLivingEntities.class.getDeclaredField("nearbyEntities");
+                f.setAccessible(true);
+                nearbyCount = ((List<?>) f.get(vis)).size();
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        record(nearbyCount);
         check(nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_HOSTILE).isPresent(), "hostile detected");
         check(nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM).isPresent(), "wanted bread detected");
 

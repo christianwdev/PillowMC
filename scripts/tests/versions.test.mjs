@@ -111,16 +111,13 @@ test('audit-report.mjs --all --check passes cleanly across all active versions',
     if (v.version === '1.21.11') {
       assert.equal(v.summary.byKind.common, 5);
       assert.equal(v.summary.byKind.shared, 1);
-      assert.equal(v.summary.byKind.version, 9);
+      assert.equal(v.summary.byKind.version, 10);
+      assert.ok(v.summary.byKind.commonApi >= 5);
     } else {
       assert.equal(v.summary.byKind.common, 8);
       assert.equal(v.summary.byKind.shared, 5);
       assert.ok(v.summary.byKind.version >= 1);
-      if (v.version === '26.3' || v.version === '26.4' || v.version === '26.2' || v.version === '26.1.2') {
-        assert.ok(v.summary.byKind.commonApi >= 5);
-      } else {
-        assert.equal(v.summary.byKind.commonApi, 0);
-      }
+      assert.ok(v.summary.byKind.commonApi >= 5);
     }
     assert.equal(v.summary.errors.length, 0);
   }

@@ -1,0 +1,379 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/Blocks.java b/src/main/java/net/minecraft/world/level/block/Blocks.java
+index b04288c..3a5d469 100644
+--- a/src/main/java/net/minecraft/world/level/block/Blocks.java
++++ b/src/main/java/net/minecraft/world/level/block/Blocks.java
+@@ -2375,17 +2375,367 @@ public class Blocks {
+         return register(id, Block::new, properties);
+     }
+ 
+-    static {
+-        for (Block block : BuiltInRegistries.BLOCK) {
+-            UnmodifiableIterator unmodifiableiterator = block.getStateDefinition().getPossibleStates().iterator();
++    // PillowMC start - deadlock-free bootstrap-scoped parallel BlockStateBase.initCache() state machine
++    public static final class PillowDeferredCache {
++        public static final int STATE_UNSTARTED = 0;
++        public static final int STATE_DEFERRED = 1;
++        public static final int STATE_RUNNING = 2;
++        public static final int STATE_COMPLETED = 3;
++        public static final int STATE_FAILED = 4;
++
++        public static final class StateMachine {
++            private final Object lock = new Object();
++            private final ThreadLocal<Boolean> deferCaches = new ThreadLocal<>();
++            private final ThreadLocal<Boolean> inWorker = new ThreadLocal<>();
++
++            private volatile int state = STATE_UNSTARTED;
++            private volatile boolean deferredUsed;
++            private volatile @org.jspecify.annotations.Nullable Thread ownerThread;
++            private volatile @org.jspecify.annotations.Nullable Throwable failureCause;
++
++            public void enter() {
++                synchronized (this.lock) {
++                    if (this.state == STATE_UNSTARTED) {
++                        this.ownerThread = Thread.currentThread();
++                        this.state = STATE_DEFERRED;
++                    }
++                }
++                this.deferCaches.set(Boolean.TRUE);
++            }
++
++            public boolean isDeferringOnCurrentThread() {
++                return Boolean.TRUE.equals(this.deferCaches.get());
++            }
+ 
+-            while (unmodifiableiterator.hasNext()) {
+-                BlockState blockstate = (BlockState) unmodifiableiterator.next();
++            public boolean isWorkerThread() {
++                return Boolean.TRUE.equals(this.inWorker.get());
++            }
+ 
+-                Block.BLOCK_STATE_REGISTRY.add(blockstate);
+-                blockstate.initCache();
++            public boolean wasDeferred() {
++                return this.deferredUsed;
+             }
++
++            public boolean isCompleted() {
++                return this.state == STATE_COMPLETED;
++            }
++
++            public int state() {
++                return this.state;
++            }
++
++            public void markDeferred() {
++                synchronized (this.lock) {
++                    this.deferredUsed = true;
++                    this.state = STATE_DEFERRED;
++                }
++            }
++
++            public void markCompleted() {
++                synchronized (this.lock) {
++                    this.state = STATE_COMPLETED;
++                    this.ownerThread = null;
++                    this.lock.notifyAll();
++                }
++            }
++
++            public void markRunning() {
++                synchronized (this.lock) {
++                    if (this.state == STATE_DEFERRED) {
++                        this.state = STATE_RUNNING;
++                    }
++                }
++            }
++
++            public void markFailed(Throwable cause) {
++                synchronized (this.lock) {
++                    this.failureCause = cause;
++                    this.state = STATE_FAILED;
++                    this.ownerThread = null;
++                    this.lock.notifyAll();
++                }
++            }
++
++            public void ensureReady() {
++                int s = this.state;
++                if (s == STATE_COMPLETED || s == STATE_UNSTARTED) {
++                    return;
++                }
++                if (Thread.currentThread() == this.ownerThread || Boolean.TRUE.equals(this.inWorker.get())) {
++                    return;
++                }
++                awaitSlowPath();
++            }
++
++            private void awaitSlowPath() {
++                boolean interrupted = false;
++                synchronized (this.lock) {
++                    while (this.state == STATE_DEFERRED || this.state == STATE_RUNNING) {
++                        try {
++                            this.lock.wait();
++                        } catch (InterruptedException ex) {
++                            interrupted = true;
++                        }
++                    }
++                    if (interrupted) {
++                        Thread.currentThread().interrupt();
++                    }
++                    if (this.state == STATE_FAILED) {
++                        throw new IllegalStateException("Deferred BlockStateBase.initCache() failed", this.failureCause);
++                    }
++                }
++            }
++
++            public void exitScope(@org.jspecify.annotations.Nullable Throwable caughtFailure) {
++                this.deferCaches.remove();
++                synchronized (this.lock) {
++                    if (this.state == STATE_DEFERRED) {
++                        this.failureCause = caughtFailure != null ? caughtFailure : new IllegalStateException("Deferred block cache bootstrap exited before completion");
++                        this.state = STATE_FAILED;
++                    }
++                    if (this.ownerThread == Thread.currentThread()) {
++                        this.ownerThread = null;
++                    }
++                    this.lock.notifyAll();
++                }
++            }
++
++            public void finishWith(java.util.function.Supplier<Block[]> blockSupplier, int workerCount, java.util.concurrent.@org.jspecify.annotations.Nullable Executor executor, java.util.function.@org.jspecify.annotations.Nullable Consumer<Block[]> postInit) {
++                synchronized (this.lock) {
++                    if (this.state != STATE_DEFERRED) {
++                        return;
++                    }
++                    this.state = STATE_RUNNING;
++                }
++                try {
++                    Block[] blocks = blockSupplier.get();
++                    if (executor != null) {
++                        runParallelInit(blocks, workerCount, executor);
++                    } else {
++                        runEphemeralParallelInit(blocks, workerCount);
++                    }
++                    if (postInit != null) {
++                        postInit.accept(blocks);
++                    }
++                    markCompleted();
++                } catch (Throwable t) {
++                    markFailed(t);
++                    if (t instanceof RuntimeException re) throw re;
++                    if (t instanceof Error err) throw err;
++                    throw new RuntimeException("Parallel BlockStateBase.initCache() failed", t);
++                }
++            }
++
++            private void runEphemeralParallelInit(Block[] blocks, int workerCount) {
++                int total = blocks.length;
++                int workers = Math.max(1, Math.min(workerCount, total));
++                if (workers <= 1 || total == 0) {
++                    for (int i = 0; i < total; ++i) {
++                        for (BlockState s : blocks[i].getStateDefinition().getPossibleStates()) {
++                            s.initCache();
++                        }
++                    }
++                    return;
++                }
++                int chunk = (total + workers - 1) / workers;
++                int asyncCount = workers - 1;
++                Thread[] threads = new Thread[asyncCount];
++                java.util.concurrent.atomic.AtomicReference<Throwable> workerError = new java.util.concurrent.atomic.AtomicReference<>();
++                int started = 0;
++                Throwable launchError = null;
++                try {
++                    for (int w = 0; w < asyncCount; ++w) {
++                        final int start = w * chunk;
++                        final int end = Math.min(total, start + chunk);
++                        Thread t = Thread.ofPlatform().daemon().name("Pillow-BlockInit-" + (w + 1)).unstarted(() -> {
++                            this.inWorker.set(Boolean.TRUE);
++                            try {
++                                for (int i = start; i < end; ++i) {
++                                    for (BlockState s : blocks[i].getStateDefinition().getPossibleStates()) {
++                                        s.initCache();
++                                    }
++                                }
++                            } catch (Throwable err) {
++                                workerError.compareAndSet(null, err);
++                            } finally {
++                                this.inWorker.remove();
++                            }
++                        });
++                        t.start();
++                        threads[started++] = t;
++                    }
++                    int callerStart = asyncCount * chunk;
++                    for (int i = callerStart; i < total; ++i) {
++                        for (BlockState s : blocks[i].getStateDefinition().getPossibleStates()) {
++                            s.initCache();
++                        }
++                    }
++                } catch (Throwable t) {
++                    launchError = t;
++                } finally {
++                    boolean interrupted = false;
++                    for (int w = 0; w < started; ++w) {
++                        while (true) {
++                            try {
++                                threads[w].join();
++                                break;
++                            } catch (InterruptedException ex) {
++                                interrupted = true;
++                            }
++                        }
++                    }
++                    if (interrupted) {
++                        Thread.currentThread().interrupt();
++                    }
++                }
++                Throwable err = launchError != null ? launchError : workerError.get();
++                if (launchError != null && workerError.get() != null) {
++                    launchError.addSuppressed(workerError.get());
++                }
++                if (err != null) {
++                    if (err instanceof RuntimeException re) throw re;
++                    if (err instanceof Error e) throw e;
++                    throw new RuntimeException("Parallel BlockStateBase.initCache() failed", err);
++                }
++            }
++
++            public void runParallelInit(Block[] blocks, int workerCount, java.util.concurrent.Executor executor) {
++                int total = blocks.length;
++                int workers = Math.max(1, Math.min(workerCount, total));
++                if (workers <= 1 || total == 0) {
++                    for (int i = 0; i < total; ++i) {
++                        for (BlockState s : blocks[i].getStateDefinition().getPossibleStates()) {
++                            s.initCache();
++                        }
++                    }
++                    return;
++                }
++                int chunk = (total + workers - 1) / workers;
++                int asyncCount = workers - 1;
++                java.util.concurrent.CompletableFuture<?>[] tasks = new java.util.concurrent.CompletableFuture<?>[asyncCount];
++                int submitted = 0;
++                Throwable callerError = null;
++                try {
++                    for (int w = 0; w < asyncCount; ++w) {
++                        final int start = w * chunk;
++                        final int end = Math.min(total, start + chunk);
++                        tasks[w] = java.util.concurrent.CompletableFuture.runAsync(() -> {
++                            this.inWorker.set(Boolean.TRUE);
++                            try {
++                                for (int i = start; i < end; ++i) {
++                                    for (BlockState s : blocks[i].getStateDefinition().getPossibleStates()) {
++                                        s.initCache();
++                                    }
++                                }
++                            } finally {
++                                this.inWorker.remove();
++                            }
++                        }, executor);
++                        submitted++;
++                    }
++                    int callerStart = asyncCount * chunk;
++                    for (int i = callerStart; i < total; ++i) {
++                        for (BlockState s : blocks[i].getStateDefinition().getPossibleStates()) {
++                            s.initCache();
++                        }
++                    }
++                } catch (Throwable t) {
++                    callerError = t;
++                } finally {
++                    for (int w = 0; w < submitted; ++w) {
++                        try {
++                            tasks[w].join();
++                        } catch (java.util.concurrent.CompletionException ex) {
++                            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
++                            if (callerError == null) {
++                                callerError = cause;
++                            } else {
++                                callerError.addSuppressed(cause);
++                            }
++                        } catch (Throwable ex) {
++                            if (callerError == null) {
++                                callerError = ex;
++                            } else {
++                                callerError.addSuppressed(ex);
++                            }
++                        }
++                    }
++                }
++                if (callerError != null) {
++                    if (callerError instanceof RuntimeException re) throw re;
++                    if (callerError instanceof Error err) throw err;
++                    throw new RuntimeException("Parallel BlockStateBase.initCache() failed", callerError);
++                }
++            }
++        }
++
++        private static final StateMachine INSTANCE = new StateMachine();
++
++        private PillowDeferredCache() {}
++
++        public static void enter() {
++            INSTANCE.enter();
++        }
++
++        public static boolean isWorkerThread() {
++            return INSTANCE.isWorkerThread();
++        }
++
++        public static boolean wasDeferred() {
++            return INSTANCE.wasDeferred();
++        }
++
++        public static boolean isCompleted() {
++            return INSTANCE.isCompleted();
++        }
++
++        public static void ensureReady() {
++            INSTANCE.ensureReady();
++        }
++
++        public static void finish() {
++            int maxWorkers = Math.min(Runtime.getRuntime().availableProcessors(), Math.max(1, BuiltInRegistries.BLOCK.size() / 32));
++            INSTANCE.finishWith(() -> {
++                java.util.ArrayList<Block> list = new java.util.ArrayList<>(BuiltInRegistries.BLOCK.size());
++                for (Block block : BuiltInRegistries.BLOCK) {
++                    list.add(block);
++                }
++                return list.toArray(new Block[0]);
++            }, maxWorkers, null, (blocks) -> {
++                for (Block block : blocks) {
++                    for (BlockState blockstate : block.getStateDefinition().getPossibleStates()) {
++                        Block.BLOCK_STATE_REGISTRY.add(blockstate);
++                    }
++                }
++            });
++        }
++
++        public static void exitScope(@org.jspecify.annotations.Nullable Throwable caughtFailure) {
++            INSTANCE.exitScope(caughtFailure);
++        }
++
++        public static void runParallelInit(Block[] blocks, int workerCount, java.util.concurrent.Executor executor) {
++            INSTANCE.runParallelInit(blocks, workerCount, executor);
+         }
++    }
++    // PillowMC end
++
++    static {
++        // PillowMC start - defer BlockStateBase.initCache() and BLOCK_STATE_REGISTRY publication when invoked inside Bootstrap.bootStrap()
++        if (PillowDeferredCache.INSTANCE.isDeferringOnCurrentThread()) {
++            PillowDeferredCache.INSTANCE.markDeferred();
++        } else {
++            for (Block block : BuiltInRegistries.BLOCK) {
++                UnmodifiableIterator unmodifiableiterator = block.getStateDefinition().getPossibleStates().iterator();
+ 
++                while (unmodifiableiterator.hasNext()) {
++                    BlockState blockstate = (BlockState) unmodifiableiterator.next();
++
++                    Block.BLOCK_STATE_REGISTRY.add(blockstate);
++                    blockstate.initCache();
++                }
++            }
++            PillowDeferredCache.INSTANCE.markCompleted();
++        }
++        // PillowMC end
+     }
+ }

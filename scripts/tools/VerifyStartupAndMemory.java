@@ -1272,7 +1272,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         ClientboundLevelChunkWithLightPacket beEscapePacket =
                 new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), (BitSet) null, (BitSet) null);
         getChunkData(beEscapePacket).markPillowShared(beEscapePacket);
-        triggerBlockEntityTagEscape(getChunkData(beEscapePacket), chunk.getPos().x(), chunk.getPos().z());
+        triggerBlockEntityTagEscape(getChunkData(beEscapePacket), chunkCoord(chunk.getPos(), "x"), chunkCoord(chunk.getPos(), "z"));
         check(!getChunkData(beEscapePacket).isPillowShared(beEscapePacket),
                 "Calling forEachBlockEntityTag() must immediately disable shared wire cache");
 
@@ -1411,6 +1411,14 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
         } finally {
             ch.finishAndReleaseAll();
+        }
+    }
+
+    private static int chunkCoord(Object chunkPos, String name) throws Exception {
+        try {
+            return (Integer) chunkPos.getClass().getMethod(name).invoke(chunkPos);
+        } catch (NoSuchMethodException ignored) {
+            return chunkPos.getClass().getField(name).getInt(chunkPos);
         }
     }
 

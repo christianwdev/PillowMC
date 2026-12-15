@@ -1,0 +1,77 @@
+diff --git a/src/main/java/net/minecraft/server/ReloadableServerResources.java b/src/main/java/net/minecraft/server/ReloadableServerResources.java
+index 3eab17d..8c0a8d5 100644
+--- a/src/main/java/net/minecraft/server/ReloadableServerResources.java
++++ b/src/main/java/net/minecraft/server/ReloadableServerResources.java
+@@ -27,16 +27,20 @@ public class ReloadableServerResources {
+     private final RecipeManager recipes;
+     private final ServerAdvancementManager advancements;
+     private final ServerFunctionLibrary functionLibrary;
+-    private final List<Registry.PendingTags<?>> postponedTags;
++    // PillowMC start - release startup-only tag list after apply
++    private @org.jspecify.annotations.Nullable List<Registry.PendingTags<?>> postponedTags;
++    // PillowMC end
+ 
+-    private ReloadableServerResources(LayeredRegistryAccess<RegistryLayer> fullLayers, HolderLookup.Provider loadingContext, FeatureFlagSet enabledFeatures, Commands.CommandSelection commandSelection, List<Registry.PendingTags<?>> postponedTags, PermissionSet functionCompilationPermissions) {
++    // PillowMC start - construct resource subsystems concurrently without nested blocking joins
++    private ReloadableServerResources(LayeredRegistryAccess<RegistryLayer> fullLayers, List<Registry.PendingTags<?>> postponedTags, RecipeManager recipes, Commands commands, ServerAdvancementManager advancements, PermissionSet functionCompilationPermissions) {
+         this.fullRegistryHolder = new ReloadableServerRegistries.Holder(fullLayers.compositeAccess());
+         this.postponedTags = postponedTags;
+-        this.recipes = new RecipeManager(loadingContext);
+-        this.commands = new Commands(commandSelection, CommandBuildContext.simple(loadingContext, enabledFeatures));
+-        this.advancements = new ServerAdvancementManager(loadingContext);
++        this.recipes = recipes;
++        this.commands = commands;
++        this.advancements = advancements;
+         this.functionLibrary = new ServerFunctionLibrary(functionCompilationPermissions, this.commands.getDispatcher());
+     }
++    // PillowMC end
+ 
+     public ServerFunctionLibrary getFunctionLibrary() {
+         return this.functionLibrary;
+@@ -64,15 +68,42 @@ public class ReloadableServerResources {
+ 
+     public static CompletableFuture<ReloadableServerResources> loadResources(ResourceManager resourceManager, LayeredRegistryAccess<RegistryLayer> contextLayers, List<Registry.PendingTags<?>> updatedContextTags, FeatureFlagSet enabledFeatures, Commands.CommandSelection commandSelection, PermissionSet functionCompilationPermissions, Executor backgroundExecutor, Executor mainThreadExecutor) {
+         return ReloadableServerRegistries.reload(contextLayers, updatedContextTags, resourceManager, backgroundExecutor).thenCompose((reloadableserverregistries_loadresult) -> {
+-            ReloadableServerResources reloadableserverresources = new ReloadableServerResources(reloadableserverregistries_loadresult.layers(), reloadableserverregistries_loadresult.lookupWithUpdatedTags(), enabledFeatures, commandSelection, updatedContextTags, functionCompilationPermissions);
++            // PillowMC start - construct RecipeManager, Commands, and ServerAdvancementManager concurrently without nested blocking joins
++            HolderLookup.Provider lookup = reloadableserverregistries_loadresult.lookupWithUpdatedTags();
++            CompletableFuture<RecipeManager> recipesFuture = CompletableFuture.supplyAsync(() -> {
++                return new RecipeManager(lookup);
++            }, backgroundExecutor);
++            CompletableFuture<Commands> commandsFuture = CompletableFuture.supplyAsync(() -> {
++                return new Commands(commandSelection, CommandBuildContext.simple(lookup, enabledFeatures));
++            }, backgroundExecutor);
++            CompletableFuture<ServerAdvancementManager> advancementsFuture = CompletableFuture.supplyAsync(() -> {
++                return new ServerAdvancementManager(lookup);
++            }, backgroundExecutor);
+ 
+-            return SimpleReloadInstance.create(resourceManager, reloadableserverresources.listeners(), backgroundExecutor, mainThreadExecutor, ReloadableServerResources.DATA_RELOAD_INITIAL_TASK, ReloadableServerResources.LOGGER.isDebugEnabled()).done().thenApply((object) -> {
+-                return reloadableserverresources;
++            return CompletableFuture.allOf(recipesFuture, commandsFuture, advancementsFuture).thenCompose((ignored) -> {
++                ReloadableServerResources reloadableserverresources = new ReloadableServerResources(
++                        reloadableserverregistries_loadresult.layers(),
++                        updatedContextTags,
++                        recipesFuture.join(),
++                        commandsFuture.join(),
++                        advancementsFuture.join(),
++                        functionCompilationPermissions);
++
++                return SimpleReloadInstance.create(resourceManager, reloadableserverresources.listeners(), backgroundExecutor, mainThreadExecutor, ReloadableServerResources.DATA_RELOAD_INITIAL_TASK, ReloadableServerResources.LOGGER.isDebugEnabled()).done().thenApply((object) -> {
++                    return reloadableserverresources;
++                });
+             });
++            // PillowMC end
+         });
+     }
+ 
+     public void updateStaticRegistryTags() {
+-        this.postponedTags.forEach(Registry.PendingTags::apply);
++        // PillowMC start - release startup-only tag list once applied
++        List<Registry.PendingTags<?>> tags = this.postponedTags;
++        if (tags != null) {
++            tags.forEach(Registry.PendingTags::apply);
++            this.postponedTags = null;
++        }
++        // PillowMC end
+     }
+ }

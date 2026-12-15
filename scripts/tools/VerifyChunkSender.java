@@ -60,14 +60,28 @@ public final class VerifyChunkSender extends JavaPlugin implements Listener {
         getLogger().info("FLIGHT_SPEED_" + multiplier + "X");
     }
 
+    private static long chunkKey(ChunkPos pos) {
+        try {
+            return (Long) ChunkPos.class.getMethod("pack").invoke(pos);
+        } catch (NoSuchMethodException ignored) {
+            try {
+                return (Long) ChunkPos.class.getMethod("toLong").invoke(pos);
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     // A completed sendSync future makes the holder readable before its main-thread
     // continuation runs. Replay that continuation after delivery to the real client.
     private void verifyDelayedReady(ServerPlayer player) {
         var pos = player.chunkPosition();
         var sender = player.connection.chunkSender;
-        if (!player.getChunkTrackingView().contains(pos) || sender.isPending(pos.pack())) return;
+        if (!player.getChunkTrackingView().contains(pos) || sender.isPending(chunkKey(pos))) return;
         var map = player.level().getChunkSource().chunkMap;
-        var holder = map.getUpdatingChunkIfPresent(pos.pack());
+        var holder = map.getUpdatingChunkIfPresent(chunkKey(pos));
         if (holder == null || holder.getChunkToSend() == null) return;
         testedLateReady = true;
         try {
@@ -77,7 +91,7 @@ public final class VerifyChunkSender extends JavaPlugin implements Listener {
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
-        if (sender.isPending(pos.pack())) throw new AssertionError("Late readiness requeued " + pos);
+        if (sender.isPending(chunkKey(pos))) throw new AssertionError("Late readiness requeued " + pos);
         getLogger().info("LATE_READY_OK " + pos);
     }
 
@@ -95,7 +109,7 @@ public final class VerifyChunkSender extends JavaPlugin implements Listener {
         var ready = new ArrayList<ChunkPos>();
         for (int x = -2; x <= 2; x++) for (int z = -2; z <= 2; z++) {
             var pos = new ChunkPos(x, z);
-            if (map.getChunkToSend(pos.pack()) == null) throw new AssertionError("Fixture not ready " + pos);
+            if (map.getChunkToSend(chunkKey(pos)) == null) throw new AssertionError("Fixture not ready " + pos);
             ready.add(pos);
         }
         var random = new Random(114862L);
@@ -103,13 +117,13 @@ public final class VerifyChunkSender extends JavaPlugin implements Listener {
             boolean memory = trial % 11 == 0;
             var sender = new PlayerChunkSender(memory);
             var center = new ChunkPos(100 + random.nextInt(40), -100 - random.nextInt(40));
-            if (map.getChunkToSend(center.pack()) != null) throw new AssertionError("Fixture unexpectedly loaded");
+            if (map.getChunkToSend(chunkKey(center)) != null) throw new AssertionError("Fixture unexpectedly loaded");
             // This unavailable position is nearer than every ready chunk. It must not use a slot.
             sender.markChunkPendingToSend(center);
             Collections.shuffle(ready, random);
             for (var pos : ready) {
                 sender.markChunkPendingToSend(pos);
-                sender.markChunkPendingToSend(map.getChunkToSend(pos.pack()));
+                sender.markChunkPendingToSend(map.getChunkToSend(chunkKey(pos)));
             }
             int cap = trial % 32;
             quota.setFloat(sender, cap + 0.5F);
@@ -123,14 +137,14 @@ public final class VerifyChunkSender extends JavaPlugin implements Listener {
                 if (!delivered.add(chunk.getPos())) throw new AssertionError("Duplicate " + chunk.getPos());
             }
             for (var pos : ready) {
-                if (sender.isPending(pos.pack()) == delivered.contains(pos)) throw new AssertionError("Queue mismatch " + pos);
+                if (sender.isPending(chunkKey(pos)) == delivered.contains(pos)) throw new AssertionError("Queue mismatch " + pos);
             }
             quota.setFloat(sender, 64);
             var rest = collect(method, sender, map, center);
             if (rest.size() != ready.size() - sent.size()) throw new AssertionError("Missing remainder");
-            if (!sender.isPending(center.pack())) throw new AssertionError("Dropped waiting chunk");
+            if (!sender.isPending(chunkKey(center))) throw new AssertionError("Dropped waiting chunk");
             sender.dropChunk(null, center); // Pending drops must never dereference the connection.
-            if (sender.isPending(center.pack())) throw new AssertionError("Stale after drop");
+            if (sender.isPending(chunkKey(center))) throw new AssertionError("Stale after drop");
         }
         getLogger().info("SENDER_OK 500 batches, unavailable nearest, ties, duplicates, quotas, retry and drop");
     }

@@ -1,0 +1,279 @@
+diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
+index b8b0c5637..adb3eb964 100644
+--- a/src/main/java/net/minecraft/server/MinecraftServer.java
++++ b/src/main/java/net/minecraft/server/MinecraftServer.java
+@@ -38,6 +38,7 @@ import java.util.UUID;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.Executor;
+ import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.atomic.AtomicLong;
+ import java.util.concurrent.atomic.AtomicReference;
+ import java.util.concurrent.locks.LockSupport;
+ import java.util.function.BooleanSupplier;
+@@ -275,11 +276,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private @Nullable GameProfile singleplayerProfile;
+     private boolean isDemo;
+     private volatile boolean isReady;
++    public volatile int pillowCompletedTickCount;
++    private long pillowLastSlowTickWarnNanos;
++    // Low word counts active submitters. The high word changes on every completed
++    // enqueue, including ones that start and finish during the final empty poll.
++    private static final long TASKS_CLOSED = -1L;
++    private final AtomicLong taskSubmissions = new AtomicLong();
++    private volatile Thread stoppingThread;
+     private long lastOverloadWarningNanos;
+     protected final Services services;
+     private final NotificationManager notificationManager;
+     private final ServerActivityMonitor serverActivityMonitor;
+     private long lastServerStatus;
++    public static volatile @Nullable Thread pillowMainThread;
+     public final Thread serverThread;
+     private long lastTickNanos;
+     private long taskExecutionStartNanos;
+@@ -386,6 +395,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             this.packRepository = packRepository;
+             this.resources = new MinecraftServer.ReloadableResources(worldStem.resourceManager(), worldStem.dataPackResources());
+             this.services = services;
++            if (services != null) {
++                org.bukkit.craftbukkit.profile.CraftProfileProperty.setSharedKeys(services.servicesKeySet());
++            }
+             // this.connection = new ServerConnection(this); // Spigot
+             this.tickRateManager = new ServerTickRateManager(this);
+             this.levelLoadListener = levelLoadListener;
+@@ -397,6 +409,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+             this.structureTemplateManager = new StructureTemplateManager(worldStem.resourceManager(), storageSource, fixerUpper, holdergetter);
+             this.serverThread = serverThread;
++            pillowMainThread = serverThread;
+             this.executor = Util.backgroundExecutor();
+             this.potionBrewing = PotionBrewing.bootstrap(this.worldData.enabledFeatures());
+             this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
+@@ -977,6 +990,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+ 
+         MinecraftServer.LOGGER.info("Saving worlds");
++        org.spigotmc.PillowCommand.cancelAllOnShutdown();
+ 
+         for (ServerLevel serverlevel : this.getAllLevels()) {
+             if (serverlevel != null) {
+@@ -1000,6 +1014,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+ 
+         this.saveAllChunks(false, true, false);
++        this.drainStoppingTasks();
+ 
+         for (ServerLevel serverlevel2 : this.getAllLevels()) {
+             if (serverlevel2 != null) {
+@@ -1092,6 +1107,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                         this.lastOverloadWarningNanos = this.nextTickTimeNanos;
+                     }
+                 }
++                // PillowMC: release idle worker storage without clearing in-use arrays or requesting GC.
++                int pillowSweepTicks = org.spigotmc.PillowConfig.idleScratchSweepTicks();
++                if (tickCount % pillowSweepTicks == 0) net.minecraft.util.IdleScratch.sweep();
++                net.minecraft.util.PillowMemoryGovernor.onServerTick(this.smoothedTickTimeMillis, this.tickCount);
+                 // Spigot start
+                 if ( tickCount++ % SAMPLE_INTERVAL == 0 )
+                 {
+@@ -1152,7 +1171,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     this.endMetricsRecordingTick();
+                 }
+ 
+-                this.isReady = true;
++                if (!this.isReady) {
++                    this.isReady = true;
++                    net.minecraft.util.PillowMemoryGovernor.onServerReady();
++                    org.spigotmc.PillowCommand.logStartupSummary(this);
++                    if (org.spigotmc.PillowConfig.startupSummary()) {
++                        MinecraftServer.LOGGER.info("[PillowMC] Memory governor: AutoRAM={} | DFU={}",
++                                net.minecraft.util.PillowMemoryGovernor.statusSummary(),
++                                net.minecraft.util.datafix.DataFixers.isInitialized() ? "loaded" : "lazy");
++                    }
++                }
+                 JvmProfiler.INSTANCE.onServerTick(this.smoothedTickTimeMillis);
+             }
+         } catch (Throwable throwable2) {
+@@ -1416,6 +1444,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         SpigotTimings.serverTickTimer.startTiming(); // Spigot
+         ++this.tickCount;
++        // PillowMC start - ServerTickStartEvent (zero steady-state allocation when unused)
++        if (dev.pillowmc.api.event.server.ServerTickStartEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            this.server.getPluginManager().callEvent(new dev.pillowmc.api.event.server.ServerTickStartEvent(this.tickCount));
++        }
++        // PillowMC end
+         this.tickRateManager.tick();
+         this.tickChildren(haveTime);
+         if (i - this.lastServerStatus >= MinecraftServer.STATUS_EXPIRE_TIME_NANOS) {
+@@ -1428,6 +1461,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             this.autoSave();
+         }
+ 
++        // PillowMC start - ServerTickEndEvent (zero steady-state allocation when unused)
++        if (dev.pillowmc.api.event.server.ServerTickEndEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            long pillowEndNanos = Util.getNanos();
++            double pillowDurationMs = (pillowEndNanos - i) * 1.0E-6D;
++            long pillowRemainingNanos = this.nextTickTimeNanos - pillowEndNanos;
++            this.server.getPluginManager().callEvent(new dev.pillowmc.api.event.server.ServerTickEndEvent(this.tickCount, pillowDurationMs, pillowRemainingNanos));
++        }
++        // PillowMC end
++
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("tallying");
+@@ -1437,7 +1479,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.aggregatedTickTimesNanos -= this.tickTimesNanos[l];
+         this.aggregatedTickTimesNanos += k;
+         this.tickTimesNanos[l] = k;
++        this.pillowCompletedTickCount = this.tickCount;
+         this.smoothedTickTimeMillis = this.smoothedTickTimeMillis * 0.8F + (float) k / (float) TimeUtil.NANOSECONDS_PER_MILLISECOND * 0.19999999F;
++        int pillowSlowWarnMs = org.spigotmc.PillowConfig.slowTickWarningMs();
++        if (pillowSlowWarnMs > 0 && k >= (long) pillowSlowWarnMs * 1_000_000L) {
++            long nowWarn = i + k;
++            if (nowWarn - this.pillowLastSlowTickWarnNanos >= 5_000_000_000L) {
++                this.pillowLastSlowTickWarnNanos = nowWarn;
++                MinecraftServer.LOGGER.warn("[PillowMC] Slow tick #{}: {} ms (threshold: {} ms, players: {})",
++                        this.tickCount, String.format(Locale.ROOT, "%.2f", k / 1_000_000.0), pillowSlowWarnMs, this.getPlayerCount());
++            }
++        }
+         this.logTickMethodTime(i);
+         profilerfiller.pop();
+         SpigotTimings.serverTickTimer.stopTiming(); // Spigot
+@@ -1626,9 +1678,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         profilerfiller.popPush("send chunks");
+ 
+-        for (ServerPlayer serverplayer : this.playerList.getPlayers()) {
+-            serverplayer.connection.chunkSender.sendNextChunks(serverplayer);
+-            serverplayer.connection.resumeFlushing();
++        List<ServerPlayer> chunkSendPlayers = this.playerList.getPlayers();
++        java.util.IdentityHashMap<net.minecraft.world.level.chunk.LevelChunk, net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket> chunkPacketCache =
++                chunkSendPlayers.size() > 1 ? this.pillowChunkPacketBatchCache : null;
++        try {
++            for (ServerPlayer serverplayer : chunkSendPlayers) {
++                serverplayer.connection.chunkSender.sendNextChunks(serverplayer, chunkPacketCache);
++                serverplayer.connection.resumeFlushing();
++            }
++        } finally {
++            if (chunkPacketCache != null && !chunkPacketCache.isEmpty()) {
++                chunkPacketCache.clear();
++            }
+         }
+ 
+         profilerfiller.pop();
+@@ -1803,11 +1864,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.singleplayerProfile != null;
+     }
+ 
++    // PillowMC: batch-scoped immutable chunk packet cache (only populated within the 4-line send-chunks loop; zero cross-tick retention).
++    private final java.util.IdentityHashMap<net.minecraft.world.level.chunk.LevelChunk, net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket> pillowChunkPacketBatchCache = new java.util.IdentityHashMap<>(32);
++    // PillowMC: async RSA keypair pre-generation started right after EULA check so initializeKeyPair() finishes in 0 ms.
++    private static volatile @Nullable CompletableFuture<KeyPair> pillowPrecomputedKeyPair;
++
++    public static void pillowStartAsyncKeyPairGeneration() {
++        if (pillowPrecomputedKeyPair != null) {
++            return;
++        }
++        pillowPrecomputedKeyPair = CompletableFuture.supplyAsync(() -> {
++            try {
++                return Crypt.generateKeyPair();
++            } catch (CryptException cryptexception) {
++                throw new java.util.concurrent.CompletionException(cryptexception);
++            }
++        }, Util.backgroundExecutor());
++    }
++
+     protected void initializeKeyPair() {
+         MinecraftServer.LOGGER.info("Generating keypair");
+ 
+         try {
+-            this.keyPair = Crypt.generateKeyPair();
++            CompletableFuture<KeyPair> future = pillowPrecomputedKeyPair;
++            pillowPrecomputedKeyPair = null;
++            if (future != null) {
++                this.keyPair = future.join();
++            } else {
++                this.keyPair = Crypt.generateKeyPair();
++            }
++        } catch (java.util.concurrent.CompletionException completionexception) {
++            throw new IllegalStateException("Failed to generate key pair", completionexception.getCause() != null ? completionexception.getCause() : completionexception);
+         } catch (CryptException cryptexception) {
+             throw new IllegalStateException("Failed to generate key pair", cryptexception);
+         }
+@@ -1988,9 +2075,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return 29999984;
+     }
+ 
++    private void drainStoppingTasks() {
++        // managedBlock ignores tick deadlines. Poll the server queue directly so
++        // the empty check never scans the backlog or starts unrelated chunk work.
++        this.managedBlock(() -> {
++            for (;;) {
++                long stamp = this.taskSubmissions.get();
++                if (stamp == TASKS_CLOSED) return true;
++                if (super.pollTask()) continue;
++                if ((int) stamp == 0 && this.taskSubmissions.compareAndSet(stamp, TASKS_CLOSED)) {
++                    this.stoppingThread = Thread.currentThread();
++                    return true;
++                }
++                // A producer may be descheduled between reservation and enqueue.
++                if ((int) stamp != 0) LockSupport.parkNanos(BLOCK_TIME_NANOS);
++            }
++        });
++    }
++
++    @Override
++    public void schedule(TickTask task) {
++        long stamp;
++        do {
++            stamp = this.taskSubmissions.get();
++            if (stamp == TASKS_CLOSED) throw new RejectedExecutionException("Server task queue closed");
++        } while (!this.taskSubmissions.compareAndSet(stamp, stamp + 1));
++        try {
++            super.schedule(task);
++        } finally {
++            this.taskSubmissions.addAndGet((1L << 32) - 1);
++        }
++    }
++
+     @Override
+     public boolean scheduleExecutables() {
+-        return super.scheduleExecutables() && !this.isStopped();
++        Thread stopping = this.stoppingThread;
++        if (stopping != null) return Thread.currentThread() != stopping && !this.isSameThread();
++        return !this.isSameThread() || super.scheduleExecutables();
+     }
+ 
+     @Override
+@@ -2514,6 +2635,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.worldData;
+     }
+ 
++    // PillowMC start - canonical clientbound game ProtocolInfo shared across player connections for wire-frame caching
++    private record PillowBoundProtocol(RegistryAccess.Frozen registry, net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> protocol) {}
++    private volatile @Nullable PillowBoundProtocol pillowClientboundGameProtocol;
++
++    public net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> getPillowClientboundGameProtocol() {
++        RegistryAccess.Frozen current = this.registryAccess();
++        PillowBoundProtocol cached = this.pillowClientboundGameProtocol;
++        if (cached != null && cached.registry() == current) {
++            return cached.protocol();
++        }
++        synchronized (this) {
++            current = this.registryAccess();
++            cached = this.pillowClientboundGameProtocol;
++            if (cached != null && cached.registry() == current) {
++                return cached.protocol();
++            }
++            net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ClientGamePacketListener> bound =
++                    net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE.bind(
++                            net.minecraft.network.RegistryFriendlyByteBuf.decorator(current));
++            this.pillowClientboundGameProtocol = new PillowBoundProtocol(current, bound);
++            return bound;
++        }
++    }
++    // PillowMC end
++
+     public RegistryAccess.Frozen registryAccess() {
+         return this.registries.compositeAccess();
+     }

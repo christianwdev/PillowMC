@@ -1,0 +1,64 @@
+diff --git a/src/main/java/net/minecraft/server/level/ServerPlayer.java b/src/main/java/net/minecraft/server/level/ServerPlayer.java
+index e9339242d..c533dadd1 100644
+--- a/src/main/java/net/minecraft/server/level/ServerPlayer.java
++++ b/src/main/java/net/minecraft/server/level/ServerPlayer.java
+@@ -260,6 +260,23 @@ public class ServerPlayer extends Player {
+     public ServerGamePacketListenerImpl connection;
+     public final MinecraftServer server;
+     public final ServerPlayerGameMode gameMode;
++    // PillowMC: hot-path caches for isSpectator(), LivingEntity.getHealth(), and LocalMobCapCalculator
++    public boolean pillowSpectator;
++    public double pillowBukkitHealth = 20.0D;
++    public int pillowListIndex = -1;
++    // PillowMC start - Developer Experience player metadata
++    public volatile @Nullable String pillowClientBrand;
++    public boolean pillowLastRespawnBedSpawn;
++    public boolean pillowLastRespawnAnchorSpawn;
++    // PillowMC end
++
++    public boolean pillowHasStandardCraftPlayer() {
++        org.bukkit.craftbukkit.entity.CraftEntity be = this.pillowRawBukkitEntity();
++        return this.getClass() == ServerPlayer.class
++                && be != null
++                && be.getClass() == org.bukkit.craftbukkit.entity.CraftPlayer.class
++                && be.pillowRawHandle() == this;
++    }
+     private final PlayerAdvancements advancements;
+     private final ServerStatsCounter stats;
+     private float lastRecordedHealthAndAbsorption = Float.MIN_VALUE;
+@@ -1310,6 +1327,10 @@ public class ServerPlayer extends Player {
+         Location location = CraftLocation.toBukkit(teleportTransition.position(), teleportTransition.newLevel().getWorld(), teleportTransition.yRot(), teleportTransition.xRot());
+ 
+         PlayerRespawnEvent respawnEvent = new PlayerRespawnEvent(respawnPlayer, location, isBedSpawn, isAnchorSpawn, reason);
++        // PillowMC start - Preserve bed/anchor flags for PlayerPostRespawnEvent
++        this.pillowLastRespawnBedSpawn = isBedSpawn;
++        this.pillowLastRespawnAnchorSpawn = isAnchorSpawn;
++        // PillowMC end
+         this.level().getCraftServer().getPluginManager().callEvent(respawnEvent);
+         // Spigot Start
+         if (this.connection.isDisconnected()) {
+@@ -1457,6 +1478,10 @@ public class ServerPlayer extends Player {
+                 LevelData leveldata = serverlevel.getLevelData();
+ 
+                 this.connection.send(new ClientboundRespawnPacket(this.createCommonSpawnInfo(serverlevel), (byte) 3));
++                // PillowMC start - Sync per-world view & simulation distance on cross-world teleports
++                this.connection.send(new net.minecraft.network.protocol.game.ClientboundSetChunkCacheRadiusPacket(serverlevel.spigotConfig.viewDistance));
++                this.connection.send(new net.minecraft.network.protocol.game.ClientboundSetSimulationDistancePacket(serverlevel.spigotConfig.simulationDistance));
++                // PillowMC end
+                 this.connection.send(new ClientboundChangeDifficultyPacket(leveldata.getDifficulty(), leveldata.isDifficultyLocked()));
+                 PlayerList playerlist = this.server.getPlayerList();
+ 
+@@ -2235,6 +2260,13 @@ public class ServerPlayer extends Player {
+         }
+     }
+ 
++    @Override
++    public boolean isSpectator() {
++        return this.getClass() == ServerPlayer.class && this.gameMode.getClass() == ServerPlayerGameMode.class
++                ? this.pillowSpectator
++                : super.isSpectator();
++    }
++
+     @Override
+     public GameType gameMode() {
+         return this.gameMode.getGameModeForPlayer();

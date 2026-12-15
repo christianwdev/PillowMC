@@ -37,13 +37,16 @@ public final class VerifyPacketCompression {
             result.writeBytes(input);
         } else {
             byte[] scratch = new byte[8192];
-            try (var compressor = new Deflater()) {
+            var compressor = new Deflater();
+            try {
                 compressor.setInput(input);
                 compressor.finish();
                 while (!compressor.finished()) {
                     int n = compressor.deflate(scratch);
                     result.write(scratch, 0, n);
                 }
+            } finally {
+                compressor.end();
             }
         }
         return result.toByteArray();
@@ -87,11 +90,14 @@ public final class VerifyPacketCompression {
                 if (n != 0 || !Arrays.equals(data, payload)) throw new AssertionError("Changed raw packet");
             } else {
                 if (n != data.length) throw new AssertionError("Wrong length");
-                try (var inflater = new Inflater()) {
+                var inflater = new Inflater();
+                try {
                     inflater.setInput(payload);
                     byte[] copy = new byte[n + 1];
                     if (inflater.inflate(copy) != n || !inflater.finished() || inflater.getRemaining() != 0
                             || !Arrays.equals(data, 0, n, copy, 0, n)) throw new AssertionError("Bad zlib stream");
+                } finally {
+                    inflater.end();
                 }
             }
         } finally {

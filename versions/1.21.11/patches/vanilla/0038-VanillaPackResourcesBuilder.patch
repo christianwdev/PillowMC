@@ -1,0 +1,133 @@
+diff --git a/src/main/java/net/minecraft/server/packs/VanillaPackResourcesBuilder.java b/src/main/java/net/minecraft/server/packs/VanillaPackResourcesBuilder.java
+index 2d0c53d..e84afb4 100644
+--- a/src/main/java/net/minecraft/server/packs/VanillaPackResourcesBuilder.java
++++ b/src/main/java/net/minecraft/server/packs/VanillaPackResourcesBuilder.java
+@@ -30,41 +30,72 @@ public class VanillaPackResourcesBuilder {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     public static Consumer<VanillaPackResourcesBuilder> developmentConfig = (vanillapackresourcesbuilder) -> {
+     };
+-    private static final Map<PackType, Path> ROOT_DIR_BY_TYPE = (Map) Util.make(() -> {
+-        synchronized (VanillaPackResources.class) {
+-            ImmutableMap.Builder<PackType, Path> immutablemap_builder = ImmutableMap.builder();
+-
+-            for (PackType packtype : PackType.values()) {
+-                String s = "/" + packtype.getDirectory() + "/.mcassetsroot";
+-                URL url = VanillaPackResources.class.getResource(s);
+-
+-                if (url == null) {
+-                    VanillaPackResourcesBuilder.LOGGER.error("File {} does not exist in classpath", s);
+-                } else {
+-                    try {
+-                        URI uri = url.toURI();
+-                        String s1 = uri.getScheme();
+-
+-                        if (!"jar".equals(s1) && !"file".equals(s1)) {
+-                            VanillaPackResourcesBuilder.LOGGER.warn("Assets URL '{}' uses unexpected schema", uri);
+-                        }
++    // PillowMC start - resolve server JAR path via CodeSource so we never mount jdk.nio.zipfs.ZipFileSystem (~4.9 MiB)
++    private static final java.io.@org.jspecify.annotations.Nullable File VANILLA_JAR_FILE = resolveVanillaJarFile();
+ 
+-                        Path path = FileSystemUtil.safeGetPath(uri);
++    public static void pillowPrewarmVanillaJarIndexAsync(java.util.concurrent.Executor executor) {
++        java.io.File jar = VANILLA_JAR_FILE;
++        if (jar != null) {
++            VanillaPackResources.pillowPrewarmJarIndexAsync(jar, executor);
++        }
++    }
+ 
+-                        immutablemap_builder.put(packtype, path.getParent());
+-                    } catch (Exception exception) {
+-                        VanillaPackResourcesBuilder.LOGGER.error("Couldn't resolve path to vanilla assets", exception);
++    private static java.io.@org.jspecify.annotations.Nullable File resolveVanillaJarFile() {
++        try {
++            java.security.CodeSource cs = VanillaPackResources.class.getProtectionDomain().getCodeSource();
++            if (cs != null && cs.getLocation() != null) {
++                URI uri = cs.getLocation().toURI();
++                if ("file".equals(uri.getScheme())) {
++                    java.io.File file = new java.io.File(uri);
++                    if (file.isFile() && file.getName().endsWith(".jar")) {
++                        return file;
+                     }
+                 }
+             }
+-
+-            return immutablemap_builder.build();
++        } catch (Exception ignored) {
+         }
+-    });
++        return null;
++    }
++
++    private static final class LegacyRootDirs {
++        static final Map<PackType, Path> ROOT_DIR_BY_TYPE = (Map) Util.make(() -> {
++            synchronized (VanillaPackResources.class) {
++                ImmutableMap.Builder<PackType, Path> immutablemap_builder = ImmutableMap.builder();
++
++                for (PackType packtype : PackType.values()) {
++                    String s = "/" + packtype.getDirectory() + "/.mcassetsroot";
++                    URL url = VanillaPackResources.class.getResource(s);
++
++                    if (url == null) {
++                        VanillaPackResourcesBuilder.LOGGER.error("File {} does not exist in classpath", s);
++                    } else {
++                        try {
++                            URI uri = url.toURI();
++                            String s1 = uri.getScheme();
++
++                            if (!"jar".equals(s1) && !"file".equals(s1)) {
++                                VanillaPackResourcesBuilder.LOGGER.warn("Assets URL '{}' uses unexpected schema", uri);
++                            }
++
++                            Path path = FileSystemUtil.safeGetPath(uri);
++
++                            immutablemap_builder.put(packtype, path.getParent());
++                        } catch (Exception exception) {
++                            VanillaPackResourcesBuilder.LOGGER.error("Couldn't resolve path to vanilla assets", exception);
++                        }
++                    }
++                }
++
++                return immutablemap_builder.build();
++            }
++        });
++    }
++    // PillowMC end
+     private final Set<Path> rootPaths = new LinkedHashSet();
+     private final Map<PackType, Set<Path>> pathsForType = new EnumMap(PackType.class);
+     private BuiltInMetadata metadata = BuiltInMetadata.of();
+     private final Set<String> namespaces = new HashSet();
++    private java.io.@org.jspecify.annotations.Nullable File jarFile;
+ 
+     public VanillaPackResourcesBuilder() {}
+ 
+@@ -95,11 +126,17 @@ public class VanillaPackResourcesBuilder {
+     }
+ 
+     public VanillaPackResourcesBuilder pushJarResources() {
+-        VanillaPackResourcesBuilder.ROOT_DIR_BY_TYPE.forEach((packtype, path) -> {
++        // PillowMC start - use shared ZipFile index instead of ZipFileSystem
++        if (VANILLA_JAR_FILE != null) {
++            this.jarFile = VANILLA_JAR_FILE;
++            return this;
++        }
++        LegacyRootDirs.ROOT_DIR_BY_TYPE.forEach((packtype, path) -> {
+             this.pushRootPath(path.getParent());
+             this.pushPathForType(packtype, path);
+         });
+         return this;
++        // PillowMC end
+     }
+ 
+     public VanillaPackResourcesBuilder pushClasspathResources(PackType packType, Class<?> source) {
+@@ -163,9 +200,10 @@ public class VanillaPackResourcesBuilder {
+     }
+ 
+     public VanillaPackResources build(PackLocationInfo location) {
++        VanillaPackResources.JarResourceIndex idx = this.jarFile != null ? VanillaPackResources.pillowJarIndexFor(this.jarFile) : null;
+         return new VanillaPackResources(location, this.metadata, Set.copyOf(this.namespaces), copyAndReverse(this.rootPaths), Util.makeEnumMap(PackType.class, (packtype) -> {
+             return copyAndReverse((Collection) this.pathsForType.getOrDefault(packtype, Set.of()));
+-        }));
++        }), idx);
+     }
+ 
+     private static List<Path> copyAndReverse(Collection<Path> input) {

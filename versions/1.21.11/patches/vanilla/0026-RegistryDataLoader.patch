@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/resources/RegistryDataLoader.java b/src/main/java/net/minecraft/resources/RegistryDataLoader.java
+index 88f8001..270e994 100644
+--- a/src/main/java/net/minecraft/resources/RegistryDataLoader.java
++++ b/src/main/java/net/minecraft/resources/RegistryDataLoader.java
+@@ -8,8 +8,8 @@ import com.mojang.serialization.Decoder;
+ import com.mojang.serialization.JsonOps;
+ import com.mojang.serialization.Lifecycle;
+ import java.io.IOException;
++import java.io.InputStream;
+ import java.io.PrintWriter;
+-import java.io.Reader;
+ import java.io.StringWriter;
+ import java.util.Comparator;
+ import java.util.HashMap;
+@@ -86,7 +86,7 @@ import org.slf4j.Logger;
+ public class RegistryDataLoader {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
+-    private static final Comparator<ResourceKey<?>> ERROR_KEY_COMPARATOR = Comparator.comparing(ResourceKey::registry).thenComparing(ResourceKey::identifier);
++    private static final Comparator<ResourceKey<?>> ERROR_KEY_COMPARATOR = Comparator.<ResourceKey<?>, Identifier>comparing(ResourceKey::registry).thenComparing(ResourceKey::identifier);
+     private static final RegistrationInfo NETWORK_REGISTRATION_INFO = new RegistrationInfo(Optional.empty(), Lifecycle.experimental());
+     private static final Function<Optional<KnownPack>, RegistrationInfo> REGISTRATION_INFO_CACHE = Util.memoize((optional) -> {
+         Lifecycle lifecycle = (Lifecycle) optional.map(KnownPack::isVanilla).map((obool) -> {
+@@ -185,9 +185,9 @@ public class RegistryDataLoader {
+ 
+         map1.entrySet().stream().sorted(Entry.comparingByKey()).forEach((entry) -> {
+             printwriter.printf(Locale.ROOT, "> Errors in registry %s:%n", entry.getKey());
+-            ((Map) entry.getValue()).entrySet().stream().sorted(Entry.comparingByKey()).forEach((entry1) -> {
++            entry.getValue().entrySet().stream().sorted(Entry.comparingByKey()).forEach((entry1) -> {
+                 printwriter.printf(Locale.ROOT, ">> Errors in element %s:%n", entry1.getKey());
+-                ((Exception) entry1.getValue()).printStackTrace(printwriter);
++                entry1.getValue().printStackTrace(printwriter);
+             });
+         });
+         printwriter.flush();
+@@ -210,13 +210,15 @@ public class RegistryDataLoader {
+     }
+ 
+     private static <E> void loadElementFromResource(WritableRegistry<E> output, Decoder<E> elementDecoder, RegistryOps<JsonElement> ops, ResourceKey<E> elementKey, Resource thunk, RegistrationInfo registrationInfo) throws IOException {
+-        try (Reader reader = thunk.openAsReader()) {
+-            JsonElement jsonelement = StrictJsonParser.parse(reader);
++        // PillowMC start - parse UTF-8 resource stream with pooled StrictJsonParser scratch buffers
++        try (InputStream in = thunk.open()) {
++            JsonElement jsonelement = StrictJsonParser.parse(in);
+             DataResult<E> dataresult = elementDecoder.parse(ops, jsonelement);
+             E e0 = (E) dataresult.getOrThrow();
+ 
+             output.register(elementKey, e0, registrationInfo);
+         }
++        // PillowMC end
+ 
+     }
+ 

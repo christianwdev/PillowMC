@@ -1,0 +1,159 @@
+diff --git a/src/main/java/net/minecraft/network/PacketEncoder.java b/src/main/java/net/minecraft/network/PacketEncoder.java
+index 1afe5d7..e443e3d 100644
+--- a/src/main/java/net/minecraft/network/PacketEncoder.java
++++ b/src/main/java/net/minecraft/network/PacketEncoder.java
+@@ -2,11 +2,20 @@ package net.minecraft.network;
+ 
+ import com.mojang.logging.LogUtils;
+ import io.netty.buffer.ByteBuf;
++import io.netty.channel.ChannelHandler;
+ import io.netty.channel.ChannelHandlerContext;
++import io.netty.channel.ChannelOutboundHandlerAdapter;
++import io.netty.channel.ChannelPipeline;
++import io.netty.channel.ChannelPromise;
+ import io.netty.handler.codec.MessageToByteEncoder;
++import io.netty.handler.flow.FlowControlHandler;
++import io.netty.handler.timeout.ReadTimeoutHandler;
++import java.util.Map;
+ import net.minecraft.network.protocol.Packet;
+ import net.minecraft.network.protocol.PacketType;
++import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+ import net.minecraft.util.profiling.jfr.JvmProfiler;
++import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ 
+ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncoder<Packet<T>> {
+@@ -18,11 +27,132 @@ public class PacketEncoder<T extends PacketListener> extends MessageToByteEncode
+         this.protocolInfo = protocolInfo;
+     }
+ 
++    // PillowMC start - strict stock-pipeline verification and shared compressed wire-frame cache
++    private static boolean isKnownStockHandler(ChannelHandler handler) {
++        Class<?> cls = handler.getClass();
++        return cls == ReadTimeoutHandler.class
++                || cls == CipherDecoder.class
++                || cls == CipherEncoder.class
++                || cls == Varint21FrameDecoder.class
++                || cls == CompressionDecoder.class
++                || cls == FlowControlHandler.class
++                || cls == PacketDecoder.class
++                || cls == PacketBundlePacker.class
++                || cls == Varint21LengthFieldPrepender.class
++                || cls == CompressionEncoder.class
++                || cls == PacketEncoder.class
++                || cls == PacketBundleUnpacker.class
++                || cls == Connection.class
++                || (handler instanceof ChannelOutboundHandlerAdapter && cls.getEnclosingClass() == Connection.class);
++    }
++
++    static boolean isStockPipeline(ChannelPipeline pipeline) {
++        for (Map.Entry<String, ChannelHandler> entry : pipeline) {
++            if (!isKnownStockHandler(entry.getValue())) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private @Nullable ChannelHandlerContext findBypassCompressContext(ChannelHandlerContext ctx) {
++        ChannelPipeline pipeline = ctx.pipeline();
++        String prevName = null;
++        ChannelHandler prevHandler = null;
++        String prevPrevName = null;
++        ChannelHandler prevPrevHandler = null;
++        boolean adjacentOk = false;
++
++        for (Map.Entry<String, ChannelHandler> entry : pipeline) {
++            String name = entry.getKey();
++            ChannelHandler handler = entry.getValue();
++            if (!isKnownStockHandler(handler)) {
++                return null;
++            }
++            if (handler == this) {
++                adjacentOk = "compress".equals(prevName)
++                        && prevHandler != null && prevHandler.getClass() == CompressionEncoder.class
++                        && "prepender".equals(prevPrevName)
++                        && prevPrevHandler != null && prevPrevHandler.getClass() == Varint21LengthFieldPrepender.class;
++            }
++            prevPrevName = prevName;
++            prevPrevHandler = prevHandler;
++            prevName = name;
++            prevHandler = handler;
++        }
++
++        return adjacentOk ? pipeline.context("compress") : null;
++    }
++
++    @Override
++    @SuppressWarnings("unchecked")
++    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
++        if (msg instanceof ClientboundLevelChunkWithLightPacket chunkPacket
++                && chunkPacket.getChunkData().isPillowShared(chunkPacket)) {
++            ChannelHandlerContext compressCtx = this.findBypassCompressContext(ctx);
++            if (compressCtx != null) {
++                CompressionEncoder compressor = (CompressionEncoder) compressCtx.handler();
++                int threshold = compressor.getThreshold();
++                PacketType<? extends Packet<? super T>> packettype = (PacketType<? extends Packet<? super T>>) (PacketType<?>) chunkPacket.type();
++                net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData.PillowCompressedFrame frame = null;
++                boolean fellBack = false;
++                try {
++                    frame = chunkPacket.getChunkData().getOrBuildPillowCompressed(this.protocolInfo, chunkPacket, threshold);
++                    if (frame == null) {
++                        fellBack = true;
++                    } else {
++                        int encodedLen = frame.uncompressedLength();
++                        if (PacketEncoder.LOGGER.isDebugEnabled()) {
++                            PacketEncoder.LOGGER.debug(Connection.PACKET_SENT_MARKER, "OUT: [{}:{}] {} -> {} bytes", new Object[]{this.protocolInfo.id().id(), packettype, chunkPacket.getClass().getName(), encodedLen});
++                        }
++                        JvmProfiler.INSTANCE.onPacketSent(this.protocolInfo.id(), packettype, ctx.channel().remoteAddress(), encodedLen);
++                    }
++                } catch (Throwable throwable) {
++                    PacketEncoder.LOGGER.error("Error sending packet {}", packettype, throwable);
++                    if (chunkPacket.isSkippable()) {
++                        throw new SkipPacketEncoderException(throwable);
++                    }
++                    throw throwable;
++                } finally {
++                    if (!fellBack) {
++                        ProtocolSwapHandler.handleOutboundTerminalPacket(ctx, chunkPacket);
++                    }
++                }
++                if (fellBack) {
++                    super.write(ctx, msg, promise);
++                    return;
++                }
++                ByteBuf frameBuf = compressCtx.alloc().buffer(frame.compressedLength());
++                boolean written = false;
++                try {
++                    frame.writeTo(frameBuf);
++                    written = true;
++                } finally {
++                    if (!written) {
++                        frameBuf.release();
++                    }
++                }
++                compressCtx.write(frameBuf, promise);
++                return;
++            }
++        }
++        super.write(ctx, msg, promise);
++    }
++    // PillowMC end
++
+     protected void encode(ChannelHandlerContext ctx, Packet<T> packet, ByteBuf output) throws Exception {
+         PacketType<? extends Packet<? super T>> packettype = packet.type();
+ 
+         try {
+-            this.protocolInfo.codec().encode(output, packet);
++            // PillowMC start - share serialized wire bytes across stock pipelines when compression is disabled
++            if (packet instanceof ClientboundLevelChunkWithLightPacket chunkPacket
++                    && chunkPacket.getChunkData().isPillowShared(chunkPacket)
++                    && isStockPipeline(ctx.pipeline())) {
++                chunkPacket.getChunkData().writePillowEncoded(this.protocolInfo, chunkPacket, output);
++            } else {
++                this.protocolInfo.codec().encode(output, packet);
++            }
++            // PillowMC end
+             int i = output.readableBytes();
+ 
+             if (PacketEncoder.LOGGER.isDebugEnabled()) {

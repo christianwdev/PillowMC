@@ -1,0 +1,74 @@
+diff --git a/src/main/java/net/minecraft/util/datafix/DataFixers.java b/src/main/java/net/minecraft/util/datafix/DataFixers.java
+index 7af77ac2f..1c8b73438 100644
+--- a/src/main/java/net/minecraft/util/datafix/DataFixers.java
++++ b/src/main/java/net/minecraft/util/datafix/DataFixers.java
+@@ -397,13 +397,49 @@ public class DataFixers {
+ 
+     private static final BiFunction<Integer, Schema, Schema> SAME = Schema::new;
+     private static final BiFunction<Integer, Schema, Schema> SAME_NAMESPACED = NamespacedSchema::new;
+-    private static final Result DATA_FIXER = createFixerUpper();
++    // PillowMC start - lazy DataFixer initialization for zero-init modern worlds
++    private static volatile Result realDataFixer;
++    private static final DataFixer LAZY_DATA_FIXER = new LazyDataFixer();
+     public static final int BLENDING_VERSION = 4295;
+ 
+     private DataFixers() {}
+ 
++    public static boolean isInitialized() {
++        return realDataFixer != null;
++    }
++
++    private static Result ensureRealDataFixer() {
++        Result res = realDataFixer;
++        if (res != null) {
++            return res;
++        }
++        synchronized (DataFixers.class) {
++            res = realDataFixer;
++            if (res == null) {
++                res = createFixerUpper();
++                realDataFixer = res;
++            }
++            return res;
++        }
++    }
++
++    private static final class LazyDataFixer implements DataFixer {
++        @Override
++        public <T> com.mojang.serialization.Dynamic<T> update(TypeReference type, com.mojang.serialization.Dynamic<T> input, int version, int newVersion) {
++            if (version >= newVersion) {
++                return input;
++            }
++            return ensureRealDataFixer().fixer().update(type, input, version, newVersion);
++        }
++
++        @Override
++        public Schema getSchema(int key) {
++            return ensureRealDataFixer().fixer().getSchema(key);
++        }
++    }
++
+     public static DataFixer getDataFixer() {
+-        return DataFixers.DATA_FIXER.fixer();
++        return DataFixers.LAZY_DATA_FIXER;
+     }
+ 
+     private static Result createFixerUpper() {
+@@ -414,14 +450,15 @@ public class DataFixers {
+     }
+ 
+     public static CompletableFuture<?> optimize(Set<TypeReference> typesToOptimize) {
+-        if (typesToOptimize.isEmpty()) {
++        if (typesToOptimize.isEmpty() || realDataFixer == null) {
+             return CompletableFuture.completedFuture((Object) null);
+         } else {
+             Executor executor = Executors.newSingleThreadExecutor((new ThreadFactoryBuilder()).setNameFormat("Datafixer Bootstrap").setDaemon(true).setPriority(1).build());
+ 
+-            return DataFixers.DATA_FIXER.optimize(typesToOptimize, executor);
++            return ensureRealDataFixer().optimize(typesToOptimize, executor);
+         }
+     }
++    // PillowMC end
+ 
+     private static void addFixers(DataFixerBuilder fixerUpper) {
+         fixerUpper.addSchema(99, V99::new);
