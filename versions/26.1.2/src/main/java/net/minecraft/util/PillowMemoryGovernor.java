@@ -1,6 +1,7 @@
 package net.minecraft.util;
 
 import com.sun.management.HotSpotDiagnosticMXBean;
+import com.sun.management.VMOption;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
@@ -38,15 +39,19 @@ public final class PillowMemoryGovernor {
     private static final long NATIVE_TRIM_MIN_INTERVAL_NANOS = 10_000_000_000L; // 10s
 
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
+    private static final AtomicBoolean READY_GC_APPLIED = new AtomicBoolean(false);
     private static final AtomicBoolean TRIM_IN_FLIGHT = new AtomicBoolean(false);
 
     private static volatile boolean enabled;
     private static volatile boolean gcManaged;
+    private static volatile boolean minFreeManaged;
+    private static volatile boolean maxFreeManaged;
     private static volatile boolean periodicManaged;
     private static volatile boolean periodicPaused;
     private static volatile boolean nettyCapped;
     private static volatile boolean nativeTrimAvailable;
     private static volatile @org.jspecify.annotations.Nullable MethodHandle mallocTrimHandle;
+    private static volatile boolean hasNativeTrimmed;
     private static volatile long lastNativeTrimNanos;
     private static volatile @org.jspecify.annotations.Nullable ExecutorService trimExecutor;
 
@@ -55,6 +60,9 @@ public final class PillowMemoryGovernor {
     /**
      * Must be invoked as early as possible (before Netty, Log4j, or Minecraft bootstrap).
      * Idempotent across bootstrap and main entrypoints.
+     *
+     * <p>Note: HotSpot G1 heap-free ratios and periodic GC are intentionally deferred until
+     * {@link #onServerReady()} so startup allocations do not thrash G1 evacuation pauses.
      */
     public static void initEarly() {
         if (!INITIALIZED.compareAndSet(false, true)) {
@@ -66,7 +74,6 @@ public final class PillowMemoryGovernor {
         }
         enabled = true;
         applyNettyAndLoggingCaps();
-        applyHotSpotManageableOptions();
         initNativeTrimHandle();
     }
 
@@ -93,30 +100,91 @@ public final class PillowMemoryGovernor {
     }
 
     private static void applyHotSpotManageableOptions() {
+        List<String> vmArgs;
+        HotSpotDiagnosticMXBean hs;
         try {
-            List<String> vmArgs = ManagementFactory.getRuntimeMXBean().getInputArguments();
-            HotSpotDiagnosticMXBean hs = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
-            if (hs == null) {
-                return;
-            }
-            boolean anySet = false;
-            if (!hasVmFlag(vmArgs, "MinHeapFreeRatio")) {
-                hs.setVMOption("MinHeapFreeRatio", "5");
-                anySet = true;
-            }
-            if (!hasVmFlag(vmArgs, "MaxHeapFreeRatio")) {
-                hs.setVMOption("MaxHeapFreeRatio", "20");
-                anySet = true;
-            }
-            if (!hasVmFlag(vmArgs, "G1PeriodicGCInterval")) {
-                hs.setVMOption("G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
-                periodicManaged = true;
-                periodicPaused = false;
-                anySet = true;
-            }
-            gcManaged = anySet;
+            vmArgs = ManagementFactory.getRuntimeMXBean().getInputArguments();
+            hs = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
         } catch (Throwable ignored) {
-            // Non-HotSpot JVM or restricted management permission; degrade silently.
+            return;
+        }
+        if (hs == null) {
+            return;
+        }
+        boolean minManaged = false;
+        boolean maxManaged = false;
+        boolean periodicOk = false;
+
+        // Apply MinHeapFreeRatio BEFORE MaxHeapFreeRatio so 40/70 -> 5/20 never violates Min <= Max,
+        // and check each proposed value against the effective opposite bound with per-option isolation.
+        try {
+            if (isOptionAutomaticallyManageable(hs, vmArgs, "MinHeapFreeRatio")) {
+                int effectiveMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
+                if (effectiveMax >= 5) {
+                    hs.setVMOption("MinHeapFreeRatio", "5");
+                    minManaged = true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            if (isOptionAutomaticallyManageable(hs, vmArgs, "MaxHeapFreeRatio")) {
+                int effectiveMin = readIntOption(hs, "MinHeapFreeRatio", 40);
+                if (effectiveMin <= 20) {
+                    hs.setVMOption("MaxHeapFreeRatio", "20");
+                    maxManaged = true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            if (isG1Active(hs) && isOptionAutomaticallyManageable(hs, vmArgs, "G1PeriodicGCInterval")) {
+                hs.setVMOption("G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
+                periodicOk = true;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Write periodicPaused BEFORE publishing periodicManaged so concurrent onServerTick
+        // cannot observe periodicManaged=true and have its pause overwritten by false.
+        minFreeManaged = minManaged;
+        maxFreeManaged = maxManaged;
+        periodicPaused = false;
+        periodicManaged = periodicOk;
+        gcManaged = minManaged || maxManaged || periodicOk;
+    }
+
+    private static boolean isOptionAutomaticallyManageable(HotSpotDiagnosticMXBean hs, List<String> vmArgs, String optionName) {
+        if (hasVmFlag(vmArgs, optionName)) {
+            return false;
+        }
+        VMOption opt = hs.getVMOption(optionName);
+        if (opt == null) {
+            return false;
+        }
+        VMOption.Origin origin = opt.getOrigin();
+        return origin == VMOption.Origin.DEFAULT || origin == VMOption.Origin.ERGONOMIC;
+    }
+
+    private static int readIntOption(HotSpotDiagnosticMXBean hs, String optionName, int fallback) {
+        try {
+            VMOption opt = hs.getVMOption(optionName);
+            if (opt != null && opt.getValue() != null) {
+                return Integer.parseInt(opt.getValue().trim());
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    private static boolean isG1Active(HotSpotDiagnosticMXBean hs) {
+        try {
+            VMOption opt = hs.getVMOption("UseG1GC");
+            return opt != null && "true".equalsIgnoreCase(opt.getValue());
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -161,15 +229,18 @@ public final class PillowMemoryGovernor {
         }
         IdleScratch.evictAll();
         net.minecraft.server.packs.VanillaPackResources.pillowEvictJarListingCaches();
+        if (READY_GC_APPLIED.compareAndSet(false, true)) {
+            applyHotSpotManageableOptions();
+        }
         requestNativeTrimAsync();
     }
 
     /**
-     * Lightweight per-tick hook. Runs only once every 20 ticks with zero allocations.
+     * Lightweight per-tick hook. Runs only once every 32 ticks with zero allocations after server ready.
      * Pauses periodic G1 uncommit cycles during heavy tick load and re-enables them once healthy.
      */
     public static void onServerTick(float smoothedTickMs, int tickCount) {
-        if (!enabled || (tickCount & 31) != 0) {
+        if (!enabled || !READY_GC_APPLIED.get() || (tickCount & 31) != 0) {
             return;
         }
         if (periodicManaged) {
@@ -181,7 +252,7 @@ public final class PillowMemoryGovernor {
                 periodicPaused = false;
             }
         }
-        if (nativeTrimAvailable && smoothedTickMs <= 20.0F && (tickCount & 255) == 0) {
+        if (nativeTrimAvailable && smoothedTickMs <= 20.0F && tickCount > 0 && (tickCount & 255) == 0) {
             requestNativeTrimAsync();
         }
     }
@@ -202,24 +273,29 @@ public final class PillowMemoryGovernor {
             return;
         }
         long now = System.nanoTime();
-        if (now - lastNativeTrimNanos < NATIVE_TRIM_MIN_INTERVAL_NANOS) {
+        if (hasNativeTrimmed && now - lastNativeTrimNanos < NATIVE_TRIM_MIN_INTERVAL_NANOS) {
             return;
         }
         if (!TRIM_IN_FLIGHT.compareAndSet(false, true)) {
             return;
         }
         lastNativeTrimNanos = now;
-        ExecutorService exec = getTrimExecutor();
-        exec.execute(() -> {
-            try {
-                int ignored = (int) mh.invokeExact(0L);
-            } catch (Throwable t) {
-                nativeTrimAvailable = false;
-                mallocTrimHandle = null;
-            } finally {
-                TRIM_IN_FLIGHT.set(false);
-            }
-        });
+        hasNativeTrimmed = true;
+        try {
+            ExecutorService exec = getTrimExecutor();
+            exec.execute(() -> {
+                try {
+                    int ignored = (int) mh.invokeExact(0L);
+                } catch (Throwable t) {
+                    nativeTrimAvailable = false;
+                    mallocTrimHandle = null;
+                } finally {
+                    TRIM_IN_FLIGHT.set(false);
+                }
+            });
+        } catch (Throwable submitError) {
+            TRIM_IN_FLIGHT.set(false);
+        }
     }
 
     private static ExecutorService getTrimExecutor() {
@@ -260,7 +336,27 @@ public final class PillowMemoryGovernor {
             return "off";
         }
         StringBuilder sb = new StringBuilder("on(");
-        sb.append(gcManaged ? (periodicPaused ? "5%/20%,periodic=paused" : "5%/20%,periodic=2s") : "custom-gc");
+        boolean wrotePart = false;
+        if (minFreeManaged && maxFreeManaged) {
+            sb.append("5%/20%");
+            wrotePart = true;
+        } else if (minFreeManaged) {
+            sb.append("min=5%");
+            wrotePart = true;
+        } else if (maxFreeManaged) {
+            sb.append("max=20%");
+            wrotePart = true;
+        }
+        if (periodicManaged) {
+            if (wrotePart) {
+                sb.append(',');
+            }
+            sb.append(periodicPaused ? "periodic=paused" : "periodic=2s");
+            wrotePart = true;
+        }
+        if (!wrotePart) {
+            sb.append("custom-gc");
+        }
         if (nettyCapped) {
             sb.append(",netty-capped");
         }

@@ -1,0 +1,152 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/util/Commodore.java b/src/main/java/org/bukkit/craftbukkit/util/Commodore.java
+index 2af086393..7d40c71bf 100644
+--- a/src/main/java/org/bukkit/craftbukkit/util/Commodore.java
++++ b/src/main/java/org/bukkit/craftbukkit/util/Commodore.java
+@@ -97,9 +97,30 @@ public class Commodore {
+             Map.entry("org/bukkit/Sound", "NOP")
+     );
+ 
++    // PillowMC start - lazy immutable-snapshot reroute initialization for faster server startup
++    private static final class RerouteState {
++        final Reroute materialReroute;
++        final Reroute reroute;
++
++        RerouteState(Reroute materialReroute, Reroute reroute) {
++            this.materialReroute = materialReroute;
++            this.reroute = reroute;
++        }
++    }
++
++    public static final class RerouteInitializationException extends RuntimeException {
++        public RerouteInitializationException(String message, Throwable cause) {
++            super(message, cause);
++        }
++    }
++
+     private final List<Reroute> reroutes = new ArrayList<>(); // only for testing
+     private Reroute materialReroute;
+     private Reroute reroute;
++    private volatile RerouteState rerouteState;
++    private Predicate<String> pendingCompatibilityPresent;
++    private boolean pendingLazyBuild;
++    // PillowMC end
+ 
+     public Commodore() {
+     }
+@@ -108,26 +129,79 @@ public class Commodore {
+         updateReroute(compatibilityPresent);
+     }
+ 
+-    public void updateReroute(Predicate<String> compatibilityPresent) {
+-        materialReroute = RerouteBuilder
++    public synchronized void updateReroute(Predicate<String> compatibilityPresent) {
++        java.util.Objects.requireNonNull(compatibilityPresent, "compatibilityPresent");
++        pendingLazyBuild = false;
++        pendingCompatibilityPresent = null;
++        buildAndInstallReroutesLocked(compatibilityPresent);
++    }
++
++    // PillowMC start - snapshot compatibilities at update time and build reroutes lazily on first plugin conversion
++    public synchronized void updateRerouteLazy(Set<String> activeCompatibilities) {
++        java.util.Objects.requireNonNull(activeCompatibilities, "activeCompatibilities");
++        Set<String> snapshot = Set.copyOf(activeCompatibilities);
++        pendingCompatibilityPresent = snapshot::contains;
++        pendingLazyBuild = true;
++        rerouteState = null;
++        materialReroute = null;
++        reroute = null;
++        reroutes.clear();
++    }
++
++    private RerouteState buildAndInstallReroutesLocked(Predicate<String> compatibilityPresent) {
++        Reroute builtMaterial = RerouteBuilder
+                 .create(compatibilityPresent)
+                 .forClass(MaterialRerouting.class)
+                 .build();
+-        reroute = RerouteBuilder
++        Reroute builtReroute = RerouteBuilder
+                 .create(compatibilityPresent)
+                 .forClass(FieldRename.class)
+                 .forClass(MethodRerouting.class)
+                 .forClass(EnumEvil.class)
+                 .build();
+-
++        RerouteState state = new RerouteState(builtMaterial, builtReroute);
++        materialReroute = builtMaterial;
++        reroute = builtReroute;
+         reroutes.clear();
+-        reroutes.add(materialReroute);
+-        reroutes.add(reroute);
++        reroutes.add(builtMaterial);
++        reroutes.add(builtReroute);
++        rerouteState = state;
++        return state;
++    }
++
++    private RerouteState ensureReroutesBuilt() {
++        RerouteState state = this.rerouteState;
++        if (state != null) {
++            return state;
++        }
++        synchronized (this) {
++            state = this.rerouteState;
++            if (state != null) {
++                return state;
++            }
++            if (!pendingLazyBuild) {
++                return null;
++            }
++            try {
++                state = buildAndInstallReroutesLocked(pendingCompatibilityPresent);
++                pendingLazyBuild = false;
++                pendingCompatibilityPresent = null;
++                return state;
++            } catch (Throwable t) {
++                throw new RerouteInitializationException("Failed to initialize Commodore reroute tables", t);
++            }
++        }
+     }
++    // PillowMC end
+ 
+     @VisibleForTesting
+     public List<Reroute> getReroutes() {
+-        return reroutes;
++        // PillowMC start - materialize and snapshot under the same lock so concurrent updateRerouteLazy cannot clear or mutate
++        synchronized (this) {
++            ensureReroutesBuilt();
++            return new ArrayList<>(reroutes);
++        }
++        // PillowMC end
+     }
+ 
+     public static void main(String[] args) {
+@@ -195,6 +269,11 @@ public class Commodore {
+     }
+ 
+     public byte[] convert(byte[] b, final String pluginName, final ApiVersion pluginVersion, final Set<String> activeCompatibilities) {
++        // PillowMC start - capture one immutable reroute snapshot for the entire class conversion
++        final RerouteState activeState = ensureReroutesBuilt();
++        final Reroute activeReroute = activeState != null ? activeState.reroute : null;
++        final Reroute activeMaterialReroute = activeState != null ? activeState.materialReroute : null;
++        // PillowMC end
+         final boolean modern = pluginVersion.isNewerThanOrSameAs(ApiVersion.FLATTENING);
+         final boolean enumCompatibility = pluginVersion.isOlderThanOrSameAs(ApiVersion.getOrCreateVersion("1.20.6")) && activeCompatibilities.contains("enum-compatibility-mode");
+         ClassReader cr = new ClassReader(b);
+@@ -369,7 +448,7 @@ public class Commodore {
+                     }
+ 
+                     private void handleMethod(MethodPrinter visitor, int opcode, String owner, String name, String desc, boolean itf, Type samMethodType, Type instantiatedMethodType) {
+-                        if (checkReroute(visitor, reroute, opcode, owner, name, desc, samMethodType, instantiatedMethodType)) {
++                        if (checkReroute(visitor, activeReroute, opcode, owner, name, desc, samMethodType, instantiatedMethodType)) {
+                             return;
+                         }
+ 
+@@ -481,7 +560,7 @@ public class Commodore {
+                         }
+ 
+                         // TODO 2024-05-21: Move this up, when material gets fully replaced with ItemType and BlockType
+-                        if (owner.startsWith("org/bukkit") && checkReroute(visitor, materialReroute, opcode, owner, name, desc, samMethodType, instantiatedMethodType)) {
++                        if (owner.startsWith("org/bukkit") && checkReroute(visitor, activeMaterialReroute, opcode, owner, name, desc, samMethodType, instantiatedMethodType)) {
+                             return;
+                         }
+ 

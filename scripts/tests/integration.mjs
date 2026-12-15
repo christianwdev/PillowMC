@@ -23,7 +23,7 @@ async function plugin(cwd, name, marker, jar = candidate) {
     jar, flat:name !== 'RegionAttributes', activeAnimals:name === 'ActiveMobs',
     // Manual tick loops must finish every tile, even on a cold or busy JVM.
     tileBudget:name === 'HopperBatches' ? 60000 : 50,
-    flags:['-Dpillowmc.verifyRegionAttributes=true', '-Dpillow.test.expectBatch=' + (jar === candidate)],
+    flags:['-Dpillowmc.verifyRegionAttributes=true', '-Dpillow.test.expectBatch=' + (jar === candidate), '-Dpillow.test.bootstrapJar=' + jar],
     line(text, send) {
       if (name === 'RegionAttributes' && marker.test(text)) send('stop');
     }
@@ -193,7 +193,7 @@ export function integration(add) {
   add('server', 'ActiveMobs', cwd => plugin(cwd, 'ActiveMobs', /MOBS_OK count=64 ticks=30 events=1920 /));
   add('server', 'PaperApi', cwd => plugin(cwd, 'PaperApi', /PAPER_API_OK /));
   add('server', 'DeveloperApi', cwd => plugin(cwd, 'DeveloperApi', /DEVELOPER_API_OK /));
-  add('server', 'StartupAndMemory', cwd => plugin(cwd, 'StartupAndMemory', /STARTUP_AND_MEMORY_OK /));
+  add('server', 'StartupAndMemory', cwd => plugin(cwd, 'StartupAndMemory', /STARTUP_AND_MEMORY_OK .*govProbes=7 .*launcher=true /));
   add('server', 'LifecycleResilience', cwd => plugin(cwd, 'LifecycleResilience', /LIFECYCLE_RESILIENCE_OK /));
   add('parity', 'EventDispatch', async cwd => {
     const checksums = [];

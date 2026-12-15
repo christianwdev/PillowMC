@@ -1,0 +1,96 @@
+diff --git a/src/main/java/net/minecraft/resources/Identifier.java b/src/main/java/net/minecraft/resources/Identifier.java
+index d8a85f2..0562dbc 100644
+--- a/src/main/java/net/minecraft/resources/Identifier.java
++++ b/src/main/java/net/minecraft/resources/Identifier.java
+@@ -17,6 +17,27 @@ import org.jspecify.annotations.Nullable;
+ 
+ public final class Identifier implements Comparable<Identifier> {
+ 
++    // PillowMC start - ASCII character validation bitmask initialized before codec fields
++    private static final byte FLAG_NAMESPACE = 1;
++    private static final byte FLAG_PATH = 2;
++    private static final byte FLAG_IDENTIFIER = 4;
++    private static final byte[] CHAR_FLAGS = new byte[128];
++
++    static {
++        for (int c = '0'; c <= '9'; ++c) {
++            CHAR_FLAGS[c] = (byte) (FLAG_NAMESPACE | FLAG_PATH | FLAG_IDENTIFIER);
++        }
++        for (int c = 'a'; c <= 'z'; ++c) {
++            CHAR_FLAGS[c] = (byte) (FLAG_NAMESPACE | FLAG_PATH | FLAG_IDENTIFIER);
++        }
++        CHAR_FLAGS['_'] = (byte) (FLAG_NAMESPACE | FLAG_PATH | FLAG_IDENTIFIER);
++        CHAR_FLAGS['-'] = (byte) (FLAG_NAMESPACE | FLAG_PATH | FLAG_IDENTIFIER);
++        CHAR_FLAGS['.'] = (byte) (FLAG_NAMESPACE | FLAG_PATH | FLAG_IDENTIFIER);
++        CHAR_FLAGS['/'] = (byte) (FLAG_PATH | FLAG_IDENTIFIER);
++        CHAR_FLAGS[':'] = FLAG_IDENTIFIER;
++    }
++    // PillowMC end
++
+     public static final Codec<Identifier> CODEC = Codec.STRING.comapFlatMap(Identifier::read, Identifier::toString).stable();
+     public static final StreamCodec<ByteBuf, Identifier> STREAM_CODEC = ByteBufCodecs.STRING_UTF8.map(Identifier::parse, Identifier::toString);
+     public static final SimpleCommandExceptionType ERROR_INVALID = new SimpleCommandExceptionType(Component.translatable("argument.id.invalid"));
+@@ -67,6 +88,11 @@ public final class Identifier implements Comparable<Identifier> {
+             String s1 = identifier.substring(i + 1);
+ 
+             if (i != 0) {
++                // PillowMC start - zero-allocation default-namespace fast path
++                if (i == 9 && identifier.regionMatches(0, DEFAULT_NAMESPACE, 0, 9)) {
++                    return withDefaultNamespace(s1);
++                }
++                // PillowMC end
+                 String s2 = identifier.substring(0, i);
+ 
+                 return createUntrusted(s2, s1);
+@@ -87,6 +113,11 @@ public final class Identifier implements Comparable<Identifier> {
+             if (!isValidPath(s1)) {
+                 return null;
+             } else if (i != 0) {
++                // PillowMC start - zero-allocation default-namespace fast path
++                if (i == 9 && identifier.regionMatches(0, DEFAULT_NAMESPACE, 0, 9)) {
++                    return new Identifier(DEFAULT_NAMESPACE, s1);
++                }
++                // PillowMC end
+                 String s2 = identifier.substring(0, i);
+ 
+                 return isValidNamespace(s2) ? new Identifier(s2, s1) : null;
+@@ -237,12 +268,13 @@ public final class Identifier implements Comparable<Identifier> {
+     }
+ 
+     public static boolean isAllowedInIdentifier(char c) {
+-        return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c == '_' || c == ':' || c == '/' || c == '.' || c == '-';
++        return c < 128 && (CHAR_FLAGS[c] & FLAG_IDENTIFIER) != 0;
+     }
+ 
+     public static boolean isValidPath(String path) {
+         for (int i = 0; i < path.length(); ++i) {
+-            if (!validPathChar(path.charAt(i))) {
++            char c = path.charAt(i);
++            if (c >= 128 || (CHAR_FLAGS[c] & FLAG_PATH) == 0) {
+                 return false;
+             }
+         }
+@@ -255,7 +287,8 @@ public final class Identifier implements Comparable<Identifier> {
+             return false;
+         } else {
+             for (int i = 0; i < namespace.length(); ++i) {
+-                if (!validNamespaceChar(namespace.charAt(i))) {
++                char c = namespace.charAt(i);
++                if (c >= 128 || (CHAR_FLAGS[c] & FLAG_NAMESPACE) == 0) {
+                     return false;
+                 }
+             }
+@@ -273,11 +306,11 @@ public final class Identifier implements Comparable<Identifier> {
+     }
+ 
+     public static boolean validPathChar(char c) {
+-        return c == '_' || c == '-' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '/' || c == '.';
++        return c < 128 && (CHAR_FLAGS[c] & FLAG_PATH) != 0;
+     }
+ 
+     private static boolean validNamespaceChar(char c) {
+-        return c == '_' || c == '-' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.';
++        return c < 128 && (CHAR_FLAGS[c] & FLAG_NAMESPACE) != 0;
+     }
+ 
+     private static String assertValidPath(String namespace, String path) {
