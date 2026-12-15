@@ -1,0 +1,315 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java b/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index b431fc4..a7f238c 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/src/main/java/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -1,9 +1,6 @@
+ package net.minecraft.world.entity.ai.goal;
+ 
+ import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+-import java.util.EnumMap;
+-import java.util.EnumSet;
+-import java.util.Map;
+ import java.util.Set;
+ import java.util.function.Predicate;
+ import net.minecraft.util.profiling.Profiler;
+@@ -22,9 +19,152 @@ public class GoalSelector {
+             return false;
+         }
+     };
+-    private final Map<Goal.Flag, WrappedGoal> lockedFlags = new EnumMap(Goal.Flag.class);
+-    private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet();
+-    private final EnumSet<Goal.Flag> disabledFlags = EnumSet.noneOf(Goal.Flag.class);
++    private static final WrappedGoal[] EMPTY_GOALS = new WrappedGoal[0];
++    // PillowMC: 4-slot primitive array + 4-bit disabled mask + mutation-tracked flat WrappedGoal[] cache
++    private final WrappedGoal[] lockedFlags = new WrappedGoal[]{NO_GOAL, NO_GOAL, NO_GOAL, NO_GOAL};
++    private WrappedGoal @org.jspecify.annotations.Nullable [] goalsCache = EMPTY_GOALS;
++    // The target selector of a passive mob is often completely empty.
++    private final ObjectLinkedOpenHashSet<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>(2) {
++        @Override
++        public boolean add(WrappedGoal k) {
++            if (super.add(k)) {
++                GoalSelector.this.goalsCache = null;
++                return true;
++            }
++            return false;
++        }
++
++        @Override
++        public WrappedGoal addOrGet(WrappedGoal k) {
++            int prevSize = this.size();
++            WrappedGoal existing = super.addOrGet(k);
++            if (this.size() != prevSize) {
++                GoalSelector.this.goalsCache = null;
++            }
++            return existing;
++        }
++
++        @Override
++        public boolean remove(Object k) {
++            if (super.remove(k)) {
++                GoalSelector.this.goalsCache = null;
++                GoalSelector.this.pruneRemovedLockedFlags();
++                return true;
++            }
++            return false;
++        }
++
++        @Override
++        public void clear() {
++            if (!this.isEmpty()) {
++                super.clear();
++                GoalSelector.this.goalsCache = EMPTY_GOALS;
++                GoalSelector.this.clearAllLockedFlags();
++            }
++        }
++
++        @Override
++        public boolean removeIf(Predicate<? super WrappedGoal> filter) {
++            if (super.removeIf(filter)) {
++                GoalSelector.this.goalsCache = null;
++                GoalSelector.this.pruneRemovedLockedFlags();
++                return true;
++            }
++            return false;
++        }
++
++        @Override
++        public WrappedGoal removeFirst() {
++            WrappedGoal removed = super.removeFirst();
++            GoalSelector.this.goalsCache = null;
++            GoalSelector.this.clearLockedFlagsFor(removed);
++            return removed;
++        }
++
++        @Override
++        public WrappedGoal removeLast() {
++            WrappedGoal removed = super.removeLast();
++            GoalSelector.this.goalsCache = null;
++            GoalSelector.this.clearLockedFlagsFor(removed);
++            return removed;
++        }
++
++        @Override
++        public boolean addAndMoveToFirst(WrappedGoal k) {
++            boolean added = super.addAndMoveToFirst(k);
++            GoalSelector.this.goalsCache = null;
++            return added;
++        }
++
++        @Override
++        public boolean addAndMoveToLast(WrappedGoal k) {
++            boolean added = super.addAndMoveToLast(k);
++            GoalSelector.this.goalsCache = null;
++            return added;
++        }
++
++        private it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> wrapIterator(it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> delegate) {
++            return new it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal>() {
++                @Override public boolean hasNext() { return delegate.hasNext(); }
++                @Override public WrappedGoal next() { return delegate.next(); }
++                @Override public boolean hasPrevious() { return delegate.hasPrevious(); }
++                @Override public WrappedGoal previous() { return delegate.previous(); }
++                @Override public int nextIndex() { return delegate.nextIndex(); }
++                @Override public int previousIndex() { return delegate.previousIndex(); }
++                @Override public void remove() {
++                    delegate.remove();
++                    GoalSelector.this.goalsCache = null;
++                    GoalSelector.this.pruneRemovedLockedFlags();
++                }
++            };
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator() {
++            return wrapIterator(super.iterator());
++        }
++
++        @Override
++        public it.unimi.dsi.fastutil.objects.ObjectListIterator<WrappedGoal> iterator(WrappedGoal fromElement) {
++            return wrapIterator(super.iterator(fromElement));
++        }
++    };
++    private int disabledFlagMask;
++
++    private void clearLockedFlagsFor(Object removed) {
++        WrappedGoal[] locked = this.lockedFlags;
++        if (locked[0] == removed) locked[0] = NO_GOAL;
++        if (locked[1] == removed) locked[1] = NO_GOAL;
++        if (locked[2] == removed) locked[2] = NO_GOAL;
++        if (locked[3] == removed) locked[3] = NO_GOAL;
++    }
++
++    private void clearAllLockedFlags() {
++        WrappedGoal[] locked = this.lockedFlags;
++        locked[0] = NO_GOAL;
++        locked[1] = NO_GOAL;
++        locked[2] = NO_GOAL;
++        locked[3] = NO_GOAL;
++    }
++
++    private void pruneRemovedLockedFlags() {
++        WrappedGoal[] locked = this.lockedFlags;
++        for (int bit = 0; bit < 4; ++bit) {
++            WrappedGoal w = locked[bit];
++            if (w != NO_GOAL && this.availableGoals.get(w) != w) {
++                locked[bit] = NO_GOAL;
++            }
++        }
++    }
++
++    private WrappedGoal[] goalsArray() {
++        WrappedGoal[] arr = this.goalsCache;
++        if (arr == null) {
++            arr = this.availableGoals.isEmpty() ? EMPTY_GOALS : this.availableGoals.toArray(new WrappedGoal[0]);
++            this.goalsCache = arr;
++        }
++        return arr;
++    }
+ 
+     public GoalSelector() {}
+ 
+@@ -50,53 +190,79 @@ public class GoalSelector {
+         });
+     }
+ 
+-    private static boolean goalContainsAnyFlags(WrappedGoal goal, EnumSet<Goal.Flag> disabledFlags) {
+-        for (Goal.Flag goal_flag : goal.getFlags()) {
+-            if (disabledFlags.contains(goal_flag)) {
+-                return true;
+-            }
+-        }
+-
+-        return false;
+-    }
+-
+-    private static boolean goalCanBeReplacedForAllFlags(WrappedGoal goal, Map<Goal.Flag, WrappedGoal> lockedFlags) {
+-        for (Goal.Flag goal_flag : goal.getFlags()) {
+-            if (!((WrappedGoal) lockedFlags.getOrDefault(goal_flag, GoalSelector.NO_GOAL)).canBeReplacedBy(goal)) {
+-                return false;
+-            }
++    private static boolean goalCanBeReplacedForAllFlags(WrappedGoal goal, int flagMask, WrappedGoal[] lockedFlags) {
++        if (flagMask == 0) {
++            return true;
+         }
+-
++        if ((flagMask & 1) != 0 && !lockedFlags[0].canBeReplacedBy(goal)) return false;
++        if ((flagMask & 2) != 0 && !lockedFlags[1].canBeReplacedBy(goal)) return false;
++        if ((flagMask & 4) != 0 && !lockedFlags[2].canBeReplacedBy(goal)) return false;
++        if ((flagMask & 8) != 0 && !lockedFlags[3].canBeReplacedBy(goal)) return false;
+         return true;
+     }
+ 
+     public void tick() {
++        WrappedGoal[] goals = this.goalsArray();
++        if (goals.length == 0) {
++            return;
++        }
+         ProfilerFiller profilerfiller = Profiler.get();
++        final WrappedGoal[] locked = this.lockedFlags;
+ 
+         profilerfiller.push("goalCleanup");
+ 
+-        for (WrappedGoal wrappedgoal : this.availableGoals) {
+-            if (wrappedgoal.isRunning() && (goalContainsAnyFlags(wrappedgoal, this.disabledFlags) || !wrappedgoal.canContinueToUse())) {
++        for (int i = 0, len = goals.length; i < len; ++i) {
++            WrappedGoal wrappedgoal = goals[i];
++            if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal) != wrappedgoal) {
++                continue;
++            }
++            if (wrappedgoal.isRunning() && (((wrappedgoal.getFlagMask() & this.disabledFlagMask) != 0) || !wrappedgoal.canContinueToUse())) {
+                 wrappedgoal.stop();
+             }
+         }
+ 
+-        this.lockedFlags.entrySet().removeIf((entry) -> {
+-            return !((WrappedGoal) entry.getValue()).isRunning();
+-        });
++        if (locked[0] != NO_GOAL && !locked[0].isRunning()) locked[0] = NO_GOAL;
++        if (locked[1] != NO_GOAL && !locked[1].isRunning()) locked[1] = NO_GOAL;
++        if (locked[2] != NO_GOAL && !locked[2].isRunning()) locked[2] = NO_GOAL;
++        if (locked[3] != NO_GOAL && !locked[3].isRunning()) locked[3] = NO_GOAL;
+         profilerfiller.pop();
+         profilerfiller.push("goalUpdate");
+ 
+-        for (WrappedGoal wrappedgoal1 : this.availableGoals) {
+-            if (!wrappedgoal1.isRunning() && !goalContainsAnyFlags(wrappedgoal1, this.disabledFlags) && goalCanBeReplacedForAllFlags(wrappedgoal1, this.lockedFlags) && wrappedgoal1.canUse()) {
+-                for (Goal.Flag goal_flag : wrappedgoal1.getFlags()) {
+-                    WrappedGoal wrappedgoal2 = (WrappedGoal) this.lockedFlags.getOrDefault(goal_flag, GoalSelector.NO_GOAL);
+-
+-                    wrappedgoal2.stop();
+-                    this.lockedFlags.put(goal_flag, wrappedgoal1);
++        goals = this.goalsArray();
++        for (int i = 0, len = goals.length; i < len; ++i) {
++            WrappedGoal wrappedgoal1 = goals[i];
++            if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal1) != wrappedgoal1) {
++                continue;
++            }
++            if (!wrappedgoal1.isRunning()) {
++                int mask = wrappedgoal1.getFlagMask();
++                if ((mask & this.disabledFlagMask) == 0 && goalCanBeReplacedForAllFlags(wrappedgoal1, mask, locked) && wrappedgoal1.canUse()) {
++                    if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal1) != wrappedgoal1) {
++                        continue;
++                    }
++                    mask = wrappedgoal1.getFlagMask(); // canUse may change the required flags
++                    if (mask != 0) {
++                        boolean removed = false;
++                        for (int bit = 0; bit < 4; ++bit) {
++                            if ((mask & (1 << bit)) != 0) {
++                                locked[bit].stop();
++                                if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal1) != wrappedgoal1) {
++                                    removed = true;
++                                    break;
++                                }
++                                locked[bit] = wrappedgoal1;
++                            }
++                        }
++                        if (removed) {
++                            if (locked[0] == wrappedgoal1) locked[0] = NO_GOAL;
++                            if (locked[1] == wrappedgoal1) locked[1] = NO_GOAL;
++                            if (locked[2] == wrappedgoal1) locked[2] = NO_GOAL;
++                            if (locked[3] == wrappedgoal1) locked[3] = NO_GOAL;
++                            continue;
++                        }
++                    }
++                    wrappedgoal1.start();
+                 }
+-
+-                wrappedgoal1.start();
+             }
+         }
+ 
+@@ -105,11 +271,19 @@ public class GoalSelector {
+     }
+ 
+     public void tickRunningGoals(boolean forceTickAllRunningGoals) {
++        WrappedGoal[] goals = this.goalsArray();
++        if (goals.length == 0) {
++            return;
++        }
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("goalTick");
+ 
+-        for (WrappedGoal wrappedgoal : this.availableGoals) {
++        for (int i = 0, len = goals.length; i < len; ++i) {
++            WrappedGoal wrappedgoal = goals[i];
++            if (this.goalsCache != goals && this.availableGoals.get(wrappedgoal) != wrappedgoal) {
++                continue;
++            }
+             if (wrappedgoal.isRunning() && (forceTickAllRunningGoals || wrappedgoal.requiresUpdateEveryTick())) {
+                 wrappedgoal.tick();
+             }
+@@ -123,11 +297,11 @@ public class GoalSelector {
+     }
+ 
+     public void disableControlFlag(Goal.Flag flag) {
+-        this.disabledFlags.add(flag);
++        this.disabledFlagMask |= (1 << flag.ordinal());
+     }
+ 
+     public void enableControlFlag(Goal.Flag flag) {
+-        this.disabledFlags.remove(flag);
++        this.disabledFlagMask &= ~(1 << flag.ordinal());
+     }
+ 
+     public void setControlFlag(Goal.Flag flag, boolean enabled) {

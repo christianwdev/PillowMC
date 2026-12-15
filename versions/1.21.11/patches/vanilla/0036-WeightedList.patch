@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/util/random/WeightedList.java b/src/main/java/net/minecraft/util/random/WeightedList.java
+index 21014b4..ae480a2 100644
+--- a/src/main/java/net/minecraft/util/random/WeightedList.java
++++ b/src/main/java/net/minecraft/util/random/WeightedList.java
+@@ -21,10 +21,18 @@ public final class WeightedList<E> {
+     private static final int FLAT_THRESHOLD = 64;
+     private final int totalWeight;
+     private final List<Weighted<E>> items;
++    // PillowMC: flat extracted values array eliminates ImmutableCollections$ListItr allocation in contains()
++    private final Object[] rawValues;
+     private final WeightedList.@Nullable Selector<E> selector;
+ 
+     private WeightedList(List<? extends Weighted<E>> items) {
+         this.items = List.copyOf(items);
++        int size = this.items.size();
++        Object[] vals = new Object[size];
++        for (int i = 0; i < size; ++i) {
++            vals[i] = this.items.get(i).value();
++        }
++        this.rawValues = vals;
+         this.totalWeight = WeightedRandom.getTotalWeight(items, Weighted::weight);
+         if (this.totalWeight == 0) {
+             this.selector = null;
+@@ -41,7 +49,7 @@ public final class WeightedList<E> {
+     }
+ 
+     public static <E> WeightedList<E> of(E value) {
+-        return new WeightedList<E>(List.of(new Weighted(value, 1)));
++        return new WeightedList<E>(List.of(new Weighted<>(value, 1)));
+     }
+ 
+     @SafeVarargs
+@@ -112,8 +120,9 @@ public final class WeightedList<E> {
+     }
+ 
+     public boolean contains(E value) {
+-        for (Weighted<E> weighted : this.items) {
+-            if (weighted.value().equals(value)) {
++        Object[] vals = this.rawValues;
++        for (int i = 0, n = vals.length; i < n; ++i) {
++            if (vals[i].equals(value)) {
+                 return true;
+             }
+         }
+@@ -151,7 +160,7 @@ public final class WeightedList<E> {
+         }
+ 
+         public WeightedList.Builder<E> add(E item, int weight) {
+-            this.result.add(new Weighted(item, weight));
++            this.result.add(new Weighted<>(item, weight));
+             return this;
+         }
+ 

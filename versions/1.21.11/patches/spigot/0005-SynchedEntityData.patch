@@ -1,0 +1,100 @@
+diff --git a/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java b/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java
+index d85a8e184..632ac8cf0 100644
+--- a/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java
++++ b/src/main/java/net/minecraft/network/syncher/SynchedEntityData.java
+@@ -21,6 +21,8 @@ public class SynchedEntityData {
+     private final SyncedDataHolder entity;
+     private final SynchedEntityData.DataItem<?>[] itemsById;
+     private boolean isDirty;
++    private long dirtyMask; // PillowMC: 64-bit bitmask of dirty IDs 0..63 avoids full array scan in packDirty()
++    private boolean hasHighDirty;
+ 
+     private SynchedEntityData(SyncedDataHolder entity, SynchedEntityData.DataItem<?>[] itemsById) {
+         this.entity = entity;
+@@ -61,13 +63,31 @@ public class SynchedEntityData {
+         this.set(accessor, value, false);
+     }
+ 
++    private static void syncLivingHealthMirror(SyncedDataHolder entity, EntityDataAccessor<?> accessor, @Nullable Object value) {
++        if (entity instanceof net.minecraft.world.entity.LivingEntity le && accessor.id() == net.minecraft.world.entity.LivingEntity.DATA_HEALTH_ID.id()) {
++            if (value instanceof Float f) {
++                le.pillowSyncedHealth = f;
++                le.pillowSyncedHealthValid = true;
++            } else {
++                le.pillowSyncedHealthValid = false;
++            }
++        }
++    }
++
+     public <T> void set(EntityDataAccessor<T> accessor, T value, boolean forceDirty) {
+         SynchedEntityData.DataItem<T> synchedentitydata_dataitem = this.<T>getItem(accessor);
+ 
+         if (forceDirty || ObjectUtils.notEqual(value, synchedentitydata_dataitem.getValue())) {
+             synchedentitydata_dataitem.setValue(value);
++            syncLivingHealthMirror(this.entity, synchedentitydata_dataitem.accessor, value);
+             this.entity.onSyncedDataUpdated(accessor);
+             synchedentitydata_dataitem.setDirty(true);
++            int id = accessor.id();
++            if (id < 64) {
++                this.dirtyMask |= (1L << id);
++            } else {
++                this.hasHighDirty = true;
++            }
+             this.isDirty = true;
+         }
+ 
+@@ -76,6 +96,12 @@ public class SynchedEntityData {
+     // CraftBukkit start - add method from above
+     public <T> void markDirty(EntityDataAccessor<T> entitydataaccessor) {
+         this.getItem(entitydataaccessor).setDirty(true);
++        int id = entitydataaccessor.id();
++        if (id < 64) {
++            this.dirtyMask |= (1L << id);
++        } else {
++            this.hasHighDirty = true;
++        }
+         this.isDirty = true;
+     }
+     // CraftBukkit end
+@@ -89,7 +115,24 @@ public class SynchedEntityData {
+             return null;
+         } else {
+             this.isDirty = false;
+-            List<SynchedEntityData.DataValue<?>> list = new ArrayList();
++            if (!this.hasHighDirty) {
++                long mask = this.dirtyMask;
++                this.dirtyMask = 0L;
++                List<SynchedEntityData.DataValue<?>> list = new ArrayList<>(Long.bitCount(mask));
++                while (mask != 0L) {
++                    int id = Long.numberOfTrailingZeros(mask);
++                    mask &= mask - 1L;
++                    SynchedEntityData.DataItem<?> item = this.itemsById[id];
++                    if (item.isDirty()) {
++                        item.setDirty(false);
++                        list.add(item.value());
++                    }
++                }
++                return list;
++            }
++            this.dirtyMask = 0L;
++            this.hasHighDirty = false;
++            List<SynchedEntityData.DataValue<?>> list = new ArrayList<>();
+ 
+             for (SynchedEntityData.DataItem<?> synchedentitydata_dataitem : this.itemsById) {
+                 if (synchedentitydata_dataitem.isDirty()) {
+@@ -134,6 +177,7 @@ public class SynchedEntityData {
+             throw new IllegalStateException(String.format(Locale.ROOT, "Invalid entity data item type for field %d on entity %s: old=%s(%s), new=%s(%s)", dataItem.accessor.id(), this.entity, dataItem.value, dataItem.value.getClass(), item.value, item.value.getClass()));
+         } else {
+             dataItem.setValue((T) item.value); // CraftBukkit - decompile error
++            syncLivingHealthMirror(this.entity, dataItem.accessor, item.value);
+         }
+     }
+ 
+@@ -238,6 +282,7 @@ public class SynchedEntityData {
+                 throw new IllegalArgumentException("Unregistered serializer " + s + " for " + i + "!");
+             } else {
+                 this.itemsById[accessor.id()] = new SynchedEntityData.DataItem(accessor, value);
++                syncLivingHealthMirror(this.entity, accessor, value);
+                 return this;
+             }
+         }

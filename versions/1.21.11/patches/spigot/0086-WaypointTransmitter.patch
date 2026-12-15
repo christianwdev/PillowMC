@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/world/waypoints/WaypointTransmitter.java b/src/main/java/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 2c2ba64c5..2af305d8d 100644
+--- a/src/main/java/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/src/main/java/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -22,7 +22,12 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+     static boolean doesSourceIgnoreReceiver(LivingEntity source, ServerPlayer receiver) {
+         // CraftBukkit start
+-        if (!receiver.getBukkitEntity().canSee(source.getBukkitEntity())) {
++        org.bukkit.craftbukkit.entity.CraftPlayer craftReceiver = receiver.getBukkitEntity();
++        if (craftReceiver.getClass() == org.bukkit.craftbukkit.entity.CraftPlayer.class && craftReceiver.hasNoInvertedVisibility()) {
++            if (!source.visibleByDefault && source != receiver) {
++                return true;
++            }
++        } else if (!craftReceiver.canSee(source.getBukkitEntity())) {
+             return true;
+         }
+         // CraftBukkit end
+@@ -30,7 +35,19 @@ public interface WaypointTransmitter extends Waypoint {
+             return false;
+         } else if (!source.isSpectator() && !source.hasIndirectPassenger(receiver)) {
+             double d0 = Math.min(source.getAttributeValue(Attributes.WAYPOINT_TRANSMIT_RANGE), receiver.getAttributeValue(Attributes.WAYPOINT_RECEIVE_RANGE));
+-
++            if (d0 <= 0.0D) {
++                return true;
++            }
++            double distSqr = source.distanceToSqr(receiver);
++            double eps = Math.max(0.01D, d0 * 1.0E-6D);
++            double lo = d0 - eps;
++            if (lo > 0.0D && distSqr < lo * lo) {
++                return false;
++            }
++            double hi = d0 + eps;
++            if (distSqr > hi * hi) {
++                return true;
++            }
+             return (double) source.distanceTo(receiver) >= d0;
+         } else {
+             return true;
+@@ -42,6 +59,13 @@ public interface WaypointTransmitter extends Waypoint {
+     }
+ 
+     static boolean isReallyFar(LivingEntity source, ServerPlayer receiver) {
++        double distSqr = source.distanceToSqr(receiver);
++        if (distSqr < 331.99D * 331.99D) {
++            return false;
++        }
++        if (distSqr > 332.01D * 332.01D) {
++            return true;
++        }
+         return source.distanceTo(receiver) > 332.0F;
+     }
+ 

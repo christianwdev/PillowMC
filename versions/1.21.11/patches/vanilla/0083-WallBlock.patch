@@ -1,0 +1,90 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/WallBlock.java b/src/main/java/net/minecraft/world/level/block/WallBlock.java
+index 4cdd137..dc3fa6b 100644
+--- a/src/main/java/net/minecraft/world/level/block/WallBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/WallBlock.java
+@@ -45,6 +45,11 @@ public class WallBlock extends Block implements SimpleWaterloggedBlock {
+     private static final VoxelShape TEST_SHAPE_POST = Block.column(2.0D, 0.0D, 16.0D);
+     private static final Map<Direction, VoxelShape> TEST_SHAPES_WALL = Shapes.rotateHorizontal(Block.boxZ(2.0D, 16.0D, 0.0D, 9.0D));
+ 
++    // Wall materials have the same geometry. Keep the original join order and
++    // store just one outline and collision shape per combination of sides.
++    private static final VoxelShape[] OUTLINES = makeShapes(16, 14);
++    private static final VoxelShape[] COLLISIONS = makeShapes(24, 24);
++
+     @Override
+     public MapCodec<WallBlock> codec() {
+         return WallBlock.CODEC;
+@@ -53,41 +58,41 @@ public class WallBlock extends Block implements SimpleWaterloggedBlock {
+     public WallBlock(BlockBehaviour.Properties properties) {
+         super(properties);
+         this.registerDefaultState((BlockState) ((BlockState) ((BlockState) ((BlockState) ((BlockState) ((BlockState) (this.stateDefinition.any()).setValue(WallBlock.UP, true)).setValue(WallBlock.NORTH, WallSide.NONE)).setValue(WallBlock.EAST, WallSide.NONE)).setValue(WallBlock.SOUTH, WallSide.NONE)).setValue(WallBlock.WEST, WallSide.NONE)).setValue(WallBlock.WATERLOGGED, false));
+-        this.shapes = this.makeShapes(16.0F, 14.0F);
+-        this.collisionShapes = this.makeShapes(24.0F, 24.0F);
++        this.shapes = this.getShapeForEachState(state -> OUTLINES[shapeIndex(state)], WATERLOGGED);
++        this.collisionShapes = this.getShapeForEachState(state -> COLLISIONS[shapeIndex(state)], WATERLOGGED);
+     }
+ 
+-    private Function<BlockState, VoxelShape> makeShapes(float postHeight, float wallTop) {
+-        VoxelShape voxelshape = Block.column(8.0D, 0.0D, (double) postHeight);
+-        int i = 6;
+-        Map<Direction, VoxelShape> map = Shapes.rotateHorizontal(Block.boxZ(6.0D, 0.0D, (double) wallTop, 0.0D, 11.0D));
+-        Map<Direction, VoxelShape> map1 = Shapes.rotateHorizontal(Block.boxZ(6.0D, 0.0D, (double) postHeight, 0.0D, 11.0D));
+-
+-        return this.getShapeForEachState((blockstate) -> {
+-            VoxelShape voxelshape1 = (Boolean) blockstate.getValue(WallBlock.UP) ? voxelshape : Shapes.empty();
+-
+-            for (Map.Entry<Direction, EnumProperty<WallSide>> map_entry : WallBlock.PROPERTY_BY_DIRECTION.entrySet()) {
+-                VoxelShape voxelshape2;
+-
+-                switch ((WallSide) blockstate.getValue((Property) map_entry.getValue())) {
+-                    case NONE:
+-                        voxelshape2 = Shapes.empty();
+-                        break;
+-                    case LOW:
+-                        voxelshape2 = (VoxelShape) map.get(map_entry.getKey());
+-                        break;
+-                    case TALL:
+-                        voxelshape2 = (VoxelShape) map1.get(map_entry.getKey());
+-                        break;
+-                    default:
+-                        throw new MatchException((String) null, (Throwable) null);
+-                }
+-
+-                voxelshape1 = Shapes.or(voxelshape1, voxelshape2);
+-            }
++    private static int shapeIndex(BlockState state) {
++        int index = state.getValue(UP) ? 1 : 0;
++        int stride = 2;
++        for (var side : PROPERTY_BY_DIRECTION.values()) {
++            index += state.getValue(side).ordinal() * stride;
++            stride *= 3;
++        }
++        return index;
++    }
+ 
+-            return voxelshape1;
+-        }, new Property[]{WallBlock.WATERLOGGED});
++    private static VoxelShape[] makeShapes(float postHeight, float wallTop) {
++        VoxelShape post = Block.column(8.0D, 0.0D, postHeight);
++        var low = Shapes.rotateHorizontal(Block.boxZ(6.0D, 0.0D, wallTop, 0.0D, 11.0D));
++        var tall = Shapes.rotateHorizontal(Block.boxZ(6.0D, 0.0D, postHeight, 0.0D, 11.0D));
++        WallSide[] sides = WallSide.values();
++        VoxelShape[] shapes = new VoxelShape[2 * 3 * 3 * 3 * 3];
++        for (int i = 0; i < shapes.length; i++) {
++            VoxelShape result = (i & 1) == 1 ? post : Shapes.empty();
++            int digits = i >>> 1;
++            for (Direction dir : PROPERTY_BY_DIRECTION.keySet()) {
++                VoxelShape extension = switch (sides[digits % 3]) {
++                    case NONE -> Shapes.empty();
++                    case LOW -> low.get(dir);
++                    case TALL -> tall.get(dir);
++                };
++                digits /= 3;
++                result = Shapes.or(result, extension);
++            }
++            shapes[i] = result;
++        }
++        return shapes;
+     }
+ 
+     @Override

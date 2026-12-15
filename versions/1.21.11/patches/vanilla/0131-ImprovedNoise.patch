@@ -1,0 +1,229 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java
+index 6913df3..288f2ed 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java
+@@ -7,7 +7,14 @@ import net.minecraft.util.RandomSource;
+ public final class ImprovedNoise {
+ 
+     private static final float SHIFT_UP_EPSILON = 1.0E-7F;
++    // PillowMC: flat branchless gradient tables matching SimplexNoise.GRADIENT[0..15] eliminate random 16-way branch mispredictions
++    private static final double[] GRAD_X = {1.0D, -1.0D, 1.0D, -1.0D, 1.0D, -1.0D, 1.0D, -1.0D, 0.0D, 0.0D, 0.0D, 0.0D, 1.0D, 0.0D, -1.0D, 0.0D};
++    private static final double[] GRAD_Y = {1.0D, 1.0D, -1.0D, -1.0D, 0.0D, 0.0D, 0.0D, 0.0D, 1.0D, -1.0D, 1.0D, -1.0D, 1.0D, -1.0D, 1.0D, -1.0D};
++    private static final double[] GRAD_Z = {0.0D, 0.0D, 0.0D, 0.0D, 1.0D, 1.0D, -1.0D, -1.0D, 1.0D, 1.0D, -1.0D, -1.0D, 0.0D, 1.0D, 0.0D, -1.0D};
+     private final byte[] p;
++    // PillowMC: precomputed doubled permutation tables eliminate inner & 255 masks and signed byte sign-extension in noise()
++    private final int[] perm;
++    private final byte[] permMod16;
+     public final double xo;
+     public final double yo;
+     public final double zo;
+@@ -30,10 +37,68 @@ public final class ImprovedNoise {
+             this.p[j + k] = b0;
+         }
+ 
++        this.perm = new int[512];
++        this.permMod16 = new byte[512];
++        for (int i = 0; i < 256; ++i) {
++            int val = this.p[i] & 255;
++            this.perm[i] = val;
++            this.perm[i + 256] = val;
++            byte mod16 = (byte) (val & 15);
++            this.permMod16[i] = mod16;
++            this.permMod16[i + 256] = mod16;
++        }
+     }
+ 
+     public double noise(double _x, double _y, double _z) {
+-        return this.noise(_x, _y, _z, 0.0D, 0.0D);
++        double d5 = _x + this.xo;
++        double d6 = _y + this.yo;
++        double d7 = _z + this.zo;
++        int i = Mth.floor(d5);
++        int j = Mth.floor(d6);
++        int k = Mth.floor(d7);
++        double xr = d5 - (double) i;
++        double yr = d6 - (double) j;
++        double zr = d7 - (double) k;
++
++        int[] perm = this.perm;
++        byte[] permMod16 = this.permMod16;
++        int xi = i & 255;
++        int yi = j & 255;
++        int zi = k & 255;
++
++        int l = perm[xi];
++        int i1 = perm[xi + 1];
++        int j1 = perm[l + yi] + zi;
++        int k1 = perm[l + yi + 1] + zi;
++        int l1 = perm[i1 + yi] + zi;
++        int i2 = perm[i1 + yi + 1] + zi;
++
++        double xr1 = xr - 1.0D;
++        double yr1 = yr - 1.0D;
++        double zr1 = zr - 1.0D;
++
++        double d4 = gradDot(permMod16[j1], xr, yr, zr);
++        double d5g = gradDot(permMod16[l1], xr1, yr, zr);
++        double d6g = gradDot(permMod16[k1], xr, yr1, zr);
++        double d7g = gradDot(permMod16[i2], xr1, yr1, zr);
++        double d8 = gradDot(permMod16[j1 + 1], xr, yr, zr1);
++        double d9 = gradDot(permMod16[l1 + 1], xr1, yr, zr1);
++        double d10 = gradDot(permMod16[k1 + 1], xr, yr1, zr1);
++        double d11 = gradDot(permMod16[i2 + 1], xr1, yr1, zr1);
++
++        double u = xr * xr * xr * (xr * (xr * 6.0D - 15.0D) + 10.0D);
++        double v = yr * yr * yr * (yr * (yr * 6.0D - 15.0D) + 10.0D);
++        double w = zr * zr * zr * (zr * (zr * 6.0D - 15.0D) + 10.0D);
++
++        double x00 = d4 + u * (d5g - d4);
++        double x10 = d6g + u * (d7g - d6g);
++        double xy0 = x00 + v * (x10 - x00);
++
++        double x01 = d8 + u * (d9 - d8);
++        double x11 = d10 + u * (d11 - d10);
++        double xy1 = x01 + v * (x11 - x01);
++
++        return xy0 + w * (xy1 - xy0);
+     }
+ 
+     /** @deprecated */
+@@ -82,66 +147,89 @@ public final class ImprovedNoise {
+     }
+ 
+     private static double gradDot(int hash, double x, double y, double z) {
+-        return SimplexNoise.dot(SimplexNoise.GRADIENT[hash & 15], x, y, z);
++        int g = hash & 15;
++        return GRAD_X[g] * x + GRAD_Y[g] * y + GRAD_Z[g] * z;
+     }
+ 
+     private int p(int x) {
+-        return this.p[x & 255] & 255;
++        return this.perm[x & 255];
+     }
+ 
+     private double sampleAndLerp(int x, int y, int z, double xr, double yr, double zr, double yrOriginal) {
+-        int l = this.p(x);
+-        int i1 = this.p(x + 1);
+-        int j1 = this.p(l + y);
+-        int k1 = this.p(l + y + 1);
+-        int l1 = this.p(i1 + y);
+-        int i2 = this.p(i1 + y + 1);
+-        double d4 = gradDot(this.p(j1 + z), xr, yr, zr);
+-        double d5 = gradDot(this.p(l1 + z), xr - 1.0D, yr, zr);
+-        double d6 = gradDot(this.p(k1 + z), xr, yr - 1.0D, zr);
+-        double d7 = gradDot(this.p(i2 + z), xr - 1.0D, yr - 1.0D, zr);
+-        double d8 = gradDot(this.p(j1 + z + 1), xr, yr, zr - 1.0D);
+-        double d9 = gradDot(this.p(l1 + z + 1), xr - 1.0D, yr, zr - 1.0D);
+-        double d10 = gradDot(this.p(k1 + z + 1), xr, yr - 1.0D, zr - 1.0D);
+-        double d11 = gradDot(this.p(i2 + z + 1), xr - 1.0D, yr - 1.0D, zr - 1.0D);
+-        double d12 = Mth.smoothstep(xr);
+-        double d13 = Mth.smoothstep(yrOriginal);
+-        double d14 = Mth.smoothstep(zr);
+-
+-        return Mth.lerp3(d12, d13, d14, d4, d5, d6, d7, d8, d9, d10, d11);
++        int[] perm = this.perm;
++        byte[] permMod16 = this.permMod16;
++        int xi = x & 255;
++        int yi = y & 255;
++        int zi = z & 255;
++
++        int l = perm[xi];
++        int i1 = perm[xi + 1];
++        int j1 = perm[l + yi] + zi;
++        int k1 = perm[l + yi + 1] + zi;
++        int l1 = perm[i1 + yi] + zi;
++        int i2 = perm[i1 + yi + 1] + zi;
++
++        double xr1 = xr - 1.0D;
++        double yr1 = yr - 1.0D;
++        double zr1 = zr - 1.0D;
++
++        double d4 = gradDot(permMod16[j1], xr, yr, zr);
++        double d5 = gradDot(permMod16[l1], xr1, yr, zr);
++        double d6 = gradDot(permMod16[k1], xr, yr1, zr);
++        double d7 = gradDot(permMod16[i2], xr1, yr1, zr);
++        double d8 = gradDot(permMod16[j1 + 1], xr, yr, zr1);
++        double d9 = gradDot(permMod16[l1 + 1], xr1, yr, zr1);
++        double d10 = gradDot(permMod16[k1 + 1], xr, yr1, zr1);
++        double d11 = gradDot(permMod16[i2 + 1], xr1, yr1, zr1);
++
++        double u = xr * xr * xr * (xr * (xr * 6.0D - 15.0D) + 10.0D);
++        double v = yrOriginal * yrOriginal * yrOriginal * (yrOriginal * (yrOriginal * 6.0D - 15.0D) + 10.0D);
++        double w = zr * zr * zr * (zr * (zr * 6.0D - 15.0D) + 10.0D);
++
++        double x00 = d4 + u * (d5 - d4);
++        double x10 = d6 + u * (d7 - d6);
++        double xy0 = x00 + v * (x10 - x00);
++
++        double x01 = d8 + u * (d9 - d8);
++        double x11 = d10 + u * (d11 - d10);
++        double xy1 = x01 + v * (x11 - x01);
++
++        return xy0 + w * (xy1 - xy0);
+     }
+ 
+     private double sampleWithDerivative(int x, int y, int z, double xr, double yr, double zr, double[] derivativeOut) {
+-        int l = this.p(x);
+-        int i1 = this.p(x + 1);
+-        int j1 = this.p(l + y);
+-        int k1 = this.p(l + y + 1);
+-        int l1 = this.p(i1 + y);
+-        int i2 = this.p(i1 + y + 1);
+-        int j2 = this.p(j1 + z);
+-        int k2 = this.p(l1 + z);
+-        int l2 = this.p(k1 + z);
+-        int i3 = this.p(i2 + z);
+-        int j3 = this.p(j1 + z + 1);
+-        int k3 = this.p(l1 + z + 1);
+-        int l3 = this.p(k1 + z + 1);
+-        int i4 = this.p(i2 + z + 1);
+-        int[] aint = SimplexNoise.GRADIENT[j2 & 15];
+-        int[] aint1 = SimplexNoise.GRADIENT[k2 & 15];
+-        int[] aint2 = SimplexNoise.GRADIENT[l2 & 15];
+-        int[] aint3 = SimplexNoise.GRADIENT[i3 & 15];
+-        int[] aint4 = SimplexNoise.GRADIENT[j3 & 15];
+-        int[] aint5 = SimplexNoise.GRADIENT[k3 & 15];
+-        int[] aint6 = SimplexNoise.GRADIENT[l3 & 15];
+-        int[] aint7 = SimplexNoise.GRADIENT[i4 & 15];
++        int[] perm = this.perm;
++        byte[] permMod16 = this.permMod16;
++        int xi = x & 255;
++        int yi = y & 255;
++        int zi = z & 255;
++
++        int l = perm[xi];
++        int i1 = perm[xi + 1];
++        int j1 = perm[l + yi] + zi;
++        int k1 = perm[l + yi + 1] + zi;
++        int l1 = perm[i1 + yi] + zi;
++        int i2 = perm[i1 + yi + 1] + zi;
++
++        int[] aint = SimplexNoise.GRADIENT[permMod16[j1]];
++        int[] aint1 = SimplexNoise.GRADIENT[permMod16[l1]];
++        int[] aint2 = SimplexNoise.GRADIENT[permMod16[k1]];
++        int[] aint3 = SimplexNoise.GRADIENT[permMod16[i2]];
++        int[] aint4 = SimplexNoise.GRADIENT[permMod16[j1 + 1]];
++        int[] aint5 = SimplexNoise.GRADIENT[permMod16[l1 + 1]];
++        int[] aint6 = SimplexNoise.GRADIENT[permMod16[k1 + 1]];
++        int[] aint7 = SimplexNoise.GRADIENT[permMod16[i2 + 1]];
++        double xr1 = xr - 1.0D;
++        double yr1 = yr - 1.0D;
++        double zr1 = zr - 1.0D;
+         double d3 = SimplexNoise.dot(aint, xr, yr, zr);
+-        double d4 = SimplexNoise.dot(aint1, xr - 1.0D, yr, zr);
+-        double d5 = SimplexNoise.dot(aint2, xr, yr - 1.0D, zr);
+-        double d6 = SimplexNoise.dot(aint3, xr - 1.0D, yr - 1.0D, zr);
+-        double d7 = SimplexNoise.dot(aint4, xr, yr, zr - 1.0D);
+-        double d8 = SimplexNoise.dot(aint5, xr - 1.0D, yr, zr - 1.0D);
+-        double d9 = SimplexNoise.dot(aint6, xr, yr - 1.0D, zr - 1.0D);
+-        double d10 = SimplexNoise.dot(aint7, xr - 1.0D, yr - 1.0D, zr - 1.0D);
++        double d4 = SimplexNoise.dot(aint1, xr1, yr, zr);
++        double d5 = SimplexNoise.dot(aint2, xr, yr1, zr);
++        double d6 = SimplexNoise.dot(aint3, xr1, yr1, zr);
++        double d7 = SimplexNoise.dot(aint4, xr, yr, zr1);
++        double d8 = SimplexNoise.dot(aint5, xr1, yr, zr1);
++        double d9 = SimplexNoise.dot(aint6, xr, yr1, zr1);
++        double d10 = SimplexNoise.dot(aint7, xr1, yr1, zr1);
+         double d11 = Mth.smoothstep(xr);
+         double d12 = Mth.smoothstep(yr);
+         double d13 = Mth.smoothstep(zr);

@@ -1,0 +1,67 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
+index 70794669f..edb0483ac 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftTask.java
+@@ -31,17 +31,26 @@ public class CraftTask implements BukkitTask, Runnable { // Spigot
+     private final Plugin plugin;
+     private final int id;
+     private final long createdAt = System.nanoTime();
++    // PillowMC: indexed min-heap slot + temp flag (main-thread-only) & cancel target
++    int heapIndex = -1;
++    boolean inTemp;
++    final int cancelTargetId;
++    final CraftTask cancelTarget;
+ 
+-    final CustomTimingsHandler timings; // Spigot
++    CustomTimingsHandler timings; // Spigot / PillowMC: lazily resolved on main thread to fix concurrent HashMap race
+     CraftTask() {
+-        this(null, null, CraftTask.NO_REPEATING, CraftTask.NO_REPEATING);
++        this(null, null, CraftTask.NO_REPEATING, CraftTask.NO_REPEATING, 0, null);
+     }
+ 
+     CraftTask(final Object task) {
+-        this(null, task, CraftTask.NO_REPEATING, CraftTask.NO_REPEATING);
++        this(null, task, CraftTask.NO_REPEATING, CraftTask.NO_REPEATING, 0, null);
+     }
+ 
+     CraftTask(final Plugin plugin, final Object task, final int id, final long period) {
++        this(plugin, task, id, period, 0, null);
++    }
++
++    private CraftTask(final Plugin plugin, final Object task, final int id, final long period, final int cancelTargetId, final CraftTask cancelTarget) {
+         this.plugin = plugin;
+         if (task instanceof Runnable) {
+             this.rTask = (Runnable) task;
+@@ -50,7 +59,7 @@ public class CraftTask implements BukkitTask, Runnable { // Spigot
+             this.cTask = (Consumer<BukkitTask>) task;
+             this.rTask = null;
+         } else if (task == null) {
+-            // Head or Future task
++            // Head, cancel sentinel, or Future task
+             this.rTask = null;
+             this.cTask = null;
+         } else {
+@@ -58,7 +67,22 @@ public class CraftTask implements BukkitTask, Runnable { // Spigot
+         }
+         this.id = id;
+         this.period = period;
+-        this.timings = this.isSync() ? SpigotTimings.getPluginTaskTimings(this, period) : null; // Spigot
++        this.cancelTargetId = cancelTargetId;
++        this.cancelTarget = cancelTarget;
++        this.timings = null;
++    }
++
++    static CraftTask createCancelTask(final int cancelTargetId, final CraftTask cancelTarget) {
++        return new CraftTask(null, null, CraftTask.NO_REPEATING, CraftTask.NO_REPEATING, cancelTargetId, cancelTarget);
++    }
++
++    CustomTimingsHandler getTimings() {
++        CustomTimingsHandler handler = this.timings;
++        if (handler == null && this.isSync() && this.id != CraftTask.NO_REPEATING) {
++            handler = SpigotTimings.getPluginTaskTimings(this, this.period);
++            this.timings = handler;
++        }
++        return handler;
+     }
+ 
+     @Override

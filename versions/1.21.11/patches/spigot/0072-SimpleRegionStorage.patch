@@ -1,0 +1,53 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SimpleRegionStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/SimpleRegionStorage.java
+index 863a4236a..5bc685e02 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/storage/SimpleRegionStorage.java
++++ b/src/main/java/net/minecraft/world/level/chunk/storage/SimpleRegionStorage.java
+@@ -55,6 +55,28 @@ public class SimpleRegionStorage implements AutoCloseable {
+         return this.worker.loadAsync(pos);
+     }
+ 
++    public CompletableFuture<Optional<RegionFile.DirectReadResult>> readChunkDirect(ChunkPos pos, net.minecraft.world.level.LevelHeightAccessor levelHeight, net.minecraft.world.level.chunk.PalettedContainerFactory containerFactory, int targetVersion) {
++        return this.worker.loadChunkDirectAsync(pos, levelHeight, containerFactory, targetVersion);
++    }
++
++    protected CompletableFuture<Optional<SerializableChunkData>> readChunkData(ChunkPos pos,
++            net.minecraft.world.level.LevelHeightAccessor height, net.minecraft.world.level.chunk.PalettedContainerFactory factory,
++            int version, java.util.function.Function<CompoundTag, SerializableChunkData> upgrade) {
++        return this.readChunkDirect(pos, height, factory, version).thenCompose(optional -> {
++            if (optional.isEmpty()) return CompletableFuture.completedFuture(Optional.empty());
++            var result = optional.get();
++            if (result.direct() != null) return CompletableFuture.completedFuture(Optional.of(result.direct()));
++            // Pre-1466 CraftBukkit upgrades synchronously read three neighbours.
++            // Never wait for the bounded reader pool on one of its own threads.
++            return CompletableFuture.supplyAsync(() -> Optional.of(upgrade.apply(result.fallback())),
++                    net.minecraft.util.Util.backgroundExecutor().forName("upgradeChunk"));
++        });
++    }
++
++    public boolean isDefinitelyAbsent(ChunkPos pos) {
++        return this.worker.isDefinitelyAbsent(pos);
++    }
++
+     public CompletableFuture<Void> write(ChunkPos pos, CompoundTag value) {
+         return this.write(pos, () -> {
+             return value;
+@@ -66,6 +88,10 @@ public class SimpleRegionStorage implements AutoCloseable {
+         return this.worker.store(pos, supplier);
+     }
+ 
++    public CompletableFuture<Void> writePrecompressed(ChunkPos pos, Supplier<IOWorker.PrecompressedChunk> supplier) {
++        return this.worker.storePrecompressed(pos, supplier);
++    }
++
+     // CraftBukkit start
+     private boolean check(ServerChunkCache cps, int x, int z) {
+         ChunkPos pos = new ChunkPos(x, z);
+@@ -187,4 +213,8 @@ public class SimpleRegionStorage implements AutoCloseable {
+     public RegionStorageInfo storageInfo() {
+         return this.worker.storageInfo();
+     }
++
++    public CompletableFuture<RegionFileStorage.CompactSummary> compactRegions() {
++        return this.worker.compactRegions();
++    }
+ }

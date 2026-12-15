@@ -1,0 +1,183 @@
+diff --git a/src/main/java/net/minecraft/world/level/StructureManager.java b/src/main/java/net/minecraft/world/level/StructureManager.java
+index 86fcfa6..5e73ee7 100644
+--- a/src/main/java/net/minecraft/world/level/StructureManager.java
++++ b/src/main/java/net/minecraft/world/level/StructureManager.java
+@@ -51,26 +51,50 @@ public class StructureManager {
+         }
+     }
+ 
++    public net.minecraft.world.level.chunk.ChunkAccess getStructureChunkFast(int cx, int cz, ChunkStatus status) {
++        if (this.level.getClass() == net.minecraft.server.level.ServerLevel.class) {
++            return ((net.minecraft.server.level.ServerLevel) this.level).getChunkSource().getStructureChunkFast(cx, cz, status);
++        }
++        return this.level.getChunk(cx, cz, status);
++    }
++
+     public List<StructureStart> startsForStructure(ChunkPos pos, Predicate<Structure> matcher) {
+-        Map<Structure, LongSet> map = this.level.getChunk(pos.x, pos.z, ChunkStatus.STRUCTURE_REFERENCES).getAllReferences();
+-        ImmutableList.Builder<StructureStart> immutablelist_builder = ImmutableList.builder();
++        return this.startsForStructure(pos.x, pos.z, matcher);
++    }
++
++    public List<StructureStart> startsForStructure(int sectionX, int sectionZ, Predicate<Structure> matcher) {
++        Map<Structure, LongSet> map = this.getStructureChunkFast(sectionX, sectionZ, ChunkStatus.STRUCTURE_REFERENCES).getAllReferences();
++        if (map.isEmpty()) {
++            return List.of();
++        }
++        ImmutableList.Builder<StructureStart> immutablelist_builder = null;
+ 
+         for (Map.Entry<Structure, LongSet> map_entry : map.entrySet()) {
+             Structure structure = (Structure) map_entry.getKey();
+ 
+             if (matcher.test(structure)) {
+                 LongSet longset = (LongSet) map_entry.getValue();
+-
+-                Objects.requireNonNull(immutablelist_builder);
+-                this.fillStartsForStructure(structure, longset, immutablelist_builder::add);
++                if (!longset.isEmpty()) {
++                    if (immutablelist_builder == null) {
++                        immutablelist_builder = ImmutableList.builder();
++                    }
++                    this.fillStartsForStructure(structure, longset, immutablelist_builder::add);
++                }
+             }
+         }
+ 
+-        return immutablelist_builder.build();
++        return immutablelist_builder == null ? List.of() : immutablelist_builder.build();
+     }
+ 
+     public List<StructureStart> startsForStructure(SectionPos pos, Structure structure) {
+-        LongSet longset = this.level.getChunk(pos.x(), pos.z(), ChunkStatus.STRUCTURE_REFERENCES).getReferencesForStructure(structure);
++        return this.startsForStructure(pos.x(), pos.z(), structure);
++    }
++
++    public List<StructureStart> startsForStructure(int sectionX, int sectionZ, Structure structure) {
++        LongSet longset = this.getStructureChunkFast(sectionX, sectionZ, ChunkStatus.STRUCTURE_REFERENCES).getReferencesForStructure(structure);
++        if (longset.isEmpty()) {
++            return List.of();
++        }
+         ImmutableList.Builder<StructureStart> immutablelist_builder = ImmutableList.builder();
+ 
+         Objects.requireNonNull(immutablelist_builder);
+@@ -79,12 +103,15 @@ public class StructureManager {
+     }
+ 
+     public void fillStartsForStructure(Structure structure, LongSet referencesForStructure, Consumer<StructureStart> consumer) {
++        if (referencesForStructure.isEmpty()) {
++            return;
++        }
+         LongIterator longiterator = referencesForStructure.iterator();
+ 
+         while (longiterator.hasNext()) {
+-            long i = (Long) longiterator.next();
+-            SectionPos sectionpos = SectionPos.of(new ChunkPos(i), this.level.getMinSectionY());
+-            StructureStart structurestart = this.getStartForStructure(sectionpos, structure, this.level.getChunk(sectionpos.x(), sectionpos.z(), ChunkStatus.STRUCTURE_STARTS));
++            // PillowMC: primitive nextLong() + ChunkPos.getX/getZ avoids Long boxing & ChunkPos/SectionPos allocation
++            long i = longiterator.nextLong();
++            StructureStart structurestart = this.getStartForStructure(structure, this.getStructureChunkFast(ChunkPos.getX(i), ChunkPos.getZ(i), ChunkStatus.STRUCTURE_STARTS));
+ 
+             if (structurestart != null && structurestart.isValid()) {
+                 consumer.accept(structurestart);
+@@ -97,6 +124,10 @@ public class StructureManager {
+         return chunk.getStartForStructure(structure);
+     }
+ 
++    public @Nullable StructureStart getStartForStructure(Structure structure, StructureAccess chunk) {
++        return chunk.getStartForStructure(structure);
++    }
++
+     public void setStartForStructure(SectionPos pos, Structure structure, StructureStart start, StructureAccess chunk) {
+         chunk.setStartForStructure(structure, start);
+     }
+@@ -110,13 +141,22 @@ public class StructureManager {
+     }
+ 
+     public StructureStart getStructureAt(BlockPos blockPos, Structure structure) {
+-        for (StructureStart structurestart : this.startsForStructure(SectionPos.of(blockPos), structure)) {
+-            if (structurestart.getBoundingBox().isInside(blockPos)) {
+-                return structurestart;
++        int i = SectionPos.blockToSectionCoord(blockPos.getX());
++        int j = SectionPos.blockToSectionCoord(blockPos.getZ());
++        LongSet refs = this.getStructureChunkFast(i, j, ChunkStatus.STRUCTURE_REFERENCES).getReferencesForStructure(structure);
++        StructureStart match = StructureStart.INVALID_START;
++        if (!refs.isEmpty()) {
++            LongIterator it = refs.iterator();
++            while (it.hasNext()) {
++                long packed = it.nextLong();
++                StructureStart start = this.getStartForStructure(structure, this.getStructureChunkFast(ChunkPos.getX(packed), ChunkPos.getZ(packed), ChunkStatus.STRUCTURE_STARTS));
++                if (match == StructureStart.INVALID_START && start != null && start.isValid() && start.getBoundingBox().isInside(blockPos)) {
++                    match = start;
++                }
+             }
+         }
+ 
+-        return StructureStart.INVALID_START;
++        return match;
+     }
+ 
+     public StructureStart getStructureWithPieceAt(BlockPos blockPos, TagKey<Structure> structureTag) {
+@@ -133,11 +173,11 @@ public class StructureManager {
+     public StructureStart getStructureWithPieceAt(BlockPos blockPos, Predicate<Holder<Structure>> predicate) {
+         Registry<Structure> registry = this.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+ 
+-        for (StructureStart structurestart : this.startsForStructure(new ChunkPos(blockPos), (structure) -> {
+-            Optional optional = registry.get(registry.getId(structure));
++        for (StructureStart structurestart : this.startsForStructure(SectionPos.blockToSectionCoord(blockPos.getX()), SectionPos.blockToSectionCoord(blockPos.getZ()), (structure) -> {
++            Optional<Holder.Reference<Structure>> optional = registry.get(registry.getId(structure));
+ 
+             Objects.requireNonNull(predicate);
+-            return (Boolean) optional.map(predicate::test).orElse(false);
++            return optional.map(predicate::test).orElse(false);
+         })) {
+             if (this.structureHasPieceAt(blockPos, structurestart)) {
+                 return structurestart;
+@@ -148,13 +188,22 @@ public class StructureManager {
+     }
+ 
+     public StructureStart getStructureWithPieceAt(BlockPos blockPos, Structure structure) {
+-        for (StructureStart structurestart : this.startsForStructure(SectionPos.of(blockPos), structure)) {
+-            if (this.structureHasPieceAt(blockPos, structurestart)) {
+-                return structurestart;
++        int l = SectionPos.blockToSectionCoord(blockPos.getX());
++        int i1 = SectionPos.blockToSectionCoord(blockPos.getZ());
++        LongSet refs = this.getStructureChunkFast(l, i1, ChunkStatus.STRUCTURE_REFERENCES).getReferencesForStructure(structure);
++        StructureStart match = StructureStart.INVALID_START;
++        if (!refs.isEmpty()) {
++            LongIterator it = refs.iterator();
++            while (it.hasNext()) {
++                long packed = it.nextLong();
++                StructureStart start = this.getStartForStructure(structure, this.getStructureChunkFast(ChunkPos.getX(packed), ChunkPos.getZ(packed), ChunkStatus.STRUCTURE_STARTS));
++                if (match == StructureStart.INVALID_START && start != null && start.isValid() && this.structureHasPieceAt(blockPos, start)) {
++                    match = start;
++                }
+             }
+         }
+ 
+-        return StructureStart.INVALID_START;
++        return match;
+     }
+ 
+     public boolean structureHasPieceAt(BlockPos blockPos, StructureStart structureStart) {
+@@ -168,15 +217,17 @@ public class StructureManager {
+     }
+ 
+     public boolean hasAnyStructureAt(BlockPos pos) {
+-        SectionPos sectionpos = SectionPos.of(pos);
++        int l = SectionPos.blockToSectionCoord(pos.getX());
++        int i1 = SectionPos.blockToSectionCoord(pos.getZ());
+ 
+-        return this.level.getChunk(sectionpos.x(), sectionpos.z(), ChunkStatus.STRUCTURE_REFERENCES).hasAnyStructureReferences();
++        return this.getStructureChunkFast(l, i1, ChunkStatus.STRUCTURE_REFERENCES).hasAnyStructureReferences();
+     }
+ 
+     public Map<Structure, LongSet> getAllStructuresAt(BlockPos pos) {
+-        SectionPos sectionpos = SectionPos.of(pos);
++        int l = SectionPos.blockToSectionCoord(pos.getX());
++        int i1 = SectionPos.blockToSectionCoord(pos.getZ());
+ 
+-        return this.level.getChunk(sectionpos.x(), sectionpos.z(), ChunkStatus.STRUCTURE_REFERENCES).getAllReferences();
++        return this.getStructureChunkFast(l, i1, ChunkStatus.STRUCTURE_REFERENCES).getAllReferences();
+     }
+ 
+     public StructureCheckResult checkStructurePresence(ChunkPos pos, Structure structure, StructurePlacement placement, boolean createReference) {

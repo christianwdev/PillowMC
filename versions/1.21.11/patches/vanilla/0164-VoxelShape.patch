@@ -1,0 +1,518 @@
+diff --git a/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java b/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
+index 7e66659..441d405 100644
+--- a/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
++++ b/src/main/java/net/minecraft/world/phys/shapes/VoxelShape.java
+@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.doubles.DoubleList;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.Optional;
++import java.util.concurrent.atomic.AtomicReferenceArray;
+ import net.minecraft.core.AxisCycle;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+@@ -21,12 +22,310 @@ import org.jspecify.annotations.Nullable;
+ public abstract class VoxelShape {
+ 
+     protected final DiscreteVoxelShape shape;
+-    private @Nullable VoxelShape @Nullable [] faces;
++    private static final java.lang.invoke.VarHandle FACE = java.lang.invoke.MethodHandles.arrayElementVarHandle(VoxelShape[].class);
++    private volatile @Nullable VoxelShape @Nullable [] faces;
++    // PillowMC: publish outer bounds, classification, and flat multi-box array (<= 16 boxes) together on first collision.
++    private static final int MAX_CACHED_MULTI_BOX_DOUBLES = 6 * 16;
++    private record CollisionBox(byte kind, boolean singleGridCell, double minX, double minY, double minZ,
++                                double maxX, double maxY, double maxZ, double @Nullable [] multiBoxes) {}
++    private static final CollisionBox EMPTY_BOX = new CollisionBox((byte) 1, false, 0, 0, 0, 0, 0, 0, null);
++    private volatile @Nullable CollisionBox collisionBox;
+ 
+     protected VoxelShape(DiscreteVoxelShape shape) {
+         this.shape = shape;
+     }
+ 
++    private CollisionBox collisionBounds() {
++        CollisionBox cached = this.collisionBox;
++        return cached != null ? cached : (this.collisionBox = this.computeCollisionBounds());
++    }
++
++    private CollisionBox computeCollisionBounds() {
++        if (this.shape.isEmpty()) {
++            return EMPTY_BOX;
++        }
++        double minX = this.min(Direction.Axis.X);
++        double minY = this.min(Direction.Axis.Y);
++        double minZ = this.min(Direction.Axis.Z);
++        double maxX = this.max(Direction.Axis.X);
++        double maxY = this.max(Direction.Axis.Y);
++        double maxZ = this.max(Direction.Axis.Z);
++        // A shape is an exact single AABB iff every voxel in its [firstFull..lastFull) sub-box is filled
++        int x0 = this.shape.firstFull(Direction.Axis.X);
++        int x1 = this.shape.lastFull(Direction.Axis.X);
++        int y0 = this.shape.firstFull(Direction.Axis.Y);
++        int y1 = this.shape.lastFull(Direction.Axis.Y);
++        int z0 = this.shape.firstFull(Direction.Axis.Z);
++        int z1 = this.shape.lastFull(Direction.Axis.Z);
++        boolean allFull = true;
++        outer:
++        for (int ix = x0; ix < x1; ++ix) {
++            for (int iy = y0; iy < y1; ++iy) {
++                for (int iz = z0; iz < z1; ++iz) {
++                    if (!this.shape.isFull(ix, iy, iz)) {
++                        allFull = false;
++                        break outer;
++                    }
++                }
++            }
++        }
++        if (allFull) {
++            boolean singleCell = (x1 - x0 == 1) && (y1 - y0 == 1) && (z1 - z0 == 1);
++            return new CollisionBox((byte) 2, singleCell, minX, minY, minZ, maxX, maxY, maxZ, null);
++        }
++        double[][] holder = new double[][]{new double[12]};
++        int[] count = new int[]{0};
++        boolean[] overflow = new boolean[]{false};
++        this.forAllBoxes((xA, yA, zA, xB, yB, zB) -> {
++            if (overflow[0]) {
++                return;
++            }
++            int c = count[0];
++            if (c >= MAX_CACHED_MULTI_BOX_DOUBLES) {
++                overflow[0] = true;
++                return;
++            }
++            double[] arr = holder[0];
++            if (c + 6 > arr.length) {
++                arr = java.util.Arrays.copyOf(arr, Math.min(MAX_CACHED_MULTI_BOX_DOUBLES, arr.length << 1));
++                holder[0] = arr;
++            }
++            arr[c] = xA;
++            arr[c + 1] = yA;
++            arr[c + 2] = zA;
++            arr[c + 3] = xB;
++            arr[c + 4] = yB;
++            arr[c + 5] = zB;
++            count[0] = c + 6;
++        });
++        double[] multi = (!overflow[0] && count[0] > 0) ? java.util.Arrays.copyOf(holder[0], count[0]) : null;
++        return new CollisionBox((byte) 3, false, minX, minY, minZ, maxX, maxY, maxZ, multi);
++    }
++
++    /**
++     * PillowMC: Fast pre-check for `Shapes.joinIsNotEmpty(this.move(ox, oy, oz), Shapes.create(box), BooleanOp.AND)`.
++     * Returns: -1 = definitely disjoint, 1 = definitely intersects (single AABB shape), 0 = multi-box shape whose bounds intersect (caller must run exact joinIsNotEmpty).
++     */
++    public final int testMovedIntersectsAABB(double ox, double oy, double oz, AABB box) {
++        return this.testMovedIntersectsBounds(ox, oy, oz, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);
++    }
++
++    private static boolean overlapsBeyondEpsilon(double aMin, double aMax, double bMin, double bMax) {
++        double lo = Math.max(aMin, bMin);
++        double hi = Math.min(aMax, bMax);
++        return lo < hi - 1.0E-7D && lo + 1.0E-7D < hi;
++    }
++
++    public final int testMovedIntersectsBounds(double ox, double oy, double oz,
++                                               double bMinX, double bMinY, double bMinZ,
++                                               double bMaxX, double bMaxY, double bMaxZ) {
++        // Matches Shapes.create(box): any NaN or sub-epsilon axis yields Shapes.empty() -> disjoint.
++        if (!(bMaxX - bMinX >= 1.0E-7D && bMaxY - bMinY >= 1.0E-7D && bMaxZ - bMinZ >= 1.0E-7D)) {
++            return -1;
++        }
++        CollisionBox bounds = this.collisionBounds();
++        byte kind = bounds.kind;
++        if (kind == 1) {
++            return -1;
++        }
++        double minX = ox + bounds.minX;
++        double maxX = ox + bounds.maxX;
++        double minY = oy + bounds.minY;
++        double maxY = oy + bounds.maxY;
++        double minZ = oz + bounds.minZ;
++        double maxZ = oz + bounds.maxZ;
++        if (bMinX >= maxX || bMaxX <= minX
++                || bMinY >= maxY || bMaxY <= minY
++                || bMinZ >= maxZ || bMaxZ <= minZ) {
++            return -1;
++        }
++        if (!(overlapsBeyondEpsilon(bMinX, bMaxX, minX, maxX)
++                && overlapsBeyondEpsilon(bMinY, bMaxY, minY, maxY)
++                && overlapsBeyondEpsilon(bMinZ, bMaxZ, minZ, maxZ))) {
++            return 0;
++        }
++        if (kind == 2) {
++            return 1;
++        }
++        double[] multi = bounds.multiBoxes;
++        if (multi != null) {
++            boolean nearAny = false;
++            for (int i = 0; i < multi.length; i += 6) {
++                double x0 = ox + multi[i];
++                double y0 = oy + multi[i + 1];
++                double z0 = oz + multi[i + 2];
++                double x1 = ox + multi[i + 3];
++                double y1 = oy + multi[i + 4];
++                double z1 = oz + multi[i + 5];
++                if (overlapsBeyondEpsilon(bMinX, bMaxX, x0, x1)
++                        && overlapsBeyondEpsilon(bMinY, bMaxY, y0, y1)
++                        && overlapsBeyondEpsilon(bMinZ, bMaxZ, z0, z1)) {
++                    return 1;
++                }
++                if (!(bMinX >= x1 || bMaxX <= x0 || bMinY >= y1 || bMaxY <= y0 || bMinZ >= z1 || bMaxZ <= z0)) {
++                    nearAny = true;
++                }
++            }
++            return nearAny ? 0 : -1;
++        }
++        return 0;
++    }
++
++    /**
++     * PillowMC: Zero-allocation point-in-moved-shape check matching `aabb.move(pos).contains(x, y, z)`.
++     */
++    public final boolean containsMoved(double ox, double oy, double oz, double px, double py, double pz) {
++        CollisionBox bounds = this.collisionBounds();
++        byte kind = bounds.kind;
++        if (kind == 1) {
++            return false;
++        }
++        if (!(px >= ox + bounds.minX && px < ox + bounds.maxX
++                && py >= oy + bounds.minY && py < oy + bounds.maxY
++                && pz >= oz + bounds.minZ && pz < oz + bounds.maxZ)) {
++            return false;
++        }
++        if (kind == 2) {
++            return true;
++        }
++        double[] multi = bounds.multiBoxes;
++        if (multi != null) {
++            for (int i = 0; i < multi.length; i += 6) {
++                if (px >= ox + multi[i] && px < ox + multi[i + 3]
++                        && py >= oy + multi[i + 1] && py < oy + multi[i + 4]
++                        && pz >= oz + multi[i + 2] && pz < oz + multi[i + 5]) {
++                    return true;
++                }
++            }
++            return false;
++        }
++        for (AABB aabb : this.toAabbs()) {
++            if (px >= ox + aabb.minX && px < ox + aabb.maxX
++                    && py >= oy + aabb.minY && py < oy + aabb.maxY
++                    && pz >= oz + aabb.minZ && pz < oz + aabb.maxZ) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * PillowMC: Like testMovedIntersectsAABB, but when returning 1 (single-box hit), writes the 6 world-space
++     * bounds [minX, minY, minZ, maxX, maxY, maxZ] into dst[off..off+5] so callers can collide without VoxelShape.move().
++     */
++    public final int extractMovedSingleBox(double ox, double oy, double oz, AABB box, double[] dst, int off) {
++        return this.extractMovedSingleBox(ox, oy, oz, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, dst, off);
++    }
++
++    public final int extractMovedSingleBox(double ox, double oy, double oz,
++                                           double bMinX, double bMinY, double bMinZ,
++                                           double bMaxX, double bMaxY, double bMaxZ,
++                                           double[] dst, int off) {
++        if (!(bMaxX - bMinX >= 1.0E-7D && bMaxY - bMinY >= 1.0E-7D && bMaxZ - bMinZ >= 1.0E-7D)) {
++            return -1;
++        }
++        CollisionBox bounds = this.collisionBounds();
++        byte kind = bounds.kind;
++        if (kind == 1) {
++            return -1;
++        }
++        double minX = ox + bounds.minX;
++        double maxX = ox + bounds.maxX;
++        if (bMinX >= maxX || bMaxX <= minX) {
++            return -1;
++        }
++        double minY = oy + bounds.minY;
++        double maxY = oy + bounds.maxY;
++        if (bMinY >= maxY || bMaxY <= minY) {
++            return -1;
++        }
++        double minZ = oz + bounds.minZ;
++        double maxZ = oz + bounds.maxZ;
++        if (bMinZ >= maxZ || bMaxZ <= minZ) {
++            return -1;
++        }
++        if (!(overlapsBeyondEpsilon(bMinX, bMaxX, minX, maxX)
++                && overlapsBeyondEpsilon(bMinY, bMaxY, minY, maxY)
++                && overlapsBeyondEpsilon(bMinZ, bMaxZ, minZ, maxZ))) {
++            return 0;
++        }
++        if (kind == 2 && bounds.singleGridCell) {
++            dst[off] = minX;
++            dst[off + 1] = minY;
++            dst[off + 2] = minZ;
++            dst[off + 3] = maxX;
++            dst[off + 4] = maxY;
++            dst[off + 5] = maxZ;
++            return 1;
++        }
++        return 0;
++    }
++
++    /**
++     * PillowMC: Fast zero-allocation pre-check for `Shapes.joinIsNotEmpty(this, other, BooleanOp.AND)`.
++     * Returns: -1 = definitely false (empty or disjoint), 1 = definitely true (both single-box and overlapping), 0 = fallback to exact merger.
++     */
++    final int testJoinAndFast(VoxelShape other) {
++        CollisionBox bounds = this.collisionBounds();
++        byte k1 = bounds.kind;
++        if (k1 == 1) {
++            return -1;
++        }
++        CollisionBox second = other.collisionBounds();
++        byte k2 = second.kind;
++        if (k2 == 1) {
++            return -1;
++        }
++        if (bounds.maxX <= second.minX || second.maxX <= bounds.minX
++                || bounds.maxY <= second.minY || second.maxY <= bounds.minY
++                || bounds.maxZ <= second.minZ || second.maxZ <= bounds.minZ) {
++            return -1;
++        }
++        if (!(overlapsBeyondEpsilon(bounds.minX, bounds.maxX, second.minX, second.maxX)
++                && overlapsBeyondEpsilon(bounds.minY, bounds.maxY, second.minY, second.maxY)
++                && overlapsBeyondEpsilon(bounds.minZ, bounds.maxZ, second.minZ, second.maxZ))) {
++            return 0;
++        }
++        if (k1 == 2 && k2 == 2) {
++            return 1;
++        }
++        if (k1 == 2 && second.multiBoxes != null) {
++            double[] multi = second.multiBoxes;
++            boolean nearAny = false;
++            for (int i = 0; i < multi.length; i += 6) {
++                if (overlapsBeyondEpsilon(bounds.minX, bounds.maxX, multi[i], multi[i + 3])
++                        && overlapsBeyondEpsilon(bounds.minY, bounds.maxY, multi[i + 1], multi[i + 4])
++                        && overlapsBeyondEpsilon(bounds.minZ, bounds.maxZ, multi[i + 2], multi[i + 5])) {
++                    return 1;
++                }
++                if (!(bounds.maxX <= multi[i] || multi[i + 3] <= bounds.minX
++                        || bounds.maxY <= multi[i + 1] || multi[i + 4] <= bounds.minY
++                        || bounds.maxZ <= multi[i + 2] || multi[i + 5] <= bounds.minZ)) {
++                    nearAny = true;
++                }
++            }
++            return nearAny ? 0 : -1;
++        }
++        if (k2 == 2 && bounds.multiBoxes != null) {
++            double[] multi = bounds.multiBoxes;
++            boolean nearAny = false;
++            for (int i = 0; i < multi.length; i += 6) {
++                if (overlapsBeyondEpsilon(multi[i], multi[i + 3], second.minX, second.maxX)
++                        && overlapsBeyondEpsilon(multi[i + 1], multi[i + 4], second.minY, second.maxY)
++                        && overlapsBeyondEpsilon(multi[i + 2], multi[i + 5], second.minZ, second.maxZ)) {
++                    return 1;
++                }
++                if (!(multi[i + 3] <= second.minX || second.maxX <= multi[i]
++                        || multi[i + 4] <= second.minY || second.maxY <= multi[i + 1]
++                        || multi[i + 5] <= second.minZ || second.maxZ <= multi[i + 2])) {
++                    nearAny = true;
++                }
++            }
++            return nearAny ? 0 : -1;
++        }
++        return 0;
++    }
++
+     public double min(Direction.Axis axis) {
+         int i = this.shape.firstFull(axis);
+ 
+@@ -65,12 +364,41 @@ public abstract class VoxelShape {
+         return this.move(delta.x, delta.y, delta.z);
+     }
+ 
++    // PillowMC: translated unit cubes share only their immutable coordinate lists.
++    // A miss or a concurrent replacement leaves every previously returned shape intact.
++    private static final AtomicReferenceArray<OffsetDoubleList> BLOCK_COORDS = new AtomicReferenceArray<>(1024);
++
++    private static OffsetDoubleList blockCoords(int offset) {
++        int slot = offset & (BLOCK_COORDS.length() - 1);
++        OffsetDoubleList coords = BLOCK_COORDS.get(slot);
++        if (coords == null || coords.getDouble(0) != offset) {
++            coords = new OffsetDoubleList(Shapes.block().getCoords(Direction.Axis.X), offset);
++            BLOCK_COORDS.set(slot, coords);
++        }
++        return coords;
++    }
++
+     public VoxelShape move(Vec3i delta) {
++        if (this == Shapes.block()) {
++            int x = delta.getX(), y = delta.getY(), z = delta.getZ();
++            VoxelShape moved = new ArrayVoxelShape(this.shape, blockCoords(x), blockCoords(y), blockCoords(z));
++            moved.collisionBox = new CollisionBox((byte) 2, true, x, y, z, x + 1.0D, y + 1.0D, z + 1.0D, null);
++            return moved;
++        }
+         return this.move((double) delta.getX(), (double) delta.getY(), (double) delta.getZ());
+     }
+ 
+     public VoxelShape move(double dx, double dy, double dz) {
+-        return (VoxelShape) (this.isEmpty() ? Shapes.empty() : new ArrayVoxelShape(this.shape, new OffsetDoubleList(this.getCoords(Direction.Axis.X), dx), new OffsetDoubleList(this.getCoords(Direction.Axis.Y), dy), new OffsetDoubleList(this.getCoords(Direction.Axis.Z), dz)));
++        if (this.isEmpty()) {
++            return Shapes.empty();
++        }
++        VoxelShape moved = new ArrayVoxelShape(this.shape, new OffsetDoubleList(this.getCoords(Direction.Axis.X), dx), new OffsetDoubleList(this.getCoords(Direction.Axis.Y), dy), new OffsetDoubleList(this.getCoords(Direction.Axis.Z), dz));
++        CollisionBox bounds = this.collisionBox;
++        if (bounds != null && bounds.kind == 2) {
++            moved.collisionBox = new CollisionBox((byte) 2, bounds.singleGridCell, bounds.minX + dx, bounds.minY + dy,
++                    bounds.minZ + dz, bounds.maxX + dx, bounds.maxY + dy, bounds.maxZ + dz, null);
++        }
++        return moved;
+     }
+ 
+     public VoxelShape optimize() {
+@@ -128,9 +456,20 @@ public abstract class VoxelShape {
+     }
+ 
+     protected int findIndex(Direction.Axis axis, double coord) {
+-        return Mth.binarySearch(0, this.shape.getSize(axis) + 1, (i) -> {
+-            return coord < this.get(axis, i);
+-        }) - 1;
++        DoubleList coords = this.getCoords(axis);
++        int lo = 0;
++        int len = this.shape.getSize(axis) + 1;
++        while (len > 0) {
++            int half = len >>> 1;
++            int mid = lo + half;
++            if (coord < coords.getDouble(mid)) {
++                len = half;
++            } else {
++                lo = mid + 1;
++                len -= half + 1;
++            }
++        }
++        return lo - 1;
+     }
+ 
+     public @Nullable BlockHitResult clip(Vec3 from, Vec3 to, BlockPos pos) {
+@@ -144,7 +483,17 @@ public abstract class VoxelShape {
+             } else {
+                 Vec3 vec33 = from.add(vec32.scale(0.001D));
+ 
+-                return this.shape.isFullWide(this.findIndex(Direction.Axis.X, vec33.x - (double) pos.getX()), this.findIndex(Direction.Axis.Y, vec33.y - (double) pos.getY()), this.findIndex(Direction.Axis.Z, vec33.z - (double) pos.getZ())) ? new BlockHitResult(vec33, Direction.getApproximateNearest(vec32.x, vec32.y, vec32.z).getOpposite(), pos, true) : AABB.clip(this.toAabbs(), from, to, pos);
++                if (this.shape.isFullWide(this.findIndex(Direction.Axis.X, vec33.x - (double) pos.getX()), this.findIndex(Direction.Axis.Y, vec33.y - (double) pos.getY()), this.findIndex(Direction.Axis.Z, vec33.z - (double) pos.getZ()))) {
++                    return new BlockHitResult(vec33, Direction.getApproximateNearest(vec32.x, vec32.y, vec32.z).getOpposite(), pos, true);
++                }
++                CollisionBox bounds = this.collisionBounds();
++                if (bounds.kind == 2) {
++                    return AABB.clipSingleMoved(bounds.minX, bounds.minY, bounds.minZ, bounds.maxX, bounds.maxY, bounds.maxZ, from, to, pos);
++                }
++                if (bounds.multiBoxes != null) {
++                    return AABB.clipMultiMoved(bounds.multiBoxes, from, to, pos);
++                }
++                return AABB.clip(this.toAabbs(), from, to, pos);
+             }
+         }
+     }
+@@ -170,25 +519,30 @@ public abstract class VoxelShape {
+         }
+     }
+ 
+-    public VoxelShape getFaceShape(Direction direction) {
+-        if (!this.isEmpty() && this != Shapes.block()) {
+-            if (this.faces != null) {
+-                VoxelShape voxelshape = this.faces[direction.ordinal()];
+-
+-                if (voxelshape != null) {
+-                    return voxelshape;
+-                }
+-            } else {
+-                this.faces = new VoxelShape[6];
+-            }
++    public void releaseBootstrapFaces() {
++        this.faces = null;
++    }
+ 
+-            VoxelShape voxelshape1 = this.calculateFace(direction);
++    public VoxelShape getFaceShape(Direction direction) {
++        VoxelShape[] cached = this.faces;
++        if (cached != null) {
++            VoxelShape face = (VoxelShape) FACE.getAcquire(cached, direction.ordinal());
++            if (face != null) return face;
++        }
++        if (this == Shapes.block() || this.isEmpty()) return this;
++        return this.cacheFace(direction);
++    }
+ 
+-            this.faces[direction.ordinal()] = voxelshape1;
+-            return voxelshape1;
+-        } else {
+-            return this;
++    // First use can now come from several chunk workers, after registry bootstrap.
++    private synchronized VoxelShape cacheFace(Direction direction) {
++        VoxelShape[] cached = this.faces;
++        if (cached == null) cached = new VoxelShape[6];
++        int i = direction.ordinal();
++        if (cached[i] == null) {
++            FACE.setRelease(cached, i, this.calculateFace(direction));
++            this.faces = cached;
+         }
++        return cached[i];
+     }
+ 
+     private VoxelShape calculateFace(Direction direction) {
+@@ -222,6 +576,60 @@ public abstract class VoxelShape {
+     }
+ 
+     public double collide(Direction.Axis axis, AABB moving, double distance) {
++        // PillowMC: O(1) single-box collision after classification.
++        CollisionBox bounds = this.collisionBounds();
++        byte kind = bounds.kind;
++        if (kind == 1) {
++            return distance;
++        }
++        if (Math.abs(distance) < 1.0E-7D) {
++            return 0.0D;
++        }
++        if (kind == 2 && bounds.singleGridCell) {
++            if (axis == Direction.Axis.Y) {
++                if (moving.maxX - 1.0E-7D < bounds.minX || moving.minX + 1.0E-7D >= bounds.maxX
++                        || moving.maxZ - 1.0E-7D < bounds.minZ || moving.minZ + 1.0E-7D >= bounds.maxZ) {
++                    return distance;
++                }
++                if (distance > 0.0D && moving.maxY - 1.0E-7D < bounds.minY) {
++                    double d = bounds.minY - moving.maxY;
++                    return d >= -1.0E-7D ? Math.min(distance, d) : distance;
++                }
++                if (distance < 0.0D && moving.minY + 1.0E-7D >= bounds.maxY) {
++                    double d = bounds.maxY - moving.minY;
++                    return d <= 1.0E-7D ? Math.max(distance, d) : distance;
++                }
++                return distance;
++            } else if (axis == Direction.Axis.X) {
++                if (moving.maxY - 1.0E-7D < bounds.minY || moving.minY + 1.0E-7D >= bounds.maxY
++                        || moving.maxZ - 1.0E-7D < bounds.minZ || moving.minZ + 1.0E-7D >= bounds.maxZ) {
++                    return distance;
++                }
++                if (distance > 0.0D && moving.maxX - 1.0E-7D < bounds.minX) {
++                    double d = bounds.minX - moving.maxX;
++                    return d >= -1.0E-7D ? Math.min(distance, d) : distance;
++                }
++                if (distance < 0.0D && moving.minX + 1.0E-7D >= bounds.maxX) {
++                    double d = bounds.maxX - moving.minX;
++                    return d <= 1.0E-7D ? Math.max(distance, d) : distance;
++                }
++                return distance;
++            } else {
++                if (moving.maxX - 1.0E-7D < bounds.minX || moving.minX + 1.0E-7D >= bounds.maxX
++                        || moving.maxY - 1.0E-7D < bounds.minY || moving.minY + 1.0E-7D >= bounds.maxY) {
++                    return distance;
++                }
++                if (distance > 0.0D && moving.maxZ - 1.0E-7D < bounds.minZ) {
++                    double d = bounds.minZ - moving.maxZ;
++                    return d >= -1.0E-7D ? Math.min(distance, d) : distance;
++                }
++                if (distance < 0.0D && moving.minZ + 1.0E-7D >= bounds.maxZ) {
++                    double d = bounds.maxZ - moving.minZ;
++                    return d <= 1.0E-7D ? Math.max(distance, d) : distance;
++                }
++                return distance;
++            }
++        }
+         return this.collideX(AxisCycle.between(axis, Direction.Axis.X), moving, distance);
+     }
+ 

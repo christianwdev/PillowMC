@@ -1,0 +1,252 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+index 0d48b5c75..7ec335342 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/AbstractFurnaceBlockEntity.java
+@@ -28,6 +28,9 @@ import net.minecraft.world.item.Item;
+ import net.minecraft.world.item.ItemStack;
+ import net.minecraft.world.item.Items;
+ import net.minecraft.world.item.crafting.AbstractCookingRecipe;
++import net.minecraft.world.item.crafting.BlastingRecipe;
++import net.minecraft.world.item.crafting.SmeltingRecipe;
++import net.minecraft.world.item.crafting.SmokingRecipe;
+ import net.minecraft.world.item.crafting.Recipe;
+ import net.minecraft.world.item.crafting.RecipeHolder;
+ import net.minecraft.world.item.crafting.RecipeManager;
+@@ -214,8 +217,12 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+             }
+ 
+             int i = entity.getMaxStackSize();
++            ItemStack assembled = (flag2 && recipeholder != null) ? ((AbstractCookingRecipe) recipeholder.value()).assemble(singlerecipeinput, level.registryAccess()) : ItemStack.EMPTY;
++            boolean canBurnNow = !assembled.isEmpty() && canBurn(entity.items, i, assembled);
++            ItemStack expectedInput = itemstack1;
+ 
+-            if (!entity.isLit() && canBurn(level.registryAccess(), recipeholder, singlerecipeinput, entity.items, i)) {
++            if (!entity.isLit() && canBurnNow) {
++                expectedInput = itemstack1.copy();
+                 // CraftBukkit start
+                 CraftItemStack fuel = CraftItemStack.asCraftMirror(itemstack);
+ 
+@@ -240,30 +247,61 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+                         }
+                     }
+                 }
++
++                if (entity.isLit()) {
++                    ItemStack liveInputAfterBurn = entity.items.get(0);
++                    if (liveInputAfterBurn.isEmpty()
++                            || !ItemStack.isSameItemSameComponents(liveInputAfterBurn, expectedInput)
++                            || !recipeholder.value().input().test(liveInputAfterBurn)) {
++                        canBurnNow = false;
++                    } else {
++                        canBurnNow = canBurn(entity.items, entity.getMaxStackSize(), assembled);
++                    }
++                }
+             }
+ 
+-            if (entity.isLit() && canBurn(level.registryAccess(), recipeholder, singlerecipeinput, entity.items, i)) {
++            if (entity.isLit() && canBurnNow) {
+                 // CraftBukkit start
+                 if (recipeholder != null && entity.cookingTimer == 0) {
+-                    CraftItemStack source = CraftItemStack.asCraftMirror(entity.items.get(0));
+-                    CookingRecipe<?> recipe = (CookingRecipe<?>) recipeholder.toBukkitRecipe();
++                    // Bukkit initializes the event from the raw recipe time, even
++                    // when this block or fuel normally changes the cooking speed.
++                    if (FurnaceStartSmeltEvent.getHandlerList().getRegisteredListeners().length == 0
++                            && standardRecipe(recipeholder.value())) {
++                        entity.cookingTotalTime = recipeholder.value().cookingTime();
++                    } else {
++                        if (expectedInput == itemstack1) {
++                            expectedInput = itemstack1.copy();
++                        }
++                        CraftItemStack source = CraftItemStack.asCraftMirror(entity.items.get(0));
++                        CookingRecipe<?> recipe = (CookingRecipe<?>) recipeholder.toBukkitRecipe();
+ 
+-                    FurnaceStartSmeltEvent event = new FurnaceStartSmeltEvent(CraftBlock.at(level, pos), source, recipe);
+-                    level.getCraftServer().getPluginManager().callEvent(event);
++                        FurnaceStartSmeltEvent event = new FurnaceStartSmeltEvent(CraftBlock.at(level, pos), source, recipe);
++                        level.getCraftServer().getPluginManager().callEvent(event);
+ 
+-                    entity.cookingTotalTime = event.getTotalCookTime();
++                        entity.cookingTotalTime = event.getTotalCookTime();
++                    }
+                 }
+                 // CraftBukkit end
+ 
+-                ++entity.cookingTimer;
+-                if (entity.cookingTimer == entity.cookingTotalTime) {
++                ItemStack liveInput = entity.items.get(0);
++                if (expectedInput != itemstack1
++                        && (liveInput.isEmpty()
++                            || !ItemStack.isSameItemSameComponents(liveInput, expectedInput)
++                            || !recipeholder.value().input().test(liveInput))) {
+                     entity.cookingTimer = 0;
+-                    entity.cookingTotalTime = getTotalCookTime(level, entity);
+-                    if (burn(entity.level, entity.worldPosition, level.registryAccess(), recipeholder, singlerecipeinput, entity.items, i)) { // CraftBukkit
+-                        entity.setRecipeUsed(recipeholder);
+-                    }
++                } else {
++                    ++entity.cookingTimer;
++                    if (entity.cookingTimer == entity.cookingTotalTime) {
++                        entity.cookingTimer = 0;
++                        entity.cookingTotalTime = ((AbstractCookingRecipe) recipeholder.value()).cookingTime();
++                        // CraftBukkit start
++                        if (burn(entity, recipeholder.value(), expectedInput, assembled, level, pos)) {
++                            entity.setRecipeUsed(recipeholder);
++                        }
++                        // CraftBukkit end
+ 
+-                    flag1 = true;
++                        flag1 = true;
++                    }
+                 }
+             } else {
+                 entity.cookingTimer = 0;
+@@ -284,70 +322,105 @@ public abstract class AbstractFurnaceBlockEntity extends BaseContainerBlockEntit
+ 
+     }
+ 
+-    private static boolean canBurn(RegistryAccess registryAccess, @Nullable RecipeHolder<? extends AbstractCookingRecipe> recipe, SingleRecipeInput input, NonNullList<ItemStack> items, int maxStackSize) {
+-        if (!((ItemStack) items.get(0)).isEmpty() && recipe != null) {
+-            ItemStack itemstack = ((AbstractCookingRecipe) recipe.value()).assemble(input, registryAccess);
++    private static boolean standardRecipe(AbstractCookingRecipe recipe) {
++        Class<?> type = recipe.getClass();
++        return type == SmeltingRecipe.class || type == BlastingRecipe.class || type == SmokingRecipe.class;
++    }
+ 
+-            if (itemstack.isEmpty()) {
+-                return false;
+-            } else {
+-                ItemStack itemstack1 = items.get(2);
++    private static boolean canBurn(NonNullList<ItemStack> items, int maxStackSize, ItemStack burnResult) {
++        ItemStack itemstack1 = items.get(2);
+ 
+-                return itemstack1.isEmpty() ? true : (!ItemStack.isSameItemSameComponents(itemstack1, itemstack) ? false : (itemstack1.getCount() < maxStackSize && itemstack1.getCount() < itemstack1.getMaxStackSize() ? true : itemstack1.getCount() < itemstack.getMaxStackSize()));
+-            }
+-        } else {
++        if (itemstack1.isEmpty()) {
++            return true;
++        } else if (!ItemStack.isSameItemSameComponents(itemstack1, burnResult)) {
+             return false;
++        } else {
++            long j = (long) itemstack1.getCount() + (long) burnResult.getCount();
++            int k = Math.min(maxStackSize, burnResult.getMaxStackSize());
++
++            return j <= (long) k;
+         }
+     }
+ 
+-    private static boolean burn(Level level, BlockPos blockpos, RegistryAccess registryAccess, @Nullable RecipeHolder<? extends AbstractCookingRecipe> recipe, SingleRecipeInput input, NonNullList<ItemStack> items, int maxStackSize) { // CraftBukkit
+-        if (recipe != null && canBurn(registryAccess, recipe, input, items, maxStackSize)) {
+-            ItemStack itemstack = items.get(0);
+-            ItemStack itemstack1 = ((AbstractCookingRecipe) recipe.value()).assemble(input, registryAccess);
+-            ItemStack itemstack2 = items.get(2);
+-
+-            // CraftBukkit start - fire FurnaceSmeltEvent
+-            CraftItemStack source = CraftItemStack.asCraftMirror(itemstack);
+-            org.bukkit.inventory.ItemStack result = CraftItemStack.asBukkitCopy(itemstack1);
++    private static boolean burn(AbstractFurnaceBlockEntity entity, @Nullable AbstractCookingRecipe recipe, ItemStack expectedInput, ItemStack result, Level level, BlockPos blockpos) { // CraftBukkit
++        NonNullList<ItemStack> items = entity.items;
++        ItemStack liveInput = items.get(0);
++        if (liveInput.isEmpty()
++                || !ItemStack.isSameItemSameComponents(liveInput, expectedInput)
++                || (recipe != null && !recipe.input().test(liveInput))) {
++            return false;
++        }
++        int maxStackSize = entity.getMaxStackSize();
++        ItemStack itemstack2 = items.get(2);
++
++        // A plain stack that round-trips through Material unchanged needs no
++        // Bukkit copies. Check the destination again after any earlier events.
++        if (FurnaceSmeltEvent.getHandlerList().getRegisteredListeners().length == 0
++                && result.getComponentsPatch().isEmpty()
++                && CraftItemType.bukkitToMinecraft(CraftItemType.minecraftToBukkit(result.getItem())) == result.getItem()
++                && (itemstack2.isEmpty() || ItemStack.isSameItemSameComponents(itemstack2, result))) {
++            int maxResultStack = Math.min(maxStackSize, result.getMaxStackSize());
++            if (itemstack2.isEmpty()) {
++                if (result.getCount() > maxResultStack) {
++                    return false;
++                }
++                items.set(2, result.copy());
++            } else {
++                if ((long) itemstack2.getCount() + (long) result.getCount() > (long) maxResultStack) {
++                    return false;
++                }
++                itemstack2.grow(result.getCount());
++            }
++        } else {
++            ItemStack preEventInput = liveInput.copy();
++            CraftItemStack source = CraftItemStack.asCraftMirror(liveInput);
++            org.bukkit.inventory.ItemStack bukkitResult = CraftItemStack.asBukkitCopy(result);
+ 
+-            FurnaceSmeltEvent furnaceSmeltEvent = new FurnaceSmeltEvent(CraftBlock.at(level, blockpos), source, result);
++            FurnaceSmeltEvent furnaceSmeltEvent = new FurnaceSmeltEvent(CraftBlock.at(level, blockpos), source, bukkitResult);
+             level.getCraftServer().getPluginManager().callEvent(furnaceSmeltEvent);
+ 
+             if (furnaceSmeltEvent.isCancelled()) {
+                 return false;
+             }
+ 
+-            result = furnaceSmeltEvent.getResult();
+-            itemstack1 = CraftItemStack.asNMSCopy(result);
++            // Re-acquire live entity.items, maxStackSize, and input/output slots after plugin callbacks.
++            items = entity.items;
++            liveInput = items.get(0);
++            if (liveInput.isEmpty()
++                    || !ItemStack.isSameItemSameComponents(liveInput, preEventInput)
++                    || (recipe != null && !recipe.input().test(liveInput))) {
++                return false;
++            }
++            maxStackSize = entity.getMaxStackSize();
++            itemstack2 = items.get(2);
+ 
+-            if (!itemstack1.isEmpty()) {
++            bukkitResult = furnaceSmeltEvent.getResult();
++            result = CraftItemStack.asNMSCopy(bukkitResult);
++
++            if (!result.isEmpty()) {
++                int maxResultStack = Math.min(maxStackSize, result.getMaxStackSize());
+                 if (itemstack2.isEmpty()) {
+-                    items.set(2, itemstack1.copy());
+-                } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(result)) {
+-                    itemstack2.grow(itemstack1.getCount());
++                    if (result.getCount() > maxResultStack) {
++                        return false;
++                    }
++                    items.set(2, result.copy());
++                } else if (CraftItemStack.asCraftMirror(itemstack2).isSimilar(bukkitResult)) {
++                    if ((long) itemstack2.getCount() + (long) result.getCount() > (long) maxResultStack) {
++                        return false;
++                    }
++                    itemstack2.grow(result.getCount());
+                 } else {
+                     return false;
+                 }
+             }
++        }
+ 
+-            /*
+-            if (itemstack2.isEmpty()) {
+-                items.set(2, itemstack1.copy());
+-            } else if (ItemStack.isSameItemSameComponents(itemstack2, itemstack1)) {
+-                itemstack2.grow(1);
+-            }
+-            */
+-            // CraftBukkit end
+-
+-            if (itemstack.is(Blocks.WET_SPONGE.asItem()) && !((ItemStack) items.get(1)).isEmpty() && ((ItemStack) items.get(1)).is(Items.BUCKET)) {
+-                items.set(1, new ItemStack(Items.WATER_BUCKET));
+-            }
+-
+-            itemstack.shrink(1);
+-            return true;
+-        } else {
+-            return false;
++        if (liveInput.is(Items.WET_SPONGE) && !((ItemStack) items.get(1)).isEmpty() && ((ItemStack) items.get(1)).is(Items.BUCKET)) {
++            items.set(1, new ItemStack(Items.WATER_BUCKET));
+         }
++
++        liveInput.shrink(1);
++        return true; // CraftBukkit
+     }
+ 
+     protected int getBurnDuration(FuelValues fuelValues, ItemStack itemStack) {

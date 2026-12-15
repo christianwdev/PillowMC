@@ -1,0 +1,224 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java b/src/main/java/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+index 233b182..a37e0f4 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
++++ b/src/main/java/net/minecraft/world/entity/ai/behavior/declarative/BehaviorBuilder.java
+@@ -37,10 +37,14 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+ 
+     public static <E extends LivingEntity> OneShot<E> create(Function<BehaviorBuilder.Instance<E>, ? extends App<BehaviorBuilder.Mu<E>, Trigger<E>>> builder) {
+         final BehaviorBuilder.TriggerWithResult<E, Trigger<E>> behaviorbuilder_triggerwithresult = get((App) builder.apply(instance()));
++        final boolean pureMemoryPrecheck = behaviorbuilder_triggerwithresult.canPrecheckTopLevel();
+ 
+         return new OneShot<E>() {
+             @Override
+             public boolean trigger(ServerLevel level, E body, long timestamp) {
++                if (pureMemoryPrecheck && !behaviorbuilder_triggerwithresult.canTrigger(body.getBrain())) {
++                    return false;
++                }
+                 Trigger<E> trigger = behaviorbuilder_triggerwithresult.tryTrigger(level, body, timestamp);
+ 
+                 return trigger == null ? false : trigger.trigger(level, body, timestamp);
+@@ -72,7 +76,7 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+ 
+     public static <E extends LivingEntity> OneShot<E> triggerIf(Predicate<E> predicate) {
+         return create((behaviorbuilder_instance) -> {
+-            return behaviorbuilder_instance.point((Trigger) (serverlevel, livingentity, i) -> {
++            return behaviorbuilder_instance.point((Trigger<E>) (serverlevel, livingentity, i) -> {
+                 return predicate.test(livingentity);
+             });
+         });
+@@ -80,7 +84,7 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+ 
+     public static <E extends LivingEntity> OneShot<E> triggerIf(BiPredicate<ServerLevel, E> predicate) {
+         return create((behaviorbuilder_instance) -> {
+-            return behaviorbuilder_instance.point((Trigger) (serverlevel, livingentity, i) -> {
++            return behaviorbuilder_instance.point((Trigger<E>) (serverlevel, livingentity, i) -> {
+                 return predicate.test(serverlevel, livingentity);
+             });
+         });
+@@ -115,6 +119,16 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                     return optional == null ? null : condition.createAccessor(brain, optional);
+                 }
+ 
++                @Override
++                public boolean isPureMemory() {
++                    return true;
++                }
++
++                @Override
++                public boolean canTrigger(Brain<?> brain) {
++                    return brain.checkMemory(condition.memory(), condition.condition());
++                }
++
+                 @Override
+                 public String debugString() {
+                     return "M[" + String.valueOf(condition) + "]";
+@@ -142,6 +156,16 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                     return a;
+                 }
+ 
++                @Override
++                public boolean isPureMemory() {
++                    return true;
++                }
++
++                @Override
++                public boolean canTrigger(Brain<?> brain) {
++                    return a != null;
++                }
++
+                 @Override
+                 public String debugString() {
+                     return (String) debugString.get();
+@@ -213,6 +237,22 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+                 final BehaviorBuilder.TriggerWithResult<E, Function<A, R>> behaviorbuilder_triggerwithresult1 = BehaviorBuilder.<E, Function<A, R>>get(function);
+ 
+                 return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                    final boolean childPure = behaviorbuilder_triggerwithresult.isPureMemory() && behaviorbuilder_triggerwithresult1.isPureMemory();
++                    @Override
++                    public boolean isPureMemory() {
++                        return false;
++                    }
++
++                    @Override
++                    public boolean canPrecheckTopLevel() {
++                        return this.childPure;
++                    }
++
++                    @Override
++                    public boolean canTrigger(Brain<?> brain) {
++                        return behaviorbuilder_triggerwithresult.canTrigger(brain) && behaviorbuilder_triggerwithresult1.canTrigger(brain);
++                    }
++
+                     @Override
+                     public R tryTrigger(ServerLevel level, E body, long timestamp) {
+                         A a0 = behaviorbuilder_triggerwithresult.tryTrigger(level, body, timestamp);
+@@ -244,6 +284,24 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+             final BehaviorBuilder.TriggerWithResult<E, T> behaviorbuilder_triggerwithresult = BehaviorBuilder.<E, T>get(ts);
+ 
+             return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                final boolean childPure = behaviorbuilder_triggerwithresult.isPureMemory();
++                @Override
++                public boolean isPureMemory() {
++                    // Arbitrary mapping functions may have side effects; never propagate purity into sibling applicatives.
++                    return false;
++                }
++
++                @Override
++                public boolean canPrecheckTopLevel() {
++                    // At top-level OneShot (e.g. P1.apply), func only runs if ts succeeds, so pre-checking a pure ts is safe.
++                    return this.childPure;
++                }
++
++                @Override
++                public boolean canTrigger(Brain<?> brain) {
++                    return behaviorbuilder_triggerwithresult.canTrigger(brain);
++                }
++
+                 @Override
+                 public R tryTrigger(ServerLevel level, E body, long timestamp) {
+                     T t0 = behaviorbuilder_triggerwithresult.tryTrigger(level, body, timestamp);
+@@ -270,6 +328,26 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+             final BehaviorBuilder.TriggerWithResult<E, BiFunction<A, B, R>> behaviorbuilder_triggerwithresult2 = BehaviorBuilder.<E, BiFunction<A, B, R>>get(func);
+ 
+             return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                final boolean childPure = behaviorbuilder_triggerwithresult.isPureMemory()
++                        && behaviorbuilder_triggerwithresult1.isPureMemory()
++                        && behaviorbuilder_triggerwithresult2.isPureMemory();
++                @Override
++                public boolean isPureMemory() {
++                    return false;
++                }
++
++                @Override
++                public boolean canPrecheckTopLevel() {
++                    return this.childPure;
++                }
++
++                @Override
++                public boolean canTrigger(Brain<?> brain) {
++                    return behaviorbuilder_triggerwithresult.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult1.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult2.canTrigger(brain);
++                }
++
+                 @Override
+                 public R tryTrigger(ServerLevel level, E body, long timestamp) {
+                     A a0 = behaviorbuilder_triggerwithresult.tryTrigger(level, body, timestamp);
+@@ -309,6 +387,28 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+             final BehaviorBuilder.TriggerWithResult<E, Function3<T1, T2, T3, R>> behaviorbuilder_triggerwithresult3 = BehaviorBuilder.<E, Function3<T1, T2, T3, R>>get(func);
+ 
+             return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                final boolean childPure = behaviorbuilder_triggerwithresult.isPureMemory()
++                        && behaviorbuilder_triggerwithresult1.isPureMemory()
++                        && behaviorbuilder_triggerwithresult2.isPureMemory()
++                        && behaviorbuilder_triggerwithresult3.isPureMemory();
++                @Override
++                public boolean isPureMemory() {
++                    return false;
++                }
++
++                @Override
++                public boolean canPrecheckTopLevel() {
++                    return this.childPure;
++                }
++
++                @Override
++                public boolean canTrigger(Brain<?> brain) {
++                    return behaviorbuilder_triggerwithresult.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult1.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult2.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult3.canTrigger(brain);
++                }
++
+                 @Override
+                 public R tryTrigger(ServerLevel level, E body, long timestamp) {
+                     T1 t11 = behaviorbuilder_triggerwithresult.tryTrigger(level, body, timestamp);
+@@ -355,6 +455,30 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+             final BehaviorBuilder.TriggerWithResult<E, Function4<T1, T2, T3, T4, R>> behaviorbuilder_triggerwithresult4 = BehaviorBuilder.<E, Function4<T1, T2, T3, T4, R>>get(func);
+ 
+             return BehaviorBuilder.create(new BehaviorBuilder.TriggerWithResult<E, R>() {
++                final boolean childPure = behaviorbuilder_triggerwithresult.isPureMemory()
++                        && behaviorbuilder_triggerwithresult1.isPureMemory()
++                        && behaviorbuilder_triggerwithresult2.isPureMemory()
++                        && behaviorbuilder_triggerwithresult3.isPureMemory()
++                        && behaviorbuilder_triggerwithresult4.isPureMemory();
++                @Override
++                public boolean isPureMemory() {
++                    return false;
++                }
++
++                @Override
++                public boolean canPrecheckTopLevel() {
++                    return this.childPure;
++                }
++
++                @Override
++                public boolean canTrigger(Brain<?> brain) {
++                    return behaviorbuilder_triggerwithresult.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult1.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult2.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult3.canTrigger(brain)
++                            && behaviorbuilder_triggerwithresult4.canTrigger(brain);
++                }
++
+                 @Override
+                 public R tryTrigger(ServerLevel level, E body, long timestamp) {
+                     T1 t11 = behaviorbuilder_triggerwithresult.tryTrigger(level, body, timestamp);
+@@ -410,6 +534,17 @@ public class BehaviorBuilder<E extends LivingEntity, M> implements App<BehaviorB
+         @Nullable
+         R tryTrigger(ServerLevel level, E body, long timestamp);
+ 
++        default boolean isPureMemory() {
++            return false;
++        }
++
++        default boolean canPrecheckTopLevel() {
++            return this.isPureMemory();
++        }
++
++        default boolean canTrigger(Brain<?> brain) {
++            return true;
++        }
+         String debugString();
+     }
+ }

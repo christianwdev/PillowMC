@@ -1,0 +1,181 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index 0da3ece80..469fa6cc9 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -64,6 +64,10 @@ import org.bukkit.util.Vector;
+ public class CraftBlock implements Block {
+     private final net.minecraft.world.level.LevelAccessor world;
+     private final BlockPos position;
++    // PillowMC: lazy version-validated BlockState cache (never holds strong PalettedContainer references)
++    private net.minecraft.world.level.block.state.BlockState cachedState;
++    private long cachedVersion = -1L;
++    private long cachedPaletteVersion;
+ 
+     public CraftBlock(LevelAccessor world, BlockPos position) {
+         this.world = world;
+@@ -74,7 +78,100 @@ public class CraftBlock implements Block {
+         return new CraftBlock(world, position);
+     }
+ 
++    private void seedValidatedCache(net.minecraft.server.level.ServerLevel level, net.minecraft.world.level.block.state.BlockState state, long version, long paletteVersion) {
++        int y = this.position.getY();
++        if (!level.isOutsideBuildHeight(y) && !level.isDebug()
++                && level.pillowBlockChangeCount == version
++                && net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion == paletteVersion) {
++            net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getChunkNow(this.position.getX() >> 4, this.position.getZ() >> 4);
++            if (chunk != null && chunk.getSection(level.getSectionIndex(y)).getFlatIdsOrNull() == null) {
++                this.cachedState = state;
++                this.cachedVersion = version;
++                this.cachedPaletteVersion = paletteVersion;
++                return;
++            }
++        }
++        this.cachedState = null;
++    }
++
++    // PillowMC: seed version-validated cache only when caller captured version BEFORE reading knownState
++    public static CraftBlock atValidated(net.minecraft.world.level.Level world, BlockPos position, net.minecraft.world.level.block.state.BlockState knownState, long capturedVersion) {
++        CraftBlock block = new CraftBlock(world, position);
++        if (world.getClass() == net.minecraft.server.level.ServerLevel.class
++                && !world.captureTreeGeneration && !world.captureBlockStates
++                && Thread.currentThread() == world.thread
++                && world.pillowBlockChangeCount == capturedVersion) {
++            block.seedValidatedCache((net.minecraft.server.level.ServerLevel) world, knownState, capturedVersion, net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion);
++        }
++        return block;
++    }
++
++    // PillowMC: zero-lookup variant when caller already fetched the section's PalettedContainer and pillowModVersion before reading knownState
++    public static CraftBlock atValidated(
++            net.minecraft.world.level.Level world, BlockPos position,
++            net.minecraft.world.level.block.state.BlockState knownState, long capturedVersion,
++            net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states, long statesVersion) {
++        CraftBlock block = new CraftBlock(world, position);
++        if (world.getClass() == net.minecraft.server.level.ServerLevel.class
++                && !world.captureTreeGeneration && !world.captureBlockStates
++                && Thread.currentThread() == world.thread
++                && world.pillowBlockChangeCount == capturedVersion
++                && states.pillowModVersion == statesVersion) {
++            block.cachedState = knownState;
++            block.cachedVersion = capturedVersion;
++            block.cachedPaletteVersion = net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion;
++        }
++        return block;
++    }
++
+     public net.minecraft.world.level.block.state.BlockState getNMS() {
++        if (this.world.getClass() == net.minecraft.server.level.ServerLevel.class) {
++            net.minecraft.server.level.ServerLevel level = (net.minecraft.server.level.ServerLevel) this.world;
++            if (!level.captureTreeGeneration && !level.captureBlockStates && Thread.currentThread() == level.thread) {
++                long ver = level.pillowBlockChangeCount;
++                long palVer = net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion;
++                net.minecraft.world.level.block.state.BlockState cached = this.cachedState;
++                if (cached != null && this.cachedVersion == ver && this.cachedPaletteVersion == palVer) {
++                    return cached;
++                }
++                // PillowMC: single chunk+section lookup on cache miss via getFullChunkFast (preserves UNKNOWN ticket renewal & generating-read semantics)
++                int y = this.position.getY();
++                if (!level.isOutsideBuildHeight(y) && !level.isDebug() && level.isInValidBounds(this.position)) {
++                    int x = this.position.getX();
++                    int z = this.position.getZ();
++                    net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getFullChunkFast(x >> 4, z >> 4);
++                    if (chunk != null && chunk.getClass() == net.minecraft.world.level.chunk.LevelChunk.class
++                            && !level.captureTreeGeneration && !level.captureBlockStates) {
++                        net.minecraft.world.level.chunk.LevelChunkSection section = chunk.getSection(level.getSectionIndex(y));
++                        if (section.getFlatIdsOrNull() == null) {
++                            net.minecraft.world.level.block.state.BlockState fresh = section.hasOnlyAir()
++                                    ? net.minecraft.world.level.block.Blocks.AIR.defaultBlockState()
++                                    : section.getBlockState(x & 15, y & 15, z & 15);
++                            if (!level.captureTreeGeneration && !level.captureBlockStates
++                                    && level.pillowBlockChangeCount == ver
++                                    && net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion == palVer) {
++                                this.cachedState = fresh;
++                                this.cachedVersion = ver;
++                                this.cachedPaletteVersion = palVer;
++                            } else {
++                                this.cachedState = null;
++                            }
++                            return fresh;
++                        }
++                    }
++                }
++                net.minecraft.world.level.block.state.BlockState fresh = level.getBlockState(this.position);
++                if (!level.captureTreeGeneration && !level.captureBlockStates
++                        && level.pillowBlockChangeCount == ver
++                        && net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion == palVer) {
++                    this.seedValidatedCache(level, fresh, ver, palVer);
++                } else {
++                    this.cachedState = null;
++                }
++                return fresh;
++            }
++            this.cachedState = null;
++        }
+         return world.getBlockState(position);
+     }
+ 
+@@ -88,7 +185,9 @@ public class CraftBlock implements Block {
+ 
+     @Override
+     public World getWorld() {
+-        return world.getMinecraftWorld().getWorld();
++        return this.world.getClass() == ServerLevel.class
++                ? ((ServerLevel) this.world).getWorld()
++                : this.world.getMinecraftWorld().getWorld();
+     }
+ 
+     public CraftWorld getCraftWorld() {
+@@ -156,7 +255,7 @@ public class CraftBlock implements Block {
+ 
+     @Override
+     public byte getData() {
+-        net.minecraft.world.level.block.state.BlockState blockData = world.getBlockState(position);
++        net.minecraft.world.level.block.state.BlockState blockData = getNMS();
+         return CraftMagicNumbers.toLegacyData(blockData);
+     }
+ 
+@@ -173,6 +272,14 @@ public class CraftBlock implements Block {
+     @Override
+     public void setType(Material type, boolean applyPhysics) {
+         Preconditions.checkArgument(type != null, "Material cannot be null");
++        // PillowMC: avoid allocating throwaway CraftBlockData wrapper for standard block Materials
++        if (!type.isLegacy()) {
++            net.minecraft.world.level.block.Block block = CraftBlockType.bukkitToMinecraft(type);
++            if (block != null) {
++                setTypeAndData(block.defaultBlockState(), applyPhysics);
++                return;
++            }
++        }
+         setBlockData(type.createBlockData(), applyPhysics);
+     }
+ 
+@@ -220,12 +327,14 @@ public class CraftBlock implements Block {
+ 
+     @Override
+     public Material getType() {
+-        return CraftBlockType.minecraftToBukkit(world.getBlockState(position).getBlock());
++        return CraftBlockType.minecraftToBukkit(getNMS().getBlock());
+     }
+ 
+     @Override
+     public byte getLightLevel() {
+-        return (byte) world.getMinecraftWorld().getMaxLocalRawBrightness(position);
++        return this.world.getClass() == ServerLevel.class
++                ? (byte) ((ServerLevel) this.world).getMaxLocalRawBrightness(position)
++                : (byte) world.getMinecraftWorld().getMaxLocalRawBrightness(position);
+     }
+ 
+     @Override
+@@ -248,6 +357,12 @@ public class CraftBlock implements Block {
+ 
+     @Override
+     public Block getRelative(final int modX, final int modY, final int modZ) {
++        if (this.getClass() == CraftBlock.class && this.world.getClass() == ServerLevel.class) {
++            CraftWorld cw = ((ServerLevel) this.world).getWorld();
++            if (cw != null && cw.getClass() == CraftWorld.class) {
++                return CraftBlock.at(this.world, new BlockPos(this.position.getX() + modX, this.position.getY() + modY, this.position.getZ() + modZ));
++            }
++        }
+         return getWorld().getBlockAt(getX() + modX, getY() + modY, getZ() + modZ);
+     }
+ 

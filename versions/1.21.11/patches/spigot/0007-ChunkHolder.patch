@@ -1,0 +1,235 @@
+diff --git a/src/main/java/net/minecraft/server/level/ChunkHolder.java b/src/main/java/net/minecraft/server/level/ChunkHolder.java
+index 987016cd2..f18efe0fa 100644
+--- a/src/main/java/net/minecraft/server/level/ChunkHolder.java
++++ b/src/main/java/net/minecraft/server/level/ChunkHolder.java
+@@ -36,17 +36,22 @@ public class ChunkHolder extends GenerationChunkHolder {
+ 
+     public static final ChunkResult<LevelChunk> UNLOADED_LEVEL_CHUNK = ChunkResult.error("Unloaded level chunk");
+     private static final CompletableFuture<ChunkResult<LevelChunk>> UNLOADED_LEVEL_CHUNK_FUTURE = CompletableFuture.completedFuture(ChunkHolder.UNLOADED_LEVEL_CHUNK);
++    // PillowMC: read-only empty BitSet passed when only one light layer has dirty sections.
++    private static final BitSet EMPTY_LIGHT_FILTER = new BitSet(0);
+     private final LevelHeightAccessor levelHeightAccessor;
++    private record TickingCache(CompletableFuture<ChunkResult<LevelChunk>> future, @Nullable LevelChunk chunk) {}
+     private volatile CompletableFuture<ChunkResult<LevelChunk>> fullChunkFuture;
+     private volatile CompletableFuture<ChunkResult<LevelChunk>> tickingChunkFuture;
++    private volatile @Nullable TickingCache pillowTickingCache;
+     private volatile CompletableFuture<ChunkResult<LevelChunk>> entityTickingChunkFuture;
+     public int oldTicketLevel;
+     private int ticketLevel;
+     private int queueLevel;
+     private boolean hasChangedSections;
+-    private final @Nullable ShortSet[] changedBlocksPerSection;
+-    private final BitSet blockChangedLightSectionFilter;
+-    private final BitSet skyChangedLightSectionFilter;
++    // PillowMC: allocate dirty section array and light BitSets lazily; release after broadcast.
++    private @Nullable ShortSet @Nullable [] changedBlocksPerSection;
++    private @Nullable BitSet blockChangedLightSectionFilter;
++    private @Nullable BitSet skyChangedLightSectionFilter;
+     private final LevelLightEngine lightEngine;
+     private final ChunkHolder.LevelChangeListener onLevelChange;
+     public final ChunkHolder.PlayerProvider playerProvider;
+@@ -60,11 +65,9 @@ public class ChunkHolder extends GenerationChunkHolder {
+         this.fullChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
+         this.tickingChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
+         this.entityTickingChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
+-        this.blockChangedLightSectionFilter = new BitSet();
+-        this.skyChangedLightSectionFilter = new BitSet();
+-        this.pendingFullStateConfirmation = CompletableFuture.completedFuture(null); // CraftBukkit - decompile error
+-        this.sendSync = CompletableFuture.completedFuture(null); // CraftBukkit - decompile error
+-        this.saveSync = CompletableFuture.completedFuture(null); // CraftBukkit - decompile error
++        this.pendingFullStateConfirmation = GenerationChunkHolder.COMPLETED_VOID_FUTURE; // CraftBukkit - decompile error
++        this.sendSync = GenerationChunkHolder.COMPLETED_VOID_FUTURE; // CraftBukkit - decompile error
++        this.saveSync = GenerationChunkHolder.COMPLETED_VOID_FUTURE; // CraftBukkit - decompile error
+         this.levelHeightAccessor = levelHeightAccessor;
+         this.lightEngine = lightEngine;
+         this.onLevelChange = onLevelChange;
+@@ -73,7 +76,6 @@ public class ChunkHolder extends GenerationChunkHolder {
+         this.ticketLevel = this.oldTicketLevel;
+         this.queueLevel = this.oldTicketLevel;
+         this.setTicketLevel(ticketLevel);
+-        this.changedBlocksPerSection = new ShortSet[levelHeightAccessor.getSectionsCount()];
+     }
+ 
+     // CraftBukkit start
+@@ -101,7 +103,12 @@ public class ChunkHolder extends GenerationChunkHolder {
+     }
+ 
+     public @Nullable LevelChunk getTickingChunk() {
+-        return (LevelChunk) ((ChunkResult) this.getTickingChunkFuture().getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK)).orElse(null); // CraftBukkit - decompile error
++        CompletableFuture<ChunkResult<LevelChunk>> f = this.tickingChunkFuture;
++        TickingCache c = this.pillowTickingCache;
++        if (c != null && c.future == f) {
++            return c.chunk;
++        }
++        return (LevelChunk) ((ChunkResult) f.getNow(ChunkHolder.UNLOADED_LEVEL_CHUNK)).orElse(null); // CraftBukkit - decompile error
+     }
+ 
+     public @Nullable LevelChunk getChunkToSend() {
+@@ -151,13 +158,19 @@ public class ChunkHolder extends GenerationChunkHolder {
+         } else {
+             boolean flag = this.hasChangedSections;
+             int i = this.levelHeightAccessor.getSectionIndex(pos.getY());
+-            if (i < 0 || i >= this.changedBlocksPerSection.length) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296
+-            ShortSet shortset = this.changedBlocksPerSection[i];
++            int sectionCount = this.levelHeightAccessor.getSectionsCount();
++            if (i < 0 || i >= sectionCount) return false; // CraftBukkit - SPIGOT-6086, SPIGOT-6296
++            @Nullable ShortSet[] sections = this.changedBlocksPerSection;
++            if (sections == null) {
++                sections = new ShortSet[sectionCount];
++                this.changedBlocksPerSection = sections;
++            }
++            ShortSet shortset = sections[i];
+ 
+             if (shortset == null) {
+                 this.hasChangedSections = true;
+                 shortset = new ShortOpenHashSet();
+-                this.changedBlocksPerSection[i] = shortset;
++                sections[i] = shortset;
+             }
+ 
+             shortset.add(SectionPos.sectionRelativePos(pos));
+@@ -181,7 +194,18 @@ public class ChunkHolder extends GenerationChunkHolder {
+                 int k = this.lightEngine.getMaxLightSection();
+ 
+                 if (chunkY >= j && chunkY <= k) {
+-                    BitSet bitset = layer == LightLayer.SKY ? this.skyChangedLightSectionFilter : this.blockChangedLightSectionFilter;
++                    BitSet bitset;
++                    if (layer == LightLayer.SKY) {
++                        bitset = this.skyChangedLightSectionFilter;
++                        if (bitset == null) {
++                            this.skyChangedLightSectionFilter = bitset = new BitSet();
++                        }
++                    } else {
++                        bitset = this.blockChangedLightSectionFilter;
++                        if (bitset == null) {
++                            this.blockChangedLightSectionFilter = bitset = new BitSet();
++                        }
++                    }
+                     int l = chunkY - j;
+ 
+                     if (!bitset.get(l)) {
+@@ -198,58 +222,70 @@ public class ChunkHolder extends GenerationChunkHolder {
+     }
+ 
+     public boolean hasChangesToBroadcast() {
+-        return this.hasChangedSections || !this.skyChangedLightSectionFilter.isEmpty() || !this.blockChangedLightSectionFilter.isEmpty();
++        return this.hasChangedSections
++                || (this.skyChangedLightSectionFilter != null && !this.skyChangedLightSectionFilter.isEmpty())
++                || (this.blockChangedLightSectionFilter != null && !this.blockChangedLightSectionFilter.isEmpty());
+     }
+ 
+     public void broadcastChanges(LevelChunk chunk) {
+         if (this.hasChangesToBroadcast()) {
+             Level level = chunk.getLevel();
++            BitSet skyFilter = this.skyChangedLightSectionFilter;
++            BitSet blockFilter = this.blockChangedLightSectionFilter;
++            boolean hasSky = skyFilter != null && !skyFilter.isEmpty();
++            boolean hasBlock = blockFilter != null && !blockFilter.isEmpty();
+ 
+-            if (!this.skyChangedLightSectionFilter.isEmpty() || !this.blockChangedLightSectionFilter.isEmpty()) {
++            if (hasSky || hasBlock) {
+                 List<ServerPlayer> list = this.playerProvider.getPlayers(this.pos, true);
+ 
+                 if (!list.isEmpty()) {
+-                    ClientboundLightUpdatePacket clientboundlightupdatepacket = new ClientboundLightUpdatePacket(chunk.getPos(), this.lightEngine, this.skyChangedLightSectionFilter, this.blockChangedLightSectionFilter);
++                    ClientboundLightUpdatePacket clientboundlightupdatepacket = new ClientboundLightUpdatePacket(
++                            chunk.getPos(), this.lightEngine,
++                            hasSky ? skyFilter : ChunkHolder.EMPTY_LIGHT_FILTER,
++                            hasBlock ? blockFilter : ChunkHolder.EMPTY_LIGHT_FILTER);
+ 
+                     this.broadcast(list, clientboundlightupdatepacket);
+                 }
+ 
+-                this.skyChangedLightSectionFilter.clear();
+-                this.blockChangedLightSectionFilter.clear();
++                this.skyChangedLightSectionFilter = null;
++                this.blockChangedLightSectionFilter = null;
+             }
+ 
+             if (this.hasChangedSections) {
+-                List<ServerPlayer> list1 = this.playerProvider.getPlayers(this.pos, false);
+-
+-                for (int i = 0; i < this.changedBlocksPerSection.length; ++i) {
+-                    ShortSet shortset = this.changedBlocksPerSection[i];
+-
+-                    if (shortset != null) {
+-                        this.changedBlocksPerSection[i] = null;
+-                        if (!list1.isEmpty()) {
+-                            int j = this.levelHeightAccessor.getSectionYFromSectionIndex(i);
+-                            SectionPos sectionpos = SectionPos.of(chunk.getPos(), j);
+-
+-                            if (shortset.size() == 1) {
+-                                BlockPos blockpos = sectionpos.relativeToBlockPos(shortset.iterator().nextShort());
+-                                BlockState blockstate = level.getBlockState(blockpos);
+-
+-                                this.broadcast(list1, new ClientboundBlockUpdatePacket(blockpos, blockstate));
+-                                this.broadcastBlockEntityIfNeeded(list1, level, blockpos, blockstate);
+-                            } else {
+-                                LevelChunkSection levelchunksection = chunk.getSection(i);
+-                                ClientboundSectionBlocksUpdatePacket clientboundsectionblocksupdatepacket = new ClientboundSectionBlocksUpdatePacket(sectionpos, shortset, levelchunksection);
+-
+-                                this.broadcast(list1, clientboundsectionblocksupdatepacket);
+-                                clientboundsectionblocksupdatepacket.runUpdates((blockpos1, blockstate1) -> {
+-                                    this.broadcastBlockEntityIfNeeded(list1, level, blockpos1, blockstate1);
+-                                });
++                @Nullable ShortSet[] sections = this.changedBlocksPerSection;
++                this.changedBlocksPerSection = null;
++                this.hasChangedSections = false;
++                if (sections != null) {
++                    List<ServerPlayer> list1 = this.playerProvider.getPlayers(this.pos, false);
++
++                    for (int i = 0; i < sections.length; ++i) {
++                        ShortSet shortset = sections[i];
++
++                        if (shortset != null) {
++                            sections[i] = null;
++                            if (!list1.isEmpty()) {
++                                int j = this.levelHeightAccessor.getSectionYFromSectionIndex(i);
++                                SectionPos sectionpos = SectionPos.of(chunk.getPos(), j);
++
++                                if (shortset.size() == 1) {
++                                    BlockPos blockpos = sectionpos.relativeToBlockPos(shortset.iterator().nextShort());
++                                    BlockState blockstate = level.getBlockState(blockpos);
++
++                                    this.broadcast(list1, new ClientboundBlockUpdatePacket(blockpos, blockstate));
++                                    this.broadcastBlockEntityIfNeeded(list1, level, blockpos, blockstate);
++                                } else {
++                                    LevelChunkSection levelchunksection = chunk.getSection(i);
++                                    ClientboundSectionBlocksUpdatePacket clientboundsectionblocksupdatepacket = new ClientboundSectionBlocksUpdatePacket(sectionpos, shortset, levelchunksection);
++
++                                    this.broadcast(list1, clientboundsectionblocksupdatepacket);
++                                    clientboundsectionblocksupdatepacket.runUpdates((blockpos1, blockstate1) -> {
++                                        this.broadcastBlockEntityIfNeeded(list1, level, blockpos1, blockstate1);
++                                    });
++                                }
+                             }
+                         }
+                     }
+                 }
+-
+-                this.hasChangedSections = false;
+             }
+         }
+     }
+@@ -372,12 +408,20 @@ public class ChunkHolder extends GenerationChunkHolder {
+         boolean flag3 = fullchunkstatus1.isOrAfter(FullChunkStatus.BLOCK_TICKING);
+ 
+         if (!flag2 && flag3) {
+-            this.tickingChunkFuture = scheduler.prepareTickingChunk(this);
++            this.pillowTickingCache = null;
++            CompletableFuture<ChunkResult<LevelChunk>> future = scheduler.prepareTickingChunk(this);
++            this.tickingChunkFuture = future;
++            future.thenAccept((result) -> {
++                if (this.tickingChunkFuture == future) {
++                    this.pillowTickingCache = new TickingCache(future, result != null ? result.orElse(null) : null);
++                }
++            });
+             this.scheduleFullChunkPromotion(scheduler, this.tickingChunkFuture, mainThreadExecutor, FullChunkStatus.BLOCK_TICKING);
+             this.addSaveDependency(this.tickingChunkFuture);
+         }
+ 
+         if (flag2 && !flag3) {
++            this.pillowTickingCache = null;
+             this.tickingChunkFuture.complete(ChunkHolder.UNLOADED_LEVEL_CHUNK);
+             this.tickingChunkFuture = ChunkHolder.UNLOADED_LEVEL_CHUNK_FUTURE;
+         }

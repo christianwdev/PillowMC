@@ -6,7 +6,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 
 /**
@@ -26,6 +25,10 @@ public final class ChunkWorldgenLock {
 
     public ChunkWorldgenLock() {
         this.lockState.defaultReturnValue(0);
+    }
+
+    private static long packChunkPos(int x, int z) {
+        return ((long) x & 4294967295L) | (((long) z & 4294967295L) << 32);
     }
 
     public CompletableFuture<ChunkAccess> runWithWriteLock(int cx, int cz, int radius, Executor executor, Supplier<ChunkAccess> work) {
@@ -71,7 +74,7 @@ public final class ChunkWorldgenLock {
 
     private boolean tryAcquireOrParkLocked(PendingTask task) {
         if (task.radius == 0) {
-            long key = ChunkPos.pack(task.cx, task.cz);
+            long key = packChunkPos(task.cx, task.cz);
             int cur = this.lockState.get(key);
             if (task.write) {
                 if (cur != 0) {
@@ -96,7 +99,7 @@ public final class ChunkWorldgenLock {
         if (task.write) {
             for (int x = minX; x <= maxX; ++x) {
                 for (int z = minZ; z <= maxZ; ++z) {
-                    long key = ChunkPos.pack(x, z);
+                    long key = packChunkPos(x, z);
                     if (this.lockState.get(key) != 0) {
                         this.parkLocked(key, task);
                         return false;
@@ -105,13 +108,13 @@ public final class ChunkWorldgenLock {
             }
             for (int x = minX; x <= maxX; ++x) {
                 for (int z = minZ; z <= maxZ; ++z) {
-                    this.lockState.put(ChunkPos.pack(x, z), -1);
+                    this.lockState.put(packChunkPos(x, z), -1);
                 }
             }
         } else {
             for (int x = minX; x <= maxX; ++x) {
                 for (int z = minZ; z <= maxZ; ++z) {
-                    long key = ChunkPos.pack(x, z);
+                    long key = packChunkPos(x, z);
                     if (this.lockState.get(key) < 0) {
                         this.parkLocked(key, task);
                         return false;
@@ -120,7 +123,7 @@ public final class ChunkWorldgenLock {
             }
             for (int x = minX; x <= maxX; ++x) {
                 for (int z = minZ; z <= maxZ; ++z) {
-                    long key = ChunkPos.pack(x, z);
+                    long key = packChunkPos(x, z);
                     this.lockState.put(key, this.lockState.get(key) + 1);
                 }
             }
@@ -235,7 +238,7 @@ public final class ChunkWorldgenLock {
             PendingTask candHead = null;
             PendingTask candTail = null;
             if (task.radius == 0) {
-                long key = ChunkPos.pack(task.cx, task.cz);
+                long key = packChunkPos(task.cx, task.cz);
                 if (task.write) {
                     this.lockState.remove(key);
                 } else {
@@ -259,7 +262,7 @@ public final class ChunkWorldgenLock {
                 final int maxZ = task.cz + task.radius;
                 for (int x = minX; x <= maxX; ++x) {
                     for (int z = minZ; z <= maxZ; ++z) {
-                        long key = ChunkPos.pack(x, z);
+                        long key = packChunkPos(x, z);
                         int nextState;
                         if (task.write) {
                             this.lockState.remove(key);

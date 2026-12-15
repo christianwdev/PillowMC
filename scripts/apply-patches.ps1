@@ -144,6 +144,9 @@ Write-Host "All PillowMC $Version patches applied cleanly! ($($allPatches.Count)
 if (-not $SkipBuild) {
     $jdkFolder = ".tools\jdk$($descriptor.java)"
     $localJdk = Get-ChildItem (Join-Path $repoRoot $jdkFolder) -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $localJdk) {
+        $localJdk = Get-ChildItem (Join-Path $repoRoot ".tools\jdk25") -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
     if ($localJdk) {
         $env:JAVA_HOME = $localJdk.FullName
         $env:PATH = "$($localJdk.FullName)\bin;$env:PATH"

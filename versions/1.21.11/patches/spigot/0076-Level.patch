@@ -1,0 +1,1023 @@
+diff --git a/src/main/java/net/minecraft/world/level/Level.java b/src/main/java/net/minecraft/world/level/Level.java
+index 1c60249fe..085afe066 100644
+--- a/src/main/java/net/minecraft/world/level/Level.java
++++ b/src/main/java/net/minecraft/world/level/Level.java
+@@ -3,6 +3,7 @@ package net.minecraft.world.level;
+ import com.google.common.collect.Lists;
+ import com.mojang.serialization.Codec;
+ import java.io.IOException;
++import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.Iterator;
+ import java.util.List;
+@@ -60,6 +61,7 @@ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.FuelValues;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
++import net.minecraft.world.level.block.entity.HopperBatch;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.border.WorldBorder;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+@@ -83,7 +85,10 @@ import net.minecraft.world.level.storage.LevelData;
+ import net.minecraft.world.level.storage.WritableLevelData;
+ import net.minecraft.world.phys.AABB;
+ import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
+ import net.minecraft.world.scores.Scoreboard;
++import net.minecraft.world.scores.Team;
+ import org.apache.commons.lang3.mutable.MutableBoolean;
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -149,6 +154,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+     public org.bukkit.generator.ChunkGenerator generator;
+ 
+     public boolean preventPoiUpdated = false; // CraftBukkit - SPIGOT-5710
++    // PillowMC: monotonic block-mutation counter for zero-lookup CraftBlock state caching during BlockPhysicsEvent
++    public long pillowBlockChangeCount;
+     public boolean captureBlockStates = false;
+     public boolean captureTreeGeneration = false;
+     public Map<BlockPos, CapturedBlockState> capturedBlockStates = new java.util.LinkedHashMap<>();
+@@ -382,8 +389,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+                 // CraftBukkit start
+                 blockstate1.updateIndirectNeighbourShapes(this, blockpos, k, j - 1); // Don't call an event for the old block to limit event spam
+                 CraftWorld world = ((ServerLevel) this).getWorld();
+-                if (world != null) {
+-                    BlockPhysicsEvent event = new BlockPhysicsEvent(world.getBlockAt(blockpos.getX(), blockpos.getY(), blockpos.getZ()), CraftBlockData.fromData(blockstate));
++                if (world != null && (!this.getCraftServer().isPrimaryThread()
++                        || BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length != 0)) {
++                    BlockPhysicsEvent event = new BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(this, blockpos), CraftBlockData.sharedReadOnlyData(blockstate));
+                     this.getCraftServer().getPluginManager().callEvent(event);
+ 
+                     if (event.isCancelled()) {
+@@ -592,20 +600,75 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+         boolean flag = this.tickRateManager().runsNormally();
+ 
+         int tilesThisCycle = 0;
++        int nextBatchAttempt = 0;
++        long lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
++        net.minecraft.server.level.ServerLevel serverLevel = this.getClass() == net.minecraft.server.level.ServerLevel.class ? (net.minecraft.server.level.ServerLevel) this : null;
++        net.minecraft.server.level.DistanceManager simDistanceManager = serverLevel != null ? serverLevel.getChunkSource().chunkMap.getDistanceManager() : null;
+         for (tileLimiter.initTick();
+                 tilesThisCycle < blockEntityTickers.size() && (tilesThisCycle % 10 != 0 || tileLimiter.shouldContinue());
+                 tileTickPosition++, tilesThisCycle++) {
+             tileTickPosition = (tileTickPosition < blockEntityTickers.size()) ? tileTickPosition : 0;
++            if (flag && tilesThisCycle >= nextBatchAttempt && tilesThisCycle % 10 == 0) {
++                int advanced = HopperBatch.tick(this, blockEntityTickers, tileTickPosition, blockEntityTickers.size() - tilesThisCycle, tileLimiter);
++                if (advanced < 0) {
++                    // Do not repeatedly probe overlapping windows of incompatible inventories.
++                    nextBatchAttempt = tilesThisCycle - advanced;
++                } else if (advanced > 0) {
++                    lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
++                    tilesThisCycle += advanced - 1;
++                    tileTickPosition += advanced - 1;
++                    continue;
++                }
++            }
+             TickingBlockEntity tickingblockentity = (TickingBlockEntity) this.blockEntityTickers.get(tileTickPosition);
+             // Spigot end
+ 
+             if (tickingblockentity.isRemoved()) {
+-                // Spigot start
++                // PillowMC: bulk-remove contiguous runs of removed tickers in one array shift (O(N) vs O(N^2) on chunk unload)
++                int runStart = tileTickPosition;
++                int runEnd = runStart + 1;
++                int listSize = this.blockEntityTickers.size();
++                while (runEnd < listSize && this.blockEntityTickers.get(runEnd).isRemoved()) {
++                    ++runEnd;
++                }
++                if (runEnd - runStart > 1) {
++                    this.blockEntityTickers.subList(runStart, runEnd).clear();
++                } else {
++                    this.blockEntityTickers.remove(runStart);
++                }
+                 tilesThisCycle--;
+-                this.blockEntityTickers.remove(tileTickPosition--);
+-                // Spigot end
+-            } else if (flag && this.shouldTickBlocksAt(tickingblockentity.getPos())) {
+-                tickingblockentity.tick();
++                tileTickPosition--;
++            } else if (flag) {
++                BlockPos pos = tickingblockentity.getPos();
++                if (simDistanceManager != null) {
++                    long simEpoch = simDistanceManager.getSimulationModEpoch();
++                    LevelChunk owner = LevelChunk.pillowOwnerChunk(tickingblockentity);
++                    if (simEpoch != 0L && owner != null && owner.level == serverLevel
++                            && owner.getPos().x == (pos.getX() >> 4) && owner.getPos().z == (pos.getZ() >> 4)) {
++                        boolean canTick;
++                        if (owner.pillowSimEpoch == simEpoch) {
++                            canTick = owner.pillowBlockTicking;
++                        } else {
++                            canTick = serverLevel.shouldTickBlocksAt(owner.getPos().toLong());
++                            owner.pillowSimEpoch = simEpoch;
++                            owner.pillowBlockTicking = canTick;
++                        }
++                        if (canTick) {
++                            lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
++                            tickingblockentity.tick();
++                        }
++                        continue;
++                    }
++                }
++                long ckey = ChunkPos.asLong(pos);
++                if (ckey != lastNonTickingChunkKey) {
++                    if (this.shouldTickBlocksAt(pos)) {
++                        lastNonTickingChunkKey = ChunkPos.INVALID_CHUNK_POS;
++                        tickingblockentity.tick();
++                    } else {
++                        lastNonTickingChunkKey = ckey;
++                    }
++                }
+             }
+         }
+ 
+@@ -667,8 +730,11 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+     }
+ 
+     public @Nullable BlockEntity getBlockEntity(BlockPos pos, boolean validate) {
+-        if (capturedTileEntities.containsKey(pos)) {
+-            return capturedTileEntities.get(pos);
++        if (!capturedTileEntities.isEmpty()) {
++            BlockEntity captured = capturedTileEntities.get(pos);
++            if (captured != null || capturedTileEntities.containsKey(pos)) {
++                return captured;
++            }
+         }
+         // CraftBukkit end
+         return !this.isInValidBounds(pos) ? null : (!this.isClientSide() && Thread.currentThread() != this.thread ? null : this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE));
+@@ -762,28 +828,530 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+ 
+     @Override
+     public List<Entity> getEntities(@Nullable Entity except, AABB bb, Predicate<? super Entity> selector) {
+-        Profiler.get().incrementCounter("getEntities");
+-        List<Entity> list = Lists.newArrayList();
++        List<Entity> list = new ArrayList<>(32);
++        this.collectEntities(except, bb, selector, list);
++        return list;
++    }
++
++    // PillowMC: section-local fast paths for redstone getDirectSignalTo / getBestNeighborSignal (handles all Y including section boundaries ly == 0 / 15)
++    private static boolean pillowShouldSkipWire(BlockState st) {
++        return st.getBlock() == net.minecraft.world.level.block.Blocks.REDSTONE_WIRE
++                && !((net.minecraft.world.level.block.RedStoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE).pillowShouldSignal();
++    }
++
++    private int pillowDirectSignalToInSection(net.minecraft.world.level.chunk.LevelChunkSection section, int base, int x, int y, int z) {
++        int i = 0;
++        BlockState st = section.getBlockStateByIndex(base - 256);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y - 1, z), Direction.DOWN));
++            if (i >= 15) return i;
++        }
++        st = section.getBlockStateByIndex(base + 256);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y + 1, z), Direction.UP));
++            if (i >= 15) return i;
++        }
++        st = section.getBlockStateByIndex(base - 16);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y, z - 1), Direction.NORTH));
++            if (i >= 15) return i;
++        }
++        st = section.getBlockStateByIndex(base + 16);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y, z + 1), Direction.SOUTH));
++            if (i >= 15) return i;
++        }
++        st = section.getBlockStateByIndex(base - 1);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x - 1, y, z), Direction.WEST));
++            if (i >= 15) return i;
++        }
++        st = section.getBlockStateByIndex(base + 1);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x + 1, y, z), Direction.EAST));
++        }
++        return i;
++    }
+ 
+-        this.getEntities().get(bb, (entity1) -> {
+-            if (entity1 != except && selector.test(entity1)) {
+-                list.add(entity1);
++    private int pillowDirectSignalToInChunk(net.minecraft.world.level.chunk.LevelChunkSection[] sections, int secIdx, int lx, int ly, int lz, int x, int y, int z) {
++        net.minecraft.world.level.chunk.LevelChunkSection sec = sections[secIdx];
++        if (ly >= 1 && ly <= 14) {
++            if (!sec.maybeHasDirectSignal()) {
++                return 0;
+             }
++            return this.pillowDirectSignalToInSection(sec, (ly << 8) | (lz << 4) | lx, x, y, z);
++        }
++        net.minecraft.world.level.chunk.LevelChunkSection secDown = ly == 0 ? (secIdx > 0 ? sections[secIdx - 1] : null) : sec;
++        net.minecraft.world.level.chunk.LevelChunkSection secUp = ly == 15 ? (secIdx + 1 < sections.length ? sections[secIdx + 1] : null) : sec;
++        boolean secHasDirect = sec.maybeHasDirectSignal();
++        if (!secHasDirect
++                && (secDown == null || secDown == sec || !secDown.maybeHasDirectSignal())
++                && (secUp == null || secUp == sec || !secUp.maybeHasDirectSignal())) {
++            return 0;
++        }
++        int i = 0;
++        int base = (ly << 8) | (lz << 4) | lx;
++        BlockState st = ly == 0
++                ? (secDown != null ? secDown.getBlockStateByIndex((15 << 8) | (lz << 4) | lx) : net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState())
++                : sec.getBlockStateByIndex(base - 256);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y - 1, z), Direction.DOWN));
++            if (i >= 15) return i;
++        }
++        st = ly == 15
++                ? (secUp != null ? secUp.getBlockStateByIndex((lz << 4) | lx) : net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState())
++                : sec.getBlockStateByIndex(base + 256);
++        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y + 1, z), Direction.UP));
++            if (i >= 15) return i;
++        }
++        if (secHasDirect) {
++            st = sec.getBlockStateByIndex(base - 16);
++            if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y, z - 1), Direction.NORTH));
++                if (i >= 15) return i;
++            }
++            st = sec.getBlockStateByIndex(base + 16);
++            if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y, z + 1), Direction.SOUTH));
++                if (i >= 15) return i;
++            }
++            st = sec.getBlockStateByIndex(base - 1);
++            if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x - 1, y, z), Direction.WEST));
++                if (i >= 15) return i;
++            }
++            st = sec.getBlockStateByIndex(base + 1);
++            if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x + 1, y, z), Direction.EAST));
++            }
++        }
++        return i;
++    }
+ 
+-        });
++    @Override
++    public int getDirectSignalTo(BlockPos pos) {
++        if (this.getClass() == ServerLevel.class
++                && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)
++                && !this.isDebug() && !this.captureTreeGeneration && !this.captureBlockStates && this.isInValidBounds(pos)) {
++            int x = pos.getX();
++            int y = pos.getY();
++            int z = pos.getZ();
++            int lx = x & 15;
++            int lz = z & 15;
++            if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14) {
++                LevelChunk chunk = ((ServerLevel) this).getChunk(x >> 4, z >> 4);
++                int secIdx = this.getSectionIndex(y);
++                return this.pillowDirectSignalToInChunk(chunk.getSections(), secIdx, lx, y & 15, lz, x, y, z);
++            }
++            // PillowMC: chunk X/Z border fast path for getDirectSignalTo (falls back to Vanilla at outermost world bounds)
++            if (x >= -29_999_998 && x <= 29_999_997 && z >= -29_999_998 && z <= 29_999_997) {
++                ServerLevel sl = (ServerLevel) this;
++                int cx = x >> 4;
++                int cz = z >> 4;
++                int ly = y & 15;
++                net.minecraft.world.level.chunk.LevelChunkSection[] centerSecs = sl.getChunk(cx, cz).getSections();
++                int secIdx = this.getSectionIndex(y);
++                int secCount = centerSecs.length;
++                int i = 0;
++                // Exact SignalGetter.getDirectSignalTo order: DOWN, UP, NORTH, SOUTH, WEST, EAST
++                net.minecraft.world.level.chunk.LevelChunkSection downSec = ly == 0 ? (secIdx > 0 ? centerSecs[secIdx - 1] : null) : centerSecs[secIdx];
++                if (downSec != null && downSec.maybeHasDirectSignal()) {
++                    BlockState st = downSec.getBlockStateByIndex((((ly - 1) & 15) << 8) | (lz << 4) | lx);
++                    if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                        i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y - 1, z), Direction.DOWN));
++                        if (i >= 15) return i;
++                    }
++                }
++                net.minecraft.world.level.chunk.LevelChunkSection upSec = ly == 15 ? (secIdx + 1 < secCount ? centerSecs[secIdx + 1] : null) : centerSecs[secIdx];
++                if (upSec != null && upSec.maybeHasDirectSignal()) {
++                    BlockState st = upSec.getBlockStateByIndex((((ly + 1) & 15) << 8) | (lz << 4) | lx);
++                    if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                        i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(x, y + 1, z), Direction.UP));
++                        if (i >= 15) return i;
++                    }
++                }
++                for (int d = 2; d < 6; ++d) {
++                    Direction dir = SignalGetter.DIRECTIONS[d]; // NORTH, SOUTH, WEST, EAST
++                    int nx = x + dir.getStepX();
++                    int nz = z + dir.getStepZ();
++                    int ncx = nx >> 4;
++                    int ncz = nz >> 4;
++                    net.minecraft.world.level.chunk.LevelChunkSection nSec = (ncx == cx && ncz == cz)
++                            ? centerSecs[secIdx]
++                            : sl.getChunk(ncx, ncz).getSection(secIdx);
++                    if (nSec.maybeHasDirectSignal()) {
++                        BlockState st = nSec.getBlockStateByIndex((ly << 8) | ((nz & 15) << 4) | (nx & 15));
++                        if (st.pillowMayEmitDirectSignal() && !pillowShouldSkipWire(st)) {
++                            i = Math.max(i, st.getDirectSignal(this, SignalPositions.of(nx, y, nz), dir));
++                            if (i >= 15) return i;
++                        }
++                    }
++                }
++                return i;
++            }
++        }
++        return LevelAccessor.super.getDirectSignalTo(pos);
++    }
++
++    // PillowMC: fused single-pass interior evaluator for DefaultRedstoneWireEvaluator.calculateTargetStrength().
++    // Reuses the 5 already-fetched neighbor states (UP, N, S, W, E) and their default conductor flags from getBestNeighborSignal()
++    // when no world mutation and no custom conductor callbacks occurred during Phase 1. Returns -1 to fall back to standard two-pass path.
++    public int pillowCalculateWireTargetStrength(BlockPos pos, net.minecraft.world.level.block.RedStoneWireBlock wireBlock) {
++        if (this.getClass() != ServerLevel.class
++                || (pos.getClass() != BlockPos.class && pos.getClass() != BlockPos.MutableBlockPos.class)
++                || this.isDebug() || this.captureTreeGeneration || this.captureBlockStates
++                || !this.isInValidBounds(pos)
++                || Thread.currentThread() != this.thread) {
++            return -1;
++        }
++        int x = pos.getX();
++        int y = pos.getY();
++        int z = pos.getZ();
++        int lx = x & 15;
++        int lz = z & 15;
++        if (lx < 1 || lx > 14 || lz < 1 || lz > 14) {
++            return -1;
++        }
++        int ly = y & 15;
++        ServerLevel sl = (ServerLevel) this;
++        // Match Vanilla RedstoneWireBlock.getBlockSignal(): disable signaling BEFORE chunk acquisition and neighbor evaluation,
++        // and restore signaling only on normal exit (leaving it disabled on exception, identical to Vanilla).
++        wireBlock.pillowSetShouldSignal(false);
++        LevelChunk chunk = sl.getChunk(x >> 4, z >> 4);
++        net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        int secIdx = this.getSectionIndex(y);
++        net.minecraft.world.level.chunk.LevelChunkSection section = sections[secIdx];
++        net.minecraft.world.level.chunk.LevelChunkSection secAbove = ly == 15 ? (secIdx + 1 < sections.length ? sections[secIdx + 1] : null) : section;
++        net.minecraft.world.level.chunk.LevelChunkSection secBelow = ly == 0 ? (secIdx > 0 ? sections[secIdx - 1] : null) : section;
++        boolean interiorXZ2 = lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13;
++        boolean interiorY1 = ly >= 1 && ly <= 14;
++        boolean interiorY2 = ly >= 2 && ly <= 13;
++        if (interiorXZ2 && interiorY2 && !section.maybeHasSignal() && !section.maybeHasDirectSignal()) {
++            wireBlock.pillowSetShouldSignal(true);
++            return 0;
++        }
++        long startVer = this.pillowBlockChangeCount;
++        long startPalVer = net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion;
++        int best = 0;
++        BlockState stNorth = null, stSouth = null, stWest = null, stEast = null;
++        boolean condUp = false, condNorth = false, condSouth = false, condWest = false, condEast = false;
++        boolean allDefaultConductor = true;
++        // Exact SignalGetter.DIRECTIONS order: DOWN(0), UP(1), NORTH(2), SOUTH(3), WEST(4), EAST(5)
++        for (int d = 0; d < 6; ++d) {
++            Direction dir = SignalGetter.DIRECTIONS[d];
++            int dx = dir.getStepX();
++            int dy = dir.getStepY();
++            int dz = dir.getStepZ();
++            int nx = x + dx;
++            int ny = y + dy;
++            int nz = z + dz;
++            int nlx = lx + dx;
++            int nly = ly + dy;
++            int nlz = lz + dz;
++            net.minecraft.world.level.chunk.LevelChunkSection nSec;
++            int nSecIdx;
++            BlockState st;
++            if (interiorY1 || (nly & ~15) == 0) {
++                nSec = section;
++                nSecIdx = secIdx;
++                st = section.getBlockStateByIndex((nly << 8) | (nlz << 4) | nlx);
++            } else {
++                nSecIdx = secIdx + (nly >> 4);
++                if (nSecIdx < 0 || nSecIdx >= sections.length) {
++                    nSec = null;
++                    st = net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
++                } else {
++                    nSec = sections[nSecIdx];
++                    st = nSec.getBlockStateByIndex(((nly & 15) << 8) | (nlz << 4) | nlx);
++                }
++            }
++            int sig = 0;
++            BlockPos npos = null;
++            if (st.pillowMayEmitSignal() && !pillowShouldSkipWire(st)) {
++                npos = SignalPositions.of(nx, ny, nz);
++                sig = st.getSignal(this, npos, dir);
++            }
++            boolean conductor;
++            if (st.pillowHasDefaultRedstoneConductor()) {
++                conductor = st.isRedstoneConductor(this, pos);
++            } else {
++                if (d >= 1) {
++                    allDefaultConductor = false;
++                }
++                if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                conductor = st.isRedstoneConductor(this, npos);
++            }
++            if (d == 1) {
++                condUp = conductor;
++            } else if (d == 2) {
++                stNorth = st;
++                condNorth = conductor;
++            } else if (d == 3) {
++                stSouth = st;
++                condSouth = conductor;
++            } else if (d == 4) {
++                stWest = st;
++                condWest = conductor;
++            } else if (d == 5) {
++                stEast = st;
++                condEast = conductor;
++            }
++            if (conductor) {
++                int dirSig;
++                if (interiorXZ2 && nSec != null) {
++                    dirSig = this.pillowDirectSignalToInChunk(sections, nSecIdx, nlx, nly & 15, nlz, nx, ny, nz);
++                } else {
++                    if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                    dirSig = this.getDirectSignalTo(npos);
++                }
++                if (dirSig > sig) {
++                    sig = dirSig;
++                }
++            }
++            if (sig >= 15) {
++                wireBlock.pillowSetShouldSignal(true);
++                return 15;
++            }
++            if (sig > best) {
++                best = sig;
++            }
++        }
++        wireBlock.pillowSetShouldSignal(true);
++        if (!allDefaultConductor
++                || this.captureTreeGeneration || this.captureBlockStates
++                || this.pillowBlockChangeCount != startVer
++                || net.minecraft.world.level.chunk.PalettedContainer.pillowMainThreadModVersion != startPalVer) {
++            return -(best + 2);
++        }
++        if (!section.maybeHasSignal()
++                && (secAbove == null || secAbove == section || !secAbove.maybeHasSignal())
++                && (secBelow == null || secBelow == section || !secBelow.maybeHasSignal())) {
++            return best;
++        }
++        int base = (ly << 8) | (lz << 4) | lx;
++        int wireBest = 0;
++        boolean checkAbove = !condUp && secAbove != null && (ly != 15 || secAbove.maybeHasSignal());
++        boolean checkBelow = secBelow != null && (ly != 0 || secBelow.maybeHasSignal());
++        // Exact Direction.Plane.HORIZONTAL order: NORTH (-16), EAST (+1), SOUTH (+16), WEST (-1)
++        for (int d = 0; d < 4; ++d) {
++            BlockState nState;
++            boolean conductor;
++            int nIdx;
++            if (d == 0) {
++                nState = stNorth;
++                conductor = condNorth;
++                nIdx = base - 16;
++            } else if (d == 1) {
++                nState = stEast;
++                conductor = condEast;
++                nIdx = base + 1;
++            } else if (d == 2) {
++                nState = stSouth;
++                conductor = condSouth;
++                nIdx = base + 16;
++            } else {
++                nState = stWest;
++                conductor = condWest;
++                nIdx = base - 1;
++            }
++            if (nState.getBlock() == wireBlock) {
++                int p = nState.pillowRedstonePower >= 0 ? nState.pillowRedstonePower : nState.getValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER);
++                if (p > wireBest) wireBest = p;
++            }
++            if (conductor) {
++                if (checkAbove) {
++                    BlockState diagUp = ly == 15
++                            ? secAbove.getBlockStateByIndex(nIdx & 255)
++                            : section.getBlockStateByIndex(nIdx + 256);
++                    if (diagUp.getBlock() == wireBlock) {
++                        int p = diagUp.pillowRedstonePower >= 0 ? diagUp.pillowRedstonePower : diagUp.getValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER);
++                        if (p > wireBest) wireBest = p;
++                    }
++                }
++            } else if (checkBelow) {
++                BlockState diagDown = ly == 0
++                        ? secBelow.getBlockStateByIndex((15 << 8) | (nIdx & 255))
++                        : section.getBlockStateByIndex(nIdx - 256);
++                if (diagDown.getBlock() == wireBlock) {
++                    int p = diagDown.pillowRedstonePower >= 0 ? diagDown.pillowRedstonePower : diagDown.getValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER);
++                    if (p > wireBest) wireBest = p;
++                }
++            }
++        }
++        int incoming = wireBest > 0 ? wireBest - 1 : 0;
++        return incoming > best ? incoming : best;
++    }
++
++    @Override
++    public int getBestNeighborSignal(BlockPos pos) {
++        if (this.getClass() == ServerLevel.class
++                && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)
++                && !this.isDebug() && !this.captureTreeGeneration && !this.captureBlockStates && this.isInValidBounds(pos)) {
++            int x = pos.getX();
++            int y = pos.getY();
++            int z = pos.getZ();
++            int lx = x & 15;
++            int ly = y & 15;
++            int lz = z & 15;
++            ServerLevel sl = (ServerLevel) this;
++            int cx = x >> 4;
++            int cz = z >> 4;
++            LevelChunk chunk = sl.getChunk(cx, cz);
++            net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++            int secIdx = this.getSectionIndex(y);
++            net.minecraft.world.level.chunk.LevelChunkSection section = sections[secIdx];
++            if (lx >= 1 && lx <= 14 && lz >= 1 && lz <= 14) {
++                boolean interiorXZ2 = lx >= 2 && lx <= 13 && lz >= 2 && lz <= 13;
++                boolean interiorY1 = ly >= 1 && ly <= 14;
++                boolean interiorY2 = ly >= 2 && ly <= 13;
++                if (interiorXZ2 && interiorY2 && !section.maybeHasSignal() && !section.maybeHasDirectSignal()) {
++                    return 0;
++                }
++                int best = 0;
++                for (int d = 0; d < 6; ++d) {
++                    Direction dir = SignalGetter.DIRECTIONS[d];
++                    int dx = dir.getStepX();
++                    int dy = dir.getStepY();
++                    int dz = dir.getStepZ();
++                    int nx = x + dx;
++                    int ny = y + dy;
++                    int nz = z + dz;
++                    int nlx = lx + dx;
++                    int nly = ly + dy;
++                    int nlz = lz + dz;
++                    BlockState st;
++                    net.minecraft.world.level.chunk.LevelChunkSection nSec;
++                    int nSecIdx;
++                    if (interiorY1 || (nly & ~15) == 0) {
++                        nSecIdx = secIdx;
++                        nSec = section;
++                        st = section.getBlockStateByIndex((nly << 8) | (nlz << 4) | nlx);
++                    } else {
++                        nSecIdx = secIdx + (nly >> 4);
++                        if (nSecIdx < 0 || nSecIdx >= sections.length) {
++                            nSec = null;
++                            st = net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
++                        } else {
++                            nSec = sections[nSecIdx];
++                            st = nSec.getBlockStateByIndex(((nly & 15) << 8) | (nlz << 4) | nlx);
++                        }
++                    }
++                    int sig = 0;
++                    BlockPos npos = null;
++                    if (st.pillowMayEmitSignal() && !pillowShouldSkipWire(st)) {
++                        npos = SignalPositions.of(nx, ny, nz);
++                        sig = st.getSignal(this, npos, dir);
++                    }
++                    boolean conductor;
++                    if (st.pillowHasDefaultRedstoneConductor()) {
++                        conductor = st.isRedstoneConductor(this, pos);
++                    } else {
++                        if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                        conductor = st.isRedstoneConductor(this, npos);
++                    }
++                    if (conductor) {
++                        int dirSig;
++                        if (interiorXZ2 && nSec != null) {
++                            dirSig = this.pillowDirectSignalToInChunk(sections, nSecIdx, nlx, nly & 15, nlz, nx, ny, nz);
++                        } else {
++                            if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                            dirSig = this.getDirectSignalTo(npos);
++                        }
++                        if (dirSig > sig) {
++                            sig = dirSig;
++                        }
++                    }
++                    if (sig >= 15) {
++                        return 15;
++                    }
++                    if (sig > best) {
++                        best = sig;
++                    }
++                }
++                return best;
++            }
++            // PillowMC: chunk X/Z border fast path for getBestNeighborSignal (falls back to Vanilla at outermost world bounds)
++            if (x >= -29_999_998 && x <= 29_999_997 && z >= -29_999_998 && z <= 29_999_997) {
++                int best = 0;
++                for (int d = 0; d < 6; ++d) {
++                    Direction dir = SignalGetter.DIRECTIONS[d];
++                    int dx = dir.getStepX();
++                    int dy = dir.getStepY();
++                    int dz = dir.getStepZ();
++                    int nx = x + dx;
++                    int ny = y + dy;
++                    int nz = z + dz;
++                    int ncx = nx >> 4;
++                    int ncz = nz >> 4;
++                    net.minecraft.world.level.chunk.LevelChunkSection[] nSecs = (ncx == cx && ncz == cz)
++                            ? sections
++                            : sl.getChunk(ncx, ncz).getSections();
++                    int nly = ly + dy;
++                    int nSecIdx = (nly & ~15) == 0 ? secIdx : (secIdx + (nly >> 4));
++                    net.minecraft.world.level.chunk.LevelChunkSection nSec;
++                    BlockState st;
++                    if (nSecIdx < 0 || nSecIdx >= nSecs.length) {
++                        nSec = null;
++                        st = net.minecraft.world.level.block.Blocks.VOID_AIR.defaultBlockState();
++                    } else {
++                        nSec = nSecs[nSecIdx];
++                        st = nSec.getBlockStateByIndex(((nly & 15) << 8) | ((nz & 15) << 4) | (nx & 15));
++                    }
++                    int sig = 0;
++                    BlockPos npos = null;
++                    if (st.pillowMayEmitSignal() && !pillowShouldSkipWire(st)) {
++                        npos = SignalPositions.of(nx, ny, nz);
++                        sig = st.getSignal(this, npos, dir);
++                    }
++                    boolean conductor;
++                    if (st.pillowHasDefaultRedstoneConductor()) {
++                        conductor = st.isRedstoneConductor(this, pos);
++                    } else {
++                        if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                        conductor = st.isRedstoneConductor(this, npos);
++                    }
++                    if (conductor) {
++                        int nlx = nx & 15;
++                        int nlz = nz & 15;
++                        int dirSig;
++                        if (nSec != null && nlx >= 1 && nlx <= 14 && nlz >= 1 && nlz <= 14) {
++                            dirSig = this.pillowDirectSignalToInChunk(nSecs, nSecIdx, nlx, nly & 15, nlz, nx, ny, nz);
++                        } else {
++                            if (npos == null) npos = SignalPositions.of(nx, ny, nz);
++                            dirSig = this.getDirectSignalTo(npos);
++                        }
++                        if (dirSig > sig) {
++                            sig = dirSig;
++                        }
++                    }
++                    if (sig >= 15) {
++                        return 15;
++                    }
++                    if (sig > best) {
++                        best = sig;
++                    }
++                }
++                return best;
++            }
++        }
++        return LevelAccessor.super.getBestNeighborSignal(pos);
++    }
++
++    public void collectEntities(@Nullable Entity except, AABB bb, Predicate<? super Entity> selector, List<Entity> list) {
++        Profiler.get().incrementCounter("getEntities");
++        this.getEntities().collectMatchingEntities(except, bb.minX, bb.minY, bb.minZ, bb.maxX, bb.maxY, bb.maxZ, selector, list);
+ 
+         for (EnderDragonPart enderdragonpart : this.dragonParts()) {
+             if (enderdragonpart != except && enderdragonpart.parentMob != except && selector.test(enderdragonpart) && bb.intersects(enderdragonpart.getBoundingBox())) {
+                 list.add(enderdragonpart);
+             }
+         }
+-
+-        return list;
+     }
+ 
+     @Override
+     public <T extends Entity> List<T> getEntities(EntityTypeTest<Entity, T> type, AABB bb, Predicate<? super T> selector) {
+-        List<T> list = Lists.newArrayList();
++        List<T> list = new ArrayList<>(16);
+ 
+         this.getEntities(type, bb, selector, list);
+         return list;
+@@ -848,8 +1416,256 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+         return mutableboolean.isTrue();
+     }
+ 
++    public <T extends Entity> List<T> getEntitiesOfClassOrEmpty(Class<T> clazz, AABB bb, Predicate<? super T> selector) {
++        EntityTypeTest<Entity, T> type = EntityTypeTest.forClass(clazz);
++        Profiler.get().incrementCounter("getEntities");
++        @SuppressWarnings("unchecked")
++        ArrayList<T>[] box = new ArrayList[1];
++        this.getEntities().get(type, bb, (entity) -> {
++            if (selector.test(entity)) {
++                if (box[0] == null) {
++                    box[0] = new ArrayList<>(4);
++                }
++                box[0].add(entity);
++            }
++            if (entity instanceof EnderDragon enderdragon) {
++                for (EnderDragonPart enderdragonpart : enderdragon.getSubEntities()) {
++                    T t0 = type.tryCast(enderdragonpart);
++                    if (t0 != null && selector.test(t0)) {
++                        if (box[0] == null) {
++                            box[0] = new ArrayList<>(4);
++                        }
++                        box[0].add(t0);
++                    }
++                }
++            }
++            return AbortableIterationConsumer.Continuation.CONTINUE;
++        });
++        return box[0] != null ? box[0] : List.of();
++    }
++
++    private final EntityCollisionCollector entityCollisionCollector = new EntityCollisionCollector();
++    private final PushableEntityCollector pushableEntityCollector = new PushableEntityCollector();
++
++    private static final class EntityCollisionCollector implements Consumer<Entity> {
++        boolean inUse;
++        @Nullable Entity source;
++        @Nullable ArrayList<VoxelShape> shapes;
++
++        @Override
++        public void accept(Entity entity) {
++            if (entity != this.source && !entity.isSpectator()
++                    && (this.source == null ? entity.canBeCollidedWith((Entity) null) : this.source.canCollideWith(entity))) {
++                if (this.shapes == null) {
++                    this.shapes = new ArrayList<>(4);
++                }
++                this.shapes.add(Shapes.create(entity.getBoundingBox()));
++            }
++        }
++    }
++
++    private static final class PushableEntityCollector implements Consumer<Entity> {
++        boolean inUse;
++        Entity pusher;
++        boolean pusherVerified;
++        boolean clientSide;
++        boolean hasTeams;
++        @Nullable Team team;
++        Team.CollisionRule rule;
++        @Nullable ArrayList<Entity> out;
++
++        @Override
++        public void accept(Entity entity) {
++            if (entity == this.pusher || entity.isSpectator()
++                    || !entity.canCollideWithBukkit(this.pusher)
++                    || (!this.pusherVerified && !this.pusher.canCollideWithBukkit(entity))) {
++                return;
++            }
++            if (this.clientSide && (!(entity instanceof Player player) || !player.isLocalPlayer())) {
++                return;
++            }
++            if (this.hasTeams) {
++                Team otherTeam = entity.getTeam();
++                Team.CollisionRule otherRule = otherTeam == null ? Team.CollisionRule.ALWAYS : otherTeam.getCollisionRule();
++                if (otherRule == Team.CollisionRule.NEVER) {
++                    return;
++                }
++                boolean allied = this.team != null && this.team.isAlliedTo(otherTeam);
++                if ((this.rule == Team.CollisionRule.PUSH_OWN_TEAM || otherRule == Team.CollisionRule.PUSH_OWN_TEAM) && allied) {
++                    return;
++                }
++                if ((this.rule == Team.CollisionRule.PUSH_OTHER_TEAMS || otherRule == Team.CollisionRule.PUSH_OTHER_TEAMS) && !allied) {
++                    return;
++                }
++            }
++            if (this.out == null) {
++                this.out = new ArrayList<>(4);
++            }
++            this.out.add(entity);
++        }
++    }
++
++    private static final String METHOD_GET_ENTITY_COLLISIONS = net.minecraft.util.MethodNameResolver.resolve(
++            Level.class,
++            (net.minecraft.util.MethodNameResolver.Ref3<Level, Entity, AABB, List<VoxelShape>>) Level::getEntityCollisions,
++            Entity.class, AABB.class);
++
++    private static final ClassValue<Boolean> PILLOW_OVERRIDES_GET_ENTITY_COLLISIONS = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Level.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod(METHOD_GET_ENTITY_COLLISIONS, Entity.class, AABB.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    // PillowMC: zero-AABB expanded entity collision query for Entity.collide(Vec3)
++    public List<VoxelShape> getEntityCollisions(@Nullable Entity source, AABB baseBox, Vec3 movement) {
++        if (PILLOW_OVERRIDES_GET_ENTITY_COLLISIONS.get(this.getClass())) {
++            return this.getEntityCollisions(source, baseBox.expandTowards(movement));
++        }
++        double minX = movement.x < 0.0D ? baseBox.minX + movement.x : baseBox.minX;
++        double minY = movement.y < 0.0D ? baseBox.minY + movement.y : baseBox.minY;
++        double minZ = movement.z < 0.0D ? baseBox.minZ + movement.z : baseBox.minZ;
++        double maxX = movement.x > 0.0D ? baseBox.maxX + movement.x : baseBox.maxX;
++        double maxY = movement.y > 0.0D ? baseBox.maxY + movement.y : baseBox.maxY;
++        double maxZ = movement.z > 0.0D ? baseBox.maxZ + movement.z : baseBox.maxZ;
++        return this.getEntityCollisionsBounds(source, minX, minY, minZ, maxX, maxY, maxZ);
++    }
++
++    @Override
++    public List<VoxelShape> getEntityCollisions(@Nullable Entity source, AABB testArea) {
++        return this.getEntityCollisionsBounds(source, testArea.minX, testArea.minY, testArea.minZ, testArea.maxX, testArea.maxY, testArea.maxZ);
++    }
++
++    private List<VoxelShape> getEntityCollisionsBounds(@Nullable Entity source, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
++        // Exact match to AABB.getSize() < 1.0E-7D
++        if ((((maxX - minX) + (maxY - minY) + (maxZ - minZ)) / 3.0D) < 1.0E-7D) {
++            return List.of();
++        }
++        Profiler.get().incrementCounter("getEntities");
++        boolean onlyHardCollidable = source == null || !Entity.overridesCanCollideWith(source);
++        LevelEntityGetter<Entity> entityGetter = this.getEntities();
++        Collection<EnderDragonPart> parts = this.dragonParts();
++        if (onlyHardCollidable && !entityGetter.hasAnyHardCollidable() && parts.isEmpty()) {
++            return List.of();
++        }
++        double iMinX = minX - 1.0E-7D;
++        double iMinY = minY - 1.0E-7D;
++        double iMinZ = minZ - 1.0E-7D;
++        double iMaxX = maxX + 1.0E-7D;
++        double iMaxY = maxY + 1.0E-7D;
++        double iMaxZ = maxZ + 1.0E-7D;
++        EntityCollisionCollector collector = (Thread.currentThread() == this.thread && !this.entityCollisionCollector.inUse)
++                ? this.entityCollisionCollector
++                : new EntityCollisionCollector();
++        collector.inUse = true;
++        collector.source = source;
++        collector.shapes = null;
++        try {
++            if (onlyHardCollidable) {
++                if (entityGetter.hasAnyHardCollidable()) {
++                    entityGetter.getHardCollidable(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ, collector);
++                }
++            } else {
++                entityGetter.get(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ, collector);
++            }
++            if (!parts.isEmpty()) {
++                for (EnderDragonPart part : parts) {
++                    if (part != source && part.parentMob != source && part.getBoundingBox().intersects(iMinX, iMinY, iMinZ, iMaxX, iMaxY, iMaxZ)) {
++                        collector.accept(part);
++                    }
++                }
++            }
++            List<VoxelShape> result = collector.shapes;
++            return result != null ? result : List.of();
++        } finally {
++            collector.source = null;
++            collector.shapes = null;
++            collector.inUse = false;
++        }
++    }
++
+     public List<Entity> getPushableEntities(Entity pusher, AABB boundingBox) {
+-        return this.getEntities(pusher, boundingBox, EntitySelector.pushableBy(pusher));
++        Scoreboard scoreboard = this.getScoreboard();
++        boolean hasTeams = scoreboard.hasPlayerTeams();
++        Team team = hasTeams ? pusher.getTeam() : null;
++        Team.CollisionRule rule = team == null ? Team.CollisionRule.ALWAYS : team.getCollisionRule();
++        if (rule == Team.CollisionRule.NEVER) {
++            Profiler.get().incrementCounter("getEntities");
++            return List.of();
++        }
++        boolean pusherVerified = false;
++        if (pusher instanceof net.minecraft.world.entity.LivingEntity lp
++                && lp.collidableExemptions.isEmpty()
++                && !net.minecraft.world.entity.LivingEntity.pillowOverridesCanCollideWithBukkit(lp.getClass())) {
++            if (!lp.isPushable() || !lp.collides) {
++                Profiler.get().incrementCounter("getEntities");
++                return List.of();
++            }
++            pusherVerified = true;
++        }
++        Profiler.get().incrementCounter("getEntities");
++        LevelEntityGetter<Entity> entityGetter = this.getEntities();
++        if (!hasTeams && !this.isClientSide() && entityGetter.pillowSupportsFastCollection()) {
++            ServerLevel sl = this.getClass() == ServerLevel.class ? (ServerLevel) this : null;
++            ArrayList<Entity> fastOut = entityGetter.collectPushableEntities(
++                    sl, pusher, pusherVerified,
++                    boundingBox.minX, boundingBox.minY, boundingBox.minZ,
++                    boundingBox.maxX, boundingBox.maxY, boundingBox.maxZ);
++            Collection<EnderDragonPart> parts = this.dragonParts();
++            if (!parts.isEmpty()) {
++                for (EnderDragonPart part : parts) {
++                    if (part != pusher && part.parentMob != pusher
++                            && boundingBox.intersects(part.getBoundingBox())
++                            && !part.isSpectator()
++                            && part.canCollideWithBukkit(pusher)
++                            && (pusherVerified || pusher.canCollideWithBukkit(part))) {
++                        if (fastOut == null) {
++                            fastOut = new ArrayList<>(4);
++                        }
++                        fastOut.add(part);
++                    }
++                }
++            }
++            return fastOut != null ? fastOut : List.of();
++        }
++        PushableEntityCollector collector = (Thread.currentThread() == this.thread && !this.pushableEntityCollector.inUse)
++                ? this.pushableEntityCollector
++                : new PushableEntityCollector();
++        collector.inUse = true;
++        collector.pusher = pusher;
++        collector.pusherVerified = pusherVerified;
++        collector.clientSide = this.isClientSide();
++        collector.hasTeams = hasTeams;
++        collector.team = team;
++        collector.rule = rule;
++        collector.out = null;
++        try {
++            this.getEntities().get(boundingBox, collector);
++            Collection<EnderDragonPart> parts = this.dragonParts();
++            if (!parts.isEmpty()) {
++                for (EnderDragonPart part : parts) {
++                    if (part != pusher && part.parentMob != pusher && boundingBox.intersects(part.getBoundingBox())) {
++                        collector.accept(part);
++                    }
++                }
++            }
++            List<Entity> result = collector.out;
++            return result != null ? result : List.of();
++        } finally {
++            collector.pusher = null;
++            collector.team = null;
++            collector.out = null;
++            collector.inUse = false;
++        }
+     }
+ 
+     public abstract @Nullable Entity getEntity(int id);
+@@ -893,6 +1709,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+         this.getBlockState(pos).triggerEvent(this, pos, b0, b1);
+     }
+ 
++    @Override
++    public @Nullable Holder<Biome> getUniformSectionBiome(int quartX, int quartY, int quartZ) {
++        LevelChunk chunk = this.getChunkSource().getChunkNow(quartX >> 2, quartZ >> 2);
++        if (chunk != null) {
++            int secIdx = (quartY >> 2) - chunk.getMinSectionY();
++            net.minecraft.world.level.chunk.LevelChunkSection[] secs = chunk.getSections();
++            if (secIdx >= 0 && secIdx < secs.length) {
++                return secs[secIdx].getSingleBiome();
++            }
++        }
++        return null;
++    }
++
+     @Override
+     public LevelData getLevelData() {
+         return this.levelData;
+@@ -988,20 +1817,49 @@ public abstract class Level implements LevelAccessor, AutoCloseable {
+ 
+     public abstract Scoreboard getScoreboard();
+ 
++    // An output can reach a comparator one or two blocks away horizontally.
++    // Consult only small, already-loaded palettes. A possible match (including
++    // across a section boundary) takes the original ordered notification path.
++    private boolean excludesComparators(int x, int section, int z) {
++        LevelChunk chunk = this.getChunkSource().getChunkNow(x, z);
++        if (chunk == null) return false;
++        var blocks = chunk.getSection(section);
++        return blocks.getFlatIdsOrNull() == null && !blocks.maybeHasComparator();
++    }
++
++    private boolean excludesNearbyComparators(BlockPos pos) {
++        if (this.captureTreeGeneration || this.isDebug() || !this.isInValidBounds(pos)) return false;
++        int x = pos.getX() >> 4;
++        int z = pos.getZ() >> 4;
++        int y = this.getSectionIndex(pos.getY());
++        int dx = pos.getX() & 15;
++        int dz = pos.getZ() & 15;
++        return this.excludesComparators(x, y, z)
++                && (dx >= 2 || this.excludesComparators(x - 1, y, z))
++                && (dx <= 13 || this.excludesComparators(x + 1, y, z))
++                && (dz >= 2 || this.excludesComparators(x, y, z - 1))
++                && (dz <= 13 || this.excludesComparators(x, y, z + 1));
++    }
++
+     public void updateNeighbourForOutputSignal(BlockPos pos, Block changedBlock) {
++        if (this.excludesNearbyComparators(pos)) return;
++
++        int px = pos.getX(), py = pos.getY(), pz = pos.getZ();
++        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+-            BlockPos blockpos1 = pos.relative(direction);
++            int dx = direction.getStepX(), dz = direction.getStepZ();
++            cursor.set(px + dx, py, pz + dz);
+ 
+-            if (this.hasChunkAt(blockpos1)) {
+-                BlockState blockstate = this.getBlockState(blockpos1);
++            if (this.hasChunkAt(cursor)) {
++                BlockState blockstate = this.getBlockState(cursor);
+ 
+                 if (blockstate.is(Blocks.COMPARATOR)) {
+-                    this.neighborChanged(blockstate, blockpos1, changedBlock, (Orientation) null, false);
+-                } else if (blockstate.isRedstoneConductor(this, blockpos1)) {
+-                    blockpos1 = blockpos1.relative(direction);
+-                    blockstate = this.getBlockState(blockpos1);
++                    this.neighborChanged(blockstate, cursor.immutable(), changedBlock, (Orientation) null, false);
++                } else if (blockstate.isRedstoneConductor(this, cursor)) {
++                    cursor.set(px + (dx << 1), py, pz + (dz << 1));
++                    blockstate = this.getBlockState(cursor);
+                     if (blockstate.is(Blocks.COMPARATOR)) {
+-                        this.neighborChanged(blockstate, blockpos1, changedBlock, (Orientation) null, false);
++                        this.neighborChanged(blockstate, cursor.immutable(), changedBlock, (Orientation) null, false);
+                     }
+                 }
+             }

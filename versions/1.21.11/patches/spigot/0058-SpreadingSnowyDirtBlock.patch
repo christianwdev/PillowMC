@@ -1,0 +1,76 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java b/src/main/java/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java
+index bf9a74a7f..6f382f9f1 100644
+--- a/src/main/java/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/SpreadingSnowyDirtBlock.java
+@@ -17,16 +17,13 @@ public abstract class SpreadingSnowyDirtBlock extends SnowyDirtBlock {
+         super(properties);
+     }
+ 
+-    private static boolean canBeGrass(BlockState state, LevelReader level, BlockPos pos) {
+-        BlockPos blockpos1 = pos.above();
+-        BlockState blockstate1 = level.getBlockState(blockpos1);
+-
+-        if (blockstate1.is(Blocks.SNOW) && (Integer) blockstate1.getValue(SnowLayerBlock.LAYERS) == 1) {
++    private static boolean canBeGrassWithAbove(BlockState state, BlockState aboveState) {
++        if (aboveState.is(Blocks.SNOW) && (Integer) aboveState.getValue(SnowLayerBlock.LAYERS) == 1) {
+             return true;
+-        } else if (blockstate1.getFluidState().getAmount() == 8) {
++        } else if (aboveState.getFluidState().getAmount() == 8) {
+             return false;
+         } else {
+-            int i = LightEngine.getLightBlockInto(state, blockstate1, Direction.UP, blockstate1.getLightBlock());
++            int i = LightEngine.getLightBlockInto(state, aboveState, Direction.UP, aboveState.getLightBlock());
+ 
+             return i < 15;
+         }
+@@ -35,15 +32,12 @@ public abstract class SpreadingSnowyDirtBlock extends SnowyDirtBlock {
+     @Override
+     protected abstract MapCodec<? extends SpreadingSnowyDirtBlock> codec();
+ 
+-    private static boolean canPropagate(BlockState state, LevelReader level, BlockPos pos) {
+-        BlockPos blockpos1 = pos.above();
+-
+-        return canBeGrass(state, level, pos) && !level.getFluidState(blockpos1).is(FluidTags.WATER);
+-    }
+-
+     @Override
+     protected void randomTick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+-        if (!canBeGrass(state, level, pos)) {
++        BlockPos above = pos.above();
++        BlockState aboveState = level.getBlockState(above);
++
++        if (!canBeGrassWithAbove(state, aboveState)) {
+             // CraftBukkit start
+             if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockFadeEvent(level, pos, Blocks.DIRT.defaultBlockState()).isCancelled()) {
+                 return;
+@@ -51,14 +45,26 @@ public abstract class SpreadingSnowyDirtBlock extends SnowyDirtBlock {
+             // CraftBukkit end
+             level.setBlockAndUpdate(pos, Blocks.DIRT.defaultBlockState());
+         } else {
+-            if (level.getMaxLocalRawBrightness(pos.above()) >= 9) {
++            if (level.getMaxLocalRawBrightness(above) >= 9) {
+                 BlockState blockstate1 = this.defaultBlockState();
++                BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++                BlockPos.MutableBlockPos mAbove = new BlockPos.MutableBlockPos();
++                int px = pos.getX();
++                int py = pos.getY();
++                int pz = pos.getZ();
+ 
+                 for (int i = 0; i < 4; ++i) {
+-                    BlockPos blockpos1 = pos.offset(random.nextInt(3) - 1, random.nextInt(5) - 3, random.nextInt(3) - 1);
++                    int tx = px + random.nextInt(3) - 1;
++                    int ty = py + random.nextInt(5) - 3;
++                    int tz = pz + random.nextInt(3) - 1;
++                    mpos.set(tx, ty, tz);
+ 
+-                    if (level.getBlockState(blockpos1).is(Blocks.DIRT) && canPropagate(blockstate1, level, blockpos1)) {
+-                        org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockSpreadEvent(level, pos, blockpos1, (BlockState) blockstate1.setValue(SpreadingSnowyDirtBlock.SNOWY, isSnowySetting(level.getBlockState(blockpos1.above())))); // CraftBukkit
++                    if (level.getBlockState(mpos).is(Blocks.DIRT)) {
++                        mAbove.set(tx, ty + 1, tz);
++                        BlockState targetAbove = level.getBlockState(mAbove);
++                        if (canBeGrassWithAbove(blockstate1, targetAbove) && !targetAbove.getFluidState().is(FluidTags.WATER)) {
++                            org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockSpreadEvent(level, pos, mpos.immutable(), (BlockState) blockstate1.setValue(SpreadingSnowyDirtBlock.SNOWY, isSnowySetting(targetAbove))); // CraftBukkit
++                        }
+                     }
+                 }
+             }

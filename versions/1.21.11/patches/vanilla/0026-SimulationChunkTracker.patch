@@ -1,0 +1,130 @@
+diff --git a/src/main/java/net/minecraft/server/level/SimulationChunkTracker.java b/src/main/java/net/minecraft/server/level/SimulationChunkTracker.java
+index f2d4b2f..fd45f21 100644
+--- a/src/main/java/net/minecraft/server/level/SimulationChunkTracker.java
++++ b/src/main/java/net/minecraft/server/level/SimulationChunkTracker.java
+@@ -10,12 +10,46 @@ public class SimulationChunkTracker extends ChunkTracker {
+     public static final int MAX_LEVEL = 33;
+     protected final Long2ByteMap chunks = new Long2ByteOpenHashMap();
+     private final TicketStorage ticketStorage;
++    // PillowMC: exact-class, owner-thread-confined 1-entry L1 scalar + 4096-slot (64x64) write-through direct-mapped cache
++    private static final int CACHE_BITS = 6;
++    private static final int CACHE_MASK = (1 << CACHE_BITS) - 1;
++    private static final int CACHE_SIZE = 1 << (CACHE_BITS * 2);
++    private final boolean exactClass = this.getClass() == SimulationChunkTracker.class;
++    private final Thread ownerThread = Thread.currentThread();
++    private volatile long lastNode = ChunkPos.INVALID_CHUNK_POS;
++    private byte lastLevel = 33;
++    private final long @org.jspecify.annotations.Nullable [] cacheKeys;
++    private final byte @org.jspecify.annotations.Nullable [] cacheLevels;
++    // PillowMC: monotonic 64-bit modification epoch for LevelChunk & TrackedEntity range caches (0 = disabled)
++    private volatile long modEpoch = 1L;
++    private volatile boolean offThreadMutated;
++
++    private static int cacheSlot(long node) {
++        return ((int) node & CACHE_MASK) | (((int) (node >>> 32) & CACHE_MASK) << CACHE_BITS);
++    }
++
++    public long getModEpoch() {
++        return this.exactClass && !this.offThreadMutated && Thread.currentThread() == this.ownerThread ? this.modEpoch : 0L;
++    }
++
++    private void bumpModEpoch() {
++        long next = this.modEpoch + 1L;
++        this.modEpoch = next == 0L ? 1L : next;
++    }
+ 
+     public SimulationChunkTracker(TicketStorage ticketStorage) {
+         super(34, 16, 256);
+         this.ticketStorage = ticketStorage;
+         ticketStorage.setSimulationChunkUpdatedListener(this::update);
+         this.chunks.defaultReturnValue((byte) 33);
++        if (this.exactClass) {
++            this.cacheKeys = new long[CACHE_SIZE];
++            java.util.Arrays.fill(this.cacheKeys, ChunkPos.INVALID_CHUNK_POS);
++            this.cacheLevels = new byte[CACHE_SIZE];
++        } else {
++            this.cacheKeys = null;
++            this.cacheLevels = null;
++        }
+     }
+ 
+     @Override
+@@ -29,15 +63,76 @@ public class SimulationChunkTracker extends ChunkTracker {
+ 
+     @Override
+     protected int getLevel(long node) {
++        if (this.exactClass && !this.offThreadMutated && Thread.currentThread() == this.ownerThread && node != ChunkPos.INVALID_CHUNK_POS) {
++            if (node == this.lastNode) {
++                return this.lastLevel;
++            }
++            int slot = cacheSlot(node);
++            long[] keys = this.cacheKeys;
++            byte[] levels = this.cacheLevels;
++            if (keys[slot] == node) {
++                byte lvl = levels[slot];
++                this.lastLevel = lvl;
++                this.lastNode = node;
++                return lvl;
++            }
++            byte level = this.chunks.get(node);
++            keys[slot] = node;
++            levels[slot] = level;
++            this.lastLevel = level;
++            this.lastNode = node;
++            return level;
++        }
+         return this.chunks.get(node);
+     }
+ 
+     @Override
+     protected void setLevel(long node, int level) {
+         if (level >= 33) {
+-            this.chunks.remove(node);
++            byte prev = this.chunks.remove(node);
++            if (this.exactClass) {
++                if (Thread.currentThread() == this.ownerThread) {
++                    if (!this.offThreadMutated && node != ChunkPos.INVALID_CHUNK_POS) {
++                        int slot = cacheSlot(node);
++                        this.cacheKeys[slot] = node;
++                        this.cacheLevels[slot] = 33;
++                    }
++                    if (node == this.lastNode) {
++                        this.lastLevel = 33;
++                    }
++                    if (prev != 33) {
++                        this.bumpModEpoch();
++                    }
++                } else {
++                    this.lastNode = ChunkPos.INVALID_CHUNK_POS;
++                    this.offThreadMutated = true;
++                }
++            } else if (prev != 33) {
++                this.bumpModEpoch();
++            }
+         } else {
+-            this.chunks.put(node, (byte) level);
++            byte b = (byte) level;
++            byte prev = this.chunks.put(node, b);
++            if (this.exactClass) {
++                if (Thread.currentThread() == this.ownerThread) {
++                    if (!this.offThreadMutated && node != ChunkPos.INVALID_CHUNK_POS) {
++                        int slot = cacheSlot(node);
++                        this.cacheKeys[slot] = node;
++                        this.cacheLevels[slot] = b;
++                    }
++                    if (node == this.lastNode) {
++                        this.lastLevel = b;
++                    }
++                    if (prev != b) {
++                        this.bumpModEpoch();
++                    }
++                } else {
++                    this.lastNode = ChunkPos.INVALID_CHUNK_POS;
++                    this.offThreadMutated = true;
++                }
++            } else if (prev != b) {
++                this.bumpModEpoch();
++            }
+         }
+ 
+     }

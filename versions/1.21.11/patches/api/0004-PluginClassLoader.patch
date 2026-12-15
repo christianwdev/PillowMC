@@ -1,0 +1,41 @@
+diff --git a/src/main/java/org/bukkit/plugin/java/PluginClassLoader.java b/src/main/java/org/bukkit/plugin/java/PluginClassLoader.java
+index 64a294ae..252e3dde 100644
+--- a/src/main/java/org/bukkit/plugin/java/PluginClassLoader.java
++++ b/src/main/java/org/bukkit/plugin/java/PluginClassLoader.java
+@@ -45,6 +45,36 @@ final class PluginClassLoader extends URLClassLoader {
+     private JavaPlugin pluginInit;
+     private IllegalStateException pluginState;
+     private final Set<String> seenIllegalAccess = Collections.newSetFromMap(new ConcurrentHashMap<>());
++    // PillowMC start - per-PluginClassLoader unnamed-module Lookup anchor for LambdaMetafactory direct EventExecutors
++    private static final String PILLOW_LOOKUP_ANCHOR_NAME = "dev.pillowmc.internal.PillowLookupAnchor";
++    private static final byte[] PILLOW_LOOKUP_ANCHOR_BYTES = java.util.Base64.getDecoder().decode(
++            "yv66vgAAAD0AFAoAAgADBwAEDAAFAAYBABBqYXZhL2xhbmcvT2JqZWN0AQAGPGluaXQ+AQADKClWCgAIAAkHAAoMAAsADAEAHmphdmEvbGFuZy9pbnZva2UvTWV0aG9kSGFuZGxlcwEABmxvb2t1cAEAKSgpTGphdmEvbGFuZy9pbnZva2UvTWV0aG9kSGFuZGxlcyRMb29rdXA7BwAOAQAoZGV2L3BpbGxvd21jL2ludGVybmFsL1BpbGxvd0xvb2t1cEFuY2hvcgEABENvZGUBAAxJbm5lckNsYXNzZXMHABIBACVqYXZhL2xhbmcvaW52b2tlL01ldGhvZEhhbmRsZXMkTG9va3VwAQAGTG9va3VwADEADQACAAAAAAACAAEABQAGAAEADwAAABEAAQABAAAABSq3AAGxAAAAAAAJAAsADAABAA8AAAAQAAEAAAAAAAS4AAewAAAAAAABABAAAAAKAAEAEQAIABMAGQ=="
++    );
++    private volatile java.lang.invoke.MethodHandles.Lookup pillowModuleLookup;
++    private volatile boolean pillowModuleLookupFailed;
++
++    @Nullable
++    java.lang.invoke.MethodHandles.Lookup getPillowModuleLookup() {
++        java.lang.invoke.MethodHandles.Lookup lookup = this.pillowModuleLookup;
++        if (lookup != null || this.pillowModuleLookupFailed) {
++            return lookup;
++        }
++        synchronized (this.getClassLoadingLock(PILLOW_LOOKUP_ANCHOR_NAME)) {
++            lookup = this.pillowModuleLookup;
++            if (lookup == null && !this.pillowModuleLookupFailed) {
++                try {
++                    Class<?> anchor = this.defineClass(PILLOW_LOOKUP_ANCHOR_NAME, PILLOW_LOOKUP_ANCHOR_BYTES, 0, PILLOW_LOOKUP_ANCHOR_BYTES.length);
++                    lookup = (java.lang.invoke.MethodHandles.Lookup) anchor.getMethod("lookup").invoke(null);
++                    this.pillowModuleLookup = lookup;
++                } catch (Throwable ignored) {
++                    this.pillowModuleLookupFailed = true;
++                    return null;
++                }
++            }
++            return lookup;
++        }
++    }
++    // PillowMC end
+ 
+     static {
+         ClassLoader.registerAsParallelCapable();

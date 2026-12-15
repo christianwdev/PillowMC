@@ -1,0 +1,72 @@
+diff --git a/src/main/java/net/minecraft/core/component/DataComponentPatch.java b/src/main/java/net/minecraft/core/component/DataComponentPatch.java
+index 4f4b08830..6f30be11b 100644
+--- a/src/main/java/net/minecraft/core/component/DataComponentPatch.java
++++ b/src/main/java/net/minecraft/core/component/DataComponentPatch.java
+@@ -176,9 +176,11 @@ public final class DataComponentPatch {
+         return (Optional) this.map.get(type);
+     }
+ 
++    // CraftBukkit start
+     public Set<Map.Entry<DataComponentType<?>, Optional<?>>> entrySet() {
+-        return this.map.entrySet();
++        return java.util.Collections.unmodifiableSet(this.map.entrySet());
+     }
++    // CraftBukkit end
+ 
+     public int size() {
+         return this.map.size();
+@@ -316,16 +318,26 @@ public final class DataComponentPatch {
+ 
+     public static class Builder {
+ 
+-        private final Reference2ObjectMap<DataComponentType<?>, Optional<?>> map = new Reference2ObjectArrayMap();
++        private Reference2ObjectMap<DataComponentType<?>, Optional<?>> map = new Reference2ObjectArrayMap();
++        private boolean built;
+ 
+         private Builder() {}
+ 
++        private void ensureMutable() {
++            if (this.built) {
++                this.map = new Reference2ObjectArrayMap<>(this.map);
++                this.built = false;
++            }
++        }
++
+         // CraftBukkit start
+         public void copy(DataComponentPatch orig) {
++            this.ensureMutable();
+             this.map.putAll(orig.map);
+         }
+ 
+         public void clear(DataComponentType<?> type) {
++            this.ensureMutable();
+             this.map.remove(type);
+         }
+ 
+@@ -357,11 +369,13 @@ public final class DataComponentPatch {
+         // CraftBukkit end
+ 
+         public <T> DataComponentPatch.Builder set(DataComponentType<T> type, T value) {
++            this.ensureMutable();
+             this.map.put(type, Optional.of(value));
+             return this;
+         }
+ 
+         public <T> DataComponentPatch.Builder remove(DataComponentType<T> type) {
++            this.ensureMutable();
+             this.map.put(type, Optional.empty());
+             return this;
+         }
+@@ -371,7 +385,11 @@ public final class DataComponentPatch {
+         }
+ 
+         public DataComponentPatch build() {
+-            return this.map.isEmpty() ? DataComponentPatch.EMPTY : new DataComponentPatch(this.map);
++            if (this.map.isEmpty()) {
++                return DataComponentPatch.EMPTY;
++            }
++            this.built = true;
++            return new DataComponentPatch(this.map);
+         }
+     }
+ 

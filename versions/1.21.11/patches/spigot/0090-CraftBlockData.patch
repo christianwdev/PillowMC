@@ -1,0 +1,79 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java b/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
+index 6f04d5d22..86e7c1a83 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/data/CraftBlockData.java
+@@ -551,8 +551,63 @@ public class CraftBlockData implements BlockData {
+         return craft;
+     }
+ 
++    // PillowMC: ClassValue avoids HashMap lookup on every CraftBlockData.fromData() call
++    private static final ClassValue<Function<net.minecraft.world.level.block.state.BlockState, CraftBlockData>> FACTORY_CACHE = new ClassValue<>() {
++        @Override
++        protected Function<net.minecraft.world.level.block.state.BlockState, CraftBlockData> computeValue(Class<?> type) {
++            return MAP.getOrDefault(type, CraftBlockData::new);
++        }
++    };
++
+     public static CraftBlockData fromData(net.minecraft.world.level.block.state.BlockState data) {
+-        return MAP.getOrDefault(data.getBlock().getClass(), CraftBlockData::new).apply(data);
++        Block block = data.getBlock();
++        Function<net.minecraft.world.level.block.state.BlockState, CraftBlockData> factory = block.pillowBlockDataFactory;
++        if (factory == null) {
++            factory = FACTORY_CACHE.get(block.getClass());
++            block.pillowBlockDataFactory = factory;
++        }
++        return factory.apply(data);
++    }
++
++    // PillowMC: immutable cached CraftBlockData for BlockPhysicsEvent (private changed field is only read by getChangedType())
++    private static final class ImmutableReadOnlyBlockData extends CraftBlockData {
++        ImmutableReadOnlyBlockData(net.minecraft.world.level.block.state.BlockState state) {
++            super(state);
++        }
++
++        @Override
++        public void rotate(org.bukkit.block.structure.StructureRotation rotation) {
++            throw new UnsupportedOperationException("Read-only BlockData");
++        }
++
++        @Override
++        public void mirror(org.bukkit.block.structure.Mirror mirror) {
++            throw new UnsupportedOperationException("Read-only BlockData");
++        }
++
++        @Override
++        public void copyTo(BlockData other) {
++            CraftBlockData.fromData(this.getState()).copyTo(other);
++        }
++
++        @Override
++        public BlockData merge(BlockData data) {
++            return CraftBlockData.fromData(this.getState()).merge(data);
++        }
++
++        @Override
++        public BlockData clone() {
++            return CraftBlockData.fromData(this.getState());
++        }
++    }
++
++    public static CraftBlockData sharedReadOnlyData(net.minecraft.world.level.block.state.BlockState data) {
++        CraftBlockData cached = data.pillowSharedReadOnlyBlockData;
++        if (cached == null) {
++            cached = new ImmutableReadOnlyBlockData(data);
++            data.pillowSharedReadOnlyBlockData = cached;
++        }
++        return cached;
+     }
+ 
+     @Override
+@@ -641,6 +696,9 @@ public class CraftBlockData implements BlockData {
+ 
+     @Override
+     public void copyTo(BlockData blockData) {
++        if (blockData instanceof ImmutableReadOnlyBlockData) {
++            throw new UnsupportedOperationException("Cannot copy into read-only BlockData");
++        }
+         CraftBlockData other = (CraftBlockData) blockData;
+         net.minecraft.world.level.block.state.BlockState nms = other.state;
+         for (Property<?> property : state.getBlock().getStateDefinition().getProperties()) {

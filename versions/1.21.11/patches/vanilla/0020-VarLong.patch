@@ -1,0 +1,68 @@
+diff --git a/src/main/java/net/minecraft/network/VarLong.java b/src/main/java/net/minecraft/network/VarLong.java
+index 5f9fc8e..ba0bfb1 100644
+--- a/src/main/java/net/minecraft/network/VarLong.java
++++ b/src/main/java/net/minecraft/network/VarLong.java
+@@ -9,16 +9,20 @@ public class VarLong {
+     private static final int CONTINUATION_BIT_MASK = 128;
+     private static final int DATA_BITS_PER_BYTE = 7;
+ 
+-    public VarLong() {}
++    // PillowMC: branchless LZCNT lookup table for getByteSize(long)
++    private static final int[] VARLONG_BYTE_SIZES = new int[65];
+ 
+-    public static int getByteSize(long value) {
+-        for (int j = 1; j < 10; ++j) {
+-            if ((value & -1L << j * 7) == 0L) {
+-                return j;
+-            }
++    static {
++        for (int lz = 0; lz <= 64; ++lz) {
++            int bits = 64 - lz;
++            VARLONG_BYTE_SIZES[lz] = bits == 0 ? 1 : (bits + 6) / 7;
+         }
++    }
++
++    public VarLong() {}
+ 
+-        return 10;
++    public static int getByteSize(long value) {
++        return VARLONG_BYTE_SIZES[Long.numberOfLeadingZeros(value)];
+     }
+ 
+     public static boolean hasContinuationBit(byte in) {
+@@ -43,12 +47,30 @@ public class VarLong {
+     }
+ 
+     public static ByteBuf write(ByteBuf output, long value) {
+-        while ((value & -128L) != 0L) {
+-            output.writeByte((int) (value & 127L) | 128);
+-            value >>>= 7;
++        // PillowMC: multi-byte big-endian packed writes for common 1-4 byte VarLongs (big-endian ByteBufs only)
++        if ((value & ~0x7FL) == 0L) {
++            output.writeByte((int) value);
++        } else if (output.order() == java.nio.ByteOrder.BIG_ENDIAN) {
++            if ((value & ~0x3FFFL) == 0L && output.maxWritableBytes() >= 2) {
++                output.writeShort((int) (((value & 0x7FL) | 0x80L) << 8 | (value >>> 7)));
++            } else if ((value & ~0x1FFFFFL) == 0L && output.maxWritableBytes() >= 3) {
++                output.writeMedium((int) (((value & 0x7FL) | 0x80L) << 16 | (((value >>> 7) & 0x7FL) | 0x80L) << 8 | (value >>> 14)));
++            } else if ((value & ~0xFFFFFFFL) == 0L && output.maxWritableBytes() >= 4) {
++                output.writeInt((int) (((value & 0x7FL) | 0x80L) << 24 | (((value >>> 7) & 0x7FL) | 0x80L) << 16 | (((value >>> 14) & 0x7FL) | 0x80L) << 8 | (value >>> 21)));
++            } else {
++                while ((value & -128L) != 0L) {
++                    output.writeByte((int) (value & 127L) | 128);
++                    value >>>= 7;
++                }
++                output.writeByte((int) value);
++            }
++        } else {
++            while ((value & -128L) != 0L) {
++                output.writeByte((int) (value & 127L) | 128);
++                value >>>= 7;
++            }
++            output.writeByte((int) value);
+         }
+-
+-        output.writeByte((int) value);
+         return output;
+     }
+ }

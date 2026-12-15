@@ -1,0 +1,130 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+index b6abb64..cc78722 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/synth/PerlinNoise.java
+@@ -28,6 +28,11 @@ public class PerlinNoise {
+     private final double lowestFreqValueFactor;
+     private final double lowestFreqInputFactor;
+     private final double maxValue;
++    // PillowMC: precomputed compact arrays of non-null octaves eliminate null checks, DoubleList virtual calls, and per-octave factor updates in getValue()
++    private final ImprovedNoise[] activeLevels;
++    private final double[] activeAmplitudes;
++    private final double[] activeInputFactors;
++    private final double[] activeValueFactors;
+ 
+     /** @deprecated */
+     @Deprecated
+@@ -140,6 +145,31 @@ public class PerlinNoise {
+ 
+         this.lowestFreqInputFactor = Math.pow(2.0D, (double) (-j));
+         this.lowestFreqValueFactor = Math.pow(2.0D, (double) (i - 1)) / (Math.pow(2.0D, (double) i) - 1.0D);
++        int activeCount = 0;
++        for (int idx = 0; idx < i; ++idx) {
++            if (this.noiseLevels[idx] != null) {
++                ++activeCount;
++            }
++        }
++        this.activeLevels = new ImprovedNoise[activeCount];
++        this.activeAmplitudes = new double[activeCount];
++        this.activeInputFactors = new double[activeCount];
++        this.activeValueFactors = new double[activeCount];
++        double curInputFactor = this.lowestFreqInputFactor;
++        double curValueFactor = this.lowestFreqValueFactor;
++        int out = 0;
++        for (int idx = 0; idx < i; ++idx) {
++            ImprovedNoise lvl = this.noiseLevels[idx];
++            if (lvl != null) {
++                this.activeLevels[out] = lvl;
++                this.activeAmplitudes[out] = this.amplitudes.getDouble(idx);
++                this.activeInputFactors[out] = curInputFactor;
++                this.activeValueFactors[out] = curValueFactor;
++                ++out;
++            }
++            curInputFactor *= 2.0D;
++            curValueFactor /= 2.0D;
++        }
+         this.maxValue = this.edgeValue(2.0D);
+     }
+ 
+@@ -152,27 +182,37 @@ public class PerlinNoise {
+     }
+ 
+     public double getValue(double x, double y, double z) {
+-        return this.getValue(x, y, z, 0.0D, 0.0D, false);
++        double d5 = 0.0D;
++        ImprovedNoise[] levels = this.activeLevels;
++        double[] amps = this.activeAmplitudes;
++        double[] inputFactors = this.activeInputFactors;
++        double[] valueFactors = this.activeValueFactors;
++
++        for (int i = 0; i < levels.length; ++i) {
++            double d6 = inputFactors[i];
++            double d8 = levels[i].noise(wrap(x * d6), wrap(y * d6), wrap(z * d6));
++
++            d5 += amps[i] * d8 * valueFactors[i];
++        }
++
++        return d5;
+     }
+ 
+     /** @deprecated */
+     @Deprecated
+     public double getValue(double x, double y, double z, double yScale, double yFudge, boolean yFlatHack) {
+         double d5 = 0.0D;
+-        double d6 = this.lowestFreqInputFactor;
+-        double d7 = this.lowestFreqValueFactor;
++        ImprovedNoise[] levels = this.activeLevels;
++        double[] amps = this.activeAmplitudes;
++        double[] inputFactors = this.activeInputFactors;
++        double[] valueFactors = this.activeValueFactors;
+ 
+-        for (int i = 0; i < this.noiseLevels.length; ++i) {
+-            ImprovedNoise improvednoise = this.noiseLevels[i];
+-
+-            if (improvednoise != null) {
+-                double d8 = improvednoise.noise(wrap(x * d6), yFlatHack ? -improvednoise.yo : wrap(y * d6), wrap(z * d6), yScale * d6, yFudge * d6);
++        for (int i = 0; i < levels.length; ++i) {
++            ImprovedNoise improvednoise = levels[i];
++            double d6 = inputFactors[i];
++            double d8 = improvednoise.noise(wrap(x * d6), yFlatHack ? -improvednoise.yo : wrap(y * d6), wrap(z * d6), yScale * d6, yFudge * d6);
+ 
+-                d5 += this.amplitudes.getDouble(i) * d8 * d7;
+-            }
+-
+-            d6 *= 2.0D;
+-            d7 /= 2.0D;
++            d5 += amps[i] * d8 * valueFactors[i];
+         }
+ 
+         return d5;
+@@ -184,16 +224,11 @@ public class PerlinNoise {
+ 
+     private double edgeValue(double noiseValue) {
+         double d1 = 0.0D;
+-        double d2 = this.lowestFreqValueFactor;
+-
+-        for (int i = 0; i < this.noiseLevels.length; ++i) {
+-            ImprovedNoise improvednoise = this.noiseLevels[i];
++        double[] amps = this.activeAmplitudes;
++        double[] valueFactors = this.activeValueFactors;
+ 
+-            if (improvednoise != null) {
+-                d1 += this.amplitudes.getDouble(i) * noiseValue * d2;
+-            }
+-
+-            d2 /= 2.0D;
++        for (int i = 0; i < amps.length; ++i) {
++            d1 += amps[i] * noiseValue * valueFactors[i];
+         }
+ 
+         return d1;
+@@ -204,6 +239,9 @@ public class PerlinNoise {
+     }
+ 
+     public static double wrap(double x) {
++        if (x >= -16777216.0D && x <= 16777215.0D) {
++            return x;
++        }
+         return x - (double) Mth.lfloor(x / 3.3554432E7D + 0.5D) * 3.3554432E7D;
+     }
+ 

@@ -1,0 +1,595 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 5d4a0dfb1..a5ffb7202 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -47,12 +47,14 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+     public static final int MOVE_ITEM_SPEED = 8;
+     public static final int HOPPER_CONTAINER_SIZE = 5;
+-    private static final int[][] CACHED_SLOTS = new int[54][];
++    // PillowMC: size 65 fixes Mojang off-by-one so 54-slot double chests hit the cached slot table
++    private static final int[][] CACHED_SLOTS = new int[65][];
+     private static final int NO_COOLDOWN_TIME = -1;
+     private static final Component DEFAULT_NAME = Component.translatable("container.hopper");
+     private NonNullList<ItemStack> items;
+-    private int cooldownTime;
+-    private long tickedGameTime;
++    int cooldownTime;
++    long tickedGameTime;
++    @Nullable HopperBatch batch;
+     private Direction facing;
+ 
+     // CraftBukkit start - add fields and methods
+@@ -87,17 +89,19 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+     public HopperBlockEntity(BlockPos worldPosition, BlockState blockState) {
+         super(BlockEntityType.HOPPER, worldPosition, blockState);
+-        this.items = NonNullList.<ItemStack>withSize(5, ItemStack.EMPTY);
++        this.items = new HopperBatch.Slots(5);
+         this.cooldownTime = -1;
+         this.facing = (Direction) blockState.getValue(HopperBlock.FACING);
+     }
+ 
+     @Override
+     protected void loadAdditional(ValueInput input) {
++        this.releaseBatch();
+         super.loadAdditional(input);
+-        this.items = NonNullList.<ItemStack>withSize(this.getContainerSize(), ItemStack.EMPTY);
++        this.items = new HopperBatch.Slots(this.getContainerSize());
+         if (!this.tryLoadLootTable(input)) {
+             ContainerHelper.loadAllItems(input, this.items);
++            ((HopperBatch.Slots) this.items).loaded(input);
+         }
+ 
+         this.cooldownTime = input.getIntOr("TransferCooldown", -1);
+@@ -107,10 +111,10 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     protected void saveAdditional(ValueOutput output) {
+         super.saveAdditional(output);
+         if (!this.trySaveLootTable(output)) {
+-            ContainerHelper.saveAllItems(output, this.items);
++            ContainerHelper.saveAllItems(output, HopperBatch.Slots.forSave(this.items));
+         }
+ 
+-        output.putInt("TransferCooldown", this.cooldownTime);
++        output.putInt("TransferCooldown", this.currentCooldown());
+     }
+ 
+     @Override
+@@ -133,6 +137,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+     @Override
+     public void setBlockState(BlockState blockState) {
++        this.releaseBatch();
+         super.setBlockState(blockState);
+         this.facing = (Direction) blockState.getValue(HopperBlock.FACING);
+     }
+@@ -143,6 +148,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public static void pushItemsTick(Level level, BlockPos pos, BlockState state, HopperBlockEntity entity) {
++        entity.releaseBatch();
+         --entity.cooldownTime;
+         entity.tickedGameTime = level.getGameTime();
+         if (!entity.isOnCooldown()) {
+@@ -210,44 +216,55 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                     ItemStack itemstack = self.getItem(i);
+ 
+                     if (!itemstack.isEmpty()) {
+-                        int j = itemstack.getCount();
+-                        // CraftBukkit start - Call event when pushing items into other inventories
+-                        ItemStack original = itemstack.copy();
+-                        CraftItemStack oitemstack = CraftItemStack.asCraftMirror(self.removeItem(i, level.spigotConfig.hopperAmount)); // Spigot
+-
+-                        org.bukkit.inventory.Inventory destinationInventory;
+-                        // Have to special case large chests as they work oddly
+-                        if (container instanceof CompoundContainer) {
+-                            destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest((CompoundContainer) container);
+-                        } else if (container.getOwner() != null) {
+-                            destinationInventory = container.getOwner().getInventory();
+-                        } else {
+-                            destinationInventory = new CraftInventory(container);
++                        int preCount = itemstack.getCount();
++                        boolean noListeners = level.getCraftServer().isPrimaryThread()
++                                && InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0;
++                        if (noListeners && self.getClass() == HopperBlockEntity.class
++                                && preCount <= self.getMaxStackSize(itemstack)
++                                && !canInsertAny(container, itemstack, direction)) {
++                            continue;
+                         }
+-
+-                        InventoryMoveItemEvent event = new InventoryMoveItemEvent(self.getOwner().getInventory(), oitemstack, destinationInventory, true);
+-                        level.getCraftServer().getPluginManager().callEvent(event);
+-                        if (event.isCancelled()) {
+-                            self.setItem(i, original);
+-                            self.setCooldown(level.spigotConfig.hopperTransfer); // Delay hopper checks // Spigot
+-                            return false;
++                        // Capture pre-extraction reference and snapshot before removeItem() runs so comparator or event
++                        // callbacks replacing/mutating the source slot cannot be overwritten or duplicated.
++                        ItemStack preExtractStack = itemstack;
++                        ItemStack preExtractCopy = itemstack.copy();
++                        ItemStack extracted = self.removeItem(i, level.spigotConfig.hopperAmount); // Spigot
++                        int extractedCount = extracted.getCount();
++                        int expectedRemainingCount = preCount - extractedCount;
++                        int origCount;
++                        ItemStack itemstack1;
++                        if (noListeners && InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                            origCount = extractedCount;
++                            itemstack1 = addItem(self, container, extracted, direction);
++                        } else {
++                            // CraftBukkit start - Call event when pushing items into other inventories
++                            CraftItemStack oitemstack = CraftItemStack.asCraftMirror(extracted);
++
++                            // PillowMC: avoid constructing ephemeral CraftBlockEntityState snapshots just to obtain CraftInventory
++                            org.bukkit.inventory.Inventory destinationInventory = getFastBukkitInventory(level, container, true);
++                            org.bukkit.inventory.Inventory sourceInventory = getFastBukkitInventory(level, self, false);
++
++                            InventoryMoveItemEvent event = new InventoryMoveItemEvent(sourceInventory, oitemstack, destinationInventory, true);
++                            level.getCraftServer().getPluginManager().callEvent(event);
++                            if (event.isCancelled()) {
++                                restoreUnmovedItems(self, i, preExtractStack, preExtractCopy, expectedRemainingCount, extractedCount);
++                                self.setCooldown(level.spigotConfig.hopperTransfer); // Delay hopper checks // Spigot
++                                return false;
++                            }
++                            ItemStack eventItem = CraftItemStack.asNMSCopy(event.getItem());
++                            origCount = eventItem.getCount(); // Spigot
++                            itemstack1 = addItem(self, container, eventItem, direction);
++                            // CraftBukkit end
+                         }
+-                        int origCount = event.getItem().getAmount(); // Spigot
+-                        ItemStack itemstack1 = addItem(self, container, CraftItemStack.asNMSCopy(event.getItem()), direction);
+-                        // CraftBukkit end
+ 
+                         if (itemstack1.isEmpty()) {
+                             container.setChanged();
+                             return true;
+                         }
+ 
+-                        itemstack.setCount(j);
+-                        // Spigot start
+-                        itemstack.shrink(origCount - itemstack1.getCount());
+-                        if (j <= level.spigotConfig.hopperAmount) {
+-                            // Spigot end
+-                            self.setItem(i, itemstack);
+-                        }
++                        // Spigot / PillowMC: restore unmoved items without overwriting or duplicating callback-replaced source slots
++                        int debit = Math.min(extractedCount, Math.max(0, origCount - itemstack1.getCount()));
++                        restoreUnmovedItems(self, i, preExtractStack, preExtractCopy, expectedRemainingCount, extractedCount - debit);
+                     }
+                 }
+ 
+@@ -304,7 +321,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public static boolean suckInItems(Level level, Hopper hopper) {
+-        BlockPos blockpos = BlockPos.containing(hopper.getLevelX(), hopper.getLevelY() + 1.0D, hopper.getLevelZ());
++        BlockPos blockpos = (hopper.getClass() == HopperBlockEntity.class)
++                ? ((HopperBlockEntity) hopper).worldPosition.above()
++                : BlockPos.containing(hopper.getLevelX(), hopper.getLevelY() + 1.0D, hopper.getLevelZ());
++        if (!level.spigotConfig.hopperCanLoadChunks && !level.hasChunkAt(blockpos)) {
++            return false;
++        }
+         BlockState blockstate = level.getBlockState(blockpos);
+         Container container = getSourceContainer(level, hopper, blockpos, blockstate);
+ 
+@@ -337,49 +359,61 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         ItemStack itemstack = container.getItem(slot);
+ 
+         if (!itemstack.isEmpty() && canTakeItemFromContainer(hopper, container, itemstack, slot, direction)) {
+-            int j = itemstack.getCount();
+-            // CraftBukkit start - Call event on collection of items from inventories into the hopper
+-            ItemStack original = itemstack.copy();
+-            CraftItemStack oitemstack = CraftItemStack.asCraftMirror(container.removeItem(slot, level.spigotConfig.hopperAmount)); // Spigot
+-
+-            org.bukkit.inventory.Inventory sourceInventory;
+-            // Have to special case large chests as they work oddly
+-            if (container instanceof CompoundContainer) {
+-                sourceInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest((CompoundContainer) container);
+-            } else if (container.getOwner() != null) {
+-                sourceInventory = container.getOwner().getInventory();
+-            } else {
+-                sourceInventory = new CraftInventory(container);
++            int preCount = itemstack.getCount();
++            boolean noListeners = InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0 && Bukkit.isPrimaryThread();
++            // Only preflight-skip when source is a HopperBlockEntity (its removeItem/setItem do not fire setChanged/comparator updates)
++            if (noListeners && container.getClass() == HopperBlockEntity.class
++                    && preCount <= container.getMaxStackSize(itemstack)
++                    && !canInsertAny(hopper, itemstack, null)) {
++                return false;
+             }
++            // Capture pre-extraction reference and snapshot before removeItem() runs so comparator or event
++            // callbacks replacing/mutating the source slot cannot be overwritten or duplicated.
++            ItemStack preExtractStack = itemstack;
++            ItemStack preExtractCopy = itemstack.copy();
++            ItemStack extracted = container.removeItem(slot, level.spigotConfig.hopperAmount); // Spigot
++            int extractedCount = extracted.getCount();
++            int expectedRemainingCount = preCount - extractedCount;
++            int origCount;
++            ItemStack itemstack1;
++            // Always recheck listeners after removeItem(): BaseContainerBlockEntity.setChanged() can fire comparator BlockPhysicsEvent
++            if (noListeners && InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                origCount = extractedCount;
++                itemstack1 = addItem(container, hopper, extracted, null);
++            } else {
++                // CraftBukkit start - Call event on collection of items from inventories into the hopper
++                CraftItemStack oitemstack = CraftItemStack.asCraftMirror(extracted);
+ 
+-            InventoryMoveItemEvent event = new InventoryMoveItemEvent(sourceInventory, oitemstack, hopper.getOwner().getInventory(), false);
++                // PillowMC: avoid constructing ephemeral CraftBlockEntityState snapshots just to obtain CraftInventory
++                org.bukkit.inventory.Inventory sourceInventory = getFastBukkitInventory(level, container, true);
++                org.bukkit.inventory.Inventory destinationInventory = getFastBukkitInventory(level, hopper, false);
+ 
+-            Bukkit.getServer().getPluginManager().callEvent(event);
+-            if (event.isCancelled()) {
+-                container.setItem(slot, original);
++                InventoryMoveItemEvent event = new InventoryMoveItemEvent(sourceInventory, oitemstack, destinationInventory, false);
+ 
+-                if (hopper instanceof HopperBlockEntity) {
+-                    ((HopperBlockEntity) hopper).setCooldown(level.spigotConfig.hopperTransfer); // Spigot
+-                }
++                Bukkit.getServer().getPluginManager().callEvent(event);
++                if (event.isCancelled()) {
++                    restoreUnmovedItems(container, slot, preExtractStack, preExtractCopy, expectedRemainingCount, extractedCount);
+ 
+-                return false;
++                    if (hopper instanceof HopperBlockEntity) {
++                        ((HopperBlockEntity) hopper).setCooldown(level.spigotConfig.hopperTransfer); // Spigot
++                    }
++
++                    return false;
++                }
++                ItemStack eventItem = CraftItemStack.asNMSCopy(event.getItem());
++                origCount = eventItem.getCount(); // Spigot
++                itemstack1 = addItem(container, hopper, eventItem, null);
++                // CraftBukkit end
+             }
+-            int origCount = event.getItem().getAmount(); // Spigot
+-            ItemStack itemstack1 = addItem(container, hopper, CraftItemStack.asNMSCopy(event.getItem()), null);
+-            // CraftBukkit end
+ 
+             if (itemstack1.isEmpty()) {
+                 container.setChanged();
+                 return true;
+             }
+ 
+-            itemstack.setCount(j);
+-            // Spigot start
+-            itemstack.shrink(origCount - itemstack1.getCount());
+-            if (j <= level.spigotConfig.hopperAmount) {
+-                // Spigot end
+-                container.setItem(slot, itemstack);
+-            }
++            // Spigot / PillowMC: restore unmoved items without overwriting or duplicating callback-replaced source slots
++            int debit = Math.min(extractedCount, Math.max(0, origCount - itemstack1.getCount()));
++            restoreUnmovedItems(container, slot, preExtractStack, preExtractCopy, expectedRemainingCount, extractedCount - debit);
+         }
+ 
+         return false;
+@@ -388,10 +422,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     public static boolean addItem(Container container, ItemEntity entity) {
+         boolean flag = false;
+         // CraftBukkit start
+-        InventoryPickupItemEvent event = new InventoryPickupItemEvent(container.getOwner().getInventory(), (org.bukkit.entity.Item) entity.getBukkitEntity());
+-        entity.level().getCraftServer().getPluginManager().callEvent(event);
+-        if (event.isCancelled()) {
+-            return false;
++        if (InventoryPickupItemEvent.getHandlerList().getRegisteredListeners().length != 0 || !Bukkit.isPrimaryThread()) {
++            InventoryPickupItemEvent event = new InventoryPickupItemEvent(getFastBukkitInventory(entity.level(), container, false), (org.bukkit.entity.Item) entity.getBukkitEntity());
++            entity.level().getCraftServer().getPluginManager().callEvent(event);
++            if (event.isCancelled()) {
++                return false;
++            }
+         }
+         // CraftBukkit end
+         ItemStack itemstack = entity.getItem().copy();
+@@ -475,24 +511,30 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+         if (canPlaceItemInContainer(container, itemStack, slot, direction)) {
+             boolean flag = false;
+-            boolean flag1 = container.isEmpty();
++            // Only a receiving hopper uses the empty-to-nonempty transition.
++            boolean flag1 = container instanceof HopperBlockEntity && container.isEmpty();
+ 
+             if (itemstack1.isEmpty()) {
+-                // Spigot start - SPIGOT-6693, InventorySubcontainer#setItem
+-                if (!itemStack.isEmpty() && itemStack.getCount() > container.getMaxStackSize()) {
+-                    itemStack = itemStack.split(container.getMaxStackSize());
++                // Spigot / PillowMC: respect container stack limit and return unaccepted remainder instead of discarding it
++                int maxStack = container.getMaxStackSize(itemStack);
++                if (maxStack <= 0) {
++                    return itemStack;
++                }
++                if (itemStack.getCount() > maxStack) {
++                    container.setItem(slot, itemStack.split(maxStack));
++                } else {
++                    container.setItem(slot, itemStack);
++                    itemStack = ItemStack.EMPTY;
+                 }
+-                // Spigot end
+-                container.setItem(slot, itemStack);
+-                itemStack = ItemStack.EMPTY;
+                 flag = true;
+             } else if (canMergeItems(itemstack1, itemStack)) {
+-                int j = itemStack.getMaxStackSize() - itemstack1.getCount();
++                int j = container.getMaxStackSize(itemStack) - itemstack1.getCount();
+                 int k = Math.min(itemStack.getCount(), j);
+-
+-                itemStack.shrink(k);
+-                itemstack1.grow(k);
+-                flag = k > 0;
++                if (k > 0) {
++                    itemStack.shrink(k);
++                    itemstack1.grow(k);
++                    flag = true;
++                }
+             }
+ 
+             if (flag) {
+@@ -505,7 +547,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                         if (from instanceof HopperBlockEntity) {
+                             HopperBlockEntity hopperblockentity1 = (HopperBlockEntity) from;
+ 
+-                            if (hopperblockentity.tickedGameTime >= hopperblockentity1.tickedGameTime) {
++                            if (hopperblockentity.lastTickTime() >= hopperblockentity1.lastTickTime()) {
+                                 l = 1;
+                             }
+                         }
+@@ -535,6 +577,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         BlockPos searchPosition = blockPos.relative(self.facing);
+         Container inventory = getContainerAt(level, searchPosition);
+ 
++        if (level.getCraftServer().isPrimaryThread() && HopperInventorySearchEvent.getHandlerList().getRegisteredListeners().length == 0) {
++            return inventory;
++        }
+         CraftBlock hopper = CraftBlock.at(level, blockPos);
+         CraftBlock searchBlock = CraftBlock.at(level, searchPosition);
+         return runHopperInventorySearchEvent(inventory, hopper, searchBlock, HopperInventorySearchEvent.ContainerType.DESTINATION);
+@@ -545,6 +590,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         // CraftBukkit start
+         Container inventory = getContainerAt(level, pos, state, hopper.getLevelX(), hopper.getLevelY() + 1.0D, hopper.getLevelZ());
+ 
++        if (level.getCraftServer().isPrimaryThread() && HopperInventorySearchEvent.getHandlerList().getRegisteredListeners().length == 0) {
++            return inventory;
++        }
+         BlockPos blockPosition = BlockPos.containing(hopper.getLevelX(), hopper.getLevelY(), hopper.getLevelZ());
+         CraftBlock hopperBlock = CraftBlock.at(level, blockPosition);
+         CraftBlock container = CraftBlock.at(level, blockPosition.above());
+@@ -559,6 +607,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public static @Nullable Container getContainerAt(Level level, BlockPos pos) {
++        if (!level.spigotConfig.hopperCanLoadChunks && !level.hasChunkAt(pos)) return null; // Spigot / PillowMC: avoid force-loading chunk via getBlockState
+         return getContainerAt(level, pos, level.getBlockState(pos), (double) pos.getX() + 0.5D, (double) pos.getY() + 0.5D, (double) pos.getZ() + 0.5D);
+     }
+ 
+@@ -586,7 +635,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                     Container container = (Container) blockentity;
+ 
+                     if (container instanceof ChestBlockEntity && block instanceof ChestBlock) {
+-                        container = ChestBlock.getContainer((ChestBlock) block, state, level, pos, true);
++                        ChestBlock chestblock = (ChestBlock) block;
++
++                        container = ChestBlock.getContainer(chestblock, state, level, pos, true, level.spigotConfig.hopperCanLoadChunks);
+                     }
+ 
+                     return container;
+@@ -597,12 +648,174 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         }
+     }
+ 
++    // PillowMC: construct the exact Bukkit Inventory for standard placed containers without creating ephemeral BlockState snapshots
++    private static org.bukkit.inventory.Inventory getFastBukkitInventory(Level level, Container container, boolean allowNullOwnerFallback) {
++        if (container instanceof CompoundContainer compound) {
++            return new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compound);
++        }
++        if (container instanceof BlockEntity be && be.getLevel() == level && !be.isRemoved()
++                && !level.captureBlockStates && !level.captureTreeGeneration && level.isInValidBounds(be.getBlockPos())) {
++            Class<?> cls = be.getClass();
++            int kind;
++            if (cls == HopperBlockEntity.class || cls == BarrelBlockEntity.class
++                    || cls == DispenserBlockEntity.class || cls == DropperBlockEntity.class
++                    || cls == ShulkerBoxBlockEntity.class) {
++                kind = 1;
++            } else if (cls == ChestBlockEntity.class || cls == TrappedChestBlockEntity.class) {
++                kind = 2;
++            } else if (cls == FurnaceBlockEntity.class || cls == BlastFurnaceBlockEntity.class || cls == SmokerBlockEntity.class) {
++                kind = 3;
++            } else if (cls == BrewingStandBlockEntity.class) {
++                kind = 4;
++            } else {
++                kind = 0;
++            }
++            if (kind != 0) {
++                BlockPos pos = be.getBlockPos();
++                net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
++                if (chunk != null && chunk.getBlockEntity(pos, net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.CHECK) == be) {
++                    BlockState current = chunk.getBlockState(pos);
++                    if (be.isValidBlockState(current)) {
++                        if (kind == 1) {
++                            return new CraftInventory(container);
++                        } else if (kind == 2) {
++                            if (current.hasProperty(ChestBlock.TYPE) && current.getValue(ChestBlock.TYPE) == net.minecraft.world.level.block.state.properties.ChestType.SINGLE) {
++                                return new CraftInventory(container);
++                            }
++                        } else if (kind == 3) {
++                            return new org.bukkit.craftbukkit.inventory.CraftInventoryFurnace((AbstractFurnaceBlockEntity) be);
++                        } else {
++                            return new org.bukkit.craftbukkit.inventory.CraftInventoryBrewer((BrewingStandBlockEntity) be);
++                        }
++                    }
++                }
++            }
++        }
++        if (allowNullOwnerFallback) {
++            org.bukkit.inventory.InventoryHolder owner = container.getOwner();
++            return owner != null ? owner.getInventory() : new CraftInventory(container);
++        }
++        return container.getOwner().getInventory();
++    }
++
++    private static final class ContainerEntityCollector implements java.util.function.Consumer<Entity> {
++        boolean inUse;
++        Entity first;
++        java.util.ArrayList<Entity> extra;
++        int count;
++
++        @Override
++        public void accept(Entity entity) {
++            if (EntitySelector.CONTAINER_ENTITY_SELECTOR.test(entity)) {
++                if (this.count == 0) {
++                    this.first = entity;
++                } else {
++                    if (this.extra == null) {
++                        this.extra = new java.util.ArrayList<>(4);
++                    }
++                    if (this.count == 1) {
++                        this.extra.add(this.first);
++                    }
++                    this.extra.add(entity);
++                }
++                ++this.count;
++            }
++        }
++    }
++
++    private static final ContainerEntityCollector SHARED_CONTAINER_COLLECTOR = new ContainerEntityCollector();
++
+     private static @Nullable Container getEntityContainer(Level level, double x, double y, double z) {
++        if (level.getClass() == net.minecraft.server.level.ServerLevel.class) {
++            net.minecraft.util.profiling.Profiler.get().incrementCounter("getEntities");
++            net.minecraft.world.level.entity.LevelEntityGetter<Entity> entityGetter = level.getEntities();
++            if (!entityGetter.hasAnyContainerEntity()) {
++                return null;
++            }
++            ContainerEntityCollector collector = (Thread.currentThread() == level.thread && !SHARED_CONTAINER_COLLECTOR.inUse)
++                    ? SHARED_CONTAINER_COLLECTOR
++                    : new ContainerEntityCollector();
++            collector.inUse = true;
++            collector.first = null;
++            collector.count = 0;
++            if (collector.extra != null) {
++                collector.extra.clear();
++            }
++            try {
++                entityGetter.getContainerEntities(x - 0.5D, y - 0.5D, z - 0.5D, x + 0.5D, y + 0.5D, z + 0.5D, collector);
++                if (collector.count == 0) {
++                    return null;
++                }
++                int idx = level.getRandom().nextInt(collector.count);
++                return (Container) (collector.count == 1 ? collector.first : collector.extra.get(idx));
++            } finally {
++                collector.first = null;
++                if (collector.extra != null) {
++                    collector.extra.clear();
++                }
++                collector.inUse = false;
++            }
++        }
+         List<Entity> list = level.getEntities((Entity) null, new AABB(x - 0.5D, y - 0.5D, z - 0.5D, x + 0.5D, y + 0.5D, z + 0.5D), EntitySelector.CONTAINER_ENTITY_SELECTOR);
+ 
+         return !list.isEmpty() ? (Container) list.get(level.random.nextInt(list.size())) : null;
+     }
+ 
++    private static void restoreUnmovedItems(
++            Container source, int slot, ItemStack preExtractStack, ItemStack preExtractCopy, int expectedRemainingCount, int returnCount) {
++        if (returnCount <= 0 || expectedRemainingCount < 0) {
++            return;
++        }
++        ItemStack current = source.getItem(slot);
++        if (expectedRemainingCount == 0) {
++            if (current.isEmpty()) {
++                source.setItem(slot, preExtractCopy.copyWithCount(returnCount));
++            }
++        } else if (current == preExtractStack
++                && !current.isEmpty()
++                && ItemStack.isSameItemSameComponents(current, preExtractCopy)
++                && current.getCount() == expectedRemainingCount) {
++            current.grow(returnCount);
++            source.setChanged();
++        }
++    }
++
++    private static boolean canInsertAny(Container destination, ItemStack stack, @Nullable Direction side) {
++        int maxStack = destination.getMaxStackSize(stack);
++        if (maxStack <= 0) {
++            return false;
++        }
++        if (destination instanceof WorldlyContainer worldly && side != null) {
++            int[] slots = worldly.getSlotsForFace(side);
++            for (int idx = 0, len = slots.length; idx < len; ++idx) {
++                int s = slots[idx];
++                if (canPlaceItemInContainer(destination, stack, s, side)) {
++                    ItemStack cur = destination.getItem(s);
++                    if (cur.isEmpty()) {
++                        return true;
++                    }
++                    if (cur.getCount() < maxStack && canMergeItems(cur, stack)) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        }
++        int size = destination.getContainerSize();
++        for (int s = 0; s < size; ++s) {
++            if (canPlaceItemInContainer(destination, stack, s, side)) {
++                ItemStack cur = destination.getItem(s);
++                if (cur.isEmpty()) {
++                    return true;
++                }
++                if (cur.getCount() < maxStack && canMergeItems(cur, stack)) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
+     private static boolean canMergeItems(ItemStack a, ItemStack b) {
+         return a.getCount() <= a.getMaxStackSize() && ItemStack.isSameItemSameComponents(a, b);
+     }
+@@ -627,16 +840,35 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         return true;
+     }
+ 
++    public void releaseBatch() {
++        if (this.batch != null) this.batch.release();
++    }
++
++    @Override
++    public void setRemoved() {
++        this.releaseBatch();
++        super.setRemoved();
++    }
++
++    private long lastTickTime() {
++        return this.batch == null ? this.tickedGameTime : this.batch.lastTick;
++    }
++
++    int currentCooldown() {
++        return this.batch == null ? this.cooldownTime : this.batch.cooldown;
++    }
++
+     private void setCooldown(int time) {
++        this.releaseBatch();
+         this.cooldownTime = time;
+     }
+ 
+     private boolean isOnCooldown() {
+-        return this.cooldownTime > 0;
++        return this.currentCooldown() > 0;
+     }
+ 
+     private boolean isOnCustomCooldown() {
+-        return this.cooldownTime > 8;
++        return this.currentCooldown() > 8;
+     }
+ 
+     @Override
+@@ -646,6 +878,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+     @Override
+     protected void setItems(NonNullList<ItemStack> items) {
++        HopperBatch.Slots.detach(this.items);
+         this.items = items;
+     }
+ 

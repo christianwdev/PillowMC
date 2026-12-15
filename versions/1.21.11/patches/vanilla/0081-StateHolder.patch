@@ -1,0 +1,199 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/state/StateHolder.java b/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
+index 079f432..8f56d54 100644
+--- a/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
++++ b/src/main/java/net/minecraft/world/level/block/state/StateHolder.java
+@@ -20,6 +20,8 @@ public abstract class StateHolder<O, S> {
+ 
+     public static final String NAME_TAG = "Name";
+     public static final String PROPERTIES_TAG = "Properties";
++    private static final Property<?>[] EMPTY_KEYS = new Property[0];
++    private static final Comparable<?>[] EMPTY_VALUES = new Comparable[0];
+     public static final Function<Map.Entry<Property<?>, Comparable<?>>, String> PROPERTY_ENTRY_TO_STRING_FUNCTION = new Function<Map.Entry<Property<?>, Comparable<?>>, String>() {
+         public String apply(Map.@Nullable Entry<Property<?>, Comparable<?>> entry) {
+             if (entry == null) {
+@@ -32,14 +34,25 @@ public abstract class StateHolder<O, S> {
+             }
+         }
+ 
++        @SuppressWarnings("unchecked")
+         private <T extends Comparable<T>> String getName(Property<T> property, Comparable<?> value) {
+-            return property.getName(value);
++            return property.getName((T) value);
+         }
+     };
+     protected final O owner;
+     private final Reference2ObjectArrayMap<Property<?>, Comparable<?>> values;
+     private Map<Property<?>, S[]> neighbours;
+     protected final MapCodec<S> propertiesCodec;
++    private Property<?> @Nullable [] propertyKeys;
++    private Comparable<?> @Nullable [] propertyValues;
++    private @Nullable Transitions<S> transitions;
++    private int stateIndex;
++    // PillowMC: precomputed property internal indices eliminate polymorphic getInternalIndex(current) on every setValue
++    private int @Nullable [] valueIndices;
++
++    // One table for the whole definition. The last property changes fastest in
++    // Lists.cartesianProduct, so replacing one digit is a single stride step.
++    static record Transitions<S>(S[] states, int[] strides, int[] counts) {}
+ 
+     protected StateHolder(O owner, Reference2ObjectArrayMap<Property<?>, Comparable<?>> values, MapCodec<S> propertiesCodec) {
+         this.owner = owner;
+@@ -48,7 +61,7 @@ public abstract class StateHolder<O, S> {
+     }
+ 
+     public <T extends Comparable<T>> S cycle(Property<T> property) {
+-        return (S) this.setValue(property, (Comparable) findNextInCollection(property.getPossibleValues(), this.getValue(property)));
++        return this.setValue(property, findNextInCollection(property.getPossibleValues(), this.getValue(property)));
+     }
+ 
+     protected static <T> T findNextInCollection(List<T> values, T current) {
+@@ -82,19 +95,32 @@ public abstract class StateHolder<O, S> {
+         return Collections.unmodifiableCollection(this.values.keySet());
+     }
+ 
++    private int valueIndex(Property<?> property) {
++        Property<?>[] keys = this.propertyKeys;
++        for (int i = 0, n = keys.length; i < n; ++i) {
++            if (keys[i] == property) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
+     public boolean hasProperty(Property<?> property) {
++        if (this.propertyKeys != null) {
++            return this.valueIndex(property) != -1;
++        }
+         return this.values.containsKey(property);
+     }
+ 
+     public <T extends Comparable<T>> T getValue(Property<T> property) {
+-        Comparable<?> comparable = (Comparable) this.values.get(property);
++        T value = this.getNullableValue(property);
+ 
+-        if (comparable == null) {
++        if (value == null) {
+             String s = String.valueOf(property);
+ 
+             throw new IllegalArgumentException("Cannot get property " + s + " as it does not exist in " + String.valueOf(this.owner));
+         } else {
+-            return (T) (property.getValueClass().cast(comparable));
++            return value;
+         }
+     }
+ 
+@@ -106,13 +132,28 @@ public abstract class StateHolder<O, S> {
+         return (T) (Objects.requireNonNullElse(this.getNullableValue(property), defaultValue));
+     }
+ 
++    @SuppressWarnings("unchecked")
+     private <T extends Comparable<T>> @Nullable T getNullableValue(Property<T> property) {
++        if (this.propertyKeys != null) {
++            int i = this.valueIndex(property);
++            // PillowMC: propertyValues[i] is guaranteed drawn from propertyKeys[i].getPossibleValues(), avoiding reflective Class.cast()
++            return i == -1 ? null : (T) this.propertyValues[i];
++        }
+         Comparable<?> comparable = (Comparable) this.values.get(property);
+ 
+         return (T) (comparable == null ? null : (Comparable) property.getValueClass().cast(comparable));
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public <T extends Comparable<T>, V extends T> S setValue(Property<T> property, V value) {
++        if (this.propertyKeys != null) {
++            int propertyIndex = this.valueIndex(property);
++            if (propertyIndex == -1) {
++                String s = String.valueOf(property);
++                throw new IllegalArgumentException("Cannot set property " + s + " as it does not exist in " + String.valueOf(this.owner));
++            }
++            return this.setValueByIndex(property, propertyIndex, value);
++        }
+         Comparable<?> comparable = (Comparable) this.values.get(property);
+ 
+         if (comparable == null) {
+@@ -124,12 +165,54 @@ public abstract class StateHolder<O, S> {
+         }
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public <T extends Comparable<T>, V extends T> S trySetValue(Property<T> property, V value) {
++        if (this.propertyKeys != null) {
++            int propertyIndex = this.valueIndex(property);
++            return propertyIndex == -1 ? (S) this : this.setValueByIndex(property, propertyIndex, value);
++        }
+         Comparable<?> comparable = (Comparable) this.values.get(property);
+ 
+         return (S) (comparable == null ? this : this.setValueInternal(property, value, comparable));
+     }
+ 
++    @SuppressWarnings("unchecked")
++    private <T extends Comparable<T>, V extends T> S setValueByIndex(Property<T> property, int propertyIndex, V value) {
++        int j = property.getInternalIndex(value);
++        if (j < 0) {
++            String s = String.valueOf(property);
++            throw new IllegalArgumentException("Cannot set property " + s + " to " + String.valueOf(value) + " on " + String.valueOf(this.owner) + ", it is not an allowed value");
++        } else {
++            // IntegerProperty subtracts its minimum. A malformed value can wrap
++            // to a positive index, then wrap again when scaled by the stride.
++            Transitions<S> trans = this.transitions;
++            int count = trans.counts[propertyIndex];
++            if (j >= count) {
++                throw new ArrayIndexOutOfBoundsException("Index " + j + " out of bounds for length " + count);
++            }
++            int currentIdx = this.valueIndices[propertyIndex];
++            int delta = j - currentIdx;
++            if (delta == 0) {
++                return (S) this;
++            }
++            return trans.states[this.stateIndex + delta * trans.strides[propertyIndex]];
++        }
++    }
++
++    void initializeSingleton() {
++        this.propertyKeys = EMPTY_KEYS;
++        this.propertyValues = EMPTY_VALUES;
++    }
++
++    void initializeTransitions(Transitions<S> table, int index, Property<?>[] keys, Comparable<?>[] values, int[] valueIndices) {
++        if (this.transitions != null) throw new IllegalStateException();
++        this.transitions = table;
++        this.stateIndex = index;
++        this.propertyKeys = keys;
++        this.propertyValues = values;
++        this.valueIndices = valueIndices;
++    }
++
+     private <T extends Comparable<T>, V extends T> S setValueInternal(Property<T> property, V value, Comparable<?> oldValue) {
+         if (oldValue.equals(value)) {
+             return (S) this;
+@@ -157,7 +240,7 @@ public abstract class StateHolder<O, S> {
+                 Map.Entry<Property<?>, Comparable<?>> map_entry = (Entry) objectiterator.next();
+                 Property<?> property = (Property) map_entry.getKey();
+ 
+-                map1.put(property, property.getPossibleValues().stream().map((comparable) -> {
++                map1.put(property, (S[]) property.getPossibleValues().stream().map((comparable) -> {
+                     return statesByValues.get(this.makeNeighbourValues(property, comparable));
+                 }).toArray());
+             }
+@@ -177,14 +260,18 @@ public abstract class StateHolder<O, S> {
+         return this.values;
+     }
+ 
++    public boolean isSingletonState() {
++        return this.values.isEmpty();
++    }
++
+     protected static <O, S extends StateHolder<O, S>> Codec<S> codec(Codec<O> ownerCodec, Function<O, S> defaultState) {
+         return ownerCodec.dispatch("Name", (stateholder) -> {
+             return stateholder.owner;
+         }, (object) -> {
+-            S s0 = (StateHolder) defaultState.apply(object);
++            S s0 = defaultState.apply(object);
+ 
+             return s0.getValues().isEmpty() ? MapCodec.unit(s0) : s0.propertiesCodec.codec().lenientOptionalFieldOf("Properties").xmap((optional) -> {
+-                return (StateHolder) optional.orElse(s0);
++                return optional.orElse(s0);
+             }, Optional::of);
+         });
+     }

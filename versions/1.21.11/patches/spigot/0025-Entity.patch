@@ -1,0 +1,1298 @@
+diff --git a/src/main/java/net/minecraft/world/entity/Entity.java b/src/main/java/net/minecraft/world/entity/Entity.java
+index 1320a8b0a..4073d34a8 100644
+--- a/src/main/java/net/minecraft/world/entity/Entity.java
++++ b/src/main/java/net/minecraft/world/entity/Entity.java
+@@ -206,9 +206,16 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+     private CraftEntity bukkitEntity;
+ 
++    public final org.bukkit.craftbukkit.entity.@Nullable CraftEntity pillowRawBukkitEntity() {
++        return this.bukkitEntity;
++    }
++
+     public CraftEntity getBukkitEntity() {
+         if (bukkitEntity == null) {
+             bukkitEntity = CraftEntity.getEntity(level.getCraftServer(), this);
++            if (this instanceof ServerPlayer sp && bukkitEntity.getClass() == org.bukkit.craftbukkit.entity.CraftPlayer.class) {
++                sp.pillowBukkitHealth = ((org.bukkit.craftbukkit.entity.CraftPlayer) bukkitEntity).pillowRawHealth();
++            }
+         }
+         return bukkitEntity;
+     }
+@@ -270,6 +277,7 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     private Vec3 position;
+     private BlockPos blockPosition;
+     private ChunkPos chunkPosition;
++    public long pillowChunkPosPacked; // PillowMC: mirrors chunkPosition.pack() for zero-deref ChunkMap tracking
+     private Vec3 deltaMovement;
+     private float yRot;
+     private float xRot;
+@@ -346,6 +354,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     public static final int MAX_MOVEMENTS_HANDELED_PER_TICK = 100;
+     private final ArrayDeque<Entity.Movement> movementThisTick;
+     private final List<Entity.Movement> finalMovementsThisTick;
++    private Entity.@Nullable Movement cachedStationaryMovement;
++    // PillowMC: dual reusable movement slots to eliminate per-tick Movement + Optional<Vec3> allocations
++    private Entity.@Nullable Movement movementSlotA;
++    private Entity.@Nullable Movement movementSlotB;
+     private final LongSet visitedBlocks;
+     private final InsideBlockEffectApplier.StepBasedCollector insideEffectCollector;
+     private CustomData customData;
+@@ -386,6 +398,7 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         this.passengers = ImmutableList.of();
+         this.deltaMovement = Vec3.ZERO;
+         this.bb = Entity.INITIAL_AABB;
++        this.pillowBbRef = Entity.INITIAL_AABB;
+         this.stuckSpeedMultiplier = Vec3.ZERO;
+         this.nextStep = 1.0F;
+         this.random = RandomSource.create();
+@@ -402,15 +415,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         this.onGroundNoBlocks = false;
+         this.lastKnownSpeed = Vec3.ZERO;
+         this.inBlockState = null;
+-        this.movementThisTick = new ArrayDeque(100);
+-        this.finalMovementsThisTick = new ObjectArrayList();
+-        this.visitedBlocks = new LongOpenHashSet();
++        this.movementThisTick = new ArrayDeque(4);
++        this.finalMovementsThisTick = new ObjectArrayList(2);
++        // PillowMC: most entities touch only a few non-air blocks. Grow on demand.
++        this.visitedBlocks = new LongOpenHashSet(2);
+         this.insideEffectCollector = new InsideBlockEffectApplier.StepBasedCollector();
+         this.customData = CustomData.EMPTY;
+         this.type = type;
+         this.level = level;
+         this.dimensions = type.getDimensions();
+         this.position = Vec3.ZERO;
++        this.pillowPosRef = Vec3.ZERO;
+         this.blockPosition = BlockPos.ZERO;
+         this.chunkPosition = ChunkPos.ZERO;
+         // Spigot start
+@@ -743,12 +758,21 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     protected void computeSpeed() {
++        Vec3 pos = this.position();
+         if (this.lastKnownPosition == null) {
+-            this.lastKnownPosition = this.position();
++            this.lastKnownPosition = pos;
++            this.lastKnownSpeed = Vec3.ZERO;
++            return;
++        }
++
++        if (pos == this.lastKnownPosition || (pos.x == this.lastKnownPosition.x && pos.y == this.lastKnownPosition.y && pos.z == this.lastKnownPosition.z)) {
++            this.lastKnownSpeed = Vec3.ZERO;
++            this.lastKnownPosition = pos;
++            return;
+         }
+ 
+-        this.lastKnownSpeed = this.position().subtract(this.lastKnownPosition);
+-        this.lastKnownPosition = this.position();
++        this.lastKnownSpeed = pos.subtract(this.lastKnownPosition);
++        this.lastKnownPosition = pos;
+     }
+ 
+     public void setSharedFlagOnFire(boolean value) {
+@@ -899,14 +923,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     protected void checkSupportingBlock(boolean onGround, @Nullable Vec3 movement) {
+         if (onGround) {
+             AABB aabb = this.getBoundingBox();
+-            AABB aabb1 = new AABB(aabb.minX, aabb.minY - 1.0E-6D, aabb.minZ, aabb.maxX, aabb.minY, aabb.maxZ);
+-            Optional<BlockPos> optional = this.level.findSupportingBlock(this, aabb1);
++            double bMinY = aabb.minY - 1.0E-6D;
++            Optional<BlockPos> optional = net.minecraft.world.level.BlockCollisions.findSupportingBlock(
++                    this.level, this, aabb.minX, bMinY, aabb.minZ, aabb.maxX, aabb.minY, aabb.maxZ, this.mainSupportingBlockPos);
+ 
+             if (!optional.isPresent() && !this.onGroundNoBlocks) {
+                 if (movement != null) {
+-                    AABB aabb2 = aabb1.move(-movement.x, 0.0D, -movement.z);
+-
+-                    optional = this.level.findSupportingBlock(this, aabb2);
++                    optional = net.minecraft.world.level.BlockCollisions.findSupportingBlock(
++                            this.level, this,
++                            aabb.minX - movement.x, bMinY, aabb.minZ - movement.z,
++                            aabb.maxX - movement.x, aabb.minY, aabb.maxZ - movement.z,
++                            this.mainSupportingBlockPos);
+                     this.mainSupportingBlockPos = optional;
+                 }
+             } else {
+@@ -973,7 +1000,7 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+                 Vec3 vec33 = this.position();
+                 Vec3 vec34 = vec33.add(vec31);
+ 
+-                this.addMovementThisTick(new Entity.Movement(vec33, vec34, delta));
++                this.addMovementThisTick(this.acquireMovement(vec33, vec34, delta));
+                 this.setPos(vec34);
+             }
+ 
+@@ -1051,7 +1078,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+                 float f = this.getBlockSpeedFactor();
+ 
+-                this.setDeltaMovement(this.getDeltaMovement().multiply((double) f, 1.0D, (double) f));
++                if (f != 1.0F) {
++                    this.setDeltaMovement(this.getDeltaMovement().multiply((double) f, 1.0D, (double) f));
++                }
+                 profilerfiller.pop();
+             }
+         }
+@@ -1099,14 +1128,69 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         this.finalMovementsThisTick.addAll(this.movementThisTick);
+         this.movementThisTick.clear();
+         if (this.finalMovementsThisTick.isEmpty()) {
+-            this.finalMovementsThisTick.add(new Entity.Movement(this.oldPosition(), this.position()));
++            if (this.xOld == this.position.x && this.yOld == this.position.y && this.zOld == this.position.z) {
++                Entity.Movement m = this.cachedStationaryMovement;
++                if (m == null || m.from != this.position) {
++                    m = new Entity.Movement(this.position, this.position);
++                    this.cachedStationaryMovement = m;
++                }
++                this.finalMovementsThisTick.add(m);
++            } else {
++                this.finalMovementsThisTick.add(this.acquireMovement(this.oldPosition(), this.position(), null));
++            }
+         } else if (((Entity.Movement) this.finalMovementsThisTick.getLast()).to.distanceToSqr(this.position()) > (double) 9.9999994E-11F) {
+-            this.finalMovementsThisTick.add(new Entity.Movement(((Entity.Movement) this.finalMovementsThisTick.getLast()).to, this.position()));
++            this.finalMovementsThisTick.add(this.acquireMovement(((Entity.Movement) this.finalMovementsThisTick.getLast()).to, this.position(), null));
+         }
+ 
+         this.applyEffectsFromBlocks(this.finalMovementsThisTick);
+     }
+ 
++    private Entity.Movement acquireMovement(Vec3 from, Vec3 to, @Nullable Vec3 axisDependentOriginalMovement) {
++        Entity.Movement slotA = this.movementSlotA;
++        if (slotA == null) {
++            slotA = new Entity.Movement(from, to, axisDependentOriginalMovement);
++            this.movementSlotA = slotA;
++            return slotA;
++        }
++        if (!this.isMovementSlotInUse(slotA)) {
++            slotA.set(from, to, axisDependentOriginalMovement);
++            return slotA;
++        }
++        Entity.Movement slotB = this.movementSlotB;
++        if (slotB == null) {
++            slotB = new Entity.Movement(from, to, axisDependentOriginalMovement);
++            this.movementSlotB = slotB;
++            return slotB;
++        }
++        if (!this.isMovementSlotInUse(slotB)) {
++            slotB.set(from, to, axisDependentOriginalMovement);
++            return slotB;
++        }
++        return new Entity.Movement(from, to, axisDependentOriginalMovement);
++    }
++
++    private boolean isMovementSlotInUse(Entity.Movement slot) {
++        if (this.cachedStationaryMovement == slot) {
++            return true;
++        }
++        for (int i = 0, n = this.finalMovementsThisTick.size(); i < n; ++i) {
++            if (this.finalMovementsThisTick.get(i) == slot) {
++                return true;
++            }
++        }
++        if (!this.movementThisTick.isEmpty()) {
++            for (Entity.Movement m : this.movementThisTick) {
++                if (m == slot) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    protected void applyEffectsFromBlocksForLastMovements() {
++        this.applyEffectsFromBlocks(this.finalMovementsThisTick);
++    }
+     private void addMovementThisTick(Entity.Movement movement) {
+         if (this.movementThisTick.size() >= 100) {
+             Entity.Movement entity_movement1 = (Entity.Movement) this.movementThisTick.removeFirst();
+@@ -1143,8 +1227,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             if (this.onGround()) {
+                 BlockPos blockpos = this.getOnPosLegacy();
+                 BlockState blockstate = this.level().getBlockState(blockpos);
+-
+-                blockstate.getBlock().stepOn(this.level(), blockpos, blockstate, this);
++                if (blockstate.pillowHasStepOn()) {
++                    blockstate.getBlock().stepOn(this.level(), blockpos, blockstate, this);
++                }
+             }
+ 
+             boolean flag = this.isOnFire();
+@@ -1250,9 +1335,16 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             if (offset <= 1.0E-5F) {
+                 return blockpos;
+             } else {
++                int targetY = Mth.floor(this.position.y - (double) offset);
++                if (targetY == blockpos.getY()) {
++                    return blockpos;
++                }
+                 BlockState blockstate = this.level().getBlockState(blockpos);
+ 
+-                return ((double) offset > 0.5D || !blockstate.is(BlockTags.FENCES)) && !blockstate.is(BlockTags.WALLS) && !(blockstate.getBlock() instanceof FenceGateBlock) ? blockpos.atY(Mth.floor(this.position.y - (double) offset)) : blockpos;
++                if (((double) offset > 0.5D || !blockstate.is(BlockTags.FENCES)) && !blockstate.is(BlockTags.WALLS) && !(blockstate.getBlock() instanceof FenceGateBlock)) {
++                    return blockpos.atY(targetY);
++                }
++                return blockpos;
+             }
+         } else {
+             int i = Mth.floor(this.position.x);
+@@ -1264,17 +1356,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     protected float getBlockJumpFactor() {
+-        float f = this.level().getBlockState(this.blockPosition()).getBlock().getJumpFactor();
+-        float f1 = this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getJumpFactor();
+-
+-        return (double) f == 1.0D ? f1 : f;
++        BlockPos blockPos = this.blockPosition();
++        float f = this.level().getBlockState(blockPos).getBlock().getJumpFactor();
++        if ((double) f != 1.0D) {
++            return f;
++        }
++        BlockPos belowPos = this.getBlockPosBelowThatAffectsMyMovement();
++        return belowPos.equals(blockPos) ? f : this.level().getBlockState(belowPos).getBlock().getJumpFactor();
+     }
+ 
+     protected float getBlockSpeedFactor() {
+-        BlockState blockstate = this.level().getBlockState(this.blockPosition());
++        BlockPos blockPos = this.blockPosition();
++        BlockState blockstate = this.level().getBlockState(blockPos);
+         float f = blockstate.getBlock().getSpeedFactor();
+ 
+-        return !blockstate.is(Blocks.WATER) && !blockstate.is(Blocks.BUBBLE_COLUMN) ? ((double) f == 1.0D ? this.level().getBlockState(this.getBlockPosBelowThatAffectsMyMovement()).getBlock().getSpeedFactor() : f) : f;
++        if (!blockstate.is(Blocks.WATER) && !blockstate.is(Blocks.BUBBLE_COLUMN) && (double) f == 1.0D) {
++            BlockPos belowPos = this.getBlockPosBelowThatAffectsMyMovement();
++            return belowPos.equals(blockPos) ? f : this.level().getBlockState(belowPos).getBlock().getSpeedFactor();
++        }
++        return f;
+     }
+ 
+     protected Vec3 maybeBackOffFromEdge(Vec3 delta, MoverType moverType) {
+@@ -1328,9 +1428,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     private Vec3 collide(Vec3 movement) {
++        if (movement.lengthSqr() == 0.0D) {
++            return movement;
++        }
+         AABB aabb = this.getBoundingBox();
+-        List<VoxelShape> list = this.level().getEntityCollisions(this, aabb.expandTowards(movement));
+-        Vec3 vec31 = movement.lengthSqr() == 0.0D ? movement : collideBoundingBox(this, movement, aabb, this.level(), list);
++        List<VoxelShape> list = this.level().getEntityCollisions(this, aabb, movement);
++        Vec3 vec31 = collideBoundingBox(this, movement, aabb, this.level(), list);
+         boolean flag = movement.x != vec31.x;
+         boolean flag1 = movement.y != vec31.y;
+         boolean flag2 = movement.z != vec31.z;
+@@ -1344,18 +1447,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+                 aabb2 = aabb2.expandTowards(0.0D, (double) -1.0E-5F, 0.0D);
+             }
+ 
+-            List<VoxelShape> list1 = collectColliders(this, this.level, list, aabb2);
+-            float f = (float) vec31.y;
+-            float[] afloat = collectCandidateStepUpHeights(aabb1, list1, this.maxUpStep(), f);
+-
+-            for (float f1 : afloat) {
+-                Vec3 vec32 = collideWithShapes(new Vec3(movement.x, (double) f1, movement.z), aabb1, list1);
+-
+-                if (vec32.horizontalDistanceSqr() > vec31.horizontalDistanceSqr()) {
+-                    double d0 = aabb.minY - aabb1.minY;
+-
+-                    return vec32.subtract(0.0D, d0, 0.0D);
+-                }
++            List<VoxelShape> stepEntityColliders = this.level().getEntityCollisions(this, aabb2);
++            Vec3 stepped = net.minecraft.world.level.BlockCollisions.collideStepUp(this.level, this, movement, vec31, aabb, aabb1, aabb2, stepEntityColliders, this.maxUpStep());
++            if (stepped != null) {
++                return stepped;
+             }
+         }
+ 
+@@ -1367,10 +1462,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+         for (VoxelShape voxelshape : colliders) {
+             DoubleList doublelist = voxelshape.getCoords(Direction.Axis.Y);
+-            DoubleListIterator doublelistiterator = doublelist.iterator();
+ 
+-            while (doublelistiterator.hasNext()) {
+-                double d0 = (Double) doublelistiterator.next();
++            for (int ci = 0, cn = doublelist.size(); ci < cn; ++ci) {
++                double d0 = doublelist.getDouble(ci);
+                 float f2 = (float) (d0 - boundingBox.minY);
+ 
+                 if (f2 >= 0.0F && f2 != stepHeightToSkip) {
+@@ -1390,9 +1484,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     public static Vec3 collideBoundingBox(@Nullable Entity source, Vec3 movement, AABB boundingBox, Level level, List<VoxelShape> entityColliders) {
+-        List<VoxelShape> list1 = collectColliders(source, level, entityColliders, boundingBox.expandTowards(movement));
+-
+-        return collideWithShapes(movement, boundingBox, list1);
++        return net.minecraft.world.level.BlockCollisions.collideBoundingBox(
++                level, source, null,
++                movement, boundingBox, entityColliders, true);
+     }
+ 
+     public static List<VoxelShape> collectAllColliders(@Nullable Entity source, Level level, AABB boundingBox) {
+@@ -1423,21 +1517,25 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         if (shapes.isEmpty()) {
+             return movement;
+         } else {
+-            Vec3 vec31 = Vec3.ZERO;
+-            UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder(movement).iterator();
+-
+-            while (unmodifiableiterator.hasNext()) {
+-                Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
++            // Apply each axis to the original box plus the previously resolved components.
++            double x = 0.0D, y = 0.0D, z = 0.0D;
++            List<Direction.Axis> axes = Direction.axisStepOrder(movement);
++            for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
++                Direction.Axis direction_axis = axes.get(axisIndex);
+                 double d0 = movement.get(direction_axis);
+ 
+                 if (d0 != 0.0D) {
+-                    double d1 = Shapes.collide(direction_axis, boundingBox.move(vec31), shapes, d0);
+-
+-                    vec31 = vec31.with(direction_axis, d1);
++                    AABB box = x == 0.0D && y == 0.0D && z == 0.0D ? boundingBox : boundingBox.move(x, y, z);
++                    double resolved = Shapes.collide(direction_axis, box, shapes, d0);
++                    switch (direction_axis) {
++                        case X -> x = resolved;
++                        case Y -> y = resolved;
++                        case Z -> z = resolved;
++                    }
+                 }
+             }
+ 
+-            return vec31;
++            return new Vec3(x, y, z);
+         }
+     }
+ 
+@@ -1471,122 +1569,508 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+     // CraftBukkit end
+ 
+-    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
+-        if (this.isAffectedByBlocks()) {
+-            LongSet longset = this.visitedBlocks;
+-
+-            for (Entity.Movement entity_movement : movements) {
+-                Vec3 vec3 = entity_movement.from;
+-                Vec3 vec31 = entity_movement.to().subtract(entity_movement.from());
+-                int i = 16;
++    // PillowMC: idle-swept re-entrant visitor for zero-allocation Entity.checkInsideBlocks()
++    private static final net.minecraft.util.IdleScratch<InsideBlockWalk> INSIDE_BLOCK_WALK = new net.minecraft.util.IdleScratch<>(InsideBlockWalk::new);
++    private static final String METHOD_MAKE_BOUNDING_BOX = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref2<Entity, Vec3, AABB>) Entity::makeBoundingBox,
++            Vec3.class);
++    private static final String METHOD_ON_INSIDE_BLOCK = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.VRef2<Entity, BlockState>) Entity::onInsideBlock,
++            BlockState.class);
++    private static final String METHOD_CAN_BE_COLLIDED_WITH = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref2<Entity, Entity, Boolean>) Entity::canBeCollidedWith,
++            Entity.class);
++    private static final String METHOD_CAN_COLLIDE_WITH = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref2<Entity, Entity, Boolean>) Entity::canCollideWith,
++            Entity.class);
++    private static final String METHOD_IS_SPECTATOR = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Boolean>) Entity::isSpectator);
++    private static final String METHOD_BROADCAST_TO_PLAYER = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref2<Entity, ServerPlayer, Boolean>) Entity::broadcastToPlayer,
++            ServerPlayer.class);
++    private static final String METHOD_POSITION = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Vec3>) Entity::position);
++    private static final String METHOD_GET_X = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Double>) Entity::getX);
++    private static final String METHOD_GET_Z = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Double>) Entity::getZ);
++    private static final String METHOD_CHUNK_POSITION = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, ChunkPos>) Entity::chunkPosition);
++    private static final String METHOD_GET_INDIRECT_PASSENGERS = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Iterable<Entity>>) Entity::getIndirectPassengers);
++    private static final String METHOD_GET_SELF_AND_PASSENGERS = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Stream<Entity>>) Entity::getSelfAndPassengers);
++    private static final String METHOD_IS_PUSHABLE = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Boolean>) Entity::isPushable);
++    private static final String METHOD_CAN_COLLIDE_WITH_BUKKIT = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref2<Entity, Entity, Boolean>) Entity::canCollideWithBukkit,
++            Entity.class);
++    private static final String METHOD_BLOCK_POSITION = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, BlockPos>) Entity::blockPosition);
++    private static final String METHOD_LIVING_IS_ALIVE = net.minecraft.util.MethodNameResolver.resolve(
++            LivingEntity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<LivingEntity, Boolean>) LivingEntity::isAlive);
++    private static final String METHOD_LIVING_GET_HEALTH = net.minecraft.util.MethodNameResolver.resolve(
++            LivingEntity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<LivingEntity, Float>) LivingEntity::getHealth);
++    private static final String METHOD_IS_REMOVED = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, Boolean>) Entity::isRemoved);
++    private static final String METHOD_LIVING_ON_CLIMBABLE = net.minecraft.util.MethodNameResolver.resolve(
++            LivingEntity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<LivingEntity, Boolean>) LivingEntity::onClimbable);
++    private static final String METHOD_GET_IN_BLOCK_STATE = net.minecraft.util.MethodNameResolver.resolve(
++            Entity.class,
++            (net.minecraft.util.MethodNameResolver.Ref1<Entity, BlockState>) Entity::getInBlockState);
++
++    private static final ClassValue<Boolean> USES_DEFAULT_MAKE_BBOX = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod(METHOD_MAKE_BOUNDING_BOX, Vec3.class);
++                    return Boolean.FALSE;
++                } catch (NoSuchMethodException ignored) {
++                }
++            }
++            return Boolean.TRUE;
++        }
++    };
+ 
+-                if (entity_movement.axisDependentOriginalMovement().isPresent() && vec31.lengthSqr() > 0.0D) {
+-                    UnmodifiableIterator unmodifiableiterator = Direction.axisStepOrder((Vec3) entity_movement.axisDependentOriginalMovement().get()).iterator();
++    private static final ClassValue<Boolean> OVERRIDES_ON_INSIDE_BLOCK = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod(METHOD_ON_INSIDE_BLOCK, BlockState.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
+ 
+-                    while (unmodifiableiterator.hasNext()) {
+-                        Direction.Axis direction_axis = (Direction.Axis) unmodifiableiterator.next();
+-                        double d0 = vec31.get(direction_axis);
++    private static final ClassValue<Boolean> OVERRIDES_CAN_BE_COLLIDED_WITH = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod(METHOD_CAN_BE_COLLIDED_WITH, Entity.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
+ 
+-                        if (d0 != 0.0D) {
+-                            Vec3 vec32 = vec3.relative(direction_axis.getPositive(), d0);
++    private static final ClassValue<Boolean> OVERRIDES_CAN_COLLIDE_WITH = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod(METHOD_CAN_COLLIDE_WITH, Entity.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
+ 
+-                            i -= this.checkInsideBlocks(vec3, vec32, effectCollector, longset, i);
+-                            vec3 = vec32;
++    public static final byte PILLOW_MAY_BE_PUSHABLE = 1;
++    public static final byte PILLOW_STANDARD_LIVING_PUSHABLE = 2;
++    public static final byte PILLOW_NEVER_SPECTATOR = 4;
++    public static final byte PILLOW_ALWAYS_BROADCAST = 8;
++    public static final byte PILLOW_STANDARD_POSITION = 16;
++    public static final byte PILLOW_STANDARD_PASSENGERS = 32;
++    private static final ClassValue<Byte> PILLOW_PUSHABLE_FLAGS = new ClassValue<>() {
++        @Override
++        protected Byte computeValue(Class<?> type) {
++            byte baseFlags = 0;
++            try {
++                if (type.getMethod(METHOD_IS_SPECTATOR).getDeclaringClass() == Entity.class) {
++                    baseFlags |= PILLOW_NEVER_SPECTATOR;
++                }
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++            }
++            try {
++                if (type.getMethod(METHOD_BROADCAST_TO_PLAYER, ServerPlayer.class).getDeclaringClass() == Entity.class) {
++                    baseFlags |= PILLOW_ALWAYS_BROADCAST;
++                }
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++            }
++            try {
++                if (type.getMethod(METHOD_POSITION).getDeclaringClass() == Entity.class
++                        && type.getMethod(METHOD_GET_X).getDeclaringClass() == Entity.class
++                        && type.getMethod(METHOD_GET_Z).getDeclaringClass() == Entity.class
++                        && type.getMethod(METHOD_CHUNK_POSITION).getDeclaringClass() == Entity.class) {
++                    baseFlags |= PILLOW_STANDARD_POSITION;
++                }
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++            }
++            try {
++                if (type.getMethod(METHOD_GET_INDIRECT_PASSENGERS).getDeclaringClass() == Entity.class
++                        && type.getMethod(METHOD_GET_SELF_AND_PASSENGERS).getDeclaringClass() == Entity.class) {
++                    baseFlags |= PILLOW_STANDARD_PASSENGERS;
++                }
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++            }
++            boolean mayBePushable = false;
++            try {
++                boolean sawArmorStand = false;
++                for (Class<?> c = type; c != null && c != Entity.class; c = c.getSuperclass()) {
++                    if (c == net.minecraft.world.entity.decoration.ArmorStand.class) {
++                        sawArmorStand = true;
++                        break;
++                    }
++                    try {
++                        c.getDeclaredMethod(METHOD_IS_PUSHABLE);
++                        mayBePushable = true;
++                        break;
++                    } catch (NoSuchMethodException ignored) {
++                    }
++                    try {
++                        c.getDeclaredMethod(METHOD_CAN_COLLIDE_WITH_BUKKIT, Entity.class);
++                        mayBePushable = true;
++                        break;
++                    } catch (NoSuchMethodException ignored) {
++                    }
++                }
++                if (sawArmorStand || !mayBePushable) {
++                    return baseFlags;
++                }
++                byte flags = (byte) (baseFlags | PILLOW_MAY_BE_PUSHABLE);
++                if (LivingEntity.class.isAssignableFrom(type)
++                        && !net.minecraft.server.level.ServerPlayer.class.isAssignableFrom(type)
++                        && (baseFlags & PILLOW_NEVER_SPECTATOR) != 0
++                        && !LivingEntity.pillowOverridesCanCollideWithBukkit(type)
++                        && LivingEntity.pillowHasStandardIsPushable(type)) {
++                    try {
++                        if (type.getMethod(METHOD_CHUNK_POSITION).getDeclaringClass() == Entity.class
++                                && type.getMethod(METHOD_BLOCK_POSITION).getDeclaringClass() == Entity.class
++                                && type.getMethod(METHOD_LIVING_IS_ALIVE).getDeclaringClass() == LivingEntity.class
++                                && type.getMethod(METHOD_LIVING_GET_HEALTH).getDeclaringClass() == LivingEntity.class
++                                && type.getMethod(METHOD_IS_REMOVED).getDeclaringClass() == Entity.class
++                                && type.getMethod(METHOD_LIVING_ON_CLIMBABLE).getDeclaringClass() == LivingEntity.class
++                                && type.getMethod(METHOD_GET_IN_BLOCK_STATE).getDeclaringClass() == Entity.class) {
++                            flags |= PILLOW_STANDARD_LIVING_PUSHABLE;
+                         }
++                    } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
+                     }
+-                } else {
+-                    i -= this.checkInsideBlocks(entity_movement.from(), entity_movement.to(), effectCollector, longset, 16);
+                 }
++                return flags;
++            } catch (LinkageError | SecurityException ignored) {
++                return (byte) (baseFlags | PILLOW_MAY_BE_PUSHABLE);
++            }
++        }
++    };
++    public final byte pillowPushableFlags = PILLOW_PUSHABLE_FLAGS.get(this.getClass());
++    // PillowMC: inline AABB bounds co-located with pillowPushableFlags for single-cache-line EntitySection intersection checks;
++    // guarded by identity check (pillowBbRef == this.bb) so direct reflective writes to Entity.bb stay 100% safe.
++    public AABB pillowBbRef;
++    public double pillowBbMinX;
++    public double pillowBbMinY;
++    public double pillowBbMinZ;
++    public double pillowBbMaxX;
++    public double pillowBbMaxY;
++    public double pillowBbMaxZ;
++    // PillowMC: inline X/Z position co-located with pillowPushableFlags for zero-Vec3-dereference ChunkMap tracking checks;
++    // guarded by identity check (pillowPosRef == this.position) so direct reflective writes to Entity.position stay 100% safe.
++    public Vec3 pillowPosRef;
++    public double pillowPosX;
++    public double pillowPosZ;
++
++    public static boolean overridesCanBeCollidedWith(Entity entity) {
++        return OVERRIDES_CAN_BE_COLLIDED_WITH.get(entity.getClass());
++    }
++
++    public static boolean overridesCanCollideWith(Entity entity) {
++        return OVERRIDES_CAN_COLLIDE_WITH.get(entity.getClass());
++    }
++
++    private static final class InsideBlockWalk implements BlockGetter.BlockStepVisitor {
++        boolean inUse;
++        Entity entity;
++        InsideBlockEffectApplier.StepBasedCollector effectCollector;
++        LongSet visitedBlocks;
++        int maxMovementIterations;
++        boolean longMove;
++        boolean debug;
++        boolean entityOverridesOnInsideBlock;
++        double fromX, fromY, fromZ, toX, toY, toZ;
++        double minX, minY, minZ, maxX, maxY, maxZ;
++        @Nullable Vec3 fromVec;
++        @Nullable Vec3 toVec;
++        @Nullable AABB targetBox;
++        int lastStep;
++        @Nullable Level cachedLevel;
++        long cachedChunkKey = ChunkPos.INVALID_CHUNK_POS;
++        net.minecraft.world.level.chunk.@Nullable LevelChunk cachedChunk;
++        net.minecraft.world.level.chunk.@Nullable LevelChunkSection cachedSec;
++        int cachedSecIdx = Integer.MIN_VALUE;
+ 
+-                if (i <= 0) {
+-                    this.checkInsideBlocks(entity_movement.to(), entity_movement.to(), effectCollector, longset, 1);
++        @Override
++        public boolean visit(BlockPos blockpos, int j) {
++            Entity self = this.entity;
++            if (!self.isAlive()) {
++                return false;
++            } else if (j >= this.maxMovementIterations) {
++                return false;
++            }
++            this.lastStep = j;
++            Level curLevel = self.level();
++            BlockState blockstate;
++            int y = blockpos.getY();
++            if (curLevel.isOutsideBuildHeight(y)) {
++                blockstate = Blocks.VOID_AIR.defaultBlockState();
++            } else if (curLevel.getClass() == ServerLevel.class && !curLevel.isDebug() && !curLevel.captureBlockStates && !curLevel.captureTreeGeneration) {
++                int x = blockpos.getX();
++                int z = blockpos.getZ();
++                long ckey = ChunkPos.asLong(x >> 4, z >> 4);
++                if (this.cachedLevel != curLevel || this.cachedChunkKey != ckey) {
++                    this.cachedLevel = curLevel;
++                    this.cachedChunkKey = ckey;
++                    this.cachedChunk = curLevel.getChunk(x >> 4, z >> 4);
++                    this.cachedSec = null;
++                    this.cachedSecIdx = Integer.MIN_VALUE;
++                }
++                net.minecraft.world.level.chunk.LevelChunk lc = this.cachedChunk;
++                int secIdx = lc.getSectionIndex(y);
++                if (secIdx != this.cachedSecIdx) {
++                    this.cachedSecIdx = secIdx;
++                    net.minecraft.world.level.chunk.LevelChunkSection[] secs = lc.getSections();
++                    this.cachedSec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
++                }
++                if (this.cachedSec == null || this.cachedSec.hasOnlyAir()) {
++                    blockstate = Blocks.AIR.defaultBlockState();
++                } else {
++                    blockstate = this.cachedSec.getBlockState(x & 15, y & 15, z & 15);
+                 }
++            } else {
++                blockstate = curLevel.getBlockState(blockpos);
+             }
+ 
+-            longset.clear();
+-        }
+-    }
++            if (blockstate.isAir()) {
++                if (this.debug) {
++                    self.debugBlockIntersection((ServerLevel) curLevel, blockpos.immutable(), false, false);
++                }
++                return true;
++            }
+ 
+-    private int checkInsideBlocks(Vec3 from, Vec3 to, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
+-        AABB aabb;
+-        boolean flag;
+-        boolean flag1;
+-        label16:
+-        {
+-            aabb = this.makeBoundingBox(to).deflate((double) 1.0E-5F);
+-            flag = from.distanceToSqr(to) > Mth.square(0.9999900000002526D);
+-            Level level = this.level;
++            // PillowMC: O(1) fast-skip for non-air blocks with no entityInside/getEntityInsideCollisionShape override and no fluid
++            if (!this.debug && !this.entityOverridesOnInsideBlock && !blockstate.pillowHasEntityInside() && blockstate.getFluidState().isEmpty()) {
++                if (this.visitedBlocks.add(blockpos.asLong()) && this.effectCollector.hasPendingStep()) {
++                    this.effectCollector.advanceStep(j);
++                }
++                return true;
++            }
+ 
+-            if (level instanceof ServerLevel serverlevel) {
+-                if (serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS)) {
+-                    flag1 = true;
+-                    break label16;
++            VoxelShape voxelshape = blockstate.getEntityInsideCollisionShape(curLevel, blockpos, self);
++            boolean flag3;
++            if (voxelshape == Shapes.block()) {
++                flag3 = true;
++            } else {
++                if (this.fromVec == null) {
++                    this.fromVec = new Vec3(this.fromX, this.fromY, this.fromZ);
++                    this.toVec = new Vec3(this.toX, this.toY, this.toZ);
+                 }
++                flag3 = self.collidedWithShapeMovingFrom(this.fromVec, this.toVec, voxelshape.move(new Vec3(blockpos)).toAabbs());
++            }
++            FluidState fluidState = blockstate.getFluidState();
++            boolean flag4 = false;
++            if (!fluidState.isEmpty()) {
++                if (this.fromVec == null) {
++                    this.fromVec = new Vec3(this.fromX, this.fromY, this.fromZ);
++                    this.toVec = new Vec3(this.toX, this.toY, this.toZ);
++                }
++                flag4 = self.collidedWithFluid(fluidState, blockpos, this.fromVec, this.toVec);
+             }
+ 
+-            flag1 = false;
+-        }
++            if ((flag3 || flag4) && this.visitedBlocks.add(blockpos.asLong())) {
++                // Invalidate chunk cache across callbacks in case entityInside modifies blocks or changes dimensions.
++                this.cachedLevel = null;
++                if (flag3) {
++                    try {
++                        if (this.targetBox == null) {
++                            this.targetBox = new AABB(this.minX, this.minY, this.minZ, this.maxX, this.maxY, this.maxZ);
++                        }
++                        boolean flag5 = this.longMove || this.targetBox.intersects(blockpos);
+ 
+-        boolean flag2 = flag1;
+-        AtomicInteger atomicinteger = new AtomicInteger();
++                        this.effectCollector.advanceStep(j);
++                        blockstate.entityInside(curLevel, blockpos, self, this.effectCollector, flag5);
++                        self.onInsideBlock(blockstate);
++                    } catch (Throwable throwable) {
++                        CrashReport crashreport = CrashReport.forThrowable(throwable, "Colliding entity with block");
++                        CrashReportCategory crashreportcategory = crashreport.addCategory("Block being collided with");
+ 
+-        BlockGetter.forEachBlockIntersectedBetween(from, to, aabb, (blockpos, j) -> {
+-            if (!this.isAlive()) {
+-                return false;
+-            } else if (j >= maxMovementIterations) {
+-                return false;
+-            } else {
+-                atomicinteger.set(j);
+-                BlockState blockstate = this.level().getBlockState(blockpos);
++                        CrashReportCategory.populateBlockDetails(crashreportcategory, self.level(), blockpos, blockstate);
++                        CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
+ 
+-                if (blockstate.isAir()) {
+-                    if (flag2) {
+-                        this.debugBlockIntersection((ServerLevel) this.level(), blockpos.immutable(), false, false);
++                        self.fillCrashReportCategory(crashreportcategory1);
++                        throw new ReportedException(crashreport);
+                     }
++                }
+ 
+-                    return true;
+-                } else {
+-                    VoxelShape voxelshape = blockstate.getEntityInsideCollisionShape(this.level(), blockpos, this);
+-                    boolean flag3 = voxelshape == Shapes.block() || this.collidedWithShapeMovingFrom(from, to, voxelshape.move(new Vec3(blockpos)).toAabbs());
+-                    boolean flag4 = this.collidedWithFluid(blockstate.getFluidState(), blockpos, from, to);
+-
+-                    if ((flag3 || flag4) && visitedBlocks.add(blockpos.asLong())) {
+-                        if (flag3) {
+-                            try {
+-                                boolean flag5 = flag || aabb.intersects(blockpos);
+-
+-                                effectCollector.advanceStep(j);
+-                                blockstate.entityInside(this.level(), blockpos, this, effectCollector, flag5);
+-                                this.onInsideBlock(blockstate);
+-                            } catch (Throwable throwable) {
+-                                CrashReport crashreport = CrashReport.forThrowable(throwable, "Colliding entity with block");
+-                                CrashReportCategory crashreportcategory = crashreport.addCategory("Block being collided with");
+-
+-                                CrashReportCategory.populateBlockDetails(crashreportcategory, this.level(), blockpos, blockstate);
+-                                CrashReportCategory crashreportcategory1 = crashreport.addCategory("Entity being checked for collision");
+-
+-                                this.fillCrashReportCategory(crashreportcategory1);
+-                                throw new ReportedException(crashreport);
+-                            }
+-                        }
++                if (flag4) {
++                    this.effectCollector.advanceStep(j);
++                    fluidState.entityInside(self.level(), blockpos, self, this.effectCollector);
++                }
+ 
+-                        if (flag4) {
+-                            effectCollector.advanceStep(j);
+-                            blockstate.getFluidState().entityInside(this.level(), blockpos, this, effectCollector);
+-                        }
++                if (this.debug) {
++                    self.debugBlockIntersection((ServerLevel) self.level(), blockpos.immutable(), flag3, flag4);
++                }
++            }
++            return true;
++        }
+ 
+-                        if (flag2) {
+-                            this.debugBlockIntersection((ServerLevel) this.level(), blockpos.immutable(), flag3, flag4);
+-                        }
++        void reset() {
++            this.entity = null;
++            this.effectCollector = null;
++            this.visitedBlocks = null;
++            this.fromVec = null;
++            this.toVec = null;
++            this.targetBox = null;
++            this.cachedLevel = null;
++            this.cachedChunk = null;
++            this.cachedSec = null;
++            this.cachedChunkKey = ChunkPos.INVALID_CHUNK_POS;
++            this.cachedSecIdx = Integer.MIN_VALUE;
++            this.inUse = false;
++        }
++    }
++
++    private void checkInsideBlocks(List<Entity.Movement> movements, InsideBlockEffectApplier.StepBasedCollector effectCollector) {
++        if (this.isAffectedByBlocks()) {
++            LongSet longset = this.visitedBlocks;
++
++            for (int m = 0, mn = movements.size(); m < mn; ++m) {
++                Entity.Movement entity_movement = movements.get(m);
++                Vec3 fromPos = entity_movement.from;
++                Vec3 toPos = entity_movement.to;
++                double curX = fromPos.x, curY = fromPos.y, curZ = fromPos.z;
++                double dx = toPos.x - curX, dy = toPos.y - curY, dz = toPos.z - curZ;
++                int i = 16;
+ 
+-                        return true;
+-                    } else {
+-                        return true;
++                if (entity_movement.axisDependentOriginalMovement != null && (dx * dx + dy * dy + dz * dz) > 0.0D) {
++                    List<Direction.Axis> axes = Direction.axisStepOrder(entity_movement.axisDependentOriginalMovement);
++                    for (int axisIndex = 0; axisIndex < axes.size(); ++axisIndex) {
++                        Direction.Axis direction_axis = axes.get(axisIndex);
++                        double step = direction_axis == Direction.Axis.X ? dx : (direction_axis == Direction.Axis.Y ? dy : dz);
++
++                        if (step != 0.0D) {
++                            double nextX = direction_axis == Direction.Axis.X ? curX + step : curX;
++                            double nextY = direction_axis == Direction.Axis.Y ? curY + step : curY;
++                            double nextZ = direction_axis == Direction.Axis.Z ? curZ + step : curZ;
++
++                            i -= this.checkInsideBlocks(curX, curY, curZ, nextX, nextY, nextZ, effectCollector, longset, i);
++                            curX = nextX;
++                            curY = nextY;
++                            curZ = nextZ;
++                        }
+                     }
++                } else {
++                    i -= this.checkInsideBlocks(curX, curY, curZ, toPos.x, toPos.y, toPos.z, effectCollector, longset, 16);
++                }
++
++                if (i <= 0) {
++                    this.checkInsideBlocks(toPos.x, toPos.y, toPos.z, toPos.x, toPos.y, toPos.z, effectCollector, longset, 1);
+                 }
+             }
+-        });
+-        return atomicinteger.get() + 1;
++
++            if (!longset.isEmpty()) {
++                longset.clear();
++            }
++        }
++    }
++
++    private int checkInsideBlocks(double fromX, double fromY, double fromZ, double toX, double toY, double toZ, InsideBlockEffectApplier.StepBasedCollector effectCollector, LongSet visitedBlocks, int maxMovementIterations) {
++        final double minX, minY, minZ, maxX, maxY, maxZ;
++        final @Nullable AABB prebuiltTargetBox;
++        if (USES_DEFAULT_MAKE_BBOX.get(this.getClass())) {
++            // Exact same IEEE-754 bounds as this.makeBoundingBox(to).deflate(1.0E-5F), including AABB min/max normalization for zero/sub-epsilon entities
++            double halfW = (double) (this.dimensions.width() / 2.0F);
++            double eps = (double) (-1.0E-5F);
++            double rawMinX = (toX - halfW) - eps;
++            double rawMaxX = (toX + halfW) + eps;
++            double rawMinY = toY - eps;
++            double rawMaxY = (toY + (double) this.dimensions.height()) + eps;
++            double rawMinZ = (toZ - halfW) - eps;
++            double rawMaxZ = (toZ + halfW) + eps;
++            minX = Math.min(rawMinX, rawMaxX);
++            maxX = Math.max(rawMinX, rawMaxX);
++            minY = Math.min(rawMinY, rawMaxY);
++            maxY = Math.max(rawMinY, rawMaxY);
++            minZ = Math.min(rawMinZ, rawMaxZ);
++            maxZ = Math.max(rawMinZ, rawMaxZ);
++            prebuiltTargetBox = null;
++        } else {
++            prebuiltTargetBox = this.makeBoundingBox(new Vec3(toX, toY, toZ)).deflate((double) 1.0E-5F);
++            minX = prebuiltTargetBox.minX;
++            minY = prebuiltTargetBox.minY;
++            minZ = prebuiltTargetBox.minZ;
++            maxX = prebuiltTargetBox.maxX;
++            maxY = prebuiltTargetBox.maxY;
++            maxZ = prebuiltTargetBox.maxZ;
++        }
++
++        double ddx = fromX - toX, ddy = fromY - toY, ddz = fromZ - toZ;
++        boolean longMove = (ddx * ddx + ddy * ddy + ddz * ddz) > Mth.square(0.9999900000002526D);
++        boolean debug = this.level instanceof ServerLevel serverlevel
++                && serverlevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
++
++        InsideBlockWalk walk = INSIDE_BLOCK_WALK.get();
++        boolean pooled = !walk.inUse;
++        if (pooled) {
++            walk.inUse = true;
++        } else {
++            walk = new InsideBlockWalk();
++        }
++        walk.entity = this;
++        walk.effectCollector = effectCollector;
++        walk.visitedBlocks = visitedBlocks;
++        walk.maxMovementIterations = maxMovementIterations;
++        walk.longMove = longMove;
++        walk.debug = debug;
++        walk.entityOverridesOnInsideBlock = OVERRIDES_ON_INSIDE_BLOCK.get(this.getClass());
++        walk.fromX = fromX; walk.fromY = fromY; walk.fromZ = fromZ;
++        walk.toX = toX; walk.toY = toY; walk.toZ = toZ;
++        walk.minX = minX; walk.minY = minY; walk.minZ = minZ;
++        walk.maxX = maxX; walk.maxY = maxY; walk.maxZ = maxZ;
++        walk.fromVec = null;
++        walk.toVec = null;
++        walk.targetBox = prebuiltTargetBox;
++        walk.lastStep = 0;
++        try {
++            BlockGetter.forEachBlockIntersectedBetween(fromX, fromY, fromZ, toX, toY, toZ, minX, minY, minZ, maxX, maxY, maxZ, walk);
++            return walk.lastStep + 1;
++        } finally {
++            if (pooled) {
++                walk.reset();
++            }
++        }
+     }
+ 
+     private void debugBlockIntersection(ServerLevel level, BlockPos pos, boolean insideBlock, boolean insideFluid) {
+@@ -1811,9 +2295,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     boolean isInRain() {
++        Level level = this.level();
++        if (!level.isRaining()) {
++            return false;
++        }
+         BlockPos blockpos = this.blockPosition();
+ 
+-        return this.level().isRainingAt(blockpos) || this.level().isRainingAt(BlockPos.containing((double) blockpos.getX(), this.getBoundingBox().maxY, (double) blockpos.getZ()));
++        if (level.isRainingAt(blockpos)) {
++            return true;
++        }
++        int maxY = Mth.floor(this.getBoundingBox().maxY);
++        return maxY != blockpos.getY() && level.isRainingAt(new BlockPos(blockpos.getX(), maxY, blockpos.getZ()));
+     }
+ 
+     public boolean isInWaterOrRain() {
+@@ -2094,7 +2586,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     }
+ 
+     public final Vec3 oldPosition() {
+-        return new Vec3(this.xOld, this.yOld, this.zOld);
++        return this.xOld == this.position.x && this.yOld == this.position.y && this.zOld == this.position.z
++                ? this.position
++                : new Vec3(this.xOld, this.yOld, this.zOld);
+     }
+ 
+     public float distanceTo(Entity entity) {
+@@ -2654,14 +3148,105 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         if (this.noPhysics) {
+             return false;
+         } else {
+-            float f = this.dimensions.width() * 0.8F;
+-            AABB aabb = AABB.ofSize(this.getEyePosition(), (double) f, 1.0E-6D, (double) f);
+-
+-            return BlockPos.betweenClosedStream(aabb).anyMatch((blockpos) -> {
+-                BlockState blockstate = this.level().getBlockState(blockpos);
+-
+-                return !blockstate.isAir() && blockstate.isSuffocating(this.level(), blockpos) && Shapes.joinIsNotEmpty(blockstate.getCollisionShape(this.level(), blockpos).move((Vec3i) blockpos), Shapes.create(aabb), BooleanOp.AND);
+-            });
++            double halfW = (double) (this.dimensions.width() * 0.8F) * 0.5D;
++            double eyeX = this.position.x;
++            double eyeY = this.position.y + (double) this.eyeHeight;
++            double eyeZ = this.position.z;
++            double boxMinX = eyeX - halfW, boxMaxX = eyeX + halfW;
++            double boxMinY = eyeY - 5.0E-7D, boxMaxY = eyeY + 5.0E-7D;
++            double boxMinZ = eyeZ - halfW, boxMaxZ = eyeZ + halfW;
++
++            // Same inclusive, X-first scan as betweenClosedStream without a stream per living entity.
++            int minX = Mth.floor(boxMinX), minY = Mth.floor(boxMinY), minZ = Mth.floor(boxMinZ);
++            int maxX = Mth.floor(boxMaxX), maxY = Mth.floor(boxMaxY), maxZ = Mth.floor(boxMaxZ);
++            // PillowMC: fast single-chunk section air-skip + zero-alloc VoxelShape bounds pre-check
++            Level level = this.level();
++            if ((minX >> 4) == (maxX >> 4) && (minZ >> 4) == (maxZ >> 4) && level instanceof ServerLevel sl && !sl.captureTreeGeneration && !sl.isDebug()) {
++                net.minecraft.world.level.chunk.LevelChunk lc = sl.getChunkSource().getChunkNow(minX >> 4, minZ >> 4);
++                if (lc != null) {
++                    int secMin = lc.getSectionIndex(minY);
++                    int secMax = lc.getSectionIndex(maxY);
++                    net.minecraft.world.level.chunk.LevelChunkSection[] secs = lc.getSections();
++                    boolean allAir = true;
++                    for (int s = secMin; s <= secMax; ++s) {
++                        if (s >= 0 && s < secs.length && secs[s] != null && !secs[s].hasOnlyAir()) {
++                            allAir = false;
++                            break;
++                        }
++                    }
++                    if (allAir) {
++                        return false;
++                    }
++                    BlockPos.MutableBlockPos pos = null;
++                    VoxelShape eyeShape = null;
++                    for (int bz = minZ; bz <= maxZ; ++bz) {
++                        for (int by = minY; by <= maxY; ++by) {
++                            int sIdx = lc.getSectionIndex(by);
++                            if (sIdx < 0 || sIdx >= secs.length) {
++                                continue;
++                            }
++                            net.minecraft.world.level.chunk.LevelChunkSection sec = secs[sIdx];
++                            if (sec == null || sec.hasOnlyAir()) {
++                                continue;
++                            }
++                            for (int bx = minX; bx <= maxX; ++bx) {
++                                BlockState state = sec.getBlockState(bx & 15, by & 15, bz & 15);
++                                if (!state.isAir()) {
++                                    if (pos == null) {
++                                        pos = new BlockPos.MutableBlockPos();
++                                    }
++                                    pos.set(bx, by, bz);
++                                    if (state.isSuffocating(level, pos)) {
++                                        VoxelShape blockShape = state.getCollisionShape(level, pos);
++                                        int hit = blockShape.testMovedIntersectsBounds((double) bx, (double) by, (double) bz, boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ);
++                                        if (hit > 0) {
++                                            return true;
++                                        }
++                                        if (hit == 0) {
++                                            if (eyeShape == null) {
++                                                eyeShape = Shapes.create(new AABB(boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ));
++                                            }
++                                            if (Shapes.joinIsNotEmpty(blockShape.move(pos), eyeShape, BooleanOp.AND)) {
++                                                return true;
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    return false;
++                }
++            }
++            int width = maxX - minX + 1;
++            int height = maxY - minY + 1;
++            int depth = maxZ - minZ + 1;
++            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++            VoxelShape eyeShape = null;
++            for (int z = 0; z < depth; ++z) {
++                for (int y = 0; y < height; ++y) {
++                    for (int x = 0; x < width; ++x) {
++                        pos.set(minX + x, minY + y, minZ + z);
++                        BlockState state = level.getBlockState(pos);
++                        if (!state.isAir() && state.isSuffocating(level, pos)) {
++                            VoxelShape blockShape = state.getCollisionShape(level, pos);
++                            int hit = blockShape.testMovedIntersectsBounds((double) (minX + x), (double) (minY + y), (double) (minZ + z), boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ);
++                            if (hit > 0) {
++                                return true;
++                            }
++                            if (hit == 0) {
++                                if (eyeShape == null) {
++                                    eyeShape = Shapes.create(new AABB(boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ));
++                                }
++                                if (Shapes.joinIsNotEmpty(blockShape.move(pos), eyeShape, BooleanOp.AND)) {
++                                    return true;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            return false;
+         }
+     }
+ 
+@@ -3021,6 +3606,9 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+                 this.passengers = ImmutableList.copyOf(list);
+             }
+ 
++            if (this.level instanceof ServerLevel sl) {
++                sl.getChunkSource().chunkMap.onEntityMounted(this);
++            }
+         }
+     }
+ 
+@@ -3332,7 +3920,8 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     public void updateDynamicGameEventListener(BiConsumer<DynamicGameEventListener<?>, ServerLevel> action) {}
+ 
+     public @Nullable PlayerTeam getTeam() {
+-        return this.level().getScoreboard().getPlayersTeam(this.getScoreboardName());
++        net.minecraft.world.scores.Scoreboard scoreboard = this.level().getScoreboard();
++        return scoreboard.hasPlayerTeams() ? scoreboard.getPlayersTeam(this.getScoreboardName()) : null;
+     }
+ 
+     public final boolean isAlliedTo(@Nullable Entity other) {
+@@ -3380,6 +3969,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+     public void setAirSupply(int supply) {
+         // CraftBukkit start
++        org.bukkit.craftbukkit.CraftServer craftServer = this.level().getCraftServer();
++        if (this.valid && craftServer != null && craftServer.isPrimaryThread()
++                && EntityAirChangeEvent.getHandlerList().getRegisteredListeners().length == 0) {
++            this.entityData.set(Entity.DATA_AIR_SUPPLY_ID, supply);
++            return;
++        }
+         EntityAirChangeEvent event = new EntityAirChangeEvent(this.getBukkitEntity(), supply);
+         // Suppress during worldgen
+         if (this.valid) {
+@@ -3711,8 +4306,12 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             entity2.restoreFrom(this);
+             this.removeAfterChangingDimensions();
+             // CraftBukkit start - Forward the CraftEntity to the new entity
+-            this.getBukkitEntity().setHandle(entity2);
+-            entity2.bukkitEntity = this.getBukkitEntity();
++            CraftEntity forwarded = this.getBukkitEntity();
++            forwarded.setHandle(entity2);
++            entity2.bukkitEntity = forwarded;
++            if (entity2 instanceof ServerPlayer sp && forwarded.getClass() == org.bukkit.craftbukkit.entity.CraftPlayer.class) {
++                sp.pillowBukkitHealth = ((org.bukkit.craftbukkit.entity.CraftPlayer) forwarded).pillowRawHealth();
++            }
+             // CraftBukkit end
+             entity2.teleportSetPosition(PositionMoveRotation.of(this), PositionMoveRotation.of(transition), transition.relatives());
+             if (this.inWorld) newLevel.addDuringTeleport(entity2); // CraftBukkit - Don't spawn the new entity if the current entity isn't spawned
+@@ -4095,18 +4694,35 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+                 maxX = bb.maxX,
+                 maxY = bb.maxY,
+                 maxZ = bb.maxZ;
+-        double len = bb.maxX - bb.minX;
+-        if (len < 0) maxX = minX;
+-        if (len > 64) maxX = minX + 64.0;
+-
+-        len = bb.maxY - bb.minY;
+-        if (len < 0) maxY = minY;
+-        if (len > 64) maxY = minY + 64.0;
+-
+-        len = bb.maxZ - bb.minZ;
+-        if (len < 0) maxZ = minZ;
+-        if (len > 64) maxZ = minZ + 64.0;
+-        this.bb = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
++        double lenX = maxX - minX;
++        double lenY = maxY - minY;
++        double lenZ = maxZ - minZ;
++        AABB clamped;
++        if (bb.getClass() == AABB.class
++                && lenX >= 0.0D && lenX <= 64.0D
++                && lenY >= 0.0D && lenY <= 64.0D
++                && lenZ >= 0.0D && lenZ <= 64.0D) {
++            // PillowMC: reuse exact canonical AABB when already within CraftBukkit's [0, 64] clamp bounds
++            clamped = bb;
++        } else {
++            if (lenX < 0) maxX = minX;
++            if (lenX > 64) maxX = minX + 64.0;
++
++            if (lenY < 0) maxY = minY;
++            if (lenY > 64) maxY = minY + 64.0;
++
++            if (lenZ < 0) maxZ = minZ;
++            if (lenZ > 64) maxZ = minZ + 64.0;
++            clamped = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
++        }
++        this.pillowBbMinX = clamped.minX;
++        this.pillowBbMinY = clamped.minY;
++        this.pillowBbMinZ = clamped.minZ;
++        this.pillowBbMaxX = clamped.maxX;
++        this.pillowBbMaxY = clamped.maxY;
++        this.pillowBbMaxZ = clamped.maxZ;
++        this.bb = clamped;
++        this.pillowBbRef = clamped;
+         // CraftBukkit end
+     }
+ 
+@@ -4511,6 +5127,10 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+         return this.inBlockState;
+     }
+ 
++    public final @Nullable BlockState pillowPeekInBlockState() {
++        return this.inBlockState;
++    }
++
+     public ChunkPos chunkPosition() {
+         return this.chunkPosition;
+     }
+@@ -4591,7 +5211,17 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+ 
+     public final void setPosRaw(double x, double y, double z) {
+         if (this.position.x != x || this.position.y != y || this.position.z != z) {
+-            this.position = new Vec3(x, y, z);
++            Vec3 nextPos = new Vec3(x, y, z);
++            this.position = nextPos;
++            this.pillowPosRef = nextPos;
++            this.pillowPosX = x;
++            this.pillowPosZ = z;
++            if (this instanceof ServerPlayer && this.level instanceof ServerLevel sl) {
++                ++sl.pillowPlayerPosGen;
++                if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
++                    sl.markNonFinitePlayer();
++                }
++            }
+             int i = Mth.floor(x);
+             int j = Mth.floor(y);
+             int k = Mth.floor(z);
+@@ -4599,8 +5229,21 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+             if (i != this.blockPosition.getX() || j != this.blockPosition.getY() || k != this.blockPosition.getZ()) {
+                 this.blockPosition = new BlockPos(i, j, k);
+                 this.inBlockState = null;
++                if (this instanceof Mob mob && mob.pillowNavigatingTracked) {
++                    net.minecraft.world.entity.ai.navigation.PathNavigation registered = mob.pillowRegisteredNav;
++                    if (registered != null && registered.pillowActiveIdx >= 0 && registered.pillowActiveTier != 3) {
++                        registered.pillowCheckBucketDistance();
++                    }
++                }
+                 if (SectionPos.blockToSectionCoord(i) != this.chunkPosition.x || SectionPos.blockToSectionCoord(k) != this.chunkPosition.z) {
+                     this.chunkPosition = new ChunkPos(this.blockPosition);
++                    this.pillowChunkPosPacked = this.chunkPosition.toLong();
++                    if (this.level instanceof ServerLevel sl) {
++                        sl.getChunkSource().chunkMap.onEntityChunkChanged(this, this.pillowChunkPosPacked);
++                        if (this instanceof ServerPlayer sp) {
++                            sl.onPlayerGridMoved(sp);
++                        }
++                    }
+                 }
+             }
+ 
+@@ -4892,14 +5535,33 @@ public abstract class Entity implements Nameable, EntityAccess, ScoreHolder, Syn
+     @Override
+     public void registerDebugValues(ServerLevel level, DebugValueSource.Registration registration) {}
+ 
+-    private static record Movement(Vec3 from, Vec3 to, Optional<Vec3> axisDependentOriginalMovement) {
++    private static final class Movement {
++        Vec3 from;
++        Vec3 to;
++        @Nullable Vec3 axisDependentOriginalMovement;
+ 
+-        public Movement(Vec3 from, Vec3 to, Vec3 axisDependentOriginalMovement) {
+-            this(from, to, Optional.of(axisDependentOriginalMovement));
++        public Movement(Vec3 from, Vec3 to, @Nullable Vec3 axisDependentOriginalMovement) {
++            this.from = from;
++            this.to = to;
++            this.axisDependentOriginalMovement = axisDependentOriginalMovement;
+         }
+ 
+         public Movement(Vec3 from, Vec3 to) {
+-            this(from, to, Optional.empty());
++            this(from, to, null);
++        }
++
++        public Vec3 from() {
++            return this.from;
++        }
++
++        public Vec3 to() {
++            return this.to;
++        }
++
++        void set(Vec3 from, Vec3 to, @Nullable Vec3 axisDependentOriginalMovement) {
++            this.from = from;
++            this.to = to;
++            this.axisDependentOriginalMovement = axisDependentOriginalMovement;
+         }
+     }
+ 

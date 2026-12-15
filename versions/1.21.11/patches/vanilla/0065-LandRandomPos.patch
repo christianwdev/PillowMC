@@ -1,0 +1,170 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/util/LandRandomPos.java b/src/main/java/net/minecraft/world/entity/ai/util/LandRandomPos.java
+index 3eaa4b2..1ace87a 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/util/LandRandomPos.java
++++ b/src/main/java/net/minecraft/world/entity/ai/util/LandRandomPos.java
+@@ -1,9 +1,12 @@
+ package net.minecraft.world.entity.ai.util;
+ 
+-import java.util.Objects;
+ import java.util.function.ToDoubleFunction;
+ import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.util.Mth;
++import net.minecraft.util.RandomSource;
+ import net.minecraft.world.entity.PathfinderMob;
++import net.minecraft.world.entity.ai.navigation.PathNavigation;
+ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -12,8 +15,66 @@ public class LandRandomPos {
+     public LandRandomPos() {}
+ 
+     public static @Nullable Vec3 getPos(PathfinderMob mob, int horizontalDist, int verticalDist) {
+-        Objects.requireNonNull(mob);
+-        return getPos(mob, horizontalDist, verticalDist, mob::getWalkTargetValue);
++        boolean restrict = GoalUtils.mobRestricted(mob, (double) horizontalDist);
++        RandomSource random = mob.getRandom();
++        PathNavigation navigation = mob.getNavigation();
++        int maxY = mob.level().getMaxY();
++        int hRange = 2 * horizontalDist + 1;
++        int vRange = 2 * verticalDist + 1;
++        boolean hasHome = mob.hasHome() && horizontalDist > 1;
++        BlockPos home = hasHome ? mob.getHomePosition() : null;
++        double mobX = mob.getX();
++        double mobY = mob.getY();
++        double mobZ = mob.getZ();
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        double bestWeight = Double.NEGATIVE_INFINITY;
++        int bestX = 0, bestY = 0, bestZ = 0;
++        boolean found = false;
++
++        for (int i = 0; i < 10; ++i) {
++            double dx = (double) (random.nextInt(hRange) - horizontalDist);
++            int dy = random.nextInt(vRange) - verticalDist;
++            double dz = (double) (random.nextInt(hRange) - horizontalDist);
++
++            if (hasHome) {
++                if (mobX > (double) home.getX()) {
++                    dx -= random.nextDouble() * (double) horizontalDist / 2.0D;
++                } else {
++                    dx += random.nextDouble() * (double) horizontalDist / 2.0D;
++                }
++
++                if (mobZ > (double) home.getZ()) {
++                    dz -= random.nextDouble() * (double) horizontalDist / 2.0D;
++                } else {
++                    dz += random.nextDouble() * (double) horizontalDist / 2.0D;
++                }
++            }
++
++            mpos.set(Mth.floor(dx + mobX), Mth.floor((double) dy + mobY), Mth.floor(dz + mobZ));
++            if (GoalUtils.isOutsideLimits(mpos, mob) || GoalUtils.isRestricted(restrict, mob, mpos) || GoalUtils.isNotStable(navigation, mpos)) {
++                continue;
++            }
++            if (GoalUtils.isSolid(mob, mpos)) {
++                mpos.move(Direction.UP);
++                while (mpos.getY() <= maxY && GoalUtils.isSolid(mob, mpos)) {
++                    mpos.move(Direction.UP);
++                }
++            }
++            if (GoalUtils.isWater(mob, mpos) || GoalUtils.hasMalus(mob, mpos)) {
++                continue;
++            }
++
++            double weight = (double) mob.getWalkTargetValue(mpos);
++            if (weight > bestWeight) {
++                bestWeight = weight;
++                bestX = mpos.getX();
++                bestY = mpos.getY();
++                bestZ = mpos.getZ();
++                found = true;
++            }
++        }
++
++        return found ? new Vec3((double) bestX + 0.5D, (double) bestY, (double) bestZ + 0.5D) : null;
+     }
+ 
+     public static @Nullable Vec3 getPos(PathfinderMob mob, int horizontalDist, int verticalDist, ToDoubleFunction<BlockPos> positionWeight) {
+@@ -51,17 +112,74 @@ public class LandRandomPos {
+     }
+ 
+     private static @Nullable Vec3 getPosInDirection(PathfinderMob mob, double minHorizontalDist, double maxHorizontalDist, int verticalDist, Vec3 dir, boolean restrict) {
+-        return RandomPos.generateRandomPos(mob, () -> {
+-            BlockPos blockpos = RandomPos.generateRandomDirectionWithinRadians(mob.getRandom(), minHorizontalDist, maxHorizontalDist, verticalDist, 0, dir.x, dir.z, (double) ((float) Math.PI / 2F));
++        RandomSource random = mob.getRandom();
++        PathNavigation navigation = mob.getNavigation();
++        int maxY = mob.level().getMaxY();
++        int vRange = 2 * verticalDist + 1;
++        boolean hasHome = mob.hasHome() && maxHorizontalDist > 1.0D;
++        BlockPos home = hasHome ? mob.getHomePosition() : null;
++        double mobX = mob.getX();
++        double mobY = mob.getY();
++        double mobZ = mob.getZ();
++        double baseAngle = Mth.atan2(dir.z, dir.x) - (double) ((float) Math.PI / 2F);
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        double bestWeight = Double.NEGATIVE_INFINITY;
++        int bestX = 0, bestY = 0, bestZ = 0;
++        boolean found = false;
++
++        for (int i = 0; i < 10; ++i) {
++            double angle = baseAngle + (double) (2.0F * random.nextFloat() - 1.0F) * (double) ((float) Math.PI / 2F);
++            double radius = Mth.lerp(Math.sqrt(random.nextDouble()), minHorizontalDist, maxHorizontalDist) * (double) Mth.SQRT_OF_TWO;
++            double d8 = -radius * Math.sin(angle);
++            double d9 = radius * Math.cos(angle);
++
++            if (Math.abs(d8) > maxHorizontalDist || Math.abs(d9) > maxHorizontalDist) {
++                continue;
++            }
+ 
+-            if (blockpos == null) {
+-                return null;
+-            } else {
+-                BlockPos blockpos1 = generateRandomPosTowardDirection(mob, maxHorizontalDist, restrict, blockpos);
++            int dirY = random.nextInt(vRange) - verticalDist;
++            double dx = (double) Mth.floor(d8);
++            double dz = (double) Mth.floor(d9);
++
++            if (hasHome) {
++                if (mobX > (double) home.getX()) {
++                    dx -= random.nextDouble() * maxHorizontalDist / 2.0D;
++                } else {
++                    dx += random.nextDouble() * maxHorizontalDist / 2.0D;
++                }
++
++                if (mobZ > (double) home.getZ()) {
++                    dz -= random.nextDouble() * maxHorizontalDist / 2.0D;
++                } else {
++                    dz += random.nextDouble() * maxHorizontalDist / 2.0D;
++                }
++            }
+ 
+-                return blockpos1 == null ? null : movePosUpOutOfSolid(mob, blockpos1);
++            mpos.set(Mth.floor(dx + mobX), Mth.floor((double) dirY + mobY), Mth.floor(dz + mobZ));
++            if (GoalUtils.isOutsideLimits(mpos, mob) || GoalUtils.isRestricted(restrict, mob, mpos) || GoalUtils.isNotStable(navigation, mpos)) {
++                continue;
+             }
+-        });
++            if (GoalUtils.isSolid(mob, mpos)) {
++                mpos.move(Direction.UP);
++                while (mpos.getY() <= maxY && GoalUtils.isSolid(mob, mpos)) {
++                    mpos.move(Direction.UP);
++                }
++            }
++            if (GoalUtils.isWater(mob, mpos) || GoalUtils.hasMalus(mob, mpos)) {
++                continue;
++            }
++
++            double weight = (double) mob.getWalkTargetValue(mpos);
++            if (weight > bestWeight) {
++                bestWeight = weight;
++                bestX = mpos.getX();
++                bestY = mpos.getY();
++                bestZ = mpos.getZ();
++                found = true;
++            }
++        }
++
++        return found ? new Vec3((double) bestX + 0.5D, (double) bestY, (double) bestZ + 0.5D) : null;
+     }
+ 
+     public static @Nullable BlockPos movePosUpOutOfSolid(PathfinderMob mob, BlockPos pos) {

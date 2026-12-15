@@ -12,6 +12,7 @@ PillowMC/
 ├── common-mojang/
 │   └── src/main/java/               # Tier 2: shared Mojang-mapped NMS utilities (all unobfuscated versions)
 └── versions/
+    ├── 1.21.11/                     # Legacy worldgen + Java 21 + SpecialSource-remapped runtime
     ├── 26.1.2/                      # Legacy worldgen family (DensityFunctions + SurfaceRules)
     ├── 26.2/                        # Legacy worldgen family (DensityFunctions + SurfaceRules)
     ├── 26.3/                        # Default baseline (DensityVolume + MaterialRule)
@@ -43,6 +44,7 @@ If an older backport ever requires a version-specific variant of a shared file (
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-26.4 -Version 26.4
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-26.2 -Version 26.2
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-26.1.2 -Version 26.1.2
+.\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools-1.21.11 -Version 1.21.11
 
 # Export updated patches & sync modified original classes (auto-routed to common/, common-mojang/, or versions/<ver>/src/)
 .\scripts\export-patches.ps1 -BuildToolsDir .\buildtools -Version 26.3
@@ -56,7 +58,7 @@ If an older backport ever requires a version-specific variant of a shared file (
 | **`26.3`** | **Active** (default) | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | `DensityVolume` + `MaterialRule` | Primary baseline (`345` files), released as `v26.3-b2`. |
 | **`26.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`302` files: `109` Spigot, `171` Vanilla, `8` API, `8` common, `5` shared, `1` version) including dedicated bit-exact legacy worldgen optimizations (`ImprovedNoise`, `PerlinNoise`, `NormalNoise`, `BlendedNoise`, `DensityFunctions`, lazy `NoiseInterpolator`, flat-section `doFill`, `SurfaceSystem`/`SurfaceRules`, `OreVeinifier`). `4.05×` Stock `26.2` worldgen (`165.2` vs `40.8 c/s`), `2.16×` runtime parity, `100%` bit-exact terrain/runtime/gameplay parity. |
 | **`26.1.2`** | **Active** | 25 | Unobfuscated Mojang (`toolsVersion: 197`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`301` files: `110` Spigot, `169` Vanilla, `8` API, `8` common, `5` shared, `1` version) with all legacy worldgen, runtime, RAM, hopper, redstone, and networking optimizations. `3.63×` faster cold boot, `2.92×`+ worldgen throughput, `100%` bit-exact terrain/runtime/gameplay parity. |
-| **`1.21.11`** | **Backport Target** | 21+ | Unobfuscated Mojang (`toolsVersion: 197`) | Legacy `DensityFunctions` + `SurfaceRules` | Same legacy worldgen engine & Mojang mappings as `26.1.2` — backports directly from `versions/26.1.2/` + `common/` + `common-mojang/`. |
+| **`1.21.11`** | **Active** | 21+ | Mojang compile / SpecialSource runtime (`1_21_R7`) | Optimized Legacy `DensityFunctions` + `SurfaceRules` | Full port (`300` files: `109` Spigot, `168` Vanilla, `8` API, `5` common, `1` shared, `9` version/override) with Java 21 FFM-free deflater overrides and `SerializedLambda` `MethodNameResolver` so all 47 reflected NMS override checks auto-remap cleanly under SpecialSource (`113/113` live remapped probe checks passed). `4.75×` faster cold boot (`3.26s` vs `15.46s`), `+35.7%` sync chunk gen, `100%` bit-exact terrain (`16.6M` blocks) & gameplay SHA-256 parity vs Stock `1.21.11`. |
 | **`1.21.10` and older** | **Boundary (Mappings Rewrite)** | 21 | Spigot-obfuscated (`SpecialSource-2`, `toolsVersion: 181`) | Legacy `DensityFunctions` + `SurfaceRules` | NMS method/field names are Spigot-obfuscated; requires remapped patches or Mojang-mapped tooling. |
 
 ## Adding a Future Version (Forward Port, e.g. 26.5)

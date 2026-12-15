@@ -1,0 +1,71 @@
+diff --git a/src/main/java/net/minecraft/world/item/ItemStack.java b/src/main/java/net/minecraft/world/item/ItemStack.java
+index f23c8510b..a922a6ef0 100644
+--- a/src/main/java/net/minecraft/world/item/ItemStack.java
++++ b/src/main/java/net/minecraft/world/item/ItemStack.java
+@@ -202,8 +202,11 @@ public final class ItemStack implements DataComponentHolder {
+                 } else {
+                     output.writeVarInt(itemStack.getCount());
+                     // Spigot start - filter
+-                    itemStack = itemStack.copy();
+-                    CraftItemStack.setItemMeta(itemStack, CraftItemStack.getItemMeta(itemStack));
++                    // PillowMC: skip copy() + getItemMeta() + setItemMeta() when component patch is empty
++                    if (!itemStack.components.isPatchEmpty()) {
++                        itemStack = itemStack.copy();
++                        CraftItemStack.setItemMeta(itemStack, CraftItemStack.getItemMeta(itemStack));
++                    }
+                     // Spigot end
+                     Item.STREAM_CODEC.encode(output, itemStack.getItemHolder());
+                     patchCodec.encode(output, itemStack.components.asPatch());
+@@ -257,6 +260,43 @@ public final class ItemStack implements DataComponentHolder {
+         return !this.isEmpty() && this.components.hasNonDefault(type);
+     }
+ 
++    // PillowMC: O(1) check whether this stack has no component patch overrides
++    public boolean isComponentsPatchEmpty() {
++        return this.isEmpty() || this.components.isPatchEmpty();
++    }
++
++    // PillowMC: single-check plain snapshot copy for HopperBatch$Slots.copyFastForSnapshot (avoids redundant isEmpty/getItem/getCount calls)
++    // Returns ItemStack.EMPTY if empty, a fresh plain ItemStack(item, count) if 1..99 with empty patch, or null to fall back to NBT.
++    public @Nullable ItemStack pillowCopyPlainForSnapshot() {
++        if (this == ItemStack.EMPTY) {
++            return ItemStack.EMPTY;
++        }
++        Item item = this.item;
++        int c = this.count;
++        if (item == null || c <= 0 || item == Items.AIR) {
++            return ItemStack.EMPTY;
++        }
++        if (c > 99 || !this.components.isPatchEmpty()) {
++            return null;
++        }
++        return new ItemStack(item, c);
++    }
++
++    public @Nullable ItemStack pillowCopyPlainForSnapshotWithCount(int count) {
++        if (count == 0) {
++            return ItemStack.EMPTY;
++        }
++        if (count < 0 || count > 99 || this == ItemStack.EMPTY) {
++            return null;
++        }
++        Item item = this.item;
++        if (item == null || this.count <= 0 || item == Items.AIR
++                || !this.components.isPatchEmpty()) {
++            return null;
++        }
++        return new ItemStack(item, count);
++    }
++
+     public ItemStack(ItemLike item) {
+         this(item, 1);
+     }
+@@ -864,7 +904,7 @@ public final class ItemStack implements DataComponentHolder {
+     }
+ 
+     public static boolean isSameItemSameComponents(ItemStack a, ItemStack b) {
+-        return !a.is(b.getItem()) ? false : (a.isEmpty() && b.isEmpty() ? true : Objects.equals(a.components, b.components));
++        return a == b || (a.is(b.getItem()) && ((a.isEmpty() && b.isEmpty()) || Objects.equals(a.components, b.components)));
+     }
+ 
+     public static boolean matchesIgnoringComponents(ItemStack a, ItemStack b, Predicate<DataComponentType<?>> ignoredPredicate) {

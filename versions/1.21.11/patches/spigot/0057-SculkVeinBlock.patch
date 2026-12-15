@@ -1,0 +1,65 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/SculkVeinBlock.java b/src/main/java/net/minecraft/world/level/block/SculkVeinBlock.java
+index 8e0befd81..3ee06f511 100644
+--- a/src/main/java/net/minecraft/world/level/block/SculkVeinBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/SculkVeinBlock.java
+@@ -151,7 +151,7 @@ public class SculkVeinBlock extends MultifaceSpreadeableBlock implements SculkBe
+         }
+     }
+ 
+-    private class SculkVeinSpreaderConfig extends MultifaceSpreader.DefaultSpreaderConfig {
++    private class SculkVeinSpreaderConfig extends MultifaceSpreader.DefaultSpreaderConfig implements MultifaceSpreader.DirectSpreadConfig {
+ 
+         private final MultifaceSpreader.SpreadType[] spreadTypes;
+ 
+@@ -162,23 +162,37 @@ public class SculkVeinBlock extends MultifaceSpreadeableBlock implements SculkBe
+ 
+         @Override
+         public boolean stateCanBeReplaced(BlockGetter level, BlockPos sourcePos, BlockPos placementPos, Direction placementDirection, BlockState existingState) {
+-            BlockState blockstate1 = level.getBlockState(placementPos.relative(placementDirection));
+-
+-            if (!blockstate1.is(Blocks.SCULK) && !blockstate1.is(Blocks.SCULK_CATALYST) && !blockstate1.is(Blocks.MOVING_PISTON)) {
+-                if (sourcePos.distManhattan(placementPos) == 2) {
+-                    BlockPos blockpos2 = sourcePos.relative(placementDirection.getOpposite());
+-
+-                    if (level.getBlockState(blockpos2).isFaceSturdy(level, blockpos2, placementDirection)) {
+-                        return false;
+-                    }
+-                }
+-
+-                FluidState fluidstate = existingState.getFluidState();
++            if (!this.acceptsTarget(level, sourcePos, placementPos, placementDirection, existingState)) return false;
++            if (!acceptsSupport(level.getBlockState(placementPos.relative(placementDirection)))) return false;
++            if (sourcePos.distManhattan(placementPos) != 2) return true;
++            BlockPos corner = sourcePos.relative(placementDirection.getOpposite());
++            return !level.getBlockState(corner).isFaceSturdy(level, corner, placementDirection);
++        }
+ 
+-                return !fluidstate.isEmpty() && !fluidstate.is(Fluids.WATER) ? false : (existingState.is(BlockTags.FIRE) ? false : existingState.canBeReplaced() || super.stateCanBeReplaced(level, sourcePos, placementPos, placementDirection, existingState));
+-            } else {
++        private boolean acceptsTarget(BlockGetter level, BlockPos sourcePos, BlockPos placementPos, Direction placementDirection, BlockState existingState) {
++            // Reject solid targets before looking up either neighbouring position.
++            if (!existingState.canBeReplaced() && !super.stateCanBeReplaced(level, sourcePos, placementPos, placementDirection, existingState)) {
+                 return false;
+             }
++            FluidState fluid = existingState.getFluidState();
++            return (fluid.isEmpty() || fluid.is(Fluids.WATER)) && !existingState.is(BlockTags.FIRE);
++        }
++
++        private static boolean acceptsSupport(BlockState support) {
++            return !support.is(Blocks.SCULK) && !support.is(Blocks.SCULK_CATALYST) && !support.is(Blocks.MOVING_PISTON);
++        }
++
++        @Override
++        public boolean canSpreadDuringGeneration(BlockGetter level, BlockPos source, BlockPos target, Direction face, BlockPos support, BlockPos corner) {
++            BlockState state = level.getBlockState(target);
++            if (!this.acceptsTarget(level, source, target, face, state)) return false;
++            BlockState neighbour = level.getBlockState(support);
++            if (!acceptsSupport(neighbour)) return false;
++            if (corner != null && level.getBlockState(corner).isFaceSturdy(level, corner, face)) return false;
++            // Same face rules as MultifaceBlock.isValidStateForPlacement, using
++            // the support already read during this candidate check.
++            return SculkVeinBlock.this.isFaceSupported(face) && (!state.is(this.block) || !this.hasFace(state, face))
++                    && MultifaceBlock.canAttachTo(level, face, support, neighbour);
+         }
+ 
+         @Override

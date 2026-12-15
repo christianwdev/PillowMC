@@ -1,0 +1,146 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+index dd3737c..40b979f 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java
++++ b/src/main/java/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+@@ -17,6 +17,8 @@ import net.minecraft.world.entity.ai.memory.MemoryStatus;
+ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E> {
+ 
+     private final Map<MemoryModuleType<?>, MemoryStatus> entryCondition;
++    // PillowMC: compiled 256-bit precondition mask for O(1) entryCondition checks
++    private final Brain.@org.jspecify.annotations.Nullable MemoryMask entryMask;
+     private final Set<MemoryModuleType<?>> exitErasedMemories;
+     private final GateBehavior.OrderPolicy orderPolicy;
+     private final GateBehavior.RunningPolicy runningPolicy;
+@@ -26,6 +28,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+     public GateBehavior(Map<MemoryModuleType<?>, MemoryStatus> entryCondition, Set<MemoryModuleType<?>> exitErasedMemories, GateBehavior.OrderPolicy orderPolicy, GateBehavior.RunningPolicy runningPolicy, List<Pair<? extends BehaviorControl<? super E>, Integer>> behaviors) {
+         this.status = Behavior.Status.STOPPED;
+         this.entryCondition = entryCondition;
++        this.entryMask = Brain.MemoryMask.compile(entryCondition);
+         this.exitErasedMemories = exitErasedMemories;
+         this.orderPolicy = orderPolicy;
+         this.runningPolicy = runningPolicy;
+@@ -40,6 +43,16 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+     }
+ 
+     private boolean hasRequiredMemories(E body) {
++        Brain.MemoryMask mask = this.entryMask;
++        if (mask != null) {
++            if (mask == Brain.MemoryMask.EMPTY) {
++                return true;
++            }
++            Brain<?> brain = body.getBrain();
++            if (brain.getClass() == Brain.class) {
++                return mask.matches(brain);
++            }
++        }
+         for (Map.Entry<MemoryModuleType<?>, MemoryStatus> map_entry : this.entryCondition.entrySet()) {
+             MemoryModuleType<?> memorymoduletype = (MemoryModuleType) map_entry.getKey();
+             MemoryStatus memorystatus = (MemoryStatus) map_entry.getValue();
+@@ -57,7 +70,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+         if (this.hasRequiredMemories(body)) {
+             this.status = Behavior.Status.RUNNING;
+             this.orderPolicy.apply(this.behaviors);
+-            this.runningPolicy.apply(this.behaviors.stream(), level, body, timestamp);
++            this.runningPolicy.applyEntries(this.behaviors.entries, level, body, timestamp);
+             return true;
+         } else {
+             return false;
+@@ -66,32 +79,38 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+ 
+     @Override
+     public final void tickOrStop(ServerLevel level, E body, long timestamp) {
+-        this.behaviors.stream().filter((behaviorcontrol) -> {
+-            return behaviorcontrol.getStatus() == Behavior.Status.RUNNING;
+-        }).forEach((behaviorcontrol) -> {
+-            behaviorcontrol.tickOrStop(level, body, timestamp);
+-        });
+-        if (this.behaviors.stream().noneMatch((behaviorcontrol) -> {
+-            return behaviorcontrol.getStatus() == Behavior.Status.RUNNING;
+-        })) {
+-            this.doStop(level, body, timestamp);
++        List<ShufflingList.WeightedEntry<BehaviorControl<? super E>>> list = this.behaviors.entries;
++        int n = list.size();
++        for (int i = 0; i < n; ++i) {
++            BehaviorControl<? super E> behaviorcontrol = list.get(i).getData();
++            if (behaviorcontrol.getStatus() == Behavior.Status.RUNNING) {
++                behaviorcontrol.tickOrStop(level, body, timestamp);
++            }
+         }
+-
++        for (int i = 0; i < n; ++i) {
++            if (list.get(i).getData().getStatus() == Behavior.Status.RUNNING) {
++                return;
++            }
++        }
++        this.doStop(level, body, timestamp);
+     }
+ 
+     @Override
+     public final void doStop(ServerLevel level, E body, long timestamp) {
+         this.status = Behavior.Status.STOPPED;
+-        this.behaviors.stream().filter((behaviorcontrol) -> {
+-            return behaviorcontrol.getStatus() == Behavior.Status.RUNNING;
+-        }).forEach((behaviorcontrol) -> {
+-            behaviorcontrol.doStop(level, body, timestamp);
+-        });
+-        Set set = this.exitErasedMemories;
+-        Brain brain = ((LivingEntity) body).getBrain();
+-
+-        Objects.requireNonNull(brain);
+-        set.forEach(brain::eraseMemory);
++        List<ShufflingList.WeightedEntry<BehaviorControl<? super E>>> list = this.behaviors.entries;
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            BehaviorControl<? super E> behaviorcontrol = list.get(i).getData();
++            if (behaviorcontrol.getStatus() == Behavior.Status.RUNNING) {
++                behaviorcontrol.doStop(level, body, timestamp);
++            }
++        }
++        if (!this.exitErasedMemories.isEmpty()) {
++            Brain<?> brain = body.getBrain();
++            for (MemoryModuleType<?> memory : this.exitErasedMemories) {
++                brain.eraseMemory(memory);
++            }
++        }
+     }
+ 
+     @Override
+@@ -135,6 +154,16 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+                     return behaviorcontrol.tryStart(level, body, timestamp);
+                 }).findFirst();
+             }
++
++            @Override
++            <E extends LivingEntity> void applyEntries(List<ShufflingList.WeightedEntry<BehaviorControl<? super E>>> entries, ServerLevel level, E body, long timestamp) {
++                for (int i = 0, n = entries.size(); i < n; ++i) {
++                    BehaviorControl<? super E> behaviorcontrol = entries.get(i).getData();
++                    if (behaviorcontrol.getStatus() == Behavior.Status.STOPPED && behaviorcontrol.tryStart(level, body, timestamp)) {
++                        return;
++                    }
++                }
++            }
+         },
+         TRY_ALL {
+             @Override
+@@ -145,10 +174,22 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+                     behaviorcontrol.tryStart(level, body, timestamp);
+                 });
+             }
++
++            @Override
++            <E extends LivingEntity> void applyEntries(List<ShufflingList.WeightedEntry<BehaviorControl<? super E>>> entries, ServerLevel level, E body, long timestamp) {
++                for (int i = 0, n = entries.size(); i < n; ++i) {
++                    BehaviorControl<? super E> behaviorcontrol = entries.get(i).getData();
++                    if (behaviorcontrol.getStatus() == Behavior.Status.STOPPED) {
++                        behaviorcontrol.tryStart(level, body, timestamp);
++                    }
++                }
++            }
+         };
+ 
+         private RunningPolicy() {}
+ 
+         public abstract <E extends LivingEntity> void apply(Stream<BehaviorControl<? super E>> behaviors, ServerLevel level, E body, long timestamp);
++
++        abstract <E extends LivingEntity> void applyEntries(List<ShufflingList.WeightedEntry<BehaviorControl<? super E>>> entries, ServerLevel level, E body, long timestamp);
+     }
+ }

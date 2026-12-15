@@ -1,0 +1,204 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index dd0ca5f3e..32cf407ee 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -8,6 +8,7 @@ import com.google.common.collect.Lists;
+ import java.util.List;
+ import java.util.Set;
+ import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
+ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.network.chat.Component;
+ import net.minecraft.server.level.ChunkMap;
+@@ -73,7 +74,8 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+     protected Entity entity;
+     private final EntityType entityType;
+     private EntityDamageEvent lastDamageEvent;
+-    private final CraftPersistentDataContainer persistentDataContainer = new CraftPersistentDataContainer(DATA_TYPE_REGISTRY);
++    private static final Pose[] POSES = Pose.values(); // PillowMC: avoid enum array clone in getPose()
++    private volatile CraftPersistentDataContainer persistentDataContainer; // PillowMC: thread-safe lazy allocation on first PDC access or non-empty NBT load
+ 
+     public CraftEntity(final CraftServer server, final Entity entity) {
+         this.server = server;
+@@ -231,18 +233,114 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         return teleport(destination.getLocation(), cause);
+     }
+ 
++    // PillowMC start - Paper Tier 1 API compatibility
++    @Override
++    public CompletableFuture<Boolean> teleportAsync(Location loc, TeleportCause cause) {
++        Preconditions.checkArgument(loc != null, "location cannot be null");
++        Preconditions.checkArgument(cause != null, "cause cannot be null");
++        loc.checkFinite();
++        if (this instanceof CraftPlayer) {
++            Preconditions.checkArgument(loc.getWorld() != null, "location.world");
++        }
++        final Location locationClone = loc.clone();
++        final net.minecraft.server.MinecraftServer mcServer = server.getServer();
++        World initialWorld = locationClone.getWorld();
++        if (initialWorld == null && !server.isPrimaryThread()) {
++            // Avoid reading mutable entity world state off the primary thread.
++            if (mcServer.isStopped()) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++            try {
++                return CompletableFuture.supplyAsync(() -> {
++                    if (entity.isRemoved()) {
++                        return CompletableFuture.completedFuture(Boolean.FALSE);
++                    }
++                    locationClone.setWorld(getWorld());
++                    return this.teleportAsyncWithWorld(locationClone, cause, mcServer);
++                }, mcServer::executeIfPossible).thenCompose(f -> f);
++            } catch (java.util.concurrent.RejectedExecutionException rejected) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++        }
++        if (initialWorld == null) {
++            locationClone.setWorld(getWorld());
++        }
++        return this.teleportAsyncWithWorld(locationClone, cause, mcServer);
++    }
++
++    private CompletableFuture<Boolean> teleportAsyncWithWorld(Location locationClone, TeleportCause cause, net.minecraft.server.MinecraftServer mcServer) {
++        World targetWorld = locationClone.getWorld();
++        if (targetWorld == null) {
++            return CompletableFuture.completedFuture(Boolean.FALSE);
++        }
++        if (targetWorld instanceof CraftWorld cw && cw.getHandle().getChunkSource().isClosed()) {
++            return CompletableFuture.completedFuture(Boolean.FALSE);
++        }
++        CompletableFuture<org.bukkit.Chunk> chunkFuture = targetWorld.getChunkAtAsyncUrgently(locationClone);
++        if (chunkFuture.isDone() && !chunkFuture.isCompletedExceptionally() && server.isPrimaryThread()) {
++            org.bukkit.Chunk chunk = chunkFuture.getNow(null);
++            if (chunk == null) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++            return CompletableFuture.completedFuture(this.performTeleportAsyncMainThread(locationClone, cause));
++        }
++        return chunkFuture.thenCompose(chunk -> {
++            if (chunk == null) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++            if (mcServer.isSameThread()) {
++                // Run inline before ServerChunkCache releases the ASYNC_LOAD ticket in its finally block.
++                return CompletableFuture.completedFuture(this.performTeleportAsyncMainThread(locationClone, cause));
++            }
++            if (mcServer.isStopped()) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++            try {
++                return CompletableFuture.supplyAsync(() -> this.performTeleportAsyncMainThread(locationClone, cause), mcServer::executeIfPossible);
++            } catch (java.util.concurrent.RejectedExecutionException rejected) {
++                return CompletableFuture.completedFuture(Boolean.FALSE);
++            }
++        });
++    }
++
++    private boolean performTeleportAsyncMainThread(Location locationClone, TeleportCause cause) {
++        World targetWorld = locationClone.getWorld();
++        if (targetWorld == null || server.getWorld(targetWorld.getUID()) == null) {
++            return false;
++        }
++        if (!(targetWorld instanceof CraftWorld cw) || cw.getHandle().getChunkSource().isClosed()) {
++            return false;
++        }
++        if (!(this instanceof CraftPlayer) && !targetWorld.equals(getWorld())) {
++            if (this instanceof CraftLivingEntity living && living.getHealth() == 0) {
++                return false;
++            }
++            if (entity.isVehicle() || entity.isRemoved()) {
++                return false;
++            }
++            entity.stopRiding();
++            Preconditions.checkState(!entity.generation, "Cannot teleport entity to an other world during world generation");
++            return entity.teleport(new TeleportTransition(
++                    cw.getHandle(),
++                    CraftLocation.toVec3D(locationClone),
++                    Vec3.ZERO,
++                    locationClone.getYaw(),
++                    locationClone.getPitch(),
++                    Set.of(),
++                    TeleportTransition.DO_NOTHING,
++                    cause
++            )) != null;
++        }
++        return this.teleport(locationClone, cause);
++    }
++    // PillowMC end
++
+     @Override
+     public List<org.bukkit.entity.Entity> getNearbyEntities(double x, double y, double z) {
+         Preconditions.checkState(!entity.generation, "Cannot get nearby entities during world generation");
+         org.spigotmc.AsyncCatcher.catchOp("getNearbyEntities"); // Spigot
+ 
+-        List<Entity> notchEntityList = entity.level().getEntities(entity, entity.getBoundingBox().inflate(x, y, z), Predicates.alwaysTrue());
+-        List<org.bukkit.entity.Entity> bukkitEntityList = new java.util.ArrayList<org.bukkit.entity.Entity>(notchEntityList.size());
+-
+-        for (Entity e : notchEntityList) {
+-            bukkitEntityList.add(e.getBukkitEntity());
+-        }
+-        return bukkitEntityList;
++        return ((CraftWorld) getWorld()).collectNearbyEntities(entity, entity.getBoundingBox().inflate(x, y, z));
+     }
+ 
+     @Override
+@@ -458,8 +556,15 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+         return CraftSound.minecraftToBukkit(getHandle().getSwimHighSpeedSplashSound0());
+     }
+ 
++    public final Entity pillowRawHandle() {
++        return this.entity;
++    }
++
+     public void setHandle(final Entity entity) {
+         this.entity = entity;
++        if (this.getClass() == CraftPlayer.class && entity instanceof net.minecraft.server.level.ServerPlayer sp && sp.pillowRawBukkitEntity() == this) {
++            sp.pillowBukkitHealth = ((CraftPlayer) this).pillowRawHealth();
++        }
+     }
+ 
+     @Override
+@@ -770,12 +875,25 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+     @Override
+     public CraftPersistentDataContainer getPersistentDataContainer() {
+-        return persistentDataContainer;
++        CraftPersistentDataContainer container = this.persistentDataContainer;
++        if (container != null) {
++            return container;
++        }
++        return this.getOrCreatePersistentDataContainer();
++    }
++
++    private synchronized CraftPersistentDataContainer getOrCreatePersistentDataContainer() {
++        CraftPersistentDataContainer container = this.persistentDataContainer;
++        if (container == null) {
++            container = new CraftPersistentDataContainer(DATA_TYPE_REGISTRY);
++            this.persistentDataContainer = container;
++        }
++        return container;
+     }
+ 
+     @Override
+     public Pose getPose() {
+-        return Pose.values()[getHandle().getPose().ordinal()];
++        return POSES[getHandle().getPose().ordinal()];
+     }
+ 
+     @Override
+@@ -830,13 +948,13 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+     }
+ 
+     public void storeBukkitValues(ValueOutput output) {
+-        if (!this.persistentDataContainer.isEmpty()) {
++        if (this.persistentDataContainer != null && !this.persistentDataContainer.isEmpty()) {
+             this.persistentDataContainer.store(output.child("BukkitValues"));
+         }
+     }
+ 
+     public void readBukkitValues(ValueInput input) {
+-        input.child("BukkitValues").ifPresent((base) -> this.persistentDataContainer.putAll(base));
++        input.child("BukkitValues").ifPresent((base) -> this.getPersistentDataContainer().putAll(base));
+     }
+ 
+     protected CompoundTag save() {

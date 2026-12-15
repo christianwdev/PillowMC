@@ -1,0 +1,101 @@
+diff --git a/src/main/java/net/minecraft/world/level/material/LavaFluid.java b/src/main/java/net/minecraft/world/level/material/LavaFluid.java
+index 67b36471e..0a5ae126b 100644
+--- a/src/main/java/net/minecraft/world/level/material/LavaFluid.java
++++ b/src/main/java/net/minecraft/world/level/material/LavaFluid.java
+@@ -71,32 +71,33 @@ public abstract class LavaFluid extends FlowingFluid {
+ 
+     }
+ 
++    private static final Direction[] DIRECTIONS = Direction.values();
++
+     @Override
+     public void randomTick(ServerLevel level, BlockPos pos, FluidState fluidState, RandomSource random) {
+         if (level.canSpreadFireAround(pos)) {
+             int i = random.nextInt(3);
+ 
+             if (i > 0) {
+-                BlockPos blockpos1 = pos;
++                BlockPos.MutableBlockPos mpos = pos.mutable();
+ 
+                 for (int j = 0; j < i; ++j) {
+-                    blockpos1 = blockpos1.offset(random.nextInt(3) - 1, 1, random.nextInt(3) - 1);
+-                    if (!level.isLoaded(blockpos1)) {
++                    mpos.move(random.nextInt(3) - 1, 1, random.nextInt(3) - 1);
++                    if (!level.isLoaded(mpos)) {
+                         return;
+                     }
+ 
+-                    BlockState blockstate = level.getBlockState(blockpos1);
++                    BlockState blockstate = level.getBlockState(mpos);
+ 
+                     if (blockstate.isAir()) {
+-                        if (this.hasFlammableNeighbours(level, blockpos1)) {
++                        if (this.hasFlammableNeighbours(level, mpos)) {
++                            BlockPos target = mpos.immutable();
+                             // CraftBukkit start - Prevent lava putting something on fire
+-                            if (level.getBlockState(blockpos1).getBlock() != Blocks.FIRE) {
+-                                if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, blockpos1, pos).isCancelled()) {
+-                                    continue;
+-                                }
++                            if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, target, pos).isCancelled()) {
++                                continue;
+                             }
+                             // CraftBukkit end
+-                            level.setBlockAndUpdate(blockpos1, BaseFireBlock.getState(level, blockpos1));
++                            level.setBlockAndUpdate(target, BaseFireBlock.getState(level, target));
+                             return;
+                         }
+                     } else if (blockstate.blocksMotion()) {
+@@ -104,23 +105,30 @@ public abstract class LavaFluid extends FlowingFluid {
+                     }
+                 }
+             } else {
++                BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++                BlockPos.MutableBlockPos upPos = new BlockPos.MutableBlockPos();
++                int px = pos.getX();
++                int py = pos.getY();
++                int pz = pos.getZ();
++
+                 for (int k = 0; k < 3; ++k) {
+-                    BlockPos blockpos2 = pos.offset(random.nextInt(3) - 1, 0, random.nextInt(3) - 1);
++                    int tx = px + random.nextInt(3) - 1;
++                    int tz = pz + random.nextInt(3) - 1;
++                    mpos.set(tx, py, tz);
+ 
+-                    if (!level.isLoaded(blockpos2)) {
++                    if (!level.isLoaded(mpos)) {
+                         return;
+                     }
+ 
+-                    if (level.isEmptyBlock(blockpos2.above()) && this.isFlammable(level, blockpos2)) {
++                    upPos.set(tx, py + 1, tz);
++                    if (level.isEmptyBlock(upPos) && this.isFlammable(level, mpos)) {
++                        BlockPos up = upPos.immutable();
+                         // CraftBukkit start - Prevent lava putting something on fire
+-                        BlockPos up = blockpos2.above();
+-                        if (level.getBlockState(up).getBlock() != Blocks.FIRE) {
+-                            if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, up, pos).isCancelled()) {
+-                                continue;
+-                            }
++                        if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, up, pos).isCancelled()) {
++                            continue;
+                         }
+                         // CraftBukkit end
+-                        level.setBlockAndUpdate(blockpos2.above(), BaseFireBlock.getState(level, blockpos2));
++                        level.setBlockAndUpdate(up, BaseFireBlock.getState(level, mpos));
+                     }
+                 }
+             }
+@@ -136,8 +144,10 @@ public abstract class LavaFluid extends FlowingFluid {
+     }
+ 
+     private boolean hasFlammableNeighbours(LevelReader level, BlockPos pos) {
+-        for (Direction direction : Direction.values()) {
+-            if (this.isFlammable(level, pos.relative(direction))) {
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        for (Direction direction : DIRECTIONS) {
++            mpos.setWithOffset(pos, direction);
++            if (this.isFlammable(level, mpos)) {
+                 return true;
+             }
+         }

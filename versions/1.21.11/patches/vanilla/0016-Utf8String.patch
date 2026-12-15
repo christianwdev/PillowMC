@@ -1,0 +1,35 @@
+diff --git a/src/main/java/net/minecraft/network/Utf8String.java b/src/main/java/net/minecraft/network/Utf8String.java
+index 10551ca..782a7c8 100644
+--- a/src/main/java/net/minecraft/network/Utf8String.java
++++ b/src/main/java/net/minecraft/network/Utf8String.java
+@@ -44,6 +44,22 @@ public class Utf8String {
+ 
+             throw new EncoderException("String too big (was " + j + " characters, max " + maxLength + ")");
+         } else {
++            // PillowMC: zero-alloc exact-length UTF-8 write for String on AbstractByteBuf (avoids temp ByteBuf + copy)
++            Class<?> outClass = output.getClass();
++            ByteBuf target = (outClass == FriendlyByteBuf.class || outClass == RegistryFriendlyByteBuf.class)
++                    ? ((FriendlyByteBuf) output).pillowSource() : output;
++            if (value instanceof String s && target instanceof io.netty.buffer.AbstractByteBuf) {
++                int l = ByteBufUtil.utf8Bytes(s);
++                int i1 = ByteBufUtil.utf8MaxBytes(maxLength);
++                if (l > i1) {
++                    throw new EncoderException("String too big (was " + l + " bytes encoded, max " + i1 + ")");
++                }
++                VarInt.write(target, l);
++                if (l > 0) {
++                    ByteBufUtil.reserveAndWriteUtf8(target, s, l);
++                }
++                return;
++            }
+             int k = ByteBufUtil.utf8MaxBytes(value);
+             ByteBuf bytebuf1 = output.alloc().buffer(k);
+ 
+@@ -60,7 +76,6 @@ public class Utf8String {
+             } finally {
+                 bytebuf1.release();
+             }
+-
+         }
+     }
+ }
