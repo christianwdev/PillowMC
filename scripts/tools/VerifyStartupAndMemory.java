@@ -339,16 +339,16 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(readerErr.get() instanceof IllegalStateException && readerErr.get().getCause() == rootBoom,
                 "Failed reader must observe IllegalStateException wrapping root failure, got " + readerErr.get());
 
-        // 1d. Partial executor rejection must drain already-accepted workers before publishing failure (race-free flag before r.run())
+        // 1d. Partial executor rejection must drain already-accepted workers before throwing (prove via suppressed worker NPE)
         Blocks.PillowDeferredCache.StateMachine smDrain = new Blocks.PillowDeferredCache.StateMachine();
         Block[] sampleBlocks = {Blocks.STONE, Blocks.OAK_STAIRS, Blocks.WATER, Blocks.GLASS};
-        AtomicBoolean acceptedWorkerFinished = new AtomicBoolean(false);
+        Block[] drainPoisonBlocks = {null, Blocks.OAK_STAIRS, Blocks.WATER, Blocks.GLASS};
         AtomicInteger submissions = new AtomicInteger(0);
         ExecutorService backingPool = Executors.newFixedThreadPool(2);
         try {
-            boolean rejectedAsExpected = false;
+            IllegalStateException caughtReject = null;
             try {
-                smDrain.runParallelInit(sampleBlocks, 4, (r) -> {
+                smDrain.runParallelInit(drainPoisonBlocks, 4, (r) -> {
                     int idx = submissions.getAndIncrement();
                     if (idx == 0) {
                         backingPool.execute(() -> {
@@ -357,7 +357,6 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                             } catch (InterruptedException ignored) {
                                 Thread.currentThread().interrupt();
                             }
-                            acceptedWorkerFinished.set(true);
                             r.run();
                         });
                     } else {
@@ -365,10 +364,18 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     }
                 });
             } catch (IllegalStateException ex) {
-                rejectedAsExpected = "second-submission-rejected".equals(ex.getMessage());
+                caughtReject = ex;
             }
-            check(rejectedAsExpected, "Expected second-submission-rejected exception");
-            check(acceptedWorkerFinished.get(), "Accepted worker 0 must be drained BEFORE runParallelInit returns/throws");
+            check(caughtReject != null && "second-submission-rejected".equals(caughtReject.getMessage()),
+                    "Expected second-submission-rejected exception");
+            boolean suppressedNpeFound = false;
+            for (Throwable sup : caughtReject.getSuppressed()) {
+                if (sup instanceof NullPointerException) {
+                    suppressedNpeFound = true;
+                    break;
+                }
+            }
+            check(suppressedNpeFound, "Accepted worker 0 must finish and attach its suppressed NPE BEFORE runParallelInit throws");
 
             // 1e. Actual in-worker exception (NullPointerException inside worker slice) propagates cleanly
             Block[] poisonedBlocks = {null, Blocks.STONE};
