@@ -66,7 +66,7 @@ class AotTests(unittest.TestCase):
                 aot.command(info, root, "classpath-aot", True)
 
     def test_pair_order_and_cpu_allowance(self):
-        with patch.object(aot.os, "sched_getaffinity", return_value={1, 3, 9}), patch.object(aot, "trial") as trial:
+        with patch.object(aot.os, "sched_getaffinity", return_value={1, 3, 9}, create=True), patch.object(aot, "trial") as trial:
             aot.measure(None, None, [3, 9])
             calls = [c.args[2:] for c in trial.call_args_list]
             expected = [(key, many, reverse, [1, 3, 9] if many else [9 if reverse else 3])
