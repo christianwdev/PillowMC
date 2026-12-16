@@ -428,7 +428,7 @@ index 75f9717..bc7bee3 100644
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
              return this.submitThrowingTask(() -> {
-@@ -194,85 +445,310 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,85 +445,315 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
@@ -559,7 +559,9 @@ index 75f9717..bc7bee3 100644
 +    private static final int REGION_BATCH_LIMIT = 128;
 +    private static final int BACKLOG_REGION_FLUSH_THRESHOLD = 128;
 +    private static final int BACKLOG_TOTAL_FLUSH_THRESHOLD = 256;
++    private static final int BACKLOG_HARD_FLUSH_THRESHOLD = 512;
 +    private static final int BACKLOG_STORES_FLUSH_THRESHOLD = 128;
++    private static final int BACKLOG_TOTAL_PACE_STORES = 32;
 +
 +    private void putPendingWrite(ChunkPos pos, IOWorker.PendingStore pending) {
 +        long rk = ChunkPos.asLong(pos.getRegionX(), pos.getRegionZ());
@@ -586,8 +588,11 @@ index 75f9717..bc7bee3 100644
 +            this.storesSinceLastFlush = 0;
 +            return;
 +        }
-+        if (++this.storesSinceLastFlush >= BACKLOG_STORES_FLUSH_THRESHOLD
-+                || this.pendingWrites.size() >= BACKLOG_TOTAL_FLUSH_THRESHOLD) {
++        int stores = ++this.storesSinceLastFlush;
++        int totalPending = this.pendingWrites.size();
++        if (totalPending >= BACKLOG_HARD_FLUSH_THRESHOLD
++                || stores >= BACKLOG_STORES_FLUSH_THRESHOLD
++                || (totalPending >= BACKLOG_TOTAL_FLUSH_THRESHOLD && stores >= BACKLOG_TOTAL_PACE_STORES)) {
 +            this.storePendingChunkOnce();
 +            return;
 +        }

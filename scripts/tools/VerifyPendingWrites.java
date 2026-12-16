@@ -297,7 +297,54 @@ public final class VerifyPendingWrites {
                 throw new AssertionError("Supplier Error did not complete storePrecompressed future exceptionally");
             }
         }
-        System.out.println("Interleaved 4-region batching, FIFO anti-starvation, sync-failure propagation & error handling passed");
+
+        // 4) Sustained sparse-region FOREGROUND saturation (1 chunk per distinct region) MUST remain strictly
+        //    bounded at <= BACKLOG_HARD_FLUSH_THRESHOLD (512) even while BACKGROUND never gets a turn!
+        Path sparseDir = Files.createDirectories(root.resolve("sparse_bound"));
+        var pwFieldSparse = IOWorker.class.getDeclaredField("pendingWrites");
+        pwFieldSparse.setAccessible(true);
+        try (IOWorker worker = new IOWorker(info, sparseDir, false)) {
+            CompletableFuture<Void> headEntered = new CompletableFuture<>();
+            CompletableFuture<Void> headGate = new CompletableFuture<>();
+            CompletableFuture<Void> probeEntered = new CompletableFuture<>();
+            CompletableFuture<Void> tailGate = new CompletableFuture<>();
+            worker.store(new ChunkPos(0, 0), () -> {
+                headEntered.complete(null);
+                headGate.join();
+                return version(1);
+            });
+            int observedPending = -1;
+            try {
+                await(headEntered);
+                // Queue 650 distinct regions (1 uncompressed store per region -> each drain retires 1 entry)
+                for (int r = 1; r <= 650; r++) {
+                    worker.store(new ChunkPos(r << 5, 0), version(r));
+                }
+                // Probe task runs at FOREGROUND right after all 650 stores, BEFORE BACKGROUND can ever run!
+                java.util.concurrent.atomic.AtomicInteger measured = new java.util.concurrent.atomic.AtomicInteger(-1);
+                worker.store(new ChunkPos(999 << 5, 0), () -> {
+                    try {
+                        measured.set(((java.util.Map<?, ?>) pwFieldSparse.get(worker)).size());
+                    } catch (IllegalAccessException e) {
+                        throw new AssertionError(e);
+                    }
+                    probeEntered.complete(null);
+                    tailGate.join();
+                    return version(999);
+                });
+                headGate.complete(null);
+                await(probeEntered);
+                observedPending = measured.get();
+                if (observedPending < 0 || observedPending > 512) {
+                    throw new AssertionError("Sparse FOREGROUND saturation grew pendingWrites unbounded: " + observedPending);
+                }
+            } finally {
+                headGate.complete(null);
+                tailGate.complete(null);
+            }
+            await(worker.synchronize(true));
+        }
+        System.out.println("Interleaved 4-region batching, FIFO anti-starvation, sparse backlog cap, sync-failure propagation & error handling passed");
     }
 
     private static void verifyRegionFileBatchCoalescing(Path root) throws Exception {
@@ -349,13 +396,82 @@ public final class VerifyPendingWrites {
                 throw new AssertionError("writePrecompressedBatch unexpectedly returned false");
             }
         }
-        // Reopen from disk and verify every record reads back identically
+        // Reopen from disk and verify every record reads back identically, then verify reopened 1-sector
+        // mayBeExternalSlots and genuine .mcc -> inline transitions stay on the coalesced batch path!
+        var mayBeExtField = RegionFile.class.getDeclaredField("mayBeExternalSlots");
+        mayBeExtField.setAccessible(true);
         try (RegionFile rf = new RegionFile(info, mca, dir, true)) {
             for (var e : expected.entrySet()) {
                 CompoundTag actual = rf.readChunkNbt(e.getKey());
                 if (!e.getValue().equals(actual)) {
                     throw new AssertionError("Coalesced RegionFile readback mismatch at " + e.getKey());
                 }
+            }
+            java.util.BitSet mayBeExt = (java.util.BitSet) mayBeExtField.get(rf);
+            ChunkPos r1 = new ChunkPos(0, 0);
+            ChunkPos r2 = new ChunkPos(2, 0);
+            int s1 = r1.getRegionLocalX() + r1.getRegionLocalZ() * 32;
+            int s2 = r2.getRegionLocalX() + r2.getRegionLocalZ() * 32;
+            if (!mayBeExt.get(s1) || !mayBeExt.get(s2)) {
+                throw new AssertionError("Expected loadHeader() to mark reopened 1-sector target slots s1=" + s1 + ", s2=" + s2);
+            }
+            // Overwrite reopened 1-sector slots (0,0) and (2,0) in a coalesced batch -> MUST return true & clear bits!
+            CompoundTag t1 = version(71001);
+            CompoundTag t2 = version(71002);
+            List<ChunkPos> reopenPos = List.of(r1, r2);
+            List<byte[]> reopenPayloads = List.of(
+                    java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(t1)),
+                    java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(t2)));
+            if (!rf.writePrecompressedBatch(reopenPos, reopenPayloads)) {
+                throw new AssertionError("writePrecompressedBatch bailed out on reopened 1-sector mayBeExternalSlots");
+            }
+            if (mayBeExt.get(s1) || mayBeExt.get(s2)) {
+                throw new AssertionError("writePrecompressedBatch did not clear mayBeExternalSlots after inline commit");
+            }
+            expected.put(r1, t1);
+            expected.put(r2, t2);
+        }
+        // Reopen mca again and verify the reopened-batch replacements persisted cleanly!
+        try (RegionFile rf = new RegionFile(info, mca, dir, true)) {
+            for (var e : expected.entrySet()) {
+                CompoundTag actual = rf.readChunkNbt(e.getKey());
+                if (!e.getValue().equals(actual)) {
+                    throw new AssertionError("Post-reopen batch readback mismatch at " + e.getKey());
+                }
+            }
+        }
+
+        // Verify genuine external .mcc chunk -> inline transition inside writePrecompressedBatch deletes obsolete .mcc!
+        Path extMca = dir.resolve("r.2.0.mca");
+        ChunkPos extPos = new ChunkPos(64, 0);
+        ChunkPos peerPos = new ChunkPos(65, 0);
+        Path mccPath = dir.resolve("c.64.0.mcc");
+        try (RegionFile rf = new RegionFile(info, extMca, dir, true)) {
+            CompoundTag huge = version(80001);
+            byte[] rndHuge = new byte[1060 * 1024]; // > 255 sectors incompressible -> forces external .mcc
+            rng.nextBytes(rndHuge);
+            huge.putByteArray("huge", rndHuge);
+            rf.writePrecompressed(extPos, java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(huge)));
+            if (!Files.isRegularFile(mccPath)) {
+                throw new AssertionError("Expected external .mcc file to exist: " + mccPath);
+            }
+        }
+        CompoundTag smallReplacement = version(80002);
+        CompoundTag peerTag = version(80003);
+        try (RegionFile rf = new RegionFile(info, extMca, dir, true)) {
+            if (!rf.writePrecompressedBatch(
+                    List.of(extPos, peerPos),
+                    List.of(java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(smallReplacement)),
+                            java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(peerTag))))) {
+                throw new AssertionError("writePrecompressedBatch bailed out on external .mcc -> inline transition");
+            }
+            if (Files.exists(mccPath)) {
+                throw new AssertionError("writePrecompressedBatch left obsolete .mcc file behind after inline commit");
+            }
+        }
+        try (RegionFile rf = new RegionFile(info, extMca, dir, true)) {
+            if (!smallReplacement.equals(rf.readChunkNbt(extPos)) || !peerTag.equals(rf.readChunkNbt(peerPos))) {
+                throw new AssertionError("Readback mismatch after external .mcc -> inline batch transition");
             }
         }
         // Verify injected write failure rolls back cleanly without corrupting committed records

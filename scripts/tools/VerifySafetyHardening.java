@@ -937,14 +937,21 @@ public final class VerifySafetyHardening {
                 writeM.invoke(rf, p0, java.nio.ByteBuffer.wrap(huge));
                 Path mcc = dir.resolve("c.0.0.mcc");
                 check(Files.isRegularFile(mcc), "expected external c.0.0.mcc file");
-                // Batch touching p0 MUST return false while mayBeExternalSlots is set
-                check(!(boolean) batchM.invoke(rf, List.of(p0), List.of(smallPayload)),
-                        "writePrecompressedBatch must reject slot with external .mcc file");
-                // Overwriting p0 with small internal payload via normal write() must delete .mcc AND re-enable batching
-                writeM.invoke(rf, p0, java.nio.ByteBuffer.wrap(smallPayload));
-                check(!Files.exists(mcc), "overwriting external chunk with internal chunk must delete c.0.0.mcc");
+                // Incoming oversized (>= 256 sectors) payload MUST still be rejected by writePrecompressedBatch
+                check(!(boolean) batchM.invoke(rf, List.of(p0), List.of(huge)),
+                        "writePrecompressedBatch must reject oversized (>=256-sector) incoming payload");
+                // Overwriting an external slot with a small inline payload via writePrecompressedBatch MUST succeed,
+                // commit the inline header (forcing durability when sync=false), delete the obsolete .mcc file, and clear mayBeExternalSlots!
+                Field mayBeExtField = RegionFile.class.getDeclaredField("mayBeExternalSlots");
+                mayBeExtField.setAccessible(true);
+                java.util.BitSet mayBeExt = (java.util.BitSet) mayBeExtField.get(rf);
+                check(mayBeExt.get(0), "expected mayBeExternalSlots bit 0 to be set for external chunk");
                 check((boolean) batchM.invoke(rf, List.of(p0), List.of(smallPayload)),
-                        "slot must resume batching after external .mcc cleanup");
+                        "writePrecompressedBatch must handle external .mcc -> inline transition cleanly");
+                check(!Files.exists(mcc), "batch overwriting external chunk with internal chunk must delete c.0.0.mcc");
+                check(!mayBeExt.get(0), "batch external .mcc -> inline transition must clear mayBeExternalSlots bit 0");
+                check((boolean) batchM.invoke(rf, List.of(p0), List.of(smallPayload)),
+                        "slot must continue batching after external .mcc cleanup");
             }
         } finally {
             try (var stream = Files.walk(dir)) {
