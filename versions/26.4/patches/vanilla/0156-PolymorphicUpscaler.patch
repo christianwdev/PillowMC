@@ -1,0 +1,383 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java
+index 4956f88..98bd126 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java
+@@ -21,14 +21,44 @@ public record PolymorphicUpscaler(UpscaleFunction.Mode modeX, UpscaleFunction.Mo
+     @Override
+     public void doUpscale(Upscaler.AxisPlan x, Upscaler.AxisPlan y, Upscaler.AxisPlan z, DensityBuffer outputBuffer, DensityVolume outputVolume, DensityBuffer cellBuffer, DensityVolume cellVolume) {
+         if (x.mode() == this.modeX && y.mode() == this.modeY && z.mode() == this.modeZ && x.cellSize() == this.cellSizeX && y.cellSize() == this.cellSizeY && z.cellSize() == this.cellSizeZ) {
++            // PillowMC start - zero-allocation specialized direct-array trilinear & 2D bilinear kernels (bit-exact IEEE-754 parity)
++            final int cxCount = x.cellOutputCount();
++            final int cyCount = y.cellOutputCount();
++            final int czCount = z.cellOutputCount();
++            if (this.modeX == UpscaleFunction.Mode.INTERPOLATE_LINEAR && this.modeZ == UpscaleFunction.Mode.INTERPOLATE_LINEAR
++                    && x.minCellOutput() == 0 && z.minCellOutput() == 0
++                    && cxCount * this.cellSizeX == outputVolume.sizeX()
++                    && czCount * this.cellSizeZ == outputVolume.sizeZ()
++                    && cxCount < cellVolume.sizeX()
++                    && czCount < cellVolume.sizeZ()) {
++                if (this.modeY == UpscaleFunction.Mode.INTERPOLATE_LINEAR && cyCount < cellVolume.sizeY()) {
++                    if (y.minCellOutput() == 0 && cyCount * this.cellSizeY == outputVolume.sizeY()) {
++                        if (this.cellSizeX == 4 && this.cellSizeZ == 4 && this.cellSizeY == 8) {
++                            this.doUpscaleTrilinear4x8x4(cxCount, cyCount, czCount, outputBuffer.rawValues(), outputVolume, cellBuffer.rawValues(), cellVolume);
++                            return;
++                        }
++                        this.doUpscaleTrilinearAligned(cxCount, cyCount, czCount, outputBuffer.rawValues(), outputVolume, cellBuffer.rawValues(), cellVolume);
++                        return;
++                    }
++                    this.doUpscaleTrilinearUnalignedY(cxCount, cyCount, czCount, y.minCellOutput(), outputBuffer.rawValues(), outputVolume, cellBuffer.rawValues(), cellVolume);
++                    return;
++                }
++                if (this.modeY == UpscaleFunction.Mode.NEAREST_NEIGHBOR && this.cellSizeY == 1 && y.minCellOutput() == 0 && cyCount == 1 && outputVolume.sizeY() == 1 && cellVolume.sizeY() >= 1) {
++                    this.doUpscaleBilinear2DAligned(cxCount, czCount, outputBuffer.rawValues(), outputVolume, cellBuffer.rawValues(), cellVolume);
++                    return;
++                }
++            }
++            // PillowMC end
++            final float[] inRaw = cellBuffer.rawValues();
++            final float[] outRaw = outputBuffer.rawValues();
+             float[] afloat = new float[this.sampleCountX * this.sampleCountY * this.sampleCountZ];
+             float[] afloat1 = new float[this.sampleStrideX];
+             float[] afloat2 = new float[this.sampleStrideZ];
+ 
+-            for (int i = 0; i < z.cellOutputCount(); ++i) {
++            for (int i = 0; i < czCount; ++i) {
+                 int j = z.minCellOutput() + i * this.cellSizeZ;
+ 
+-                for (int k = 0; k < x.cellOutputCount(); ++k) {
++                for (int k = 0; k < cxCount; ++k) {
+                     int l = x.minCellOutput() + k * this.cellSizeX;
+ 
+                     for (int i1 = 0; i1 < this.sampleCountX; ++i1) {
+@@ -41,14 +71,14 @@ public record PolymorphicUpscaler(UpscaleFunction.Mode modeX, UpscaleFunction.Mo
+                                 int j2 = Math.min(i2, cellVolume.sizeY() - 1);
+                                 int k2 = i1 * this.sampleStrideX + i2 * this.sampleStrideY + k1 * this.sampleStrideZ;
+ 
+-                                afloat[k2] = cellBuffer.get(cellVolume.indexUnchecked(j1, j2, l1));
++                                afloat[k2] = inRaw[cellVolume.indexUnchecked(j1, j2, l1)];
+                             }
+                         }
+                     }
+ 
+-                    this.fillCell(outputBuffer, outputVolume, l, y.minCellOutput(), j, afloat, afloat1, afloat2);
++                    this.fillCellRaw(outRaw, outputVolume, l, y.minCellOutput(), j, afloat, afloat1, afloat2);
+ 
+-                    for (int l2 = 1; l2 < y.cellOutputCount(); ++l2) {
++                    for (int l2 = 1; l2 < cyCount; ++l2) {
+                         int i3 = y.minCellOutput() + l2 * this.cellSizeY;
+                         int j3 = this.sampleCountY - 1;
+                         int k3 = Math.min(l2 + j3, cellVolume.sizeY() - 1);
+@@ -66,11 +96,11 @@ public record PolymorphicUpscaler(UpscaleFunction.Mode modeX, UpscaleFunction.Mo
+                                     afloat[j5 - this.sampleStrideY] = afloat[j5];
+                                 }
+ 
+-                                afloat[l4 + j3 * this.sampleStrideY] = cellBuffer.get(cellVolume.indexUnchecked(i4, k3, k4));
++                                afloat[l4 + j3 * this.sampleStrideY] = inRaw[cellVolume.indexUnchecked(i4, k3, k4)];
+                             }
+                         }
+ 
+-                        this.fillCell(outputBuffer, outputVolume, l, i3, j, afloat, afloat1, afloat2);
++                        this.fillCellRaw(outRaw, outputVolume, l, i3, j, afloat, afloat1, afloat2);
+                     }
+                 }
+             }
+@@ -82,6 +112,299 @@ public record PolymorphicUpscaler(UpscaleFunction.Mode modeX, UpscaleFunction.Mo
+         }
+     }
+ 
++    // PillowMC start - bit-exact sequential-streaming trilinear & 2D bilinear kernels (eliminates 24 KB L1D write thrashing & halves XZ math)
++    private void doUpscaleTrilinear4x8x4(int cxCount, int cyCount, int czCount, float[] out, DensityVolume outVol, float[] in, DensityVolume inVol) {
++        final int inStrideX = inVol.strideX();
++        final int inStrideZ = inVol.strideZ();
++        final int outStrideX = outVol.strideX();
++        final int outStrideZ = outVol.strideZ();
++        final float invY = this.cellSizeYInv; // 0.125F
++
++        for (int cx = 0; cx < cxCount; ++cx) {
++            final int outXBase = (cx << 2) * outStrideX;
++            final int inXBase = cx * inStrideX;
++            for (int cz = 0; cz < czCount; ++cz) {
++                final int outColBase = outXBase + (cz << 2) * outStrideZ;
++                final int b00 = inXBase + cz * inStrideZ;
++                final int b01 = b00 + inStrideZ;
++                final int b10 = b00 + inStrideX;
++                final int b11 = b10 + inStrideZ;
++
++                for (int ix = 0; ix < 4; ++ix) {
++                    final float cx2 = ix * 0.25F;
++                    final float cx1 = 1.0F - cx2;
++                    int outZBase = outColBase + ix * outStrideX;
++
++                    for (int iz = 0; iz < 4; ++iz) {
++                        final float cz2 = iz * 0.25F;
++                        final float cz1 = 1.0F - cz2;
++                        int pos = outZBase;
++                        float f1 = cz1 * (cx1 * in[b00] + cx2 * in[b10]) + cz2 * (cx1 * in[b01] + cx2 * in[b11]);
++                        for (int cy = 0; cy < cyCount; ++cy) {
++                            final int c1 = cy + 1;
++                            final float f2 = cz1 * (cx1 * in[b00 + c1] + cx2 * in[b10 + c1]) + cz2 * (cx1 * in[b01 + c1] + cx2 * in[b11 + c1]);
++                            final float f3 = (f2 - f1) * invY;
++                            out[pos]     = f1;
++                            out[pos + 1] = f1 + f3;
++                            out[pos + 2] = f1 + f3 * 2.0F;
++                            out[pos + 3] = f1 + f3 * 3.0F;
++                            out[pos + 4] = f1 + f3 * 4.0F;
++                            out[pos + 5] = f1 + f3 * 5.0F;
++                            out[pos + 6] = f1 + f3 * 6.0F;
++                            out[pos + 7] = f1 + f3 * 7.0F;
++                            pos += 8;
++                            f1 = f2;
++                        }
++                        outZBase += outStrideZ;
++                    }
++                }
++            }
++        }
++    }
++
++    private void doUpscaleTrilinearAligned(int cxCount, int cyCount, int czCount, float[] out, DensityVolume outVol, float[] in, DensityVolume inVol) {
++        final int csX = this.cellSizeX;
++        final int csY = this.cellSizeY;
++        final int csZ = this.cellSizeZ;
++        final int inStrideX = inVol.strideX();
++        final int inStrideZ = inVol.strideZ();
++        final int outStrideX = outVol.strideX();
++        final int outStrideZ = outVol.strideZ();
++        final float invY = this.cellSizeYInv;
++        final Upscaler.Coefficients[] coeffsX = this.coefficientsX;
++        final Upscaler.Coefficients[] coeffsZ = this.coefficientsZ;
++
++        for (int cx = 0; cx < cxCount; ++cx) {
++            final int outXBase = (cx * csX) * outStrideX;
++            final int inXBase = cx * inStrideX;
++            for (int cz = 0; cz < czCount; ++cz) {
++                final int outColBase = outXBase + (cz * csZ) * outStrideZ;
++                final int b00 = inXBase + cz * inStrideZ;
++                final int b01 = b00 + inStrideZ;
++                final int b10 = b00 + inStrideX;
++                final int b11 = b10 + inStrideZ;
++
++                for (int ix = 0; ix < csX; ++ix) {
++                    final Upscaler.Coefficients.Linear lx = (Upscaler.Coefficients.Linear) coeffsX[ix];
++                    final float cx1 = lx.c1();
++                    final float cx2 = lx.c2();
++                    int outZBase = outColBase + ix * outStrideX;
++
++                    for (int iz = 0; iz < csZ; ++iz) {
++                        final Upscaler.Coefficients.Linear lz = (Upscaler.Coefficients.Linear) coeffsZ[iz];
++                        final float cz1 = lz.c1();
++                        final float cz2 = lz.c2();
++                        int pos = outZBase;
++                        float f1 = cz1 * (cx1 * in[b00] + cx2 * in[b10]) + cz2 * (cx1 * in[b01] + cx2 * in[b11]);
++                        for (int cy = 0; cy < cyCount; ++cy) {
++                            final int c1 = cy + 1;
++                            final float f2 = cz1 * (cx1 * in[b00 + c1] + cx2 * in[b10 + c1]) + cz2 * (cx1 * in[b01 + c1] + cx2 * in[b11 + c1]);
++                            final float f3 = (f2 - f1) * invY;
++                            for (int iy = 0; iy < csY; ++iy) {
++                                out[pos + iy] = f1 + f3 * (float) iy;
++                            }
++                            pos += csY;
++                            f1 = f2;
++                        }
++                        outZBase += outStrideZ;
++                    }
++                }
++            }
++        }
++    }
++
++    private void doUpscaleTrilinearUnalignedY(int cxCount, int cyCount, int czCount, int minCellOutY, float[] out, DensityVolume outVol, float[] in, DensityVolume inVol) {
++        final int csX = this.cellSizeX;
++        final int csY = this.cellSizeY;
++        final int csZ = this.cellSizeZ;
++        final int outSizeY = outVol.sizeY();
++        final int inStrideX = inVol.strideX();
++        final int inStrideZ = inVol.strideZ();
++        final int outStrideX = outVol.strideX();
++        final int outStrideZ = outVol.strideZ();
++        final float invY = this.cellSizeYInv;
++        final Upscaler.Coefficients[] coeffsX = this.coefficientsX;
++        final Upscaler.Coefficients[] coeffsZ = this.coefficientsZ;
++
++        for (int cz = 0; cz < czCount; ++cz) {
++            final int outZ0 = cz * csZ;
++            final int inZOff = cz * inStrideZ;
++            for (int cx = 0; cx < cxCount; ++cx) {
++                final int outX0 = cx * csX;
++                final int inBase00 = cx * inStrideX + inZOff;
++                final int inBase01 = inBase00 + inStrideZ;
++                final int inBase10 = inBase00 + inStrideX;
++                final int inBase11 = inBase10 + inStrideZ;
++                final int outColBase = outX0 * outStrideX + outZ0 * outStrideZ;
++
++                float v000 = in[inBase00];
++                float v001 = in[inBase01];
++                float v100 = in[inBase10];
++                float v101 = in[inBase11];
++
++                for (int cy = 0; cy < cyCount; ++cy) {
++                    final int cy1 = cy + 1;
++                    final float v010 = in[inBase00 + cy1];
++                    final float v011 = in[inBase01 + cy1];
++                    final float v110 = in[inBase10 + cy1];
++                    final float v111 = in[inBase11 + cy1];
++                    final int cellOutY = minCellOutY + cy * csY;
++                    final int y0 = csY == 1 ? 0 : Math.max(0, -cellOutY);
++                    final int y1 = csY == 1 ? 0 : Math.min(csY, outSizeY - cellOutY) - 1;
++                    if (y0 <= y1) {
++                        final int outCellBase = outColBase + cellOutY + y0;
++                        for (int ix = 0; ix < csX; ++ix) {
++                            final Upscaler.Coefficients.Linear lx = (Upscaler.Coefficients.Linear) coeffsX[ix];
++                            final float cx1 = lx.c1();
++                            final float cx2 = lx.c2();
++                            final float x00 = cx1 * v000 + cx2 * v100;
++                            final float x10 = cx1 * v010 + cx2 * v110;
++                            final float x01 = cx1 * v001 + cx2 * v101;
++                            final float x11 = cx1 * v011 + cx2 * v111;
++                            int outXOff = outCellBase + ix * outStrideX;
++
++                            for (int iz = 0; iz < csZ; ++iz) {
++                                final Upscaler.Coefficients.Linear lz = (Upscaler.Coefficients.Linear) coeffsZ[iz];
++                                final float cz1 = lz.c1();
++                                final float cz2 = lz.c2();
++                                final float f1 = cz1 * x00 + cz2 * x01;
++                                final float f2 = cz1 * x10 + cz2 * x11;
++                                final float f3 = (f2 - f1) * invY;
++                                int idx = outXOff;
++                                for (int iy = y0; iy <= y1; ++iy) {
++                                    out[idx++] = f1 + f3 * (float) iy;
++                                }
++                                outXOff += outStrideZ;
++                            }
++                        }
++                    }
++
++                    v000 = v010;
++                    v001 = v011;
++                    v100 = v110;
++                    v101 = v111;
++                }
++            }
++        }
++    }
++
++    private void doUpscaleBilinear2DAligned(int cxCount, int czCount, float[] out, DensityVolume outVol, float[] in, DensityVolume inVol) {
++        final int csX = this.cellSizeX;
++        final int csZ = this.cellSizeZ;
++        final int inStrideX = inVol.strideX();
++        final int inStrideZ = inVol.strideZ();
++        final int outStrideX = outVol.strideX();
++        final int outStrideZ = outVol.strideZ();
++        final float invZ = this.cellSizeZInv;
++        final Upscaler.Coefficients[] coeffsX = this.coefficientsX;
++
++        for (int cz = 0; cz < czCount; ++cz) {
++            final int outZ0 = cz * csZ;
++            final int inZOff = cz * inStrideZ;
++            for (int cx = 0; cx < cxCount; ++cx) {
++                final int outX0 = cx * csX;
++                final int inBase00 = cx * inStrideX + inZOff;
++                final float v00 = in[inBase00];
++                final float v01 = in[inBase00 + inStrideZ];
++                final float v10 = in[inBase00 + inStrideX];
++                final float v11 = in[inBase00 + inStrideX + inStrideZ];
++                int outXOff = outX0 * outStrideX + outZ0 * outStrideZ;
++
++                for (int ix = 0; ix < csX; ++ix) {
++                    final Upscaler.Coefficients.Linear lx = (Upscaler.Coefficients.Linear) coeffsX[ix];
++                    final float cx1 = lx.c1();
++                    final float cx2 = lx.c2();
++                    final float f = cx1 * v00 + cx2 * v10;
++                    final float f1 = cx1 * v01 + cx2 * v11;
++                    final float f2 = (f1 - f) * invZ;
++                    int idx = outXOff;
++                    for (int iz = 0; iz < csZ; ++iz) {
++                        out[idx] = f + f2 * (float) iz;
++                        idx += outStrideZ;
++                    }
++                    outXOff += outStrideX;
++                }
++            }
++        }
++    }
++
++    private void fillCellRaw(float[] outRaw, DensityVolume outputVolume, int cellOutputX, int cellOutputY, int cellOutputZ, float[] samples, float[] scratchSamplesX, float[] scratchSamplesZ) {
++        int l = this.cellSizeX == 1 ? 0 : Math.max(0, -cellOutputX);
++        int i1 = this.cellSizeY == 1 ? 0 : Math.max(0, -cellOutputY);
++        int j1 = this.cellSizeZ == 1 ? 0 : Math.max(0, -cellOutputZ);
++        int k1 = this.cellSizeX == 1 ? 0 : Math.min(this.cellSizeX, outputVolume.sizeX() - cellOutputX) - 1;
++        int l1 = this.cellSizeY == 1 ? 0 : Math.min(this.cellSizeY, outputVolume.sizeY() - cellOutputY) - 1;
++        int i2 = this.cellSizeZ == 1 ? 0 : Math.min(this.cellSizeZ, outputVolume.sizeZ() - cellOutputZ) - 1;
++        int j2 = outputVolume.strideX();
++        int k2 = outputVolume.strideZ();
++        int l2 = outputVolume.indexUnchecked(cellOutputX + l, cellOutputY + i1, cellOutputZ + j1);
++
++        for (int i3 = l; i3 <= k1; ++i3) {
++            Upscaler.Coefficients upscaler_coefficients = this.coefficientsX[i3];
++
++            for (int j3 = 0; j3 < this.sampleStrideX; ++j3) {
++                scratchSamplesX[j3] = upscaler_coefficients.multiply(samples, j3, this.sampleStrideX);
++            }
++
++            this.fillCellZyRaw(outRaw, scratchSamplesX, scratchSamplesZ, j1, i2, i1, l1, l2, k2);
++            l2 += j2;
++        }
++
++    }
++
++    private void fillCellZyRaw(float[] outRaw, float[] samples, float[] scratchSamplesZ, int z0, int z1, int y0, int y1, int outputIndex, int strideZ) {
++        if (this.modeZ == UpscaleFunction.Mode.INTERPOLATE_LINEAR && this.modeY == UpscaleFunction.Mode.NEAREST_NEIGHBOR) {
++            float f = samples[0];
++            float f1 = samples[1];
++            float f2 = (f1 - f) * this.cellSizeZInv;
++
++            for (int k1 = z0; k1 <= z1; ++k1) {
++                scratchSamplesZ[0] = f + f2 * (float) k1;
++                this.fillCellYRaw(outRaw, scratchSamplesZ, y0, y1, outputIndex);
++                outputIndex += strideZ;
++            }
++
++        } else {
++            for (int l1 = z0; l1 <= z1; ++l1) {
++                Upscaler.Coefficients upscaler_coefficients = this.coefficientsZ[l1];
++
++                for (int i2 = 0; i2 < this.sampleStrideZ; ++i2) {
++                    scratchSamplesZ[i2] = upscaler_coefficients.multiply(samples, i2, this.sampleStrideZ);
++                }
++
++                this.fillCellYRaw(outRaw, scratchSamplesZ, y0, y1, outputIndex);
++                outputIndex += strideZ;
++            }
++
++        }
++    }
++
++    private void fillCellYRaw(float[] outRaw, float[] samples, int y0, int y1, int outputIndex) {
++        if (this.modeY == UpscaleFunction.Mode.NEAREST_NEIGHBOR) {
++            float f = samples[0];
++
++            for (int l = y0; l <= y1; ++l) {
++                outRaw[outputIndex++] = f;
++            }
++
++        } else if (this.modeY == UpscaleFunction.Mode.INTERPOLATE_LINEAR) {
++            float f1 = samples[0];
++            float f2 = samples[this.sampleStrideY];
++            float f3 = (f2 - f1) * this.cellSizeYInv;
++
++            for (int i1 = y0; i1 <= y1; ++i1) {
++                outRaw[outputIndex++] = f1 + f3 * (float) i1;
++            }
++
++        } else {
++            for (int j1 = y0; j1 <= y1; ++j1) {
++                outRaw[outputIndex++] = this.coefficientsY[j1].multiply(samples, 0, this.sampleStrideY);
++            }
++
++        }
++    }
++    // PillowMC end
++
+     private void fillCell(DensityBuffer outputBuffer, DensityVolume outputVolume, int cellOutputX, int cellOutputY, int cellOutputZ, float[] samples, float[] scratchSamplesX, float[] scratchSamplesZ) {
+         int l = this.cellSizeX == 1 ? 0 : Math.max(0, -cellOutputX);
+         int i1 = this.cellSizeY == 1 ? 0 : Math.max(0, -cellOutputY);

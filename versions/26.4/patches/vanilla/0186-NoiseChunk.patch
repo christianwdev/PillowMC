@@ -1,0 +1,169 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
+index d52f974..668fdfb 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
+@@ -27,6 +27,9 @@ public class NoiseChunk implements AutoCloseable {
+     private final ScopedDensityBuffer densityBuffer;
+     private final int[] columnMaxYs;
+     private final NoiseColumn mutableColumn;
++    // PillowMC: fast-path flags for standard Aquifer implementations (NoiseBasedAquifer / createDisabled)
++    private final boolean standardAquifer;
++    private final int guaranteedAirAboveY;
+ 
+     public NoiseChunk(RandomState randomState, DensityVolume volume, ContextMap samplerFields, DensityFunction finalDensity, Aquifer.@Nullable Config aquifer, Aquifer.FluidPicker globalFluidPicker) {
+         this.randomState = randomState;
+@@ -40,8 +43,17 @@ public class NoiseChunk implements AutoCloseable {
+             try (Zone zone = profilerfiller.zone("initializeAquifer")) {
+                 this.aquifer = aquifer.create(this.cachingSamplers, randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer")), volume, globalFluidPicker);
+             }
++            if (this.aquifer instanceof Aquifer.NoiseBasedAquifer nba) {
++                this.standardAquifer = true;
++                this.guaranteedAirAboveY = nba.guaranteedAirAboveY();
++            } else {
++                this.standardAquifer = false;
++                this.guaranteedAirAboveY = Integer.MAX_VALUE;
++            }
+         } else {
+             this.aquifer = Aquifer.createDisabled(globalFluidPicker);
++            this.standardAquifer = true;
++            this.guaranteedAirAboveY = Aquifer.NoiseBasedAquifer.guaranteedAirAboveYForPicker(globalFluidPicker);
+         }
+ 
+         try (Zone zone1 = profilerfiller.zone("sampleDensityBuffer")) {
+@@ -50,10 +62,13 @@ public class NoiseChunk implements AutoCloseable {
+ 
+         try (Zone zone2 = profilerfiller.zone("findColumnMaxYs")) {
+             this.columnMaxYs = new int[volume.sizeX() * volume.sizeZ()];
++            final float[] raw = this.densityBuffer.rawValues();
++            final int sizeX = volume.sizeX();
++            final int sizeZ = volume.sizeZ();
+ 
+-            for (int i = 0; i < volume.sizeZ(); ++i) {
+-                for (int j = 0; j < volume.sizeX(); ++j) {
+-                    this.columnMaxYs[j + i * volume.sizeX()] = findColumnMaxY(volume, j, i, this.densityBuffer, this.aquifer);
++            for (int i = 0; i < sizeZ; ++i) {
++                for (int j = 0; j < sizeX; ++j) {
++                    this.columnMaxYs[j + i * sizeX] = findColumnMaxY(volume, j, i, raw, this.aquifer, this.standardAquifer, this.guaranteedAirAboveY);
+                 }
+             }
+         }
+@@ -61,14 +76,30 @@ public class NoiseChunk implements AutoCloseable {
+         this.mutableColumn = new NoiseColumn(volume.minBlockY(), volume.sizeY());
+     }
+ 
+-    private static int findColumnMaxY(DensityVolume volume, int x, int z, ScopedDensityBuffer densityBuffer, Aquifer aquifer) {
++    private static int findColumnMaxY(DensityVolume volume, int x, int z, float[] raw, Aquifer aquifer, boolean standardAquifer, int airAboveY) {
+         int k = volume.blockX(x);
+         int l = volume.blockZ(z);
+         int i1 = volume.indexUnchecked(x, volume.sizeY() - 1, z);
++        if (standardAquifer) {
++            for (int j1 = volume.sizeY() - 1; j1 >= 0; --j1) {
++                float f = raw[i1--];
++                if (f > 0.0F) {
++                    return j1;
++                }
++                int k1 = volume.blockY(j1);
++                if (k1 > airAboveY) {
++                    continue;
++                }
++                if (aquifer.computeSubstance(k, k1, l, (double) f) != NoiseColumn.AIR) {
++                    return j1;
++                }
++            }
++            return -1;
++        }
+ 
+         for (int j1 = volume.sizeY() - 1; j1 >= 0; --j1) {
+             int k1 = volume.blockY(j1);
+-            float f = densityBuffer.get(i1--);
++            float f = raw[i1--];
+             BlockState blockstate = aquifer.computeSubstance(k, k1, l, (double) f);
+ 
+             if (blockstate != NoiseColumn.AIR) {
+@@ -91,6 +122,10 @@ public class NoiseChunk implements AutoCloseable {
+         return this.cachingSamplers;
+     }
+ 
++    public DensityBufferPool bufferPool() {
++        return this.bufferPool;
++    }
++
+     private int getColumnMaxY(int x, int z) {
+         return this.columnMaxYs[x + z * this.volume.sizeX()];
+     }
+@@ -98,25 +133,55 @@ public class NoiseChunk implements AutoCloseable {
+     public NoiseColumn prepareColumn(int x, int z) {
+         int k = this.getColumnMaxY(x, z);
+         NoiseColumn noisecolumn = this.mutableColumn;
+-
+-        Arrays.fill(noisecolumn.blocks, NoiseColumn.AIR);
+-        noisecolumn.fluidUpdates.clear();
++        final BlockState[] blocks = noisecolumn.blocks;
++        int prevTop = noisecolumn.topIndexY;
++        if (prevTop > k) {
++            Arrays.fill(blocks, Math.max(0, k + 1), prevTop + 1, NoiseColumn.AIR);
++        }
++        if (noisecolumn.hasFluidUpdates) {
++            noisecolumn.fluidUpdates.clear();
++            noisecolumn.hasFluidUpdates = false;
++        }
+         noisecolumn.topIndexY = k;
+         noisecolumn.surfaceGradientX = this.getColumnMaxY(Math.min(x + 1, this.volume.sizeX() - 1), z) - this.getColumnMaxY(Math.max(x - 1, 0), z);
+         noisecolumn.surfaceGradientZ = this.getColumnMaxY(x, Math.min(z + 1, this.volume.sizeZ() - 1)) - this.getColumnMaxY(x, Math.max(z - 1, 0));
+         int l = this.volume.blockX(x);
+         int i1 = this.volume.blockZ(z);
+         int j1 = this.volume.indexUnchecked(x, 0, z);
+-
+-        for (int k1 = 0; k1 <= k; ++k1) {
+-            int l1 = this.volume.blockY(k1);
+-            float f = this.densityBuffer.get(j1++);
+-            BlockState blockstate = this.aquifer.computeSubstance(l, l1, i1, (double) f);
+-
+-            if (blockstate != NoiseColumn.AIR) {
+-                noisecolumn.blocks[k1] = blockstate;
+-                if (blockstate != NoiseColumn.SOLID && this.aquifer.shouldScheduleFluidUpdate()) {
++        final float[] raw = this.densityBuffer.rawValues();
++        final Aquifer aq = this.aquifer;
++
++        if (this.standardAquifer) {
++            final int minBlockY = this.volume.minBlockY();
++            final int stepY = this.volume.stepBlockY();
++            final int airAbove = this.guaranteedAirAboveY;
++            for (int k1 = 0; k1 <= k; ++k1) {
++                float f = raw[j1++];
++                if (f > 0.0F) {
++                    blocks[k1] = NoiseColumn.SOLID;
++                    continue;
++                }
++                int l1 = minBlockY + k1 * stepY;
++                if (l1 > airAbove) {
++                    blocks[k1] = NoiseColumn.AIR;
++                    continue;
++                }
++                BlockState blockstate = aq.computeSubstance(l, l1, i1, (double) f);
++                blocks[k1] = blockstate;
++                if (blockstate != NoiseColumn.AIR && blockstate != NoiseColumn.SOLID && aq.shouldScheduleFluidUpdate()) {
+                     noisecolumn.fluidUpdates.set(k1);
++                    noisecolumn.hasFluidUpdates = true;
++                }
++            }
++        } else {
++            for (int k1 = 0; k1 <= k; ++k1) {
++                int l1 = this.volume.blockY(k1);
++                float f = raw[j1++];
++                BlockState blockstate = aq.computeSubstance(l, l1, i1, (double) f);
++                blocks[k1] = blockstate;
++                if (blockstate != NoiseColumn.AIR && blockstate != NoiseColumn.SOLID && aq.shouldScheduleFluidUpdate()) {
++                    noisecolumn.fluidUpdates.set(k1);
++                    noisecolumn.hasFluidUpdates = true;
+                 }
+             }
+         }
+@@ -139,7 +204,6 @@ public class NoiseChunk implements AutoCloseable {
+ 
+         return this.volume.blockY(i);
+     }
+-
+     public void close() {
+         this.densityBuffer.close();
+         this.samplerContext.clearCaches();

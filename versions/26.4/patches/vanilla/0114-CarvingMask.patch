@@ -1,0 +1,147 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java b/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
+index 27a4375..ebaf462 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
++++ b/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
+@@ -5,18 +5,40 @@ import java.util.Objects;
+ 
+ public class CarvingMask implements CarverOutput {
+ 
+-    private final int minY;
+-    private final int maxY;
+-    private final int height;
++    private int minY;
++    private int maxY;
++    private int height;
++    private int minSecY;
+     private final BitSet mask;
++    private final long[] carvedColumns = new long[4]; // PillowMC: 256-bit per-column mask to skip uncarved columns in O(1)
++    private final int[] carvedSectionBits = new int[256]; // PillowMC: per-column 32-bit section mask to skip uncarved sections in O(1)
++    private boolean dirty; // PillowMC: skip BitSet.clear() when pooled mask was never carved
+ 
+     public CarvingMask(int minY, int maxY) {
+         this.minY = minY;
+         this.maxY = maxY;
+         this.height = maxY - minY + 1;
++        this.minSecY = minY >> 4;
+         this.mask = new BitSet(256 * this.height);
+     }
+ 
++    // PillowMC: reset for IdleScratch pooling across chunks
++    public void reset(int minY, int maxY) {
++        if (this.dirty) {
++            this.mask.clear();
++            this.carvedColumns[0] = 0L;
++            this.carvedColumns[1] = 0L;
++            this.carvedColumns[2] = 0L;
++            this.carvedColumns[3] = 0L;
++            java.util.Arrays.fill(this.carvedSectionBits, 0);
++            this.dirty = false;
++        }
++        this.minY = minY;
++        this.maxY = maxY;
++        this.height = maxY - minY + 1;
++        this.minSecY = minY >> 4;
++    }
++
+     private int getIndex(int x, int y, int z) {
+         return y - this.minY + this.getIndexXz(x, z);
+     }
+@@ -37,7 +59,16 @@ public class CarvingMask implements CarverOutput {
+ 
+     @Override
+     public void carve(int x, int y, int z) {
+-        this.mask.set(this.getIndex(x, y, z));
++        this.dirty = true;
++        int col = z + (x << 4);
++        this.carvedColumns[col >>> 6] |= (1L << (col & 63));
++        int relSec = (y >> 4) - this.minSecY;
++        if (relSec >= 0 && relSec < 32) {
++            this.carvedSectionBits[col] |= (1 << relSec);
++        } else {
++            this.carvedSectionBits[col] = -1;
++        }
++        this.mask.set(y - this.minY + col * this.height);
+     }
+ 
+     public void applyFilter(CarvingMask.Filter filter) {
+@@ -46,22 +77,53 @@ public class CarvingMask implements CarverOutput {
+ 
+             for (int j = 0; j < 16; ++j) {
+                 for (int k = 0; k < 16; ++k) {
++                    int col = k + (j << 4);
++                    if ((this.carvedColumns[col >>> 6] & (1L << (col & 63))) == 0L) {
++                        i += this.height;
++                        continue;
++                    }
++                    int secBits = 0;
++                    boolean anyLeft = false;
+                     for (int l = 0; l < this.height; ++l) {
+-                        if (this.mask.get(i) && !filter.test(j, l + this.minY, k)) {
+-                            this.mask.clear(i);
++                        if (this.mask.get(i)) {
++                            int wy = l + this.minY;
++                            if (!filter.test(j, wy, k)) {
++                                this.mask.clear(i);
++                            } else {
++                                anyLeft = true;
++                                int relSec = (wy >> 4) - this.minSecY;
++                                secBits = (relSec >= 0 && relSec < 32) ? (secBits | (1 << relSec)) : -1;
++                            }
+                         }
+ 
+                         ++i;
+                     }
++                    this.carvedSectionBits[col] = secBits;
++                    if (!anyLeft) {
++                        this.carvedColumns[col >>> 6] &= ~(1L << (col & 63));
++                    }
+                 }
+             }
+ 
+         }
+     }
+ 
++    public CarvingMask.@org.jspecify.annotations.Nullable Column getColumnIfCarved(int x, int z) {
++        if (x >= 0 && z >= 0 && x < 16 && z < 16) {
++            int col = z + (x << 4);
++            if ((this.carvedColumns[col >>> 6] & (1L << (col & 63))) == 0L) {
++                return null;
++            }
++            return new CarvingMask.Column(col * this.height, col);
++        } else {
++            throw new IllegalArgumentException("[" + x + "; " + z + "] is out of bounds");
++        }
++    }
++
+     public CarvingMask.Column getColumn(int x, int z) {
+         if (x >= 0 && z >= 0 && x < 16 && z < 16) {
+-            return new CarvingMask.Column(this.getIndexXz(x, z));
++            int col = z + (x << 4);
++            return new CarvingMask.Column(col * this.height, col);
+         } else {
+             throw new IllegalArgumentException("[" + x + "; " + z + "] is out of bounds");
+         }
+@@ -74,11 +136,22 @@ public class CarvingMask implements CarverOutput {
+     public class Column {
+ 
+         private final int baseIndex;
++        private final int colIndex;
+ 
+-        private Column(int baseIndex) {
++        private Column(int baseIndex, int colIndex) {
+             Objects.requireNonNull(CarvingMask.this);
+             super();
+             this.baseIndex = baseIndex;
++            this.colIndex = colIndex;
++        }
++
++        public boolean hasCarvedInSection(int worldSecY) {
++            int bits = CarvingMask.this.carvedSectionBits[this.colIndex];
++            int relSec = worldSecY - CarvingMask.this.minSecY;
++            if (relSec < 0 || relSec >= 32) {
++                return bits == -1;
++            }
++            return (bits & (1 << relSec)) != 0;
+         }
+ 
+         public boolean isCarved(int y) {

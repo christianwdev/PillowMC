@@ -1,0 +1,78 @@
+diff --git a/src/main/java/net/minecraft/server/commands/ForceLoadCommand.java b/src/main/java/net/minecraft/server/commands/ForceLoadCommand.java
+index ebb3694..7a75cfa 100644
+--- a/src/main/java/net/minecraft/server/commands/ForceLoadCommand.java
++++ b/src/main/java/net/minecraft/server/commands/ForceLoadCommand.java
+@@ -98,7 +98,7 @@ public class ForceLoadCommand {
+         ResourceKey<Level> resourcekey = serverlevel.dimension();
+         LongSet longset = serverlevel.getForceLoadedChunks();
+ 
+-        longset.forEach((i) -> {
++        longset.forEach((long i) -> {
+             serverlevel.setChunkForced(ChunkPos.getX(i), ChunkPos.getZ(i), false);
+         });
+         source.sendSuccess(() -> {
+@@ -128,32 +128,56 @@ public class ForceLoadCommand {
+                 ChunkPos chunkpos = null;
+                 int j2 = 0;
+ 
+-                for (int k2 = i1; k2 <= k1; ++k2) {
+-                    for (int l2 = j1; l2 <= l1; ++l2) {
+-                        boolean flag1 = serverlevel.setChunkForced(k2, l2, add);
+-
+-                        if (flag1) {
++                // PillowMC start - batch-parallel forceload generation
++                if (add && i2 > 1L) {
++                    int total = (int) i2;
++                    ChunkPos[] positions = new ChunkPos[total];
++                    int idx = 0;
++                    for (int k2 = i1; k2 <= k1; ++k2) {
++                        for (int l2 = j1; l2 <= l1; ++l2) {
++                            positions[idx++] = new ChunkPos(k2, l2);
++                        }
++                    }
++                    boolean[] results = serverlevel.setChunksForcedBatch(positions, true);
++                    for (int r = 0; r < total; ++r) {
++                        if (results[r]) {
+                             ++j2;
+                             if (chunkpos == null) {
+-                                chunkpos = new ChunkPos(k2, l2);
++                                chunkpos = positions[r];
++                            }
++                        }
++                    }
++                } else {
++                    for (int k2 = i1; k2 <= k1; ++k2) {
++                        for (int l2 = j1; l2 <= l1; ++l2) {
++                            boolean flag1 = serverlevel.setChunkForced(k2, l2, add);
++
++                            if (flag1) {
++                                ++j2;
++                                if (chunkpos == null) {
++                                    chunkpos = new ChunkPos(k2, l2);
++                                }
+                             }
+                         }
+                     }
+                 }
++                // PillowMC end
+ 
+                 if (j2 == 0) {
+                     throw (add ? ForceLoadCommand.ERROR_ALL_ADDED : ForceLoadCommand.ERROR_NONE_REMOVED).create();
+                 } else {
+                     if (j2 == 1) {
++                        final ChunkPos finalChunkPos = chunkpos;
+                         source.sendSuccess(() -> {
+-                            return Component.translatable("commands.forceload." + (add ? "added" : "removed") + ".single", Component.translationArg(chunkpos), Component.translationArg(resourcekey.identifier()));
++                            return Component.translatable("commands.forceload." + (add ? "added" : "removed") + ".single", Component.translationArg(finalChunkPos), Component.translationArg(resourcekey.identifier()));
+                         }, true);
+                     } else {
++                        final int finalCount = j2;
+                         ChunkPos chunkpos1 = new ChunkPos(i1, j1);
+                         ChunkPos chunkpos2 = new ChunkPos(k1, l1);
+ 
+                         source.sendSuccess(() -> {
+-                            return Component.translatable("commands.forceload." + (add ? "added" : "removed") + ".multiple", j2, Component.translationArg(resourcekey.identifier()), Component.translationArg(chunkpos1), Component.translationArg(chunkpos2));
++                            return Component.translatable("commands.forceload." + (add ? "added" : "removed") + ".multiple", finalCount, Component.translationArg(resourcekey.identifier()), Component.translationArg(chunkpos1), Component.translationArg(chunkpos2));
+                         }, true);
+                     }
+ 

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ServerChunkCache.java b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
-index e048ba12c..4b922a813 100644
+index e048ba12c..ecebc5344 100644
 --- a/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 +++ b/src/main/java/net/minecraft/server/level/ServerChunkCache.java
 @@ -70,8 +70,66 @@ public class ServerChunkCache extends ChunkSource {
@@ -647,7 +647,176 @@ index e048ba12c..4b922a813 100644
          ChunkHolder chunkholder = this.getVisibleChunkIfPresent(chunkKey);
  
          if (chunkholder != null) {
-@@ -696,6 +1199,23 @@ public class ServerChunkCache extends ChunkSource {
+@@ -579,6 +1082,168 @@ public class ServerChunkCache extends ChunkSource {
+         return this.ticketStorage.updateChunkForced(pos, forced);
+     }
+ 
++    // PillowMC start - batch-parallel forceload chunk loading
++    @SuppressWarnings("unchecked")
++    public void loadForcedChunksBatch(List<ChunkPos> positions) {
++        int count = positions.size();
++        if (count == 0 || this.closed || this.level.getServer().isStopped()) {
++            return;
++        }
++        if (Thread.currentThread() != this.mainThread) {
++            for (int i = 0; i < count; ++i) {
++                ChunkPos pos = positions.get(i);
++                this.getChunk(pos.x(), pos.z(), ChunkStatus.FULL, true);
++            }
++            return;
++        }
++        this.level.timings.syncChunkLoadTimer.startTiming(); // Spigot
++        try {
++            this.runDistanceManagerUpdates();
++            CompletableFuture<ChunkResult<ChunkAccess>>[] futures = new CompletableFuture[count];
++            boolean anyPending = false;
++            for (int i = 0; i < count; ++i) {
++                ChunkPos pos = positions.get(i);
++                long k = pos.pack();
++                ChunkHolder holder = this.getVisibleChunkIfPresent(k);
++                if (!this.chunkAbsent(holder, FULL_CHUNK_TICKET_LEVEL)) {
++                    LevelChunk ready = holder.getFullChunkNow();
++                    if (ready != null) {
++                        this.storeInFastFullCache(k, ready);
++                    } else {
++                        CompletableFuture<ChunkResult<ChunkAccess>> f = holder.scheduleChunkGenerationTask(ChunkStatus.FULL, this.chunkMap);
++                        futures[i] = f;
++                        if (!f.isDone()) {
++                            anyPending = true;
++                        }
++                    }
++                } else {
++                    CompletableFuture<ChunkResult<ChunkAccess>> f = this.getChunkFutureMainThread(pos.x(), pos.z(), ChunkStatus.FULL, true);
++                    futures[i] = f;
++                    if (!f.isDone()) {
++                        anyPending = true;
++                    }
++                }
++            }
++            if (anyPending) {
++                this.chunkMap.runGenerationTasks();
++                int[] cursor = {0};
++                this.mainThreadProcessor.managedBlock(() -> {
++                    if (this.closed || this.level.getServer().isStopped()) {
++                        return true;
++                    }
++                    int idx = cursor[0];
++                    while (idx < count) {
++                        CompletableFuture<ChunkResult<ChunkAccess>> f = futures[idx];
++                        if (f != null && !f.isDone()) {
++                            cursor[0] = idx;
++                            return false;
++                        }
++                        ++idx;
++                    }
++                    cursor[0] = count;
++                    return true;
++                });
++            }
++            if (!this.closed && !this.level.getServer().isStopped()) {
++                for (int i = 0; i < count; ++i) {
++                    CompletableFuture<ChunkResult<ChunkAccess>> f = futures[i];
++                    if (f != null && f.isDone()) {
++                        ChunkResult<ChunkAccess> res = f.join();
++                        ChunkAccess chunk = res.orElse(null);
++                        ChunkPos pos = positions.get(i);
++                        if (chunk == null) {
++                            if (this.ticketStorage.getForceLoadedChunks().contains(pos.pack())) {
++                                this.getChunk(pos.x(), pos.z(), ChunkStatus.FULL, true);
++                            }
++                        } else if (chunk instanceof LevelChunk lc) {
++                            this.storeInFastFullCache(pos.pack(), lc);
++                        }
++                    }
++                }
++                this.runDistanceManagerUpdates();
++                this.chunkMap.callbackExecutor.run();
++                this.level.entityManager.processPendingLoads();
++
++                // Wait for forced chunks to reach ENTITY_TICKING + loaded entities so immediate `execute if loaded` succeeds on tick 0.
++                CompletableFuture<ChunkResult<LevelChunk>>[] entityFutures = new CompletableFuture[count];
++                boolean anyEntityPending = false;
++                for (int i = 0; i < count; ++i) {
++                    long k = positions.get(i).pack();
++                    if (!this.ticketStorage.getForceLoadedChunks().contains(k)) {
++                        continue;
++                    }
++                    ChunkHolder holder = this.getVisibleChunkIfPresent(k);
++                    if (holder != null && ChunkLevel.fullStatus(holder.getTicketLevel()) == FullChunkStatus.ENTITY_TICKING) {
++                        CompletableFuture<ChunkResult<LevelChunk>> ef = holder.getEntityTickingChunkFuture();
++                        if (!ef.isDone()) {
++                            entityFutures[i] = ef;
++                            anyEntityPending = true;
++                        }
++                    }
++                }
++                if (anyEntityPending) {
++                    this.chunkMap.runGenerationTasks();
++                    int[] eCursor = {0};
++                    this.mainThreadProcessor.managedBlock(() -> {
++                        if (this.closed || this.level.getServer().isStopped()) {
++                            return true;
++                        }
++                        this.level.entityManager.processPendingLoads();
++                        int idx = eCursor[0];
++                        while (idx < count) {
++                            CompletableFuture<ChunkResult<LevelChunk>> ef = entityFutures[idx];
++                            if (ef != null && !ef.isDone()) {
++                                long k = positions.get(idx).pack();
++                                ChunkHolder h = this.getVisibleChunkIfPresent(k);
++                                if (this.ticketStorage.getForceLoadedChunks().contains(k)
++                                        && h != null
++                                        && ChunkLevel.fullStatus(h.getTicketLevel()) == FullChunkStatus.ENTITY_TICKING) {
++                                    eCursor[0] = idx;
++                                    return false;
++                                }
++                            }
++                            ++idx;
++                        }
++                        eCursor[0] = count;
++                        return true;
++                    });
++                }
++                while (!this.closed && !this.level.getServer().isStopped() && this.mainThreadProcessor.pollTask()) {}
++                this.chunkMap.callbackExecutor.run();
++                this.level.entityManager.processPendingLoads();
++                if (!this.closed && !this.level.getServer().isStopped()) {
++                    int[] entCursor = {0};
++                    this.level.getServer().managedBlock(() -> {
++                        if (this.closed || this.level.getServer().isStopped()) {
++                            return true;
++                        }
++                        this.mainThreadProcessor.pollTask();
++                        this.chunkMap.callbackExecutor.run();
++                        this.level.entityManager.processPendingLoads();
++                        int idx = entCursor[0];
++                        while (idx < count) {
++                            long k = positions.get(idx).pack();
++                            if (!this.level.areEntitiesLoaded(k) && this.ticketStorage.getForceLoadedChunks().contains(k)) {
++                                ChunkHolder h = this.getVisibleChunkIfPresent(k);
++                                LevelChunk lc = h != null ? h.getFullChunkNow() : null;
++                                if (lc != null && lc.getFullStatus() == FullChunkStatus.ENTITY_TICKING) {
++                                    entCursor[0] = idx;
++                                    return false;
++                                }
++                            }
++                            ++idx;
++                        }
++                        entCursor[0] = count;
++                        return true;
++                    });
++                }
++            }
++        } finally {
++            this.level.timings.syncChunkLoadTimer.stopTiming(); // Spigot
++        }
++    }
++    // PillowMC end
++
+     @Override
+     public LongSet getForceLoadedChunks() {
+         return this.ticketStorage.getForceLoadedChunks();
+@@ -696,6 +1361,23 @@ public class ServerChunkCache extends ChunkSource {
              super.doRunTask(task);
          }
  
