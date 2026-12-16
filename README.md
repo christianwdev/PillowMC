@@ -93,19 +93,19 @@ Grant `pillowmc.admin` to authorize all `/pillow` subcommands. [Estimate chunk c
 
 Explore interactive charts and standalone posters on the [PillowMC homepage](https://christianwdev.github.io/PillowMC/) and full methodology in the [Benchmarks Wiki](https://christianwdev.github.io/PillowMC/wiki/benchmarks.html).
 
-### Minecraft 26.4 World Generation & Boot Shootout (Wave 14 · Ryzen 9 9900X)
+### Minecraft 26.4 World Generation & Boot Shootout (Wave 15 · Ryzen 9 9900X)
 
 Measured on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 25, `-Xmx8G`, zero user flags) generating a full **64×64 = 4,096-chunk** Overworld region (seed `12345`, structures enabled, view/simulation distance `10`, `forceload add` + `execute if loaded` verification, and block/biome parity checked against Vanilla 26.4):
 
-| Server (26.4) | Boot Time | Time (4,096 chunks) | Chunks/s | vs Vanilla | CPU Time | Peak RSS | Biome Parity |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **PillowMC 26.4** *(warm steady-state)* | **0.68 s** *(AOT)* | **2.15 s** | **1,910 ch/s** | **6.6× faster** | **35.1 s** | 1,633–2,780 MB | **100.00%** |
-| **PillowMC 26.4** *(cold boot, Auto-AOT)* | **0.68 s** | **4.27 s** *(best 4.13 s)* | **959 ch/s** *(best 992)* | **3.3× faster** | **79.8 s** | **1,633 MB** | **100.00%** |
-| **PillowMC 26.4** *(cold JVM, AOT off)* | **1.27 s** | **5.13–5.29 s** | **775–798 ch/s** | **2.7× faster** | 98.4–101.4 s | **1,420–1,480 MB** | **100.00%** |
-| Stock Spigot 26.4 | 2.65 s | 14.66 s | 279 ch/s | 0.97× | 129.5 s | 2,953 MB | 100.00% |
-| Mojang Vanilla 26.4 | 2.40 s | 14.15 s | 290 ch/s | 1.0× | 124.4 s | 3,020 MB | Reference |
+| Server (26.4) | Boot Time | Time (4,096 chunks) | Chunks/s | vs Vanilla | Peak RSS | Biome Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **PillowMC 26.4** *(warm steady-state)* | **0.78 s** *(AOT)* | **2.82 s** | **1,450 ch/s** | **5.0× faster** | **1,451 MB** *(8,192 chunks)* | **100.00%** |
+| **PillowMC 26.4** *(cold boot, Auto-AOT)* | **0.78 s** | **4.01 s** *(4.00–4.17 s)* | **1,022 ch/s** *(best 1,024)* | **3.5× faster** | **1,103 MB** *(1,093–1,174 MB)* | **100.00%** |
+| **PillowMC 26.4** *(cold JVM, AOT off)* | **1.22 s** | **5.01 s** *(4.85–5.07 s)* | **818 ch/s** *(best 845)* | **2.8× faster** | **1,072 MB** *(best 1,030 MB)* | **100.00%** |
+| Stock Spigot 26.4 | 2.65 s | 14.66 s | 279 ch/s | 0.97× | 2,953 MB | 100.00% |
+| Mojang Vanilla 26.4 | 2.40 s | 14.15 s | 290 ch/s | 1.0× | 3,020 MB | Reference |
 
-Zero biome differences across all 6,291,456 biome cells (`100.0000%` identical) and `99.66%` block-state parity matching Vanilla-vs-Vanilla parallel feature-order variance (zero terrain, surface, aquifer, bedrock, or deepslate divergences). Cold Auto-AOT runs were trained on an unrelated seed (`99999`) before generating a fresh world on seed `12345`.
+Zero biome differences across all 6,291,456 biome cells (`100.0000%` identical) and `99.66%` block-state parity matching Vanilla-vs-Vanilla parallel feature-order variance (zero terrain, surface, aquifer, bedrock, or deepslate divergences). Cold Auto-AOT runs were trained on an unrelated seed (`99999`) before generating a fresh world on seed `12345`. Wave 15 cuts Peak RSS by **584–838 MB** vs Wave 14 (**2.8× lower** than Vanilla 26.4) via `CompactLinear` 1/2/3-bit in-memory block palettes, zero-flag low-RSS G1GC sizing, large-heap burst ratio locking, and high-SMT worker capping.
 
 ### Zero-Config AutoRAM, Boot & Swarm Verification (26.3 · Waves 4.1–6)
 
