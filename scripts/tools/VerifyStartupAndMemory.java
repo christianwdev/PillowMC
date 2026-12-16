@@ -2465,6 +2465,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "    String aPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
                   + "    boolean aGc = PillowMemoryGovernor.isGcManaged();\n"
                   + "    String readySummary = PillowMemoryGovernor.statusSummary();\n"
+                  + "    String postReadyMax = System.getProperty(\"pillow.test.postReadyMax\");\n"
+                  + "    if (postReadyMax != null) { hs.setVMOption(\"MaxHeapFreeRatio\", postReadyMax); }\n"
                   + "    PillowMemoryGovernor.onServerTick(40.0F, 32);\n"
                   + "    String pPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
                   + "    PillowMemoryGovernor.onServerReady();\n"
@@ -2552,6 +2554,21 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "      af.setAccessible(true);\n"
                   + "      int rem = ((java.util.concurrent.atomic.AtomicInteger) af.get(null)).get();\n"
                   + "      if (rem != 0) concOk = false;\n"
+                  + "      // Immediate onPregenFinished() restoration without waiting 10s cooldown\n"
+                  + "      boolean pt1 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "      boolean pt2 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "      boolean pt3 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "      boolean pt4 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "      PillowMemoryGovernor.onWorldgenChunkEnd(pt4);\n"
+                  + "      PillowMemoryGovernor.onWorldgenChunkEnd(pt3);\n"
+                  + "      PillowMemoryGovernor.onWorldgenChunkEnd(pt2);\n"
+                  + "      PillowMemoryGovernor.onWorldgenChunkEnd(pt1);\n"
+                  + "      PillowMemoryGovernor.onPregenFinished();\n"
+                  + "      if (PillowMemoryGovernor.isWorldgenBurstRelaxed()) concOk = false;\n"
+                  + "      if (!eMin.equals(hs.getVMOption(\"MinHeapFreeRatio\").getValue())) concOk = false;\n"
+                  + "      if (!eMax.equals(hs.getVMOption(\"MaxHeapFreeRatio\").getValue())) concOk = false;\n"
+                  + "      if (!ePer.equals(hs.getVMOption(\"G1PeriodicGCInterval\").getValue())) concOk = false;\n"
+                  + "      if (!readySummary.equals(PillowMemoryGovernor.statusSummary())) concOk = false;\n"
                   + "    } catch (Throwable t) { concOk = false; }\n"
                   + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary + \"|BURST|\" + burstOn + \"|\" + wMin + \"|\" + wMax + \"|\" + wPer + \"|\" + stillBurstWhileActive + \"|\" + overlapPer + \"|\" + burstOff + \"|\" + eMin + \"|\" + eMax + \"|\" + ePer + \"|\" + concOk + \"|\" + burstSummary);\n"
                   + "  }\n"
@@ -2629,7 +2646,49 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(r8.contains("|BURST|true|5|20|0|true|0|true|5|20|2000|true|on(5%/20%,periodic=burst"),
                     "Large-heap G1 burst must keep 5%/20% ratios while pausing periodic GC: " + r8);
             probesRun++;
-            checks += 22;
+
+            // Case 9 (Wave 15): Production launcher-injected large heap (-Xmx2G + explicit 5/20) -> governor relinquishes
+            // ratio ownership and manages periodic GC independently across ready, burst, cooldown, and onPregenFinished().
+            String r9 = runForkedProbe(javaBin, probeCp, List.of("-Xmx2G", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=20"));
+            check(r9.startsWith("PROBE|5|20|0|false|5|20|2000|true|0|0|2000|on(periodic=2s"),
+                    "Launcher-injected large-heap governor mismatch: " + r9);
+            check(r9.contains("|BURST|true|5|20|0|true|0|true|5|20|2000|true|on(periodic=burst"),
+                    "Launcher-injected large-heap burst mismatch: " + r9);
+            probesRun++;
+
+            // Case 10 (Wave 15): Min-only managed on small heap (-Xmx256m, explicit Max=45, then operator lowers Max=15)
+            // -> burst clamps Min to 15 and statusSummary() accurately reports min=15% (not min=40%), then restores to min=5%.
+            String r10 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MaxHeapFreeRatio=45", "-Dpillow.test.postReadyMax=15"));
+            check(r10.startsWith("PROBE|40|45|0|false|5|45|2000|true|0|0|2000|on(min=5%,periodic=2s"),
+                    "Small-heap min-only governor mismatch: " + r10);
+            check(r10.contains("|BURST|true|15|15|0|true|0|true|5|15|2000|true|on(min=15%,periodic=burst"),
+                    "Small-heap min-only burst must clamp and report min=15%: " + r10);
+            probesRun++;
+
+            // Case 11 (Wave 15): Min-only managed on large heap (-Xmx2G, explicit Max=45) -> stays min=5% during burst.
+            String r11 = runForkedProbe(javaBin, probeCp, List.of("-Xmx2G", "-XX:+UseG1GC", "-XX:MaxHeapFreeRatio=45"));
+            check(r11.startsWith("PROBE|40|45|0|false|5|45|2000|true|0|0|2000|on(min=5%,periodic=2s"),
+                    "Large-heap min-only governor mismatch: " + r11);
+            check(r11.contains("|BURST|true|5|45|0|true|0|true|5|45|2000|true|on(min=5%,periodic=burst"),
+                    "Large-heap min-only burst must stay min=5%: " + r11);
+            probesRun++;
+
+            // Case 12 (Wave 15): Max-only managed on small heap (-Xmx256m, explicit Min=10) -> max=20% ready, max=70% burst, max=20% restored.
+            String r12 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=10"));
+            check(r12.startsWith("PROBE|10|70|0|false|10|20|2000|true|0|0|2000|on(max=20%,periodic=2s"),
+                    "Small-heap max-only governor mismatch: " + r12);
+            check(r12.contains("|BURST|true|10|70|0|true|0|true|10|20|2000|true|on(max=70%,periodic=burst"),
+                    "Small-heap max-only burst mismatch: " + r12);
+            probesRun++;
+
+            // Case 13 (Wave 15): Max-only managed on large heap (-Xmx2G, explicit Min=10) -> stays max=20% during burst.
+            String r13 = runForkedProbe(javaBin, probeCp, List.of("-Xmx2G", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=10"));
+            check(r13.startsWith("PROBE|10|70|0|false|10|20|2000|true|0|0|2000|on(max=20%,periodic=2s"),
+                    "Large-heap max-only governor mismatch: " + r13);
+            check(r13.contains("|BURST|true|10|20|0|true|0|true|10|20|2000|true|on(max=20%,periodic=burst"),
+                    "Large-heap max-only burst must stay max=20%: " + r13);
+            probesRun++;
+            checks += 28;
         } finally {
             try (Stream<Path> walk = Files.walk(probeDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {
@@ -2807,6 +2866,83 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             )), "Unexpected Wave 15 low-RSS G1 flags: " + lowCmd); launcherCount++;
             check(lowSig.toString().contains("+LowRss2") && lowSig.toString().contains("+Gc8_2"),
                     "Wave 15 gcSig must include +LowRss2 and +Gc8_2: " + lowSig); launcherCount++;
+
+            // Independent sizing-only vs thread-only AOT fingerprints
+            List<String> sizeOnlyCmd = new ArrayList<>();
+            StringBuilder sizeOnlySig = new StringBuilder("-Xmx8G");
+            appendLowRssM.invoke(null, sizeOnlyCmd, sizeOnlySig, true, false);
+            List<String> threadOnlyCmd = new ArrayList<>();
+            StringBuilder threadOnlySig = new StringBuilder("-Xmx8G");
+            appendLowRssM.invoke(null, threadOnlyCmd, threadOnlySig, false, true);
+            String fpBase = (String) fpM.invoke(null, "jarhash", "-Xmx8G", true);
+            String fpSizeOnly = (String) fpM.invoke(null, "jarhash", sizeOnlySig.toString(), true);
+            String fpThreadOnly = (String) fpM.invoke(null, "jarhash", threadOnlySig.toString(), true);
+            String fpBoth = (String) fpM.invoke(null, "jarhash", lowSig.toString(), true);
+            check(sizeOnlyCmd.size() == 6 && threadOnlyCmd.size() == 2
+                    && !fpBase.equals(fpSizeOnly) && !fpBase.equals(fpThreadOnly)
+                    && !fpSizeOnly.equals(fpThreadOnly) && !fpSizeOnly.equals(fpBoth) && !fpThreadOnly.equals(fpBoth),
+                    "AOT fingerprint must independently distinguish +LowRss2, +Gc8_2, and both"); launcherCount++;
+
+            // Argument classification helpers (including -Xmn and experimental G1 young-gen options)
+            Method initArgM = bootMain.getDeclaredMethod("hasExplicitInitialHeapArg", List.class);
+            Method g1ArgM = bootMain.getDeclaredMethod("hasExplicitG1SizingArg", List.class);
+            Method gcThreadArgM = bootMain.getDeclaredMethod("hasExplicitGcThreadArg", List.class);
+            Method optOriginM = bootMain.getDeclaredMethod("isOptionalVmOptionDefaultOrErgonomic",
+                    com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
+            initArgM.setAccessible(true);
+            g1ArgM.setAccessible(true);
+            gcThreadArgM.setAccessible(true);
+            optOriginM.setAccessible(true);
+
+            check((Boolean) initArgM.invoke(null, List.of("-Xmx8G", "-Xmn512m")), "-Xmn must be detected as explicit initial-heap arg"); launcherCount++;
+            check((Boolean) initArgM.invoke(null, List.of("-Xmx8G", "-XX:NewSize=256m")), "-XX:NewSize must be detected as explicit initial-heap arg"); launcherCount++;
+            check(!(Boolean) initArgM.invoke(null, List.of("-Xmx8G", "-XX:+UseG1GC")), "-Xmx8G alone must not mark initial heap explicit"); launcherCount++;
+
+            check((Boolean) g1ArgM.invoke(null, List.of("-Xmx8G", "-Xmn512m")), "-Xmn must be detected as explicit G1 sizing arg"); launcherCount++;
+            check((Boolean) g1ArgM.invoke(null, List.of("-Xmx8G", "-XX:G1NewSizePercent=10")), "G1NewSizePercent must be detected as explicit G1 sizing arg"); launcherCount++;
+            check((Boolean) g1ArgM.invoke(null, List.of("-Xmx8G", "-XX:G1MaxNewSizePercent=30")), "G1MaxNewSizePercent must be detected as explicit G1 sizing arg"); launcherCount++;
+            check(!(Boolean) g1ArgM.invoke(null, List.of("-Xmx8G", "-XX:ParallelGCThreads=8")), "ParallelGCThreads alone must not disable G1 sizing"); launcherCount++;
+
+            check((Boolean) gcThreadArgM.invoke(null, List.of("-XX:ParallelGCThreads=8"))
+                    && (Boolean) gcThreadArgM.invoke(null, List.of("-XX:ConcGCThreads=2"))
+                    && !(Boolean) gcThreadArgM.invoke(null, List.of("-Xmx8G", "-Xmn512m")),
+                    "GC thread arg scanner must detect ParallelGCThreads/ConcGCThreads only"); launcherCount++;
+
+            check(!(Boolean) optOriginM.invoke(null, null, "G1NewSizePercent"),
+                    "Null MXBean must fail closed for optional VM options"); launcherCount++;
+            if (hs != null) {
+                // Locked experimental options without UnlockExperimentalVMOptions must not disable normal G1 tuning
+                check((Boolean) optOriginM.invoke(null, hs, "G1NewSizePercent")
+                        && (Boolean) optOriginM.invoke(null, hs, "G1MaxNewSizePercent"),
+                        "Untouched/locked experimental G1NewSizePercent/G1MaxNewSizePercent must report default/untouched"); launcherCount++;
+            }
+
+            // Wave 15: Util.maxAllowedExecutorThreads high-SMT cap & explicit -Dmax.bg.threads precedence
+            String prevBgProp = System.getProperty("max.bg.threads");
+            try {
+                System.clearProperty("max.bg.threads");
+                int defaultBg = net.minecraft.util.Util.maxAllowedExecutorThreads();
+                int hostCpus = Runtime.getRuntime().availableProcessors();
+                long hostMaxHeap = Runtime.getRuntime().maxMemory();
+                if (hostMaxHeap > 768L * mib && hostCpus > 16) {
+                    int expectedBg = Math.min(16, Math.max(12, hostCpus / 2));
+                    check(defaultBg == expectedBg,
+                            "Expected high-SMT default worker cap=" + expectedBg + " on " + hostCpus + " CPUs, got " + defaultBg);
+                } else {
+                    check(defaultBg >= 1 && defaultBg <= hostCpus,
+                            "Default worker count out of range: " + defaultBg);
+                }
+                launcherCount++;
+                System.setProperty("max.bg.threads", "1");
+                check(net.minecraft.util.Util.maxAllowedExecutorThreads() == 1,
+                        "Explicit -Dmax.bg.threads=1 must override default cap"); launcherCount++;
+            } finally {
+                if (prevBgProp == null) {
+                    System.clearProperty("max.bg.threads");
+                } else {
+                    System.setProperty("max.bg.threads", prevBgProp);
+                }
+            }
 
             // Wave 14: JDK 25 Auto-AOT JEP 515 worldgen flags (workaround for AOTInvokeDynamicLinking 256 KiB humongous abort + eager AOT replay)
             Method aotFlagsM = null;
