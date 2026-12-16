@@ -2396,6 +2396,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
             Method fpM = bootMain.getDeclaredMethod("computeAotFingerprint",
                     String.class, String.class, boolean.class);
+            Method platM = bootMain.getDeclaredMethod("isDirectExecPlatform",
+                    boolean.class, boolean.class, boolean.class, boolean.class);
+            Method shouldDirectM = bootMain.getDeclaredMethod("shouldLaunchDirectOnPlatform",
+                    boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class);
             limitM.setAccessible(true);
             initM.setAccessible(true);
             appendM.setAccessible(true);
@@ -2404,6 +2408,19 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             readBoolM.setAccessible(true);
             readLongM.setAccessible(true);
             fpM.setAccessible(true);
+            platM.setAccessible(true);
+            shouldDirectM.setAccessible(true);
+
+            // Windows Auto-AOT & direct launch gating (POSIX unchanged; Windows gated by windowsReexec + autoAot + Java 25+ + cp len)
+            check((Boolean) platM.invoke(null, true, false, false, false), "Linux must allow direct exec");
+            check((Boolean) platM.invoke(null, false, true, false, false), "macOS must allow direct exec");
+            check((Boolean) platM.invoke(null, false, false, true, true), "Windows with windowsReexec=true must allow direct launch");
+            check(!(Boolean) platM.invoke(null, false, false, true, false), "Windows with windowsReexec=false must disable direct launch");
+            check((Boolean) shouldDirectM.invoke(null, true, false, false, false, false, 21, 50_000), "Linux must always execve regardless of autoAot/cpLen");
+            check((Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 8_000), "Windows Java 25 autoAot=true normal cp must launch direct");
+            check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, false, 25, 8_000), "Windows autoAot=false must stay in-process");
+            check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 21, 8_000), "Windows Java 21 must stay in-process");
+            check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 24_001), "Windows oversized classpath must fall back in-process");
 
             // Fail-closed when diagnostic MXBean is unavailable
             check(!(Boolean) originM.invoke(null, null, "InitialHeapSize"),

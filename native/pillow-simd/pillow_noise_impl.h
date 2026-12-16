@@ -696,6 +696,334 @@ void PILLOW_FN(pillow_perlin_shifted_y0)(
     }
 }
 
+void PILLOW_FN(pillow_range_choice_blend_const)(
+        const float *in, float *out, int32_t count, float minInc, float maxExc, float inConst) {
+    int32_t i = 0;
+#if defined(PILLOW_USE_AVX2)
+    if (count >= 8) {
+        const __m256 vMin = _mm256_set1_ps(minInc);
+        const __m256 vMax = _mm256_set1_ps(maxExc);
+        const __m256 vConst = _mm256_set1_ps(inConst);
+        for (; i <= count - 8; i += 8) {
+            __m256 v = _mm256_loadu_ps(in + i);
+            __m256 mask = _mm256_and_ps(
+                    _mm256_cmp_ps(v, vMin, _CMP_GE_OQ),
+                    _mm256_cmp_ps(v, vMax, _CMP_LT_OQ));
+            __m256 cur = _mm256_loadu_ps(out + i);
+            _mm256_storeu_ps(out + i, _mm256_blendv_ps(cur, vConst, mask));
+        }
+    }
+#elif defined(PILLOW_USE_SSE2)
+    if (count >= 4) {
+        const __m128 vMin = _mm_set1_ps(minInc);
+        const __m128 vMax = _mm_set1_ps(maxExc);
+        const __m128 vConst = _mm_set1_ps(inConst);
+        for (; i <= count - 4; i += 4) {
+            __m128 v = _mm_loadu_ps(in + i);
+            __m128 mask = _mm_and_ps(_mm_cmpge_ps(v, vMin), _mm_cmplt_ps(v, vMax));
+            __m128 cur = _mm_loadu_ps(out + i);
+            __m128 res = _mm_or_ps(_mm_and_ps(mask, vConst), _mm_andnot_ps(mask, cur));
+            _mm_storeu_ps(out + i, res);
+        }
+    }
+#elif defined(PILLOW_USE_NEON)
+    if (count >= 4) {
+        const float32x4_t vMin = vdupq_n_f32(minInc);
+        const float32x4_t vMax = vdupq_n_f32(maxExc);
+        const float32x4_t vConst = vdupq_n_f32(inConst);
+        for (; i <= count - 4; i += 4) {
+            float32x4_t v = vld1q_f32(in + i);
+            uint32x4_t mask = vandq_u32(vcgeq_f32(v, vMin), vcltq_f32(v, vMax));
+            float32x4_t cur = vld1q_f32(out + i);
+            vst1q_f32(out + i, vbslq_f32(mask, vConst, cur));
+        }
+    }
+#endif
+    for (; i < count; ++i) {
+        float f = in[i];
+        if (f >= minInc && f < maxExc) {
+            out[i] = inConst;
+        }
+    }
+}
+
+void PILLOW_FN(pillow_trilinear_interp_4x8x4)(
+        const float *cells, float *out,
+        int32_t outSizeX, int32_t outSizeY, int32_t outSizeZ,
+        int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
+        int32_t k1, int32_t l1, int32_t i2,
+        int32_t offX, int32_t offY, int32_t offZ) {
+    (void) outSizeZ;
+    const float xzInv = 0.25f;
+    const float yInv = 0.125f;
+#if defined(PILLOW_USE_AVX2)
+    const __m256 vK = _mm256_setr_ps(0.0f, 0.25f, 0.5f, 0.75f, 0.0f, 0.25f, 0.5f, 0.75f);
+    const __m256 vYInv = _mm256_set1_ps(yInv);
+#elif defined(PILLOW_USE_SSE2)
+    const __m128 vK = _mm_setr_ps(0.0f, 0.25f, 0.5f, 0.75f);
+    const __m128 vYInv = _mm_set1_ps(yInv);
+#elif defined(PILLOW_USE_NEON)
+    static const float kVals[4] = {0.0f, 0.25f, 0.5f, 0.75f};
+    const float32x4_t vK = vld1q_f32(kVals);
+    const float32x4_t vYInv = vdupq_n_f32(yInv);
+#endif
+    for (int32_t j2 = 0; j2 < i2; ++j2) {
+        int32_t k2 = (j2 + 1 < cellSizeZCount) ? (j2 + 1) : (cellSizeZCount - 1);
+        int32_t zBase0 = j2 * cellSizeXCount;
+        int32_t zBase1 = k2 * cellSizeXCount;
+        int32_t baseJ1 = offZ + (j2 << 2);
+
+        for (int32_t l2 = 0; l2 < k1; ++l2) {
+            int32_t i3x = (l2 + 1 < cellSizeXCount) ? (l2 + 1) : (cellSizeXCount - 1);
+            int32_t c00 = (l2 + zBase0) * cellSizeYCount;
+            int32_t c10 = (i3x + zBase0) * cellSizeYCount;
+            int32_t c01 = (l2 + zBase1) * cellSizeYCount;
+            int32_t c11 = (i3x + zBase1) * cellSizeYCount;
+
+            float v000 = cells[c00];
+            float v100 = cells[c10];
+            float v001 = cells[c01];
+            float v101 = cells[c11];
+            int32_t baseL = offX + (l2 << 2);
+
+            for (int32_t j3 = 0; j3 < l1; ++j3) {
+                int32_t k3 = (j3 + 1 < cellSizeYCount) ? (j3 + 1) : (cellSizeYCount - 1);
+                float v010 = cells[c00 + k3];
+                float v110 = cells[c10 + k3];
+                float v011 = cells[c01 + k3];
+                float v111 = cells[c11 + k3];
+                int32_t baseI1 = offY + (j3 << 3);
+
+#if defined(PILLOW_USE_AVX2)
+                for (int32_t pair = 0; pair < 4; pair += 2) {
+                    float f8a = (float) pair * xzInv;
+                    float f8b = (float) (pair + 1) * xzInv;
+                    float f9a  = v000 + f8a * (v001 - v000);
+                    float f10a = v010 + f8a * (v011 - v010);
+                    float f11a = v100 + f8a * (v101 - v100);
+                    float f12a = v110 + f8a * (v111 - v110);
+                    float f9b  = v000 + f8b * (v001 - v000);
+                    float f10b = v010 + f8b * (v011 - v010);
+                    float f11b = v100 + f8b * (v101 - v100);
+                    float f12b = v110 + f8b * (v111 - v110);
+
+                    __m256 vf9  = _mm256_setr_ps(f9a, f9a, f9a, f9a, f9b, f9b, f9b, f9b);
+                    __m256 vf10 = _mm256_setr_ps(f10a, f10a, f10a, f10a, f10b, f10b, f10b, f10b);
+                    __m256 vd0  = _mm256_setr_ps(f11a - f9a, f11a - f9a, f11a - f9a, f11a - f9a,
+                                                 f11b - f9b, f11b - f9b, f11b - f9b, f11b - f9b);
+                    __m256 vd1  = _mm256_setr_ps(f12a - f10a, f12a - f10a, f12a - f10a, f12a - f10a,
+                                                 f12b - f10b, f12b - f10b, f12b - f10b, f12b - f10b);
+
+                    __m256 y0 = _mm256_add_ps(_mm256_mul_ps(vK, vd0), vf9);
+                    __m256 b0 = _mm256_add_ps(_mm256_mul_ps(vK, vd1), vf10);
+                    __m256 s  = _mm256_mul_ps(_mm256_sub_ps(b0, y0), vYInv);
+                    __m256 y1 = _mm256_add_ps(y0, s);
+                    __m256 y2 = _mm256_add_ps(y1, s);
+                    __m256 y3 = _mm256_add_ps(y2, s);
+                    __m256 y4 = _mm256_add_ps(y3, s);
+                    __m256 y5 = _mm256_add_ps(y4, s);
+                    __m256 y6 = _mm256_add_ps(y5, s);
+                    __m256 y7 = _mm256_add_ps(y6, s);
+
+                    /* In-lane 4x4 transpose for y=0..3 */
+                    __m256 t0 = _mm256_unpacklo_ps(y0, y1);
+                    __m256 t1 = _mm256_unpackhi_ps(y0, y1);
+                    __m256 t2 = _mm256_unpacklo_ps(y2, y3);
+                    __m256 t3 = _mm256_unpackhi_ps(y2, y3);
+                    __m256 c0l = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 c1l = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+                    __m256 c2l = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 c3l = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+
+                    /* In-lane 4x4 transpose for y=4..7 */
+                    __m256 u0 = _mm256_unpacklo_ps(y4, y5);
+                    __m256 u1 = _mm256_unpackhi_ps(y4, y5);
+                    __m256 u2 = _mm256_unpacklo_ps(y6, y7);
+                    __m256 u3 = _mm256_unpackhi_ps(y6, y7);
+                    __m256 c0h = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 c1h = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(3, 2, 3, 2));
+                    __m256 c2h = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(1, 0, 1, 0));
+                    __m256 c3h = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(3, 2, 3, 2));
+
+                    int32_t idxA = baseI1 + (baseL + (baseJ1 + pair) * outSizeX) * outSizeY;
+                    int32_t idxB = baseI1 + (baseL + (baseJ1 + pair + 1) * outSizeX) * outSizeY;
+
+                    _mm_storeu_ps(out + idxA,                 _mm256_castps256_ps128(c0l));
+                    _mm_storeu_ps(out + idxA + 4,             _mm256_castps256_ps128(c0h));
+                    _mm_storeu_ps(out + idxA + outSizeY,      _mm256_castps256_ps128(c1l));
+                    _mm_storeu_ps(out + idxA + outSizeY + 4,  _mm256_castps256_ps128(c1h));
+                    _mm_storeu_ps(out + idxA + 2 * outSizeY,     _mm256_castps256_ps128(c2l));
+                    _mm_storeu_ps(out + idxA + 2 * outSizeY + 4, _mm256_castps256_ps128(c2h));
+                    _mm_storeu_ps(out + idxA + 3 * outSizeY,     _mm256_castps256_ps128(c3l));
+                    _mm_storeu_ps(out + idxA + 3 * outSizeY + 4, _mm256_castps256_ps128(c3h));
+
+                    _mm_storeu_ps(out + idxB,                 _mm256_extractf128_ps(c0l, 1));
+                    _mm_storeu_ps(out + idxB + 4,             _mm256_extractf128_ps(c0h, 1));
+                    _mm_storeu_ps(out + idxB + outSizeY,      _mm256_extractf128_ps(c1l, 1));
+                    _mm_storeu_ps(out + idxB + outSizeY + 4,  _mm256_extractf128_ps(c1h, 1));
+                    _mm_storeu_ps(out + idxB + 2 * outSizeY,     _mm256_extractf128_ps(c2l, 1));
+                    _mm_storeu_ps(out + idxB + 2 * outSizeY + 4, _mm256_extractf128_ps(c2h, 1));
+                    _mm_storeu_ps(out + idxB + 3 * outSizeY,     _mm256_extractf128_ps(c3l, 1));
+                    _mm_storeu_ps(out + idxB + 3 * outSizeY + 4, _mm256_extractf128_ps(c3h, 1));
+                }
+#elif defined(PILLOW_USE_SSE2)
+                for (int32_t i3 = 0; i3 < 4; ++i3) {
+                    float f8  = (float) i3 * xzInv;
+                    float f9  = v000 + f8 * (v001 - v000);
+                    float f10 = v010 + f8 * (v011 - v010);
+                    float f11 = v100 + f8 * (v101 - v100);
+                    float f12 = v110 + f8 * (v111 - v110);
+                    __m128 vf9  = _mm_set1_ps(f9);
+                    __m128 vf10 = _mm_set1_ps(f10);
+                    __m128 vd0  = _mm_set1_ps(f11 - f9);
+                    __m128 vd1  = _mm_set1_ps(f12 - f10);
+
+                    __m128 y0 = _mm_add_ps(_mm_mul_ps(vK, vd0), vf9);
+                    __m128 b0 = _mm_add_ps(_mm_mul_ps(vK, vd1), vf10);
+                    __m128 s  = _mm_mul_ps(_mm_sub_ps(b0, y0), vYInv);
+                    __m128 y1 = _mm_add_ps(y0, s);
+                    __m128 y2 = _mm_add_ps(y1, s);
+                    __m128 y3 = _mm_add_ps(y2, s);
+                    __m128 y4 = _mm_add_ps(y3, s);
+                    __m128 y5 = _mm_add_ps(y4, s);
+                    __m128 y6 = _mm_add_ps(y5, s);
+                    __m128 y7 = _mm_add_ps(y6, s);
+
+                    __m128 t0 = _mm_unpacklo_ps(y0, y1);
+                    __m128 t1 = _mm_unpackhi_ps(y0, y1);
+                    __m128 t2 = _mm_unpacklo_ps(y2, y3);
+                    __m128 t3 = _mm_unpackhi_ps(y2, y3);
+                    __m128 u0 = _mm_unpacklo_ps(y4, y5);
+                    __m128 u1 = _mm_unpackhi_ps(y4, y5);
+                    __m128 u2 = _mm_unpacklo_ps(y6, y7);
+                    __m128 u3 = _mm_unpackhi_ps(y6, y7);
+
+                    int32_t idx0 = baseI1 + (baseL + (baseJ1 + i3) * outSizeX) * outSizeY;
+                    _mm_storeu_ps(out + idx0,                 _mm_movelh_ps(t0, t2));
+                    _mm_storeu_ps(out + idx0 + 4,             _mm_movelh_ps(u0, u2));
+                    _mm_storeu_ps(out + idx0 + outSizeY,      _mm_movehl_ps(t2, t0));
+                    _mm_storeu_ps(out + idx0 + outSizeY + 4,  _mm_movehl_ps(u2, u0));
+                    _mm_storeu_ps(out + idx0 + 2 * outSizeY,     _mm_movelh_ps(t1, t3));
+                    _mm_storeu_ps(out + idx0 + 2 * outSizeY + 4, _mm_movelh_ps(u1, u3));
+                    _mm_storeu_ps(out + idx0 + 3 * outSizeY,     _mm_movehl_ps(t3, t1));
+                    _mm_storeu_ps(out + idx0 + 3 * outSizeY + 4, _mm_movehl_ps(u3, u1));
+                }
+#elif defined(PILLOW_USE_NEON)
+                for (int32_t i3 = 0; i3 < 4; ++i3) {
+                    float f8  = (float) i3 * xzInv;
+                    float f9  = v000 + f8 * (v001 - v000);
+                    float f10 = v010 + f8 * (v011 - v010);
+                    float f11 = v100 + f8 * (v101 - v100);
+                    float f12 = v110 + f8 * (v111 - v110);
+                    float32x4_t vf9  = vdupq_n_f32(f9);
+                    float32x4_t vf10 = vdupq_n_f32(f10);
+                    float32x4_t vd0  = vdupq_n_f32(f11 - f9);
+                    float32x4_t vd1  = vdupq_n_f32(f12 - f10);
+
+                    float32x4_t y0 = vaddq_f32(vmulq_f32(vK, vd0), vf9);
+                    float32x4_t b0 = vaddq_f32(vmulq_f32(vK, vd1), vf10);
+                    float32x4_t s  = vmulq_f32(vsubq_f32(b0, y0), vYInv);
+                    float32x4_t y1 = vaddq_f32(y0, s);
+                    float32x4_t y2 = vaddq_f32(y1, s);
+                    float32x4_t y3 = vaddq_f32(y2, s);
+                    float32x4_t y4 = vaddq_f32(y3, s);
+                    float32x4_t y5 = vaddq_f32(y4, s);
+                    float32x4_t y6 = vaddq_f32(y5, s);
+                    float32x4_t y7 = vaddq_f32(y6, s);
+
+                    float32x4_t t0 = vzip1q_f32(y0, y1);
+                    float32x4_t t1 = vzip2q_f32(y0, y1);
+                    float32x4_t t2 = vzip1q_f32(y2, y3);
+                    float32x4_t t3 = vzip2q_f32(y2, y3);
+                    float32x4_t u0 = vzip1q_f32(y4, y5);
+                    float32x4_t u1 = vzip2q_f32(y4, y5);
+                    float32x4_t u2 = vzip1q_f32(y6, y7);
+                    float32x4_t u3 = vzip2q_f32(y6, y7);
+
+                    int32_t idx0 = baseI1 + (baseL + (baseJ1 + i3) * outSizeX) * outSizeY;
+                    vst1q_f32(out + idx0,                 vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                    vst1q_f32(out + idx0 + 4,             vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(u0), vreinterpretq_f64_f32(u2))));
+                    vst1q_f32(out + idx0 + outSizeY,      vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))));
+                    vst1q_f32(out + idx0 + outSizeY + 4,  vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(u0), vreinterpretq_f64_f32(u2))));
+                    vst1q_f32(out + idx0 + 2 * outSizeY,     vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                    vst1q_f32(out + idx0 + 2 * outSizeY + 4, vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(u1), vreinterpretq_f64_f32(u3))));
+                    vst1q_f32(out + idx0 + 3 * outSizeY,     vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))));
+                    vst1q_f32(out + idx0 + 3 * outSizeY + 4, vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(u1), vreinterpretq_f64_f32(u3))));
+                }
+#endif
+                v000 = v010;
+                v100 = v110;
+                v001 = v011;
+                v101 = v111;
+            }
+        }
+    }
+}
+
+void PILLOW_FN(pillow_bitstorage_unpack_4)(const int64_t *raw, int32_t *out, int32_t wordCount) {
+    int32_t w = 0;
+#if defined(PILLOW_USE_AVX2)
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    for (; w <= wordCount - 2; w += 2) {
+        __m128i b = _mm_loadu_si128((const __m128i *) (raw + w));
+        __m128i lo = _mm_and_si128(b, mask0f);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), mask0f);
+        __m128i n0 = _mm_unpacklo_epi8(lo, hi);
+        __m128i n1 = _mm_unpackhi_epi8(lo, hi);
+        int32_t *dst = out + (w << 4);
+        _mm256_storeu_si256((__m256i *) dst,        _mm256_cvtepu8_epi32(n0));
+        _mm256_storeu_si256((__m256i *) (dst + 8),  _mm256_cvtepu8_epi32(_mm_srli_si128(n0, 8)));
+        _mm256_storeu_si256((__m256i *) (dst + 16), _mm256_cvtepu8_epi32(n1));
+        _mm256_storeu_si256((__m256i *) (dst + 24), _mm256_cvtepu8_epi32(_mm_srli_si128(n1, 8)));
+    }
+#elif defined(PILLOW_USE_SSE2)
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i zero = _mm_setzero_si128();
+    for (; w < wordCount; ++w) {
+        __m128i b = _mm_loadl_epi64((const __m128i *) (raw + w));
+        __m128i lo = _mm_and_si128(b, mask0f);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), mask0f);
+        __m128i n = _mm_unpacklo_epi8(lo, hi);
+        __m128i w0 = _mm_unpacklo_epi8(n, zero);
+        __m128i w1 = _mm_unpackhi_epi8(n, zero);
+        int32_t *dst = out + (w << 4);
+        _mm_storeu_si128((__m128i *) dst,        _mm_unpacklo_epi16(w0, zero));
+        _mm_storeu_si128((__m128i *) (dst + 4),  _mm_unpackhi_epi16(w0, zero));
+        _mm_storeu_si128((__m128i *) (dst + 8),  _mm_unpacklo_epi16(w1, zero));
+        _mm_storeu_si128((__m128i *) (dst + 12), _mm_unpackhi_epi16(w1, zero));
+    }
+#elif defined(PILLOW_USE_NEON)
+    const uint8x16_t mask0f = vdupq_n_u8(0x0F);
+    for (; w <= wordCount - 2; w += 2) {
+        uint8x16_t b = vld1q_u8((const uint8_t *) (raw + w));
+        uint8x16_t lo = vandq_u8(b, mask0f);
+        uint8x16_t hi = vshrq_n_u8(b, 4);
+        uint8x16_t n0 = vzip1q_u8(lo, hi);
+        uint8x16_t n1 = vzip2q_u8(lo, hi);
+        uint16x8_t w0 = vmovl_u8(vget_low_u8(n0));
+        uint16x8_t w1 = vmovl_u8(vget_high_u8(n0));
+        uint16x8_t w2 = vmovl_u8(vget_low_u8(n1));
+        uint16x8_t w3 = vmovl_u8(vget_high_u8(n1));
+        int32_t *dst = out + (w << 4);
+        vst1q_s32(dst,      vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w0))));
+        vst1q_s32(dst + 4,  vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(w0))));
+        vst1q_s32(dst + 8,  vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w1))));
+        vst1q_s32(dst + 12, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(w1))));
+        vst1q_s32(dst + 16, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w2))));
+        vst1q_s32(dst + 20, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(w2))));
+        vst1q_s32(dst + 24, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w3))));
+        vst1q_s32(dst + 28, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(w3))));
+    }
+#endif
+    for (; w < wordCount; ++w) {
+        uint64_t v = (uint64_t) raw[w];
+        int32_t *dst = out + (w << 4);
+        for (int32_t k = 0; k < 16; ++k) {
+            dst[k] = (int32_t) ((v >> (k << 2)) & 15u);
+        }
+    }
+}
+
 #undef PILLOW_FN
 #undef PILLOW_CAT
 #undef PILLOW_CAT2

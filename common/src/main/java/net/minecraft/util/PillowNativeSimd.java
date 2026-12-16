@@ -52,6 +52,9 @@ public final class PillowNativeSimd {
     private static final MethodHandle MH_PERLIN_VOL_3D;
     private static final MethodHandle MH_SMEARED_MASKED;
     private static final MethodHandle MH_PERLIN_SHIFTED_Y0;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_BLEND_CONST;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_TRILINEAR_4X8X4;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_BITSTORAGE_UNPACK4;
 
     static {
         boolean ok = false;
@@ -61,6 +64,9 @@ public final class PillowNativeSimd {
         MethodHandle mhVol = null;
         MethodHandle mhMask = null;
         MethodHandle mhShift = null;
+        MethodHandle mhRangeBlend = null;
+        MethodHandle mhTrilinear = null;
+        MethodHandle mhUnpack4 = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -144,6 +150,47 @@ public final class PillowNativeSimd {
                                 ValueLayout.ADDRESS // g4
                         ), criticalHeap);
 
+                        MemorySegment rangeSym = lookup.find("pillow_range_choice_blend_const").orElse(null);
+                        if (rangeSym != null) {
+                            mhRangeBlend = linker.downcallHandle(rangeSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // in
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // count
+                                    ValueLayout.JAVA_FLOAT, // minInc
+                                    ValueLayout.JAVA_FLOAT, // maxExc
+                                    ValueLayout.JAVA_FLOAT // inConst
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment triSym = lookup.find("pillow_trilinear_interp_4x8x4").orElse(null);
+                        if (triSym != null) {
+                            mhTrilinear = linker.downcallHandle(triSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // cells
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // outSizeX
+                                    ValueLayout.JAVA_INT, // outSizeY
+                                    ValueLayout.JAVA_INT, // outSizeZ
+                                    ValueLayout.JAVA_INT, // cellSizeXCount
+                                    ValueLayout.JAVA_INT, // cellSizeYCount
+                                    ValueLayout.JAVA_INT, // cellSizeZCount
+                                    ValueLayout.JAVA_INT, // k1
+                                    ValueLayout.JAVA_INT, // l1
+                                    ValueLayout.JAVA_INT, // i2
+                                    ValueLayout.JAVA_INT, // offX
+                                    ValueLayout.JAVA_INT, // offY
+                                    ValueLayout.JAVA_INT // offZ
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment unpack4Sym = lookup.find("pillow_bitstorage_unpack_4").orElse(null);
+                        if (unpack4Sym != null) {
+                            mhUnpack4 = linker.downcallHandle(unpack4Sym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // raw
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT // wordCount
+                            ), criticalHeap);
+                        }
+
                         resolvedLookup = lookup;
                         ok = true;
                         if ((isa & ISA_AVX2) != 0) {
@@ -158,6 +205,9 @@ public final class PillowNativeSimd {
             } catch (Throwable ignored) {
                 ok = false;
                 resolvedLookup = null;
+                mhRangeBlend = null;
+                mhTrilinear = null;
+                mhUnpack4 = null;
             }
         }
 
@@ -168,6 +218,9 @@ public final class PillowNativeSimd {
         MH_PERLIN_VOL_3D = mhVol;
         MH_SMEARED_MASKED = mhMask;
         MH_PERLIN_SHIFTED_Y0 = mhShift;
+        MH_RANGE_BLEND_CONST = mhRangeBlend;
+        MH_TRILINEAR_4X8X4 = mhTrilinear;
+        MH_BITSTORAGE_UNPACK4 = mhUnpack4;
     }
 
     static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
@@ -178,6 +231,26 @@ public final class PillowNativeSimd {
 
     public static boolean isAvailable() {
         return AVAILABLE;
+    }
+
+    public static boolean hasRangeBlendConst() {
+        return AVAILABLE && MH_RANGE_BLEND_CONST != null;
+    }
+
+    public static boolean hasTrilinear4x8x4() {
+        return AVAILABLE && MH_TRILINEAR_4X8X4 != null;
+    }
+
+    /**
+     * Profile-guided gate: AVX2 delivers ~2.1x over Java C2 for 4x8x4 trilinear interpolation,
+     * while ARM64 Cortex-A72 NEON is memory-bound near parity (~0.97x) so non-AVX2 stays in Java.
+     */
+    public static boolean preferTrilinear4x8x4() {
+        return AVAILABLE && MH_TRILINEAR_4X8X4 != null && (ISA_MASK & ISA_AVX2) != 0;
+    }
+
+    public static boolean hasBitStorageUnpack4() {
+        return AVAILABLE && MH_BITSTORAGE_UNPACK4 != null;
     }
 
     public static int isaMask() {
@@ -602,6 +675,115 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(g4));
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_perlin_shifted_y0 failed", t);
+        }
+    }
+
+    public static void rangeChoiceBlendConst(
+            float[] in, float[] out, int count, float minInc, float maxExc, float inConst) {
+        if (!AVAILABLE || MH_RANGE_BLEND_CONST == null) {
+            throw new IllegalStateException("PillowNativeSimd rangeChoiceBlendConst is not available");
+        }
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        if (count < 0) {
+            throw new IllegalArgumentException("Negative count for rangeChoiceBlendConst: " + count);
+        }
+        if (count > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("rangeChoiceBlendConst count exceeds critical downcall bound: " + count);
+        }
+        if (in.length < count || out.length < count) {
+            throw new IllegalArgumentException("Array length too small for rangeChoiceBlendConst");
+        }
+        if (count == 0) {
+            return;
+        }
+        try {
+            MH_RANGE_BLEND_CONST.invokeExact(
+                    MemorySegment.ofArray(in),
+                    MemorySegment.ofArray(out),
+                    count, minInc, maxExc, inConst);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_range_choice_blend_const failed", t);
+        }
+    }
+
+    public static void trilinearInterp4x8x4(
+            float[] cells, float[] out,
+            int outSizeX, int outSizeY, int outSizeZ,
+            int cellSizeXCount, int cellSizeYCount, int cellSizeZCount,
+            int k1, int l1, int i2,
+            int offX, int offY, int offZ) {
+        if (!AVAILABLE || MH_TRILINEAR_4X8X4 == null) {
+            throw new IllegalStateException("PillowNativeSimd trilinearInterp4x8x4 is not available");
+        }
+        Objects.requireNonNull(cells, "cells");
+        Objects.requireNonNull(out, "out");
+        if (cells == out) {
+            throw new IllegalArgumentException("cells and out arrays must not alias");
+        }
+        if (outSizeX < 0 || outSizeY < 0 || outSizeZ < 0
+                || cellSizeXCount < 0 || cellSizeYCount < 0 || cellSizeZCount < 0
+                || k1 < 0 || l1 < 0 || i2 < 0
+                || offX < 0 || offY < 0 || offZ < 0) {
+            throw new IllegalArgumentException("Negative dimension or offset for trilinearInterp4x8x4");
+        }
+        if (k1 == 0 || l1 == 0 || i2 == 0) {
+            return;
+        }
+        if (k1 > cellSizeXCount || l1 > cellSizeYCount || i2 > cellSizeZCount) {
+            throw new IllegalArgumentException("Cell counts exceed cell grid dimensions");
+        }
+        int cellTotal = Math.multiplyExact(Math.multiplyExact(cellSizeXCount, cellSizeYCount), cellSizeZCount);
+        int outTotal = Math.multiplyExact(Math.multiplyExact(outSizeX, outSizeY), outSizeZ);
+        if (outTotal > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("Trilinear volume exceeds critical downcall bound: " + outTotal);
+        }
+        if (cells.length < cellTotal || out.length < outTotal) {
+            throw new IllegalArgumentException("Array length too small for trilinearInterp4x8x4");
+        }
+        if ((long) offX + (long) k1 * 4L > (long) outSizeX
+                || (long) offY + (long) l1 * 8L > (long) outSizeY
+                || (long) offZ + (long) i2 * 4L > (long) outSizeZ) {
+            throw new IllegalArgumentException("Trilinear cell region out of output bounds");
+        }
+        try {
+            MH_TRILINEAR_4X8X4.invokeExact(
+                    MemorySegment.ofArray(cells),
+                    MemorySegment.ofArray(out),
+                    outSizeX, outSizeY, outSizeZ,
+                    cellSizeXCount, cellSizeYCount, cellSizeZCount,
+                    k1, l1, i2, offX, offY, offZ);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_trilinear_interp_4x8x4 failed", t);
+        }
+    }
+
+    public static void bitStorageUnpack4(long[] raw, int[] out, int wordCount) {
+        if (!AVAILABLE || MH_BITSTORAGE_UNPACK4 == null) {
+            throw new IllegalStateException("PillowNativeSimd bitStorageUnpack4 is not available");
+        }
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(out, "out");
+        if (wordCount < 0) {
+            throw new IllegalArgumentException("Negative wordCount for bitStorageUnpack4: " + wordCount);
+        }
+        int outLen = Math.multiplyExact(wordCount, 16);
+        if (outLen > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("bitStorageUnpack4 output exceeds critical downcall bound: " + outLen);
+        }
+        if (raw.length < wordCount || out.length < outLen) {
+            throw new IllegalArgumentException("Array length too small for bitStorageUnpack4");
+        }
+        if (wordCount == 0) {
+            return;
+        }
+        try {
+            MH_BITSTORAGE_UNPACK4.invokeExact(
+                    MemorySegment.ofArray(raw),
+                    MemorySegment.ofArray(out),
+                    wordCount);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_bitstorage_unpack_4 failed", t);
         }
     }
 

@@ -589,16 +589,22 @@ public final class ParallelChunkLighter {
             final int fromWorldSec = fromLsy - 1;
             final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
             final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
+            final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
 
             // Fast interior path: passing fromCidx=4 disables center-distance pruning for all 9 chunks.
-            if (fromSecFlat != null && fromBuf != null && fx > 0 && fx < 15 && fy > 0 && fy < 15 && fz > 0 && fz < 15) {
-                propagateInteriorFlat(ws, fromBuf, fromSecFlat, fromOff, gx, gy, gz, 4, fromLevel, maxNewLevel, dirMask, fromEmptyShape, dampTable, emptyShapeTable, byIdTable);
-                continue;
+            if (fromBuf != null && fx > 0 && fx < 15 && fy > 0 && fy < 15 && fz > 0 && fz < 15) {
+                if (fromSecFlat != null) {
+                    propagateInteriorFlat(ws, fromBuf, fromSecFlat, fromOff, gx, gy, gz, 4, fromLevel, maxNewLevel, dirMask, fromEmptyShape, dampTable, emptyShapeTable, byIdTable);
+                    continue;
+                }
+                if (fromSecKind == SEC_EMPTY) {
+                    propagateInteriorEmpty(ws, fromBuf, fromOff, gx, gy, gz, maxNewLevel, dirMask);
+                    continue;
+                }
             }
 
             BlockState fromState = fromEmptyShape ? AIR_STATE : null;
             boolean fromEmptyResolved = fromEmptyShape;
-            final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
             final int gxBase = gx & ~15;
             final int gyBase = gy & ~15;
             final int gzBase = gz & ~15;
@@ -1259,6 +1265,21 @@ public final class ParallelChunkLighter {
 
                 if (emptyBelow != 0) {
                     propagateFromEmptySections(ws, nx, ny, nz, d, newLevel, emptyBelow, lightSecCount, dist);
+                }
+            }
+        }
+    }
+
+    // Fast interior BFS step for all-air (SEC_EMPTY) sections where all 6 neighbors stay in the same empty section.
+    private static void propagateInteriorEmpty(
+            WorkState ws, byte[] fromBuf, int fromOff, int gx, int gy, int gz, int maxNewLevel, int dirMask) {
+        for (int rem = dirMask; rem != 0; rem &= rem - 1) {
+            final int d = Integer.numberOfTrailingZeros(rem);
+            final int nOff = fromOff + DIR_OFF_DELTA[d];
+            if (maxNewLevel > (fromBuf[nOff] & 0xFF)) {
+                fromBuf[nOff] = (byte) maxNewLevel;
+                if (maxNewLevel > 1) {
+                    ws.enqueue(packEntry(gx + DIR_DX[d], gz + DIR_DZ[d], gy + DIR_DY[d], maxNewLevel, DIR_SKIP_OPPOSITE[d], true));
                 }
             }
         }

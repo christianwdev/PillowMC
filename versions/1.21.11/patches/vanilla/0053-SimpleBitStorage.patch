@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/util/SimpleBitStorage.java b/src/main/java/net/minecraft/util/SimpleBitStorage.java
-index 09b04c7..217e3e0 100644
+index 09b04c7..358171c 100644
 --- a/src/main/java/net/minecraft/util/SimpleBitStorage.java
 +++ b/src/main/java/net/minecraft/util/SimpleBitStorage.java
 @@ -1,7 +1,7 @@
@@ -11,23 +11,131 @@ index 09b04c7..217e3e0 100644
  import org.jspecify.annotations.Nullable;
  
  public class SimpleBitStorage implements BitStorage {
-@@ -19,7 +19,6 @@ public class SimpleBitStorage implements BitStorage {
+@@ -18,34 +18,104 @@ public class SimpleBitStorage implements BitStorage {
+ 
      public SimpleBitStorage(int bits, int size, int[] values) {
          this(bits, size);
-         int k = 0;
+-        int k = 0;
 -
-         int l;
+-        int l;
+-
+-        for (l = 0; l <= size - this.valuesPerLong; l += this.valuesPerLong) {
+-            long i1 = 0L;
++        this.packAll(values);
++    }
  
-         for (l = 0; l <= size - this.valuesPerLong; l += this.valuesPerLong) {
-@@ -45,7 +44,6 @@ public class SimpleBitStorage implements BitStorage {
+-            for (int j1 = this.valuesPerLong - 1; j1 >= 0; --j1) {
+-                i1 <<= bits;
+-                i1 |= (long) values[l + j1] & this.mask;
++    /**
++     * PillowMC: specialized bulk packing from an int[] of palette indices into packed 64-bit words.
++     * Unrolled word-at-a-time loops for common 4/5/6/8-bit section widths eliminate per-value shifts and inner loop overhead.
++     */
++    public void packAll(int[] values) {
++        final long[] raw = this.data;
++        final int n = this.size;
++        final int b = this.bits;
++        final int vpl = this.valuesPerLong;
++        int k = 0;
++        int l = 0;
++        if (b == 4) {
++            final int limit = n - 16;
++            for (; l <= limit; l += 16) {
++                raw[k++] = ((long) values[l] & 15L)
++                        | (((long) values[l + 1] & 15L) << 4)
++                        | (((long) values[l + 2] & 15L) << 8)
++                        | (((long) values[l + 3] & 15L) << 12)
++                        | (((long) values[l + 4] & 15L) << 16)
++                        | (((long) values[l + 5] & 15L) << 20)
++                        | (((long) values[l + 6] & 15L) << 24)
++                        | (((long) values[l + 7] & 15L) << 28)
++                        | (((long) values[l + 8] & 15L) << 32)
++                        | (((long) values[l + 9] & 15L) << 36)
++                        | (((long) values[l + 10] & 15L) << 40)
++                        | (((long) values[l + 11] & 15L) << 44)
++                        | (((long) values[l + 12] & 15L) << 48)
++                        | (((long) values[l + 13] & 15L) << 52)
++                        | (((long) values[l + 14] & 15L) << 56)
++                        | (((long) values[l + 15] & 15L) << 60);
++            }
++        } else if (b == 5) {
++            final int limit = n - 12;
++            for (; l <= limit; l += 12) {
++                raw[k++] = ((long) values[l] & 31L)
++                        | (((long) values[l + 1] & 31L) << 5)
++                        | (((long) values[l + 2] & 31L) << 10)
++                        | (((long) values[l + 3] & 31L) << 15)
++                        | (((long) values[l + 4] & 31L) << 20)
++                        | (((long) values[l + 5] & 31L) << 25)
++                        | (((long) values[l + 6] & 31L) << 30)
++                        | (((long) values[l + 7] & 31L) << 35)
++                        | (((long) values[l + 8] & 31L) << 40)
++                        | (((long) values[l + 9] & 31L) << 45)
++                        | (((long) values[l + 10] & 31L) << 50)
++                        | (((long) values[l + 11] & 31L) << 55);
++            }
++        } else if (b == 6) {
++            final int limit = n - 10;
++            for (; l <= limit; l += 10) {
++                raw[k++] = ((long) values[l] & 63L)
++                        | (((long) values[l + 1] & 63L) << 6)
++                        | (((long) values[l + 2] & 63L) << 12)
++                        | (((long) values[l + 3] & 63L) << 18)
++                        | (((long) values[l + 4] & 63L) << 24)
++                        | (((long) values[l + 5] & 63L) << 30)
++                        | (((long) values[l + 6] & 63L) << 36)
++                        | (((long) values[l + 7] & 63L) << 42)
++                        | (((long) values[l + 8] & 63L) << 48)
++                        | (((long) values[l + 9] & 63L) << 54);
++            }
++        } else if (b == 8) {
++            final int limit = n - 8;
++            for (; l <= limit; l += 8) {
++                raw[k++] = ((long) values[l] & 255L)
++                        | (((long) values[l + 1] & 255L) << 8)
++                        | (((long) values[l + 2] & 255L) << 16)
++                        | (((long) values[l + 3] & 255L) << 24)
++                        | (((long) values[l + 4] & 255L) << 32)
++                        | (((long) values[l + 5] & 255L) << 40)
++                        | (((long) values[l + 6] & 255L) << 48)
++                        | (((long) values[l + 7] & 255L) << 56);
++            }
++        } else {
++            final long m = this.mask;
++            for (; l <= n - vpl; l += vpl) {
++                long i1 = 0L;
++                for (int j1 = vpl - 1; j1 >= 0; --j1) {
++                    i1 <<= b;
++                    i1 |= (long) values[l + j1] & m;
++                }
++                raw[k++] = i1;
+             }
+-
+-            this.data[k++] = i1;
+         }
  
-             this.data[k] = l1;
+-        int k1 = size - l;
+-
++        int k1 = n - l;
+         if (k1 > 0) {
++            final long m = this.mask;
+             long l1 = 0L;
+-
+             for (int i2 = k1 - 1; i2 >= 0; --i2) {
+-                l1 <<= bits;
+-                l1 |= (long) values[l + i2] & this.mask;
++                l1 <<= b;
++                l1 |= (long) values[l + i2] & m;
+             }
+-
+-            this.data[k] = l1;
++            raw[k] = l1;
          }
 -
      }
  
      public SimpleBitStorage(int bits, int size) {
-@@ -53,7 +51,9 @@ public class SimpleBitStorage implements BitStorage {
+@@ -53,7 +123,9 @@ public class SimpleBitStorage implements BitStorage {
      }
  
      public SimpleBitStorage(int bits, int size, long @Nullable [] data) {
@@ -38,7 +146,7 @@ index 09b04c7..217e3e0 100644
          this.size = size;
          this.bits = bits;
          this.mask = (1L << bits) - 1L;
-@@ -74,7 +74,6 @@ public class SimpleBitStorage implements BitStorage {
+@@ -74,7 +146,6 @@ public class SimpleBitStorage implements BitStorage {
          } else {
              this.data = new long[l];
          }
@@ -46,7 +154,7 @@ index 09b04c7..217e3e0 100644
      }
  
      private int cellIndex(int bitIndex) {
-@@ -86,8 +85,20 @@ public class SimpleBitStorage implements BitStorage {
+@@ -86,8 +157,20 @@ public class SimpleBitStorage implements BitStorage {
  
      @Override
      public int getAndSet(int index, int value) {
@@ -69,7 +177,7 @@ index 09b04c7..217e3e0 100644
          int k = this.cellIndex(index);
          long l = this.data[k];
          int i1 = (index - k * this.valuesPerLong) * this.bits;
-@@ -99,8 +110,19 @@ public class SimpleBitStorage implements BitStorage {
+@@ -99,8 +182,19 @@ public class SimpleBitStorage implements BitStorage {
  
      @Override
      public void set(int index, int value) {
@@ -91,7 +199,7 @@ index 09b04c7..217e3e0 100644
          int k = this.cellIndex(index);
          long l = this.data[k];
          int i1 = (index - k * this.valuesPerLong) * this.bits;
-@@ -108,9 +130,29 @@ public class SimpleBitStorage implements BitStorage {
+@@ -108,9 +202,29 @@ public class SimpleBitStorage implements BitStorage {
          this.data[k] = l & ~(this.mask << i1) | ((long) value & this.mask) << i1;
      }
  
@@ -122,7 +230,7 @@ index 09b04c7..217e3e0 100644
          int j = this.cellIndex(index);
          long k = this.data[j];
          int l = (index - j * this.valuesPerLong) * this.bits;
-@@ -147,7 +189,40 @@ public class SimpleBitStorage implements BitStorage {
+@@ -147,41 +261,209 @@ public class SimpleBitStorage implements BitStorage {
                  }
              }
          }
@@ -139,22 +247,86 @@ index 09b04c7..217e3e0 100644
 +            return;
 +        }
 +        final int b = this.bits;
-+        final long m = this.mask;
 +        final int vpl = this.valuesPerLong;
-+        int processed = 0;
-+
-+        for (int k = 0; k < len - 1; ++k) {
-+            long l = arr[k];
-+            for (int i1 = 0; i1 < vpl; ++i1) {
-+                counts[(int) (l & m)]++;
-+                l >>>= b;
++        final int fullWords = len - 1;
++        if (b == 4) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                counts[(int) (l & 15L)]++;
++                counts[(int) ((l >>> 4) & 15L)]++;
++                counts[(int) ((l >>> 8) & 15L)]++;
++                counts[(int) ((l >>> 12) & 15L)]++;
++                counts[(int) ((l >>> 16) & 15L)]++;
++                counts[(int) ((l >>> 20) & 15L)]++;
++                counts[(int) ((l >>> 24) & 15L)]++;
++                counts[(int) ((l >>> 28) & 15L)]++;
++                counts[(int) ((l >>> 32) & 15L)]++;
++                counts[(int) ((l >>> 36) & 15L)]++;
++                counts[(int) ((l >>> 40) & 15L)]++;
++                counts[(int) ((l >>> 44) & 15L)]++;
++                counts[(int) ((l >>> 48) & 15L)]++;
++                counts[(int) ((l >>> 52) & 15L)]++;
++                counts[(int) ((l >>> 56) & 15L)]++;
++                counts[(int) (l >>> 60)]++;
 +            }
-+            processed += vpl;
++        } else if (b == 5) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                counts[(int) (l & 31L)]++;
++                counts[(int) ((l >>> 5) & 31L)]++;
++                counts[(int) ((l >>> 10) & 31L)]++;
++                counts[(int) ((l >>> 15) & 31L)]++;
++                counts[(int) ((l >>> 20) & 31L)]++;
++                counts[(int) ((l >>> 25) & 31L)]++;
++                counts[(int) ((l >>> 30) & 31L)]++;
++                counts[(int) ((l >>> 35) & 31L)]++;
++                counts[(int) ((l >>> 40) & 31L)]++;
++                counts[(int) ((l >>> 45) & 31L)]++;
++                counts[(int) ((l >>> 50) & 31L)]++;
++                counts[(int) ((l >>> 55) & 31L)]++;
++            }
++        } else if (b == 6) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                counts[(int) (l & 63L)]++;
++                counts[(int) ((l >>> 6) & 63L)]++;
++                counts[(int) ((l >>> 12) & 63L)]++;
++                counts[(int) ((l >>> 18) & 63L)]++;
++                counts[(int) ((l >>> 24) & 63L)]++;
++                counts[(int) ((l >>> 30) & 63L)]++;
++                counts[(int) ((l >>> 36) & 63L)]++;
++                counts[(int) ((l >>> 42) & 63L)]++;
++                counts[(int) ((l >>> 48) & 63L)]++;
++                counts[(int) ((l >>> 54) & 63L)]++;
++            }
++        } else if (b == 8) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                counts[(int) (l & 255L)]++;
++                counts[(int) ((l >>> 8) & 255L)]++;
++                counts[(int) ((l >>> 16) & 255L)]++;
++                counts[(int) ((l >>> 24) & 255L)]++;
++                counts[(int) ((l >>> 32) & 255L)]++;
++                counts[(int) ((l >>> 40) & 255L)]++;
++                counts[(int) ((l >>> 48) & 255L)]++;
++                counts[(int) (l >>> 56)]++;
++            }
++        } else {
++            final long m = this.mask;
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                for (int i1 = 0; i1 < vpl; ++i1) {
++                    counts[(int) (l & m)]++;
++                    l >>>= b;
++                }
++            }
 +        }
 +
++        int processed = fullWords * vpl;
 +        int rem = this.size - processed;
 +        if (rem > 0) {
-+            long l = arr[len - 1];
++            final long m = this.mask;
++            long l = arr[fullWords];
 +            for (int i1 = 0; i1 < rem; ++i1) {
 +                counts[(int) (l & m)]++;
 +                l >>>= b;
@@ -163,8 +335,116 @@ index 09b04c7..217e3e0 100644
      }
  
      @Override
-@@ -176,12 +251,11 @@ public class SimpleBitStorage implements BitStorage {
-                 k1 >>= this.bits;
+     public void unpack(int[] output) {
+-        int i = this.data.length;
++        final long[] arr = this.data;
++        final int len = arr.length;
++        if (len == 0 || this.size == 0) {
++            return;
++        }
++        final int b = this.bits;
++        final int vpl = this.valuesPerLong;
++        final int fullWords = len - 1;
+         int j = 0;
+-
+-        for (int k = 0; k < i - 1; ++k) {
+-            long l = this.data[k];
+-
+-            for (int i1 = 0; i1 < this.valuesPerLong; ++i1) {
+-                output[j + i1] = (int) (l & this.mask);
+-                l >>= this.bits;
++        if (b == 4) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                output[j]      = (int) (l & 15L);
++                output[j + 1]  = (int) ((l >>> 4) & 15L);
++                output[j + 2]  = (int) ((l >>> 8) & 15L);
++                output[j + 3]  = (int) ((l >>> 12) & 15L);
++                output[j + 4]  = (int) ((l >>> 16) & 15L);
++                output[j + 5]  = (int) ((l >>> 20) & 15L);
++                output[j + 6]  = (int) ((l >>> 24) & 15L);
++                output[j + 7]  = (int) ((l >>> 28) & 15L);
++                output[j + 8]  = (int) ((l >>> 32) & 15L);
++                output[j + 9]  = (int) ((l >>> 36) & 15L);
++                output[j + 10] = (int) ((l >>> 40) & 15L);
++                output[j + 11] = (int) ((l >>> 44) & 15L);
++                output[j + 12] = (int) ((l >>> 48) & 15L);
++                output[j + 13] = (int) ((l >>> 52) & 15L);
++                output[j + 14] = (int) ((l >>> 56) & 15L);
++                output[j + 15] = (int) (l >>> 60);
++                j += 16;
++            }
++        } else if (b == 5) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                output[j]      = (int) (l & 31L);
++                output[j + 1]  = (int) ((l >>> 5) & 31L);
++                output[j + 2]  = (int) ((l >>> 10) & 31L);
++                output[j + 3]  = (int) ((l >>> 15) & 31L);
++                output[j + 4]  = (int) ((l >>> 20) & 31L);
++                output[j + 5]  = (int) ((l >>> 25) & 31L);
++                output[j + 6]  = (int) ((l >>> 30) & 31L);
++                output[j + 7]  = (int) ((l >>> 35) & 31L);
++                output[j + 8]  = (int) ((l >>> 40) & 31L);
++                output[j + 9]  = (int) ((l >>> 45) & 31L);
++                output[j + 10] = (int) ((l >>> 50) & 31L);
++                output[j + 11] = (int) ((l >>> 55) & 31L);
++                j += 12;
++            }
++        } else if (b == 6) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                output[j]     = (int) (l & 63L);
++                output[j + 1] = (int) ((l >>> 6) & 63L);
++                output[j + 2] = (int) ((l >>> 12) & 63L);
++                output[j + 3] = (int) ((l >>> 18) & 63L);
++                output[j + 4] = (int) ((l >>> 24) & 63L);
++                output[j + 5] = (int) ((l >>> 30) & 63L);
++                output[j + 6] = (int) ((l >>> 36) & 63L);
++                output[j + 7] = (int) ((l >>> 42) & 63L);
++                output[j + 8] = (int) ((l >>> 48) & 63L);
++                output[j + 9] = (int) ((l >>> 54) & 63L);
++                j += 10;
++            }
++        } else if (b == 8) {
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                output[j]     = (int) (l & 255L);
++                output[j + 1] = (int) ((l >>> 8) & 255L);
++                output[j + 2] = (int) ((l >>> 16) & 255L);
++                output[j + 3] = (int) ((l >>> 24) & 255L);
++                output[j + 4] = (int) ((l >>> 32) & 255L);
++                output[j + 5] = (int) ((l >>> 40) & 255L);
++                output[j + 6] = (int) ((l >>> 48) & 255L);
++                output[j + 7] = (int) (l >>> 56);
++                j += 8;
++            }
++        } else {
++            final long m = this.mask;
++            for (int k = 0; k < fullWords; ++k) {
++                long l = arr[k];
++                for (int i1 = 0; i1 < vpl; ++i1) {
++                    output[j + i1] = (int) (l & m);
++                    l >>>= b;
++                }
++                j += vpl;
+             }
+-
+-            j += this.valuesPerLong;
+         }
+ 
+         int j1 = this.size - j;
+-
+         if (j1 > 0) {
+-            long k1 = this.data[i - 1];
+-
++            final long m = this.mask;
++            long k1 = arr[fullWords];
+             for (int l1 = 0; l1 < j1; ++l1) {
+-                output[j + l1] = (int) (k1 & this.mask);
+-                k1 >>= this.bits;
++                output[j + l1] = (int) (k1 & m);
++                k1 >>>= b;
              }
          }
 -

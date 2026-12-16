@@ -1,8 +1,8 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..4a28ffa30 100644
+index 02c6eb198..dc0a08fb9 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-@@ -19,14 +19,137 @@ import java.nio.file.StandardCopyOption;
+@@ -19,14 +19,148 @@ import java.nio.file.StandardCopyOption;
  import java.security.DigestOutputStream;
  import java.security.MessageDigest;
  import java.util.ArrayList;
@@ -43,6 +43,17 @@ index 02c6eb198..4a28ffa30 100644
 +    }
 +
 +    // PillowMC start - pure boot tuning helpers (tested by VerifyStartupAndMemory)
++    static boolean isDirectExecPlatform(boolean isLinux, boolean isMac, boolean isWindows, boolean windowsReexec) {
++        return isLinux || isMac || (isWindows && windowsReexec);
++    }
++
++    static boolean shouldLaunchDirectOnPlatform(boolean isLinux, boolean isMac, boolean isWindows, boolean windowsReexec, boolean autoAot, int javaFeature, int classpathLen) {
++        if (isLinux || isMac) {
++            return true;
++        }
++        return isWindows && windowsReexec && autoAot && javaFeature >= 25 && classpathLen <= 24_000;
++    }
++
 +    static boolean shouldLimitCompilerThreads(int cpus, boolean autoMemory, boolean hasExplicitCompilerFlag, boolean useCompiler, boolean tieredCompilation, int tieredStopAtLevel, int currentCompilerCount, boolean jvmciActive) {
 +        if (!autoMemory || hasExplicitCompilerFlag || cpus > 4 || jvmciActive) {
 +            return false;
@@ -140,7 +151,7 @@ index 02c6eb198..4a28ffa30 100644
      private void run(String[] argv) {
          try {
              String defaultMainClassName = readResource("main-class", BufferedReader::readLine);
-@@ -41,15 +164,27 @@ public class Main {
+@@ -41,15 +175,27 @@ public class Main {
              System.out.println("Unbundling libraries to " + outputDir);
  
              boolean readOnly = Boolean.getBoolean("bundlerReadOnly");
@@ -163,14 +174,14 @@ index 02c6eb198..4a28ffa30 100644
                  System.exit(0);
              }
  
-+            // PillowMC: on Linux, seamlessly execve() in-place (same PID, zero wrapper RAM)
-+            // with direct -cp, MALLOC_ARENA_MAX=4, compact headers, native trim, and automatic JDK 25 AOT cache.
-+            tryLinuxInPlaceDirectExec(outputDir, extractedPaths, fingerprintInput.toString(), mainClassName, argv, readOnly);
++            // PillowMC: seamlessly launch directly with -cp, compact headers, string dedup, boot tuning,
++            // and automatic JDK 25 AOT cache (in-place execve() on Linux/macOS; inherited-IO child on Windows).
++            tryInPlaceOrDirectExec(outputDir, extractedPaths, fingerprintInput.toString(), mainClassName, argv, readOnly);
 +
              URLClassLoader classLoader = new URLClassLoader(extractedUrls.toArray(new URL[0]));
  
              System.out.println("Starting server");
-@@ -81,7 +216,7 @@ public class Main {
+@@ -81,7 +227,7 @@ public class Main {
          }
      }
  
@@ -179,7 +190,7 @@ index 02c6eb198..4a28ffa30 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +225,317 @@ public class Main {
+@@ -90,16 +236,377 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -192,11 +203,13 @@ index 02c6eb198..4a28ffa30 100644
 +        }
 +    }
 +
-+    private static void tryLinuxInPlaceDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
++    private static void tryInPlaceOrDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
 +        boolean isMac = os.contains("mac") || os.contains("darwin");
-+        if (!isLinux && !isMac) {
++        boolean isWindows = os.contains("win");
++        boolean windowsReexec = !"false".equalsIgnoreCase(System.getProperty("pillowmc.windowsReexec"));
++        if (!isDirectExecPlatform(isLinux, isMac, isWindows, windowsReexec)) {
 +            return;
 +        }
 +        if (Boolean.getBoolean("pillowmc.directLaunched") || Boolean.getBoolean("pillowmc.noReexec") || jarPaths.isEmpty()) {
@@ -344,6 +357,15 @@ index 02c6eb198..4a28ffa30 100644
 +        appendBootTuningFlags(cmd, gcSig, limitCompilers, bootInitialHeapMb);
 +        cmd.add("-Dpillowmc.directLaunched=true");
 +
++        StringBuilder cp = new StringBuilder();
++        for (int i = 0; i < jarPaths.size(); i++) {
++            if (i > 0) cp.append(java.io.File.pathSeparatorChar);
++            cp.append(jarPaths.get(i).toAbsolutePath());
++        }
++        if (!shouldLaunchDirectOnPlatform(isLinux, isMac, isWindows, windowsReexec, autoAot, Runtime.version().feature(), cp.length())) {
++            return;
++        }
++
 +        if (autoAot) {
 +            try {
 +                String fp = computeAotFingerprint(jarsFingerprint, gcSig.toString(), effectiveCompactHeaders);
@@ -358,16 +380,23 @@ index 02c6eb198..4a28ffa30 100644
 +            }
 +        }
 +
-+        StringBuilder cp = new StringBuilder();
-+        for (int i = 0; i < jarPaths.size(); i++) {
-+            if (i > 0) cp.append(java.io.File.pathSeparatorChar);
-+            cp.append(jarPaths.get(i).toAbsolutePath());
-+        }
 +        cmd.add("-cp");
 +        cmd.add(cp.toString());
 +        cmd.add(mainClassName);
 +        for (String a : appArgs) {
 +            cmd.add(a);
++        }
++
++        if (isWindows) {
++            int totalCmdLen = 0;
++            for (String s : cmd) {
++                totalCmdLen += s.length() + 3;
++            }
++            if (totalCmdLen > 30_000) {
++                return;
++            }
++            launchWindowsDirectChild(cmd);
++            return;
 +        }
 +
 +        Map<String, String> envMap = new HashMap<>(System.getenv());
@@ -407,6 +436,48 @@ index 02c6eb198..4a28ffa30 100644
 +        }
 +    }
 +
++    private static void launchWindowsDirectChild(List<String> cmd) {
++        try {
++            ProcessBuilder pb = new ProcessBuilder(cmd);
++            pb.inheritIO();
++            System.out.flush();
++            System.err.flush();
++            Process child = pb.start();
++            Thread forwarder = new Thread(() -> {
++                if (child.isAlive()) {
++                    child.destroy();
++                    try {
++                        if (!child.waitFor(10L, java.util.concurrent.TimeUnit.SECONDS)) {
++                            child.destroyForcibly();
++                        }
++                    } catch (InterruptedException ignored) {
++                        Thread.currentThread().interrupt();
++                        child.destroyForcibly();
++                    }
++                }
++            }, "PillowWindowsShutdownForwarder");
++            Runtime.getRuntime().addShutdownHook(forwarder);
++            int exitCode;
++            while (true) {
++                try {
++                    exitCode = child.waitFor();
++                    break;
++                } catch (InterruptedException ignored) {
++                    if (child.isAlive()) {
++                        child.destroy();
++                    }
++                }
++            }
++            try {
++                Runtime.getRuntime().removeShutdownHook(forwarder);
++            } catch (IllegalStateException ignored) {
++            }
++            System.exit(exitCode);
++        } catch (Throwable ignored) {
++            // Fall back cleanly to standard URLClassLoader launch if ProcessBuilder fails.
++        }
++    }
++
 +    private static java.lang.foreign.MemorySegment allocStringArray(java.lang.foreign.Arena arena, List<String> values) {
 +        java.lang.foreign.MemorySegment arr = arena.allocate(java.lang.foreign.ValueLayout.ADDRESS, values.size() + 1L);
 +        for (int i = 0; i < values.size(); i++) {
@@ -437,9 +508,13 @@ index 02c6eb198..4a28ffa30 100644
 +                }
 +            }
 +        } catch (IOException ignored) {
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile, Map<String, String> stampCache, Map<String, String> newStamps, boolean[] stampDirty) throws Exception {
 +        String key = subdir + "/" + entry.path;
 +        if (Files.exists(outputFile)) {
@@ -469,7 +544,7 @@ index 02c6eb198..4a28ffa30 100644
 +        Map<String, String> map = new HashMap<>();
 +        if (!Files.isRegularFile(stampFile)) {
 +            return map;
-         }
++        }
 +        try {
 +            for (String line : Files.readAllLines(stampFile, StandardCharsets.UTF_8)) {
 +                int eq = line.indexOf('=');
@@ -481,12 +556,8 @@ index 02c6eb198..4a28ffa30 100644
 +            map.clear();
 +        }
 +        return map;
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++    }
++
 +    private static void saveStampCache(Path outputDir, Map<String, String> stamps) {
 +        Path stampFile = outputDir.resolve(".pillow-stamp");
 +        Path tmpFile = outputDir.resolve(".pillow-stamp.tmp");

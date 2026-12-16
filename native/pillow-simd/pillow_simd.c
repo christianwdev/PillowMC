@@ -23,6 +23,13 @@ extern void pillow_smeared_masked_avx2(
 extern void pillow_perlin_shifted_y0_avx2(
         const double*, const double*, float*, int32_t, double, float, double, double, float,
         const int32_t*, const int32_t*, const float*);
+extern void pillow_range_choice_blend_const_avx2(
+        const float*, float*, int32_t, float, float, float);
+extern void pillow_trilinear_interp_4x8x4_avx2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_bitstorage_unpack_4_avx2(
+        const int64_t*, int32_t*, int32_t);
 
 extern void pillow_perlin_volume_3d_sse2(
         float*, const int32_t*, const float*, const float*, const float*,
@@ -37,6 +44,13 @@ extern void pillow_smeared_masked_sse2(
 extern void pillow_perlin_shifted_y0_sse2(
         const double*, const double*, float*, int32_t, double, float, double, double, float,
         const int32_t*, const int32_t*, const float*);
+extern void pillow_range_choice_blend_const_sse2(
+        const float*, float*, int32_t, float, float, float);
+extern void pillow_trilinear_interp_4x8x4_sse2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_bitstorage_unpack_4_sse2(
+        const int64_t*, int32_t*, int32_t);
 
 static int32_t detect_x86_avx2(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -104,6 +118,38 @@ PILLOW_API void pillow_perlin_shifted_y0(
     }
 }
 
+PILLOW_API void pillow_range_choice_blend_const(
+        const float *in, float *out, int32_t count, float minInc, float maxExc, float inConst) {
+    if (has_avx2()) {
+        pillow_range_choice_blend_const_avx2(in, out, count, minInc, maxExc, inConst);
+    } else {
+        pillow_range_choice_blend_const_sse2(in, out, count, minInc, maxExc, inConst);
+    }
+}
+
+PILLOW_API void pillow_trilinear_interp_4x8x4(
+        const float *cells, float *out,
+        int32_t outSizeX, int32_t outSizeY, int32_t outSizeZ,
+        int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
+        int32_t k1, int32_t l1, int32_t i2,
+        int32_t offX, int32_t offY, int32_t offZ) {
+    if (has_avx2()) {
+        pillow_trilinear_interp_4x8x4_avx2(cells, out, outSizeX, outSizeY, outSizeZ,
+                cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
+    } else {
+        pillow_trilinear_interp_4x8x4_sse2(cells, out, outSizeX, outSizeY, outSizeZ,
+                cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
+    }
+}
+
+PILLOW_API void pillow_bitstorage_unpack_4(const int64_t *raw, int32_t *out, int32_t wordCount) {
+    if (has_avx2()) {
+        pillow_bitstorage_unpack_4_avx2(raw, out, wordCount);
+    } else {
+        pillow_bitstorage_unpack_4_sse2(raw, out, wordCount);
+    }
+}
+
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
 #define PILLOW_USE_NEON 1
@@ -136,6 +182,25 @@ PILLOW_API void pillow_perlin_shifted_y0(
         const double *xs, const double *zs, float *out, int32_t count, double freq, float amp,
         double offsetX, double offsetZ, float y0Smooth, const int32_t *p0, const int32_t *p1, const float *g4) {
     pillow_perlin_shifted_y0_neon(xs, zs, out, count, freq, amp, offsetX, offsetZ, y0Smooth, p0, p1, g4);
+}
+
+PILLOW_API void pillow_range_choice_blend_const(
+        const float *in, float *out, int32_t count, float minInc, float maxExc, float inConst) {
+    pillow_range_choice_blend_const_neon(in, out, count, minInc, maxExc, inConst);
+}
+
+PILLOW_API void pillow_trilinear_interp_4x8x4(
+        const float *cells, float *out,
+        int32_t outSizeX, int32_t outSizeY, int32_t outSizeZ,
+        int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
+        int32_t k1, int32_t l1, int32_t i2,
+        int32_t offX, int32_t offY, int32_t offZ) {
+    pillow_trilinear_interp_4x8x4_neon(cells, out, outSizeX, outSizeY, outSizeZ,
+            cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
+}
+
+PILLOW_API void pillow_bitstorage_unpack_4(const int64_t *raw, int32_t *out, int32_t wordCount) {
+    pillow_bitstorage_unpack_4_neon(raw, out, wordCount);
 }
 
 #else
