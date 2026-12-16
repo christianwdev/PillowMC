@@ -55,6 +55,15 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_BLEND_CONST;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_TRILINEAR_4X8X4;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_BITSTORAGE_UNPACK4;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_UPSCALE_4X8X4;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_UPSCALE_4X8X4_UNALIGNED_Y;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_UPSCALE_2D_4X4;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_UNARY_SQUEEZE;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_BEARDIFIER_VOL;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_PACK_FLAT_CELLS;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_CLIMATE_COLS_5D;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_BFS_DRAIN;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_PACK_LIGHT_NIBBLES;
 
     static {
         boolean ok = false;
@@ -67,6 +76,15 @@ public final class PillowNativeSimd {
         MethodHandle mhRangeBlend = null;
         MethodHandle mhTrilinear = null;
         MethodHandle mhUnpack4 = null;
+        MethodHandle mhUpscale484 = null;
+        MethodHandle mhUpscale484Unal = null;
+        MethodHandle mhUpscale2d = null;
+        MethodHandle mhSqueeze = null;
+        MethodHandle mhBeard = null;
+        MethodHandle mhPackFlat = null;
+        MethodHandle mhClimate5d = null;
+        MethodHandle mhLightBfs = null;
+        MethodHandle mhPackLight = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -191,6 +209,135 @@ public final class PillowNativeSimd {
                             ), criticalHeap);
                         }
 
+                        MemorySegment up484Sym = lookup.find("pillow_upscale_trilinear_4x8x4").orElse(null);
+                        if (up484Sym != null) {
+                            mhUpscale484 = linker.downcallHandle(up484Sym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // in
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // cxCount
+                                    ValueLayout.JAVA_INT, // cyCount
+                                    ValueLayout.JAVA_INT, // czCount
+                                    ValueLayout.JAVA_INT, // inStrideX
+                                    ValueLayout.JAVA_INT, // inStrideZ
+                                    ValueLayout.JAVA_INT, // outStrideX
+                                    ValueLayout.JAVA_INT // outStrideZ
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment up484UnalSym = lookup.find("pillow_upscale_trilinear_4x8x4_unaligned_y").orElse(null);
+                        if (up484UnalSym != null) {
+                            mhUpscale484Unal = linker.downcallHandle(up484UnalSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // in
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // cxCount
+                                    ValueLayout.JAVA_INT, // cyCount
+                                    ValueLayout.JAVA_INT, // czCount
+                                    ValueLayout.JAVA_INT, // minCellOutY
+                                    ValueLayout.JAVA_INT, // outSizeY
+                                    ValueLayout.JAVA_INT, // inStrideX
+                                    ValueLayout.JAVA_INT, // inStrideZ
+                                    ValueLayout.JAVA_INT, // outStrideX
+                                    ValueLayout.JAVA_INT // outStrideZ
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment up2dSym = lookup.find("pillow_upscale_bilinear_2d_4x4").orElse(null);
+                        if (up2dSym != null) {
+                            mhUpscale2d = linker.downcallHandle(up2dSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // in
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // cxCount
+                                    ValueLayout.JAVA_INT, // czCount
+                                    ValueLayout.JAVA_INT, // inStrideX
+                                    ValueLayout.JAVA_INT, // inStrideZ
+                                    ValueLayout.JAVA_INT, // outStrideX
+                                    ValueLayout.JAVA_INT // outStrideZ
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment squeezeSym = lookup.find("pillow_unary_squeeze").orElse(null);
+                        if (squeezeSym != null) {
+                            mhSqueeze = linker.downcallHandle(squeezeSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // buf
+                                    ValueLayout.JAVA_INT, // count
+                                    ValueLayout.JAVA_INT, // hasMul
+                                    ValueLayout.JAVA_FLOAT // mul
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment beardSym = lookup.find("pillow_beardifier_volume").orElse(null);
+                        if (beardSym != null) {
+                            mhBeard = linker.downcallHandle(beardSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // raw
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // volMin
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // step
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // size
+                                    ValueLayout.JAVA_INT, // xOuter
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // pieces, pieceCount
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // juncs, juncCount
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS // LUTs
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment packFlatSym = lookup.find("pillow_pack_flat_cells").orElse(null);
+                        if (packFlatSym != null) {
+                            mhPackFlat = linker.downcallHandle(packFlatSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // flatIds
+                                    ValueLayout.ADDRESS, // index
+                                    ValueLayout.JAVA_INT, // indexLen
+                                    ValueLayout.ADDRESS, // rawLongs
+                                    ValueLayout.JAVA_INT // memBits
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment climSym = lookup.find("pillow_climate_prepare_cols_5d").orElse(null);
+                        if (climSym != null) {
+                            mhClimate5d = linker.downcallHandle(climSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // bounds
+                                    ValueLayout.ADDRESS, // offSq
+                                    ValueLayout.ADDRESS, // childStart
+                                    ValueLayout.ADDRESS, // childEnd
+                                    ValueLayout.JAVA_INT, // nodeCount
+                                    ValueLayout.JAVA_INT, // targetDepth0
+                                    ValueLayout.JAVA_INT, // targetDepth1
+                                    ValueLayout.JAVA_INT, // depthHiDelta
+                                    ValueLayout.ADDRESS, // exceptions
+                                    ValueLayout.JAVA_INT, // excLen
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // t0..t5
+                                    ValueLayout.JAVA_INT, // colCount
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // g0
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // g1
+                                    ValueLayout.ADDRESS, // excD5
+                                    ValueLayout.ADDRESS // prevGroupHints
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment bfsSym = lookup.find("pillow_light_bfs_drain").orElse(null);
+                        if (bfsSym != null) {
+                            mhLightBfs = linker.downcallHandle(bfsSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // queue, queueCap
+                                    ValueLayout.ADDRESS, // state
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // lightSlab, lightSlabCap
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // slotToSlab, secFill, dirtySlots
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // colTopSec, secKind
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // wIdxToFlatSlab, flatSlab, flatSlabCap
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // tables, tableLen
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT // counts, maxSteps
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment packLightSym = lookup.find("pillow_pack_light_nibbles").orElse(null);
+                        if (packLightSym != null) {
+                            mhPackLight = linker.downcallHandle(packLightSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // src
+                                    ValueLayout.ADDRESS // dst
+                            ), criticalHeap);
+                        }
+
                         resolvedLookup = lookup;
                         ok = true;
                         if ((isa & ISA_AVX2) != 0) {
@@ -208,6 +355,15 @@ public final class PillowNativeSimd {
                 mhRangeBlend = null;
                 mhTrilinear = null;
                 mhUnpack4 = null;
+                mhUpscale484 = null;
+                mhUpscale484Unal = null;
+                mhUpscale2d = null;
+                mhSqueeze = null;
+                mhBeard = null;
+                mhPackFlat = null;
+                mhClimate5d = null;
+                mhLightBfs = null;
+                mhPackLight = null;
             }
         }
 
@@ -221,6 +377,15 @@ public final class PillowNativeSimd {
         MH_RANGE_BLEND_CONST = mhRangeBlend;
         MH_TRILINEAR_4X8X4 = mhTrilinear;
         MH_BITSTORAGE_UNPACK4 = mhUnpack4;
+        MH_UPSCALE_4X8X4 = mhUpscale484;
+        MH_UPSCALE_4X8X4_UNALIGNED_Y = mhUpscale484Unal;
+        MH_UPSCALE_2D_4X4 = mhUpscale2d;
+        MH_UNARY_SQUEEZE = mhSqueeze;
+        MH_BEARDIFIER_VOL = mhBeard;
+        MH_PACK_FLAT_CELLS = mhPackFlat;
+        MH_CLIMATE_COLS_5D = mhClimate5d;
+        MH_LIGHT_BFS_DRAIN = mhLightBfs;
+        MH_PACK_LIGHT_NIBBLES = mhPackLight;
     }
 
     static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
@@ -251,6 +416,42 @@ public final class PillowNativeSimd {
 
     public static boolean hasBitStorageUnpack4() {
         return AVAILABLE && MH_BITSTORAGE_UNPACK4 != null;
+    }
+
+    public static boolean hasUpscale4x8x4() {
+        return AVAILABLE && MH_UPSCALE_4X8X4 != null;
+    }
+
+    public static boolean hasUpscale4x8x4UnalignedY() {
+        return AVAILABLE && MH_UPSCALE_4X8X4_UNALIGNED_Y != null;
+    }
+
+    public static boolean hasUpscaleBilinear2d4x4() {
+        return AVAILABLE && MH_UPSCALE_2D_4X4 != null;
+    }
+
+    public static boolean hasUnarySqueeze() {
+        return AVAILABLE && MH_UNARY_SQUEEZE != null;
+    }
+
+    public static boolean hasBeardifierVolume() {
+        return AVAILABLE && MH_BEARDIFIER_VOL != null;
+    }
+
+    public static boolean hasPackFlatCells() {
+        return AVAILABLE && MH_PACK_FLAT_CELLS != null;
+    }
+
+    public static boolean hasClimateCols5d() {
+        return AVAILABLE && MH_CLIMATE_COLS_5D != null;
+    }
+
+    public static boolean hasLightBfsDrain() {
+        return AVAILABLE && MH_LIGHT_BFS_DRAIN != null;
+    }
+
+    public static boolean hasPackLightNibbles() {
+        return AVAILABLE && MH_PACK_LIGHT_NIBBLES != null;
     }
 
     public static int isaMask() {
@@ -784,6 +985,390 @@ public final class PillowNativeSimd {
                     wordCount);
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_bitstorage_unpack_4 failed", t);
+        }
+    }
+
+    public static void upscaleTrilinear4x8x4(
+            float[] in, float[] out,
+            int cxCount, int cyCount, int czCount,
+            int inStrideX, int inStrideZ,
+            int outStrideX, int outStrideZ) {
+        if (!AVAILABLE || MH_UPSCALE_4X8X4 == null) {
+            throw new IllegalStateException("PillowNativeSimd upscaleTrilinear4x8x4 is not available");
+        }
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        if (in == out) {
+            throw new IllegalArgumentException("in and out arrays must not alias");
+        }
+        if (cxCount < 0 || cyCount < 0 || czCount < 0
+                || inStrideX < 0 || inStrideZ < 0 || outStrideX < 0 || outStrideZ < 0) {
+            throw new IllegalArgumentException("Negative dimensions or strides for upscaleTrilinear4x8x4");
+        }
+        if (cxCount == 0 || cyCount == 0 || czCount == 0) {
+            return;
+        }
+        long outElems = (long) cxCount * 4L * (long) cyCount * 8L * (long) czCount * 4L;
+        if (outElems > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("upscaleTrilinear4x8x4 exceeds critical downcall bound: " + outElems);
+        }
+        long maxInIdx = (long) cxCount * inStrideX + (long) czCount * inStrideZ + (long) cyCount;
+        long maxOutIdx = ((long) cxCount * 4L - 1L) * outStrideX + ((long) czCount * 4L - 1L) * outStrideZ + ((long) cyCount * 8L - 1L);
+        if (maxInIdx < 0 || maxInIdx >= in.length || maxOutIdx < 0 || maxOutIdx >= out.length) {
+            throw new IllegalArgumentException("Array length too small for upscaleTrilinear4x8x4");
+        }
+        try {
+            MH_UPSCALE_4X8X4.invokeExact(
+                    MemorySegment.ofArray(in),
+                    MemorySegment.ofArray(out),
+                    cxCount, cyCount, czCount,
+                    inStrideX, inStrideZ, outStrideX, outStrideZ);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_upscale_trilinear_4x8x4 failed", t);
+        }
+    }
+
+    public static void upscaleTrilinear4x8x4UnalignedY(
+            float[] in, float[] out,
+            int cxCount, int cyCount, int czCount,
+            int minCellOutY, int outSizeY,
+            int inStrideX, int inStrideZ,
+            int outStrideX, int outStrideZ) {
+        if (!AVAILABLE || MH_UPSCALE_4X8X4_UNALIGNED_Y == null) {
+            throw new IllegalStateException("PillowNativeSimd upscaleTrilinear4x8x4UnalignedY is not available");
+        }
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        if (in == out) {
+            throw new IllegalArgumentException("in and out arrays must not alias");
+        }
+        if (cxCount < 0 || cyCount < 0 || czCount < 0 || outSizeY < 0
+                || inStrideX < 0 || inStrideZ < 0 || outStrideX < 0 || outStrideZ < 0) {
+            throw new IllegalArgumentException("Negative dimensions or strides for upscaleTrilinear4x8x4UnalignedY");
+        }
+        if (cxCount == 0 || cyCount == 0 || czCount == 0 || outSizeY == 0) {
+            return;
+        }
+        long outElems = (long) cxCount * 4L * (long) outSizeY * (long) czCount * 4L;
+        if (outElems > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("upscaleTrilinear4x8x4UnalignedY exceeds critical downcall bound: " + outElems);
+        }
+        long maxInIdx = (long) cxCount * inStrideX + (long) czCount * inStrideZ + (long) cyCount;
+        long maxOutIdx = ((long) cxCount * 4L - 1L) * outStrideX + ((long) czCount * 4L - 1L) * outStrideZ + ((long) outSizeY - 1L);
+        if (maxInIdx < 0 || maxInIdx >= in.length || maxOutIdx < 0 || maxOutIdx >= out.length) {
+            throw new IllegalArgumentException("Array length too small for upscaleTrilinear4x8x4UnalignedY");
+        }
+        try {
+            MH_UPSCALE_4X8X4_UNALIGNED_Y.invokeExact(
+                    MemorySegment.ofArray(in),
+                    MemorySegment.ofArray(out),
+                    cxCount, cyCount, czCount,
+                    minCellOutY, outSizeY,
+                    inStrideX, inStrideZ, outStrideX, outStrideZ);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_upscale_trilinear_4x8x4_unaligned_y failed", t);
+        }
+    }
+
+    public static void upscaleBilinear2d4x4(
+            float[] in, float[] out,
+            int cxCount, int czCount,
+            int inStrideX, int inStrideZ,
+            int outStrideX, int outStrideZ) {
+        if (!AVAILABLE || MH_UPSCALE_2D_4X4 == null) {
+            throw new IllegalStateException("PillowNativeSimd upscaleBilinear2d4x4 is not available");
+        }
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out, "out");
+        if (in == out) {
+            throw new IllegalArgumentException("in and out arrays must not alias");
+        }
+        if (cxCount < 0 || czCount < 0 || inStrideX < 0 || inStrideZ < 0 || outStrideX < 0 || outStrideZ < 0) {
+            throw new IllegalArgumentException("Negative dimensions or strides for upscaleBilinear2d4x4");
+        }
+        if (cxCount == 0 || czCount == 0) {
+            return;
+        }
+        long outElems = (long) cxCount * 4L * (long) czCount * 4L;
+        if (outElems > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("upscaleBilinear2d4x4 exceeds critical downcall bound: " + outElems);
+        }
+        long maxInIdx = (long) cxCount * inStrideX + (long) czCount * inStrideZ;
+        long maxOutIdx = ((long) cxCount * 4L - 1L) * outStrideX + ((long) czCount * 4L - 1L) * outStrideZ;
+        if (maxInIdx < 0 || maxInIdx >= in.length || maxOutIdx < 0 || maxOutIdx >= out.length) {
+            throw new IllegalArgumentException("Array length too small for upscaleBilinear2d4x4");
+        }
+        try {
+            MH_UPSCALE_2D_4X4.invokeExact(
+                    MemorySegment.ofArray(in),
+                    MemorySegment.ofArray(out),
+                    cxCount, czCount,
+                    inStrideX, inStrideZ, outStrideX, outStrideZ);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_upscale_bilinear_2d_4x4 failed", t);
+        }
+    }
+
+    public static void unarySqueeze(float[] buf, int count, boolean hasMul, float mul) {
+        if (!AVAILABLE || MH_UNARY_SQUEEZE == null) {
+            throw new IllegalStateException("PillowNativeSimd unarySqueeze is not available");
+        }
+        Objects.requireNonNull(buf, "buf");
+        if (count < 0) {
+            throw new IllegalArgumentException("Negative count for unarySqueeze: " + count);
+        }
+        if (count > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("unarySqueeze count exceeds critical downcall bound: " + count);
+        }
+        if (buf.length < count) {
+            throw new IllegalArgumentException("Array length too small for unarySqueeze");
+        }
+        if (count == 0) {
+            return;
+        }
+        try {
+            MH_UNARY_SQUEEZE.invokeExact(
+                    MemorySegment.ofArray(buf),
+                    count, hasMul ? 1 : 0, mul);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_unary_squeeze failed", t);
+        }
+    }
+
+    public static void beardifierVolume(
+            float[] raw,
+            int volMinX, int volMinY, int volMinZ,
+            int stepX, int stepY, int stepZ,
+            int sizeX, int sizeY, int sizeZ,
+            boolean xOuter,
+            int[] pieces, int pieceCount,
+            int[] juncs, int juncCount,
+            float[] beardKernel, float[] beardThin08, float[] beardJunc04) {
+        if (!AVAILABLE || MH_BEARDIFIER_VOL == null) {
+            throw new IllegalStateException("PillowNativeSimd beardifierVolume is not available");
+        }
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(pieces, "pieces");
+        Objects.requireNonNull(juncs, "juncs");
+        Objects.requireNonNull(beardKernel, "beardKernel");
+        Objects.requireNonNull(beardThin08, "beardThin08");
+        Objects.requireNonNull(beardJunc04, "beardJunc04");
+        if (stepX <= 0 || stepY <= 0 || stepZ <= 0
+                || sizeX < 0 || sizeY < 0 || sizeZ < 0
+                || pieceCount < 0 || juncCount < 0) {
+            throw new IllegalArgumentException("Invalid dimensions for beardifierVolume");
+        }
+        int total = Math.multiplyExact(Math.multiplyExact(sizeX, sizeZ), sizeY);
+        if (total == 0 || (pieceCount == 0 && juncCount == 0)) {
+            return;
+        }
+        if (total > MAX_CRITICAL_VOLUME || pieceCount > 4096 || juncCount > 4096) {
+            throw new IllegalArgumentException("beardifierVolume exceeds critical downcall bound");
+        }
+        if (raw.length < total
+                || pieces.length < Math.multiplyExact(pieceCount, 8)
+                || juncs.length < Math.multiplyExact(juncCount, 3)
+                || beardKernel.length < 13824 || beardThin08.length < 13824 || beardJunc04.length < 13824) {
+            throw new IllegalArgumentException("Array length too small for beardifierVolume");
+        }
+        try {
+            MH_BEARDIFIER_VOL.invokeExact(
+                    MemorySegment.ofArray(raw),
+                    volMinX, volMinY, volMinZ,
+                    stepX, stepY, stepZ,
+                    sizeX, sizeY, sizeZ,
+                    xOuter ? 1 : 0,
+                    MemorySegment.ofArray(pieces), pieceCount,
+                    MemorySegment.ofArray(juncs), juncCount,
+                    MemorySegment.ofArray(beardKernel),
+                    MemorySegment.ofArray(beardThin08),
+                    MemorySegment.ofArray(beardJunc04));
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_beardifier_volume failed", t);
+        }
+    }
+
+    public static int packFlatCells(short[] flatIds, byte[] index, long[] rawLongs, int memBits) {
+        if (!AVAILABLE || MH_PACK_FLAT_CELLS == null) {
+            throw new IllegalStateException("PillowNativeSimd packFlatCells is not available");
+        }
+        Objects.requireNonNull(flatIds, "flatIds");
+        Objects.requireNonNull(index, "index");
+        Objects.requireNonNull(rawLongs, "rawLongs");
+        int needWords = switch (memBits) {
+            case 4 -> 256;
+            case 5 -> 342;
+            case 6 -> 410;
+            case 8 -> 512;
+            default -> throw new IllegalArgumentException("Unsupported memBits for packFlatCells: " + memBits);
+        };
+        if (flatIds.length < 4096 || index.length == 0 || rawLongs.length < needWords) {
+            throw new IllegalArgumentException("Array length too small for packFlatCells");
+        }
+        try {
+            return (int) MH_PACK_FLAT_CELLS.invokeExact(
+                    MemorySegment.ofArray(flatIds),
+                    MemorySegment.ofArray(index),
+                    index.length,
+                    MemorySegment.ofArray(rawLongs),
+                    memBits);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_pack_flat_cells failed", t);
+        }
+    }
+
+    public static boolean climatePrepareCols5d(
+            int[] bounds, long[] offSq, int[] childStart, int[] childEnd, int nodeCount,
+            int targetDepth0, int targetDepth1, int depthHiDelta, int[] exceptions, int excLen,
+            long[] t0Arr, long[] t1Arr, long[] t2Arr, long[] t3Arr, long[] t5Arr, int colCount,
+            int[] g0Node, long[] g0D5, byte[] g0Tied,
+            int[] g1Node, long[] g1D5, byte[] g1Tied,
+            long[] excD5, int[] prevGroupHints) {
+        if (!AVAILABLE || MH_CLIMATE_COLS_5D == null) {
+            throw new IllegalStateException("PillowNativeSimd climatePrepareCols5d is not available");
+        }
+        Objects.requireNonNull(bounds, "bounds");
+        Objects.requireNonNull(offSq, "offSq");
+        Objects.requireNonNull(childStart, "childStart");
+        Objects.requireNonNull(childEnd, "childEnd");
+        Objects.requireNonNull(exceptions, "exceptions");
+        Objects.requireNonNull(t0Arr, "t0Arr");
+        Objects.requireNonNull(t1Arr, "t1Arr");
+        Objects.requireNonNull(t2Arr, "t2Arr");
+        Objects.requireNonNull(t3Arr, "t3Arr");
+        Objects.requireNonNull(t5Arr, "t5Arr");
+        Objects.requireNonNull(g0Node, "g0Node");
+        Objects.requireNonNull(g0D5, "g0D5");
+        Objects.requireNonNull(g0Tied, "g0Tied");
+        Objects.requireNonNull(g1Node, "g1Node");
+        Objects.requireNonNull(g1D5, "g1D5");
+        Objects.requireNonNull(g1Tied, "g1Tied");
+        Objects.requireNonNull(excD5, "excD5");
+        Objects.requireNonNull(prevGroupHints, "prevGroupHints");
+        if (nodeCount <= 0 || colCount <= 0 || excLen < 0 || colCount > 1024 || nodeCount > 262_144) {
+            throw new IllegalArgumentException("Invalid sizes for climatePrepareCols5d");
+        }
+        int boundsLen = Math.multiplyExact(nodeCount, 12);
+        int excTotal = Math.multiplyExact(colCount, excLen);
+        if (bounds.length < boundsLen || offSq.length < nodeCount
+                || childStart.length < nodeCount || childEnd.length < nodeCount
+                || exceptions.length < excLen
+                || t0Arr.length < colCount || t1Arr.length < colCount || t2Arr.length < colCount
+                || t3Arr.length < colCount || t5Arr.length < colCount
+                || g0Node.length < colCount || g0D5.length < colCount || g0Tied.length < colCount
+                || g1Node.length < colCount || g1D5.length < colCount || g1Tied.length < colCount
+                || excD5.length < excTotal || prevGroupHints.length < 2) {
+            throw new IllegalArgumentException("Array length too small for climatePrepareCols5d");
+        }
+        try {
+            int ok = (int) MH_CLIMATE_COLS_5D.invokeExact(
+                    MemorySegment.ofArray(bounds),
+                    MemorySegment.ofArray(offSq),
+                    MemorySegment.ofArray(childStart),
+                    MemorySegment.ofArray(childEnd),
+                    nodeCount,
+                    targetDepth0, targetDepth1, depthHiDelta,
+                    MemorySegment.ofArray(exceptions), excLen,
+                    MemorySegment.ofArray(t0Arr),
+                    MemorySegment.ofArray(t1Arr),
+                    MemorySegment.ofArray(t2Arr),
+                    MemorySegment.ofArray(t3Arr),
+                    MemorySegment.ofArray(t5Arr),
+                    colCount,
+                    MemorySegment.ofArray(g0Node),
+                    MemorySegment.ofArray(g0D5),
+                    MemorySegment.ofArray(g0Tied),
+                    MemorySegment.ofArray(g1Node),
+                    MemorySegment.ofArray(g1D5),
+                    MemorySegment.ofArray(g1Tied),
+                    MemorySegment.ofArray(excD5),
+                    MemorySegment.ofArray(prevGroupHints));
+            return ok != 0;
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_climate_prepare_cols_5d failed", t);
+        }
+    }
+
+    public static int lightBfsDrain(
+            int[] queue, int[] state,
+            byte[] lightSlab, int lightSlabCap,
+            int[] slotToSlab, byte[] secFill, int[] dirtySlots,
+            int[] colTopSec, byte[] secKind,
+            int[] wIdxToFlatSlab, short[] flatSlab, int flatSlabCap,
+            byte[] dampTable, byte[] emptyShapeTable, short[] faceMaskTable,
+            int worldSecCount, int lightSecCount, int maxLightHeight, int maxSteps) {
+        if (!AVAILABLE || MH_LIGHT_BFS_DRAIN == null) {
+            throw new IllegalStateException("PillowNativeSimd lightBfsDrain is not available");
+        }
+        Objects.requireNonNull(queue, "queue");
+        Objects.requireNonNull(state, "state");
+        Objects.requireNonNull(lightSlab, "lightSlab");
+        Objects.requireNonNull(slotToSlab, "slotToSlab");
+        Objects.requireNonNull(secFill, "secFill");
+        Objects.requireNonNull(dirtySlots, "dirtySlots");
+        Objects.requireNonNull(colTopSec, "colTopSec");
+        Objects.requireNonNull(secKind, "secKind");
+        Objects.requireNonNull(wIdxToFlatSlab, "wIdxToFlatSlab");
+        Objects.requireNonNull(flatSlab, "flatSlab");
+        Objects.requireNonNull(dampTable, "dampTable");
+        Objects.requireNonNull(emptyShapeTable, "emptyShapeTable");
+        Objects.requireNonNull(faceMaskTable, "faceMaskTable");
+        if (worldSecCount <= 0 || lightSecCount <= 0 || lightSecCount > 32
+                || maxLightHeight <= 0 || maxLightHeight > (lightSecCount << 4)
+                || lightSlabCap < 0 || flatSlabCap < 0
+                || maxSteps <= 0 || maxSteps > 65_536) {
+            throw new IllegalArgumentException("Invalid bounds for lightBfsDrain");
+        }
+        int wTotal = 9 * worldSecCount;
+        int lTotal = 9 * lightSecCount;
+        int tableLen = Math.min(dampTable.length, Math.min(emptyShapeTable.length, faceMaskTable.length));
+        if (state.length < 4
+                || state[0] < 0 || state[1] < state[0] || state[1] > queue.length
+                || state[2] < 0 || state[2] > lightSlabCap
+                || lightSlab.length < Math.multiplyExact(lightSlabCap, 4096)
+                || flatSlab.length < Math.multiplyExact(flatSlabCap, 4096)
+                || dirtySlots.length < lightSlabCap
+                || slotToSlab.length < lTotal || secFill.length < lTotal
+                || colTopSec.length < 9 || secKind.length < wTotal || wIdxToFlatSlab.length < wTotal) {
+            throw new IllegalArgumentException("Array length too small for lightBfsDrain");
+        }
+        try {
+            return (int) MH_LIGHT_BFS_DRAIN.invokeExact(
+                    MemorySegment.ofArray(queue), queue.length,
+                    MemorySegment.ofArray(state),
+                    MemorySegment.ofArray(lightSlab), lightSlabCap,
+                    MemorySegment.ofArray(slotToSlab),
+                    MemorySegment.ofArray(secFill),
+                    MemorySegment.ofArray(dirtySlots),
+                    MemorySegment.ofArray(colTopSec),
+                    MemorySegment.ofArray(secKind),
+                    MemorySegment.ofArray(wIdxToFlatSlab),
+                    MemorySegment.ofArray(flatSlab), flatSlabCap,
+                    MemorySegment.ofArray(dampTable),
+                    MemorySegment.ofArray(emptyShapeTable),
+                    MemorySegment.ofArray(faceMaskTable),
+                    tableLen,
+                    worldSecCount, lightSecCount, maxLightHeight, maxSteps);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_light_bfs_drain failed", t);
+        }
+    }
+
+    public static int packLightNibbles(byte[] src, byte[] dst) {
+        if (!AVAILABLE || MH_PACK_LIGHT_NIBBLES == null) {
+            throw new IllegalStateException("PillowNativeSimd packLightNibbles is not available");
+        }
+        Objects.requireNonNull(src, "src");
+        Objects.requireNonNull(dst, "dst");
+        if (src.length < 4096 || dst.length < 2048) {
+            throw new IllegalArgumentException("Array length too small for packLightNibbles");
+        }
+        try {
+            return (int) MH_PACK_LIGHT_NIBBLES.invokeExact(
+                    MemorySegment.ofArray(src),
+                    MemorySegment.ofArray(dst));
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_pack_light_nibbles failed", t);
         }
     }
 

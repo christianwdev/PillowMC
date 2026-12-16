@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index cf4ff2c..40d8dda 100644
+index cf4ff2c..395c55b 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
-@@ -53,11 +53,690 @@ public class Climate {
+@@ -53,11 +53,725 @@ public class Climate {
      protected static final class RTree<T> {
  
          private static final int CHILDREN_PER_NODE = 19;
@@ -175,6 +175,41 @@ index cf4ff2c..40d8dda 100644
 +
 +        public int depthGroupExceptionCount() {
 +            return this.depthGroups != null ? this.depthGroups.exceptions.length : 0;
++        }
++
++        public boolean prepareColumns5DNative(
++                long[] t0Arr, long[] t1Arr, long[] t2Arr, long[] t3Arr, long[] t5Arr, int colCount,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied, byte[] g0TiedB,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied, byte[] g1TiedB,
++                long[] excD5, int[] prevGroupHints) {
++            DepthGroups groups = this.depthGroups;
++            final int[] bi = this.flatBoundsInt;
++            if (groups == null || bi == null || colCount <= 0 || colCount > 1024
++                    || !net.minecraft.util.PillowNativeSimd.hasClimateCols5d()) {
++                return false;
++            }
++            int nodeCount = this.flatChildStart.length;
++            if (nodeCount <= 0 || nodeCount > 262_144) {
++                return false;
++            }
++            boolean ok = net.minecraft.util.PillowNativeSimd.climatePrepareCols5d(
++                    bi, this.flatOffsetSq, this.flatChildStart, this.flatChildEnd, nodeCount,
++                    groups.first, groups.second, 0, groups.exceptions, groups.exceptions.length,
++                    t0Arr, t1Arr, t2Arr, t3Arr, t5Arr, colCount,
++                    g0Node, g0D5, g0TiedB,
++                    g1Node, g1D5, g1TiedB,
++                    excD5, prevGroupHints);
++            if (!ok) {
++                java.util.Arrays.fill(g0Node, 0, colCount, -1);
++                prevGroupHints[0] = -1;
++                prevGroupHints[1] = -1;
++                return false;
++            }
++            for (int c = 0; c < colCount; ++c) {
++                g0Tied[c] = g0TiedB[c] != 0;
++                g1Tied[c] = g1TiedB[c] != 0;
++            }
++            return true;
 +        }
 +
 +        public void prepareColumn5D(
@@ -696,7 +731,7 @@ index cf4ff2c..40d8dda 100644
          }
  
          public static <T> Climate.RTree<T> create(List<Pair<Climate.ParameterPoint, T>> values) {
-@@ -73,11 +752,14 @@ public class Climate {
+@@ -73,11 +787,14 @@ public class Climate {
                  if (j != 7) {
                      throw new IllegalStateException("Expecting parameter space to be 7, got " + j);
                  } else {
@@ -716,7 +751,7 @@ index cf4ff2c..40d8dda 100644
                  }
              }
          }
-@@ -85,57 +767,250 @@ public class Climate {
+@@ -85,57 +802,250 @@ public class Climate {
          private static <T> Climate.RTree.Node<T> build(int dimensions, List<? extends Climate.RTree.Node<T>> children, int childrenPerNode) {
              if (children.isEmpty()) {
                  throw new IllegalStateException("Need at least one child to build a node");
@@ -921,9 +956,7 @@ index cf4ff2c..40d8dda 100644
 +            while (j < hi) tmp[k++] = order[j++];
 +            System.arraycopy(tmp, lo, order, lo, len);
 +        }
- 
--            for (int k = 1; k < dimensions; ++k) {
--                comparator = comparator.thenComparing(comparator((dimension + k) % dimensions, absolute));
++
 +        private static void stableMergeSortOrder(int[] order, int[] tmp, int lo, int hi, long[] mids, int dimensions, int startDim) {
 +            int len = hi - lo;
 +            if (len <= 1) {
@@ -940,7 +973,7 @@ index cf4ff2c..40d8dda 100644
 +                    order[j + 1] = idx;
 +                }
 +                return;
-             }
++            }
 +            int mid = (lo + hi) >>> 1;
 +            stableMergeSortOrder(order, tmp, lo, mid, mids, dimensions, startDim);
 +            stableMergeSortOrder(order, tmp, mid, hi, mids, dimensions, startDim);
@@ -959,7 +992,9 @@ index cf4ff2c..40d8dda 100644
 +            while (j < hi) tmp[k++] = order[j++];
 +            System.arraycopy(tmp, lo, order, lo, len);
 +        }
-+
+ 
+-            for (int k = 1; k < dimensions; ++k) {
+-                comparator = comparator.thenComparing(comparator((dimension + k) % dimensions, absolute));
 +        private static int compareNodeMidpoints(int a, int b, long[] mids, int dimensions, int startDim) {
 +            int baseA = a * dimensions;
 +            int baseB = b * dimensions;
@@ -972,7 +1007,7 @@ index cf4ff2c..40d8dda 100644
 +                if (cmp != 0) {
 +                    return cmp;
 +                }
-+            }
+             }
 +            return 0;
 +        }
 +        // PillowMC end
@@ -1003,7 +1038,7 @@ index cf4ff2c..40d8dda 100644
          }
  
          private static <T> Comparator<Climate.RTree.Node<T>> comparator(int dimension, boolean absolute) {
-@@ -177,32 +1052,136 @@ public class Climate {
+@@ -177,32 +1087,136 @@ public class Climate {
              return i;
          }
  
@@ -1154,7 +1189,7 @@ index cf4ff2c..40d8dda 100644
              return climate_rtree_leaf.value;
          }
  
-@@ -215,6 +1194,10 @@ public class Climate {
+@@ -215,6 +1229,10 @@ public class Climate {
                  this.parameterSpace = (Climate.Parameter[]) parameterSpace.toArray(new Climate.Parameter[0]);
              }
  
@@ -1165,7 +1200,7 @@ index cf4ff2c..40d8dda 100644
              protected abstract Climate.RTree.Leaf<T> search(long[] target, Climate.RTree.@Nullable Leaf<T> candidate, Climate.DistanceMetric<T> distanceMetric);
  
              protected long distance(long[] target) {
-@@ -237,7 +1220,15 @@ public class Climate {
+@@ -237,7 +1255,15 @@ public class Climate {
              private final T value;
  
              private Leaf(Climate.ParameterPoint parameterPoint, T value) {
@@ -1182,7 +1217,7 @@ index cf4ff2c..40d8dda 100644
                  this.value = value;
              }
  
-@@ -252,8 +1243,21 @@ public class Climate {
+@@ -252,9 +1278,22 @@ public class Climate {
              private final Climate.RTree.Node<T>[] children;
  
              public SubTree(List<? extends Climate.RTree.Node<T>> children) {
@@ -1195,17 +1230,18 @@ index cf4ff2c..40d8dda 100644
 +            private SubTree(Climate.RTree.Node<T>[] children) {
 +                super(Climate.RTree.buildParameterSpaceArray(children));
 +                this.children = children;
-+            }
-+
+             }
+ 
 +            private SubTree(Climate.Parameter[] parameterSpace, Climate.RTree.Node<T>[] children) {
 +                super(parameterSpace);
 +                this.children = children;
-             }
++            }
 +            // PillowMC end
- 
++
              public SubTree(List<Climate.Parameter> parameterSpace, List<? extends Climate.RTree.Node<T>> children) {
                  super(parameterSpace);
-@@ -290,7 +1294,7 @@ public class Climate {
+                 this.children = (Climate.RTree.Node[]) children.toArray(new Climate.RTree.Node[0]);
+@@ -290,7 +1329,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -1214,7 +1250,7 @@ index cf4ff2c..40d8dda 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -338,11 +1342,59 @@ public class Climate {
+@@ -338,11 +1377,68 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {
@@ -1248,6 +1284,15 @@ index cf4ff2c..40d8dda 100644
 +
 +        public int depthGroupExceptionCount() {
 +            return this.index.depthGroupExceptionCount();
++        }
++
++        public boolean prepareColumns5DNative(
++                long[] t0Arr, long[] t1Arr, long[] t2Arr, long[] t3Arr, long[] t5Arr, int colCount,
++                int[] g0Node, long[] g0D5, boolean[] g0Tied, byte[] g0TiedB,
++                int[] g1Node, long[] g1D5, boolean[] g1Tied, byte[] g1TiedB,
++                long[] excD5, int[] prevGroupHints) {
++            return this.index.prepareColumns5DNative(t0Arr, t1Arr, t2Arr, t3Arr, t5Arr, colCount,
++                    g0Node, g0D5, g0Tied, g0TiedB, g1Node, g1D5, g1Tied, g1TiedB, excD5, prevGroupHints);
 +        }
 +
 +        public void prepareColumn5D(

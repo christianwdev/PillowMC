@@ -14,6 +14,37 @@ public final class PillowNativeSimd {
         return false;
     }
 
+    public static boolean hasLightBfsDrain() {
+        return false;
+    }
+
+    public static boolean hasPackLightNibbles() {
+        return false;
+    }
+
+    public static boolean hasPackFlatCells() {
+        return false;
+    }
+
+    public static int lightBfsDrain(
+            int[] queue, int[] state,
+            byte[] lightSlab, int lightSlabCap,
+            int[] slotToSlab, byte[] secFill, int[] dirtySlots,
+            int[] colTopSec, byte[] secKind,
+            int[] wIdxToFlatSlab, short[] flatSlab, int flatSlabCap,
+            byte[] dampTable, byte[] emptyShapeTable, short[] faceMaskTable,
+            int worldSecCount, int lightSecCount, int maxLightHeight, int maxSteps) {
+        throw new IllegalStateException("PillowNativeSimd is not available on Java 21");
+    }
+
+    public static int packLightNibbles(byte[] src, byte[] dst) {
+        throw new IllegalStateException("PillowNativeSimd is not available on Java 21");
+    }
+
+    public static int packFlatCells(short[] flatIds, byte[] index, long[] rawLongs, int memBits) {
+        throw new IllegalStateException("PillowNativeSimd is not available on Java 21");
+    }
+
     public static int isaMask() {
         return 0;
     }

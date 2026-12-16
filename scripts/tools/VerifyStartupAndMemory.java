@@ -2757,6 +2757,53 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(fpA.equals(fpA2), "AOT fingerprint must be deterministic"); launcherCount++;
             check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes"); launcherCount++;
             check(!fpA.equals(fpACompact), "AOT fingerprint must distinguish +UseCompactObjectHeaders from -UseCompactObjectHeaders"); launcherCount++;
+
+            // Wave 14: JDK 25 Auto-AOT JEP 515 worldgen flags (workaround for AOTInvokeDynamicLinking 256 KiB humongous abort + eager AOT replay)
+            Method aotFlagsM = null;
+            try {
+                aotFlagsM = bootMain.getDeclaredMethod("appendAutoAotFlags",
+                        List.class, Path.class, boolean.class, boolean.class);
+            } catch (NoSuchMethodException missingOnLegacyJava) {
+                if (requireDirectLaunchHelpers) {
+                    throw missingOnLegacyJava;
+                }
+            }
+            if (aotFlagsM != null) {
+                aotFlagsM.setAccessible(true);
+                Path dummyAot = Path.of("bundler", "pillow-test.aot").toAbsolutePath();
+
+                List<String> createTuned = new ArrayList<>();
+                aotFlagsM.invoke(null, createTuned, dummyAot, false, true);
+                check(createTuned.contains("-XX:+UnlockDiagnosticVMOptions")
+                        && createTuned.contains("-XX:-AOTInvokeDynamicLinking")
+                        && createTuned.contains("-XX:+AOTAdapterCaching")
+                        && createTuned.contains("-XX:+AOTStubCaching")
+                        && createTuned.contains("-XX:AOTCacheOutput=" + dummyAot)
+                        && !createTuned.contains("-XX:+AOTCompileEagerly"),
+                        "Unexpected tuned AOT create flags: " + createTuned); launcherCount++;
+
+                List<String> replayTuned = new ArrayList<>();
+                aotFlagsM.invoke(null, replayTuned, dummyAot, true, true);
+                check(replayTuned.contains("-XX:+UnlockDiagnosticVMOptions")
+                        && replayTuned.contains("-XX:+AOTAdapterCaching")
+                        && replayTuned.contains("-XX:+AOTStubCaching")
+                        && replayTuned.contains("-XX:+UnlockExperimentalVMOptions")
+                        && replayTuned.contains("-XX:+AOTCompileEagerly")
+                        && replayTuned.contains("-XX:AOTCache=" + dummyAot)
+                        && !replayTuned.contains("-XX:-AOTInvokeDynamicLinking"),
+                        "Unexpected tuned AOT replay flags: " + replayTuned); launcherCount++;
+
+                List<String> createUntuned = new ArrayList<>();
+                aotFlagsM.invoke(null, createUntuned, dummyAot, false, false);
+                check(createUntuned.equals(List.of("-XX:AOTCacheOutput=" + dummyAot)),
+                        "Unexpected untuned AOT create flags: " + createUntuned); launcherCount++;
+
+                List<String> replayUntuned = new ArrayList<>();
+                aotFlagsM.invoke(null, replayUntuned, dummyAot, true, false);
+                check(replayUntuned.equals(List.of("-XX:AOTCache=" + dummyAot)),
+                        "Unexpected untuned AOT replay flags: " + replayUntuned); launcherCount++;
+            }
+
             launcherChecks = launcherCount;
             checks += launcherChecks;
         } finally {

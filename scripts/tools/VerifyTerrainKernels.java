@@ -2,6 +2,8 @@ package net.minecraft.world.level.levelgen;
 
 import java.util.Arrays;
 import java.util.Random;
+import java.util.SplittableRandom;
+import net.minecraft.util.PillowNativeSimd;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
@@ -910,6 +912,7 @@ public final class VerifyTerrainKernels {
             DensityVolume vol) {
         try {
             verifyWave13KernelsChecked(ctx, noise, noiseFn, vol);
+            verifyWave14NativeKernels(new SplittableRandom(140014L));
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Exception e) {
@@ -1317,6 +1320,362 @@ public final class VerifyTerrainKernels {
             }
         } catch (ClassNotFoundException ignored) {
             // 26.3 does not have PolymorphicUpscaler (uses InterpolatedFunction)
+        }
+    }
+
+    private static void verifyWave14NativeKernels(SplittableRandom r) throws Exception {
+        if (!PillowNativeSimd.isAvailable()) {
+            return;
+        }
+        // 1. UnarySqueeze (hasMul=false and hasMul=true, including NaN, -0.0F, +0.0F, ±Inf, ±1, random floats)
+        if (!PillowNativeSimd.hasUnarySqueeze()) {
+            throw new AssertionError("Expected PillowNativeSimd.hasUnarySqueeze() == true");
+        }
+        float[] edgeVals = new float[]{
+                0.0F, -0.0F, 1.0F, -1.0F, 2.5F, -2.5F, 0.5F, -0.5F,
+                Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
+                Float.MIN_VALUE, -Float.MIN_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE
+        };
+        for (boolean hasMul : new boolean[]{false, true}) {
+            float mul = hasMul ? 0.64F : 1.0F;
+            float[] buf = new float[273];
+            for (int i = 0; i < edgeVals.length; ++i) buf[i] = edgeVals[i];
+            for (int i = edgeVals.length; i < buf.length; ++i) buf[i] = r.nextFloat(-3.0F, 3.0F);
+            float[] ref = buf.clone();
+            PillowNativeSimd.unarySqueeze(buf, buf.length, hasMul, mul);
+            for (int i = 0; i < buf.length; ++i) {
+                float v = hasMul ? (ref[i] * mul) : ref[i];
+                float f1 = Math.max(-1.0F, Math.min(1.0F, v));
+                float exp = f1 * 0.5F - (f1 * f1 * f1) / 24.0F;
+                if (Float.isNaN(exp)) {
+                    if (!Float.isNaN(buf[i])) {
+                        throw new AssertionError("unarySqueeze NaN lost at i=" + i + " hasMul=" + hasMul + " got=" + buf[i]);
+                    }
+                } else if (Float.floatToRawIntBits(buf[i]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("unarySqueeze bit mismatch at i=" + i + " hasMul=" + hasMul
+                            + " in=" + ref[i] + " got=" + buf[i] + " exp=" + exp);
+                }
+            }
+        }
+
+        // 2. UpscaleTrilinear4x8x4 (aligned + unaligned Y) & UpscaleBilinear2d4x4
+        if (!PillowNativeSimd.hasUpscale4x8x4() || !PillowNativeSimd.hasUpscale4x8x4UnalignedY() || !PillowNativeSimd.hasUpscaleBilinear2d4x4()) {
+            throw new AssertionError("Expected native upscale kernels available");
+        }
+        {
+            int cx = 4, cy = 48, cz = 4;
+            float[] in = new float[(cx + 1) * (cz + 1) * (cy + 1)];
+            for (int i = 0; i < in.length; ++i) in[i] = r.nextFloat(-2.0F, 2.0F);
+            in[0] = -0.0F; in[1] = -0.0F;
+            float[] out = new float[16 * 384 * 16];
+            int inSX = (cz + 1) * (cy + 1), inSZ = cy + 1;
+            int outSX = 16 * 384, outSZ = 384;
+            PillowNativeSimd.upscaleTrilinear4x8x4(in, out, cx, cy, cz, inSX, inSZ, outSX, outSZ);
+            for (int ix = 0; ix < 16; ++ix) for (int iz = 0; iz < 16; ++iz) for (int iy = 0; iy < 384; ++iy) {
+                int gx = ix >> 2, gz = iz >> 2, gy = iy >> 3;
+                float cx2 = (ix & 3) * 0.25F, cx1 = 1.0F - cx2;
+                float cz2 = (iz & 3) * 0.25F, cz1 = 1.0F - cz2;
+                int b00 = gx * inSX + gz * inSZ, b10 = b00 + inSX, b01 = b00 + inSZ, b11 = b10 + inSZ;
+                float f1 = cz1 * (cx1 * in[b00 + gy] + cx2 * in[b10 + gy]) + cz2 * (cx1 * in[b01 + gy] + cx2 * in[b11 + gy]);
+                float f2 = cz1 * (cx1 * in[b00 + gy + 1] + cx2 * in[b10 + gy + 1]) + cz2 * (cx1 * in[b01 + gy + 1] + cx2 * in[b11 + gy + 1]);
+                float exp = f1 + ((f2 - f1) * 0.125F) * (float) (iy & 7);
+                float act = out[ix * outSX + iz * outSZ + iy];
+                if (Float.floatToRawIntBits(act) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("native upscaleTrilinear4x8x4 mismatch at (" + ix + "," + iy + "," + iz + ")");
+                }
+            }
+            // Unaligned Y: minCellOutY = -3, outSizeY = 27, cyCount = 4
+            int uCy = 4, uOutY = 27, uMinY = -3;
+            float[] uIn = new float[5 * 5 * (uCy + 1)];
+            for (int i = 0; i < uIn.length; ++i) uIn[i] = r.nextFloat(-2.0F, 2.0F);
+            float[] uOut = new float[16 * uOutY * 16];
+            int uInSX = 5 * (uCy + 1), uInSZ = uCy + 1;
+            int uOutSX = 16 * uOutY, uOutSZ = uOutY;
+            PillowNativeSimd.upscaleTrilinear4x8x4UnalignedY(uIn, uOut, 4, uCy, 4, uMinY, uOutY, uInSX, uInSZ, uOutSX, uOutSZ);
+            for (int ix = 0; ix < 16; ++ix) for (int iz = 0; iz < 16; ++iz) {
+                int gx = ix >> 2, gz = iz >> 2;
+                float cx2 = (ix & 3) * 0.25F, cx1 = 1.0F - cx2;
+                float cz2 = (iz & 3) * 0.25F, cz1 = 1.0F - cz2;
+                int b00 = gx * uInSX + gz * uInSZ, b10 = b00 + uInSX, b01 = b00 + uInSZ, b11 = b10 + uInSZ;
+                for (int c = 0; c < uCy; ++c) {
+                    int cellOutY = uMinY + c * 8;
+                    int y0 = Math.max(0, -cellOutY), y1 = Math.min(8, uOutY - cellOutY) - 1;
+                    float f1 = cz1 * (cx1 * uIn[b00 + c] + cx2 * uIn[b10 + c]) + cz2 * (cx1 * uIn[b01 + c] + cx2 * uIn[b11 + c]);
+                    float f2 = cz1 * (cx1 * uIn[b00 + c + 1] + cx2 * uIn[b10 + c + 1]) + cz2 * (cx1 * uIn[b01 + c + 1] + cx2 * uIn[b11 + c + 1]);
+                    float f3 = (f2 - f1) * 0.125F;
+                    for (int iy = y0; iy <= y1; ++iy) {
+                        float exp = f1 + f3 * (float) iy;
+                        float act = uOut[ix * uOutSX + iz * uOutSZ + cellOutY + iy];
+                        if (Float.floatToRawIntBits(act) != Float.floatToRawIntBits(exp)) {
+                            throw new AssertionError("native upscaleTrilinear4x8x4UnalignedY mismatch");
+                        }
+                    }
+                }
+            }
+            // Alias rejection guard
+            boolean threwAlias = false;
+            try {
+                PillowNativeSimd.upscaleTrilinear4x8x4(in, in, 1, 1, 1, 10, 2, 10, 2);
+            } catch (IllegalArgumentException expected) {
+                threwAlias = true;
+            }
+            if (!threwAlias) throw new AssertionError("upscaleTrilinear4x8x4 must reject aliased in==out");
+        }
+
+        // 3. PackFlatCells (4/5/6/8-bit + out-of-bounds sid safety)
+        if (!PillowNativeSimd.hasPackFlatCells()) {
+            throw new AssertionError("Expected PillowNativeSimd.hasPackFlatCells() == true");
+        }
+        {
+            short[] cells = new short[4096];
+            byte[] index = new byte[128];
+            for (int i = 0; i < 128; ++i) index[i] = (byte) (i & 127);
+            for (int bits : new int[]{4, 5, 6, 8}) {
+                int mask = (1 << bits) - 1;
+                for (int i = 0; i < 4096; ++i) cells[i] = (short) (i == 4095 ? 500 : r.nextInt(Math.min(128, 1 << bits)));
+                long[] raw = new long[512];
+                int words = PillowNativeSimd.packFlatCells(cells, index, raw, bits);
+                int perWord = 64 / bits;
+                int expWords = (4096 + perWord - 1) / perWord;
+                if (words != expWords) throw new AssertionError("packFlatCells word count mismatch bits=" + bits);
+                for (int i = 0; i < 4096; ++i) {
+                    int w = i / perWord, sh = (i % perWord) * bits;
+                    int got = (int) ((raw[w] >>> sh) & mask);
+                    int sid = cells[i] & 0xFFFF;
+                    int exp = sid < index.length ? (index[sid] & mask) : 0;
+                    if (got != exp) throw new AssertionError("packFlatCells mismatch bits=" + bits + " i=" + i);
+                }
+            }
+        }
+
+        // 4. Native Light BFS Drain + PackLightNibbles + defensive slab guard
+        if (!PillowNativeSimd.hasLightBfsDrain() || !PillowNativeSimd.hasPackLightNibbles()) {
+            throw new AssertionError("Expected native lighting BFS + nibble packer available");
+        }
+        {
+            int worldSecs = 2, lightSecs = 4, maxH = lightSecs << 4;
+            int[] queue = new int[4096];
+            int[] state = new int[]{0, 0, 1, -1};
+            byte[] lightSlab = new byte[8 * 4096];
+            int[] slotToSlab = new int[9 * lightSecs];
+            java.util.Arrays.fill(slotToSlab, -1);
+            byte[] secFill = new byte[9 * lightSecs];
+            int[] dirtySlots = new int[8];
+            int[] colTopSec = new int[9];
+            java.util.Arrays.fill(colTopSec, lightSecs);
+            byte[] secKind = new byte[9 * worldSecs];
+            int[] wIdxToFlat = new int[9 * worldSecs];
+            java.util.Arrays.fill(wIdxToFlat, -1);
+            short[] flatSlab = new short[0];
+            byte[] damp = new byte[]{1, 15};
+            byte[] emptyB = new byte[]{1, 0};
+            short[] faceM = new short[]{0, 0};
+            int centerSlot = 4 * lightSecs + 1;
+            slotToSlab[centerSlot] = 0;
+            secFill[centerSlot] = 2;
+            dirtySlots[0] = centerSlot;
+            int off = (8 << 8) | (8 << 4) | 8;
+            lightSlab[off] = 10;
+            queue[0] = (24 & 63) | ((24 & 63) << 6) | ((24 & 511) << 12) | (10 << 21) | (0x3F << 25) | Integer.MIN_VALUE;
+            state[1] = 1;
+            int rc = PillowNativeSimd.lightBfsDrain(
+                    queue, state, lightSlab, 8, slotToSlab, secFill, dirtySlots,
+                    colTopSec, secKind, wIdxToFlat, flatSlab, 0,
+                    damp, emptyB, faceM, worldSecs, lightSecs, maxH, 32768);
+            if (rc != 0 || state[0] != state[1]) {
+                throw new AssertionError("Native lightBfsDrain did not complete cleanly: rc=" + rc);
+            }
+            for (int ly = 0; ly < 16; ++ly) for (int lz = 0; lz < 16; ++lz) for (int lx = 0; lx < 16; ++lx) {
+                int dist = Math.abs(lx - 8) + Math.abs(ly - 8) + Math.abs(lz - 8);
+                int exp = Math.max(0, 10 - dist);
+                int got = lightSlab[(ly << 8) | (lz << 4) | lx] & 0xFF;
+                if (got != exp) {
+                    throw new AssertionError("Native lightBfsDrain falloff mismatch at (" + lx + "," + ly + "," + lz + "): got=" + got + " exp=" + exp);
+                }
+            }
+            byte[] slice = new byte[4096];
+            System.arraycopy(lightSlab, 0, slice, 0, 4096);
+            byte[] packed = new byte[2048];
+            if (PillowNativeSimd.packLightNibbles(slice, packed) != -1) {
+                throw new AssertionError("Expected non-uniform -1 from packLightNibbles");
+            }
+            for (int i = 0; i < 2048; ++i) {
+                int exp = (slice[i << 1] & 15) | ((slice[(i << 1) + 1] & 15) << 4);
+                if ((packed[i] & 0xFF) != exp) throw new AssertionError("packLightNibbles byte mismatch at " + i);
+            }
+            java.util.Arrays.fill(slice, (byte) 7);
+            if (PillowNativeSimd.packLightNibbles(slice, packed) != 7) {
+                throw new AssertionError("Expected uniform 7 from packLightNibbles");
+            }
+            slotToSlab[centerSlot] = 999;
+            state[0] = 0; state[1] = 1;
+            queue[0] = (24 & 63) | ((24 & 63) << 6) | ((24 & 511) << 12) | (10 << 21) | (0x3F << 25) | Integer.MIN_VALUE;
+            int rcCorrupt = PillowNativeSimd.lightBfsDrain(
+                    queue, state, lightSlab, 8, slotToSlab, secFill, dirtySlots,
+                    colTopSec, secKind, wIdxToFlat, flatSlab, 0,
+                    damp, emptyB, faceM, worldSecs, lightSecs, maxH, 32768);
+            if (rcCorrupt != 4) {
+                throw new AssertionError("Expected rc=4 fallback on out-of-range slotToSlab, got " + rcCorrupt);
+            }
+        }
+
+        // 5. CarvingMask.Column.hasCarvedInRange (26.4)
+        try {
+            var cmCls = net.minecraft.world.level.chunk.CarvingMask.class;
+            var cm = new net.minecraft.world.level.chunk.CarvingMask(-64, 319);
+            cm.carve(3, -30, 5);
+            var mGetCol = cmCls.getMethod("getColumnIfCarved", int.class, int.class);
+            Object col = mGetCol.invoke(cm, 3, 5);
+            var mRange = col.getClass().getMethod("hasCarvedInRange", int.class, int.class);
+            if ((Boolean) mRange.invoke(col, 0, 120)) {
+                throw new AssertionError("hasCarvedInRange(0..120) must be false when only Y=-30 is carved");
+            }
+            if (!(Boolean) mRange.invoke(col, -40, 120)) {
+                throw new AssertionError("hasCarvedInRange(-40..120) must be true when Y=-30 is carved");
+            }
+            if (!(Boolean) mRange.invoke(col, -32, -17)) {
+                throw new AssertionError("hasCarvedInRange(-32..-17) must be true when Y=-30 is carved");
+            }
+        } catch (NoSuchMethodException ignored) {
+            // 26.3 does not have 26.4 CarvingMask.Column
+        }
+
+        // 6. Native Beardifier volume parity (all 4 terrain adjustment modes + JigsawJunction + groundY>bMaxY edge case, xOuter=true and false)
+        if (!PillowNativeSimd.hasBeardifierVolume()) {
+            throw new AssertionError("Expected PillowNativeSimd.hasBeardifierVolume() == true");
+        }
+        {
+            var rigids = java.util.List.of(
+                    new net.minecraft.world.level.levelgen.Beardifier.Rigid(
+                            new net.minecraft.world.level.levelgen.structure.BoundingBox(-4, 12, -4, 6, 22, 6),
+                            net.minecraft.world.level.levelgen.structure.TerrainAdjustment.BURY, 0),
+                    new net.minecraft.world.level.levelgen.Beardifier.Rigid(
+                            new net.minecraft.world.level.levelgen.structure.BoundingBox(2, 10, 2, 10, 20, 10),
+                            net.minecraft.world.level.levelgen.structure.TerrainAdjustment.BEARD_THIN, 2),
+                    new net.minecraft.world.level.levelgen.Beardifier.Rigid(
+                            new net.minecraft.world.level.levelgen.structure.BoundingBox(6, 18, 6, 14, 28, 14),
+                            net.minecraft.world.level.levelgen.structure.TerrainAdjustment.BEARD_BOX, 2),
+                    new net.minecraft.world.level.levelgen.Beardifier.Rigid(
+                            new net.minecraft.world.level.levelgen.structure.BoundingBox(6, 10, 6, 14, 14, 14),
+                            net.minecraft.world.level.levelgen.structure.TerrainAdjustment.BEARD_BOX, 12),
+                    new net.minecraft.world.level.levelgen.Beardifier.Rigid(
+                            new net.minecraft.world.level.levelgen.structure.BoundingBox(4, 8, 4, 12, 24, 12),
+                            net.minecraft.world.level.levelgen.structure.TerrainAdjustment.ENCAPSULATE, 6));
+            var juncs = java.util.List.of(
+                    new net.minecraft.world.level.levelgen.structure.pools.JigsawJunction(
+                            8, 16, 8, 0, net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.Projection.RIGID),
+                    new net.minecraft.world.level.levelgen.structure.pools.JigsawJunction(
+                            4, 22, 12, 0, net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.Projection.RIGID));
+            var affected = new net.minecraft.world.level.levelgen.structure.BoundingBox(-16, -4, -16, 28, 40, 28);
+            var beard = new net.minecraft.world.level.levelgen.Beardifier(rigids, juncs, affected);
+            var mSampleUnchecked = net.minecraft.world.level.levelgen.Beardifier.class.getDeclaredMethod("sampleValueUnchecked", int.class, int.class, int.class);
+            mSampleUnchecked.setAccessible(true);
+            var vol = new DensityVolume(5, 10, 5, 0, 4, 0, 4, 4, 4);
+            var buf = DensityBuffer.createUnpooled(vol.size());
+            beard.sampleVolume(null, buf, vol);
+            for (int ix = 0; ix < vol.sizeX(); ++ix) {
+                for (int iz = 0; iz < vol.sizeZ(); ++iz) {
+                    for (int iy = 0; iy < vol.sizeY(); ++iy) {
+                        int idx = vol.indexUnchecked(ix, iy, iz);
+                        float expected = (Float) mSampleUnchecked.invoke(beard, vol.blockX(ix), vol.blockY(iy), vol.blockZ(iz));
+                        float actual = buf.get(idx);
+                        if (Float.floatToRawIntBits(actual) != Float.floatToRawIntBits(expected)) {
+                            throw new AssertionError("Beardifier.sampleVolume 0-ULP mismatch at (" + ix + "," + iy + "," + iz
+                                    + "): got=" + actual + " exp=" + expected);
+                        }
+                    }
+                }
+            }
+            // Also verify direct PillowNativeSimd.beardifierVolume for both xOuter=true (26.4) & xOuter=false (26.3)
+            var fKernel = net.minecraft.world.level.levelgen.Beardifier.class.getDeclaredField("BEARD_KERNEL");
+            var fThin = net.minecraft.world.level.levelgen.Beardifier.class.getDeclaredField("BEARD_CONTRIB_THIN_08");
+            var fJunc = net.minecraft.world.level.levelgen.Beardifier.class.getDeclaredField("BEARD_CONTRIB_JUNC_04");
+            var fPInts = net.minecraft.world.level.levelgen.Beardifier.class.getDeclaredField("nativePieceInts");
+            var fJInts = net.minecraft.world.level.levelgen.Beardifier.class.getDeclaredField("nativeJuncInts");
+            fKernel.setAccessible(true); fThin.setAccessible(true); fJunc.setAccessible(true);
+            fPInts.setAccessible(true); fJInts.setAccessible(true);
+            float[] kArr = (float[]) fKernel.get(null);
+            float[] tArr = (float[]) fThin.get(null);
+            float[] jArr = (float[]) fJunc.get(null);
+            int[] pInts = (int[]) fPInts.get(beard);
+            int[] jInts = (int[]) fJInts.get(beard);
+            float[] outTrue = new float[vol.size()];
+            float[] outFalse = new float[vol.size()];
+            PillowNativeSimd.beardifierVolume(outTrue, 0, 4, 0, 4, 4, 4, 5, 10, 5, true, pInts, 5, jInts, 2, kArr, tArr, jArr);
+            PillowNativeSimd.beardifierVolume(outFalse, 0, 4, 0, 4, 4, 4, 5, 10, 5, false, pInts, 5, jInts, 2, kArr, tArr, jArr);
+            for (int ix = 0; ix < 5; ++ix) {
+                for (int iz = 0; iz < 5; ++iz) {
+                    for (int iy = 0; iy < 10; ++iy) {
+                        int idxT = (ix * 5 + iz) * 10 + iy;
+                        int idxF = (iz * 5 + ix) * 10 + iy;
+                        float exp = (Float) mSampleUnchecked.invoke(beard, ix * 4, 4 + iy * 4, iz * 4);
+                        if (Float.floatToRawIntBits(outTrue[idxT]) != Float.floatToRawIntBits(exp)
+                                || Float.floatToRawIntBits(outFalse[idxF]) != Float.floatToRawIntBits(exp)) {
+                            throw new AssertionError("Native beardifierVolume 0-ULP mismatch at (" + ix + "," + iy + "," + iz
+                                    + "): true=" + outTrue[idxT] + " false=" + outFalse[idxF] + " exp=" + exp);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Native Climate 5D batch search (depthHiDelta=-1 for 26.4, 0 for 26.3 + overflow guard)
+        if (!PillowNativeSimd.hasClimateCols5d()) {
+            throw new AssertionError("Expected PillowNativeSimd.hasClimateCols5d() == true");
+        }
+        {
+            // Minimal 3-node R-Tree: root(0) -> leaf 1 (depth [0..0], group0) & leaf 2 (depth [10000..10000], group1)
+            for (int depthHiDelta : new int[]{-1, 0}) {
+                int[] bounds = new int[3 * 12];
+                // Layout per node: [depthMin, depthMax, t0Min, t0Max, t1Min, t1Max, t2Min, t2Max, t3Min, t3Max, t5Min, t5Max]
+                // node 0 (root): wide bounds covering both leaves
+                for (int d = 0; d < 6; ++d) { bounds[d * 2] = -10000; bounds[d * 2 + 1] = 10000 + depthHiDelta; }
+                // node 1 (leaf, depth 0): at (100, 200, 300, 400, 500)
+                int b1 = 12;
+                bounds[b1] = 0; bounds[b1 + 1] = 0 + depthHiDelta;
+                bounds[b1 + 2] = 100; bounds[b1 + 3] = 100;
+                bounds[b1 + 4] = 200; bounds[b1 + 5] = 200;
+                bounds[b1 + 6] = 300; bounds[b1 + 7] = 300;
+                bounds[b1 + 8] = 400; bounds[b1 + 9] = 400;
+                bounds[b1 + 10] = 500; bounds[b1 + 11] = 500;
+                // node 2 (leaf, depth 10000): at (-100, -200, -300, -400, -500)
+                int b2 = 24;
+                bounds[b2] = 10000; bounds[b2 + 1] = 10000 + depthHiDelta;
+                bounds[b2 + 2] = -100; bounds[b2 + 3] = -100;
+                bounds[b2 + 4] = -200; bounds[b2 + 5] = -200;
+                bounds[b2 + 6] = -300; bounds[b2 + 7] = -300;
+                bounds[b2 + 8] = -400; bounds[b2 + 9] = -400;
+                bounds[b2 + 10] = -500; bounds[b2 + 11] = -500;
+                long[] offSq = new long[]{0L, 0L, 0L};
+                int[] childStart = new int[]{1, -1, -1};
+                int[] childEnd = new int[]{3, -1, -1};
+                int[] exceptions = new int[0];
+                long[] t0 = new long[]{100L, -100L};
+                long[] t1 = new long[]{200L, -200L};
+                long[] t2 = new long[]{300L, -300L};
+                long[] t3 = new long[]{400L, -400L};
+                long[] t5 = new long[]{500L, -500L};
+                int[] g0N = new int[2], g1N = new int[2];
+                long[] g0D = new long[2], g1D = new long[2];
+                byte[] g0T = new byte[2], g1T = new byte[2];
+                long[] excD = new long[0];
+                int[] hints = new int[]{-1, -1};
+                boolean ok = PillowNativeSimd.climatePrepareCols5d(
+                        bounds, offSq, childStart, childEnd, 3, 0, 10000, depthHiDelta, exceptions, 0,
+                        t0, t1, t2, t3, t5, 2, g0N, g0D, g0T, g1N, g1D, g1T, excD, hints);
+                if (!ok || g0N[0] != 1 || g0D[0] != 0L || g1N[1] != 2 || g1D[1] != 0L) {
+                    throw new AssertionError("climatePrepareCols5d mismatch depthHiDelta=" + depthHiDelta
+                            + " ok=" + ok + " g0N[0]=" + g0N[0] + " g0D[0]=" + g0D[0] + " g1N[1]=" + g1N[1] + " g1D[1]=" + g1D[1]);
+                }
+                // Overflow guard: |t0| > 500_000_000 must return false
+                t0[0] = 500_000_001L;
+                boolean okOob = PillowNativeSimd.climatePrepareCols5d(
+                        bounds, offSq, childStart, childEnd, 3, 0, 10000, depthHiDelta, exceptions, 0,
+                        t0, t1, t2, t3, t5, 2, g0N, g0D, g0T, g1N, g1D, g1T, excD, hints);
+                if (okOob) {
+                    throw new AssertionError("climatePrepareCols5d must reject |t| > 500_000_000");
+                }
+            }
         }
     }
 
