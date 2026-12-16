@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/util/Util.java b/src/main/java/net/minecraft/util/Util.java
-index adb1399..bfc1bb5 100644
+index adb1399..2be00ab 100644
 --- a/src/main/java/net/minecraft/util/Util.java
 +++ b/src/main/java/net/minecraft/util/Util.java
 @@ -100,6 +100,12 @@ public class Util {
@@ -34,7 +34,7 @@ index adb1399..bfc1bb5 100644
              executorservice = new ForkJoinPool(i, (forkjoinpool) -> {
                  final String s1 = "Worker-" + name + "-" + atomicinteger.getAndIncrement();
                  ForkJoinWorkerThread forkjoinworkerthread = new ForkJoinWorkerThread(forkjoinpool) {
-@@ -184,18 +192,27 @@ public class Util {
+@@ -184,18 +192,34 @@ public class Util {
                  };
  
                  forkjoinworkerthread.setName(s1);
@@ -56,8 +56,15 @@ index adb1399..bfc1bb5 100644
 +        if (explicit > 0) {
 +            return Mth.clamp(cpus, 1, explicit);
 +        }
-+        int limit = cpus <= 4 ? cpus : cpus - 1;
-+        return Mth.clamp(limit, 1, getDefaultMaxThreads());
++        return computeDefaultExecutorThreads(cpus, Runtime.getRuntime().maxMemory());
++    }
++
++    // PillowMC: pure helper for deterministic worker-cap verification across host core/heap tiers
++    static int computeDefaultExecutorThreads(int cpus, long maxHeap) {
++        int safeCpus = Math.max(1, cpus);
++        int limit = Math.max(1, safeCpus - 1);
++        int maxDefault = getDefaultMaxThreads(safeCpus, maxHeap);
++        return Math.max(1, Math.min(limit, maxDefault));
      }
  
 -    private static int getMaxThreads() {
@@ -65,33 +72,31 @@ index adb1399..bfc1bb5 100644
          String s = System.getProperty("max.bg.threads");
  
          if (s != null) {
-@@ -211,7 +228,25 @@ public class Util {
+@@ -211,7 +235,23 @@ public class Util {
                  Util.LOGGER.error("Could not parse {} property value '{}'. Should be an integer value between 1 and {}.", new Object[]{"max.bg.threads", s, 255});
              }
          }
 +        return -1;
 +    }
  
-+    private static int getDefaultMaxThreads() {
++    private static int getDefaultMaxThreads(int cpus, long maxHeap) {
 +        // PillowMC: on small heaps (<= 768 MiB, e.g. 512 MiB / Raspberry Pi) without an explicit -Dmax.bg.threads,
 +        // cap default background workers so high-core hosts don't spawn dozens of concurrent worldgen arenas into a small heap.
 +        // On high-SMT hosts (> 16 logical CPUs), cap to physical-core scale (12..16) so worldgen runs faster with far less
 +        // per-thread arena/TLAB memory overhead; operators can always override via -Dmax.bg.threads=N.
-+        long maxHeap = Runtime.getRuntime().maxMemory();
 +        if (maxHeap <= 576L * 1024L * 1024L) {
 +            return 2;
 +        }
 +        if (maxHeap <= 768L * 1024L * 1024L) {
 +            return 4;
 +        }
-+        int cpus = Runtime.getRuntime().availableProcessors();
 +        if (cpus > 16) {
 +            return Math.min(16, Math.max(12, cpus / 2));
 +        }
          return 255;
      }
  
-@@ -219,6 +254,20 @@ public class Util {
+@@ -219,6 +259,20 @@ public class Util {
          return Util.BACKGROUND_EXECUTOR;
      }
  
@@ -112,7 +117,7 @@ index adb1399..bfc1bb5 100644
      public static TracingExecutor ioPool() {
          return Util.IO_POOL;
      }
-@@ -228,6 +277,10 @@ public class Util {
+@@ -228,6 +282,10 @@ public class Util {
      }
  
      public static void shutdownExecutors() {
@@ -123,7 +128,7 @@ index adb1399..bfc1bb5 100644
          Util.BACKGROUND_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
          Util.IO_POOL.shutdownAndAwait(3L, TimeUnit.SECONDS);
      }
-@@ -273,7 +326,10 @@ public class Util {
+@@ -273,7 +331,10 @@ public class Util {
      }
  
      public static @Nullable Type<?> fetchChoiceType(TypeReference reference, String name) {
@@ -135,7 +140,7 @@ index adb1399..bfc1bb5 100644
      }
  
      private static @Nullable Type<?> doFetchChoiceType(TypeReference reference, String name) {
-@@ -341,8 +397,9 @@ public class Util {
+@@ -341,8 +402,9 @@ public class Util {
          };
      }
  
@@ -146,7 +151,7 @@ index adb1399..bfc1bb5 100644
      }
  
      public static <T> Predicate<T> allOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -421,8 +478,9 @@ public class Util {
+@@ -421,8 +483,9 @@ public class Util {
          };
      }
  
@@ -157,7 +162,7 @@ index adb1399..bfc1bb5 100644
      }
  
      public static <T> Predicate<T> anyOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -607,7 +665,7 @@ public class Util {
+@@ -607,7 +670,7 @@ public class Util {
      public static <K extends Enum<K>, V> Map<K, V> makeEnumMap(Class<K> keyType, Function<K, V> function) {
          EnumMap<K, V> enummap = new EnumMap(keyType);
  
@@ -166,7 +171,7 @@ index adb1399..bfc1bb5 100644
              enummap.put(k0, function.apply(k0));
          }
  
-@@ -669,11 +727,12 @@ public class Util {
+@@ -669,11 +732,12 @@ public class Util {
          CompletableFuture<?>[] acompletablefuture = new CompletableFuture[futures.size()];
  
          for (int i = 0; i < futures.size(); ++i) {
@@ -181,7 +186,7 @@ index adb1399..bfc1bb5 100644
                  }
  
              });
-@@ -1178,19 +1237,19 @@ public class Util {
+@@ -1178,19 +1242,19 @@ public class Util {
      }
  
      public static <T> List<T> copyAndAdd(List<T> list, T element) {

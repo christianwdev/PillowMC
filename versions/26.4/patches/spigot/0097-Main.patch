@@ -1,8 +1,8 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..130739623 100644
+index 02c6eb198..52eb70b93 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-@@ -19,14 +19,252 @@ import java.nio.file.StandardCopyOption;
+@@ -19,14 +19,253 @@ import java.nio.file.StandardCopyOption;
  import java.security.DigestOutputStream;
  import java.security.MessageDigest;
  import java.util.ArrayList;
@@ -97,11 +97,11 @@ index 02c6eb198..130739623 100644
 +        }
 +    }
 +
-+    static boolean shouldTuneG1LowRss(long maxBytes, boolean autoMemory, boolean lowRssGc, boolean useG1Gc, boolean hasExplicitG1SizingFlag) {
++    static boolean shouldTuneG1LowRss(int cpus, long maxBytes, boolean autoMemory, boolean lowRssGc, boolean useG1Gc, boolean hasExplicitG1SizingFlag) {
 +        if (!autoMemory || !lowRssGc || !useG1Gc || hasExplicitG1SizingFlag) {
 +            return false;
 +        }
-+        return maxBytes >= 1_536L * 1_048_576L;
++        return cpus >= 5 && maxBytes >= 1_536L * 1_048_576L;
 +    }
 +
 +    static boolean shouldCapHighCoreG1Threads(int cpus, long maxBytes, boolean autoMemory, boolean lowRssGc, boolean useG1Gc, boolean hasExplicitGcThreadsFlag) {
@@ -119,6 +119,7 @@ index 02c6eb198..130739623 100644
 +            cmd.add("-XX:G1ReservePercent=5");
 +            cmd.add("-XX:InitiatingHeapOccupancyPercent=10");
 +            cmd.add("-XX:G1HeapWastePercent=2");
++            cmd.add("-Dpillowmc.autoG1Ratios=true");
 +            gcSig.append("+LowRss2");
 +        }
 +        if (capGcThreads) {
@@ -255,7 +256,7 @@ index 02c6eb198..130739623 100644
      private void run(String[] argv) {
          try {
              String defaultMainClassName = readResource("main-class", BufferedReader::readLine);
-@@ -41,15 +279,27 @@ public class Main {
+@@ -41,15 +280,27 @@ public class Main {
              System.out.println("Unbundling libraries to " + outputDir);
  
              boolean readOnly = Boolean.getBoolean("bundlerReadOnly");
@@ -285,7 +286,7 @@ index 02c6eb198..130739623 100644
              URLClassLoader classLoader = new URLClassLoader(extractedUrls.toArray(new URL[0]));
  
              System.out.println("Starting server");
-@@ -81,7 +331,7 @@ public class Main {
+@@ -81,7 +332,7 @@ public class Main {
          }
      }
  
@@ -294,7 +295,7 @@ index 02c6eb198..130739623 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +340,530 @@ public class Main {
+@@ -90,16 +341,531 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -460,6 +461,7 @@ index 02c6eb198..130739623 100644
 +                && isVmOptionDefaultOrErgonomic(hs, "ParallelGCThreads")
 +                && isVmOptionDefaultOrErgonomic(hs, "ConcGCThreads");
 +        boolean tuneG1LowRss = shouldTuneG1LowRss(
++                cpus,
 +                Runtime.getRuntime().maxMemory(),
 +                autoMemory,
 +                lowRssGc,
