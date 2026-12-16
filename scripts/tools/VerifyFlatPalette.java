@@ -29,6 +29,8 @@ public final class VerifyFlatPalette {
         verifySnapshot(registry, strategy, true);
         verifyRows(registry, strategy);
         verifyWidePalettes(registry, ids, strategy);
+        verifyBitStorageKernels();
+        verifyReentrantScratchIsolation(registry, strategy);
         Random rng = new Random(54321);
         for (int count : new int[] {1, 2, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 1024}) {
             for (int span : new int[] {1, 13, 4096}) {
@@ -226,6 +228,226 @@ public final class VerifyFlatPalette {
         }
         if (PalettedContainer.unpackDirect(strategy, palette, new long[255]) != null)
             throw new AssertionError("Short row data accepted");
+    }
+
+    private static void verifyBitStorageKernels() {
+        Random rng = new Random(110019L);
+        for (int bits : new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+            int maxVal = (1 << bits) - 1;
+            // Covers partial last words, 4-bit SIMD 64-word threshold (1008 < 1024 == 64*16 < 1027), and 4096/4099
+            for (int sz : new int[]{1, 7, 15, 16, 17, 64, 1008, 1024, 1027, 4096, 4099}) {
+                int[] src = new int[sz];
+                int[] expectedCounts = new int[1 << bits];
+                for (int i = 0; i < sz; ++i) {
+                    int v = rng.nextInt(maxVal + 1);
+                    src[i] = v;
+                    expectedCounts[v]++;
+                }
+                net.minecraft.util.SimpleBitStorage sbs = new net.minecraft.util.SimpleBitStorage(bits, sz, src);
+                int[] unpacked = new int[sz];
+                sbs.unpack(unpacked);
+                for (int i = 0; i < sz; ++i) {
+                    if (unpacked[i] != src[i] || sbs.get(i) != src[i]) {
+                        throw new AssertionError("SimpleBitStorage roundtrip mismatch bits=" + bits + " sz=" + sz + " i=" + i);
+                    }
+                }
+                int[] oversized = new int[sz + 7];
+                Arrays.fill(oversized, -42);
+                sbs.unpack(oversized);
+                for (int i = 0; i < sz; ++i) {
+                    if (oversized[i] != src[i]) {
+                        throw new AssertionError("SimpleBitStorage oversized unpack mismatch bits=" + bits + " sz=" + sz + " i=" + i);
+                    }
+                }
+                for (int i = sz; i < oversized.length; ++i) {
+                    if (oversized[i] != -42) {
+                        throw new AssertionError("SimpleBitStorage unpack overwrote tail at " + i);
+                    }
+                }
+                if (sz > 1) {
+                    boolean threw = false;
+                    try {
+                        sbs.unpack(new int[sz - 1]);
+                    } catch (ArrayIndexOutOfBoundsException expected) {
+                        threw = true;
+                    }
+                    if (!threw) {
+                        throw new AssertionError("SimpleBitStorage.unpack accepted short destination bits=" + bits + " sz=" + sz);
+                    }
+                }
+                int[] gotCounts = new int[1 << bits];
+                sbs.countEntries(gotCounts);
+                if (!Arrays.equals(expectedCounts, gotCounts)) {
+                    throw new AssertionError("SimpleBitStorage countEntries mismatch bits=" + bits + " sz=" + sz);
+                }
+            }
+        }
+    }
+
+    private static void verifyReentrantScratchIsolation(Object[] entries, Strategy<Object> blockStrategy) {
+        // Build a 4-bit PackedRows container and a 5-bit SimpleBitStorage container for nested count() checks
+        List<Object> p16 = Arrays.asList(entries).subList(0, 16);
+        long[] rowWords = new long[256];
+        int[] expectedRowCounts = new int[16];
+        for (int r = 0; r < 256; ++r) {
+            long word = 0L;
+            int base = r & 7; // 8 distinct rows -> PackedRows
+            for (int lane = 0; lane < 16; ++lane) {
+                int id = (base + lane) & 15;
+                word |= ((long) id) << (lane << 2);
+                expectedRowCounts[id]++;
+            }
+            rowWords[r] = word;
+        }
+        PalettedContainer<Object> packedContainer = PalettedContainer.unpackDirect(blockStrategy, p16, rowWords.clone());
+        if (packedContainer == null || packedContainer.packedRows() == null) {
+            throw new AssertionError("Expected PackedRows backing for reentrancy test");
+        }
+        PalettedContainer<Object> wideContainer = new PalettedContainer<>(entries[0], blockStrategy);
+        int[] expectedWideCounts = new int[20];
+        for (int i = 0; i < 4096; ++i) {
+            int id = i % 20;
+            wideContainer.setUnchecked(i & 15, i >>> 8, (i >> 4) & 15, entries[id]);
+            expectedWideCounts[id]++;
+        }
+
+        // 1. Nested CountConsumer callback inside both PackedRows.count() and SimpleBitStorage.count()
+        int[] gotRowCounts = new int[16];
+        packedContainer.count((val, cnt) -> {
+            int idx = p16.indexOf(val);
+            gotRowCounts[idx] += cnt;
+            int[] nestedWide = new int[20];
+            wideContainer.count((wv, wc) -> {
+                for (int k = 0; k < 20; ++k) {
+                    if (entries[k] == wv) { nestedWide[k] += wc; break; }
+                }
+            });
+            if (!Arrays.equals(nestedWide, expectedWideCounts)) {
+                throw new AssertionError("Nested SimpleBitStorage.count corrupted inside PackedRows.count");
+            }
+        });
+        if (!Arrays.equals(gotRowCounts, expectedRowCounts)) {
+            throw new AssertionError("Outer PackedRows.count corrupted by nested CountConsumer callback");
+        }
+
+        int[] gotWideCounts = new int[20];
+        wideContainer.count((val, cnt) -> {
+            for (int k = 0; k < 20; ++k) {
+                if (entries[k] == val) { gotWideCounts[k] += cnt; break; }
+            }
+            int[] nestedRow = new int[16];
+            packedContainer.count((rv, rc) -> nestedRow[p16.indexOf(rv)] += rc);
+            if (!Arrays.equals(nestedRow, expectedRowCounts)) {
+                throw new AssertionError("Nested PackedRows.count corrupted inside SimpleBitStorage.count");
+            }
+        });
+        if (!Arrays.equals(gotWideCounts, expectedWideCounts)) {
+            throw new AssertionError("Outer SimpleBitStorage.count corrupted by nested CountConsumer callback");
+        }
+
+        // 2. Reentrant GlobalPalette.idFor() during Data.copyFrom() resize (both 256-entry 8-bit -> Global on all
+        //    versions AND 8-entry 3-bit -> Global on 64-cell biome strategies).
+        final boolean[] triggered = {false};
+        final int[] triggerTarget = {255};
+        final int mapSize = 512;
+        net.minecraft.core.IdMap<Object> reentrantMap = new net.minecraft.core.IdMap<>() {
+            @Override
+            public int getId(Object value) {
+                if (!triggered[0] && value == entries[triggerTarget[0]]) {
+                    triggered[0] = true;
+                    // Re-enter PackedRows.countEntries() (leases unpack scratch) AND wideContainer.count() (leases count scratch)
+                    int[] nestedRow = new int[16];
+                    packedContainer.count((rv, rc) -> nestedRow[p16.indexOf(rv)] += rc);
+                    if (!Arrays.equals(nestedRow, expectedRowCounts)) {
+                        throw new AssertionError("Nested PackedRows.count inside GlobalPalette.idFor corrupted");
+                    }
+                    int[] nestedWide = new int[20];
+                    wideContainer.count((wv, wc) -> {
+                        for (int k = 0; k < 20; ++k) {
+                            if (entries[k] == wv) { nestedWide[k] += wc; break; }
+                        }
+                    });
+                    if (!Arrays.equals(nestedWide, expectedWideCounts)) {
+                        throw new AssertionError("Nested SimpleBitStorage.count inside GlobalPalette.idFor corrupted");
+                    }
+                }
+                for (int i = 0; i < mapSize; ++i) {
+                    if (entries[i] == value) return i;
+                }
+                return -1;
+            }
+
+            @Override
+            public Object byId(int index) {
+                return index >= 0 && index < mapSize ? entries[index] : null;
+            }
+
+            @Override
+            public int size() {
+                return mapSize;
+            }
+
+            @Override
+            public java.util.Iterator<Object> iterator() {
+                return Arrays.asList(entries).subList(0, mapSize).iterator();
+            }
+        };
+        // 2a. 4096-cell block strategy: 256 distinct entries (8-bit HashMapPalette, oldSize == 256) -> GlobalPalette
+        Strategy<Object> reentrantBlockStrategy = Strategy.createForBlockStates(reentrantMap);
+        PalettedContainer<Object> blockContainer = new PalettedContainer<>(entries[0], reentrantBlockStrategy);
+        Object[] expectedBlockCells = new Object[4096];
+        for (int i = 0; i < 4096; ++i) {
+            Object v = entries[i & 255];
+            blockContainer.setUnchecked(i & 15, i >>> 8, (i >> 4) & 15, v);
+            expectedBlockCells[i] = v;
+        }
+        blockContainer.setUnchecked(15, 15, 15, entries[256]);
+        expectedBlockCells[4095] = entries[256];
+        if (!triggered[0]) {
+            throw new AssertionError("Reentrant GlobalPalette.idFor trigger did not execute during 8-bit block resize");
+        }
+        for (int i = 0; i < 4096; ++i) {
+            Object actual = blockContainer.get(i & 15, i >>> 8, (i >> 4) & 15);
+            if (actual != expectedBlockCells[i]) {
+                throw new AssertionError("Reentrant GlobalPalette resize corrupted block cell " + i);
+            }
+        }
+        // 2b. 64-cell biome strategy on ALL versions: reflectively use createForNoiseBiomes on 26.4+, else createForBiomes
+        Strategy<Object> biomeStrategy;
+        try {
+            @SuppressWarnings("unchecked")
+            Strategy<Object> noiseBiomes = (Strategy<Object>) Strategy.class
+                    .getMethod("createForNoiseBiomes", net.minecraft.core.IdMap.class)
+                    .invoke(null, reentrantMap);
+            biomeStrategy = noiseBiomes;
+        } catch (NoSuchMethodException legacyBiomes) {
+            biomeStrategy = Strategy.createForBiomes(reentrantMap);
+        } catch (ReflectiveOperationException roe) {
+            throw new AssertionError("Failed to invoke Strategy.createForNoiseBiomes", roe);
+        }
+        if (biomeStrategy.entryCount() != 64) {
+            throw new AssertionError("Expected 64-cell biome strategy, got entryCount=" + biomeStrategy.entryCount());
+        }
+        triggered[0] = false;
+        triggerTarget[0] = 7;
+        PalettedContainer<Object> biomeContainer = new PalettedContainer<>(entries[0], biomeStrategy);
+        Object[] expectedCells = new Object[64];
+        for (int i = 0; i < 64; ++i) {
+            Object v = entries[i & 7];
+            biomeContainer.setUnchecked(i & 3, (i >> 4) & 3, (i >> 2) & 3, v);
+            expectedCells[i] = v;
+        }
+        biomeContainer.setUnchecked(3, 3, 3, entries[8]);
+        expectedCells[63] = entries[8];
+        if (!triggered[0]) {
+            throw new AssertionError("Reentrant GlobalPalette.idFor trigger did not execute during biome resize");
+        }
+        for (int i = 0; i < 64; ++i) {
+            Object actual = biomeContainer.get(i & 3, (i >> 4) & 3, (i >> 2) & 3);
+            if (actual != expectedCells[i]) {
+                throw new AssertionError("Reentrant GlobalPalette resize corrupted biome cell " + i);
+            }
+        }
     }
 
     private static void verifyUniform(Object[] entries, Strategy<Object> strategy, int max) throws ReflectiveOperationException {

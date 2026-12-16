@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6956f2807..6812e7803 100644
+index 6956f2807..e0467ca19 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 @@ -12,14 +12,445 @@ import net.minecraft.world.level.material.FluidState;
@@ -448,7 +448,7 @@ index 6956f2807..6812e7803 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -37,14 +468,70 @@ public class LevelChunkSection {
+@@ -37,14 +468,88 @@ public class LevelChunkSection {
      public LevelChunkSection(PalettedContainerFactory containerFactory) {
          this.states = containerFactory.createForBlockStates();
          this.biomes = containerFactory.createForBiomes();
@@ -486,18 +486,11 @@ index 6956f2807..6812e7803 100644
 +
 +    // PillowMC: direct set when both old and new states are plain solid non-ticking non-fluid blocks (OreFeature / MaterialSystem)
 +    public void setSolidReplacingSolid(int sectionX, int sectionY, int sectionZ, BlockState state) {
-+        if (this.cachedEmissiveOffsets != null) {
-+            this.cachedEmissiveOffsets = null;
-+        }
-+        this.cachedStateMeta = 0L;
 +        short[] flat = this.flatIds;
-+        if (flat == null && this.allowFlatStaging) {
-+            flat = this.materializeFlatIfDifferent(state);
-+            if (flat == null && this.states.getSingleValue() == state) {
-+                return;
-+            }
-+        }
 +        if (flat != null) {
++            if (this.cachedEmissiveOffsets != null) {
++                this.cachedEmissiveOffsets = null;
++            }
 +            int id = FlatBlockStateIndex.idOf(state);
 +            if (id >= 0) {
 +                this.setFlatId(flat, (sectionY << 8) | (sectionZ << 4) | sectionX, (short) id);
@@ -508,6 +501,31 @@ index 6956f2807..6812e7803 100644
 +            }
 +            this.packFlatStates(false);
 +        }
++        this.setSolidReplacingSolidSlow(sectionX, sectionY, sectionZ, state);
++    }
++
++    private void setSolidReplacingSolidSlow(int sectionX, int sectionY, int sectionZ, BlockState state) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        if (this.allowFlatStaging) {
++            short[] flat = this.materializeFlatIfDifferent(state);
++            if (flat == null && this.states.getSingleValue() == state) {
++                return;
++            }
++            if (flat != null) {
++                int id = FlatBlockStateIndex.idOf(state);
++                if (id >= 0) {
++                    this.setFlatId(flat, (sectionY << 8) | (sectionZ << 4) | sectionX, (short) id);
++                    if (state.getLightEmission() != 0) {
++                        this.flatHasEmissive = true;
++                    }
++                    return;
++                }
++                this.packFlatStates(false);
++            }
++        }
++        this.cachedStateMeta = 0L;
 +        this.states.setUnchecked(sectionX, sectionY, sectionZ, state);
 +    }
 +
@@ -521,7 +539,7 @@ index 6956f2807..6812e7803 100644
      }
  
      public void acquire() {
-@@ -60,12 +547,56 @@ public class LevelChunkSection {
+@@ -60,12 +565,56 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
@@ -582,7 +600,7 @@ index 6956f2807..6812e7803 100644
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +634,216 @@ public class LevelChunkSection {
+@@ -103,6 +652,216 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -799,7 +817,7 @@ index 6956f2807..6812e7803 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,12 +865,20 @@ public class LevelChunkSection {
+@@ -124,12 +883,20 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
@@ -820,7 +838,7 @@ index 6956f2807..6812e7803 100644
  
              InnerBlockCounter() {
                  Objects.requireNonNull(LevelChunkSection.this);
-@@ -142,6 +891,18 @@ public class LevelChunkSection {
+@@ -142,6 +909,18 @@ public class LevelChunkSection {
                      if (state.isRandomlyTicking()) {
                          this.tickingBlockCount += count;
                      }
@@ -839,7 +857,7 @@ index 6956f2807..6812e7803 100644
  
                      FluidState fluidstate = state.getFluidState();
  
-@@ -158,14 +919,27 @@ public class LevelChunkSection {
+@@ -158,14 +937,27 @@ public class LevelChunkSection {
  
          InnerBlockCounter innerblockcounter = new InnerBlockCounter();
  
@@ -867,7 +885,7 @@ index 6956f2807..6812e7803 100644
          return this.states;
      }
  
-@@ -174,6 +948,15 @@ public class LevelChunkSection {
+@@ -174,6 +966,15 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
@@ -883,7 +901,7 @@ index 6956f2807..6812e7803 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -188,6 +971,9 @@ public class LevelChunkSection {
+@@ -188,6 +989,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -893,7 +911,7 @@ index 6956f2807..6812e7803 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -195,10 +981,28 @@ public class LevelChunkSection {
+@@ -195,10 +999,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {

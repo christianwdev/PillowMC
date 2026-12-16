@@ -440,6 +440,199 @@ public final class VerifyTerrainKernels {
                 }
             }
         }
+        // Wave 11 native SIMD kernels (when available) + SimpleBitStorage 4/5/6/8-bit exact roundtrip & histogram checks
+        verifyWave11SimdAndBitStorage();
+    }
+
+    private static void verifyWave11SimdAndBitStorage() {
+        java.util.Random rng = new java.util.Random(110011L);
+
+        // 1. rangeChoiceBlendConst: NaN, -0.0, +0.0, exact boundary minInc/maxExc, non-multiple-of-8 tail, aliasing in==out, bounds
+        if (net.minecraft.util.PillowNativeSimd.hasRangeBlendConst()) {
+            int n = 1029; // non-multiple of 8 & 4
+            float[] in = new float[n];
+            float[] outRef = new float[n];
+            float[] outSimd = new float[n];
+            for (int i = 0; i < n; ++i) {
+                in[i] = rng.nextFloat() * 4.0F - 2.0F;
+                outRef[i] = outSimd[i] = rng.nextFloat() * 10.0F - 5.0F;
+            }
+            in[0] = Float.NaN;
+            in[1] = -0.0F;
+            in[2] = +0.0F;
+            in[3] = -0.5F; // exact minInc (inclusive)
+            in[4] = 0.5F;  // exact maxExc (exclusive)
+            in[5] = Float.POSITIVE_INFINITY;
+            in[6] = Float.NEGATIVE_INFINITY;
+            outRef[0] = outSimd[0] = Float.intBitsToFloat(0x7fc12345); // NaN payload preservation
+            float minInc = -0.5F, maxExc = 0.5F, inConst = 42.25F;
+            for (int i = 0; i < n; ++i) {
+                if (in[i] >= minInc && in[i] < maxExc) outRef[i] = inConst;
+            }
+            net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(in, outSimd, n, minInc, maxExc, inConst);
+            for (int i = 0; i < n; ++i) {
+                if (Float.floatToRawIntBits(outRef[i]) != Float.floatToRawIntBits(outSimd[i])) {
+                    throw new AssertionError("rangeChoiceBlendConst mismatch at " + i + ": " + outRef[i] + " vs " + outSimd[i]);
+                }
+            }
+            // Aliasing in == out must be safe and exact
+            float[] aliasRef = in.clone();
+            float[] aliasSimd = in.clone();
+            for (int i = 0; i < n; ++i) {
+                if (aliasRef[i] >= minInc && aliasRef[i] < maxExc) aliasRef[i] = inConst;
+            }
+            net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(aliasSimd, aliasSimd, n, minInc, maxExc, inConst);
+            for (int i = 0; i < n; ++i) {
+                if (Float.floatToRawIntBits(aliasRef[i]) != Float.floatToRawIntBits(aliasSimd[i])) {
+                    throw new AssertionError("rangeChoiceBlendConst alias mismatch at " + i);
+                }
+            }
+            // NaN bounds must leave output untouched
+            float[] nanOut = outRef.clone();
+            net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(in, nanOut, n, Float.NaN, maxExc, -99.0F);
+            for (int i = 0; i < n; ++i) {
+                if (Float.floatToRawIntBits(outRef[i]) != Float.floatToRawIntBits(nanOut[i])) {
+                    throw new AssertionError("rangeChoiceBlendConst NaN minInc modified index " + i);
+                }
+            }
+            net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(in, outSimd, 0, minInc, maxExc, inConst);
+            int over = net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME + 1;
+            expectIaeContaining(() -> net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(
+                    new float[over], new float[over], over, minInc, maxExc, inConst), "critical", "rangeChoiceBlendConst > MAX_CRITICAL_VOLUME");
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(
+                    new float[4], new float[8], 8, minInc, maxExc, inConst), "rangeChoiceBlendConst short in");
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.rangeChoiceBlendConst(
+                    new float[8], new float[4], 8, minInc, maxExc, inConst), "rangeChoiceBlendConst short out");
+        }
+
+        // 2. trilinearInterp4x8x4: aligned full + non-zero offset sub-region, NaN/+-Inf/-0.0 corners, bounds & alias guards
+        if (net.minecraft.util.PillowNativeSimd.hasTrilinear4x8x4()) {
+            int cx = 5, cy = 11, cz = 5;
+            float[] cells = new float[cx * cy * cz];
+            for (int i = 0; i < cells.length; ++i) cells[i] = rng.nextFloat() * 20.0F - 10.0F;
+            cells[0] = -0.0F;
+            cells[7] = Float.NaN;
+            cells[19] = Float.POSITIVE_INFINITY;
+            cells[33] = Float.NEGATIVE_INFINITY;
+            int[][] cases = {
+                    // {outSx, outSy, outSz, k1, l1, i2, offX, offY, offZ}
+                    {16, 80, 16, 4, 10, 4, 0, 0, 0},   // aligned full-volume fast path
+                    {20, 88, 20, 4, 10, 4, 2, 4, 3}    // non-zero offset sub-region
+            };
+            for (int[] c : cases) {
+                int outSx = c[0], outSy = c[1], outSz = c[2];
+                int k1 = c[3], l1 = c[4], i2 = c[5];
+                int offX = c[6], offY = c[7], offZ = c[8];
+                float[] outRef = new float[outSx * outSy * outSz];
+                float[] outSimd = new float[outSx * outSy * outSz];
+                java.util.Arrays.fill(outRef, -7.25F);
+                java.util.Arrays.fill(outSimd, -7.25F);
+                for (int j2 = 0; j2 < i2; ++j2) {
+                    int k2 = Math.min(j2 + 1, cz - 1);
+                    int zb0 = j2 * cx, zb1 = k2 * cx;
+                    for (int l2 = 0; l2 < k1; ++l2) {
+                        int i3x = Math.min(l2 + 1, cx - 1);
+                        int c00 = (l2 + zb0) * cy, c10 = (i3x + zb0) * cy, c01 = (l2 + zb1) * cy, c11 = (i3x + zb1) * cy;
+                        float v000 = cells[c00], v100 = cells[c10], v001 = cells[c01], v101 = cells[c11];
+                        int baseL = offX + (l2 << 2), baseJ1 = offZ + (j2 << 2);
+                        for (int j3 = 0; j3 < l1; ++j3) {
+                            int k3 = Math.min(j3 + 1, cy - 1);
+                            float v010 = cells[c00 + k3], v110 = cells[c10 + k3], v011 = cells[c01 + k3], v111 = cells[c11 + k3];
+                            int baseI1 = offY + (j3 << 3);
+                            for (int i3 = 0; i3 < 4; ++i3) {
+                                float f8 = i3 * 0.25F;
+                                float f9 = net.minecraft.util.Mth.lerp(f8, v000, v001);
+                                float f10 = net.minecraft.util.Mth.lerp(f8, v010, v011);
+                                float f11 = net.minecraft.util.Mth.lerp(f8, v100, v101);
+                                float f12 = net.minecraft.util.Mth.lerp(f8, v110, v111);
+                                for (int x = 0; x < 4; ++x) {
+                                    float fx = x * 0.25F;
+                                    float a = fx * (f11 - f9) + f9;
+                                    float b = fx * (f12 - f10) + f10;
+                                    float s = (b - a) * 0.125F;
+                                    int idx = baseI1 + (baseL + x + (baseJ1 + i3) * outSx) * outSy;
+                                    for (int y = 0; y < 8; ++y) {
+                                        outRef[idx + y] = a;
+                                        a += s;
+                                    }
+                                }
+                            }
+                            v000 = v010; v100 = v110; v001 = v011; v101 = v111;
+                        }
+                    }
+                }
+                net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4(
+                        cells, outSimd, outSx, outSy, outSz, cx, cy, cz, k1, l1, i2, offX, offY, offZ);
+                for (int i = 0; i < outRef.length; ++i) {
+                    boolean bothNaN = Float.isNaN(outRef[i]) && Float.isNaN(outSimd[i]);
+                    if (!bothNaN && Float.floatToRawIntBits(outRef[i]) != Float.floatToRawIntBits(outSimd[i])) {
+                        throw new AssertionError("trilinearInterp4x8x4 mismatch off=(" + offX + "," + offY + "," + offZ
+                                + ") at " + i + ": " + outRef[i] + " vs " + outSimd[i]);
+                    }
+                }
+            }
+            int outSx = 20, outSy = 88, outSz = 20, k1 = 4, l1 = 10, i2 = 4, offX = 2, offY = 4, offZ = 3;
+            float[] outSimd = new float[outSx * outSy * outSz];
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4(
+                    outSimd, outSimd, outSx, outSy, outSz, cx, cy, cz, k1, l1, i2, offX, offY, offZ), "trilinear alias");
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4(
+                    cells, outSimd, outSx, outSy, outSz, cx, cy, cz, k1, l1, i2, outSx - 15, offY, offZ), "trilinear OOB X");
+            int overTri = net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME + 8;
+            expectIaeContaining(() -> net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4(
+                    new float[2 * 2 * 2], new float[overTri], 1, overTri, 1, 2, 2, 2, 1, 1, 1, 0, 0, 0),
+                    "critical", "trilinear > MAX_CRITICAL_VOLUME");
+        }
+
+        // 3. bitStorageUnpack4 + SimpleBitStorage 4/5/6/8-bit packAll/unpack/countEntries (full & partial last words)
+        if (net.minecraft.util.PillowNativeSimd.hasBitStorageUnpack4()) {
+            for (int words : new int[]{0, 1, 2, 17, 256}) {
+                long[] raw = new long[words];
+                for (int w = 0; w < words; ++w) raw[w] = rng.nextLong();
+                int[] simdOut = new int[words * 16];
+                net.minecraft.util.PillowNativeSimd.bitStorageUnpack4(raw, simdOut, words);
+                for (int w = 0; w < words; ++w) {
+                    long v = raw[w];
+                    for (int k = 0; k < 16; ++k) {
+                        int exp = (int) ((v >>> (k << 2)) & 15L);
+                        if (simdOut[(w << 4) + k] != exp) {
+                            throw new AssertionError("bitStorageUnpack4 mismatch words=" + words + " w=" + w + " k=" + k);
+                        }
+                    }
+                }
+            }
+            int overWords = (net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME / 16) + 1;
+            expectIaeContaining(() -> net.minecraft.util.PillowNativeSimd.bitStorageUnpack4(
+                    new long[overWords], new int[overWords * 16], overWords), "critical", "bitStorageUnpack4 > MAX_CRITICAL_VOLUME");
+            expectIae(() -> net.minecraft.util.PillowNativeSimd.bitStorageUnpack4(
+                    new long[4], new int[32], 4), "bitStorageUnpack4 short out");
+        }
+        for (int bits : new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+            int maxVal = (1 << bits) - 1;
+            for (int sz : new int[]{1, 7, 15, 16, 17, 64, 4096, 4099}) {
+                int[] src = new int[sz];
+                int[] expectedCounts = bits <= 8 ? new int[1 << bits] : null;
+                for (int i = 0; i < sz; ++i) {
+                    int v = rng.nextInt(maxVal + 1);
+                    src[i] = v;
+                    if (expectedCounts != null) expectedCounts[v]++;
+                }
+                net.minecraft.util.SimpleBitStorage sbs = new net.minecraft.util.SimpleBitStorage(bits, sz, src);
+                int[] unpacked = new int[sz];
+                sbs.unpack(unpacked);
+                for (int i = 0; i < sz; ++i) {
+                    if (unpacked[i] != src[i] || sbs.get(i) != src[i]) {
+                        throw new AssertionError("SimpleBitStorage roundtrip mismatch bits=" + bits + " sz=" + sz + " i=" + i);
+                    }
+                }
+                if (expectedCounts != null) {
+                    int[] gotCounts = new int[1 << bits];
+                    sbs.countEntries(gotCounts);
+                    if (!java.util.Arrays.equals(expectedCounts, gotCounts)) {
+                        throw new AssertionError("SimpleBitStorage countEntries mismatch bits=" + bits + " sz=" + sz);
+                    }
+                }
+            }
+        }
     }
 
     private static void expectIae(Runnable r, String label) {

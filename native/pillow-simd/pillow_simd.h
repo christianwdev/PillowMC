@@ -83,6 +83,41 @@ PILLOW_API void pillow_perlin_shifted_y0(
         const int32_t *p1,
         const float *g4);
 
+PILLOW_API void pillow_range_choice_blend_const(
+        const float *in,
+        float *out,
+        int32_t count,
+        float minInc,
+        float maxExc,
+        float inConst);
+
+PILLOW_API void pillow_trilinear_interp_4x8x4(
+        const float *cells,
+        float *out,
+        int32_t outSizeX,
+        int32_t outSizeY,
+        int32_t outSizeZ,
+        int32_t cellSizeXCount,
+        int32_t cellSizeYCount,
+        int32_t cellSizeZCount,
+        int32_t k1,
+        int32_t l1,
+        int32_t i2,
+        int32_t offX,
+        int32_t offY,
+        int32_t offZ);
+
+/**
+ * Unpacks {@code wordCount} 64-bit words of 4-bit packed integers into {@code wordCount * 16} ints.
+ * Preconditions: caller must validate {@code wordCount >= 0}, {@code raw} has at least {@code wordCount}
+ * elements, {@code out} has at least {@code wordCount * 16} elements, and host target is little-endian
+ * (x86-64 / ARM64) matching the SIMD nibble byte layout.
+ */
+PILLOW_API void pillow_bitstorage_unpack_4(
+        const int64_t *raw,
+        int32_t *out,
+        int32_t wordCount);
+
 /**
  * Hardware AES-128/CFB8 via upstream Mbed TLS 3.6 LTS (Apache-2.0).
  * Activates only when constant-time hardware AES-NI or ARMv8 Crypto CE is present.

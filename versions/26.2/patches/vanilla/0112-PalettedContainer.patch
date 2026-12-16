@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java b/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java
-index 3ddd131..9072115 100644
+index 3ddd131..08626b2 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/PalettedContainer.java
 @@ -7,10 +7,13 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
@@ -16,12 +16,21 @@ index 3ddd131..9072115 100644
  import java.util.function.Consumer;
  import java.util.function.Predicate;
  import java.util.stream.LongStream;
-@@ -26,16 +29,53 @@ import org.jspecify.annotations.Nullable;
+@@ -26,16 +29,62 @@ import org.jspecify.annotations.Nullable;
  public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainerRO<T> {
  
      private static final int MIN_PALETTE_BITS = 0;
-+    private static final net.minecraft.util.IdleScratch<int[]> COUNT_SCRATCH = new net.minecraft.util.IdleScratch<>(() -> new int[256]);
-+    private static final net.minecraft.util.IdleScratch<int[]> UNPACK_SCRATCH = new net.minecraft.util.IdleScratch<>(() -> new int[4096]);
++
++    // PillowMC: reentrancy-safe per-thread scratch lease so nested CountConsumer or reentrant
++    // GlobalPalette registry callbacks can never overwrite outer histogram or unpack buffers.
++    private static final class ScratchPool {
++        int[] count = new int[256];
++        boolean countInUse;
++        int[] unpack = new int[4096];
++        boolean unpackInUse;
++    }
++
++    private static final net.minecraft.util.IdleScratch<ScratchPool> SCRATCH = new net.minecraft.util.IdleScratch<>(ScratchPool::new);
 +    private static final net.minecraft.util.IdleScratch<long[]> PACK4_SCRATCH = new net.minecraft.util.IdleScratch<>(() -> new long[256]);
      private volatile PalettedContainer.Data<T> data;
      private final Strategy<T> strategy;
@@ -73,7 +82,7 @@ index 3ddd131..9072115 100644
      }
  
      public static <T> Codec<PalettedContainer<T>> codecRW(Codec<T> elementCodec, Strategy<T> strategy, T defaultValue) {
-@@ -55,7 +95,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -55,7 +104,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
      }
  
      private static <T, C extends PalettedContainerRO<T>> Codec<C> codec(Codec<T> elementCodec, Strategy<T> strategy, T defaultValue, PalettedContainerRO.Unpacker<T, C> unpacker) {
@@ -82,7 +91,7 @@ index 3ddd131..9072115 100644
              return instance.group(elementCodec.mapResult(ExtraCodecs.orElsePartial(defaultValue)).listOf().fieldOf("palette").forGetter(PalettedContainerRO.PackedData::paletteEntries), Codec.LONG_STREAM.lenientOptionalFieldOf("data").forGetter(PalettedContainerRO.PackedData::storage)).apply(instance, PalettedContainerRO.PackedData::new);
          }).comapFlatMap((palettedcontainerro_packeddata) -> {
              return unpacker.read(strategy, palettedcontainerro_packeddata);
-@@ -76,14 +116,119 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -76,14 +125,297 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
      public PalettedContainer(T initialValue, Strategy<T> strategy) {
          this.strategy = strategy;
@@ -121,31 +130,42 @@ index 3ddd131..9072115 100644
 +
 +        private static @Nullable PackedRows compactRaw(long[] words, int wordCount, int bits) {
 +            if (bits < 4 || bits > 6) return null;
-+            // No callback into user code while the thread-local table is borrowed.
-+            int[] table = UNPACK_SCRATCH.get();
-+            Arrays.fill(table, 0, 512, -1);
-+            int size = 0;
-+            // Require at least ~512 bytes saved after the index and extra array.
-+            int limit = bits == 4 ? 160 : bits == 5 ? 224 : 256;
-+            int uniqueStart = 512 + wordCount;
-+            for (int i = 0; i < wordCount; i++) {
-+                long value = words[i];
-+                int slot = (int) (it.unimi.dsi.fastutil.HashCommon.mix(value) >>> 55);
-+                while (table[slot] != -1 && words[table[slot]] != value) slot = (slot + 1) & 511;
-+                if (table[slot] == -1) {
-+                    if (size == limit) return null;
-+                    table[slot] = i;
-+                    table[uniqueStart + size] = i;
-+                    table[512 + i] = size++;
-+                } else {
-+                    table[512 + i] = table[512 + table[slot]];
-+                }
++            ScratchPool pool = SCRATCH.get();
++            boolean ownsUnpack = !pool.unpackInUse;
++            int[] table;
++            if (ownsUnpack) {
++                pool.unpackInUse = true;
++                table = pool.unpack;
++            } else {
++                table = new int[4096];
 +            }
-+            byte[] ids = new byte[wordCount];
-+            long[] unique = new long[size];
-+            for (int i = 0; i < size; i++) unique[i] = words[table[uniqueStart + i]];
-+            for (int i = 0; i < wordCount; i++) ids[i] = (byte) table[512 + i];
-+            return new PackedRows(ids, unique, bits);
++            try {
++                Arrays.fill(table, 0, 512, -1);
++                int size = 0;
++                // Require at least ~512 bytes saved after the index and extra array.
++                int limit = bits == 4 ? 160 : bits == 5 ? 224 : 256;
++                int uniqueStart = 512 + wordCount;
++                for (int i = 0; i < wordCount; i++) {
++                    long value = words[i];
++                    int slot = (int) (it.unimi.dsi.fastutil.HashCommon.mix(value) >>> 55);
++                    while (table[slot] != -1 && words[table[slot]] != value) slot = (slot + 1) & 511;
++                    if (table[slot] == -1) {
++                        if (size == limit) return null;
++                        table[slot] = i;
++                        table[uniqueStart + size] = i;
++                        table[512 + i] = size++;
++                    } else {
++                        table[512 + i] = table[512 + table[slot]];
++                    }
++                }
++                byte[] ids = new byte[wordCount];
++                long[] unique = new long[size];
++                for (int i = 0; i < size; i++) unique[i] = words[table[uniqueStart + i]];
++                for (int i = 0; i < wordCount; i++) ids[i] = (byte) table[512 + i];
++                return new PackedRows(ids, unique, bits);
++            } finally {
++                if (ownsUnpack) pool.unpackInUse = false;
++            }
 +        }
 +
 +        private static BitStorage compact(SimpleBitStorage source) {
@@ -178,7 +198,174 @@ index 3ddd131..9072115 100644
 +            for (int i = 0; i < 4096; ++i) output.accept(this.get(i));
 +        }
 +        public void unpack(int[] output) {
-+            for (int i = 0; i < 4096; i++) output[i] = this.get(i);
++            final byte[] idx = this.index;
++            final long[] unique = this.rows;
++            final int b = this.bits;
++            int out = 0;
++            if (b == 4) {
++                for (int w = 0; w < 256; ++w) {
++                    long l = unique[idx[w] & 255];
++                    output[out]      = (int) (l & 15L);
++                    output[out + 1]  = (int) ((l >>> 4) & 15L);
++                    output[out + 2]  = (int) ((l >>> 8) & 15L);
++                    output[out + 3]  = (int) ((l >>> 12) & 15L);
++                    output[out + 4]  = (int) ((l >>> 16) & 15L);
++                    output[out + 5]  = (int) ((l >>> 20) & 15L);
++                    output[out + 6]  = (int) ((l >>> 24) & 15L);
++                    output[out + 7]  = (int) ((l >>> 28) & 15L);
++                    output[out + 8]  = (int) ((l >>> 32) & 15L);
++                    output[out + 9]  = (int) ((l >>> 36) & 15L);
++                    output[out + 10] = (int) ((l >>> 40) & 15L);
++                    output[out + 11] = (int) ((l >>> 44) & 15L);
++                    output[out + 12] = (int) ((l >>> 48) & 15L);
++                    output[out + 13] = (int) ((l >>> 52) & 15L);
++                    output[out + 14] = (int) ((l >>> 56) & 15L);
++                    output[out + 15] = (int) (l >>> 60);
++                    out += 16;
++                }
++                return;
++            }
++            if (b == 5) {
++                for (int w = 0; w < 341; ++w) {
++                    long l = unique[idx[w] & 255];
++                    output[out]      = (int) (l & 31L);
++                    output[out + 1]  = (int) ((l >>> 5) & 31L);
++                    output[out + 2]  = (int) ((l >>> 10) & 31L);
++                    output[out + 3]  = (int) ((l >>> 15) & 31L);
++                    output[out + 4]  = (int) ((l >>> 20) & 31L);
++                    output[out + 5]  = (int) ((l >>> 25) & 31L);
++                    output[out + 6]  = (int) ((l >>> 30) & 31L);
++                    output[out + 7]  = (int) ((l >>> 35) & 31L);
++                    output[out + 8]  = (int) ((l >>> 40) & 31L);
++                    output[out + 9]  = (int) ((l >>> 45) & 31L);
++                    output[out + 10] = (int) ((l >>> 50) & 31L);
++                    output[out + 11] = (int) ((l >>> 55) & 31L);
++                    out += 12;
++                }
++                long last = unique[idx[341] & 255];
++                output[4092] = (int) (last & 31L);
++                output[4093] = (int) ((last >>> 5) & 31L);
++                output[4094] = (int) ((last >>> 10) & 31L);
++                output[4095] = (int) ((last >>> 15) & 31L);
++                return;
++            }
++            for (int w = 0; w < 409; ++w) {
++                long l = unique[idx[w] & 255];
++                output[out]     = (int) (l & 63L);
++                output[out + 1] = (int) ((l >>> 6) & 63L);
++                output[out + 2] = (int) ((l >>> 12) & 63L);
++                output[out + 3] = (int) ((l >>> 18) & 63L);
++                output[out + 4] = (int) ((l >>> 24) & 63L);
++                output[out + 5] = (int) ((l >>> 30) & 63L);
++                output[out + 6] = (int) ((l >>> 36) & 63L);
++                output[out + 7] = (int) ((l >>> 42) & 63L);
++                output[out + 8] = (int) ((l >>> 48) & 63L);
++                output[out + 9] = (int) ((l >>> 54) & 63L);
++                out += 10;
++            }
++            long last = unique[idx[409] & 255];
++            output[4090] = (int) (last & 63L);
++            output[4091] = (int) ((last >>> 6) & 63L);
++            output[4092] = (int) ((last >>> 12) & 63L);
++            output[4093] = (int) ((last >>> 18) & 63L);
++            output[4094] = (int) ((last >>> 24) & 63L);
++            output[4095] = (int) ((last >>> 30) & 63L);
++        }
++
++        void countEntries(int[] counts) {
++            final byte[] idx = this.index;
++            final long[] unique = this.rows;
++            final int uniqueCount = unique.length;
++            final int b = this.bits;
++            final ScratchPool pool = SCRATCH.get();
++            final boolean ownsUnpack = !pool.unpackInUse;
++            final int[] rowFreq = ownsUnpack ? pool.unpack : new int[uniqueCount];
++            if (ownsUnpack) pool.unpackInUse = true;
++            try {
++                Arrays.fill(rowFreq, 0, uniqueCount, 0);
++                if (b == 4) {
++                    for (int w = 0; w < 256; ++w) {
++                        rowFreq[idx[w] & 255]++;
++                    }
++                    for (int r = 0; r < uniqueCount; ++r) {
++                        int freq = rowFreq[r];
++                        if (freq == 0) continue;
++                        long l = unique[r];
++                        counts[(int) (l & 15L)] += freq;
++                        counts[(int) ((l >>> 4) & 15L)] += freq;
++                        counts[(int) ((l >>> 8) & 15L)] += freq;
++                        counts[(int) ((l >>> 12) & 15L)] += freq;
++                        counts[(int) ((l >>> 16) & 15L)] += freq;
++                        counts[(int) ((l >>> 20) & 15L)] += freq;
++                        counts[(int) ((l >>> 24) & 15L)] += freq;
++                        counts[(int) ((l >>> 28) & 15L)] += freq;
++                        counts[(int) ((l >>> 32) & 15L)] += freq;
++                        counts[(int) ((l >>> 36) & 15L)] += freq;
++                        counts[(int) ((l >>> 40) & 15L)] += freq;
++                        counts[(int) ((l >>> 44) & 15L)] += freq;
++                        counts[(int) ((l >>> 48) & 15L)] += freq;
++                        counts[(int) ((l >>> 52) & 15L)] += freq;
++                        counts[(int) ((l >>> 56) & 15L)] += freq;
++                        counts[(int) (l >>> 60)] += freq;
++                    }
++                    return;
++                }
++                if (b == 5) {
++                    for (int w = 0; w < 341; ++w) {
++                        rowFreq[idx[w] & 255]++;
++                    }
++                    for (int r = 0; r < uniqueCount; ++r) {
++                        int freq = rowFreq[r];
++                        if (freq == 0) continue;
++                        long l = unique[r];
++                        counts[(int) (l & 31L)] += freq;
++                        counts[(int) ((l >>> 5) & 31L)] += freq;
++                        counts[(int) ((l >>> 10) & 31L)] += freq;
++                        counts[(int) ((l >>> 15) & 31L)] += freq;
++                        counts[(int) ((l >>> 20) & 31L)] += freq;
++                        counts[(int) ((l >>> 25) & 31L)] += freq;
++                        counts[(int) ((l >>> 30) & 31L)] += freq;
++                        counts[(int) ((l >>> 35) & 31L)] += freq;
++                        counts[(int) ((l >>> 40) & 31L)] += freq;
++                        counts[(int) ((l >>> 45) & 31L)] += freq;
++                        counts[(int) ((l >>> 50) & 31L)] += freq;
++                        counts[(int) ((l >>> 55) & 31L)] += freq;
++                    }
++                    long last = unique[idx[341] & 255];
++                    counts[(int) (last & 31L)]++;
++                    counts[(int) ((last >>> 5) & 31L)]++;
++                    counts[(int) ((last >>> 10) & 31L)]++;
++                    counts[(int) ((last >>> 15) & 31L)]++;
++                    return;
++                }
++                for (int w = 0; w < 409; ++w) {
++                    rowFreq[idx[w] & 255]++;
++                }
++                for (int r = 0; r < uniqueCount; ++r) {
++                    int freq = rowFreq[r];
++                    if (freq == 0) continue;
++                    long l = unique[r];
++                    counts[(int) (l & 63L)] += freq;
++                    counts[(int) ((l >>> 6) & 63L)] += freq;
++                    counts[(int) ((l >>> 12) & 63L)] += freq;
++                    counts[(int) ((l >>> 18) & 63L)] += freq;
++                    counts[(int) ((l >>> 24) & 63L)] += freq;
++                    counts[(int) ((l >>> 30) & 63L)] += freq;
++                    counts[(int) ((l >>> 36) & 63L)] += freq;
++                    counts[(int) ((l >>> 42) & 63L)] += freq;
++                    counts[(int) ((l >>> 48) & 63L)] += freq;
++                    counts[(int) ((l >>> 54) & 63L)] += freq;
++                }
++                long last = unique[idx[409] & 255];
++                counts[(int) (last & 63L)]++;
++                counts[(int) ((last >>> 6) & 63L)]++;
++                counts[(int) ((last >>> 12) & 63L)]++;
++                counts[(int) ((last >>> 18) & 63L)]++;
++                counts[(int) ((last >>> 24) & 63L)]++;
++                counts[(int) ((last >>> 30) & 63L)]++;
++            } finally {
++                if (ownsUnpack) pool.unpackInUse = false;
++            }
 +        }
 +        public int getAndSet(int i, int value) { throw new UnsupportedOperationException("Immutable rows"); }
 +        public void set(int i, int value) { throw new UnsupportedOperationException("Immutable rows"); }
@@ -205,7 +392,7 @@ index 3ddd131..9072115 100644
              return oldData;
          } else {
              BitStorage bitstorage = (BitStorage) (configuration.bitsInMemory() == 0 ? new ZeroBitStorage(this.strategy.entryCount()) : new SimpleBitStorage(configuration.bitsInMemory(), this.strategy.entryCount()));
-@@ -122,10 +267,237 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -122,10 +454,313 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
      }
  
      private T getAndSet(int index, T value) {
@@ -304,7 +491,8 @@ index 3ddd131..9072115 100644
 +            }
 +            this.includeSlow(value, cells);
 +        }
-+
+ 
+-        return this.data.palette.valueFor(k);
 +        private void includeSlow(short value, short[] cells) {
 +            for (int i = 0; i < size; ++i) {
 +                if (entries[i] == value) {
@@ -383,36 +571,112 @@ index 3ddd131..9072115 100644
 +        if (memBits >= 4 && memBits <= 6 && cells.length == 4096
 +                && (palette instanceof LinearPalette<?> || palette instanceof HashMapPalette<?>)) {
 +            long[] raw = PackedRows.PACK_RAW_SCRATCH.get();
-+            int perWord = 64 / memBits;
-+            int wordCount = 0;
-+            for (int i = 0; i < cells.length; ++wordCount) {
-+                int end = Math.min(cells.length, i + perWord);
-+                long value = 0;
-+                for (int shift = 0; i < end; ++i, shift += memBits) {
-+                    value |= (long) (index[cells[i] & 65535] & 255) << shift;
-+                }
-+                raw[wordCount] = value;
-+            }
++            int wordCount = packFlatCellsToRaw(cells, index, raw, memBits);
 +            for (int i = 0; i < order.size; ++i) index[order.entries[i] & 65535] = 0;
 +            PackedRows compacted = PackedRows.compactRaw(raw, wordCount, memBits);
 +            storage = compacted != null ? compacted : new SimpleBitStorage(memBits, 4096, Arrays.copyOf(raw, wordCount));
 +        } else {
 +            SimpleBitStorage sbs = new SimpleBitStorage(memBits, this.strategy.entryCount());
 +            long[] raw = sbs.getRaw();
-+            int perWord = 64 / memBits;
-+            for (int word = 0, i = 0; i < cells.length; ++word) {
-+                int end = Math.min(cells.length, i + perWord);
-+                long value = 0;
-+                for (int shift = 0; i < end; ++i, shift += memBits) {
-+                    value |= (long) (index[cells[i] & 65535] & 255) << shift;
++            if (memBits == 8 && cells.length == 4096) {
++                packFlatCellsToRaw(cells, index, raw, 8);
++            } else {
++                int perWord = 64 / memBits;
++                for (int word = 0, i = 0; i < cells.length; ++word) {
++                    int end = Math.min(cells.length, i + perWord);
++                    long value = 0;
++                    for (int shift = 0; i < end; ++i, shift += memBits) {
++                        value |= (long) (index[cells[i] & 65535] & 255) << shift;
++                    }
++                    raw[word] = value;
 +                }
-+                raw[word] = value;
 +            }
 +            for (int i = 0; i < order.size; ++i) index[order.entries[i] & 65535] = 0;
 +            storage = sbs;
 +        }
 +        this.data = new PalettedContainer.Data<>(configuration, storage, palette);
 +        this.bumpModVersion();
++    }
++
++    // PillowMC: specialized unrolled flat-cell packers for 4/5/6/8-bit 4096-cell sections
++    private static int packFlatCellsToRaw(short[] cells, byte[] index, long[] raw, int memBits) {
++        if (memBits == 4) {
++            for (int w = 0, i = 0; w < 256; ++w, i += 16) {
++                raw[w] = ((long) (index[cells[i] & 65535] & 15))
++                        | (((long) (index[cells[i + 1] & 65535] & 15)) << 4)
++                        | (((long) (index[cells[i + 2] & 65535] & 15)) << 8)
++                        | (((long) (index[cells[i + 3] & 65535] & 15)) << 12)
++                        | (((long) (index[cells[i + 4] & 65535] & 15)) << 16)
++                        | (((long) (index[cells[i + 5] & 65535] & 15)) << 20)
++                        | (((long) (index[cells[i + 6] & 65535] & 15)) << 24)
++                        | (((long) (index[cells[i + 7] & 65535] & 15)) << 28)
++                        | (((long) (index[cells[i + 8] & 65535] & 15)) << 32)
++                        | (((long) (index[cells[i + 9] & 65535] & 15)) << 36)
++                        | (((long) (index[cells[i + 10] & 65535] & 15)) << 40)
++                        | (((long) (index[cells[i + 11] & 65535] & 15)) << 44)
++                        | (((long) (index[cells[i + 12] & 65535] & 15)) << 48)
++                        | (((long) (index[cells[i + 13] & 65535] & 15)) << 52)
++                        | (((long) (index[cells[i + 14] & 65535] & 15)) << 56)
++                        | (((long) (index[cells[i + 15] & 65535] & 15)) << 60);
++            }
++            return 256;
++        }
++        if (memBits == 5) {
++            int i = 0;
++            for (int w = 0; w < 341; ++w, i += 12) {
++                raw[w] = ((long) (index[cells[i] & 65535] & 31))
++                        | (((long) (index[cells[i + 1] & 65535] & 31)) << 5)
++                        | (((long) (index[cells[i + 2] & 65535] & 31)) << 10)
++                        | (((long) (index[cells[i + 3] & 65535] & 31)) << 15)
++                        | (((long) (index[cells[i + 4] & 65535] & 31)) << 20)
++                        | (((long) (index[cells[i + 5] & 65535] & 31)) << 25)
++                        | (((long) (index[cells[i + 6] & 65535] & 31)) << 30)
++                        | (((long) (index[cells[i + 7] & 65535] & 31)) << 35)
++                        | (((long) (index[cells[i + 8] & 65535] & 31)) << 40)
++                        | (((long) (index[cells[i + 9] & 65535] & 31)) << 45)
++                        | (((long) (index[cells[i + 10] & 65535] & 31)) << 50)
++                        | (((long) (index[cells[i + 11] & 65535] & 31)) << 55);
++            }
++            raw[341] = ((long) (index[cells[4092] & 65535] & 31))
++                    | (((long) (index[cells[4093] & 65535] & 31)) << 5)
++                    | (((long) (index[cells[4094] & 65535] & 31)) << 10)
++                    | (((long) (index[cells[4095] & 65535] & 31)) << 15);
++            return 342;
++        }
++        if (memBits == 6) {
++            int i = 0;
++            for (int w = 0; w < 409; ++w, i += 10) {
++                raw[w] = ((long) (index[cells[i] & 65535] & 63))
++                        | (((long) (index[cells[i + 1] & 65535] & 63)) << 6)
++                        | (((long) (index[cells[i + 2] & 65535] & 63)) << 12)
++                        | (((long) (index[cells[i + 3] & 65535] & 63)) << 18)
++                        | (((long) (index[cells[i + 4] & 65535] & 63)) << 24)
++                        | (((long) (index[cells[i + 5] & 65535] & 63)) << 30)
++                        | (((long) (index[cells[i + 6] & 65535] & 63)) << 36)
++                        | (((long) (index[cells[i + 7] & 65535] & 63)) << 42)
++                        | (((long) (index[cells[i + 8] & 65535] & 63)) << 48)
++                        | (((long) (index[cells[i + 9] & 65535] & 63)) << 54);
++            }
++            raw[409] = ((long) (index[cells[4090] & 65535] & 63))
++                    | (((long) (index[cells[4091] & 65535] & 63)) << 6)
++                    | (((long) (index[cells[4092] & 65535] & 63)) << 12)
++                    | (((long) (index[cells[4093] & 65535] & 63)) << 18)
++                    | (((long) (index[cells[4094] & 65535] & 63)) << 24)
++                    | (((long) (index[cells[4095] & 65535] & 63)) << 30);
++            return 410;
++        }
++        // memBits == 8
++        for (int w = 0, i = 0; w < 512; ++w, i += 8) {
++            raw[w] = ((long) (index[cells[i] & 65535] & 255))
++                    | (((long) (index[cells[i + 1] & 65535] & 255)) << 8)
++                    | (((long) (index[cells[i + 2] & 65535] & 255)) << 16)
++                    | (((long) (index[cells[i + 3] & 65535] & 255)) << 24)
++                    | (((long) (index[cells[i + 4] & 65535] & 255)) << 32)
++                    | (((long) (index[cells[i + 5] & 65535] & 255)) << 40)
++                    | (((long) (index[cells[i + 6] & 65535] & 255)) << 48)
++                    | (((long) (index[cells[i + 7] & 65535] & 255)) << 56);
++        }
++        return 512;
 +    }
 +
 +    // PillowMC: initialize a 4-bit LinearPalette container with [0]=initialAir, [1]=primaryValue for zero-dispatch bulk terrain fill
@@ -424,8 +688,7 @@ index 3ddd131..9072115 100644
 +        this.data = d;
 +        return d.fast4BitRaw;
 +    }
- 
--        return this.data.palette.valueFor(k);
++
 +    // PillowMC: get or insert palette ID while remaining in 4-bit LinearPalette (returns -1 if resize needed)
 +    public int getOrAddFast4BitId(T value) {
 +        PalettedContainer.Data<T> d = this.data;
@@ -446,7 +709,7 @@ index 3ddd131..9072115 100644
      }
  
      public void set(int x, int y, int z, T value) {
-@@ -136,13 +508,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -136,13 +771,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          } finally {
              this.release();
          }
@@ -462,7 +725,7 @@ index 3ddd131..9072115 100644
      }
  
      @Override
-@@ -150,17 +522,156 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -150,17 +785,156 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          return (T) this.get(this.strategy.getIndex(x, y, z));
      }
  
@@ -515,7 +778,8 @@ index 3ddd131..9072115 100644
 +    private static void validateIndices(BitStorage storage, int size) {
 +        if (size < (1L << storage.getBits())) storage.getAll(id -> checkedIndex(id, size));
 +    }
-+
+ 
+-        return palettedcontainer_data.palette.valueFor(palettedcontainer_data.storage.get(index));
 +    // PillowMC: specialized zero-dispatch fast paths for PackedRows (-4/-5/-6), 1-3-bit LinearPalettes, and 5-8-bit HashMapPalettes
 +    @SuppressWarnings("unchecked")
 +    private static <T> T getFastOther(PalettedContainer.Data<T> d, int index) {
@@ -598,8 +862,7 @@ index 3ddd131..9072115 100644
 +    public long @Nullable [] fast4BitRawOrNull() {
 +        return this.data.fast4BitRaw;
 +    }
- 
--        return palettedcontainer_data.palette.valueFor(palettedcontainer_data.storage.get(index));
++
 +    public Object @Nullable [] fastLinearValuesOrNull() {
 +        return this.data.fastLinearValues;
 +    }
@@ -623,7 +886,7 @@ index 3ddd131..9072115 100644
  
          Objects.requireNonNull(intset);
          bitstorage.getAll(intset::add);
-@@ -173,7 +684,14 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -173,7 +947,14 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          this.acquire();
  
          try {
@@ -638,7 +901,7 @@ index 3ddd131..9072115 100644
              PalettedContainer.Data<T> palettedcontainer_data = this.createOrReuseData(this.data, i);
  
              palettedcontainer_data.palette.read(buffer, this.strategy.globalMap());
-@@ -182,7 +700,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -182,7 +963,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          } finally {
              this.release();
          }
@@ -646,12 +909,12 @@ index 3ddd131..9072115 100644
      }
  
      @Override
-@@ -194,7 +711,58 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -194,7 +974,69 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          } finally {
              this.release();
          }
 +    }
- 
++
 +    /**
 +     * Fork optimization: direct zero-DFU constructor from pre-parsed palette list and raw long[] storage.
 +     * Returns null if data is malformed so caller can fall back to stock codec.
@@ -664,7 +927,7 @@ index 3ddd131..9072115 100644
 +        int i = strategy.entryCount();
 +        Configuration configuration = strategy.getConfigurationForPaletteSize(list.size());
 +        int j = configuration.bitsInStorage();
-+
+ 
 +        BitStorage bitstorage;
 +        Palette<T> palette;
 +
@@ -686,15 +949,26 @@ index 3ddd131..9072115 100644
 +                    Palette<T> palette1 = new HashMapPalette<T>(j, list);
 +                    SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, along);
 +                    Palette<T> palette2 = configuration.<T>createPalette(strategy, list);
-+                    int[] scratch = UNPACK_SCRATCH.get();
-+                    if (scratch.length < i) {
-+                        scratch = new int[i];
-+                        UNPACK_SCRATCH.set(scratch);
++                    ScratchPool pool = SCRATCH.get();
++                    boolean ownsUnpack = !pool.unpackInUse;
++                    int[] scratch;
++                    if (ownsUnpack) {
++                        pool.unpackInUse = true;
++                        scratch = pool.unpack;
++                        if (scratch.length < i) {
++                            pool.unpack = scratch = new int[i];
++                        }
++                    } else {
++                        scratch = new int[Math.max(4096, i)];
 +                    }
-+                    reencodeContentsInto(simplebitstorage, palette1, palette2, scratch);
++                    try {
++                        reencodeContentsInto(simplebitstorage, palette1, palette2, scratch);
 +
-+                    palette = palette2;
-+                    bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), i, scratch);
++                        palette = palette2;
++                        bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), i, scratch);
++                    } finally {
++                        if (ownsUnpack) pool.unpackInUse = false;
++                    }
 +                }
 +            } catch (SimpleBitStorage.InitializationException e) {
 +                return null;
@@ -705,7 +979,7 @@ index 3ddd131..9072115 100644
      }
  
      @VisibleForTesting
-@@ -213,6 +781,9 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -213,6 +1055,9 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
              Palette<T> palette;
  
              if (configuration.bitsInMemory() == 0) {
@@ -715,7 +989,7 @@ index 3ddd131..9072115 100644
                  palette = configuration.<T>createPalette(strategy, list);
                  bitstorage = new ZeroBitStorage(i);
              } else {
-@@ -229,17 +800,26 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -229,17 +1074,38 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
                  try {
                      if (!configuration.alwaysRepack() && configuration.bitsInMemory() == j) {
                          palette = configuration.<T>createPalette(strategy, list);
@@ -730,23 +1004,37 @@ index 3ddd131..9072115 100644
                          SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, along);
                          Palette<T> palette2 = configuration.<T>createPalette(strategy, list);
 -                        int[] aint = reencodeContents(simplebitstorage, palette1, palette2);
-+                        int[] scratch = UNPACK_SCRATCH.get();
-+                        if (scratch.length < i) {
-+                            scratch = new int[i];
-+                            UNPACK_SCRATCH.set(scratch);
-+                        }
-+                        reencodeContentsInto(simplebitstorage, palette1, palette2, scratch);
- 
-                         palette = palette2;
+-
+-                        palette = palette2;
 -                        bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), i, aint);
-+                        bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), i, scratch);
++                        ScratchPool pool = SCRATCH.get();
++                        boolean ownsUnpack = !pool.unpackInUse;
++                        int[] scratch;
++                        if (ownsUnpack) {
++                            pool.unpackInUse = true;
++                            scratch = pool.unpack;
++                            if (scratch.length < i) {
++                                scratch = new int[i];
++                                pool.unpack = scratch;
++                            }
++                        } else {
++                            scratch = new int[i];
++                        }
++                        try {
++                            reencodeContentsInto(simplebitstorage, palette1, palette2, scratch);
++
++                            palette = palette2;
++                            bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), i, scratch);
++                        } finally {
++                            if (ownsUnpack) pool.unpackInUse = false;
++                        }
                      }
 -                } catch (SimpleBitStorage.InitializationException simplebitstorage_initializationexception) {
 +                } catch (SimpleBitStorage.InitializationException | MissingPaletteEntryException simplebitstorage_initializationexception) {
                      return DataResult.error(() -> {
                          return "Failed to read PalettedContainer: " + simplebitstorage_initializationexception.getMessage();
                      });
-@@ -259,15 +839,23 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -259,38 +1125,379 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          try {
              BitStorage bitstorage = this.data.storage;
              Palette<T> palette = this.data.palette;
@@ -756,28 +1044,49 @@ index 3ddd131..9072115 100644
              HashMapPalette<T> hashmappalette = new HashMapPalette<T>(bitstorage.getBits());
              int i = strategy.entryCount();
 -            int[] aint = reencodeContents(bitstorage, palette, hashmappalette);
-+            int[] scratch = UNPACK_SCRATCH.get();
-+            if (scratch.length < i) {
-+                scratch = new int[i];
-+                UNPACK_SCRATCH.set(scratch);
+-            Configuration configuration = strategy.getConfigurationForPaletteSize(hashmappalette.getSize());
+-            int j = configuration.bitsInStorage();
+-            Optional<LongStream> optional;
++            ScratchPool pool = SCRATCH.get();
++            boolean ownsUnpack = !pool.unpackInUse;
++            int[] scratch;
++            if (ownsUnpack) {
++                pool.unpackInUse = true;
++                scratch = pool.unpack;
++                if (scratch.length < i) {
++                    pool.unpack = scratch = new int[i];
++                }
++            } else {
++                scratch = new int[Math.max(4096, i)];
 +            }
-+            reencodeContentsInto(bitstorage, palette, hashmappalette, scratch);
-             Configuration configuration = strategy.getConfigurationForPaletteSize(hashmappalette.getSize());
-             int j = configuration.bitsInStorage();
-             Optional<LongStream> optional;
++            try {
++                reencodeContentsInto(bitstorage, palette, hashmappalette, scratch);
++                Configuration configuration = strategy.getConfigurationForPaletteSize(hashmappalette.getSize());
++                int j = configuration.bitsInStorage();
++                Optional<LongStream> optional;
++
++                if (j != 0) {
++                    SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, scratch);
++
++                    optional = Optional.of(Arrays.stream(simplebitstorage.getRaw()));
++                } else {
++                    optional = Optional.empty();
++                }
  
-             if (j != 0) {
+-            if (j != 0) {
 -                SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, aint);
-+                SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, scratch);
++                palettedcontainerro_packeddata = new PalettedContainerRO.PackedData(hashmappalette.getEntries(), optional, j);
++            } finally {
++                if (ownsUnpack) pool.unpackInUse = false;
++            }
++        } finally {
++            this.release();
++        }
  
-                 optional = Optional.of(Arrays.stream(simplebitstorage.getRaw()));
-             } else {
-@@ -282,15 +870,283 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
-         return palettedcontainerro_packeddata;
-     }
- 
--    private static <T> int[] reencodeContents(BitStorage storage, Palette<T> oldPalette, Palette<T> newPalette) {
--        int[] aint = new int[storage.getSize()];
+-                optional = Optional.of(Arrays.stream(simplebitstorage.getRaw()));
++        return palettedcontainerro_packeddata;
++    }
++
 +    // PillowMC: zero-Stream fast packing for zero-DFU Anvil chunk serialization (100% identical repacking semantics to pack())
 +    public record FastPacked<T>(List<T> paletteEntries, long @Nullable [] rawStorage) {}
 +
@@ -810,18 +1119,31 @@ index 3ddd131..9072115 100644
 +            Palette<T> tempPalette = new HashMapPalette<>(bitsInStorage, list);
 +            SimpleBitStorage tempStorage = new SimpleBitStorage(bitsInStorage, entryCount, packed.rawStorage());
 +            Palette<T> targetPalette = configuration.<T>createPalette(this.strategy, list);
-+            int[] scratch = UNPACK_SCRATCH.get();
-+            if (scratch.length < entryCount) {
-+                scratch = new int[entryCount];
-+                UNPACK_SCRATCH.set(scratch);
++            ScratchPool pool = SCRATCH.get();
++            boolean ownsUnpack = !pool.unpackInUse;
++            int[] scratch;
++            if (ownsUnpack) {
++                pool.unpackInUse = true;
++                scratch = pool.unpack;
++                if (scratch.length < entryCount) {
++                    pool.unpack = scratch = new int[entryCount];
++                }
+             } else {
+-                optional = Optional.empty();
++                scratch = new int[Math.max(4096, entryCount)];
 +            }
-+            reencodeContentsInto(tempStorage, tempPalette, targetPalette, scratch);
-+            palette = targetPalette;
-+            bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), entryCount, scratch);
++            try {
++                reencodeContentsInto(tempStorage, tempPalette, targetPalette, scratch);
++                palette = targetPalette;
++                bitstorage = new SimpleBitStorage(configuration.bitsInMemory(), entryCount, scratch);
++            } finally {
++                if (ownsUnpack) pool.unpackInUse = false;
+             }
 +        }
 +        return new PalettedContainer<>(this.strategy, configuration, bitstorage, palette);
 +    }
-+
+ 
+-            palettedcontainerro_packeddata = new PalettedContainerRO.PackedData(hashmappalette.getEntries(), optional, j);
 +    // Only for a private save snapshot. The returned words can outlive the
 +    // container, so detach them before rewriting any palette indices.
 +    public FastPacked<T> takePackedSnapshot(Strategy<T> strategy) {
@@ -864,76 +1186,89 @@ index 3ddd131..9072115 100644
 +            int oldBits = cur.storage.getBits();
 +            int maxUsefulBits = Math.max(1, Math.min(oldBits, net.minecraft.util.Mth.ceillog2(entryCount)));
 +            HashMapPalette<T> remapped = new HashMapPalette<>(maxUsefulBits);
-+            int[] scratch = UNPACK_SCRATCH.get();
-+            if (scratch.length < entryCount) {
-+                scratch = new int[entryCount];
-+                UNPACK_SCRATCH.set(scratch);
-+            }
-+            reencodeContentsInto(cur.storage, cur.palette, remapped, scratch);
-+            int uniqueCount = remapped.getSize();
-+            if (uniqueCount == 1) {
-+                this.data = this.uniformData(remapped.valueFor(0));
-+                this.bumpModVersion();
-+                return;
-+            }
-+            Configuration newConfig = this.strategy.getConfigurationForPaletteSize(uniqueCount);
-+            if (cur.configuration.alwaysRepack() && newConfig.alwaysRepack()) {
-+                return;
-+            }
-+            int newBits = newConfig.bitsInMemory();
-+            boolean canRowPack = !newConfig.alwaysRepack() && newBits >= 4 && newBits <= 6 && entryCount == 4096;
-+            if (newBits >= cur.configuration.bitsInMemory()
-+                    && uniqueCount >= cur.palette.getSize()
-+                    && !materializedHash
-+                    && !(cur.storage instanceof SimpleBitStorage && canRowPack)) {
-+                return;
++            ScratchPool pool = SCRATCH.get();
++            boolean ownsUnpack = !pool.unpackInUse;
++            int[] scratch;
++            if (ownsUnpack) {
++                pool.unpackInUse = true;
++                scratch = pool.unpack;
++                if (scratch.length < entryCount) {
++                    pool.unpack = scratch = new int[entryCount];
++                }
++            } else {
++                scratch = new int[Math.max(4096, entryCount)];
 +            }
 +            Palette<T> newPalette;
 +            BitStorage newStorage;
-+            if (newConfig.alwaysRepack()) {
-+                newPalette = newConfig.<T>createPalette(this.strategy, List.of());
-+                T[] mapArr = remapped.getEntriesArray();
-+                for (int i = 0; i < entryCount; ++i) {
-+                    scratch[i] = newPalette.idFor(mapArr[scratch[i]], PaletteResize.noResizeExpected());
++            Configuration newConfig;
++            try {
++                reencodeContentsInto(cur.storage, cur.palette, remapped, scratch);
++                int uniqueCount = remapped.getSize();
++                if (uniqueCount == 1) {
++                    this.data = this.uniformData(remapped.valueFor(0));
++                    this.bumpModVersion();
++                    return;
 +                }
-+                newStorage = new SimpleBitStorage(newBits, entryCount, scratch);
-+            } else {
-+                if (newBits >= 5 && newBits <= 8) {
-+                    newPalette = HashMapPalette.createSaved(newBits, remapped.getEntriesArray());
-+                } else {
-+                    newPalette = newConfig.<T>createPalette(this.strategy, remapped.getEntries());
++                newConfig = this.strategy.getConfigurationForPaletteSize(uniqueCount);
++                if (cur.configuration.alwaysRepack() && newConfig.alwaysRepack()) {
++                    return;
 +                }
-+                if (canRowPack && (newPalette instanceof LinearPalette<?> || newPalette instanceof HashMapPalette<?>)) {
-+                    long[] raw = PackedRows.PACK_RAW_SCRATCH.get();
-+                    int perWord = 64 / newBits;
-+                    int wordCount = 0;
-+                    for (int i = 0; i < entryCount; ++wordCount) {
-+                        int end = Math.min(entryCount, i + perWord);
-+                        long word = 0L;
-+                        for (int shift = 0; i < end; ++i, shift += newBits) {
-+                            word |= ((long) scratch[i]) << shift;
-+                        }
-+                        raw[wordCount] = word;
++                int newBits = newConfig.bitsInMemory();
++                boolean canRowPack = !newConfig.alwaysRepack() && newBits >= 4 && newBits <= 6 && entryCount == 4096;
++                if (newBits >= cur.configuration.bitsInMemory()
++                        && uniqueCount >= cur.palette.getSize()
++                        && !materializedHash
++                        && !(cur.storage instanceof SimpleBitStorage && canRowPack)) {
++                    return;
++                }
++                if (newConfig.alwaysRepack()) {
++                    newPalette = newConfig.<T>createPalette(this.strategy, List.of());
++                    T[] mapArr = remapped.getEntriesArray();
++                    for (int i = 0; i < entryCount; ++i) {
++                        scratch[i] = newPalette.idFor(mapArr[scratch[i]], PaletteResize.noResizeExpected());
 +                    }
-+                    PackedRows compacted = PackedRows.compactRaw(raw, wordCount, newBits);
-+                    if (compacted != null) {
-+                        newStorage = compacted;
-+                    } else if (newBits == oldBits && !materializedHash && uniqueCount == cur.palette.getSize()) {
-+                        return;
-+                    } else {
-+                        newStorage = new SimpleBitStorage(newBits, entryCount, Arrays.copyOf(raw, wordCount));
-+                    }
-+                } else {
 +                    newStorage = new SimpleBitStorage(newBits, entryCount, scratch);
++                } else {
++                    if (newBits >= 5 && newBits <= 8) {
++                        newPalette = HashMapPalette.createSaved(newBits, remapped.getEntriesArray());
++                    } else {
++                        newPalette = newConfig.<T>createPalette(this.strategy, remapped.getEntries());
++                    }
++                    if (canRowPack && (newPalette instanceof LinearPalette<?> || newPalette instanceof HashMapPalette<?>)) {
++                        long[] raw = PackedRows.PACK_RAW_SCRATCH.get();
++                        int perWord = 64 / newBits;
++                        int wordCount = 0;
++                        for (int i = 0; i < entryCount; ++wordCount) {
++                            int end = Math.min(entryCount, i + perWord);
++                            long word = 0L;
++                            for (int shift = 0; i < end; ++i, shift += newBits) {
++                                word |= ((long) scratch[i]) << shift;
++                            }
++                            raw[wordCount] = word;
++                        }
++                        PackedRows compacted = PackedRows.compactRaw(raw, wordCount, newBits);
++                        if (compacted != null) {
++                            newStorage = compacted;
++                        } else if (newBits == oldBits && !materializedHash && uniqueCount == cur.palette.getSize()) {
++                            return;
++                        } else {
++                            newStorage = new SimpleBitStorage(newBits, entryCount, Arrays.copyOf(raw, wordCount));
++                        }
++                    } else {
++                        newStorage = new SimpleBitStorage(newBits, entryCount, scratch);
++                    }
 +                }
++            } finally {
++                if (ownsUnpack) pool.unpackInUse = false;
 +            }
 +            this.data = new Data<>(newConfig, newStorage, newPalette);
 +            this.bumpModVersion();
-+        } finally {
-+            this.release();
-+        }
+         } finally {
+             this.release();
+         }
 +    }
  
+-        return palettedcontainerro_packeddata;
 +    private FastPacked<T> packFast(Strategy<T> strategy, boolean disposable) {
 +        this.acquire();
 +        try {
@@ -969,20 +1304,31 @@ index 3ddd131..9072115 100644
 +            }
 +            HashMapPalette<T> hashmappalette = new HashMapPalette<T>(bitstorage.getBits());
 +            int i = strategy.entryCount();
-+            int[] scratch = UNPACK_SCRATCH.get();
-+            if (scratch.length < i) {
-+                scratch = new int[i];
-+                UNPACK_SCRATCH.set(scratch);
++            ScratchPool pool = SCRATCH.get();
++            boolean ownsUnpack = !pool.unpackInUse;
++            int[] scratch;
++            if (ownsUnpack) {
++                pool.unpackInUse = true;
++                scratch = pool.unpack;
++                if (scratch.length < i) {
++                    pool.unpack = scratch = new int[i];
++                }
++            } else {
++                scratch = new int[Math.max(4096, i)];
 +            }
-+            reencodeContentsInto(bitstorage, palette, hashmappalette, scratch);
-+            Configuration configuration = strategy.getConfigurationForPaletteSize(hashmappalette.getSize());
-+            int j = configuration.bitsInStorage();
-+            long[] raw = null;
-+            if (j != 0) {
-+                SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, scratch);
-+                raw = simplebitstorage.getRaw();
++            try {
++                reencodeContentsInto(bitstorage, palette, hashmappalette, scratch);
++                Configuration configuration = strategy.getConfigurationForPaletteSize(hashmappalette.getSize());
++                int j = configuration.bitsInStorage();
++                long[] raw = null;
++                if (j != 0) {
++                    SimpleBitStorage simplebitstorage = new SimpleBitStorage(j, i, scratch);
++                    raw = simplebitstorage.getRaw();
++                }
++                return new FastPacked<>(hashmappalette.getEntries(), raw);
++            } finally {
++                if (ownsUnpack) pool.unpackInUse = false;
 +            }
-+            return new FastPacked<>(hashmappalette.getEntries(), raw);
 +        } finally {
 +            this.release();
 +        }
@@ -992,34 +1338,49 @@ index 3ddd131..9072115 100644
 +    // does. A byte holds two cells, with the earlier cell in the low nibble.
 +    private static <T> FastPacked<T> packFourBitSection(Palette<T> palette, long[] words, long[] packed) {
 +        List<T> disk = new ArrayList<>(palette.getSize());
-+        int[] indices = UNPACK_SCRATCH.get();
-+        Arrays.fill(indices, 0, 16, -1);
-+        int[] pairs = COUNT_SCRATCH.get();
-+        Arrays.fill(pairs, -1);
-+        long previous = 0;
-+        for (int i = 0; i < words.length; ++i) {
-+            long word = words[i];
-+            if (i != 0 && word == previous) {
-+                packed[i] = packed[i - 1];
-+                continue;
-+            }
-+            previous = word;
-+            long result = 0L;
-+            for (int shift = 0; shift < 64; shift += 8) {
-+                int pair = (int) (word >>> shift) & 255;
-+                int mapped = pairs[pair];
-+                if (mapped < 0) {
-+                    int low = diskIndex(palette, pair & 15, indices, disk);
-+                    int high = diskIndex(palette, pair >>> 4, indices, disk);
-+                    pairs[pair] = mapped = low | (high << 4);
++        ScratchPool pool = SCRATCH.get();
++        boolean ownsUnpack = !pool.unpackInUse;
++        int[] indices = ownsUnpack ? pool.unpack : new int[16];
++        if (ownsUnpack) pool.unpackInUse = true;
++        try {
++            boolean ownsCount = !pool.countInUse;
++            int[] pairs = ownsCount ? pool.count : new int[256];
++            if (ownsCount) pool.countInUse = true;
++            try {
++                Arrays.fill(indices, 0, 16, -1);
++                Arrays.fill(pairs, -1);
++                long previous = 0;
++                for (int i = 0; i < words.length; ++i) {
++                    long word = words[i];
++                    if (i != 0 && word == previous) {
++                        packed[i] = packed[i - 1];
++                        continue;
++                    }
++                    previous = word;
++                    long result = 0L;
++                    for (int shift = 0; shift < 64; shift += 8) {
++                        int pair = (int) (word >>> shift) & 255;
++                        int mapped = pairs[pair];
++                        if (mapped < 0) {
++                            int low = diskIndex(palette, pair & 15, indices, disk);
++                            int high = diskIndex(palette, pair >>> 4, indices, disk);
++                            pairs[pair] = mapped = low | (high << 4);
++                        }
++                        result |= (long) mapped << shift;
++                    }
++                    packed[i] = result;
 +                }
-+                result |= (long) mapped << shift;
++                return new FastPacked<>(disk, disk.size() == 1 ? null : packed);
++            } finally {
++                if (ownsCount) pool.countInUse = false;
 +            }
-+            packed[i] = result;
++        } finally {
++            if (ownsUnpack) pool.unpackInUse = false;
 +        }
-+        return new FastPacked<>(disk, disk.size() == 1 ? null : packed);
-+    }
-+
+     }
+ 
+-    private static <T> int[] reencodeContents(BitStorage storage, Palette<T> oldPalette, Palette<T> newPalette) {
+-        int[] aint = new int[storage.getSize()];
 +    private static <T> int diskIndex(Palette<T> palette, int id, int[] indices, List<T> disk) {
 +        checkedIndex(id, palette.getSize());
 +        if (indices[id] >= 0) return indices[id];
@@ -1031,25 +1392,32 @@ index 3ddd131..9072115 100644
 +        disk.add(value);
 +        return indices[id] = disk.size() - 1;
 +    }
-+
+ 
 +    private static <T> void reencodeContentsInto(BitStorage storage, Palette<T> oldPalette, Palette<T> newPalette, int[] aint) {
          storage.unpack(aint);
          PaletteResize<T> paletteresize = PaletteResize.<T>noResizeExpected();
 +        int len = storage.getSize();
 +        int oldSize = oldPalette.getSize();
 +        if (oldSize <= 256) {
-+            int[] remap = COUNT_SCRATCH.get();
-+            Arrays.fill(remap, 0, oldSize, -1);
-+            for (int k = 0; k < len; ++k) {
-+                int l = aint[k];
-+                int mapped = remap[checkedIndex(l, oldSize)];
-+                if (mapped < 0) {
-+                    mapped = newPalette.idFor(oldPalette.valueFor(l), paletteresize);
-+                    remap[l] = mapped;
++            ScratchPool pool = SCRATCH.get();
++            boolean ownsCount = !pool.countInUse;
++            int[] remap = ownsCount ? pool.count : new int[256];
++            if (ownsCount) pool.countInUse = true;
++            try {
++                Arrays.fill(remap, 0, oldSize, -1);
++                for (int k = 0; k < len; ++k) {
++                    int l = aint[k];
++                    int mapped = remap[checkedIndex(l, oldSize)];
++                    if (mapped < 0) {
++                        mapped = newPalette.idFor(oldPalette.valueFor(l), paletteresize);
++                        remap[l] = mapped;
++                    }
++                    aint[k] = mapped;
 +                }
-+                aint[k] = mapped;
++                return;
++            } finally {
++                if (ownsCount) pool.countInUse = false;
 +            }
-+            return;
 +        }
          int i = -1;
          int j = -1;
@@ -1059,7 +1427,7 @@ index 3ddd131..9072115 100644
              int l = aint[k];
  
              if (l != i) {
-@@ -300,8 +1156,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -300,8 +1507,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
              aint[k] = j;
          }
@@ -1068,7 +1436,7 @@ index 3ddd131..9072115 100644
      }
  
      @Override
-@@ -324,7 +1178,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -324,7 +1529,6 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
          for (int i = 0; i < this.data.palette.getSize(); ++i) {
              consumer.accept(this.data.palette.valueFor(i));
          }
@@ -1076,7 +1444,7 @@ index 3ddd131..9072115 100644
      }
  
      @Override
-@@ -339,44 +1192,253 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+@@ -339,44 +1543,313 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
  
      @Override
      public void count(PalettedContainer.CountConsumer<T> output) {
@@ -1098,34 +1466,56 @@ index 3ddd131..9072115 100644
 +            validateIndices(d.storage, paletteSize);
 +            output.accept(palette.valueFor(0), d.storage.getSize());
 +            return;
-         }
-+        // Fork optimization: flat array histogram eliminates Int2IntOpenHashMap + 4096 hash probes per section
-+        if (d.storage instanceof PackedRows rows) {
-+            int[] counts = COUNT_SCRATCH.get();
-+            Arrays.fill(counts, 0, 1 << rows.bits, 0);
-+            for (int i = 0; i < 4096; i++) counts[checkedIndex(rows.get(i), paletteSize)]++;
-+            for (int i = 0; i < paletteSize; i++) if (counts[i] > 0) output.accept(palette.valueFor(i), counts[i]);
-+            return;
 +        }
-+        if (d.storage instanceof SimpleBitStorage sbs) {
-+            final int maxIds = 1 << sbs.getBits();
-+            if (maxIds <= 256) {
-+                final int[] counts = COUNT_SCRATCH.get();
++        // Fork optimization: deduplicated row-frequency histogram over unique PackedRows words
++        if (d.storage instanceof PackedRows rows) {
++            final int maxIds = 1 << rows.bits;
++            final ScratchPool pool = SCRATCH.get();
++            final boolean ownsCount = !pool.countInUse;
++            final int[] counts = ownsCount ? pool.count : new int[256];
++            if (ownsCount) pool.countInUse = true;
++            try {
 +                Arrays.fill(counts, 0, maxIds, 0);
-+                sbs.countEntries(counts);
++                rows.countEntries(counts);
 +                for (int id = paletteSize; id < maxIds; ++id) {
 +                    if (counts[id] != 0) throw new MissingPaletteEntryException(id);
 +                }
 +                final int limit = Math.min(paletteSize, maxIds);
-+                for (int idx = 0; idx < limit; ++idx) {
-+                    int c = counts[idx];
-+                    if (c > 0) {
-+                        output.accept(palette.valueFor(idx), c);
-+                    }
++                for (int i = 0; i < limit; i++) {
++                    int c = counts[i];
++                    if (c > 0) output.accept(palette.valueFor(i), c);
 +                }
 +                return;
++            } finally {
++                if (ownsCount) pool.countInUse = false;
 +            }
 +        }
++        if (d.storage instanceof SimpleBitStorage sbs) {
++            final int maxIds = 1 << sbs.getBits();
++            if (maxIds <= 256) {
++                final ScratchPool pool = SCRATCH.get();
++                final boolean ownsCount = !pool.countInUse;
++                final int[] counts = ownsCount ? pool.count : new int[256];
++                if (ownsCount) pool.countInUse = true;
++                try {
++                    Arrays.fill(counts, 0, maxIds, 0);
++                    sbs.countEntries(counts);
++                    for (int id = paletteSize; id < maxIds; ++id) {
++                        if (counts[id] != 0) throw new MissingPaletteEntryException(id);
++                    }
++                    final int limit = Math.min(paletteSize, maxIds);
++                    for (int idx = 0; idx < limit; ++idx) {
++                        int c = counts[idx];
++                        if (c > 0) {
++                            output.accept(palette.valueFor(idx), c);
++                        }
++                    }
++                    return;
++                } finally {
++                    if (ownsCount) pool.countInUse = false;
++                }
++            }
+         }
 +        Int2IntOpenHashMap int2intopenhashmap = new Int2IntOpenHashMap();
 +        d.storage.getAll((i) -> {
 +            int2intopenhashmap.addTo(i, 1);
@@ -1257,31 +1647,69 @@ index 3ddd131..9072115 100644
 -                T t0 = oldPalette.valueFor(oldStorage.get(i));
 +            if (oldPalette.getSize() == 1) {
 +                T t0 = oldPalette.valueFor(0);
- 
--                this.storage.set(i, this.palette.idFor(t0, paletteresize));
++
 +                fillStorage(this.storage, this.palette.idFor(t0, paletteresize));
 +            } else {
 +                int oldSize = oldPalette.getSize();
++                int n = oldStorage.getSize();
 +                if (oldSize <= 256) {
-+                    int[] remap = COUNT_SCRATCH.get();
-+                    Arrays.fill(remap, 0, oldSize, -1);
-+                    for (int k = 0, n = oldStorage.getSize(); k < n; ++k) {
-+                        int l = oldStorage.get(k);
-+                        int mapped = remap[checkedIndex(l, oldSize)];
-+                        if (mapped < 0) {
-+                            mapped = this.palette.idFor(oldPalette.valueFor(l), paletteresize);
-+                            remap[l] = mapped;
++                    ScratchPool pool = SCRATCH.get();
++                    boolean ownsCount = !pool.countInUse;
++                    int[] remap = ownsCount ? pool.count : new int[256];
++                    if (ownsCount) pool.countInUse = true;
++                    try {
++                        Arrays.fill(remap, 0, oldSize, -1);
++                        if (this.storage instanceof SimpleBitStorage dstSbs && n <= 4096
++                                && (oldStorage instanceof SimpleBitStorage || oldStorage instanceof PackedRows)) {
++                            boolean ownsUnpack = !pool.unpackInUse;
++                            int[] scratch;
++                            if (ownsUnpack) {
++                                pool.unpackInUse = true;
++                                scratch = pool.unpack;
++                                if (scratch.length < n) {
++                                    pool.unpack = scratch = new int[n];
++                                }
++                            } else {
++                                scratch = new int[n];
++                            }
++                            try {
++                                oldStorage.unpack(scratch);
++                                for (int k = 0; k < n; ++k) {
++                                    int l = scratch[k];
++                                    int mapped = remap[checkedIndex(l, oldSize)];
++                                    if (mapped < 0) {
++                                        mapped = this.palette.idFor(oldPalette.valueFor(l), paletteresize);
++                                        remap[l] = mapped;
++                                    }
++                                    scratch[k] = mapped;
++                                }
++                                dstSbs.packAll(scratch);
++                                return;
++                            } finally {
++                                if (ownsUnpack) pool.unpackInUse = false;
++                            }
 +                        }
-+                        this.storage.set(k, mapped);
++                        for (int k = 0; k < n; ++k) {
++                            int l = oldStorage.get(k);
++                            int mapped = remap[checkedIndex(l, oldSize)];
++                            if (mapped < 0) {
++                                mapped = this.palette.idFor(oldPalette.valueFor(l), paletteresize);
++                                remap[l] = mapped;
++                            }
++                            this.storage.set(k, mapped);
++                        }
++                        return;
++                    } finally {
++                        if (ownsCount) pool.countInUse = false;
 +                    }
-+                    return;
 +                }
 +                int i = -1;
 +                int j = -1;
 +
 +                for (int k = 0; k < oldStorage.getSize(); ++k) {
 +                    int l = oldStorage.get(k);
-+
+ 
+-                this.storage.set(i, this.palette.idFor(t0, paletteresize));
 +                    if (l != i) {
 +                        T t1 = oldPalette.valueFor(l);
 +

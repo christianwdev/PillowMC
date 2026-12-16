@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
-index 3aa7b12..3b62c22 100644
+index 3aa7b12..710e550 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java
-@@ -64,99 +64,312 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
+@@ -64,99 +64,330 @@ public record InterpolatedFunction(DensityFunction input, int cellSizeXz, int ce
  
              try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
                  this.sampleWithBlockStep(context, scopeddensitybuffer, densityvolume1);
@@ -24,7 +24,7 @@ index 3aa7b12..3b62c22 100644
                  }
              }
 +        }
- 
++
 +        @Override
 +        public int checkRangeCoarse(SamplerContext context, DensityVolume volume, float minInc, float maxExc) {
 +            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1 || volume.size() < 1024) {
@@ -66,7 +66,7 @@ index 3aa7b12..3b62c22 100644
 +            }
 +            return 0;
 +        }
-+
+ 
 +        @Override
 +        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
 +            if (volume.stepBlockX() != 1 || volume.stepBlockY() != 1 || volume.stepBlockZ() != 1) {
@@ -118,7 +118,7 @@ index 3aa7b12..3b62c22 100644
 +            int cellSizeYCount = Math.floorMod(volume.maxBlockY(), cY) == 0 ? l1 : l1 + 1;
 +            int cellSizeZCount = Math.floorMod(volume.maxBlockZ(), cXz) == 0 ? i2 : i2 + 1;
 +            DensityVolume densityvolume1 = new DensityVolume(cellSizeXCount, cellSizeYCount, cellSizeZCount, i * cXz, j * cY, k * cXz, cXz, cY, cXz);
- 
++
 +            final float[] out = outputBuffer.rawValues();
 +            final int outSizeX = volume.sizeX();
 +            final int outSizeY = volume.sizeY();
@@ -129,7 +129,7 @@ index 3aa7b12..3b62c22 100644
 +            final int cellMinX = densityvolume1.minBlockX();
 +            final int cellMinY = densityvolume1.minBlockY();
 +            final int cellMinZ = densityvolume1.minBlockZ();
-+
+ 
 +            float[] cachedCells = context.getOrSampleCoarse(this.input, densityvolume1);
 +            if (cachedCells != null) {
 +                this.interpolateCellsInto(cachedCells, out, outSizeX, outSizeY, outSizeZ, outMinX, outMinY, outMinZ, cellMinX, cellMinY, cellMinZ, cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2);
@@ -164,9 +164,28 @@ index 3aa7b12..3b62c22 100644
 -                            f2 = f6;
 -                            f3 = f7;
 -                        }
+-                    }
 +        private void interpolateCellsInto(float[] cells, float[] out, int outSizeX, int outSizeY, int outSizeZ, int outMinX, int outMinY, int outMinZ, int cellMinX, int cellMinY, int cellMinZ, int cellSizeXCount, int cellSizeYCount, int cellSizeZCount, int k1, int l1, int i2) {
 +            final int cXz = this.cellSizeXz;
 +            final int cY = this.cellSizeY;
++            if (cXz == 4 && cY == 8 && k1 > 0 && l1 > 0 && i2 > 0 && cells != out
++                    && net.minecraft.util.PillowNativeSimd.preferTrilinear4x8x4()) {
++                int offX = cellMinX - outMinX;
++                int offY = cellMinY - outMinY;
++                int offZ = cellMinZ - outMinZ;
++                long outVol = (long) outSizeX * (long) outSizeY * (long) outSizeZ;
++                if (outVol >= 512L && outVol <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME
++                        && offX >= 0 && offY >= 0 && offZ >= 0
++                        && (long) offX + (long) k1 * 4L <= (long) outSizeX
++                        && (long) offY + (long) l1 * 8L <= (long) outSizeY
++                        && (long) offZ + (long) i2 * 4L <= (long) outSizeZ) {
++                    net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4(
++                            cells, out, outSizeX, outSizeY, outSizeZ,
++                            cellSizeXCount, cellSizeYCount, cellSizeZCount,
++                            k1, l1, i2, offX, offY, offZ);
++                    return;
+                 }
+             }
 +            for (int j2 = 0; j2 < i2; ++j2) {
 +                int k2 = Math.min(j2 + 1, cellSizeZCount - 1);
 +                int zBase0 = j2 * cellSizeXCount;
@@ -178,7 +197,7 @@ index 3aa7b12..3b62c22 100644
 +                    int c10 = (i3 + zBase0) * cellSizeYCount;
 +                    int c01 = (l2 + zBase1) * cellSizeYCount;
 +                    int c11 = (i3 + zBase1) * cellSizeYCount;
-+
+ 
 +                    float f = cells[c00];
 +                    float f1 = cells[c10];
 +                    float f2 = cells[c01];
@@ -200,10 +219,9 @@ index 3aa7b12..3b62c22 100644
 +                        f1 = f5;
 +                        f2 = f6;
 +                        f3 = f7;
-                     }
-                 }
-             }
--
++                    }
++                }
++            }
          }
  
 -        private void fillCell(DensityBuffer outputBuffer, DensityVolume outputVolume, DensityVolume cellVolume, int cellX, int cellY, int cellZ, float v000, float v100, float v010, float v110, float v001, float v101, float v011, float v111) {
