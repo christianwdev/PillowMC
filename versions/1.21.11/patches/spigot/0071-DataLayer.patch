@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-index af78b8849..82a97c8a4 100644
+index af78b8849..eb7364018 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 @@ -1,4 +1,3 @@
@@ -178,7 +178,7 @@ index af78b8849..82a97c8a4 100644
      }
  
      private void set(int index, int val) {
-@@ -77,6 +216,126 @@ public class DataLayer {
+@@ -77,6 +216,173 @@ public class DataLayer {
          this.data = null;
      }
  
@@ -273,39 +273,86 @@ index af78b8849..82a97c8a4 100644
 +            }
 +            return true;
 +        }
-+        if (src.length != SIZE) {
-+            src = other.copyData();
-+        }
-+        byte[] dst = this.getData();
-+        boolean changed = false;
-+        for (int off = 0; off < SIZE; off += 8) {
-+            long a = (long) WORD.get(dst, off);
-+            long b = (long) WORD.get(src, off);
-+            if (a != b) {
-+                long aE = a & 0x0F0F0F0F0F0F0F0FL;
-+                long bE = b & 0x0F0F0F0F0F0F0F0FL;
-+                long mE = (((aE | 0x1010101010101010L) - bE) & 0x1010101010101010L) >>> 4;
-+                long maskE = (mE << 4) - mE;
-+                long maxE = (aE & maskE) | (bE & ~maskE);
-+                long aO = (a >>> 4) & 0x0F0F0F0F0F0F0F0FL;
-+                long bO = (b >>> 4) & 0x0F0F0F0F0F0F0F0FL;
-+                long mO = (((aO | 0x1010101010101010L) - bO) & 0x1010101010101010L) >>> 4;
-+                long maskO = (mO << 4) - mO;
-+                long maxO = (aO & maskO) | (bO & ~maskO);
-+                long res = maxE | (maxO << 4);
-+                if (res != a) {
-+                    WORD.set(dst, off, res);
-+                    changed = true;
++        if (src.length != SIZE && other.start == INDEXED) {
++            byte[] dst = this.getData();
++            boolean changed = false;
++            for (int row = 0; row < ROWS; ++row) {
++                int off = row << 3;
++                long a = (long) WORD.get(dst, off);
++                long b = (long) WORD.get(src, ROWS + ((src[row] & 255) << 3));
++                if (a != b) {
++                    long aE = a & 0x0F0F0F0F0F0F0F0FL;
++                    long bE = b & 0x0F0F0F0F0F0F0F0FL;
++                    long mE = (((aE | 0x1010101010101010L) - bE) & 0x1010101010101010L) >>> 4;
++                    long maskE = (mE << 4) - mE;
++                    long maxE = (aE & maskE) | (bE & ~maskE);
++                    long aO = (a >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                    long bO = (b >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                    long mO = (((aO | 0x1010101010101010L) - bO) & 0x1010101010101010L) >>> 4;
++                    long maskO = (mO << 4) - mO;
++                    long maxO = (aO & maskO) | (bO & ~maskO);
++                    long res = maxE | (maxO << 4);
++                    if (res != a) {
++                        WORD.set(dst, off, res);
++                        changed = true;
++                    }
 +                }
 +            }
++            return changed;
 +        }
-+        return changed;
++        MergeScratch mergeScratch = null;
++        if (src.length != SIZE) {
++            MergeScratch pooled = MERGE_SCRATCH.get();
++            if (!pooled.inUse) {
++                pooled.inUse = true;
++                mergeScratch = pooled;
++                src = pooled.buf;
++            } else {
++                src = new byte[SIZE];
++            }
++            other.copyInto(src);
++        }
++        try {
++            byte[] dst = this.getData();
++            boolean changed = false;
++            for (int off = 0; off < SIZE; off += 8) {
++                long a = (long) WORD.get(dst, off);
++                long b = (long) WORD.get(src, off);
++                if (a != b) {
++                    long aE = a & 0x0F0F0F0F0F0F0F0FL;
++                    long bE = b & 0x0F0F0F0F0F0F0F0FL;
++                    long mE = (((aE | 0x1010101010101010L) - bE) & 0x1010101010101010L) >>> 4;
++                    long maskE = (mE << 4) - mE;
++                    long maxE = (aE & maskE) | (bE & ~maskE);
++                    long aO = (a >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                    long bO = (b >>> 4) & 0x0F0F0F0F0F0F0F0FL;
++                    long mO = (((aO | 0x1010101010101010L) - bO) & 0x1010101010101010L) >>> 4;
++                    long maskO = (mO << 4) - mO;
++                    long maxO = (aO & maskO) | (bO & ~maskO);
++                    long res = maxE | (maxO << 4);
++                    if (res != a) {
++                        WORD.set(dst, off, res);
++                        changed = true;
++                    }
++                }
++            }
++            return changed;
++        } finally {
++            if (mergeScratch != null) mergeScratch.inUse = false;
++        }
 +    }
++
++    private static final class MergeScratch {
++        final byte[] buf = new byte[SIZE];
++        boolean inUse;
++    }
++
++    private static final net.minecraft.util.IdleScratch<MergeScratch> MERGE_SCRATCH = new net.minecraft.util.IdleScratch<>(MergeScratch::new);
 +
      private static byte packFilled(int value) {
          byte b0 = (byte) value;
  
-@@ -87,19 +346,42 @@ public class DataLayer {
+@@ -87,19 +393,55 @@ public class DataLayer {
          return b0;
      }
  
@@ -314,25 +361,38 @@ index af78b8849..82a97c8a4 100644
 -            this.data = new byte[2048];
 -            if (this.defaultValue != 0) {
 -                Arrays.fill(this.data, packFilled(this.defaultValue));
++    /** PillowMC: zero-allocation expansion into a caller-owned 2,048-byte buffer (for chunk NBT serialization & merges). */
++    public void copyInto(byte[] dst) {
++        if (dst.length < SIZE) {
++            throw new IllegalArgumentException("Destination buffer too small: " + dst.length);
++        }
++        byte[] bytes = this.data;
++        if (bytes == null) {
++            Arrays.fill(dst, 0, SIZE, this.defaultValue == 0 ? (byte) 0 : packFilled(this.defaultValue));
++        } else if (bytes.length == SIZE) {
++            System.arraycopy(bytes, 0, dst, 0, SIZE);
++        } else if (this.start == INDEXED) {
++            for (int i = 0; i < ROWS; i++) {
++                WORD.set(dst, i * 8, (long) WORD.get(bytes, ROWS + (bytes[i] & 255) * 8));
+             }
++        } else {
++            int s = this.start;
++            int end = s + bytes.length;
++            Arrays.fill(dst, 0, s, this.prefix);
++            System.arraycopy(bytes, 0, dst, s, bytes.length);
++            Arrays.fill(dst, end, SIZE, this.suffix);
+         }
++    }
+ 
 +    // Packet encoding and save snapshots must never expand shared lighting.
 +    public byte[] copyData() {
 +        byte[] bytes = this.data;
 +        if (bytes != null && bytes.length == SIZE) return bytes.clone();
 +        byte[] result = new byte[SIZE];
-+        if (bytes == null) {
-+            if (this.defaultValue != 0) Arrays.fill(result, packFilled(this.defaultValue));
-+        } else if (this.start == INDEXED) {
-+            for (int i = 0; i < ROWS; i++) {
-+                WORD.set(result, i * 8, (long) WORD.get(bytes, ROWS + (bytes[i] & 255) * 8));
-             }
-+        } else {
-+            if (this.prefix != 0) Arrays.fill(result, 0, this.start, this.prefix);
-+            System.arraycopy(bytes, 0, result, this.start, bytes.length);
-+            if (this.suffix != 0) Arrays.fill(result, this.start + bytes.length, SIZE, this.suffix);
-         }
++        this.copyInto(result);
 +        return result;
 +    }
- 
++
 +    public byte[] getData() {
 +        if (this.data == null || this.data.length != SIZE) this.data = this.copyData();
          return this.data;

@@ -600,6 +600,9 @@ public final class FastChunkDeserializer {
         return nonEmptySections;
     }
 
+    private static final net.minecraft.util.IdleScratch<byte[]> LIGHT_WRITE_SCRATCH =
+            new net.minecraft.util.IdleScratch<>(() -> new byte[DataLayer.SIZE]);
+
     private static void writeSectionsListDirect(
             RegionFile.FastByteArrayDataOutput out,
             List<SerializableChunkData.SectionData> sections,
@@ -614,6 +617,7 @@ public final class FastChunkDeserializer {
         }
         out.writeByte(TAG_COMPOUND);
         out.writeInt(nonEmptySections);
+        byte[] lightBuf = null;
         for (int i = 0, secCount = sections.size(); i < secCount; ++i) {
             SerializableChunkData.SectionData sd = sections.get(i);
             LevelChunkSection sec = sd.chunkSection();
@@ -637,11 +641,15 @@ public final class FastChunkDeserializer {
                     }
                     case 2 -> {
                         out.write(KEY_BLOCK_LIGHT);
-                        out.writeByteArrayPayload(blockLight.getData());
+                        if (lightBuf == null) lightBuf = LIGHT_WRITE_SCRATCH.get();
+                        blockLight.copyInto(lightBuf);
+                        out.writeByteArrayPayload(lightBuf);
                     }
                     case 3 -> {
                         out.write(KEY_SKY_LIGHT);
-                        out.writeByteArrayPayload(skyLight.getData());
+                        if (lightBuf == null) lightBuf = LIGHT_WRITE_SCRATCH.get();
+                        skyLight.copyInto(lightBuf);
+                        out.writeByteArrayPayload(lightBuf);
                     }
                     case 4 -> {
                         out.write(KEY_Y);

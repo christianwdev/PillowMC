@@ -146,6 +146,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         int commodoreChecks = verifyWave7LazyCommodore();
         int snbtChecks = verifyWave7SnbtSharedRule(server);
         int idChecks = verifyWave7IdentifierParity();
+        int w12Checks = verifyWave12MemoryAndDataLayer(level);
 
         return "states=" + blockStatesChecked
                 + " adv=" + advChecks
@@ -163,7 +164,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 + " rtree=" + rtreeChecks
                 + " commodore=" + commodoreChecks
                 + " snbt=" + snbtChecks
-                + " id=" + idChecks;
+                + " id=" + idChecks
+                + " w12=" + w12Checks;
     }
 
     // 1. Parallel BlockState Cache Parity & State Machine
@@ -2028,10 +2030,16 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             new BlockPos(0, 32, 0),
             new BlockPos(0, 48, 0),
             new BlockPos(0, 64, 0),
-            new BlockPos(0, 80, 0)
+            new BlockPos(0, 80, 0),
+            new BlockPos(0, 96, 0),
+            new BlockPos(0, 112, 0),
+            new BlockPos(0, 128, 0),
+            new BlockPos(0, 144, 0)
         };
         for (BlockPos p : probes) {
             check(access.getBlockState(p) == level.getBlockState(p), "BulkSectionAccess mismatch at " + p);
+            check(access.getSectionBySectionCoords(p.getX() >> 4, p.getY() >> 4, p.getZ() >> 4) == access.getSection(p),
+                    "getSectionBySectionCoords mismatch at " + p);
         }
         access.close();
         check(levelField.get(access) == null, "BulkSectionAccess.close() must clear level ref");
@@ -2044,15 +2052,17 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         Map<?, ?> overflow = (Map<?, ?>) acquiredSectionsField.get(access);
         check(overflow == null || overflow.isEmpty(), "BulkSectionAccess.close() must clear acquiredSections");
 
-        // Reset after close and acquire 6 sections again
+        // Reset after close and acquire all probes again (exercises 8 inline slots + 2 overflow map slots)
         access.reset(level);
         for (BlockPos p : probes) {
             check(access.getBlockState(p) == level.getBlockState(p), "BulkSectionAccess reuse mismatch at " + p);
         }
-        check(inlineCountField.getInt(access) == 4, "Expected 4 inline acquisitions before live reset");
+        check(inlineCountField.getInt(access) == inlineArr.length,
+                "Expected " + inlineArr.length + " inline acquisitions before live reset");
         Map<?, ?> overflowBeforeLiveReset = (Map<?, ?>) acquiredSectionsField.get(access);
-        check(overflowBeforeLiveReset != null && overflowBeforeLiveReset.size() == 2,
-                "Expected 2 overflow acquisitions before live reset");
+        int expectedOverflow = probes.length - inlineArr.length;
+        check(overflowBeforeLiveReset != null && overflowBeforeLiveReset.size() == expectedOverflow,
+                "Expected " + expectedOverflow + " overflow acquisitions before live reset");
 
         // Live reset WITHOUT prior close(): must release prior acquisitions and clear overflow map cleanly
         access.reset(level);
@@ -2067,6 +2077,126 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         access.close();
         check(levelField.get(access) == null, "BulkSectionAccess final close() must clear level ref");
         return probes.length * 3;
+    }
+
+    // 16. Wave 12: DataLayer.copyInto/mergeMaxFrom zero-alloc parity, SectionStorage/PoiManager empty-entry leak fix,
+    //     and PillowMemoryGovernor.onPregenFinished() immediate burst recovery
+    private int verifyWave12MemoryAndDataLayer(ServerLevel level) throws Exception {
+        int checks = 0;
+
+        // 16a. DataLayer.copyInto() across all 5 representations + short-buffer rejection
+        byte[] indexedSrc = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+        for (int row = 0; row < 256; ++row) {
+            byte pat = (byte) ((row & 3) * 0x21 + 0x13);
+            java.util.Arrays.fill(indexedSrc, row * 8, row * 8 + 8, pat);
+        }
+        net.minecraft.world.level.chunk.DataLayer indexedLayer = net.minecraft.world.level.chunk.DataLayer.fromStorage(indexedSrc);
+
+        byte[] trimmedSrc = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+        java.util.Arrays.fill(trimmedSrc, 0, 512, (byte) 0x33);
+        for (int i = 512; i < 1536; ++i) {
+            trimmedSrc[i] = (byte) ((i * 37 + 11) & 0xFF);
+        }
+        java.util.Arrays.fill(trimmedSrc, 1536, 2048, (byte) 0xCC);
+        net.minecraft.world.level.chunk.DataLayer trimmedLayer = net.minecraft.world.level.chunk.DataLayer.fromStorage(trimmedSrc);
+
+        byte[] denseSrc = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+        java.util.Random rng = new java.util.Random(120012L);
+        rng.nextBytes(denseSrc);
+        net.minecraft.world.level.chunk.DataLayer denseLayer = new net.minecraft.world.level.chunk.DataLayer(denseSrc.clone());
+
+        net.minecraft.world.level.chunk.DataLayer[] layers = {
+            new net.minecraft.world.level.chunk.DataLayer(0),
+            new net.minecraft.world.level.chunk.DataLayer(15),
+            indexedLayer,
+            trimmedLayer,
+            denseLayer
+        };
+        byte[] dst = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+        for (net.minecraft.world.level.chunk.DataLayer dl : layers) {
+            java.util.Arrays.fill(dst, (byte) 0xA5);
+            dl.copyInto(dst);
+            check(java.util.Arrays.equals(dst, dl.copyData()), "DataLayer.copyInto mismatch");
+            checks++;
+        }
+        boolean shortRejected = false;
+        try {
+            indexedLayer.copyInto(new byte[net.minecraft.world.level.chunk.DataLayer.SIZE - 1]);
+        } catch (IllegalArgumentException expected) {
+            shortRejected = true;
+        }
+        check(shortRejected, "DataLayer.copyInto must reject buffers shorter than 2048 bytes");
+        checks++;
+
+        // 16b. DataLayer.mergeMaxFrom() zero-alloc paths for INDEXED and trimmed compact layers
+        for (net.minecraft.world.level.chunk.DataLayer compactOther : new net.minecraft.world.level.chunk.DataLayer[]{indexedLayer, trimmedLayer}) {
+            byte[] baseArr = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+            rng.nextBytes(baseArr);
+            net.minecraft.world.level.chunk.DataLayer target = new net.minecraft.world.level.chunk.DataLayer(baseArr.clone());
+            byte[] otherExpanded = compactOther.copyData();
+            boolean expChanged = false;
+            byte[] expected = baseArr.clone();
+            for (int i = 0; i < 2048; ++i) {
+                int aLo = expected[i] & 0xF, aHi = (expected[i] >>> 4) & 0xF;
+                int bLo = otherExpanded[i] & 0xF, bHi = (otherExpanded[i] >>> 4) & 0xF;
+                int mLo = Math.max(aLo, bLo), mHi = Math.max(aHi, bHi);
+                byte m = (byte) (mLo | (mHi << 4));
+                if (m != expected[i]) expChanged = true;
+                expected[i] = m;
+            }
+            boolean gotChanged = target.mergeMaxFrom(compactOther);
+            check(gotChanged == expChanged, "DataLayer.mergeMaxFrom changed flag mismatch");
+            check(java.util.Arrays.equals(target.copyData(), expected), "DataLayer.mergeMaxFrom nibble parity mismatch");
+            checks += 2;
+        }
+
+        // 16c. SectionStorage / PoiManager: zero Optional.empty() bloat + clean empty chunk eviction + trim
+        net.minecraft.world.entity.ai.village.poi.PoiManager poi = level.getPoiManager();
+        Field storageField = net.minecraft.world.level.chunk.storage.SectionStorage.class.getDeclaredField("storage");
+        storageField.setAccessible(true);
+        java.util.Map<?, ?> poiStorage = (java.util.Map<?, ?>) storageField.get(poi);
+        Method getSectionM = net.minecraft.world.level.chunk.storage.SectionStorage.class.getDeclaredMethod("get", long.class);
+        getSectionM.setAccessible(true);
+        int storageBefore = poiStorage.size();
+        // Far unloaded empty chunk coordinate
+        int testCx = 51234, testCz = -51234;
+        long testCk = (testCx & 0xFFFFFFFFL) | ((testCz & 0xFFFFFFFFL) << 32);
+        long testSecKey = net.minecraft.core.SectionPos.asLong(testCx, level.getMinSectionY(), testCz);
+        check(getSectionM.invoke(poi, testSecKey) == null, "Unloaded far POI section must return null before unpack");
+        boolean hasData = poi.ensureChunkUnpackedHasData(new net.minecraft.world.level.ChunkPos(testCx, testCz));
+        check(!hasData, "Far empty chunk should have no POI data");
+        check(poiStorage.size() == storageBefore,
+                "Unpacking empty POI chunk must NOT insert Optional.empty() entries into SectionStorage.storage");
+        Object unpackedOpt = getSectionM.invoke(poi, testSecKey);
+        check(unpackedOpt instanceof java.util.Optional<?> o && o.isEmpty(),
+                "SectionStorage.get() must return Optional.empty() for unpacked empty chunk");
+        check(poi.evictCleanEmptyChunk(testCk), "evictCleanEmptyChunk must evict clean empty far chunk");
+        check(getSectionM.invoke(poi, testSecKey) == null,
+                "Evicted clean empty POI section must return null until re-unpacked");
+        level.getChunkSource().chunkMap.trimUnloadedMapsIfIdle();
+        checks += 6;
+
+        // 16d. PillowMemoryGovernor.onPregenFinished(): immediate exit when active==0, no premature exit while active>0
+        boolean activeToken = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
+        boolean activeToken2 = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
+        try {
+            if (net.minecraft.util.PillowMemoryGovernor.isGcManaged()) {
+                check(net.minecraft.util.PillowMemoryGovernor.isWorldgenBurstRelaxed(),
+                        "Expected worldgen burst relaxation with 2 active workers");
+                net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
+                check(net.minecraft.util.PillowMemoryGovernor.isWorldgenBurstRelaxed(),
+                        "onPregenFinished() must NOT exit burst while worldgen workers are active");
+            }
+        } finally {
+            net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkEnd(activeToken2);
+            net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkEnd(activeToken);
+        }
+        net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
+        check(!net.minecraft.util.PillowMemoryGovernor.isWorldgenBurstRelaxed(),
+                "onPregenFinished() must immediately exit worldgen burst when active workers == 0");
+        checks += 3;
+
+        return checks;
     }
 
     private static int getCommandRootCount(Commands cmds) throws Exception {

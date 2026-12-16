@@ -374,6 +374,47 @@ public final class PillowMemoryGovernor {
     }
 
     /**
+     * PillowMC: immediately reclaims transient worldgen scratch and restores tight idle heap ratios
+     * when a /pillow pregen job finishes and flushes, avoiding a 10+ second post-pregen RSS tail.
+     */
+    public static void onPregenFinished() {
+        IdleScratch.evictAll();
+        if (!enabled || !READY_GC_APPLIED.get()) {
+            return;
+        }
+        boolean exited = false;
+        if (worldgenBurstRelaxed && ACTIVE_WORLDGEN.get() == 0) {
+            synchronized (GC_LOCK) {
+                if (worldgenBurstRelaxed && ACTIVE_WORLDGEN.get() == 0) {
+                    worldgenBurstRelaxed = false;
+                    if (ACTIVE_WORLDGEN.get() > 0) {
+                        worldgenBurstRelaxed = true;
+                    } else {
+                        HotSpotDiagnosticMXBean hs = getHotSpotBean();
+                        if (hs != null) {
+                            if (minFreeManaged) {
+                                setVmOption(hs, "MinHeapFreeRatio", "5");
+                            }
+                            if (maxFreeManaged) {
+                                int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
+                                setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(Math.max(20, effMin)));
+                            }
+                            if (periodicManaged && !periodicPaused) {
+                                setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
+                            }
+                        }
+                        burstWindowCount = 0;
+                        exited = true;
+                    }
+                }
+            }
+        }
+        if ((exited || !worldgenBurstRelaxed) && nativeTrimAvailable) {
+            requestNativeTrimAsync();
+        }
+    }
+
+    /**
      * Lightweight per-tick hook. Runs only once every 32 ticks with zero allocations after server ready.
      * Pauses periodic G1 uncommit cycles during heavy tick load and restores tight heap ratios after worldgen bursts.
      */

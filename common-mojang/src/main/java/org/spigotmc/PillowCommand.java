@@ -1584,6 +1584,14 @@ public class PillowCommand extends Command {
             this.finalWallSec = (System.nanoTime() - this.startNs) / 1e9;
             this.finished = true;
             ACTIVE_JOB.compareAndSet(this, null);
+            try {
+                ServerChunkCache cache = this.level.getChunkSource();
+                if (cache != null && !cache.isClosed()) {
+                    cache.chunkMap.trimUnloadedMapsIfIdle();
+                }
+            } catch (Throwable ignored) {
+            }
+            net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
 
             double cps = this.totalTargetChunks / Math.max(1e-6, this.finalWallSec);
             String doneMsg = String.format(Locale.ROOT,
