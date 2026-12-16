@@ -1554,11 +1554,11 @@ public final class VerifyTerrainKernels {
                     dirtySlots = java.util.Arrays.copyOf(dirtySlots, lightSlabCap);
                 } else if (rc == 4) {
                     sawRc4 = true;
-                    // Verify mid-entry dirMask preserved only unfinished directions, then process the paused entry in Java (treating partial pair as non-occluding)
+                    // Verify mid-entry dirMask cleared directions 0..4 and preserved exact unfinished +X bit (0x20)
                     int e = queue[state[0]++];
                     int remMask = (e >>> 25) & 63;
-                    if (remMask == 0 || remMask == 0x3F) {
-                        throw new AssertionError("Expected partial mid-entry dirMask on rc=4 pause, got 0x" + Integer.toHexString(remMask));
+                    if (remMask != 0x20) {
+                        throw new AssertionError("Expected exact unfinished +X dirMask 0x20 on rc=4 pause, got 0x" + Integer.toHexString(remMask));
                     }
                     int gx = e & 63, gz = (e >>> 6) & 63, gy = (e >>> 12) & 511, fLvl = (e >>> 21) & 15;
                     for (int rem = remMask; rem != 0; rem &= rem - 1) {
@@ -1912,6 +1912,26 @@ public final class VerifyTerrainKernels {
             }
             if (!jG0T[1] && !jG1T[1]) {
                 throw new AssertionError("Expected tie flag on column 1 (orthogonal tie between g0_tie_a and g0_tie_b)");
+            }
+            if (jHints[0] < 0 || jHints[1] < 0) {
+                throw new AssertionError("Expected Java prepareColumn5D to populate both group hints");
+            }
+            // Unconditional Java-prepared lookupPreparedColumn parity (runs even when -Dpillowmc.nativeSimd=false)
+            int[] jShHint = new int[]{-1};
+            for (int c = 0; c < cols; ++c) {
+                for (long depth : new long[]{0L, 5000L, 10000L}) {
+                    String resolved = tree.lookupPreparedColumn(c, depth, jG0N, jG0D, jG0T, jG1N, jG1D, jG1T, jExcD, jShHint);
+                    String exact = tree.findValueRaw(t0[c], t1[c], t2[c], t3[c], depth, t5[c]);
+                    if (resolved != null && !resolved.equals(exact)) {
+                        throw new AssertionError("Java lookupPreparedColumn mismatch col=" + c + " depth=" + depth + ": got=" + resolved + " exp=" + exact);
+                    }
+                    if (c == 1 && depth == 0L && resolved != null) {
+                        throw new AssertionError("Expected null (fallback to findValueRaw) on tied column 1 at depth 0 (Java)");
+                    }
+                    if (c == 5 && depth == 5000L && !"exc_mid".equals(resolved)) {
+                        throw new AssertionError("Expected exc_mid exception leaf to win at col=5 depth=5000 (Java), got=" + resolved);
+                    }
+                }
             }
             if (PillowNativeSimd.hasClimateCols5d()) {
                 int[] nG0N = new int[cols], nG1N = new int[cols];

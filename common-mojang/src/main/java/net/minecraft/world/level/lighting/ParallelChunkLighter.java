@@ -2267,7 +2267,7 @@ public final class ParallelChunkLighter {
                 this.wIdxToFlatSlab = new int[Math.max(wTotal, 270)];
             }
             if (this.lightSlabCap < minCap) {
-                int newCap = Math.max(minCap, Math.max(32, this.lightSlabCap << 1));
+                int newCap = Math.max(minCap, Math.max(LOW_HEAP ? 16 : 32, this.lightSlabCap << 1));
                 this.lightSlab = Arrays.copyOf(this.lightSlab, newCap << 12);
                 this.lightSlabCap = newCap;
             }
