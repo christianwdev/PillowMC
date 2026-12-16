@@ -3932,7 +3932,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         return 65536 + 19;
     }
 
-    // 16. Wave 18: Linux Worker Nice (+10) & Overloaded-Tick Delayed-Task Budget Cap
+    // 16. Wave 18: Linux Worker Nice (+10) & Bounded Post-Tick Delayed-Task Overrun
     private int verifyWave18WorkerNiceAndTickBudget() throws Exception {
         int checks = 0;
 
@@ -3954,98 +3954,192 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(((Integer) niceTarget.invoke(null, "notanumber")) == 10, "invalid workerNice must fallback to 10");
         checks += 13;
 
-        // 16b. MinecraftServer.computeDelayedTaskBudgetNanos overloaded-tick cap
-        Method budgetFn = MinecraftServer.class.getDeclaredMethod("computeDelayedTaskBudgetNanos", long.class, int.class, boolean.class);
-        budgetFn.setAccessible(true);
-        check(((Long) budgetFn.invoke(null, 50_000_000L, 0, false)) == 50_000_000L, "0 players must preserve full 50ms budget");
-        check(((Long) budgetFn.invoke(null, 50_000_000L, -1, false)) == 50_000_000L, "negative players must preserve full 50ms budget");
-        check(((Long) budgetFn.invoke(null, 50_000_000L, 1, false)) == 5_000_000L, "1 online player must cap overloaded budget to 5ms");
-        check(((Long) budgetFn.invoke(null, 50_000_000L, 25, false)) == 5_000_000L, "25 online players must cap overloaded budget to 5ms");
-        check(((Long) budgetFn.invoke(null, 50_000_000L, 1, true)) == 50_000_000L, "sprinting must preserve full 50ms budget");
-        check(((Long) budgetFn.invoke(null, 2_000_000L, 1, false)) == 2_000_000L, "tick interval < 5ms must not increase budget");
-        check(((Long) budgetFn.invoke(null, 0L, 1, false)) == 0L, "0ns interval must stay 0");
-        check(((Long) budgetFn.invoke(null, 0L, 1, true)) == 0L, "0ns sprinting interval must stay 0");
-        check(((Long) budgetFn.invoke(null, -100L, 1, false)) == 0L, "negative interval with players must clamp to 0");
-        check(((Long) budgetFn.invoke(null, -100L, 0, false)) == 0L, "negative interval without players must clamp to 0");
-        checks += 10;
+        // 16b. PillowMemoryGovernor.parseLinuxProcStatNice (-1 disambiguation parser)
+        Method parseStat = net.minecraft.util.PillowMemoryGovernor.class.getDeclaredMethod("parseLinuxProcStatNice", String.class);
+        parseStat.setAccessible(true);
+        check(((Integer) parseStat.invoke(null,
+                "1234 (Server thread) R 1 1 1 0 -1 4194304 91 0 0 0 0 0 0 0 20 0 1 0")) == 0,
+                "parseLinuxProcStatNice nice=0 mismatch");
+        check(((Integer) parseStat.invoke(null,
+                "1235 (Worker-Main-1) S 1 1 1 0 -1 4194304 91 0 0 0 0 0 0 0 30 10 1 0")) == 10,
+                "parseLinuxProcStatNice nice=10 mismatch");
+        check(((Integer) parseStat.invoke(null,
+                "1236 (weird (name) with ) parens) R 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 19 -1 1 0")) == -1,
+                "parseLinuxProcStatNice nice=-1 with nested parens mismatch");
+        check(((Integer) parseStat.invoke(null, new Object[]{null})) == Integer.MIN_VALUE,
+                "parseLinuxProcStatNice null must return MIN_VALUE");
+        check(((Integer) parseStat.invoke(null, "1234 no_parens R 1 2 3")) == Integer.MIN_VALUE,
+                "parseLinuxProcStatNice missing parens must return MIN_VALUE");
+        check(((Integer) parseStat.invoke(null, "1234 (short) R 1 2 3")) == Integer.MIN_VALUE,
+                "parseLinuxProcStatNice truncated line must return MIN_VALUE");
+        check(((Integer) parseStat.invoke(null,
+                "1234 (bad) R 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 NaN 1 0")) == Integer.MIN_VALUE,
+                "parseLinuxProcStatNice non-integer nice must return MIN_VALUE");
+        checks += 7;
 
-        // 16c. Live worker thread Java priority & Linux per-thread OS nice verification
-        int[] bgInfo = java.util.concurrent.CompletableFuture.supplyAsync(() -> new int[]{
+        // 16c. MinecraftServer.computeDelayedTasksMaxNextTickTimeNanos exact deadline calculation
+        Method deadlineFn = MinecraftServer.class.getDeclaredMethod(
+                "computeDelayedTasksMaxNextTickTimeNanos", long.class, long.class, long.class, int.class, boolean.class);
+        deadlineFn.setAccessible(true);
+        long t0 = 1_000_000_000L;
+        long nextTick = t0 + 50_000_000L;
+        long interval = 50_000_000L;
+        // Healthy tick at 20ms elapsed with players: preserves full 30ms spare time up to nextTick (no overrun past 50ms)
+        check(((Long) deadlineFn.invoke(null, t0 + 20_000_000L, nextTick, interval, 1, false)) == nextTick,
+                "20ms elapsed with players must stop at nextTick (30ms spare)");
+        // Near-deadline tick at 48ms elapsed with players: bounded to +5ms overrun (53ms, not Vanilla's 98ms)
+        check(((Long) deadlineFn.invoke(null, t0 + 48_000_000L, nextTick, interval, 1, false)) == t0 + 53_000_000L,
+                "48ms elapsed with players must bound overrun to +5ms (53ms)");
+        // Overloaded tick at 60ms elapsed with players: bounded to +5ms overrun (65ms, not Vanilla's 110ms)
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, interval, 25, false)) == t0 + 65_000_000L,
+                "60ms elapsed with players must bound overrun to +5ms (65ms)");
+        // Empty server (headless pregen / idle) at 20ms and 60ms: preserves exact Vanilla now + 50ms
+        check(((Long) deadlineFn.invoke(null, t0 + 20_000_000L, nextTick, interval, 0, false)) == t0 + 70_000_000L,
+                "20ms elapsed with 0 players must preserve Vanilla now + 50ms");
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, interval, 0, false)) == t0 + 110_000_000L,
+                "60ms elapsed with 0 players must preserve Vanilla now + 50ms");
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, interval, -1, false)) == t0 + 110_000_000L,
+                "negative players must preserve Vanilla now + 50ms");
+        // Sprinting: preserves full interval (or 0 when interval==0)
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, interval, 1, true)) == t0 + 110_000_000L,
+                "sprinting must preserve full interval");
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, 0L, 1, true)) == t0 + 60_000_000L,
+                "sprinting with 0 interval must return max(now, nextTick)");
+        // Sub-5ms interval and negative interval
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, 2_000_000L, 1, false)) == t0 + 62_000_000L,
+                "sub-5ms interval must not inflate budget");
+        check(((Long) deadlineFn.invoke(null, t0 + 60_000_000L, nextTick, -100L, 1, false)) == t0 + 60_000_000L,
+                "negative interval with players must clamp interval to 0");
+        check(((Long) deadlineFn.invoke(null, t0 + 20_000_000L, nextTick, -100L, 0, false)) == nextTick,
+                "negative interval before deadline must return nextTick");
+        checks += 11;
+
+        // 16d. Live worker thread names, Java priority, and Linux per-thread OS nice verification
+        Field lightThreadsField = net.minecraft.util.Util.class.getDeclaredField("LIGHT_THREADS");
+        lightThreadsField.setAccessible(true);
+        int lightThreads = lightThreadsField.getInt(null);
+
+        Object[] bgInfo = java.util.concurrent.CompletableFuture.supplyAsync(() -> new Object[]{
+                Thread.currentThread().getName(),
                 Thread.currentThread().getPriority(),
                 net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice()
         }, net.minecraft.util.Util.backgroundExecutor()).get(10, TimeUnit.SECONDS);
-        check(bgInfo[0] == Thread.NORM_PRIORITY - 1,
-                "Worker-Main thread must have priority NORM_PRIORITY - 1, got " + bgInfo[0]);
-        checks++;
+        check(((String) bgInfo[0]).startsWith("Worker-Main-"),
+                "Unexpected background worker thread name: " + bgInfo[0]);
+        check(((Integer) bgInfo[1]) == Thread.NORM_PRIORITY - 1,
+                "Worker-Main thread must have priority NORM_PRIORITY - 1, got " + bgInfo[1]);
+        checks += 2;
 
-        int[] lightInfo = java.util.concurrent.CompletableFuture.supplyAsync(() -> new int[]{
+        Object[] lightInfo = java.util.concurrent.CompletableFuture.supplyAsync(() -> new Object[]{
+                Thread.currentThread().getName(),
                 Thread.currentThread().getPriority(),
                 net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice()
         }, net.minecraft.util.Util.lightExecutor(net.minecraft.util.Util.backgroundExecutor())).get(10, TimeUnit.SECONDS);
-        check(lightInfo[0] == Thread.NORM_PRIORITY - 1,
-                "Light worker thread must have priority NORM_PRIORITY - 1, got " + lightInfo[0]);
-        checks++;
+        String expectedLightPrefix = lightThreads > 0 ? "Light-" : "Worker-Main-";
+        check(((String) lightInfo[0]).startsWith(expectedLightPrefix),
+                "Unexpected light worker thread name (LIGHT_THREADS=" + lightThreads + "): " + lightInfo[0]);
+        check(((Integer) lightInfo[1]) == Thread.NORM_PRIORITY - 1,
+                "Light worker thread must have priority NORM_PRIORITY - 1, got " + lightInfo[1]);
+        checks += 2;
 
-        int[] blockLightInfo = java.util.concurrent.CompletableFuture.supplyAsync(() -> new int[]{
+        Object[] blockLightInfo = java.util.concurrent.CompletableFuture.supplyAsync(() -> new Object[]{
+                Thread.currentThread().getName(),
                 Thread.currentThread().getPriority(),
                 net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice()
         }, net.minecraft.util.Util.blockLightExecutor()).get(10, TimeUnit.SECONDS);
-        check(blockLightInfo[0] == Thread.NORM_PRIORITY - 1,
-                "BlockLight worker thread must have priority NORM_PRIORITY - 1, got " + blockLightInfo[0]);
-        checks++;
+        String expectedBlockLightPrefix = lightThreads > 0 ? "BlockLight-" : "Worker-Main-";
+        check(((String) blockLightInfo[0]).startsWith(expectedBlockLightPrefix),
+                "Unexpected block-light worker thread name (LIGHT_THREADS=" + lightThreads + "): " + blockLightInfo[0]);
+        check(((Integer) blockLightInfo[1]) == Thread.NORM_PRIORITY - 1,
+                "BlockLight worker thread must have priority NORM_PRIORITY - 1, got " + blockLightInfo[1]);
+        checks += 2;
 
         String osName = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
         if (osName.contains("linux")) {
-            int serverNiceBefore = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
-            check(serverNiceBefore != Integer.MIN_VALUE, "Linux host must resolve getpriority via Panama FFM");
-            int expectedWorkerFloor = Math.max(serverNiceBefore, 10);
-            check(bgInfo[1] >= expectedWorkerFloor,
-                    "Worker-Main Linux nice must be >= " + expectedWorkerFloor + ", got " + bgInfo[1]);
-            check(lightInfo[1] >= expectedWorkerFloor,
-                    "Light worker Linux nice must be >= " + expectedWorkerFloor + ", got " + lightInfo[1]);
-            check(blockLightInfo[1] >= expectedWorkerFloor,
-                    "BlockLight worker Linux nice must be >= " + expectedWorkerFloor + ", got " + blockLightInfo[1]);
-
-            // Spawn dedicated thread to verify per-thread lowering never lowers Server thread
-            int[] probeResult = new int[3]; // [before, lowered(1/0), after]
-            Thread t1 = new Thread(() -> {
-                probeResult[0] = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
-                probeResult[1] = net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority() ? 1 : 0;
-                probeResult[2] = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
-            }, "wave18-nice-probe");
-            t1.start();
-            t1.join(5000);
-            check(!t1.isAlive(), "wave18-nice-probe thread did not finish");
-            check(probeResult[0] == serverNiceBefore,
-                    "Fresh thread must start at server nice " + serverNiceBefore + ", got " + probeResult[0]);
-            check(probeResult[1] == 1 && probeResult[2] >= expectedWorkerFloor,
-                    "lowerCurrentThreadOsPriority failed on dedicated thread: lowered=" + probeResult[1] + " after=" + probeResult[2]);
-            int serverNiceAfter = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
-            check(serverNiceAfter == serverNiceBefore,
-                    "Server thread nice MUST remain unchanged (" + serverNiceBefore + "), got " + serverNiceAfter);
-
-            // Verify -Dpillowmc.workerNice=0 opt-out leaves dedicated thread untouched
-            String prevProp = System.getProperty("pillowmc.workerNice");
-            int[] optOutResult = new int[2];
-            try {
-                System.setProperty("pillowmc.workerNice", "0");
-                Thread t2 = new Thread(() -> {
-                    optOutResult[0] = net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority() ? 1 : 0;
-                    optOutResult[1] = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
-                }, "wave18-nice-optout");
-                t2.start();
-                t2.join(5000);
-                check(!t2.isAlive(), "wave18-nice-optout thread did not finish");
-            } finally {
-                if (prevProp == null) {
-                    System.clearProperty("pillowmc.workerNice");
+            int javaFeature = Runtime.version().feature();
+            int configuredTarget = (Integer) niceTarget.invoke(null, System.getProperty("pillowmc.workerNice"));
+            if (javaFeature < 22) {
+                // Java 21 runtime: FFM native priority handles are intentionally skipped
+                check(net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice() == Integer.MIN_VALUE,
+                        "Java < 22 must return Integer.MIN_VALUE from getCurrentThreadOsNice");
+                check(!net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority(),
+                        "Java < 22 must return false from lowerCurrentThreadOsPriority");
+                checks += 2;
+            } else {
+                int serverNiceBefore = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
+                boolean nativeAccessDenied = java.lang.management.ManagementFactory.getRuntimeMXBean()
+                        .getInputArguments().stream()
+                        .anyMatch(a -> "--illegal-native-access=deny".equals(a));
+                if (nativeAccessDenied && serverNiceBefore == Integer.MIN_VALUE) {
+                    check(!net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority(),
+                            "Denied native access must fail gracefully without throwing");
+                    checks += 1;
                 } else {
-                    System.setProperty("pillowmc.workerNice", prevProp);
+                    check(serverNiceBefore != Integer.MIN_VALUE,
+                            "Linux Java 22+ host must resolve getpriority via Panama FFM");
+                    checks += 1;
+                    if (configuredTarget > 0) {
+                        int expectedWorkerFloor = Math.max(serverNiceBefore, configuredTarget);
+                        check(((Integer) bgInfo[2]) >= expectedWorkerFloor,
+                                "Worker-Main Linux nice must be >= " + expectedWorkerFloor + ", got " + bgInfo[2]);
+                        check(((Integer) lightInfo[2]) >= expectedWorkerFloor,
+                                "Light worker Linux nice must be >= " + expectedWorkerFloor + ", got " + lightInfo[2]);
+                        check(((Integer) blockLightInfo[2]) >= expectedWorkerFloor,
+                                "BlockLight worker Linux nice must be >= " + expectedWorkerFloor + ", got " + blockLightInfo[2]);
+                        checks += 3;
+                    }
+
+                    // Spawn dedicated thread to verify per-thread lowering never lowers Server thread
+                    int[] probeResult = new int[3]; // [before, lowered(1/0), after]
+                    Thread t1 = new Thread(() -> {
+                        probeResult[0] = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
+                        probeResult[1] = net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority() ? 1 : 0;
+                        probeResult[2] = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
+                    }, "wave18-nice-probe");
+                    t1.start();
+                    t1.join(5000);
+                    check(!t1.isAlive(), "wave18-nice-probe thread did not finish");
+                    check(probeResult[0] == serverNiceBefore,
+                            "Fresh thread must start at server nice " + serverNiceBefore + ", got " + probeResult[0]);
+                    if (configuredTarget > 0) {
+                        int expectedWorkerFloor = Math.max(serverNiceBefore, configuredTarget);
+                        check(probeResult[1] == 1 && probeResult[2] >= expectedWorkerFloor,
+                                "lowerCurrentThreadOsPriority failed on dedicated thread: lowered=" + probeResult[1] + " after=" + probeResult[2]);
+                    } else {
+                        check(probeResult[1] == 0 && probeResult[2] == serverNiceBefore,
+                                "Disabled workerNice must leave dedicated thread untouched: lowered=" + probeResult[1] + " after=" + probeResult[2]);
+                    }
+                    int serverNiceAfter = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
+                    check(serverNiceAfter == serverNiceBefore,
+                            "Server thread nice MUST remain unchanged (" + serverNiceBefore + "), got " + serverNiceAfter);
+                    checks += 4;
+
+                    // Verify -Dpillowmc.workerNice=0 opt-out when currently enabled
+                    if (configuredTarget > 0) {
+                        String prevProp = System.getProperty("pillowmc.workerNice");
+                        int[] optOutResult = new int[2];
+                        try {
+                            System.setProperty("pillowmc.workerNice", "0");
+                            Thread t2 = new Thread(() -> {
+                                optOutResult[0] = net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority() ? 1 : 0;
+                                optOutResult[1] = net.minecraft.util.PillowMemoryGovernor.getCurrentThreadOsNice();
+                            }, "wave18-nice-optout");
+                            t2.start();
+                            t2.join(5000);
+                            check(!t2.isAlive(), "wave18-nice-optout thread did not finish");
+                        } finally {
+                            if (prevProp == null) {
+                                System.clearProperty("pillowmc.workerNice");
+                            } else {
+                                System.setProperty("pillowmc.workerNice", prevProp);
+                            }
+                        }
+                        check(optOutResult[0] == 0 && optOutResult[1] == serverNiceBefore,
+                                "workerNice=0 opt-out must return false and preserve nice " + serverNiceBefore + ", got " + optOutResult[0] + "/" + optOutResult[1]);
+                        checks += 2;
+                    }
                 }
             }
-            check(optOutResult[0] == 0 && optOutResult[1] == serverNiceBefore,
-                    "workerNice=0 opt-out must return false and preserve nice " + serverNiceBefore + ", got " + optOutResult[0] + "/" + optOutResult[1]);
-            checks += 8;
         }
 
         return checks;

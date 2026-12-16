@@ -408,7 +408,10 @@ public final class PillowMemoryGovernor {
             return false;
         }
         try {
-            int currentNice = (int) getMh.invokeExact(LINUX_PRIO_PROCESS, 0);
+            int currentNice = readCurrentThreadOsNice(getMh);
+            if (currentNice == Integer.MIN_VALUE) {
+                return false;
+            }
             if (currentNice >= targetNice) {
                 return true;
             }
@@ -424,7 +427,8 @@ public final class PillowMemoryGovernor {
 
     /**
      * Returns the calling thread's Linux nice value via {@code getpriority(PRIO_PROCESS, 0)},
-     * or {@link Integer#MIN_VALUE} when unavailable (non-Linux, Java 21, or restricted native access).
+     * disambiguating {@code -1} against {@code /proc/thread-self/stat}, or
+     * {@link Integer#MIN_VALUE} when unavailable or on syscall error.
      */
     public static int getCurrentThreadOsNice() {
         ensureOsPriorityHandles();
@@ -433,8 +437,50 @@ public final class PillowMemoryGovernor {
             return Integer.MIN_VALUE;
         }
         try {
-            return (int) getMh.invokeExact(LINUX_PRIO_PROCESS, 0);
+            return readCurrentThreadOsNice(getMh);
         } catch (Throwable ignored) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    private static int readCurrentThreadOsNice(MethodHandle getMh) throws Throwable {
+        int raw = (int) getMh.invokeExact(LINUX_PRIO_PROCESS, 0);
+        if (raw != -1) {
+            return raw;
+        }
+        // getpriority(2) returns -1 on both error and a legitimate nice value of -1.
+        // Confirm against /proc/thread-self/stat (field 19) so errors never masquerade as -1.
+        return resolveAmbiguousLinuxNice();
+    }
+
+    private static int resolveAmbiguousLinuxNice() {
+        try {
+            String stat = java.nio.file.Files.readString(
+                    java.nio.file.Path.of("/proc/thread-self/stat"),
+                    java.nio.charset.StandardCharsets.US_ASCII
+            );
+            int parsed = parseLinuxProcStatNice(stat);
+            return parsed == -1 ? -1 : Integer.MIN_VALUE;
+        } catch (Throwable ignored) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    static int parseLinuxProcStatNice(String statLine) {
+        if (statLine == null) {
+            return Integer.MIN_VALUE;
+        }
+        int closeParen = statLine.lastIndexOf(')');
+        if (closeParen < 0 || closeParen + 2 >= statLine.length()) {
+            return Integer.MIN_VALUE;
+        }
+        String[] fields = statLine.substring(closeParen + 2).trim().split("\\s+");
+        if (fields.length <= 16) {
+            return Integer.MIN_VALUE;
+        }
+        try {
+            return Integer.parseInt(fields[16]);
+        } catch (NumberFormatException ignored) {
             return Integer.MIN_VALUE;
         }
     }
