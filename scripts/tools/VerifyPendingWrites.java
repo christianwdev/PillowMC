@@ -258,8 +258,9 @@ public final class VerifyPendingWrites {
                     return new IOWorker.PrecompressedChunk(p != null ? null : t, p);
                 });
                 await(gateEntered);
-                // Queue 130 same-region stores (triggering foreground drainIfBacklogged) + synchronize(true) behind them
-                for (int i = 1; i <= 130; i++) {
+                // Queue exactly 128 total failing same-region stores (1 gated + 127 queued) so the 128th store's
+                // foreground drain empties pendingWrites completely BEFORE synchronize(true) snapshots pendingWrites.
+                for (int i = 1; i < 128; i++) {
                     ChunkPos cp = new ChunkPos((5 << 5) + (i & 31), (5 << 5) + (i >>> 5));
                     CompoundTag t = version(100 + i);
                     byte[] p = RegionFile.tryCompressChunk(t);
@@ -361,23 +362,30 @@ public final class VerifyPendingWrites {
         Path rollbackMca = dir.resolve("r.1.0.mca");
         ChunkPos basePos = new ChunkPos(32, 0);
         CompoundTag baseTag = version(9001);
-        try (RegionFile rf = new RegionFile(info, rollbackMca, dir, true)) {
-            rf.writePrecompressed(basePos, java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(baseTag)));
+        RegionFile rfFail = new RegionFile(info, rollbackMca, dir, true);
+        try {
+            rfFail.writePrecompressed(basePos, java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(baseTag)));
             var fileField = RegionFile.class.getDeclaredField("file");
             fileField.setAccessible(true);
-            ((java.nio.channels.FileChannel) fileField.get(rf)).close();
+            ((java.nio.channels.FileChannel) fileField.get(rfFail)).close();
             List<ChunkPos> failPos = List.of(new ChunkPos(33, 0), new ChunkPos(34, 0));
             List<byte[]> failPayloads = List.of(
                     java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(version(9002))),
                     java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(version(9003))));
             boolean threw = false;
             try {
-                rf.writePrecompressedBatch(failPos, failPayloads);
+                rfFail.writePrecompressedBatch(failPos, failPayloads);
             } catch (java.io.IOException expectedIo) {
                 threw = true;
             }
             if (!threw) {
                 throw new AssertionError("writePrecompressedBatch did not throw on closed channel");
+            }
+        } finally {
+            try {
+                rfFail.close();
+            } catch (java.io.IOException ignored) {
+                // Expected because the underlying FileChannel was intentionally closed to inject write failure.
             }
         }
         try (RegionFile rf = new RegionFile(info, rollbackMca, dir, true)) {
@@ -405,13 +413,16 @@ public final class VerifyPendingWrites {
         java.util.concurrent.atomic.AtomicInteger activeWrites = new java.util.concurrent.atomic.AtomicInteger();
         activeField.set(cm, activeWrites);
 
-        List<Runnable> scheduledMainTasks = new ArrayList<>();
-        net.minecraft.util.thread.BlockableEventLoop<Runnable> fakeMainLoop = new net.minecraft.util.thread.BlockableEventLoop<>("test-main") {
-            @Override public Runnable wrapRunnable(Runnable r) { return r; }
-            @Override protected boolean shouldRun(Runnable r) { return true; }
-            @Override protected Thread getRunningThread() { return Thread.currentThread(); }
-            @Override public void schedule(Runnable r) { scheduledMainTasks.add(r); }
-        };
+        java.util.Queue<Runnable> scheduledMainTasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        // Allocate the production ServerChunkCache$MainThreadExecutor via Unsafe so this compiles identically on 1.21.11 and 26.x.
+        Class<?> mteClass = Class.forName("net.minecraft.server.level.ServerChunkCache$MainThreadExecutor");
+        Object fakeMainLoop = unsafe.allocateInstance(mteClass);
+        var outerField = mteClass.getDeclaredField("this$0");
+        outerField.setAccessible(true);
+        outerField.set(fakeMainLoop, unsafe.allocateInstance(net.minecraft.server.level.ServerChunkCache.class));
+        var pendingRunnablesField = net.minecraft.util.thread.BlockableEventLoop.class.getDeclaredField("pendingRunnables");
+        pendingRunnablesField.setAccessible(true);
+        pendingRunnablesField.set(fakeMainLoop, scheduledMainTasks);
         var mainExecField = chunkMapClass.getDeclaredField("mainThreadExecutor");
         mainExecField.setAccessible(true);
         mainExecField.set(cm, fakeMainLoop);
@@ -475,18 +486,28 @@ public final class VerifyPendingWrites {
         CompletableFuture<Void> eagerLevelWrite = new CompletableFuture<>();
         net.minecraft.world.level.chunk.LevelChunk liveLevel = (net.minecraft.world.level.chunk.LevelChunk)
                 unsafe.allocateInstance(net.minecraft.world.level.chunk.LevelChunk.class);
-        posField.set(liveLevel, new ChunkPos(8, 10));
+        ChunkPos levelPos = new ChunkPos(8, 10);
+        posField.set(liveLevel, levelPos);
         unsavedField.setBoolean(liveLevel, false);
+        var pdcField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("persistentDataContainer");
+        pdcField.setAccessible(true);
+        pdcField.set(liveLevel, new org.bukkit.craftbukkit.persistence.DirtyCraftPersistentDataContainer(
+                new org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry()));
+        List<ChunkPos> unsavedNotified = new ArrayList<>();
+        var listenerField = net.minecraft.world.level.chunk.LevelChunk.class.getDeclaredField("unsavedListener");
+        listenerField.setAccessible(true);
+        listenerField.set(liveLevel, (net.minecraft.world.level.chunk.LevelChunk.UnsavedListener) unsavedNotified::add);
 
         trackMethod.invoke(cm, liveLevel, false, eagerLevelWrite, reporter, info);
         if (activeWrites.get() != 1) throw new AssertionError("activeChunkWrites did not increment for eager LevelChunk write");
         eagerLevelWrite.completeExceptionally(new java.io.IOException("simulated eager LevelChunk failure"));
-        if (activeWrites.get() != 0 || reportedFailures.get() != 3 || unsavedField.getBoolean(liveLevel) || scheduledMainTasks.size() != 1) {
+        if (activeWrites.get() != 0 || reportedFailures.get() != 3 || unsavedField.getBoolean(liveLevel)
+                || !unsavedNotified.isEmpty() || scheduledMainTasks.size() != 1) {
             throw new AssertionError("trackWrite(unloading=false) did not defer LevelChunk.markUnsaved() onto mainThreadExecutor");
         }
-        scheduledMainTasks.remove(0).run();
-        if (!unsavedField.getBoolean(liveLevel)) {
-            throw new AssertionError("Deferred LevelChunk.markUnsaved() task did not set unsaved=true");
+        scheduledMainTasks.poll().run();
+        if (!unsavedField.getBoolean(liveLevel) || !unsavedNotified.equals(List.of(levelPos))) {
+            throw new AssertionError("Deferred LevelChunk.markUnsaved() task did not set unsaved=true and notify unsavedListener");
         }
         System.out.println("ChunkMap.trackWrite weak-ref / zero-unloading-pin / LevelChunk deferred retry passed");
     }
