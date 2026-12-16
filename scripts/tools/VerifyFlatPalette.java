@@ -457,6 +457,25 @@ public final class VerifyFlatPalette {
                 || dupSnap.paletteEntries().get(1) != db || dupSnap.rawStorage() == null || dupSnap.rawStorage().length != 256) {
             throw new AssertionError("CompactLinear duplicate collapse mismatch");
         }
+        // Verify duplicate-slot promotion wire parity: [A, B, A, C] + D -> must retain
+        // all 5 slots [A, B, A, C, D] matching Vanilla FOUR_BITS_LINEAR wire bytes!
+        var dupRegLive = PalettedContainer.unpackDirect(strategy, List.of(entries[10], entries[11], entries[10], entries[12]), dupWords);
+        if (dupRegLive == null || dupRegLive.bitsPerEntry() != 2) {
+            throw new AssertionError("Expected 2-bit CompactLinear for registered duplicate palette");
+        }
+        var dupVanilla = new PalettedContainer<>(entries[0], strategy);
+        FriendlyByteBuf dupIn = new FriendlyByteBuf(Unpooled.wrappedBuffer(encode(dupRegLive)));
+        try {
+            dupVanilla.read(dupIn);
+        } finally {
+            dupIn.release();
+        }
+        var dupGrown = dupRegLive.copy();
+        dupGrown.set(0, 0, 0, entries[13]);
+        dupVanilla.set(0, 0, 0, entries[13]);
+        if (!Arrays.equals(encode(dupVanilla), encode(dupGrown))) {
+            throw new AssertionError("CompactLinear duplicate-slot promotion diverged from Vanilla wire bytes");
+        }
         // Verify 26.4 4096-entry biome container: a 4-bit biome PackedRows with only 2 live biomes MUST narrow to 1-bit (64 longs) on packFast!
         Strategy<Object> biomeStrategy = Strategy.createForBiomes(ids);
         if (biomeStrategy.entryCount() == 4096) {

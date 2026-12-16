@@ -329,14 +329,20 @@ public final class PillowMemoryGovernor {
             final boolean largeHeap = Runtime.getRuntime().maxMemory() > 1024L * 1024L * 1024L;
             if (!largeHeap) {
                 if (maxFreeManaged) {
-                    setVmOption(hs, "MaxHeapFreeRatio", "70");
-                    appliedMaxFree = 70;
+                    if (setVmOption(hs, "MaxHeapFreeRatio", "70")) {
+                        appliedMaxFree = 70;
+                    } else {
+                        appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+                    }
                 }
                 if (minFreeManaged) {
                     int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
                     int nextMin = Math.min(40, effMax);
-                    setVmOption(hs, "MinHeapFreeRatio", Integer.toString(nextMin));
-                    appliedMinFree = nextMin;
+                    if (setVmOption(hs, "MinHeapFreeRatio", Integer.toString(nextMin))) {
+                        appliedMinFree = nextMin;
+                    } else {
+                        appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+                    }
                 }
             }
             lastWorldgenEndNanos = System.nanoTime();
@@ -369,14 +375,20 @@ public final class PillowMemoryGovernor {
             if (hs != null) {
                 // Lower MinHeapFreeRatio BEFORE MaxHeapFreeRatio so Min <= Max always holds.
                 if (minFreeManaged) {
-                    setVmOption(hs, "MinHeapFreeRatio", "5");
-                    appliedMinFree = 5;
+                    if (setVmOption(hs, "MinHeapFreeRatio", "5")) {
+                        appliedMinFree = 5;
+                    } else {
+                        appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+                    }
                 }
                 if (maxFreeManaged) {
                     int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
                     int nextMax = Math.max(20, effMin);
-                    setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax));
-                    appliedMaxFree = nextMax;
+                    if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
+                        appliedMaxFree = nextMax;
+                    } else {
+                        appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+                    }
                 }
                 if (periodicManaged && !periodicPaused) {
                     setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
@@ -410,14 +422,20 @@ public final class PillowMemoryGovernor {
                         HotSpotDiagnosticMXBean hs = getHotSpotBean();
                         if (hs != null) {
                             if (minFreeManaged) {
-                                setVmOption(hs, "MinHeapFreeRatio", "5");
-                                appliedMinFree = 5;
+                                if (setVmOption(hs, "MinHeapFreeRatio", "5")) {
+                                    appliedMinFree = 5;
+                                } else {
+                                    appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+                                }
                             }
                             if (maxFreeManaged) {
                                 int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
                                 int nextMax = Math.max(20, effMin);
-                                setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax));
-                                appliedMaxFree = nextMax;
+                                if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
+                                    appliedMaxFree = nextMax;
+                                } else {
+                                    appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+                                }
                             }
                             if (periodicManaged && !periodicPaused) {
                                 setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
@@ -477,10 +495,12 @@ public final class PillowMemoryGovernor {
         }
     }
 
-    private static void setVmOption(HotSpotDiagnosticMXBean hs, String option, String value) {
+    private static boolean setVmOption(HotSpotDiagnosticMXBean hs, String option, String value) {
         try {
             hs.setVMOption(option, value);
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 
