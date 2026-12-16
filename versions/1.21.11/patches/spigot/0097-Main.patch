@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..e8a3aa10b 100644
+index 02c6eb198..3630ce206 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,241 @@ import java.nio.file.StandardCopyOption;
@@ -283,7 +283,7 @@ index 02c6eb198..e8a3aa10b 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +329,449 @@ public class Main {
+@@ -90,16 +329,455 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -560,11 +560,15 @@ index 02c6eb198..e8a3aa10b 100644
 +    }
 +
 +    private static void launchPosixDirectChild(List<String> cmd, boolean isLinux) {
-+        final java.util.concurrent.atomic.AtomicReference<Process> childRef = new java.util.concurrent.atomic.AtomicReference<>();
-+        final java.util.concurrent.atomic.AtomicBoolean shuttingDown = new java.util.concurrent.atomic.AtomicBoolean(false);
++        final Object childLock = new Object();
++        final Process[] childHolder = new Process[1];
++        final boolean[] shuttingDown = new boolean[1];
 +        Thread forwarder = new Thread(() -> {
-+            shuttingDown.set(true);
-+            Process c = childRef.get();
++            Process c;
++            synchronized (childLock) {
++                shuttingDown[0] = true;
++                c = childHolder[0];
++            }
 +            if (c != null) {
 +                terminatePosixChildGracefully(c);
 +            }
@@ -576,26 +580,28 @@ index 02c6eb198..e8a3aa10b 100644
 +            return;
 +        }
 +        final Process child;
-+        try {
-+            ProcessBuilder pb = new ProcessBuilder(cmd);
-+            if (isLinux) {
-+                pb.environment().putIfAbsent("MALLOC_ARENA_MAX", "2");
++        synchronized (childLock) {
++            if (shuttingDown[0]) {
++                return;
 +            }
-+            pb.inheritIO();
-+            System.out.flush();
-+            System.err.flush();
-+            child = pb.start();
-+        } catch (Throwable ignored) {
 +            try {
-+                Runtime.getRuntime().removeShutdownHook(forwarder);
-+            } catch (IllegalStateException ignored2) {
++                ProcessBuilder pb = new ProcessBuilder(cmd);
++                if (isLinux) {
++                    pb.environment().putIfAbsent("MALLOC_ARENA_MAX", "2");
++                }
++                pb.inheritIO();
++                System.out.flush();
++                System.err.flush();
++                child = pb.start();
++                childHolder[0] = child;
++            } catch (Throwable ignored) {
++                try {
++                    Runtime.getRuntime().removeShutdownHook(forwarder);
++                } catch (IllegalStateException ignored2) {
++                }
++                // Only fall back to in-process URLClassLoader if child creation itself failed.
++                return;
 +            }
-+            // Only fall back to in-process URLClassLoader if child creation itself failed.
-+            return;
-+        }
-+        childRef.set(child);
-+        if (shuttingDown.get()) {
-+            terminatePosixChildGracefully(child);
 +        }
 +        int exitCode = 1;
 +        while (true) {
