@@ -2038,14 +2038,30 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         };
         for (BlockPos p : probes) {
             check(access.getBlockState(p) == level.getBlockState(p), "BulkSectionAccess mismatch at " + p);
-            check(access.getSectionBySectionCoords(p.getX() >> 4, p.getY() >> 4, p.getZ() >> 4) == access.getSection(p),
-                    "getSectionBySectionCoords mismatch at " + p);
+            int cx = p.getX() >> 4, sy = p.getY() >> 4, cz = p.getZ() >> 4;
+            net.minecraft.world.level.chunk.LevelChunkSection expectedSec =
+                    level.getChunk(cx, cz).getSection(level.getSectionIndexFromSectionY(sy));
+            check(access.getSectionBySectionCoords(cx, sy, cz) == expectedSec,
+                    "getSectionBySectionCoords independent section mismatch at " + p);
         }
+        // Negative coordinates & out-of-world Y bounds checks
+        BlockPos negPos = new BlockPos(-17, 16, -33);
+        int negCx = Math.floorDiv(negPos.getX(), 16);
+        int negSy = Math.floorDiv(negPos.getY(), 16);
+        int negCz = Math.floorDiv(negPos.getZ(), 16);
+        check(access.getSectionBySectionCoords(negCx, negSy, negCz)
+                        == level.getChunk(negCx, negCz).getSection(level.getSectionIndexFromSectionY(negSy)),
+                "getSectionBySectionCoords negative-coord mismatch");
+        check(access.getSectionBySectionCoords(0, level.getMinSectionY() - 1, 0) == null,
+                "getSectionBySectionCoords below minSectionY must return null");
+        check(access.getSectionBySectionCoords(0, level.getMaxSectionY() + 1, 0) == null,
+                "getSectionBySectionCoords above maxSectionY must return null");
         access.close();
         check(levelField.get(access) == null, "BulkSectionAccess.close() must clear level ref");
         check(inlineCountField.getInt(access) == 0, "BulkSectionAccess.close() must zero inlineCount");
         check(lastSectionField.get(access) == null, "BulkSectionAccess.close() must clear lastSection");
         Object[] inlineArr = (Object[]) inlineSectionsField.get(access);
+        check(inlineArr.length == 8, "Expected BulkSectionAccess inline cache capacity == 8, got " + inlineArr.length);
         for (int i = 0; i < inlineArr.length; ++i) {
             check(inlineArr[i] == null, "BulkSectionAccess.close() must clear inlineSections[" + i + "]");
         }
@@ -2057,12 +2073,11 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         for (BlockPos p : probes) {
             check(access.getBlockState(p) == level.getBlockState(p), "BulkSectionAccess reuse mismatch at " + p);
         }
-        check(inlineCountField.getInt(access) == inlineArr.length,
-                "Expected " + inlineArr.length + " inline acquisitions before live reset");
+        check(inlineCountField.getInt(access) == 8,
+                "Expected 8 inline acquisitions before live reset");
         Map<?, ?> overflowBeforeLiveReset = (Map<?, ?>) acquiredSectionsField.get(access);
-        int expectedOverflow = probes.length - inlineArr.length;
-        check(overflowBeforeLiveReset != null && overflowBeforeLiveReset.size() == expectedOverflow,
-                "Expected " + expectedOverflow + " overflow acquisitions before live reset");
+        check(overflowBeforeLiveReset != null && overflowBeforeLiveReset.size() == 2,
+                "Expected 2 overflow acquisitions before live reset");
 
         // Live reset WITHOUT prior close(): must release prior acquisitions and clear overflow map cleanly
         access.reset(level);
@@ -2084,21 +2099,46 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
     private int verifyWave12MemoryAndDataLayer(ServerLevel level) throws Exception {
         int checks = 0;
 
-        // 16a. DataLayer.copyInto() across all 5 representations + short-buffer rejection
+        // 16a. DataLayer.copyInto() across all 5 representations against independent ground-truth byte arrays
+        byte[] emptyTruth = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+        byte[] full15Truth = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+        java.util.Arrays.fill(full15Truth, (byte) 0xFF);
+
         byte[] indexedSrc = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
         for (int row = 0; row < 256; ++row) {
             byte pat = (byte) ((row & 3) * 0x21 + 0x13);
             java.util.Arrays.fill(indexedSrc, row * 8, row * 8 + 8, pat);
         }
-        net.minecraft.world.level.chunk.DataLayer indexedLayer = net.minecraft.world.level.chunk.DataLayer.fromStorage(indexedSrc);
+        net.minecraft.world.level.chunk.DataLayer indexedLayer = net.minecraft.world.level.chunk.DataLayer.fromStorage(indexedSrc.clone());
 
+        // 128 distinct 8-byte rows in [512..1536) (> 64 INDEXED dictionary cap) with uniform prefix & suffix -> forces trimmed!
         byte[] trimmedSrc = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
         java.util.Arrays.fill(trimmedSrc, 0, 512, (byte) 0x33);
-        for (int i = 512; i < 1536; ++i) {
-            trimmedSrc[i] = (byte) ((i * 37 + 11) & 0xFF);
+        for (int row = 64; row < 192; ++row) {
+            int base = row * 8;
+            trimmedSrc[base] = (byte) (row & 0xFF);
+            trimmedSrc[base + 1] = (byte) ((row * 7 + 3) & 0xFF);
+            trimmedSrc[base + 2] = (byte) ((row * 13 + 5) & 0xFF);
+            trimmedSrc[base + 3] = (byte) ((row * 29 + 11) & 0xFF);
+            trimmedSrc[base + 4] = (byte) ((row ^ 0x5A) & 0xFF);
+            trimmedSrc[base + 5] = (byte) (((row * 3) ^ 0xA5) & 0xFF);
+            trimmedSrc[base + 6] = (byte) ((row + 91) & 0xFF);
+            trimmedSrc[base + 7] = (byte) ((255 - row) & 0xFF);
         }
         java.util.Arrays.fill(trimmedSrc, 1536, 2048, (byte) 0xCC);
-        net.minecraft.world.level.chunk.DataLayer trimmedLayer = net.minecraft.world.level.chunk.DataLayer.fromStorage(trimmedSrc);
+        net.minecraft.world.level.chunk.DataLayer trimmedLayer = net.minecraft.world.level.chunk.DataLayer.fromStorage(trimmedSrc.clone());
+
+        Field dlDataField = net.minecraft.world.level.chunk.DataLayer.class.getDeclaredField("data");
+        Field dlStartField = net.minecraft.world.level.chunk.DataLayer.class.getDeclaredField("start");
+        dlDataField.setAccessible(true);
+        dlStartField.setAccessible(true);
+        byte[] indexedBacking = (byte[]) dlDataField.get(indexedLayer);
+        byte[] trimmedBacking = (byte[]) dlDataField.get(trimmedLayer);
+        check(indexedBacking != null && indexedBacking.length < 2048 && dlStartField.getShort(indexedLayer) == -1,
+                "indexedLayer must use INDEXED compact representation");
+        check(trimmedBacking != null && trimmedBacking.length < 2048 && dlStartField.getShort(trimmedLayer) > 0,
+                "trimmedLayer must use trimmed (non-INDEXED) compact representation, start=" + dlStartField.getShort(trimmedLayer));
+        checks += 2;
 
         byte[] denseSrc = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
         java.util.Random rng = new java.util.Random(120012L);
@@ -2112,11 +2152,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             trimmedLayer,
             denseLayer
         };
+        byte[][] truths = { emptyTruth, full15Truth, indexedSrc, trimmedSrc, denseSrc };
         byte[] dst = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
-        for (net.minecraft.world.level.chunk.DataLayer dl : layers) {
+        for (int li = 0; li < layers.length; ++li) {
             java.util.Arrays.fill(dst, (byte) 0xA5);
-            dl.copyInto(dst);
-            check(java.util.Arrays.equals(dst, dl.copyData()), "DataLayer.copyInto mismatch");
+            layers[li].copyInto(dst);
+            check(java.util.Arrays.equals(dst, truths[li]), "DataLayer.copyInto mismatch on representation #" + li);
             checks++;
         }
         boolean shortRejected = false;
@@ -2128,17 +2169,21 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(shortRejected, "DataLayer.copyInto must reject buffers shorter than 2048 bytes");
         checks++;
 
-        // 16b. DataLayer.mergeMaxFrom() zero-alloc paths for INDEXED and trimmed compact layers
-        for (net.minecraft.world.level.chunk.DataLayer compactOther : new net.minecraft.world.level.chunk.DataLayer[]{indexedLayer, trimmedLayer}) {
+        // 16b. DataLayer.mergeMaxFrom() zero-alloc paths, self-merge, source preservation & no-op return values
+        net.minecraft.world.level.chunk.DataLayer[] compactOthers = { indexedLayer, trimmedLayer };
+        byte[][] compactTruths = { indexedSrc, trimmedSrc };
+        byte[][] compactBackings = { indexedBacking, trimmedBacking };
+        for (int ci = 0; ci < compactOthers.length; ++ci) {
+            net.minecraft.world.level.chunk.DataLayer compactOther = compactOthers[ci];
+            byte[] otherTruth = compactTruths[ci];
             byte[] baseArr = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
             rng.nextBytes(baseArr);
             net.minecraft.world.level.chunk.DataLayer target = new net.minecraft.world.level.chunk.DataLayer(baseArr.clone());
-            byte[] otherExpanded = compactOther.copyData();
             boolean expChanged = false;
             byte[] expected = baseArr.clone();
             for (int i = 0; i < 2048; ++i) {
                 int aLo = expected[i] & 0xF, aHi = (expected[i] >>> 4) & 0xF;
-                int bLo = otherExpanded[i] & 0xF, bHi = (otherExpanded[i] >>> 4) & 0xF;
+                int bLo = otherTruth[i] & 0xF, bHi = (otherTruth[i] >>> 4) & 0xF;
                 int mLo = Math.max(aLo, bLo), mHi = Math.max(aHi, bHi);
                 byte m = (byte) (mLo | (mHi << 4));
                 if (m != expected[i]) expChanged = true;
@@ -2146,11 +2191,27 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
             boolean gotChanged = target.mergeMaxFrom(compactOther);
             check(gotChanged == expChanged, "DataLayer.mergeMaxFrom changed flag mismatch");
-            check(java.util.Arrays.equals(target.copyData(), expected), "DataLayer.mergeMaxFrom nibble parity mismatch");
-            checks += 2;
+            check(java.util.Arrays.equals(target.getData(), expected), "DataLayer.mergeMaxFrom nibble parity mismatch");
+            // Merging again into the same result must report unchanged (false)
+            check(!target.mergeMaxFrom(compactOther), "Second identical mergeMaxFrom must return false");
+            // Source compact layer must remain untouched & unexpanded
+            check(dlDataField.get(compactOther) == compactBackings[ci], "mergeMaxFrom must not expand/mutate source backing");
+            // Self-merge must return false and keep compact backing intact
+            check(!compactOther.mergeMaxFrom(compactOther), "Self mergeMaxFrom must return false");
+            check(dlDataField.get(compactOther) == compactBackings[ci], "Self mergeMaxFrom must keep compact backing");
+            checks += 6;
         }
+        // No-op return-value edge cases: explicit all-0xFF + uniform 15, and empty + explicit all-0
+        net.minecraft.world.level.chunk.DataLayer explicitFull15 = new net.minecraft.world.level.chunk.DataLayer(full15Truth.clone());
+        check(!explicitFull15.mergeMaxFrom(new net.minecraft.world.level.chunk.DataLayer(15)),
+                "Explicit all-0xFF merged with uniform 15 must return false");
+        net.minecraft.world.level.chunk.DataLayer emptyDst = new net.minecraft.world.level.chunk.DataLayer(0);
+        net.minecraft.world.level.chunk.DataLayer explicitZero = new net.minecraft.world.level.chunk.DataLayer(emptyTruth.clone());
+        check(!emptyDst.mergeMaxFrom(explicitZero),
+                "Empty DataLayer merged with explicit all-0 must return false");
+        checks += 2;
 
-        // 16c. SectionStorage / PoiManager: zero Optional.empty() bloat + clean empty chunk eviction + trim
+        // 16c. SectionStorage / PoiManager: zero Optional.empty() bloat, out-of-range parity, eviction, reload & prefetch eviction
         net.minecraft.world.entity.ai.village.poi.PoiManager poi = level.getPoiManager();
         Field storageField = net.minecraft.world.level.chunk.storage.SectionStorage.class.getDeclaredField("storage");
         storageField.setAccessible(true);
@@ -2162,6 +2223,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         int testCx = 51234, testCz = -51234;
         long testCk = (testCx & 0xFFFFFFFFL) | ((testCz & 0xFFFFFFFFL) << 32);
         long testSecKey = net.minecraft.core.SectionPos.asLong(testCx, level.getMinSectionY(), testCz);
+        long outOfRangeSecKey = net.minecraft.core.SectionPos.asLong(testCx, level.getMinSectionY() - 1, testCz);
         check(getSectionM.invoke(poi, testSecKey) == null, "Unloaded far POI section must return null before unpack");
         boolean hasData = poi.ensureChunkUnpackedHasData(new net.minecraft.world.level.ChunkPos(testCx, testCz));
         check(!hasData, "Far empty chunk should have no POI data");
@@ -2170,13 +2232,46 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         Object unpackedOpt = getSectionM.invoke(poi, testSecKey);
         check(unpackedOpt instanceof java.util.Optional<?> o && o.isEmpty(),
                 "SectionStorage.get() must return Optional.empty() for unpacked empty chunk");
+        check(getSectionM.invoke(poi, outOfRangeSecKey) == null,
+                "SectionStorage.get() must return null for out-of-range section Y even on unpacked chunk");
         check(poi.evictCleanEmptyChunk(testCk), "evictCleanEmptyChunk must evict clean empty far chunk");
         check(getSectionM.invoke(poi, testSecKey) == null,
                 "Evicted clean empty POI section must return null until re-unpacked");
+        // Re-read after eviction must cleanly restore Optional.empty()
+        check(!poi.ensureChunkUnpackedHasData(new net.minecraft.world.level.ChunkPos(testCx, testCz)),
+                "Re-unpack after eviction must still report empty");
+        check(getSectionM.invoke(poi, testSecKey) instanceof java.util.Optional<?> o2 && o2.isEmpty(),
+                "Re-unpack after eviction must restore Optional.empty()");
+        check(poi.evictCleanEmptyChunk(testCk), "Second eviction must succeed");
+        // Completed empty prefetch followed immediately by eviction must evict cleanly
+        poi.prefetch(new net.minecraft.world.level.ChunkPos(testCx, testCz)).join();
+        check(poi.evictCleanEmptyChunk(testCk), "Completed empty prefetch must evict immediately on unload");
+        check(getSectionM.invoke(poi, testSecKey) == null, "Evicted prefetched empty chunk must return null");
         level.getChunkSource().chunkMap.trimUnloadedMapsIfIdle();
-        checks += 6;
+        checks += 12;
 
-        // 16d. PillowMemoryGovernor.onPregenFinished(): immediate exit when active==0, no premature exit while active>0
+        // 16d. StructureCheck: resident empty chunk survives emptyLoadedChunks rollover and clears on unload
+        Field scField = ServerLevel.class.getDeclaredField("structureCheck");
+        scField.setAccessible(true);
+        net.minecraft.world.level.levelgen.structure.StructureCheck sc =
+                (net.minecraft.world.level.levelgen.structure.StructureCheck) scField.get(level);
+        Field resEmptyField = net.minecraft.world.level.levelgen.structure.StructureCheck.class.getDeclaredField("residentEmptyChunks");
+        Field emptyLoadedField = net.minecraft.world.level.levelgen.structure.StructureCheck.class.getDeclaredField("emptyLoadedChunks");
+        resEmptyField.setAccessible(true);
+        emptyLoadedField.setAccessible(true);
+        net.minecraft.world.level.ChunkPos residentPos = new net.minecraft.world.level.ChunkPos(0, 0);
+        long residentKey = (0L & 0xFFFFFFFFL);
+        level.getChunk(0, 0);
+        sc.onStructureLoad(residentPos, java.util.Collections.emptyMap());
+        it.unimi.dsi.fastutil.longs.LongOpenHashSet resSet = (it.unimi.dsi.fastutil.longs.LongOpenHashSet) resEmptyField.get(sc);
+        check(resSet.contains(residentKey), "Resident empty chunk must be tracked in residentEmptyChunks");
+        sc.onChunkUnload(residentKey);
+        check(!resSet.contains(residentKey), "onChunkUnload must remove chunk from residentEmptyChunks");
+        // Re-record resident (0,0) empty so live server state stays accurate
+        sc.onStructureLoad(residentPos, java.util.Collections.emptyMap());
+        checks += 2;
+
+        // 16e. PillowMemoryGovernor.onPregenFinished(): immediate exit when active==0, no premature exit while active>0
         boolean activeToken = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
         boolean activeToken2 = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
         try {
@@ -2186,6 +2281,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
                 check(net.minecraft.util.PillowMemoryGovernor.isWorldgenBurstRelaxed(),
                         "onPregenFinished() must NOT exit burst while worldgen workers are active");
+                checks += 2;
             }
         } finally {
             net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkEnd(activeToken2);
@@ -2194,7 +2290,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
         check(!net.minecraft.util.PillowMemoryGovernor.isWorldgenBurstRelaxed(),
                 "onPregenFinished() must immediately exit worldgen burst when active workers == 0");
-        checks += 3;
+        checks++;
 
         return checks;
     }

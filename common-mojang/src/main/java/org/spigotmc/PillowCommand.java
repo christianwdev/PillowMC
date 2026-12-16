@@ -1445,6 +1445,68 @@ public class PillowCommand extends Command {
             }
         }
 
+        private final java.util.concurrent.atomic.AtomicBoolean terminalCleanupDone = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        private void finishTerminalMemoryCleanupNow() {
+            if (!terminalCleanupDone.compareAndSet(false, true)) {
+                return;
+            }
+            if (ACTIVE_JOB.get() != null) {
+                return;
+            }
+            try {
+                MinecraftServer srv = this.level.getServer();
+                ServerChunkCache cache = this.level.getChunkSource();
+                if (cache != null && !cache.isClosed()
+                        && (srv == null || (srv.isRunning() && !srv.isStopped() && srv.getLevel(this.level.dimension()) == this.level))) {
+                    cache.chunkMap.trimUnloadedMapsIfIdle();
+                }
+            } catch (Throwable ignored) {
+            }
+            net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
+        }
+
+        private void schedulePostCancelCleanup(ServerChunkCache cache) {
+            MinecraftServer srv = this.level.getServer();
+            if (cache == null || cache.isClosed()
+                    || (srv != null && (!srv.isRunning() || srv.isStopped() || srv.getLevel(this.level.dimension()) != this.level))) {
+                finishTerminalMemoryCleanupNow();
+                return;
+            }
+            try {
+                cache.pollTask();
+                cache.chunkMap.drainUnloads(() -> true);
+                var pending = cache.chunkMap.pendingPregenUnloads(minCx, minCz, maxCx, maxCz);
+                if (pending == null || pending.isDone()) {
+                    finishTerminalMemoryCleanupNow();
+                    return;
+                }
+                pending.whenComplete((ignored, err) -> {
+                    MinecraftServer s = this.level.getServer();
+                    if (s == null || !s.isRunning() || s.isStopped()) {
+                        finishTerminalMemoryCleanupNow();
+                        return;
+                    }
+                    try {
+                        s.schedule(new TickTask(s.getTickCount(), () -> {
+                            try {
+                                ServerChunkCache c = this.level.getChunkSource();
+                                if (c != null && !c.isClosed() && s.getLevel(this.level.dimension()) == this.level) {
+                                    c.chunkMap.drainUnloads(() -> true);
+                                }
+                            } catch (Throwable ignored2) {
+                            }
+                            finishTerminalMemoryCleanupNow();
+                        }));
+                    } catch (java.util.concurrent.RejectedExecutionException ignored2) {
+                        finishTerminalMemoryCleanupNow();
+                    }
+                });
+            } catch (Throwable ignored) {
+                finishTerminalMemoryCleanupNow();
+            }
+        }
+
         private synchronized void releaseTickets() {
             if (finished) return;
             ServerChunkCache cache = level.getChunkSource();
@@ -1457,6 +1519,7 @@ public class PillowCommand extends Command {
                 writes.clear();
                 finished = true;
                 ACTIVE_JOB.compareAndSet(this, null);
+                schedulePostCancelCleanup(cache);
             }
         }
 
@@ -1584,14 +1647,7 @@ public class PillowCommand extends Command {
             this.finalWallSec = (System.nanoTime() - this.startNs) / 1e9;
             this.finished = true;
             ACTIVE_JOB.compareAndSet(this, null);
-            try {
-                ServerChunkCache cache = this.level.getChunkSource();
-                if (cache != null && !cache.isClosed()) {
-                    cache.chunkMap.trimUnloadedMapsIfIdle();
-                }
-            } catch (Throwable ignored) {
-            }
-            net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
+            finishTerminalMemoryCleanupNow();
 
             double cps = this.totalTargetChunks / Math.max(1e-6, this.finalWallSec);
             String doneMsg = String.format(Locale.ROOT,

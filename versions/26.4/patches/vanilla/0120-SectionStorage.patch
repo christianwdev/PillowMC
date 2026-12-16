@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
-index b0af670..01b7267 100644
+index b0af670..dbd4ca2 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
 @@ -48,6 +48,21 @@ public class SectionStorage<R, P> implements AutoCloseable {
@@ -24,7 +24,7 @@ index b0af670..01b7267 100644
      private final LongLinkedOpenHashSet dirtyChunks = new LongLinkedOpenHashSet();
      private final Codec<P> codec;
      private final Function<R, P> packer;
-@@ -57,6 +72,13 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -57,7 +72,16 @@ public class SectionStorage<R, P> implements AutoCloseable {
      private final ChunkIOErrorReporter errorReporter;
      protected final LevelHeightAccessor levelHeightAccessor;
      private final LongSet loadedChunks = new LongOpenHashSet();
@@ -36,9 +36,12 @@ index b0af670..01b7267 100644
 +    private final boolean useSectionMask;
 +    private final int maskMinSectionY;
      private final Long2ObjectMap<CompletableFuture<Optional<SectionStorage.PackedChunk<P>>>> pendingLoads = new Long2ObjectOpenHashMap();
++    // PillowMC: chunks unloaded while a POI read was still in-flight; dropped when the read completes empty.
++    private final LongOpenHashSet pendingEvictChunks = new LongOpenHashSet();
      private final Object loadLock = new Object();
  
-@@ -69,9 +91,48 @@ public class SectionStorage<R, P> implements AutoCloseable {
+     public SectionStorage(SimpleRegionStorage simpleRegionStorage, Codec<P> codec, Function<R, P> packer, BiFunction<P, Runnable, R> unpacker, Function<Runnable, R> factory, HolderGetter.Provider registryAccess, ChunkIOErrorReporter errorReporter, LevelHeightAccessor levelHeightAccessor) {
+@@ -69,9 +93,48 @@ public class SectionStorage<R, P> implements AutoCloseable {
          this.registryAccess = registryAccess;
          this.errorReporter = errorReporter;
          this.levelHeightAccessor = levelHeightAccessor;
@@ -87,16 +90,27 @@ index b0af670..01b7267 100644
          LongIterator longiterator = this.dirtyChunks.iterator();
  
          while (((LongIterator) longiterator).hasNext() && haveTime.getAsBoolean()) {
-@@ -95,7 +156,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -94,10 +157,16 @@ public class SectionStorage<R, P> implements AutoCloseable {
+ 
                  if (optional != null) {
                      long i = long2objectmap_entry.getLongKey();
- 
+-
 -                    this.unpackChunk(ChunkPos.unpack(i), (SectionStorage.PackedChunk) optional.orElse((Object) null));
-+                    this.unpackChunk(ChunkPos.unpack(i), optional.orElse(null));
++                    boolean deferEvict = this.pendingEvictChunks.remove(i);
                      iterator.remove();
-                     this.loadedChunks.add(i);
+-                    this.loadedChunks.add(i);
++                    if (deferEvict && optional.isEmpty() && this.isChunkCleanAndEmpty(i)) {
++                        this.loadedChunks.remove(i);
++                        this.unpackedChunks.remove(i);
++                        this.onChunkEvicted(i);
++                    } else {
++                        this.unpackChunk(ChunkPos.unpack(i), optional.orElse(null));
++                        this.loadedChunks.add(i);
++                    }
                  }
-@@ -105,6 +166,10 @@ public class SectionStorage<R, P> implements AutoCloseable {
+             }
+ 
+@@ -105,6 +174,10 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      public void flushAll() {
@@ -107,7 +121,7 @@ index b0af670..01b7267 100644
          if (!this.dirtyChunks.isEmpty()) {
              this.dirtyChunks.forEach((i) -> {
                  this.writeChunk(ChunkPos.unpack(i));
-@@ -115,11 +180,65 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -115,11 +188,118 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      public boolean hasWork() {
@@ -121,16 +135,17 @@ index b0af670..01b7267 100644
 +        if (opt != null) {
 +            return opt;
 +        }
++        if (this.outsideStoredRange(sectionPos)) {
++            return null;
++        }
 +        long chunkKey = ChunkPos.pack(SectionPos.x(sectionPos), SectionPos.z(sectionPos));
 +        return this.unpackedChunks.contains(chunkKey) ? Optional.empty() : null;
 +    }
 +
-+    /**
-+     * PillowMC: evicts clean, empty unpacked chunks from tracking sets when their chunk unloads so
-+     * PoiManager/SectionStorage memory stays bounded even after pregenerating hundreds of thousands of chunks.
-+     * Main-thread only. Returns true if the chunk was evicted.
-+     */
-+    public boolean evictCleanEmptyChunk(long chunkKey) {
++    protected void onChunkEvicted(long chunkKey) {
++    }
++
++    private boolean isChunkCleanAndEmpty(long chunkKey) {
 +        if (!this.failedWrites.isEmpty() || this.dirtyChunks.contains(chunkKey) || this.retryChunks.contains(chunkKey)) {
 +            return false;
 +        }
@@ -147,35 +162,87 @@ index b0af670..01b7267 100644
 +                }
 +            }
 +        }
-+        if (!this.deferredWrites.isEmpty() && this.deferredWrites.contains(ChunkPos.unpack(chunkKey))) {
++        return this.deferredWrites.isEmpty() || !this.deferredWrites.contains(ChunkPos.unpack(chunkKey));
++    }
++
++    /**
++     * PillowMC: evicts clean, empty unpacked chunks from tracking sets when their chunk unloads so
++     * PoiManager/SectionStorage memory stays bounded even after pregenerating hundreds of thousands of chunks.
++     * Main-thread only. Returns true if the chunk was evicted.
++     */
++    public boolean evictCleanEmptyChunk(long chunkKey) {
++        if (!this.isChunkCleanAndEmpty(chunkKey)) {
++            synchronized (this.loadLock) {
++                this.pendingEvictChunks.remove(chunkKey);
++            }
 +            return false;
 +        }
 +        synchronized (this.loadLock) {
-+            if (this.pendingLoads.containsKey(chunkKey)) {
++            CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> pending = this.pendingLoads.get(chunkKey);
++            if (pending != null) {
++                if (pending.isDone() && !pending.isCompletedExceptionally()) {
++                    Optional<SectionStorage.PackedChunk<P>> opt = pending.getNow(null);
++                    if (opt != null && opt.isEmpty()) {
++                        this.pendingLoads.remove(chunkKey);
++                        this.pendingEvictChunks.remove(chunkKey);
++                        this.loadedChunks.remove(chunkKey);
++                        this.unpackedChunks.remove(chunkKey);
++                        this.onChunkEvicted(chunkKey);
++                        return true;
++                    }
++                }
++                this.pendingEvictChunks.add(chunkKey);
 +                return false;
 +            }
++            this.pendingEvictChunks.remove(chunkKey);
 +            this.loadedChunks.remove(chunkKey);
 +        }
 +        this.unpackedChunks.remove(chunkKey);
++        this.onChunkEvicted(chunkKey);
 +        return true;
 +    }
 +
 +    /** PillowMC: trims sparse backing arrays after large chunk-unload / pregen bursts. Main-thread only. */
 +    public void trimCleanMaps() {
++        synchronized (this.loadLock) {
++            if (!this.pendingEvictChunks.isEmpty()) {
++                LongIterator it = this.pendingEvictChunks.iterator();
++                while (it.hasNext()) {
++                    long ck = it.nextLong();
++                    CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> pending = this.pendingLoads.get(ck);
++                    if (pending == null) {
++                        it.remove();
++                        if (this.isChunkCleanAndEmpty(ck)) {
++                            this.loadedChunks.remove(ck);
++                            this.unpackedChunks.remove(ck);
++                            this.onChunkEvicted(ck);
++                        }
++                    } else if (pending.isDone() && !pending.isCompletedExceptionally()) {
++                        Optional<SectionStorage.PackedChunk<P>> opt = pending.getNow(null);
++                        if (opt != null && opt.isEmpty() && this.isChunkCleanAndEmpty(ck)) {
++                            this.pendingLoads.remove(ck);
++                            it.remove();
++                            this.loadedChunks.remove(ck);
++                            this.unpackedChunks.remove(ck);
++                            this.onChunkEvicted(ck);
++                        }
++                    }
++                }
++            }
++            this.pendingEvictChunks.trim(Math.max(64, this.pendingEvictChunks.size() * 2));
++            if (this.loadedChunks instanceof LongOpenHashSet set) {
++                set.trim(Math.max(256, set.size() * 2));
++            }
++        }
 +        this.unpackedChunks.trim(Math.max(256, this.unpackedChunks.size() * 2));
 +        if (this.storage instanceof Long2ObjectOpenHashMap<Optional<R>> map) {
 +            map.trim(Math.max(256, map.size() * 2));
 +        }
 +        this.nonEmptySectionMask.trim(Math.max(256, this.nonEmptySectionMask.size() * 2));
-+        synchronized (this.loadLock) {
-+            if (this.loadedChunks instanceof LongOpenHashSet set) {
-+                set.trim(Math.max(256, set.size() * 2));
-+            }
-+        }
      }
  
      protected Optional<R> getOrLoad(long sectionPos) {
-@@ -162,18 +281,45 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -162,18 +342,46 @@ public class SectionStorage<R, P> implements AutoCloseable {
                  });
  
                  this.storage.put(sectionPos, Optional.of(r0));
@@ -201,6 +268,7 @@ index b0af670..01b7267 100644
 +    private @Nullable CompletableFuture<?> prefetch(int x, int z, @Nullable ChunkPos posOrNull) {
          synchronized (this.loadLock) {
              long k = ChunkPos.pack(x, z);
++            this.pendingEvictChunks.remove(k);
  
 -            return this.loadedChunks.contains(k) ? null : (CompletableFuture) this.pendingLoads.computeIfAbsent(k, (l) -> {
 -                return this.tryRead(new ChunkPos(x, z));
@@ -224,7 +292,15 @@ index b0af670..01b7267 100644
          }
      }
  
-@@ -197,14 +343,35 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -182,6 +390,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+         CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> completablefuture;
+ 
+         synchronized (this.loadLock) {
++            this.pendingEvictChunks.remove(i);
+             if (!this.loadedChunks.add(i)) {
+                 return;
+             }
+@@ -197,14 +406,35 @@ public class SectionStorage<R, P> implements AutoCloseable {
          }
      }
  
@@ -262,7 +338,7 @@ index b0af670..01b7267 100644
              if (throwable instanceof CompletionException) {
                  throwable = throwable.getCause();
              }
-@@ -220,11 +387,8 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -220,11 +450,8 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      private void unpackChunk(ChunkPos pos, SectionStorage.@Nullable PackedChunk<P> packedChunk) {
@@ -276,7 +352,7 @@ index b0af670..01b7267 100644
              boolean flag = packedChunk.versionChanged();
  
              for (int j = this.levelHeightAccessor.getMinSectionY(); j <= this.levelHeightAccessor.getMaxSectionY(); ++j) {
-@@ -235,31 +399,42 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -235,31 +462,42 @@ public class SectionStorage<R, P> implements AutoCloseable {
                      });
                  });
  
@@ -325,7 +401,7 @@ index b0af670..01b7267 100644
          }
  
      }
-@@ -303,7 +478,8 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -303,7 +541,8 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      public void flush(ChunkPos chunkPos) {
@@ -335,7 +411,7 @@ index b0af670..01b7267 100644
              this.writeChunk(chunkPos);
          }
  
-@@ -324,7 +500,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -324,7 +563,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
  
              for (int i = levelHeightAccessor.getMinSectionY(); i <= levelHeightAccessor.getMaxSectionY(); ++i) {
                  Optional<T> optional = optionaldynamic.get(Integer.toString(i)).result().flatMap((dynamic2) -> {

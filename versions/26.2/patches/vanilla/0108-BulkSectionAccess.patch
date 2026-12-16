@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java b/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
-index 86f6335..70ea419 100644
+index 86f6335..78a0934 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/BulkSectionAccess.java
 @@ -12,33 +12,83 @@ import org.jspecify.annotations.Nullable;
@@ -102,35 +102,72 @@ index 86f6335..70ea419 100644
          } else {
              return null;
          }
-@@ -59,13 +109,26 @@ public class BulkSectionAccess implements AutoCloseable {
+@@ -59,13 +109,61 @@ public class BulkSectionAccess implements AutoCloseable {
      }
  
      public void close() {
 -        ObjectIterator objectiterator = this.acquiredSections.values().iterator();
-+        for (int idx = 0, cnt = this.inlineCount; idx < cnt; ++idx) {
-+            LevelChunkSection sec = this.inlineSections[idx];
-+            this.inlineSections[idx] = null;
-+            if (sec != null) {
-+                sec.release();
-+            }
-+        }
-+        this.inlineCount = 0;
-+        if (this.acquiredSections != null && !this.acquiredSections.isEmpty()) {
-+            ObjectIterator<LevelChunkSection> objectiterator = this.acquiredSections.values().iterator();
- 
+-
 -        while (objectiterator.hasNext()) {
 -            LevelChunkSection levelchunksection = (LevelChunkSection) objectiterator.next();
-+            while (objectiterator.hasNext()) {
-+                LevelChunkSection levelchunksection = objectiterator.next();
- 
+-
 -            levelchunksection.release();
-+                levelchunksection.release();
++        Throwable failure = null;
++        try {
++            for (int idx = 0, cnt = this.inlineCount; idx < cnt; ++idx) {
++                LevelChunkSection sec = this.inlineSections[idx];
++                this.inlineSections[idx] = null;
++                if (sec != null) {
++                    try {
++                        sec.release();
++                    } catch (Throwable t) {
++                        if (failure == null) {
++                            failure = t;
++                        } else {
++                            failure.addSuppressed(t);
++                        }
++                    }
++                }
 +            }
-+            this.acquiredSections.clear();
++            this.inlineCount = 0;
++            if (this.acquiredSections != null && !this.acquiredSections.isEmpty()) {
++                ObjectIterator<LevelChunkSection> objectiterator = this.acquiredSections.values().iterator();
++
++                while (objectiterator.hasNext()) {
++                    LevelChunkSection levelchunksection = objectiterator.next();
++                    try {
++                        levelchunksection.release();
++                    } catch (Throwable t) {
++                        if (failure == null) {
++                            failure = t;
++                        } else {
++                            failure.addSuppressed(t);
++                        }
++                    }
++                }
++                this.acquiredSections.clear();
++            }
++        } finally {
++            for (int idx = 0; idx < this.inlineCount; ++idx) {
++                this.inlineSections[idx] = null;
++            }
++            this.inlineCount = 0;
++            if (this.acquiredSections != null) {
++                this.acquiredSections.clear();
++            }
++            this.lastSection = null;
++            this.lastSectionKey = Long.MAX_VALUE;
++            this.level = null;
++        }
++        if (failure != null) {
++            if (failure instanceof RuntimeException re) {
++                throw re;
++            }
++            if (failure instanceof Error err) {
++                throw err;
++            }
++            throw new RuntimeException(failure);
          }
 -
-+        this.lastSection = null;
-+        this.lastSectionKey = Long.MAX_VALUE;
-+        this.level = null;
      }
  }
