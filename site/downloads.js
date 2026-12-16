@@ -20,14 +20,21 @@ function launchCommands({platform, heap, profile, native, jar, java = '25+'}) {
   return {setup, launch:[...args, '-jar', jar, '--nogui'].join(' ')};
 }
 
+function releaseChannel(build) {
+  if (!build.prerelease) return 'Stable';
+  if (/(?:^|[-.])rc(?=\d|[-.]|$)/i.test(build.tag)) return 'RC';
+  if (/(?:^|[-.])(?:beta|b)(?=\d|[-.]|$)/i.test(build.tag)) return 'Beta';
+  return 'Pre-release';
+}
+
 function publishedBuilds(releases, repo, version) {
   const base = 'https://github.com/' + repo;
   const rows = [];
   for (const release of releases) {
     const tag = release?.tag_name;
+    const publishedMs = typeof release?.published_at === 'string' ? Date.parse(release.published_at) : NaN;
     if (release?.draft || typeof tag !== 'string' || !/^[\w-][\w.-]*$/.test(tag) ||
-        !Array.isArray(release.assets) || typeof release.published_at !== 'string' ||
-        !Number.isFinite(Date.parse(release.published_at))) continue;
+        !Array.isArray(release.assets) || !Number.isFinite(publishedMs)) continue;
     const root = base + '/releases/download/' + tag + '/';
     const find = name => release.assets.find(asset => asset?.name === name &&
       asset.browser_download_url === root + name && (!asset.state || asset.state === 'uploaded'));
@@ -40,10 +47,20 @@ function publishedBuilds(releases, repo, version) {
     const digest = typeof jar.digest === 'string' ? jar.digest : '';
     const sha = digest.match(/^sha256:([0-9a-f]{64})$/i)?.[1] ||
       notes.split('\n').find(line => line.includes(jar.name) && /sha-256/i.test(line))?.match(/\b[0-9a-f]{64}\b/i)?.[0];
-    rows.push({tag, date:release.published_at.slice(0,10), prerelease:release.prerelease,
+    rows.push({tag, date:release.published_at.slice(0,10), publishedMs, prerelease:release.prerelease,
       commit, history:base + (commit ? '/commit/' + commit : '/commits/' + tag),
       sha, checksum:find(jar.name + '.sha256')?.browser_download_url,
       changelog:base + '/releases/tag/' + tag, download:jar.browser_download_url});
   }
-  return rows;
+  rows.sort((a, b) => b.publishedMs - a.publishedMs);
+  return rows.map(({publishedMs, ...rest}) => rest);
+}
+
+function latestBuildsByVersion(releases, repo, versions) {
+  const latest = {};
+  for (const version of versions) {
+    const [first] = publishedBuilds(releases || [], repo, version);
+    if (first) latest[version.minecraft] = first;
+  }
+  return latest;
 }

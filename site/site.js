@@ -33,7 +33,17 @@ function setMetric(id, label, hintText) {
 // --- Downloads & Launch Command Builder ---
 const catalog = JSON.parse(byId('catalog').textContent);
 let version = catalog.versions[0];
-let releases;
+const snapshotReleases = Array.isArray(catalog.published) && catalog.published.length ? catalog.published : null;
+let releases = snapshotReleases || undefined;
+
+function selectVersion(target) {
+  version = target;
+  for (const b of byId('versions').querySelectorAll('button')) {
+    b.setAttribute('aria-pressed', String(b.dataset.version === version.minecraft));
+  }
+  updateBuilds();
+  updateLaunch();
+}
 
 function updateLaunch() {
   const platform = byId('opt-platform').value;
@@ -65,10 +75,83 @@ function link(href, text) {
   return anchor;
 }
 
+function renderLatestStrip() {
+  const strip = byId('latest-strip');
+  if (!strip) return;
+  const latestMap = latestBuildsByVersion(releases || [], catalog.repo, catalog.versions);
+  const cards = [];
+  for (const item of catalog.versions) {
+    const build = latestMap[item.minecraft];
+    const card = document.createElement('div');
+    card.className = 'latest-card';
+    card.dataset.active = String(item.minecraft === version.minecraft);
+
+    const head = document.createElement('div');
+    head.className = 'latest-card-head';
+    const ver = document.createElement('span');
+    ver.className = 'latest-card-ver';
+    ver.textContent = 'MC ' + item.minecraft;
+    const badge = document.createElement('span');
+    if (build) {
+      const channel = releaseChannel(build);
+      badge.className = channel === 'Stable' ? 'pill' : 'pill warn';
+      badge.textContent = channel;
+    } else {
+      badge.className = 'pill';
+      badge.textContent = 'Source';
+    }
+    head.append(ver, badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'latest-card-meta';
+    if (build) {
+      const tagLink = link(build.changelog, build.tag);
+      tagLink.className = 'latest-card-tag';
+      const info = document.createElement('span');
+      info.textContent = build.date + ' · Java ' + item.java;
+      meta.append(tagLink, info);
+    } else {
+      const info = document.createElement('span');
+      info.textContent = 'Java ' + item.java + ' · ' + item.latest.commit;
+      meta.append(info);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'latest-card-actions';
+    if (build) {
+      const dl = link(build.download, 'Download .jar');
+      dl.className = 'button primary';
+      dl.setAttribute('aria-label', 'Download PillowMC ' + item.minecraft + ' (' + build.tag + ')');
+      actions.append(dl);
+    } else {
+      const src = link(item.latest.source, 'Build from source');
+      src.className = 'button';
+      actions.append(src);
+    }
+
+    card.addEventListener('click', event => {
+      if (event.target.closest('a')) return;
+      selectVersion(item);
+    });
+    card.append(head, meta, actions);
+    cards.push(card);
+  }
+  strip.replaceChildren(...cards);
+
+  for (const button of byId('versions').querySelectorAll('button')) {
+    const mc = button.dataset.version;
+    const build = latestMap[mc];
+    const badge = button.querySelector('span');
+    if (badge) badge.textContent = build ? build.tag : (mc === catalog.versions[0].minecraft ? 'Default' : '');
+  }
+}
+
 function updateBuilds() {
+  renderLatestStrip();
   const builds = publishedBuilds(releases || [], catalog.repo, version);
   const {latest, minecraft, java} = version;
-  byId('release-status').textContent = 'Java ' + java + ' · ' + (builds.length ? 'Published builds'
+  byId('release-status').textContent = 'Java ' + java + ' · ' + (builds.length
+    ? 'Latest ' + builds[0].tag + ' (' + builds.length + (builds.length === 1 ? ' build' : ' builds') + ')'
     : releases === undefined ? 'Checking releases…' : releases === null ? 'Release list unavailable' : 'No matching JARs in recent releases');
   byId('fallback').hidden = builds.length > 0;
   byId('release-table').hidden = !builds.length;
@@ -84,8 +167,7 @@ function updateBuilds() {
     const row = body.insertRow();
     const name = row.insertCell();
     const badge = document.createElement('span');
-    const channel = !build.prerelease ? 'Stable' : /(?:^|[-.])rc(?=\d|[-.]|$)/i.test(build.tag) ? 'RC'
-      : /(?:^|[-.])(?:beta|b)(?=\d|[-.]|$)/i.test(build.tag) ? 'Beta' : 'Pre-release';
+    const channel = releaseChannel(build);
     badge.className = channel === 'Stable' ? 'pill' : 'pill warn';
     badge.textContent = channel;
     name.append(build.tag, ' ', badge);
@@ -119,9 +201,10 @@ async function loadReleases() {
       {signal: AbortSignal.timeout(8000)});
     if (!response.ok) throw new Error('Releases unavailable');
     const payload = await response.json();
-    releases = Array.isArray(payload) ? payload : null;
+    if (Array.isArray(payload) && payload.length) releases = payload;
+    else if (!snapshotReleases) releases = Array.isArray(payload) ? payload : null;
   } catch {
-    releases = null;
+    if (!snapshotReleases) releases = null;
   }
   updateBuilds();
 }
@@ -132,17 +215,10 @@ for (const item of catalog.versions) {
   button.setAttribute('aria-pressed', String(item === version));
   button.textContent = item.minecraft;
   button.setAttribute('aria-label', 'Minecraft ' + item.minecraft);
-  if (item === catalog.versions[0]) {
-    const label = document.createElement('span');
-    label.textContent = 'Default';
-    button.append(label);
-  }
-  button.onclick = () => {
-    for (const b of byId('versions').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b === button));
-    version = item;
-    updateBuilds();
-    updateLaunch();
-  };
+  const label = document.createElement('span');
+  label.textContent = item === catalog.versions[0] ? 'Default' : '';
+  button.append(label);
+  button.onclick = () => selectVersion(item);
   byId('versions').append(button);
 }
 for (const button of document.querySelectorAll('[data-copy]')) copyButton(button, byId(button.dataset.copy));

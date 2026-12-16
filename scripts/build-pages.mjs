@@ -137,6 +137,35 @@ template = template.replace('CONNECTED_MEASUREMENTS', Object.entries(connected).
   ' MiB</td><td>' + result.live.toFixed(2) + ' MiB</td></tr>').join(''));
 
 const downloads = JSON.parse(read('site/downloads.json'));
+const snapshotPath = process.env.RELEASES_SNAPSHOT_PATH;
+if (snapshotPath && existsSync(snapshotPath)) {
+  try {
+    const raw = JSON.parse(read(snapshotPath));
+    if (Array.isArray(raw) && raw.length) {
+      downloads.published = raw
+        .filter(r => r && !r.draft && typeof r.tag_name === 'string' && Array.isArray(r.assets))
+        .map(r => ({
+          tag_name: r.tag_name,
+          published_at: r.published_at,
+          prerelease: Boolean(r.prerelease),
+          draft: false,
+          target_commitish: r.target_commitish,
+          body: String(r.body || '').split(/\r?\n/).filter(l => /commit|sha-256/i.test(l)).join('\n'),
+          assets: r.assets
+            .filter(a => a && typeof a.name === 'string' && /\.(jar|jar\.sha256)$/.test(a.name))
+            .map(a => ({
+              name: a.name,
+              browser_download_url: a.browser_download_url,
+              ...(a.digest ? { digest: a.digest } : {}),
+              state: a.state || 'uploaded'
+            }))
+        }))
+        .sort((a, b) => Date.parse(b.published_at || 0) - Date.parse(a.published_at || 0));
+    }
+  } catch (err) {
+    console.warn('Skipping invalid RELEASES_SNAPSHOT_PATH:', err.message);
+  }
+}
 template = template.replace('DOWNLOAD_DATA', () => JSON.stringify(downloads).replaceAll('<', '\\u003c'));
 for (const asset of ['style.css', 'downloads.js', 'site.js']) {
   template = template.replaceAll('"' + asset + '"', '"' + asset + '?v=' + hashes[asset] + '"');

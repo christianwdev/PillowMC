@@ -35,6 +35,8 @@ on:
       - benchmarks/results/hoppers_ryzen_9900x.json
       - benchmarks/art/*.png
       - .github/workflows/pages.yml
+  release:
+    types: [published, edited, deleted]
   workflow_dispatch:
 
 permissions:
@@ -53,7 +55,19 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/configure-pages@v5
       - run: node --test scripts/tests/site.test.mjs
-      - run: node scripts/build-pages.mjs
+      - name: Fetch latest GitHub Releases snapshot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" \
+            -o /tmp/github-releases.json || rm -f /tmp/github-releases.json
+      - name: Build static site
+        env:
+          RELEASES_SNAPSHOT_PATH: /tmp/github-releases.json
+        run: node scripts/build-pages.mjs
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
