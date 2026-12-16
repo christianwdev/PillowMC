@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
-index 8ea795818..bc669535b 100644
+index 8ea795818..e8ebd9e61 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFile.java
 @@ -5,21 +5,31 @@ import com.google.common.annotations.VisibleForTesting;
@@ -1125,7 +1125,7 @@ index 8ea795818..bc669535b 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +974,1064 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +974,1094 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -1246,7 +1246,7 @@ index 8ea795818..bc669535b 100644
 +                newCounts[idx] = sectorsNeeded;
 +            }
 +
-+            // Phase 1: allocate and writeFully all sector payloads BEFORE mutating header offsets
++            // Phase 1a: allocate sectors for all records BEFORE mutating header offsets
 +            for (int idx = 0; idx < count; ++idx) {
 +                byte[] pre = payloads.get(idx);
 +                JvmProfiler.INSTANCE.onRegionFileWrite(this.info, positions.get(idx), this.version, pre.length - 4);
@@ -1254,7 +1254,37 @@ index 8ea795818..bc669535b 100644
 +                newSectors[idx] = sec;
 +                allocated = idx + 1;
 +                if (sec > 0xffffff) throw new IOException("Region sector offset overflow");
-+                writeFully(this.file, ByteBuffer.wrap(pre), (long) sec * 4096L);
++            }
++
++            // Phase 1b: coalesce contiguous allocated sector runs into a single writeFully() syscall per run.
++            // With sync-chunk-writes=true (DSYNC), this cuts N hardware fdatasync barriers down to ~1 per batch
++            // while preserving full crash-safety (all data sectors are persisted before writeHeader() publishes offsets).
++            int maxCoalesceSectors = LOW_HEAP ? 64 : 128;
++            int runIdx = 0;
++            while (runIdx < count) {
++                int runStartSec = newSectors[runIdx];
++                int runEndSec = runStartSec + newCounts[runIdx];
++                int runEndIdx = runIdx + 1;
++                while (runEndIdx < count
++                        && newSectors[runEndIdx] == runEndSec
++                        && (runEndSec + newCounts[runEndIdx] - runStartSec) <= maxCoalesceSectors) {
++                    runEndSec += newCounts[runEndIdx];
++                    runEndIdx++;
++                }
++                if (runEndIdx == runIdx + 1) {
++                    byte[] pre = payloads.get(runIdx);
++                    writeFully(this.file, ByteBuffer.wrap(pre), (long) runStartSec * 4096L);
++                } else {
++                    int totalSectors = runEndSec - runStartSec;
++                    byte[] coalesced = new byte[totalSectors * 4096];
++                    for (int j = runIdx; j < runEndIdx; ++j) {
++                        byte[] pre = payloads.get(j);
++                        int off = (newSectors[j] - runStartSec) * 4096;
++                        System.arraycopy(pre, 0, coalesced, off, pre.length);
++                    }
++                    writeFully(this.file, ByteBuffer.wrap(coalesced), (long) runStartSec * 4096L);
++                }
++                runIdx = runEndIdx;
 +            }
 +
 +            // Phase 2: stage header entries and persist with a single writeFully header write

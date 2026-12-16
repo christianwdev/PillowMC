@@ -1,11 +1,17 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-index e0e0afa..652b9c0 100644
+index e0e0afa..23a3fa9 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/IOWorker.java
-@@ -6,11 +6,17 @@ import java.io.IOException;
+@@ -2,15 +2,23 @@ package net.minecraft.world.level.chunk.storage;
+ 
+ import com.mojang.logging.LogUtils;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import java.io.IOException;
  import java.nio.file.Path;
  import java.util.BitSet;
  import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
 +import java.util.List;
  import java.util.Map;
  import java.util.Optional;
@@ -20,7 +26,7 @@ index e0e0afa..652b9c0 100644
  import java.util.function.Function;
  import java.util.function.Supplier;
  import net.minecraft.nbt.CompoundTag;
-@@ -33,16 +39,52 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -33,16 +41,55 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return null;
      };
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -55,6 +61,9 @@ index e0e0afa..652b9c0 100644
      private final PriorityConsecutiveExecutor consecutiveExecutor;
      private final RegionFileStorage storage;
      private final SequencedMap<ChunkPos, IOWorker.PendingStore> pendingWrites = new LinkedHashMap();
++    // PillowMC: per-region index of pending precompressed writes (consecutiveExecutor-only) so diagonal exploration
++    // batches up to REGION_BATCH_LIMIT chunks per region instead of breaking on the first interleaved neighbor region.
++    private final Long2ObjectOpenHashMap<LinkedHashSet<ChunkPos>> pendingByRegion = new Long2ObjectOpenHashMap<>();
 +    // Publish the newest submission for each position, including the time spent
 +    // waiting for serialization. A reload must not see an older protochunk.
 +    private final ConcurrentHashMap<ChunkPos, CompletableFuture<PendingStore>> pendingWritesView = new ConcurrentHashMap<>();
@@ -73,7 +82,7 @@ index e0e0afa..652b9c0 100644
      }
  
      public boolean isOldChunkAround(ChunkPos pos, int range) {
-@@ -80,12 +122,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -80,12 +127,12 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          long k = ChunkPos.pack(regionX, regionZ);
  
          synchronized (this.regionCacheForBlender) {
@@ -88,7 +97,7 @@ index e0e0afa..652b9c0 100644
                      this.regionCacheForBlender.removeLast();
                  }
              }
-@@ -94,35 +136,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -94,35 +141,78 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          }
      }
  
@@ -189,7 +198,7 @@ index e0e0afa..652b9c0 100644
      }
  
      private boolean isOldChunk(CompoundTag tag) {
-@@ -136,43 +221,177 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -136,43 +226,177 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
      }
  
      public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
@@ -212,13 +221,13 @@ index e0e0afa..652b9c0 100644
 +        }
 +        // Keep submission and publication in the same order across writers.
 +        // Only the consecutive executor accesses the coalescing map.
-+        CompletableFuture<PendingStore> ready = this.submitThrowingTask(() -> {
++        CompletableFuture<PendingStore> ready = this.submitStoreTask(pos, () -> {
 +            PrecompressedChunk chunk = supplier.get();
 +            PendingStore previous = this.pendingWrites.get(pos);
 +            // Coalesce disk writes, but keep the snapshot for intervening reads.
 +            PendingStore pending = new PendingStore(chunk == null ? null : chunk.tag(),
 +                    chunk == null ? null : chunk.compressed(), previous == null ? new CompletableFuture<>() : previous.result);
-+            this.pendingWrites.put(pos, pending);
++            this.putPendingWrite(pos, pending);
 +            return pending;
 +        });
 +        CompletableFuture<PendingStore> previousView = this.pendingWritesView.get(pos);
@@ -258,15 +267,15 @@ index e0e0afa..652b9c0 100644
 +        }
 +        return this.loadFromDiskAsync(pos);
 +    }
- 
--            if (ioworker_pendingstore != null) {
--                return Optional.ofNullable(ioworker_pendingstore.copyData());
--            } else {
++
 +    private CompletableFuture<Optional<CompoundTag>> loadFromDiskAsync(ChunkPos pos) {
 +        if (this.shutdownRequested.get() || this.storage.isDefinitelyAbsent(pos)) {
 +            return EMPTY_OPTIONAL_FUTURE;
 +        }
-+
+ 
+-            if (ioworker_pendingstore != null) {
+-                return Optional.ofNullable(ioworker_pendingstore.copyData());
+-            } else {
 +        // Dispatch disk read + zlib inflate + NBT decode onto multi-threaded reader pool
 +        int phase = this.activeReads.register();
 +        if (phase < 0 || this.shutdownRequested.get()) {
@@ -388,20 +397,13 @@ index e0e0afa..652b9c0 100644
          }).thenCompose(Function.identity());
  
          return flush ? completablefuture.thenCompose((ovoid) -> {
-@@ -194,56 +413,159 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -194,56 +418,251 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      @Override
      public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
 -        return this.<Void>submitThrowingTask(() -> {
 -            try {
 -                IOWorker.PendingStore ioworker_pendingstore = (IOWorker.PendingStore) this.pendingWrites.get(pos);
--
--                if (ioworker_pendingstore != null) {
--                    if (ioworker_pendingstore.data != null) {
--                        ioworker_pendingstore.data.acceptAsRoot(visitor);
--                    }
--                } else {
--                    this.storage.scanChunk(pos, visitor);
 +        if (this.shutdownRequested.get()) {
 +            return CompletableFuture.completedFuture(null);
 +        }
@@ -410,14 +412,7 @@ index e0e0afa..652b9c0 100644
 +            return pending.handle((write, ex) -> {
 +                if (ex != null) {
 +                    return this.scanChunkFromDiskAsync(pos, visitor);
-                 }
--
--                return null;
--            } catch (Exception exception) {
--                IOWorker.LOGGER.warn("Failed to bulk scan chunk {}", pos, exception);
--                throw exception;
--            }
--        });
++                }
 +                return CompletableFuture.runAsync(() -> {
 +                    CompoundTag copy = write.copyData();
 +                    if (copy != null) copy.acceptAsRoot(visitor);
@@ -425,11 +420,11 @@ index e0e0afa..652b9c0 100644
 +            }).thenCompose(Function.identity());
 +        }
 +        return this.scanChunkFromDiskAsync(pos, visitor);
-     }
++    }
  
--    private <T> CompletableFuture<T> submitThrowingTask(IOWorker.ThrowingSupplier<T> task) {
--        return this.consecutiveExecutor.<T>scheduleWithResult(IOWorker.Priority.FOREGROUND.ordinal(), (completablefuture) -> {
--            if (!this.shutdownRequested.get()) {
+-                if (ioworker_pendingstore != null) {
+-                    if (ioworker_pendingstore.data != null) {
+-                        ioworker_pendingstore.data.acceptAsRoot(visitor);
 +    private CompletableFuture<Void> scanChunkFromDiskAsync(ChunkPos pos, StreamTagVisitor visitor) {
 +        if (this.shutdownRequested.get()) {
 +            return CompletableFuture.completedFuture(null);
@@ -444,44 +439,68 @@ index e0e0afa..652b9c0 100644
 +        CompletableFuture<Void> future = new CompletableFuture<>();
 +        try {
 +            PARALLEL_READ_POOL.execute(() -> {
-                 try {
--                    completablefuture.complete(task.get());
++                try {
 +                    if (!this.shutdownRequested.get()) {
 +                        this.storage.scanChunk(pos, visitor);
-+                    }
+                     }
+-                } else {
+-                    this.storage.scanChunk(pos, visitor);
 +                    future.complete(null);
-                 } catch (Exception exception) {
--                    completablefuture.completeExceptionally(exception);
++                } catch (Exception exception) {
 +                    IOWorker.LOGGER.warn("Failed to bulk scan chunk {}", pos, exception);
 +                    future.completeExceptionally(exception);
 +                } finally {
 +                    this.activeReads.arriveAndDeregister();
                  }
--            }
--
--            this.tellStorePending();
--        });
 +            });
 +        } catch (RuntimeException | Error ex) {
 +            this.activeReads.arriveAndDeregister();
 +            throw ex;
 +        }
 +        return future;
-     }
++    }
  
--    private <T> CompletableFuture<T> submitTask(Supplier<T> task) {
--        return this.consecutiveExecutor.<T>scheduleWithResult(IOWorker.Priority.FOREGROUND.ordinal(), (completablefuture) -> {
--            if (!this.shutdownRequested.get()) {
+-                return null;
 +    private <T> CompletableFuture<T> submitThrowingTask(IOWorker.ThrowingSupplier<T> task) {
 +        CompletableFuture<T> completablefuture = new CompletableFuture<>();
 +        StrictQueue.RunnableWithPriority wrapped = new StrictQueue.RunnableWithPriority(IOWorker.Priority.FOREGROUND.ordinal(), () -> {
 +            // Tasks accepted before close must finish before the shutdown barrier.
 +            try {
-                 completablefuture.complete(task.get());
++                completablefuture.complete(task.get());
+             } catch (Exception exception) {
+-                IOWorker.LOGGER.warn("Failed to bulk scan chunk {}", pos, exception);
+-                throw exception;
++                completablefuture.completeExceptionally(exception);
+             }
++            this.tellStorePending();
+         });
++        if (!this.consecutiveExecutor.trySchedule(wrapped)) {
++            completablefuture.completeExceptionally(new java.util.concurrent.RejectedExecutionException("IOWorker is closed"));
++        }
++        return completablefuture;
+     }
+ 
+-    private <T> CompletableFuture<T> submitThrowingTask(IOWorker.ThrowingSupplier<T> task) {
+-        return this.consecutiveExecutor.<T>scheduleWithResult(IOWorker.Priority.FOREGROUND.ordinal(), (completablefuture) -> {
+-            if (!this.shutdownRequested.get()) {
+-                try {
+-                    completablefuture.complete(task.get());
+-                } catch (Exception exception) {
+-                    completablefuture.completeExceptionally(exception);
+-                }
++    private CompletableFuture<PendingStore> submitStoreTask(ChunkPos pos, IOWorker.ThrowingSupplier<PendingStore> task) {
++        CompletableFuture<PendingStore> completablefuture = new CompletableFuture<>();
++        StrictQueue.RunnableWithPriority wrapped = new StrictQueue.RunnableWithPriority(IOWorker.Priority.FOREGROUND.ordinal(), () -> {
++            // Tasks accepted before close must finish before the shutdown barrier.
++            try {
++                completablefuture.complete(task.get());
 +            } catch (Exception exception) {
 +                completablefuture.completeExceptionally(exception);
              }
 -
++            // Prevent continuous FOREGROUND store submissions (e.g. high-speed flight / pregen)
++            // from starving BACKGROUND disk flushes and building an unbounded in-memory backlog.
++            this.drainIfBacklogged(pos);
              this.tellStorePending();
          });
 +        if (!this.consecutiveExecutor.trySchedule(wrapped)) {
@@ -490,79 +509,156 @@ index e0e0afa..652b9c0 100644
 +        return completablefuture;
      }
  
-+    private <T> CompletableFuture<T> submitTask(Supplier<T> task) {
+     private <T> CompletableFuture<T> submitTask(Supplier<T> task) {
+-        return this.consecutiveExecutor.<T>scheduleWithResult(IOWorker.Priority.FOREGROUND.ordinal(), (completablefuture) -> {
+-            if (!this.shutdownRequested.get()) {
+-                completablefuture.complete(task.get());
 +        return this.submitThrowingTask(task::get);
 +    }
 +
-+    private static final int REGION_BATCH_LIMIT = 32;
++    private static final int REGION_BATCH_LIMIT = 128;
++    private static final int BACKLOG_REGION_FLUSH_THRESHOLD = 64;
++    private static final int BACKLOG_TOTAL_FLUSH_THRESHOLD = 256;
 +
-     private void storePendingChunk() {
--        Map.Entry<ChunkPos, IOWorker.PendingStore> map_entry = this.pendingWrites.pollFirstEntry();
-+        Map.Entry<ChunkPos, IOWorker.PendingStore> first = this.pendingWrites.pollFirstEntry();
-+        if (first == null) {
-+            if (!this.shutdownRequested.get()) {
-+                Long compactKey = this.storage.pollAutoCompactKey();
-+                if (compactKey != null) {
-+                    int rx = ChunkPos.getX(compactKey);
-+                    int rz = ChunkPos.getZ(compactKey);
-+                    try {
-+                        this.storage.compactRegion(rx, rz);
-+                    } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
-+                        this.storage.markAtomicMoveUnsupported();
-+                        IOWorker.LOGGER.info("Disabling automatic background region compaction (filesystem does not support atomic move)");
-+                    } catch (IOException ex) {
-+                        if (!this.shutdownRequested.get()) {
-+                            IOWorker.LOGGER.warn("Background auto-compaction skipped region [{}, {}]", rx, rz, ex);
-+                        }
-+                    }
-+                    this.tellStorePending();
-+                }
++    private void putPendingWrite(ChunkPos pos, IOWorker.PendingStore pending) {
++        long rk = ChunkPos.pack(pos.getRegionX(), pos.getRegionZ());
++        this.pendingWrites.put(pos, pending);
++        if (pending.precompressed != null) {
++            LinkedHashSet<ChunkPos> set = this.pendingByRegion.get(rk);
++            if (set == null) {
++                set = new LinkedHashSet<>();
++                this.pendingByRegion.put(rk, set);
+             }
++            set.add(pos);
++        } else {
++            LinkedHashSet<ChunkPos> set = this.pendingByRegion.get(rk);
++            if (set != null && set.remove(pos) && set.isEmpty()) {
++                this.pendingByRegion.remove(rk);
 +            }
++        }
++    }
+ 
+-            this.tellStorePending();
+-        });
++    private void drainIfBacklogged(ChunkPos hintPos) {
++        long hintRegion = ChunkPos.pack(hintPos.getRegionX(), hintPos.getRegionZ());
++        LinkedHashSet<ChunkPos> hintSet = this.pendingByRegion.get(hintRegion);
++        if (hintSet != null && hintSet.size() >= BACKLOG_REGION_FLUSH_THRESHOLD) {
++            this.flushRegionBatch(hintRegion, hintSet);
 +            return;
 +        }
-+        ChunkPos firstPos = first.getKey();
-+        IOWorker.PendingStore firstWrite = first.getValue();
-+        // PillowMC: coalesce consecutive same-region precompressed writes into one single-header RegionFile batch
-+        if (firstWrite.precompressed != null && !this.pendingWrites.isEmpty()) {
-+            int rx = firstPos.getRegionX();
-+            int rz = firstPos.getRegionZ();
-+            java.util.ArrayList<ChunkPos> batchPos = null;
-+            java.util.ArrayList<byte[]> batchPayloads = null;
-+            java.util.ArrayList<IOWorker.PendingStore> batchWrites = null;
-+            java.util.Iterator<Map.Entry<ChunkPos, IOWorker.PendingStore>> it = this.pendingWrites.entrySet().iterator();
-+            while (it.hasNext() && (batchPos == null || batchPos.size() < REGION_BATCH_LIMIT)) {
-+                Map.Entry<ChunkPos, IOWorker.PendingStore> next = it.next();
-+                ChunkPos np = next.getKey();
-+                IOWorker.PendingStore nw = next.getValue();
-+                if (nw.precompressed == null || np.getRegionX() != rx || np.getRegionZ() != rz) {
-+                    break;
-+                }
-+                if (batchPos == null) {
-+                    batchPos = new java.util.ArrayList<>(8);
-+                    batchPayloads = new java.util.ArrayList<>(8);
-+                    batchWrites = new java.util.ArrayList<>(8);
-+                    batchPos.add(firstPos);
-+                    batchPayloads.add(firstWrite.precompressed);
-+                    batchWrites.add(firstWrite);
-+                }
++        if (this.pendingWrites.size() >= BACKLOG_TOTAL_FLUSH_THRESHOLD) {
++            this.storePendingChunkOnce();
++        }
+     }
+ 
+-    private void storePendingChunk() {
+-        Map.Entry<ChunkPos, IOWorker.PendingStore> map_entry = this.pendingWrites.pollFirstEntry();
++    private void flushRegionBatch(long regionKey, LinkedHashSet<ChunkPos> sameRegion) {
++        int cap = Math.min(sameRegion.size(), REGION_BATCH_LIMIT);
++        java.util.ArrayList<ChunkPos> batchPos = new java.util.ArrayList<>(cap);
++        java.util.ArrayList<byte[]> batchPayloads = new java.util.ArrayList<>(cap);
++        java.util.ArrayList<IOWorker.PendingStore> batchWrites = new java.util.ArrayList<>(cap);
++        java.util.Iterator<ChunkPos> it = sameRegion.iterator();
++        while (it.hasNext() && batchPos.size() < REGION_BATCH_LIMIT) {
++            ChunkPos np = it.next();
++            it.remove();
++            IOWorker.PendingStore nw = this.pendingWrites.remove(np);
++            if (nw != null && nw.precompressed != null) {
 +                batchPos.add(np);
 +                batchPayloads.add(nw.precompressed);
 +                batchWrites.add(nw);
-+                it.remove();
++            } else if (nw != null) {
++                this.pendingWrites.put(np, nw);
 +            }
-+            if (batchPos != null) {
++        }
++        if (sameRegion.isEmpty()) {
++            this.pendingByRegion.remove(regionKey);
++        }
++        if (batchPos.size() > 1) {
++            this.runStoreBatch(batchPos, batchPayloads, batchWrites);
++        } else if (batchPos.size() == 1) {
++            this.runStore(batchPos.get(0), batchWrites.get(0));
++        }
++    }
++
++    private boolean storePendingChunkOnce() {
++        Map.Entry<ChunkPos, IOWorker.PendingStore> first = this.pendingWrites.pollFirstEntry();
++        if (first == null) {
++            return false;
++        }
++        ChunkPos firstPos = first.getKey();
++        IOWorker.PendingStore firstWrite = first.getValue();
++        long rk = ChunkPos.pack(firstPos.getRegionX(), firstPos.getRegionZ());
++        LinkedHashSet<ChunkPos> sameRegion = this.pendingByRegion.get(rk);
++        if (sameRegion != null) {
++            sameRegion.remove(firstPos);
++            if (sameRegion.isEmpty()) {
++                this.pendingByRegion.remove(rk);
++                sameRegion = null;
++            }
++        }
++        // PillowMC: coalesce same-region precompressed writes (even when interleaved across regions) into one single-header RegionFile batch
++        if (firstWrite.precompressed != null && sameRegion != null) {
++            int cap = Math.min(sameRegion.size() + 1, REGION_BATCH_LIMIT);
++            java.util.ArrayList<ChunkPos> batchPos = new java.util.ArrayList<>(cap);
++            java.util.ArrayList<byte[]> batchPayloads = new java.util.ArrayList<>(cap);
++            java.util.ArrayList<IOWorker.PendingStore> batchWrites = new java.util.ArrayList<>(cap);
++            batchPos.add(firstPos);
++            batchPayloads.add(firstWrite.precompressed);
++            batchWrites.add(firstWrite);
++            java.util.Iterator<ChunkPos> it = sameRegion.iterator();
++            while (it.hasNext() && batchPos.size() < REGION_BATCH_LIMIT) {
++                ChunkPos np = it.next();
++                it.remove();
++                IOWorker.PendingStore nw = this.pendingWrites.remove(np);
++                if (nw != null && nw.precompressed != null) {
++                    batchPos.add(np);
++                    batchPayloads.add(nw.precompressed);
++                    batchWrites.add(nw);
++                } else if (nw != null) {
++                    this.pendingWrites.put(np, nw);
++                }
++            }
++            if (sameRegion.isEmpty()) {
++                this.pendingByRegion.remove(rk);
++            }
++            if (batchPos.size() > 1) {
 +                this.runStoreBatch(batchPos, batchPayloads, batchWrites);
-+                this.tellStorePending();
-+                return;
++                return true;
 +            }
 +        }
 +        this.runStore(firstPos, firstWrite);
-+        this.tellStorePending();
++        return true;
 +    }
  
 -        if (map_entry != null) {
 -            this.runStore((ChunkPos) map_entry.getKey(), (IOWorker.PendingStore) map_entry.getValue());
--            this.tellStorePending();
++    private void storePendingChunk() {
++        if (this.storePendingChunkOnce()) {
+             this.tellStorePending();
++            return;
++        }
++        if (!this.shutdownRequested.get()) {
++            Long compactKey = this.storage.pollAutoCompactKey();
++            if (compactKey != null) {
++                int rx = ChunkPos.getX(compactKey);
++                int rz = ChunkPos.getZ(compactKey);
++                try {
++                    this.storage.compactRegion(rx, rz);
++                } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
++                    this.storage.markAtomicMoveUnsupported();
++                    IOWorker.LOGGER.info("Disabling automatic background region compaction (filesystem does not support atomic move)");
++                } catch (IOException ex) {
++                    if (!this.shutdownRequested.get()) {
++                        IOWorker.LOGGER.warn("Background auto-compaction skipped region [{}, {}]", rx, rz, ex);
++                    }
++                }
++                this.tellStorePending();
++            }
++        }
++    }
++
 +    private void runStoreBatch(java.util.List<ChunkPos> positions, java.util.List<byte[]> payloads, java.util.List<IOWorker.PendingStore> writes) {
 +        try {
 +            if (this.storage.writePrecompressedBatch(positions, payloads)) {
@@ -582,7 +678,7 @@ index e0e0afa..652b9c0 100644
          }
      }
  
-@@ -253,26 +575,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -253,26 +672,26 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
  
      private void runStore(ChunkPos pos, IOWorker.PendingStore write) {
          try {
@@ -622,7 +718,7 @@ index e0e0afa..652b9c0 100644
          }
      }
  
-@@ -286,33 +608,137 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
+@@ -286,33 +705,137 @@ public class IOWorker implements AutoCloseable, ChunkScanAccess {
          return this.storage.info();
      }
  

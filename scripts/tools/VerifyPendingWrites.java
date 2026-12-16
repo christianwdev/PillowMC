@@ -32,6 +32,9 @@ public final class VerifyPendingWrites {
         Path path = Files.createTempDirectory("pillow-io-");
         try {
             verify(path);
+            verifyInterleavedBatchAndBacklogDrain(path);
+            verifyRegionFileBatchCoalescing(path);
+            verifyTrackWriteNoUnloadingPin();
             verifyConcurrentRegionEviction(path);
             verifyIdleScratchEpochs();
         } finally {
@@ -105,6 +108,217 @@ public final class VerifyPendingWrites {
             if (await(worker.loadAsync(pos)).isPresent()) throw new AssertionError("Deleted chunk reappeared on disk");
         }
         System.out.println("Pending loads, scans, overwrites, cancellation, flush, reopen and deletion passed");
+    }
+
+    private static void verifyInterleavedBatchAndBacklogDrain(Path root) throws Exception {
+        Path dir = Files.createDirectories(root.resolve("interleaved"));
+        RegionStorageInfo info = new RegionStorageInfo("interleaved", null, "chunk");
+        int regions = 4;
+        int perRegion = 80; // 320 total > BACKLOG_TOTAL_FLUSH_THRESHOLD (256) and 80 > BACKLOG_REGION_FLUSH_THRESHOLD (64)
+        java.util.Map<ChunkPos, Integer> expected = new java.util.LinkedHashMap<>();
+        try (IOWorker worker = new IOWorker(info, dir, true)) {
+            List<CompletableFuture<Void>> futures = new ArrayList<>(regions * perRegion + 16);
+            // Interleave across 4 regions in round-robin order (like diagonal flight)
+            for (int i = 0; i < perRegion; i++) {
+                for (int r = 0; r < regions; r++) {
+                    int rx = (r & 1);
+                    int rz = (r >>> 1);
+                    ChunkPos pos = new ChunkPos((rx << 5) + (i & 31), (rz << 5) + (i >>> 5));
+                    int ver = 10000 + r * 1000 + i;
+                    expected.put(pos, ver);
+                    CompoundTag tag = version(ver);
+                    byte[] pre = RegionFile.tryCompressChunk(tag);
+                    futures.add(worker.storePrecompressed(pos, () -> new IOWorker.PrecompressedChunk(pre != null ? null : tag, pre)));
+                }
+            }
+            // Exercise overwrites on pending entries: precompressed -> CompoundTag-only -> precompressed, and precompressed -> delete
+            ChunkPos overwriteTagPos = new ChunkPos(0, 0);
+            expected.put(overwriteTagPos, 77777);
+            futures.add(worker.store(overwriteTagPos, version(77777)));
+
+            ChunkPos overwritePrePos = new ChunkPos(1, 0);
+            futures.add(worker.store(overwritePrePos, version(88881)));
+            expected.put(overwritePrePos, 88882);
+            CompoundTag v88882 = version(88882);
+            byte[] pre88882 = RegionFile.tryCompressChunk(v88882);
+            futures.add(worker.storePrecompressed(overwritePrePos, () -> new IOWorker.PrecompressedChunk(pre88882 != null ? null : v88882, pre88882)));
+
+            ChunkPos deletePos = new ChunkPos(2, 0);
+            expected.put(deletePos, null);
+            futures.add(worker.store(deletePos, IOWorker.STORE_EMPTY));
+
+            for (CompletableFuture<Void> f : futures) {
+                await(f);
+            }
+            await(worker.synchronize(true));
+
+            var pwField = IOWorker.class.getDeclaredField("pendingWrites");
+            pwField.setAccessible(true);
+            var prField = IOWorker.class.getDeclaredField("pendingByRegion");
+            prField.setAccessible(true);
+            if (!((java.util.Map<?, ?>) pwField.get(worker)).isEmpty()) {
+                throw new AssertionError("pendingWrites not empty after synchronize");
+            }
+            if (!((java.util.Map<?, ?>) prField.get(worker)).isEmpty()) {
+                throw new AssertionError("pendingByRegion leaked entries after synchronize");
+            }
+        }
+        // Reopen fresh IOWorker and verify every single chunk persisted cleanly on disk
+        try (IOWorker worker = new IOWorker(info, dir, true)) {
+            for (var e : expected.entrySet()) {
+                var got = await(worker.loadAsync(e.getKey()));
+                if (e.getValue() == null) {
+                    if (got.isPresent()) throw new AssertionError("Deleted interleaved chunk reappeared at " + e.getKey());
+                } else {
+                    if (!version(e.getValue()).equals(got.orElse(null))) {
+                        throw new AssertionError("Interleaved batch mismatch at " + e.getKey() + ": expected=" + e.getValue() + " got=" + got);
+                    }
+                }
+            }
+        }
+        System.out.println("Interleaved 4-region batching, backlog drain & overwrite parity passed");
+    }
+
+    private static void verifyRegionFileBatchCoalescing(Path root) throws Exception {
+        Path dir = Files.createDirectories(root.resolve("coalesce"));
+        RegionStorageInfo info = new RegionStorageInfo("coalesce", null, "chunk");
+        Path mca = dir.resolve("r.0.0.mca");
+        java.util.Random rng = new java.util.Random(4242);
+        java.util.Map<ChunkPos, CompoundTag> expected = new java.util.LinkedHashMap<>();
+
+        try (RegionFile rf = new RegionFile(info, mca, dir, true)) {
+            // Seed 4 chunks then clear slot 1 to create an interior 1-sector hole
+            for (int i = 0; i < 4; i++) {
+                ChunkPos cp = new ChunkPos(i, 0);
+                CompoundTag tag = version(500 + i);
+                expected.put(cp, tag);
+                rf.writePrecompressed(cp, java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(tag)));
+            }
+            rf.clear(new ChunkPos(1, 0));
+            expected.remove(new ChunkPos(1, 0));
+
+            // Now submit a 42-chunk batch: chunk 0 fills the interior hole (non-contiguous),
+            // chunks 1..39 allocate contiguously (coalesced multi-chunk writeFully),
+            // chunk 40 is oversized (>64 sectors of incompressible random bytes -> single-run path),
+            // chunk 41 allocates contiguously after it.
+            List<ChunkPos> positions = new ArrayList<>(42);
+            List<byte[]> payloads = new ArrayList<>(42);
+            for (int i = 0; i < 42; i++) {
+                ChunkPos cp = (i == 0) ? new ChunkPos(1, 0) : new ChunkPos(i, 1);
+                CompoundTag tag = version(2000 + i);
+                if (i == 40) {
+                    byte[] rnd = new byte[300 * 1024]; // ~74 sectors uncompressed/random -> exceeds LOW_HEAP 64-sector cap
+                    rng.nextBytes(rnd);
+                    tag.putByteArray("blob", rnd);
+                } else {
+                    byte[] small = new byte[512 + (i * 197) % 6000];
+                    rng.nextBytes(small);
+                    tag.putByteArray("blob", small);
+                }
+                byte[] pre = java.util.Objects.requireNonNull(RegionFile.tryCompressChunk(tag));
+                positions.add(cp);
+                payloads.add(pre);
+                expected.put(cp, tag);
+            }
+            if (!rf.writePrecompressedBatch(positions, payloads)) {
+                throw new AssertionError("writePrecompressedBatch unexpectedly returned false");
+            }
+        }
+        // Reopen from disk and verify every record reads back identically
+        try (RegionFile rf = new RegionFile(info, mca, dir, true)) {
+            for (var e : expected.entrySet()) {
+                CompoundTag actual = rf.readChunkNbt(e.getKey());
+                if (!e.getValue().equals(actual)) {
+                    throw new AssertionError("Coalesced RegionFile readback mismatch at " + e.getKey());
+                }
+            }
+        }
+        System.out.println("RegionFile contiguous batch coalescing (hole + multi-run + oversized) passed");
+    }
+
+    private static void verifyTrackWriteNoUnloadingPin() throws Exception {
+        // Verify ChunkMap.trackWrite(chunk, unloading=true, ...) does not pin the ChunkAccess across pending disk I/O,
+        // while unloading=false still invokes markUnsaved() on write failure if the chunk remains strongly reachable.
+        var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        unsafeField.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+
+        Class<?> chunkMapClass = net.minecraft.server.level.ChunkMap.class;
+        Object cm = unsafe.allocateInstance(chunkMapClass);
+        var activeField = chunkMapClass.getDeclaredField("activeChunkWrites");
+        activeField.setAccessible(true);
+        java.util.concurrent.atomic.AtomicInteger activeWrites = new java.util.concurrent.atomic.AtomicInteger();
+        activeField.set(cm, activeWrites);
+
+        var trackMethod = chunkMapClass.getDeclaredMethod(
+                "trackWrite",
+                net.minecraft.world.level.chunk.ChunkAccess.class,
+                boolean.class,
+                CompletableFuture.class,
+                ChunkIOErrorReporter.class,
+                RegionStorageInfo.class);
+        trackMethod.setAccessible(true);
+
+        RegionStorageInfo info = new RegionStorageInfo("track", null, "chunk");
+        java.util.concurrent.atomic.AtomicInteger reportedFailures = new java.util.concurrent.atomic.AtomicInteger();
+        ChunkIOErrorReporter reporter = new ChunkIOErrorReporter() {
+            @Override public void reportChunkLoadFailure(Throwable throwable, RegionStorageInfo storageInfo, ChunkPos pos) {}
+            @Override public void reportChunkSaveFailure(Throwable throwable, RegionStorageInfo storageInfo, ChunkPos pos) {
+                reportedFailures.incrementAndGet();
+            }
+        };
+
+        // 1) unloading = true: ChunkAccess must become GC-collectible while write future is still incomplete
+        CompletableFuture<Void> unloadWrite = new CompletableFuture<>();
+        java.lang.ref.WeakReference<Object> weakUnloading = registerDummyTrackWrite(unsafe, trackMethod, cm, true, unloadWrite, reporter, info);
+        if (activeWrites.get() != 1) throw new AssertionError("activeChunkWrites did not increment for unloading write");
+        for (int attempt = 0; attempt < 25 && weakUnloading.get() != null; attempt++) {
+            System.gc();
+            Thread.sleep(20);
+        }
+        if (weakUnloading.get() != null) {
+            throw new AssertionError("trackWrite(unloading=true) pinned unloaded ChunkAccess across pending disk I/O!");
+        }
+        unloadWrite.completeExceptionally(new java.io.IOException("simulated unload save failure"));
+        if (activeWrites.get() != 0 || reportedFailures.get() != 1) {
+            throw new AssertionError("unloading write failure did not decrement/report properly");
+        }
+
+        // 2) unloading = false: strongly held ChunkAccess must be marked unsaved on write failure
+        CompletableFuture<Void> eagerWrite = new CompletableFuture<>();
+        net.minecraft.world.level.chunk.ProtoChunk liveProto = (net.minecraft.world.level.chunk.ProtoChunk)
+                unsafe.allocateInstance(net.minecraft.world.level.chunk.ProtoChunk.class);
+        var posField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("chunkPos");
+        posField.setAccessible(true);
+        posField.set(liveProto, new ChunkPos(7, 9));
+        var unsavedField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("unsaved");
+        unsavedField.setAccessible(true);
+        unsavedField.setBoolean(liveProto, false);
+
+        trackMethod.invoke(cm, liveProto, false, eagerWrite, reporter, info);
+        if (activeWrites.get() != 1) throw new AssertionError("activeChunkWrites did not increment for eager write");
+        eagerWrite.completeExceptionally(new java.io.IOException("simulated eager save failure"));
+        if (activeWrites.get() != 0 || reportedFailures.get() != 2 || !unsavedField.getBoolean(liveProto)) {
+            throw new AssertionError("trackWrite(unloading=false) failed to re-mark live chunk unsaved on failure");
+        }
+        System.out.println("ChunkMap.trackWrite weak-ref / zero-unloading-pin verification passed");
+    }
+
+    private static java.lang.ref.WeakReference<Object> registerDummyTrackWrite(
+            sun.misc.Unsafe unsafe,
+            java.lang.reflect.Method trackMethod,
+            Object cm,
+            boolean unloading,
+            CompletableFuture<Void> write,
+            ChunkIOErrorReporter reporter,
+            RegionStorageInfo info) throws Exception {
+        net.minecraft.world.level.chunk.ProtoChunk proto = (net.minecraft.world.level.chunk.ProtoChunk)
+                unsafe.allocateInstance(net.minecraft.world.level.chunk.ProtoChunk.class);
+        var posField = net.minecraft.world.level.chunk.ChunkAccess.class.getDeclaredField("chunkPos");
+        posField.setAccessible(true);
+        posField.set(proto, new ChunkPos(3, 5));
+        trackMethod.invoke(cm, proto, unloading, write, reporter, info);
+        return new java.lang.ref.WeakReference<>(proto);
     }
 
     private static void verifyConcurrentRegionEviction(Path root) throws Exception {
