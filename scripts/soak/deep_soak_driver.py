@@ -867,47 +867,86 @@ def run_aot_cold_warm_check(jdk: Path, java_major: int, mc_version: str, pillow_
     }
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="PillowMC Deep Multi-Subsystem Soak Driver")
-    ap.add_argument("--version", required=True, choices=sorted(PROTOCOL_BY_VERSION.keys()))
-    ap.add_argument("--pillow-jar", required=True)
-    ap.add_argument("--stock-jar", default=None)
-    ap.add_argument("--jdk", required=True)
-    ap.add_argument("--duration", type=int, default=1200)
-    ap.add_argument("--heap-mb", type=int, default=4096)
-    ap.add_argument("--bots", type=int, default=4)
-    ap.add_argument("--low-heap", action="store_true")
-    ap.add_argument("--aot-check", action="store_true")
-    ap.add_argument("--keep-world-copies", action="store_true")
-    ap.add_argument("--work-dir", required=True)
-    ap.add_argument("--plugin-src", required=True)
-    ap.add_argument("--scanner-src", required=True)
-    args = ap.parse_args()
+def resolve_run_targets(args) -> list[dict]:
+    """Resolve one or more (version, pillow_jar, stock_jar, jdk) targets for single or repeating multi-version runs."""
+    if args.versions:
+        versions = [v.strip() for v in args.versions.split(",") if v.strip()]
+        if not versions:
+            raise ValueError("--versions must contain at least one Minecraft version")
+        unknown = [v for v in versions if v not in PROTOCOL_BY_VERSION]
+        if unknown:
+            raise ValueError(f"Unsupported version(s) in --versions: {', '.join(unknown)}")
+        if not args.jars_dir:
+            raise ValueError("--jars-dir is required when using --versions")
+        jars_dir = Path(args.jars_dir).resolve()
+        stock_dir = Path(args.stock_jars_dir).resolve() if args.stock_jars_dir else None
+        targets = []
+        for ver in versions:
+            p_jar = jars_dir / f"pillow-{ver}.jar"
+            if not p_jar.is_file():
+                raise FileNotFoundError(f"Missing PillowMC JAR for {ver}: {p_jar}")
+            s_jar = None
+            if stock_dir is not None:
+                cand = stock_dir / f"stock-{ver}.jar"
+                if cand.is_file():
+                    s_jar = str(cand)
+            if ver == "1.21.11":
+                jdk_path = args.jdk21 or args.jdk
+            else:
+                jdk_path = args.jdk25 or args.jdk
+            if not jdk_path:
+                raise ValueError(f"Missing JDK path for {ver} (pass --jdk or --jdk25/--jdk21)")
+            targets.append({
+                "version": ver,
+                "pillow_jar": str(p_jar),
+                "stock_jar": s_jar,
+                "jdk": jdk_path,
+            })
+        return targets
 
-    work_dir = Path(args.work_dir).resolve()
+    if not args.version or not args.pillow_jar or not args.jdk:
+        raise ValueError("Single-version mode requires --version, --pillow-jar, and --jdk (or use --versions + --jars-dir)")
+    return [{
+        "version": args.version,
+        "pillow_jar": args.pillow_jar,
+        "stock_jar": args.stock_jar,
+        "jdk": args.jdk,
+    }]
+
+
+def execute_single_run(base_args, target: dict, run_work_dir: Path) -> dict:
+    """Execute one complete soak + region scan + reboot + stock reload + optional AOT run."""
+    run_args = argparse.Namespace(**vars(base_args))
+    run_args.version = target["version"]
+    run_args.pillow_jar = target["pillow_jar"]
+    run_args.stock_jar = target["stock_jar"]
+    run_args.jdk = target["jdk"]
+    run_args.work_dir = str(run_work_dir)
+
+    work_dir = run_work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    jdk = Path(args.jdk).resolve()
+    jdk = Path(run_args.jdk).resolve()
     java_major = detect_java_major(jdk)
 
     # Extract libraries from Stock JAR when provided (proves verify plugin has zero Pillow-only compile deps!)
-    lib_source = Path(args.stock_jar).resolve() if args.stock_jar else Path(args.pillow_jar).resolve()
+    lib_source = Path(run_args.stock_jar).resolve() if run_args.stock_jar else Path(run_args.pillow_jar).resolve()
     lib_cp = extract_libraries(lib_source, work_dir / "libs")
-    plugin_jar = compile_plugin(jdk, lib_cp, Path(args.plugin_src).resolve(), work_dir, args.version)
-    scanner_cp = compile_scanner(jdk, lib_cp, Path(args.scanner_src).resolve(), work_dir)
+    plugin_jar = compile_plugin(jdk, lib_cp, Path(run_args.plugin_src).resolve(), work_dir, run_args.version)
+    scanner_cp = compile_scanner(jdk, lib_cp, Path(run_args.scanner_src).resolve(), work_dir)
 
     report = {
-        "version": args.version,
-        "duration_sec": args.duration,
-        "heap_mb": 512 if args.low_heap else args.heap_mb,
-        "low_heap": args.low_heap,
-        "bots": args.bots,
+        "version": run_args.version,
+        "duration_sec": run_args.duration,
+        "heap_mb": 512 if run_args.low_heap else run_args.heap_mb,
+        "low_heap": run_args.low_heap,
+        "bots": run_args.bots,
         "java_major": java_major,
-        "pillow_jar": str(Path(args.pillow_jar).resolve()),
-        "stock_jar": str(Path(args.stock_jar).resolve()) if args.stock_jar else None,
+        "pillow_jar": str(Path(run_args.pillow_jar).resolve()),
+        "stock_jar": str(Path(run_args.stock_jar).resolve()) if run_args.stock_jar else None,
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
-    soak_res = run_soak_phase(args, work_dir, plugin_jar, jdk, java_major)
+    soak_res = run_soak_phase(run_args, work_dir, plugin_jar, jdk, java_major)
     report["soak"] = soak_res
 
     overall_ok = soak_res["ok"]
@@ -919,26 +958,26 @@ def main() -> int:
 
     if soak_res["complete"] and Path(soak_res["state_file"]).exists():
         reboot_res = run_verify_boot(
-            "pillow", args.version, Path(args.pillow_jar), "pillow", jdk, java_major,
-            Path(soak_res["soak_dir"]), plugin_jar, work_dir, args.low_heap
+            "pillow", run_args.version, Path(run_args.pillow_jar), "pillow", jdk, java_major,
+            Path(soak_res["soak_dir"]), plugin_jar, work_dir, run_args.low_heap
         )
         report["reboot_pillow"] = reboot_res
         overall_ok = overall_ok and reboot_res["ok"]
-        if not args.keep_world_copies and reboot_res["ok"]:
+        if not run_args.keep_world_copies and reboot_res["ok"]:
             shutil.rmtree(work_dir / "verify-pillow", ignore_errors=True)
 
-        if args.stock_jar:
+        if run_args.stock_jar:
             stock_res = run_verify_boot(
-                "stock", args.version, Path(args.stock_jar), "stock", jdk, java_major,
-                Path(soak_res["soak_dir"]), plugin_jar, work_dir, args.low_heap
+                "stock", run_args.version, Path(run_args.stock_jar), "stock", jdk, java_major,
+                Path(soak_res["soak_dir"]), plugin_jar, work_dir, run_args.low_heap
             )
             report["roundtrip_stock"] = stock_res
             overall_ok = overall_ok and stock_res["ok"]
-            if not args.keep_world_copies and stock_res["ok"]:
+            if not run_args.keep_world_copies and stock_res["ok"]:
                 shutil.rmtree(work_dir / "verify-stock", ignore_errors=True)
 
-    if args.aot_check:
-        aot_res = run_aot_cold_warm_check(jdk, java_major, args.version, Path(args.pillow_jar), work_dir)
+    if run_args.aot_check:
+        aot_res = run_aot_cold_warm_check(jdk, java_major, run_args.version, Path(run_args.pillow_jar), work_dir)
         report["aot_check"] = aot_res
         overall_ok = overall_ok and aot_res["ok"]
 
@@ -949,7 +988,7 @@ def main() -> int:
     out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print("\n================ DEEP SOAK SUMMARY ================", flush=True)
-    print(f"Version       : {args.version} (heap={report['heap_mb']}M low_heap={args.low_heap} bots={args.bots})", flush=True)
+    print(f"Version       : {run_args.version} (heap={report['heap_mb']}M low_heap={run_args.low_heap} bots={run_args.bots})", flush=True)
     print(f"Overall       : {'PASS' if overall_ok else 'FAIL'}", flush=True)
     print(f"Soak          : {'PASS' if soak_res['ok'] else 'FAIL'} | {soak_res.get('complete_line', '')}", flush=True)
     print(f"Memory        : {json.dumps(soak_res['memory'])}", flush=True)
@@ -964,7 +1003,168 @@ def main() -> int:
         print(f"AOT Cold/Warm : {'PASS' if report['aot_check']['ok'] else 'FAIL'}", flush=True)
     print(f"Report JSON   : {out_json}", flush=True)
     print("===================================================", flush=True)
-    return 0 if overall_ok else 1
+    return report
+
+
+def write_repeat_summary(root_work_dir: Path, summary: dict) -> Path:
+    """Atomically write the multi-cycle soak summary JSON."""
+    out_path = root_work_dir / "deep-soak-repeat-summary.json"
+    tmp_path = root_work_dir / "deep-soak-repeat-summary.json.tmp"
+    tmp_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+def prune_passed_cycle_artifacts(cycle_dir: Path) -> None:
+    """Reclaim bulky world/bundler dirs after a PASSING repeating cycle while keeping reports & logs."""
+    for sub in ("soak-server/world", "soak-server/world_nether", "soak-server/world_the_end",
+                "soak-server/bundler", "libs", "aot-check"):
+        shutil.rmtree(cycle_dir / sub, ignore_errors=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="PillowMC Deep Multi-Subsystem Soak Driver")
+    ap.add_argument("--version", default=None, choices=sorted(PROTOCOL_BY_VERSION.keys()))
+    ap.add_argument("--versions", default=None,
+                    help="Comma-separated Minecraft versions to rotate through (e.g. 26.4,26.3,26.2,26.1.2,1.21.11)")
+    ap.add_argument("--pillow-jar", default=None)
+    ap.add_argument("--stock-jar", default=None)
+    ap.add_argument("--jars-dir", default=None,
+                    help="Directory containing pillow-<version>.jar files (required with --versions)")
+    ap.add_argument("--stock-jars-dir", default=None,
+                    help="Optional directory containing stock-<version>.jar files (used with --versions)")
+    ap.add_argument("--jdk", default=None)
+    ap.add_argument("--jdk25", default=None, help="JDK 25 home for 26.x versions when using --versions")
+    ap.add_argument("--jdk21", default=None, help="JDK 21 home for 1.21.11 when using --versions")
+    ap.add_argument("--duration", type=int, default=1200)
+    ap.add_argument("--heap-mb", type=int, default=4096)
+    ap.add_argument("--bots", type=int, default=4)
+    ap.add_argument("--low-heap", action="store_true")
+    ap.add_argument("--aot-check", action="store_true")
+    ap.add_argument("--keep-world-copies", action="store_true")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="Number of full soak cycles to run (default 1; 0 = repeat continuously until stopped)")
+    ap.add_argument("--cooldown-sec", type=int, default=10,
+                    help="Pause in seconds between consecutive repeating runs (default 10)")
+    ap.add_argument("--continue-on-fail", action="store_true",
+                    help="Keep running subsequent cycles after a failure instead of stopping immediately")
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--plugin-src", required=True)
+    ap.add_argument("--scanner-src", required=True)
+    args = ap.parse_args()
+
+    if args.repeat < 0:
+        ap.error("--repeat must be >= 0 (0 = repeat continuously)")
+    if args.cooldown_sec < 0:
+        ap.error("--cooldown-sec must be >= 0")
+
+    targets = resolve_run_targets(args)
+    root_work_dir = Path(args.work_dir).resolve()
+    root_work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Single-run backwards-compatible fast path
+    if args.repeat == 1 and len(targets) == 1 and not args.versions:
+        report = execute_single_run(args, targets[0], root_work_dir)
+        return 0 if report["overall_ok"] else 1
+
+    stop_requested = {"flag": False}
+
+    def _handle_stop(signum, _frame):
+        stop_requested["flag"] = True
+        print(f"\n[soak-repeat] Received signal {signum}; stopping cleanly after current step...", flush=True)
+
+    prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
+
+    summary = {
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "repeat": args.repeat,
+        "versions": [t["version"] for t in targets],
+        "duration_sec": args.duration,
+        "heap_mb": 512 if args.low_heap else args.heap_mb,
+        "low_heap": args.low_heap,
+        "bots": args.bots,
+        "cycles_completed": 0,
+        "runs_total": 0,
+        "runs_passed": 0,
+        "runs_failed": 0,
+        "stopped_early": False,
+        "history": [],
+    }
+    write_repeat_summary(root_work_dir, summary)
+
+    cycle = 0
+    all_passed = True
+    try:
+        while not stop_requested["flag"] and (args.repeat == 0 or cycle < args.repeat):
+            cycle += 1
+            for target in targets:
+                if stop_requested["flag"]:
+                    break
+                ver = target["version"]
+                run_idx = summary["runs_total"] + 1
+                cycle_dir = root_work_dir / f"cycle-{cycle:03d}-{ver}"
+                print(
+                    f"\n[soak-repeat] === Cycle {cycle}"
+                    + (f"/{args.repeat}" if args.repeat > 0 else " (continuous)")
+                    + f" | Run #{run_idx} | MC {ver} ===",
+                    flush=True,
+                )
+                report = execute_single_run(args, target, cycle_dir)
+                ok = bool(report.get("overall_ok"))
+                summary["runs_total"] += 1
+                if ok:
+                    summary["runs_passed"] += 1
+                    if not args.keep_world_copies:
+                        prune_passed_cycle_artifacts(cycle_dir)
+                else:
+                    summary["runs_failed"] += 1
+                    all_passed = False
+
+                summary["history"].append({
+                    "cycle": cycle,
+                    "run": run_idx,
+                    "version": ver,
+                    "ok": ok,
+                    "started_utc": report.get("started_utc"),
+                    "finished_utc": report.get("finished_utc"),
+                    "report_path": str(cycle_dir / "deep-soak-report.json"),
+                    "rss_slope_mib_per_min": report.get("soak", {}).get("memory", {}).get("rss_slope_mib_per_min"),
+                    "gc_p95_ms": report.get("soak", {}).get("gc", {}).get("p95_ms"),
+                    "gc_max_ms": report.get("soak", {}).get("gc", {}).get("max_ms"),
+                })
+                summary["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                write_repeat_summary(root_work_dir, summary)
+
+                if not ok and not args.continue_on_fail:
+                    summary["stopped_early"] = True
+                    print(f"[soak-repeat] Run #{run_idx} ({ver}) FAILED; stopping and preserving {cycle_dir}", flush=True)
+                    stop_requested["flag"] = True
+                    break
+
+                if args.cooldown_sec > 0 and not stop_requested["flag"]:
+                    for _ in range(args.cooldown_sec):
+                        if stop_requested["flag"]:
+                            break
+                        time.sleep(1)
+
+            if not stop_requested["flag"]:
+                summary["cycles_completed"] = cycle
+                summary["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                write_repeat_summary(root_work_dir, summary)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        summary["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        summary_path = write_repeat_summary(root_work_dir, summary)
+        print(
+            f"\n[soak-repeat] Finished: cycles={summary['cycles_completed']} "
+            f"passed={summary['runs_passed']}/{summary['runs_total']} failed={summary['runs_failed']} "
+            f"summary={summary_path}",
+            flush=True,
+        )
+
+    return 0 if all_passed else 1
 
 
 if __name__ == "__main__":
