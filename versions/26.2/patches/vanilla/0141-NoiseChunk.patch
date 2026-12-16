@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
-index c160d4e..6303165 100644
+index c160d4e..1d8ef4f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
 @@ -3,8 +3,8 @@ package net.minecraft.world.level.levelgen;
@@ -20,7 +20,7 @@ index c160d4e..6303165 100644
  import org.jspecify.annotations.Nullable;
  
  public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunction.ContextProvider {
-@@ -33,12 +32,33 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -33,12 +32,42 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
      private final int firstNoiseZ;
      private final List<NoiseChunk.NoiseInterpolator> interpolators;
      private final List<NoiseChunk.CacheAllInCell> cellCaches;
@@ -31,18 +31,27 @@ index c160d4e..6303165 100644
 +    private final Map<DensityFunction, DensityFunction> wrapped = new HashMap<>();
 +    // PillowMC: O(1) identity front-cache avoids recursive record.hashCode()/equals() on shared NoiseRouter DAG nodes
 +    private final IdentityHashMap<DensityFunction, DensityFunction> wrappedByIdentity = new IdentityHashMap<>(256);
-+    // PillowMC: top-down DAG memoization visits every shared NoiseRouter subtree once per chunk instead of ~200x
++    // PillowMC: top-down DAG memoization visits every shared Vanilla NoiseRouter subtree once per chunk instead of ~200x
 +    private final IdentityHashMap<DensityFunction, DensityFunction> mappedInputByIdentity = new IdentityHashMap<>(256);
++
++    private static boolean isStandardDensityFunction(DensityFunction fn) {
++        Class<?> cls = fn.getClass();
++        return cls.getEnclosingClass() == DensityFunctions.class
++                || cls.getEnclosingClass() == NoiseChunk.class;
++    }
++
 +    private final DensityFunction.Visitor topDownMapper = new DensityFunction.Visitor() {
 +        @Override
 +        public DensityFunction apply(DensityFunction input) {
++            if (!isStandardDensityFunction(input)) {
++                return input.mapAll(NoiseChunk.this::wrap);
++            }
 +            DensityFunction cached = NoiseChunk.this.mappedInputByIdentity.get(input);
 +            if (cached != null) {
 +                return cached;
 +            }
 +            DensityFunction mapped = NoiseChunk.this.wrap(input.mapChildren(this));
 +            NoiseChunk.this.mappedInputByIdentity.put(input, mapped);
-+            NoiseChunk.this.mappedInputByIdentity.putIfAbsent(mapped, mapped);
 +            return mapped;
 +        }
 +    };
@@ -56,7 +65,7 @@ index c160d4e..6303165 100644
      private final Blender blender;
      private final NoiseChunk.FlatCache blendAlpha;
      private final NoiseChunk.FlatCache blendOffset;
-@@ -59,6 +79,15 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -59,6 +88,15 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
      private long interpolationCounter;
      private long arrayInterpolationCounter;
      private int arrayIndex;
@@ -72,7 +81,7 @@ index c160d4e..6303165 100644
      private final DensityFunction.ContextProvider sliceFillingContextProvider;
  
      public static NoiseChunk forChunk(ChunkAccess chunk, RandomState randomState, DensityFunctions.BeardifierOrMarker beardifier, NoiseGeneratorSettings settings, Aquifer.FluidPicker globalFluidPicker, Blender blender) {
-@@ -73,10 +102,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -73,10 +111,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          this.lastBlendingDataPos = ChunkPos.INVALID_CHUNK_POS;
          this.lastBlendingOutput = new Blender.BlendingOutput(1.0D, 0.0D);
          this.sliceFillingContextProvider = new DensityFunction.ContextProvider() {
@@ -83,7 +92,7 @@ index c160d4e..6303165 100644
              @Override
              public DensityFunction.FunctionContext forIndex(int cellYIndex) {
                  NoiseChunk.this.cellStartBlockY = (cellYIndex + NoiseChunk.this.cellNoiseMinY) * NoiseChunk.this.cellHeight;
-@@ -135,7 +160,7 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -135,7 +169,7 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          }
  
          NoiseRouter noiserouter = randomState.router();
@@ -92,7 +101,7 @@ index c160d4e..6303165 100644
  
          this.preliminarySurfaceLevel = noiserouter1.preliminarySurfaceLevel();
          if (!settings.isAquifersEnabled()) {
-@@ -147,26 +172,47 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -147,26 +181,47 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
              this.aquifer = Aquifer.create(this, new ChunkPos(j2, k2), noiserouter1, randomState.aquiferRandom(), noiseSettings.minY(), noiseSettings.height(), globalFluidPicker);
          }
  
@@ -152,7 +161,7 @@ index c160d4e..6303165 100644
      }
  
      protected double getInterpolatedDensity() {
-@@ -221,6 +267,8 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -221,6 +276,8 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
      private void fillSlice(boolean slice0, int cellX) {
          this.cellStartBlockX = cellX * this.cellWidth;
          this.inCellX = 0;
@@ -161,7 +170,7 @@ index c160d4e..6303165 100644
  
          for (int j = 0; j < this.cellCountXZ + 1; ++j) {
              int k = this.firstCellZ + j;
-@@ -229,7 +277,8 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -229,7 +286,8 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
              this.inCellZ = 0;
              ++this.arrayInterpolationCounter;
  
@@ -171,7 +180,7 @@ index c160d4e..6303165 100644
                  double[] adouble = (slice0 ? noisechunk_noiseinterpolator.slice0 : noisechunk_noiseinterpolator.slice1)[j];
  
                  noisechunk_noiseinterpolator.fillArray(adouble, this.sliceFillingContextProvider);
-@@ -245,6 +294,9 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -245,6 +303,9 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          } else {
              this.interpolating = true;
              this.interpolationCounter = 0L;
@@ -181,7 +190,7 @@ index c160d4e..6303165 100644
              this.fillSlice(true, this.firstCellX);
          }
      }
-@@ -288,16 +340,18 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -288,16 +349,18 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
      }
  
      public void selectCellYZ(int cellYIndex, int cellZIndex) {
@@ -204,7 +213,7 @@ index c160d4e..6303165 100644
              noisechunk_cacheallincell.noiseFiller.fillArray(noisechunk_cacheallincell.values, this);
          }
  
-@@ -307,30 +361,20 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -307,30 +370,20 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
  
      public void updateForY(int posY, double factorY) {
          this.inCellY = posY - this.cellStartBlockY;
@@ -240,7 +249,7 @@ index c160d4e..6303165 100644
      }
  
      public void stopInterpolation() {
-@@ -342,7 +386,13 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -342,7 +395,13 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
      }
  
      public void swapSlices() {
@@ -255,7 +264,7 @@ index c160d4e..6303165 100644
      }
  
      public Aquifer aquifer() {
-@@ -372,84 +422,36 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -372,84 +431,36 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
      }
  
      protected DensityFunction wrap(DensityFunction function) {
@@ -365,7 +374,7 @@ index c160d4e..6303165 100644
      }
  
      private interface NoiseChunkDensityFunction extends DensityFunction {
-@@ -474,8 +476,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -474,8 +485,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          private final int sizeXZ;
  
          private FlatCache(DensityFunction noiseFiller, boolean fill) {
@@ -374,7 +383,7 @@ index c160d4e..6303165 100644
              this.noiseFiller = noiseFiller;
              this.sizeXZ = NoiseChunk.this.noiseSizeXZ + 1;
              this.values = new double[this.sizeXZ * this.sizeXZ];
-@@ -527,11 +527,10 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -527,11 +536,10 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          private final double[] values;
  
          private CacheAllInCell(DensityFunction noiseFiller) {
@@ -387,7 +396,7 @@ index c160d4e..6303165 100644
          }
  
          @Override
-@@ -584,15 +583,16 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -584,15 +592,16 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          private double valueXZ11;
          private double valueZ0;
          private double valueZ1;
@@ -407,7 +416,7 @@ index c160d4e..6303165 100644
          }
  
          private double[][] allocateSlice(int cellCountY, int cellCountZ) {
-@@ -607,31 +607,22 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -607,31 +616,22 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
              return adouble;
          }
  
@@ -455,7 +464,7 @@ index c160d4e..6303165 100644
          }
  
          @Override
-@@ -640,8 +631,33 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -640,8 +640,33 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
                  return this.noiseFiller.compute(context);
              } else if (!NoiseChunk.this.interpolating) {
                  throw new IllegalStateException("Trying to sample interpolator outside the interpolation loop");
@@ -490,7 +499,7 @@ index c160d4e..6303165 100644
              }
          }
  
-@@ -681,8 +697,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -681,8 +706,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          private double @Nullable [] lastArray;
  
          private CacheOnce(DensityFunction function) {
@@ -499,7 +508,7 @@ index c160d4e..6303165 100644
              this.function = function;
          }
  
-@@ -776,10 +790,7 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -776,10 +799,7 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
  
      private class BlendAlpha implements NoiseChunk.NoiseChunkDensityFunction {
  
@@ -511,7 +520,7 @@ index c160d4e..6303165 100644
  
          @Override
          public DensityFunction wrapped() {
-@@ -819,10 +830,7 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -819,10 +839,7 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
  
      private class BlendOffset implements NoiseChunk.NoiseChunkDensityFunction {
  
@@ -523,7 +532,7 @@ index c160d4e..6303165 100644
  
          @Override
          public DensityFunction wrapped() {
-@@ -865,8 +873,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
+@@ -865,8 +882,6 @@ public class NoiseChunk implements DensityFunction.FunctionContext, DensityFunct
          private final DensityFunction input;
  
          private BlendDensity(DensityFunction input) {
