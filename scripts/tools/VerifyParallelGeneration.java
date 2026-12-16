@@ -67,8 +67,12 @@ public final class VerifyParallelGeneration {
     }
 
     private static void checkRowScans() throws Exception {
+        // Use a 9-entry palette so BlockScanUtils's 4-bit PackedRows scan path is exercised (2..8 entries use CompactLinear 1..3-bit).
         var palette = java.util.List.of(Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(),
-                Blocks.DIRT.defaultBlockState(), Blocks.WATER.defaultBlockState());
+                Blocks.DIRT.defaultBlockState(), Blocks.WATER.defaultBlockState(),
+                Blocks.SAND.defaultBlockState(), Blocks.GRAVEL.defaultBlockState(),
+                Blocks.OAK_LOG.defaultBlockState(), Blocks.COBBLESTONE.defaultBlockState(),
+                Blocks.GRANITE.defaultBlockState());
         var strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
         var raw = new long[256];
         for (int i = 0; i < 4096; i++) {

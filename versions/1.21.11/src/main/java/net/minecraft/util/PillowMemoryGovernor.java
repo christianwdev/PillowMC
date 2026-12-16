@@ -49,6 +49,8 @@ public final class PillowMemoryGovernor {
     private static volatile boolean gcManaged;
     private static volatile boolean minFreeManaged;
     private static volatile boolean maxFreeManaged;
+    private static volatile int appliedMinFree = 5;
+    private static volatile int appliedMaxFree = 20;
     private static volatile boolean periodicManaged;
     private static volatile boolean periodicPaused;
     private static volatile boolean worldgenBurstRelaxed;
@@ -68,8 +70,10 @@ public final class PillowMemoryGovernor {
      * Must be invoked as early as possible (before Netty, Log4j, or Minecraft bootstrap).
      * Idempotent across bootstrap and main entrypoints.
      *
-     * <p>Note: HotSpot G1 heap-free ratios and periodic GC are intentionally deferred until
-     * {@link #onServerReady()} so startup allocations do not thrash G1 evacuation pauses.
+     * <p>Note: On heaps &lt;= 1 GiB (or when direct launch is bypassed), HotSpot G1 heap-free ratios and
+     * periodic GC are deferred until {@link #onServerReady()} so startup allocations do not thrash G1
+     * evacuation pauses; on &gt;= 1.5 GiB G1 heaps, the direct launcher injects 5%/20% at JVM startup
+     * unless overridden by operator flags.
      */
     public static void initEarly() {
         if (!INITIALIZED.compareAndSet(false, true)) {
@@ -159,6 +163,8 @@ public final class PillowMemoryGovernor {
             // cannot observe periodicManaged=true and have its pause overwritten by false.
             minFreeManaged = minManaged;
             maxFreeManaged = maxManaged;
+            appliedMinFree = 5;
+            appliedMaxFree = 20;
             periodicPaused = false;
             worldgenBurstRelaxed = false;
             periodicManaged = periodicOk;
@@ -318,12 +324,26 @@ public final class PillowMemoryGovernor {
                 setVmOption(hs, "G1PeriodicGCInterval", "0");
             }
             // Raise MaxHeapFreeRatio BEFORE MinHeapFreeRatio so Min <= Max always holds.
-            if (maxFreeManaged) {
-                setVmOption(hs, "MaxHeapFreeRatio", "70");
-            }
-            if (minFreeManaged) {
-                int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
-                setVmOption(hs, "MinHeapFreeRatio", Integer.toString(Math.min(40, effMax)));
+            // On >1 GiB heaps, keep the 5%/20% free-ratio targets during worldgen bursts (only pausing periodic GC)
+            // so G1GC does not over-commit 400+ MiB of empty heap headroom; keep 40%/70% relaxation on <=1 GiB heaps.
+            final boolean largeHeap = Runtime.getRuntime().maxMemory() > 1024L * 1024L * 1024L;
+            if (!largeHeap) {
+                if (maxFreeManaged) {
+                    if (setVmOption(hs, "MaxHeapFreeRatio", "70")) {
+                        appliedMaxFree = 70;
+                    } else {
+                        appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+                    }
+                }
+                if (minFreeManaged) {
+                    int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
+                    int nextMin = Math.min(40, effMax);
+                    if (setVmOption(hs, "MinHeapFreeRatio", Integer.toString(nextMin))) {
+                        appliedMinFree = nextMin;
+                    } else {
+                        appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+                    }
+                }
             }
             lastWorldgenEndNanos = System.nanoTime();
             worldgenBurstRelaxed = true;
@@ -355,11 +375,20 @@ public final class PillowMemoryGovernor {
             if (hs != null) {
                 // Lower MinHeapFreeRatio BEFORE MaxHeapFreeRatio so Min <= Max always holds.
                 if (minFreeManaged) {
-                    setVmOption(hs, "MinHeapFreeRatio", "5");
+                    if (setVmOption(hs, "MinHeapFreeRatio", "5")) {
+                        appliedMinFree = 5;
+                    } else {
+                        appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+                    }
                 }
                 if (maxFreeManaged) {
                     int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
-                    setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(Math.max(20, effMin)));
+                    int nextMax = Math.max(20, effMin);
+                    if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
+                        appliedMaxFree = nextMax;
+                    } else {
+                        appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+                    }
                 }
                 if (periodicManaged && !periodicPaused) {
                     setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
@@ -393,11 +422,20 @@ public final class PillowMemoryGovernor {
                         HotSpotDiagnosticMXBean hs = getHotSpotBean();
                         if (hs != null) {
                             if (minFreeManaged) {
-                                setVmOption(hs, "MinHeapFreeRatio", "5");
+                                if (setVmOption(hs, "MinHeapFreeRatio", "5")) {
+                                    appliedMinFree = 5;
+                                } else {
+                                    appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+                                }
                             }
                             if (maxFreeManaged) {
                                 int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
-                                setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(Math.max(20, effMin)));
+                                int nextMax = Math.max(20, effMin);
+                                if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
+                                    appliedMaxFree = nextMax;
+                                } else {
+                                    appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+                                }
                             }
                             if (periodicManaged && !periodicPaused) {
                                 setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
@@ -457,10 +495,12 @@ public final class PillowMemoryGovernor {
         }
     }
 
-    private static void setVmOption(HotSpotDiagnosticMXBean hs, String option, String value) {
+    private static boolean setVmOption(HotSpotDiagnosticMXBean hs, String option, String value) {
         try {
             hs.setVMOption(option, value);
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -544,16 +584,18 @@ public final class PillowMemoryGovernor {
             return "off";
         }
         boolean burst = worldgenBurstRelaxed;
+        int curMin = appliedMinFree;
+        int curMax = appliedMaxFree;
         StringBuilder sb = new StringBuilder("on(");
         boolean wrotePart = false;
         if (minFreeManaged && maxFreeManaged) {
-            sb.append(burst ? "40%/70%" : "5%/20%");
+            sb.append(curMin).append("%/").append(curMax).append('%');
             wrotePart = true;
         } else if (minFreeManaged) {
-            sb.append(burst ? "min=40%" : "min=5%");
+            sb.append("min=").append(curMin).append('%');
             wrotePart = true;
         } else if (maxFreeManaged) {
-            sb.append(burst ? "max=70%" : "max=20%");
+            sb.append("max=").append(curMax).append('%');
             wrotePart = true;
         }
         if (periodicManaged) {

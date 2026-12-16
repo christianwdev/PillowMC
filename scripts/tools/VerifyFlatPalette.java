@@ -28,6 +28,7 @@ public final class VerifyFlatPalette {
         verifySnapshot(registry, strategy, false);
         verifySnapshot(registry, strategy, true);
         verifyRows(registry, strategy);
+        verifyCompactLinear(registry, ids, strategy);
         verifyWidePalettes(registry, ids, strategy);
         verifyBitStorageKernels();
         verifyReentrantScratchIsolation(registry, strategy);
@@ -85,7 +86,10 @@ public final class VerifyFlatPalette {
             // Keep the original disposable-array ownership check on an uncompressed section.
             for (int i = 2; i < 255; i++) words[i] = (i & 3) | ((i & 12) << 2) | ((i & 48) << 4) | ((i & 192) << 6);
         }
-        var live = PalettedContainer.unpackDirect(strategy, List.of(a, b, a, entries[4]), words);
+        // Use a 10-entry 4-bit LinearPalette (indices 0..9) so both uncompressed fast4BitRaw reuse
+        // and 4-bit PackedRows isolation remain exercised alongside duplicate-entry collapsing (a, b, a).
+        var paletteList = List.of(a, b, a, entries[4], entries[5], entries[6], entries[7], entries[8], entries[9], entries[10]);
+        var live = PalettedContainer.unpackDirect(strategy, paletteList, words);
         var snapshot = live.copy();
         if ((snapshot.packedRows() != null) != compact) throw new AssertionError("Unexpected snapshot representation");
         var field = PalettedContainer.class.getDeclaredField("data");
@@ -238,6 +242,273 @@ public final class VerifyFlatPalette {
         if (fastUniform.rawStorage() != null || fastUniform.paletteEntries().size() != 1
                 || fastUniform.paletteEntries().get(0) != entries[5])
             throw new AssertionError("packFourBitPackedRows failed to collapse uniform PackedRows to null storage");
+    }
+
+    private static void verifyCompactLinear(Object[] entries, IdMapper<Object> ids, Strategy<Object> strategy) throws Exception {
+        // Verify 1/2/3-bit CompactLinear block containers (both PackedRows and SimpleBitStorage, power-of-2 & non-power-of-2 sizes)
+        // produce byte-exact 4-bit Vanilla wire packets, 4-bit Anvil disk storage, and Vanilla-identical post-resize wire bytes.
+        var dataField = PalettedContainer.class.getDeclaredField("data");
+        dataField.setAccessible(true);
+        Random rng = new Random(150015L);
+        for (int palSize : new int[]{2, 3, 4, 5, 6, 7, 8}) {
+            int bits = palSize <= 2 ? 1 : palSize <= 4 ? 2 : 3;
+            List<Object> pal = Arrays.asList(entries).subList(0, palSize);
+            for (boolean noisy : new boolean[]{false, true}) {
+                // Build canonical 4-bit disk raw array
+                long[] raw4 = new long[256];
+                int[] expectedCells = new int[4096];
+                int[] expectedCounts = new int[palSize];
+                for (int i = 0; i < 4096; ++i) {
+                    int id = noisy ? rng.nextInt(palSize) : ((i >>> 8) + (i & 1)) % palSize;
+                    expectedCells[i] = id;
+                    expectedCounts[id]++;
+                    raw4[i >>> 4] |= ((long) id) << ((i & 15) << 2);
+                }
+                var loaded = PalettedContainer.unpackDirect(strategy, pal, raw4.clone());
+                if (loaded == null) {
+                    throw new AssertionError("CompactLinear unpackDirect returned null for palSize=" + palSize);
+                }
+                if (loaded.bitsPerEntry() != bits) {
+                    throw new AssertionError("Expected CompactLinear bits=" + bits + " for palSize=" + palSize + ", got " + loaded.bitsPerEntry());
+                }
+                Object storageObj = ((PalettedContainer.Data<?>) dataField.get(loaded)).storage();
+                if (noisy && !(storageObj instanceof net.minecraft.util.SimpleBitStorage)) {
+                    throw new AssertionError("Expected SimpleBitStorage for noisy palSize=" + palSize + ", got " + storageObj.getClass());
+                }
+                if (!noisy && !(storageObj instanceof PalettedContainer.PackedRows)) {
+                    throw new AssertionError("Expected PackedRows for compressible palSize=" + palSize + ", got " + storageObj.getClass());
+                }
+                // Verify every single one of 4096 cells (including index >= 2540 for 3-bit div21)
+                for (int i = 0; i < 4096; ++i) {
+                    if (loaded.get(i) != entries[expectedCells[i]]) {
+                        throw new AssertionError("CompactLinear get mismatch palSize=" + palSize + " noisy=" + noisy + " idx=" + i);
+                    }
+                }
+                // Verify count() histogram
+                int[] gotCounts = new int[palSize];
+                loaded.count((v, c) -> gotCounts[pal.indexOf(v)] += c);
+                if (!Arrays.equals(expectedCounts, gotCounts)) {
+                    throw new AssertionError("CompactLinear count mismatch palSize=" + palSize + " noisy=" + noisy);
+                }
+                // Build expected Vanilla 4-bit wire packet explicitly
+                FriendlyByteBuf refBuf = new FriendlyByteBuf(Unpooled.buffer());
+                byte[] refWire;
+                try {
+                    refBuf.writeByte(4);
+                    refBuf.writeVarInt(palSize);
+                    for (int p = 0; p < palSize; ++p) refBuf.writeVarInt(ids.getId(pal.get(p)));
+                    refBuf.writeFixedSizeLongArray(raw4);
+                    refWire = new byte[refBuf.readableBytes()];
+                    refBuf.readBytes(refWire);
+                } finally {
+                    refBuf.release();
+                }
+                byte[] heapWire = encode(loaded);
+                if (loaded.getSerializedSize() != refWire.length || !Arrays.equals(refWire, heapWire)) {
+                    throw new AssertionError("CompactLinear heap wire mismatch palSize=" + palSize + " noisy=" + noisy);
+                }
+                FriendlyByteBuf direct = new FriendlyByteBuf(Unpooled.directBuffer());
+                try {
+                    loaded.write(direct);
+                    byte[] directWire = new byte[direct.readableBytes()];
+                    direct.readBytes(directWire);
+                    if (!Arrays.equals(refWire, directWire)) {
+                        throw new AssertionError("CompactLinear direct wire mismatch palSize=" + palSize + " noisy=" + noisy);
+                    }
+                } finally {
+                    direct.release();
+                }
+                // Round-trip wire read() back into a fresh container
+                var decoded = new PalettedContainer<>(entries[0], strategy);
+                FriendlyByteBuf in = new FriendlyByteBuf(Unpooled.wrappedBuffer(heapWire));
+                try {
+                    decoded.read(in);
+                    if (in.isReadable() || !Arrays.equals(refWire, encode(decoded))) {
+                        throw new AssertionError("CompactLinear wire read roundtrip mismatch palSize=" + palSize);
+                    }
+                } finally {
+                    in.release();
+                }
+                // Verify Codec unpack() and copyCompacted() roundtrip + independent Anvil 4-bit storage assertions
+                var packed = loaded.pack(strategy);
+                if (packed.bitsPerEntry() != 4 || packed.paletteEntries().size() != palSize) {
+                    throw new AssertionError("CompactLinear pack bits/palette mismatch for palSize=" + palSize);
+                }
+                long[] packedWords = packed.storage().orElseThrow().toArray();
+                if (packedWords.length != 256) {
+                    throw new AssertionError("CompactLinear Anvil storage must be 256 4-bit longs, got " + packedWords.length);
+                }
+                // Independently verify every packed 4-bit nibble maps back to the exact expected entry
+                List<Object> packedPal = packed.paletteEntries();
+                for (int i = 0; i < 4096; ++i) {
+                    int pid = (int) ((packedWords[i >>> 4] >>> ((i & 15) << 2)) & 0xFL);
+                    if (pid >= packedPal.size() || packedPal.get(pid) != entries[expectedCells[i]]) {
+                        throw new AssertionError("CompactLinear Anvil 4-bit cell mismatch palSize=" + palSize + " idx=" + i);
+                    }
+                }
+                var codecLoaded = PalettedContainer.unpack(strategy, loaded.pack(strategy)).getOrThrow();
+                if (codecLoaded.bitsPerEntry() != bits) {
+                    throw new AssertionError("CompactLinear Codec unpack bits mismatch palSize=" + palSize);
+                }
+                for (int i = 0; i < 4096; ++i) {
+                    if (codecLoaded.get(i) != entries[expectedCells[i]]) {
+                        throw new AssertionError("CompactLinear Codec unpack cell mismatch palSize=" + palSize + " idx=" + i);
+                    }
+                }
+                var compacted = loaded.copyCompacted();
+                if (compacted.bitsPerEntry() != bits || !Arrays.equals(encode(codecLoaded), encode(compacted))) {
+                    throw new AssertionError("CompactLinear copyCompacted mismatch palSize=" + palSize);
+                }
+                // When palette entries appear in canonical 0..palSize-1 order, wire bytes match loaded byte-for-byte too
+                if (!noisy && !Arrays.equals(encode(loaded), encode(codecLoaded))) {
+                    throw new AssertionError("CompactLinear canonical wire roundtrip mismatch palSize=" + palSize);
+                }
+                verifyStorage(loaded, strategy);
+                // Verify resize out of CompactLinear (up through 5-bit HashMapPalette) matches Vanilla wire bytes
+                var grown = loaded.copy();
+                var vanillaRef = decoded.copy(); // decoded via wire read() is standard 4-bit FOUR_BITS_LINEAR
+                for (int next = palSize; next <= 17; ++next) {
+                    grown.set(next & 15, next >>> 8, (next >>> 4) & 15, entries[next]);
+                    vanillaRef.set(next & 15, next >>> 8, (next >>> 4) & 15, entries[next]);
+                    if (!Arrays.equals(encode(vanillaRef), encode(grown))) {
+                        throw new AssertionError("CompactLinear post-resize wire mismatch at palSize=" + palSize + " -> " + next);
+                    }
+                }
+                for (int i = 18; i < 4096; ++i) {
+                    if (grown.get(i) != entries[expectedCells[i]]) {
+                        throw new AssertionError("CompactLinear resize corrupted untouched cell " + i);
+                    }
+                }
+            }
+        }
+        // Verify exact PackedRows compression thresholds for 1/2/3-bit (32/33, 80/81, 128/129 unique words)
+        int[][] compactThresholds = {{1, 2, 64, 32}, {2, 4, 128, 80}, {3, 8, 196, 128}};
+        for (int[] spec : compactThresholds) {
+            int bits = spec[0], palSize = spec[1], wordCount = spec[2], limit = spec[3];
+            int perWord = 64 / bits;
+            List<Object> pal = Arrays.asList(entries).subList(0, palSize);
+            for (int unique : new int[]{limit, limit + 1}) {
+                long[] raw4 = new long[256];
+                for (int w = 0; w < wordCount; ++w) {
+                    int pat = w % unique;
+                    int cellStart = w * perWord;
+                    int cellEnd = Math.min(4096, cellStart + perWord);
+                    for (int idx = cellStart, slot = 0; idx < cellEnd; ++idx, ++slot) {
+                        int val = (slot < 10) ? ((pat >>> (slot * bits)) & (palSize - 1)) : 0;
+                        raw4[idx >>> 4] |= ((long) val) << ((idx & 15) << 2);
+                    }
+                }
+                var c = PalettedContainer.unpackDirect(strategy, pal, raw4);
+                Object st = ((PalettedContainer.Data<?>) dataField.get(c)).storage();
+                boolean isPacked = st instanceof PalettedContainer.PackedRows;
+                if (isPacked != (unique <= limit)) {
+                    throw new AssertionError("CompactRows threshold mismatch bits=" + bits + " unique=" + unique + " isPacked=" + isPacked);
+                }
+            }
+        }
+        // Verify byte-exact Vanilla wire parity when a full compact palette with overwritten entries grows to 4-bit:
+        // Load [A, B], overwrite all A with B, then introduce C -> must retain [A, B, C] just like Vanilla FOUR_BITS_LINEAR!
+        long[] abWords = new long[256];
+        abWords[0] = 0x0000000000000000L; // cell 0 = A (0), all others = B (1)
+        for (int w = 0; w < 256; ++w) abWords[w] = 0x1111111111111111L;
+        abWords[0] &= ~0xFL; // cell 0 = A (0)
+        var compactAb = PalettedContainer.unpackDirect(strategy, List.of(entries[10], entries[11]), abWords);
+        var vanillaAb = new PalettedContainer<>(entries[0], strategy);
+        FriendlyByteBuf abIn = new FriendlyByteBuf(Unpooled.wrappedBuffer(encode(compactAb)));
+        try {
+            vanillaAb.read(abIn); // standard FOUR_BITS_LINEAR with [entries[10], entries[11]]
+        } finally {
+            abIn.release();
+        }
+        compactAb.set(0, 0, 0, entries[11]); // overwrite last A with B
+        vanillaAb.set(0, 0, 0, entries[11]);
+        compactAb.set(1, 0, 0, entries[12]); // introduce C -> promotes CompactLinear(1,4) -> FOUR_BITS_LINEAR
+        vanillaAb.set(1, 0, 0, entries[12]);
+        if (!Arrays.equals(encode(vanillaAb), encode(compactAb))) {
+            throw new AssertionError("CompactLinear growth with overwritten entries diverged from Vanilla wire bytes");
+        }
+        // Verify out-of-range index in 4-bit disk array throws MissingPaletteEntryException on unpackDirect and fails Codec unpack
+        long[] badRaw = new long[256];
+        badRaw[100] = 0x2L; // index 2 is out of bounds for 2-entry palette
+        boolean threwMissing = false;
+        try {
+            PalettedContainer.unpackDirect(strategy, List.of(entries[0], entries[1]), badRaw);
+        } catch (MissingPaletteEntryException expected) {
+            threwMissing = true;
+        }
+        if (!threwMissing) {
+            throw new AssertionError("CompactLinear unpackDirect must throw MissingPaletteEntryException on out-of-range disk index");
+        }
+        var badCodec = PalettedContainer.unpack(strategy,
+                new PalettedContainerRO.PackedData<>(List.of(entries[0], entries[1]), java.util.Optional.of(Arrays.stream(badRaw)), 4));
+        if (badCodec.isSuccess()) {
+            throw new AssertionError("CompactLinear Codec unpack must reject out-of-range disk palette index");
+        }
+        // Verify duplicate-object identity collapsing in 2-bit CompactLinear takePackedSnapshot
+        Object da = new String("dup"), db = new String("dup");
+        long[] dupWords = new long[256];
+        Arrays.fill(dupWords, 0x3120312031203120L);
+        var dupLive = PalettedContainer.unpackDirect(strategy, List.of(da, db, da, entries[4]), dupWords);
+        if (dupLive == null || dupLive.bitsPerEntry() != 2) {
+            throw new AssertionError("Expected 2-bit CompactLinear for 4-entry duplicate palette");
+        }
+        var dupSnap = dupLive.copy().takePackedSnapshot(strategy);
+        if (dupSnap.paletteEntries().size() != 3 || dupSnap.paletteEntries().get(0) != da
+                || dupSnap.paletteEntries().get(1) != db || dupSnap.rawStorage() == null || dupSnap.rawStorage().length != 256) {
+            throw new AssertionError("CompactLinear duplicate collapse mismatch");
+        }
+        // Verify duplicate-slot promotion wire parity: [A, B, A, C] + D -> must retain
+        // all 5 slots [A, B, A, C, D] matching Vanilla FOUR_BITS_LINEAR wire bytes!
+        var dupRegLive = PalettedContainer.unpackDirect(strategy, List.of(entries[10], entries[11], entries[10], entries[12]), dupWords);
+        if (dupRegLive == null || dupRegLive.bitsPerEntry() != 2) {
+            throw new AssertionError("Expected 2-bit CompactLinear for registered duplicate palette");
+        }
+        var dupVanilla = new PalettedContainer<>(entries[0], strategy);
+        FriendlyByteBuf dupIn = new FriendlyByteBuf(Unpooled.wrappedBuffer(encode(dupRegLive)));
+        try {
+            dupVanilla.read(dupIn);
+        } finally {
+            dupIn.release();
+        }
+        var dupGrown = dupRegLive.copy();
+        dupGrown.set(0, 0, 0, entries[13]);
+        dupVanilla.set(0, 0, 0, entries[13]);
+        if (!Arrays.equals(encode(dupVanilla), encode(dupGrown))) {
+            throw new AssertionError("CompactLinear duplicate-slot promotion diverged from Vanilla wire bytes");
+        }
+        // Verify 26.4 4096-entry biome container: a 4-bit biome PackedRows with only 2 live biomes MUST narrow to 1-bit (64 longs) on packFast!
+        Strategy<Object> biomeStrategy = Strategy.createForBiomes(ids);
+        if (biomeStrategy.entryCount() == 4096) {
+            var biomeContainer = new PalettedContainer<>(entries[0], biomeStrategy);
+            for (int p = 0; p < 10; ++p) {
+                biomeContainer.setUnchecked(p, 0, 0, entries[p]);
+            }
+            // Overwrite all 4096 cells with only 2 live biomes (indices 0 and 1) and bulk-pack if available (26.4)
+            int[] biomeIds = new int[4096];
+            for (int i = 0; i < 4096; ++i) {
+                biomeIds[i] = (i >>> 8) & 1;
+            }
+            try {
+                var packIdsM = PalettedContainer.class.getMethod("packIdsUnchecked", int[].class);
+                packIdsM.invoke(biomeContainer, (Object) biomeIds);
+            } catch (NoSuchMethodException ignored) {
+                for (int i = 0; i < 4096; ++i) {
+                    biomeContainer.setUnchecked(i & 15, i >>> 8, (i >> 4) & 15, entries[biomeIds[i]]);
+                }
+            }
+            Object biomeStorage = ((PalettedContainer.Data<?>) dataField.get(biomeContainer)).storage();
+            if (!(biomeStorage instanceof PalettedContainer.PackedRows)) {
+                throw new AssertionError("Expected compressible 4-bit 26.4 biome container to pack into PackedRows");
+            }
+            var biomeFast = biomeContainer.packFast(biomeStrategy);
+            var biomeRef = biomeContainer.pack(biomeStrategy);
+            if (biomeRef.bitsPerEntry() != 1 || biomeFast.paletteEntries().size() != 2
+                    || biomeFast.rawStorage() == null || biomeFast.rawStorage().length != 64) {
+                throw new AssertionError("26.4 4-bit biome PackedRows with 2 live biomes must narrow to 64 1-bit longs, got len="
+                        + (biomeFast.rawStorage() == null ? "null" : biomeFast.rawStorage().length));
+            }
+            verifyStorage(biomeContainer, biomeStrategy);
+        }
     }
 
     private static void verifyBitStorageKernels() {

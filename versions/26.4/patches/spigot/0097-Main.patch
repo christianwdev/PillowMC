@@ -1,8 +1,8 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..48e27c1f0 100644
+index 02c6eb198..130739623 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-@@ -19,14 +19,148 @@ import java.nio.file.StandardCopyOption;
+@@ -19,14 +19,252 @@ import java.nio.file.StandardCopyOption;
  import java.security.DigestOutputStream;
  import java.security.MessageDigest;
  import java.util.ArrayList;
@@ -38,8 +38,9 @@ index 02c6eb198..48e27c1f0 100644
 +        if (System.getProperty("log4j2.disable.jmx") == null) {
 +            System.setProperty("log4j2.disable.jmx", "true");
 +        }
-+        // PillowMC: defer MinHeapFreeRatio/MaxHeapFreeRatio/G1PeriodicGCInterval until
-+        // PillowMemoryGovernor.onServerReady() so startup allocations do not thrash G1 GC.
++        // PillowMC: on <=1 GiB heaps (or non-direct launch), MinHeapFreeRatio/MaxHeapFreeRatio/G1PeriodicGCInterval
++        // are deferred until PillowMemoryGovernor.onServerReady() so startup allocations do not thrash G1 GC;
++        // on >=1.5 GiB G1 heaps, tryInPlaceOrDirectExec() injects 5%/20% low-RSS sizing at launch unless overridden.
 +    }
 +
 +    // PillowMC start - pure boot tuning helpers (tested by VerifyStartupAndMemory)
@@ -74,10 +75,15 @@ index 02c6eb198..48e27c1f0 100644
 +        }
 +        long targetMb = Math.min(256L, maxMb / 2L);
 +        long currentInitMb = currentInitialBytes / 1_048_576L;
-+        if (targetMb <= currentInitMb) {
-+            return 0L;
++        if (currentInitMb < targetMb) {
++            return targetMb;
 +        }
-+        return targetMb;
++        // PillowMC: on large-memory hosts (>= 1.5 GiB max heap), HotSpot's 1/64-of-RAM ergonomic InitialHeapSize
++        // can commit 1+ GiB at t=0 before main() runs; cap untouched ergonomic initial heap to 256 MiB.
++        if (maxMb >= 1536L && currentInitMb > 256L) {
++            return 256L;
++        }
++        return 0L;
 +    }
 +
 +    static void appendBootTuningFlags(List<String> cmd, StringBuilder gcSig, boolean limitCompilers, long bootInitialHeapMb) {
@@ -91,6 +97,84 @@ index 02c6eb198..48e27c1f0 100644
 +        }
 +    }
 +
++    static boolean shouldTuneG1LowRss(long maxBytes, boolean autoMemory, boolean lowRssGc, boolean useG1Gc, boolean hasExplicitG1SizingFlag) {
++        if (!autoMemory || !lowRssGc || !useG1Gc || hasExplicitG1SizingFlag) {
++            return false;
++        }
++        return maxBytes >= 1_536L * 1_048_576L;
++    }
++
++    static boolean shouldCapHighCoreG1Threads(int cpus, long maxBytes, boolean autoMemory, boolean lowRssGc, boolean useG1Gc, boolean hasExplicitGcThreadsFlag) {
++        if (!autoMemory || !lowRssGc || !useG1Gc || hasExplicitGcThreadsFlag) {
++            return false;
++        }
++        return cpus >= 16 && maxBytes >= 1_536L * 1_048_576L;
++    }
++
++    static void appendLowRssG1Flags(List<String> cmd, StringBuilder gcSig, boolean tuneG1LowRss, boolean capGcThreads) {
++        if (tuneG1LowRss) {
++            cmd.add("-XX:MinHeapFreeRatio=5");
++            cmd.add("-XX:MaxHeapFreeRatio=20");
++            cmd.add("-XX:GCTimeRatio=1");
++            cmd.add("-XX:G1ReservePercent=5");
++            cmd.add("-XX:InitiatingHeapOccupancyPercent=10");
++            cmd.add("-XX:G1HeapWastePercent=2");
++            gcSig.append("+LowRss2");
++        }
++        if (capGcThreads) {
++            cmd.add("-XX:ParallelGCThreads=8");
++            cmd.add("-XX:ConcGCThreads=2");
++            gcSig.append("+Gc8_2");
++        }
++    }
++
++    static boolean hasExplicitInitialHeapArg(List<String> vmArgs) {
++        for (String arg : vmArgs) {
++            if (arg.startsWith("-Xms")
++                    || arg.startsWith("-Xmn")
++                    || arg.startsWith("-XX:InitialHeapSize=")
++                    || arg.startsWith("-XX:MinHeapSize=")
++                    || arg.startsWith("-XX:SoftMaxHeapSize=")
++                    || arg.startsWith("-XX:InitialRAMPercentage=")
++                    || arg.startsWith("-XX:MinRAMPercentage=")
++                    || arg.startsWith("-XX:NewSize=")
++                    || arg.startsWith("-XX:MaxNewSize=")) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    static boolean hasExplicitG1SizingArg(List<String> vmArgs) {
++        for (String arg : vmArgs) {
++            if (arg.startsWith("-Xmn")
++                    || arg.startsWith("-XX:MinHeapFreeRatio=")
++                    || arg.startsWith("-XX:MaxHeapFreeRatio=")
++                    || arg.startsWith("-XX:GCTimeRatio=")
++                    || arg.startsWith("-XX:G1ReservePercent=")
++                    || arg.startsWith("-XX:InitiatingHeapOccupancyPercent=")
++                    || arg.startsWith("-XX:G1HeapWastePercent=")
++                    || arg.startsWith("-XX:MaxGCPauseMillis=")
++                    || arg.startsWith("-XX:NewSize=")
++                    || arg.startsWith("-XX:MaxNewSize=")
++                    || arg.startsWith("-XX:G1NewSizePercent=")
++                    || arg.startsWith("-XX:G1MaxNewSizePercent=")) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    static boolean hasExplicitGcThreadArg(List<String> vmArgs) {
++        for (String arg : vmArgs) {
++            if (arg.startsWith("-XX:ParallelGCThreads=")
++                    || arg.startsWith("-XX:ConcGCThreads=")) {
++                return true;
++            }
++        }
++        return false;
++    }
++
 +    private static boolean isVmOptionDefaultOrErgonomic(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName) {
 +        if (hs == null) {
 +            return false;
@@ -102,6 +186,26 @@ index 02c6eb198..48e27c1f0 100644
 +            }
 +            com.sun.management.VMOption.Origin origin = opt.getOrigin();
 +            return origin == com.sun.management.VMOption.Origin.DEFAULT || origin == com.sun.management.VMOption.Origin.ERGONOMIC;
++        } catch (Throwable ignored) {
++            return false;
++        }
++    }
++
++    // For optional/experimental VM options (e.g. G1NewSizePercent): fail closed on null MXBean,
++    // treat IllegalArgumentException (absent/locked experimental option) as untouched, else verify origin.
++    private static boolean isOptionalVmOptionDefaultOrErgonomic(com.sun.management.HotSpotDiagnosticMXBean hs, String optionName) {
++        if (hs == null) {
++            return false;
++        }
++        try {
++            com.sun.management.VMOption opt = hs.getVMOption(optionName);
++            if (opt == null) {
++                return true;
++            }
++            com.sun.management.VMOption.Origin origin = opt.getOrigin();
++            return origin == com.sun.management.VMOption.Origin.DEFAULT || origin == com.sun.management.VMOption.Origin.ERGONOMIC;
++        } catch (IllegalArgumentException absentOrLocked) {
++            return true;
 +        } catch (Throwable ignored) {
 +            return false;
 +        }
@@ -151,7 +255,7 @@ index 02c6eb198..48e27c1f0 100644
      private void run(String[] argv) {
          try {
              String defaultMainClassName = readResource("main-class", BufferedReader::readLine);
-@@ -41,15 +175,27 @@ public class Main {
+@@ -41,15 +279,27 @@ public class Main {
              System.out.println("Unbundling libraries to " + outputDir);
  
              boolean readOnly = Boolean.getBoolean("bundlerReadOnly");
@@ -181,7 +285,7 @@ index 02c6eb198..48e27c1f0 100644
              URLClassLoader classLoader = new URLClassLoader(extractedUrls.toArray(new URL[0]));
  
              System.out.println("Starting server");
-@@ -81,7 +227,7 @@ public class Main {
+@@ -81,7 +331,7 @@ public class Main {
          }
      }
  
@@ -190,7 +294,7 @@ index 02c6eb198..48e27c1f0 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +236,503 @@ public class Main {
+@@ -90,16 +340,530 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -200,9 +304,13 @@ index 02c6eb198..48e27c1f0 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void tryInPlaceOrDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
@@ -229,7 +337,9 @@ index 02c6eb198..48e27c1f0 100644
 +        boolean nonDedupGc = false;
 +        boolean hasDebugOrJfr = false;
 +        boolean hasExplicitCompilerFlag = false;
-+        boolean hasExplicitInitialHeapFlag = false;
++        boolean hasExplicitInitialHeapFlag = hasExplicitInitialHeapArg(vmArgs);
++        boolean hasExplicitG1SizingFlag = hasExplicitG1SizingArg(vmArgs);
++        boolean hasExplicitGcThreadsFlag = hasExplicitGcThreadArg(vmArgs);
 +        StringBuilder gcSig = new StringBuilder();
 +        for (String arg : vmArgs) {
 +            if (isUserAotArg(arg)) hasUserAot = true;
@@ -256,16 +366,6 @@ index 02c6eb198..48e27c1f0 100644
 +                    || arg.contains("UseCompiler")
 +                    || arg.contains("JVMCI")) {
 +                hasExplicitCompilerFlag = true;
-+            }
-+            if (arg.startsWith("-Xms")
-+                    || arg.startsWith("-XX:InitialHeapSize=")
-+                    || arg.startsWith("-XX:MinHeapSize=")
-+                    || arg.startsWith("-XX:SoftMaxHeapSize=")
-+                    || arg.startsWith("-XX:InitialRAMPercentage=")
-+                    || arg.startsWith("-XX:MinRAMPercentage=")
-+                    || arg.startsWith("-XX:NewSize=")
-+                    || arg.startsWith("-XX:MaxNewSize=")) {
-+                hasExplicitInitialHeapFlag = true;
 +            }
 +            if (arg.startsWith("-XX:+Use") && arg.endsWith("GC")) gcSig.append(arg);
 +            if (arg.startsWith("-Xmx") || arg.startsWith("-Xms")
@@ -335,11 +435,45 @@ index 02c6eb198..48e27c1f0 100644
 +                && isVmOptionDefaultOrErgonomic(hs, "MinHeapSize")
 +                && isVmOptionDefaultOrErgonomic(hs, "SoftMaxHeapSize")
 +                && isVmOptionDefaultOrErgonomic(hs, "InitialRAMPercentage")
-+                && isVmOptionDefaultOrErgonomic(hs, "MinRAMPercentage");
++                && isVmOptionDefaultOrErgonomic(hs, "MinRAMPercentage")
++                && isVmOptionDefaultOrErgonomic(hs, "NewSize")
++                && isVmOptionDefaultOrErgonomic(hs, "MaxNewSize");
 +        Long effInitialHeapBytes = readLongVmOptionOrNull(hs, "InitialHeapSize");
 +        long bootInitialHeapMb = (initialHeapFlagsUntouched && effInitialHeapBytes != null)
 +                ? computeBootInitialHeapMb(Runtime.getRuntime().maxMemory(), effInitialHeapBytes, autoMemory, false)
 +                : 0L;
++        boolean lowRssGc = !"false".equalsIgnoreCase(System.getProperty("pillowmc.lowRssGc"));
++        boolean effUseG1Gc = Boolean.TRUE.equals(readBoolVmOptionOrNull(hs, "UseG1GC"));
++        boolean g1SizingFlagsUntouched = hs != null && !hasExplicitG1SizingFlag
++                && isVmOptionDefaultOrErgonomic(hs, "MinHeapFreeRatio")
++                && isVmOptionDefaultOrErgonomic(hs, "MaxHeapFreeRatio")
++                && isVmOptionDefaultOrErgonomic(hs, "GCTimeRatio")
++                && isVmOptionDefaultOrErgonomic(hs, "G1ReservePercent")
++                && isVmOptionDefaultOrErgonomic(hs, "InitiatingHeapOccupancyPercent")
++                && isVmOptionDefaultOrErgonomic(hs, "G1HeapWastePercent")
++                && isVmOptionDefaultOrErgonomic(hs, "MaxGCPauseMillis")
++                && isVmOptionDefaultOrErgonomic(hs, "NewSize")
++                && isVmOptionDefaultOrErgonomic(hs, "MaxNewSize")
++                && isOptionalVmOptionDefaultOrErgonomic(hs, "G1NewSizePercent")
++                && isOptionalVmOptionDefaultOrErgonomic(hs, "G1MaxNewSizePercent");
++        boolean gcThreadFlagsUntouched = hs != null && !hasExplicitGcThreadsFlag
++                && isVmOptionDefaultOrErgonomic(hs, "ParallelGCThreads")
++                && isVmOptionDefaultOrErgonomic(hs, "ConcGCThreads");
++        boolean tuneG1LowRss = shouldTuneG1LowRss(
++                Runtime.getRuntime().maxMemory(),
++                autoMemory,
++                lowRssGc,
++                effUseG1Gc,
++                !g1SizingFlagsUntouched
++        );
++        boolean capGcThreads = shouldCapHighCoreG1Threads(
++                cpus,
++                Runtime.getRuntime().maxMemory(),
++                autoMemory,
++                lowRssGc,
++                effUseG1Gc,
++                !gcThreadFlagsUntouched
++        );
 +
 +        Boolean effCompactOpt = readBoolVmOptionOrNull(hs, "UseCompactObjectHeaders");
 +        boolean effectiveCompactHeaders = hasCompactHeadersFlag
@@ -360,6 +494,7 @@ index 02c6eb198..48e27c1f0 100644
 +            gcSig.append("+StrDedup");
 +        }
 +        appendBootTuningFlags(cmd, gcSig, limitCompilers, bootInitialHeapMb);
++        appendLowRssG1Flags(cmd, gcSig, tuneG1LowRss, capGcThreads);
 +        cmd.add("-Dpillowmc.directLaunched=true");
 +
 +        StringBuilder cp = new StringBuilder();
@@ -433,7 +568,7 @@ index 02c6eb198..48e27c1f0 100644
 +
 +        Map<String, String> envMap = new HashMap<>(System.getenv());
 +        if (isLinux) {
-+            envMap.putIfAbsent("MALLOC_ARENA_MAX", "4");
++            envMap.putIfAbsent("MALLOC_ARENA_MAX", "2");
 +        }
 +        List<String> envList = new ArrayList<>(envMap.size());
 +        for (Map.Entry<String, String> e : envMap.entrySet()) {
@@ -676,14 +811,10 @@ index 02c6eb198..48e27c1f0 100644
 +            }
 +        } catch (IOException ignored) {
 +            map.clear();
-         }
++        }
 +        return map;
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++    }
++
 +    private static void saveStampCache(Path outputDir, Map<String, String> stamps) {
 +        Path stampFile = outputDir.resolve(".pillow-stamp");
 +        Path tmpFile = outputDir.resolve(".pillow-stamp.tmp");
