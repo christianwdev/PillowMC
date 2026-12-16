@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..f8a43cb40 100644
+index 02c6eb198..dea7d7c69 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,241 @@ import java.nio.file.StandardCopyOption;
@@ -283,7 +283,7 @@ index 02c6eb198..f8a43cb40 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +329,367 @@ public class Main {
+@@ -90,16 +329,420 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -293,9 +293,13 @@ index 02c6eb198..f8a43cb40 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void tryLinuxInPlaceDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
@@ -512,6 +516,7 @@ index 02c6eb198..f8a43cb40 100644
 +        }
 +
 +        if (Runtime.version().feature() < 22) {
++            launchPosixDirectChild(cmd, isLinux);
 +            return;
 +        }
 +        try {
@@ -551,13 +556,61 @@ index 02c6eb198..f8a43cb40 100644
 +            }
 +        } catch (Throwable ignored) {
 +            // Fall back cleanly to standard URLClassLoader launch if execve is unavailable.
-         }
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++        }
++    }
++
++    private static void launchPosixDirectChild(List<String> cmd, boolean isLinux) {
++        final Process child;
++        try {
++            ProcessBuilder pb = new ProcessBuilder(cmd);
++            if (isLinux) {
++                pb.environment().putIfAbsent("MALLOC_ARENA_MAX", "2");
++            }
++            pb.inheritIO();
++            System.out.flush();
++            System.err.flush();
++            child = pb.start();
++        } catch (Throwable ignored) {
++            // Only fall back to in-process URLClassLoader if child creation itself failed.
++            return;
++        }
++        Thread forwarder = new Thread(() -> {
++            if (child.isAlive()) {
++                try {
++                    // Forward graceful SIGTERM on POSIX so ServerShutdownThread saves worlds cleanly before forcing termination.
++                    child.destroy();
++                    if (!child.waitFor(30L, java.util.concurrent.TimeUnit.SECONDS) && child.isAlive()) {
++                        child.destroyForcibly();
++                    }
++                } catch (InterruptedException ignored) {
++                    Thread.currentThread().interrupt();
++                }
++            }
++        }, "PillowDirectChildShutdownForwarder");
++        boolean hookAdded = false;
++        try {
++            Runtime.getRuntime().addShutdownHook(forwarder);
++            hookAdded = true;
++        } catch (Throwable ignored) {
++        }
++        int exitCode = 1;
++        while (true) {
++            try {
++                exitCode = child.waitFor();
++                break;
++            } catch (InterruptedException ignored) {
++                // Keep waiting for graceful child shutdown.
++            }
++        }
++        if (hookAdded) {
++            try {
++                Runtime.getRuntime().removeShutdownHook(forwarder);
++            } catch (IllegalStateException ignored) {
++            }
++        }
++        System.exit(exitCode);
++    }
++
 +    private static Object allocStringArrayReflect(Class<?> arenaClass, Class<?> memSegClass, Class<?> valueLayoutClass, Object arena, List<String> values) throws Exception {
 +        Class<?> memLayoutClass = Class.forName("java.lang.foreign.MemoryLayout");
 +        Class<?> addressLayoutClass = Class.forName("java.lang.foreign.AddressLayout");
