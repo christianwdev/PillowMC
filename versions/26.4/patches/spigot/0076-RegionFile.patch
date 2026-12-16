@@ -531,7 +531,7 @@ index 55e51997e..b18829b51 100644
      private int packSectorOffset(int index, int size) {
          return index << 8 | size;
      }
-@@ -246,117 +466,154 @@ public class RegionFile implements AutoCloseable {
+@@ -246,117 +466,171 @@ public class RegionFile implements AutoCloseable {
      }
  
      private static int sizeToSectors(int size) {
@@ -679,8 +679,8 @@ index 55e51997e..b18829b51 100644
 +            int slot = getOffsetIndex(pos);
 +            int old = this.getOffset(pos);
 +            if (old == 0 && data == null) {
-+                if (this.mayBeExternalSlots.get(slot) && deleteObsolete(this.getExternalChunkPath(pos))) {
-+                    this.mayBeExternalSlots.clear(slot);
++                if (this.mayBeExternalSlots.get(slot)) {
++                    this.cleanupObsoleteExternalLocked(pos, slot);
 +                }
 +                return;
 +            }
@@ -750,13 +750,30 @@ index 55e51997e..b18829b51 100644
 +            if (external) {
 +                this.mayBeExternalSlots.set(slot);
 +            } else if (this.mayBeExternalSlots.get(slot)) {
-+                if (deleteObsolete(this.getExternalChunkPath(pos))) {
-+                    this.mayBeExternalSlots.clear(slot);
-+                }
++                this.cleanupObsoleteExternalLocked(pos, slot);
 +            }
 +        } finally {
 +            this.rwLock.writeLock().unlock();
          }
++    }
++
++    private void cleanupObsoleteExternalLocked(ChunkPos pos, int slot) {
++        Path extPath = this.getExternalChunkPath(pos);
++        if (!Files.exists(extPath)) {
++            this.mayBeExternalSlots.clear(slot);
++            return;
++        }
++        if (!this.sync) {
++            try {
++                this.file.force(false);
++            } catch (IOException error) {
++                LOGGER.warn("Unable to sync region header before removing obsolete external chunk {}", extPath, error);
++                return;
++            }
++        }
++        if (deleteObsolete(extPath)) {
++            this.mayBeExternalSlots.clear(slot);
++        }
 +    }
  
 -        this.offsets.put(i, this.packSectorOffset(k1, j1));
@@ -1125,7 +1142,7 @@ index 55e51997e..b18829b51 100644
      }
  
      private class ChunkBuffer extends ByteArrayOutputStream {
-@@ -449,8 +974,1094 @@ public class RegionFile implements AutoCloseable {
+@@ -449,8 +974,1118 @@ public class RegionFile implements AutoCloseable {
          }
      }
  
@@ -1182,7 +1199,7 @@ index 55e51997e..b18829b51 100644
 +
 +    /**
 +     * PillowMC: batch write of internal-only precompressed chunks under a single writeLock and a single writeHeader().
-+     * Excludes external (.mcc) transitions and stages all header updates until every payload has been writeFully()'d to
++     * Accepts inline records (<256 sectors), stages all header updates until every payload has been writeFully()'d to disk,
 +     * disk. If writeHeader() fails mid-write, restores and re-persists the original header before freeing new sectors,
 +     * retaining newly allocated sectors if header restoration also fails so partially persisted offsets are never overwritten.
 +     */
@@ -1236,10 +1253,6 @@ index 55e51997e..b18829b51 100644
 +                    }
 +                }
 +                int curPacked = this.getOffset(pos);
-+                // Exclude slots that may hold an external 1-sector .mcc stub so .mcc deletion runs through single-chunk write()
-+                if (this.mayBeExternalSlots.get(slot)) {
-+                    return false;
-+                }
 +                slots[idx] = slot;
 +                oldPacked[idx] = curPacked;
 +                oldTimestamps[idx] = this.timestamps.get(slot);
@@ -1297,7 +1310,7 @@ index 55e51997e..b18829b51 100644
 +            this.writeHeader();
 +            committed = true;
 +
-+            // Phase 3: release superseded sectors only after header publication succeeds
++            // Phase 3a: complete ALL sector & extendedCounts bookkeeping before any post-commit external cleanup
 +            boolean freedAny = false;
 +            for (int idx = 0; idx < count; ++idx) {
 +                int oldP = oldPacked[idx];
@@ -1308,6 +1321,34 @@ index 55e51997e..b18829b51 100644
 +            }
 +            if (freedAny && this.sync) {
 +                this.truncateTrailingSectorsLocked();
++            }
++            // Phase 3b: best-effort obsolete external (.mcc) cleanup after durable header publication
++            boolean forcedForExternalCleanup = false;
++            boolean forceFailed = false;
++            for (int idx = 0; idx < count; ++idx) {
++                if (this.mayBeExternalSlots.get(slots[idx])) {
++                    Path extPath = this.getExternalChunkPath(positions.get(idx));
++                    if (!Files.exists(extPath)) {
++                        this.mayBeExternalSlots.clear(slots[idx]);
++                    } else {
++                        if (!this.sync && !forcedForExternalCleanup) {
++                            if (forceFailed) {
++                                continue;
++                            }
++                            try {
++                                this.file.force(false);
++                                forcedForExternalCleanup = true;
++                            } catch (IOException error) {
++                                forceFailed = true;
++                                LOGGER.warn("Unable to sync region header before removing obsolete external chunk {}", extPath, error);
++                                continue;
++                            }
++                        }
++                        if (deleteObsolete(extPath)) {
++                            this.mayBeExternalSlots.clear(slots[idx]);
++                        }
++                    }
++                }
 +            }
 +            return true;
 +        } finally {
