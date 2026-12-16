@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..dc0a08fb9 100644
+index 02c6eb198..a7f500817 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,148 @@ import java.nio.file.StandardCopyOption;
@@ -190,7 +190,7 @@ index 02c6eb198..dc0a08fb9 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +236,377 @@ public class Main {
+@@ -90,16 +236,399 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -200,14 +200,18 @@ index 02c6eb198..dc0a08fb9 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void tryInPlaceOrDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
-+        boolean isMac = os.contains("mac") || os.contains("darwin");
-+        boolean isWindows = os.contains("win");
++        boolean isMac = !isLinux && (os.contains("mac") || os.contains("darwin"));
++        boolean isWindows = !isLinux && !isMac && os.contains("win");
 +        boolean windowsReexec = !"false".equalsIgnoreCase(System.getProperty("pillowmc.windowsReexec"));
 +        if (!isDirectExecPlatform(isLinux, isMac, isWindows, windowsReexec)) {
 +            return;
@@ -286,7 +290,9 @@ index 02c6eb198..dc0a08fb9 100644
 +
 +        boolean isShortExitArg = false;
 +        for (String a : appArgs) {
-+            if ("-v".equals(a) || "--version".equals(a) || "-?".equals(a) || "--help".equals(a) || "--initSettings".equals(a)) {
++            if ("-v".equals(a) || "--v".equals(a) || "--version".equals(a)
++                    || "-?".equals(a) || "--?".equals(a) || "--help".equals(a)
++                    || "--initSettings".equals(a)) {
 +                isShortExitArg = true;
 +                break;
 +            }
@@ -359,24 +365,30 @@ index 02c6eb198..dc0a08fb9 100644
 +
 +        StringBuilder cp = new StringBuilder();
 +        for (int i = 0; i < jarPaths.size(); i++) {
++            String absJar = jarPaths.get(i).toAbsolutePath().toString();
++            if (absJar.indexOf(java.io.File.pathSeparatorChar) >= 0) {
++                return;
++            }
 +            if (i > 0) cp.append(java.io.File.pathSeparatorChar);
-+            cp.append(jarPaths.get(i).toAbsolutePath());
++            cp.append(absJar);
 +        }
 +        if (!shouldLaunchDirectOnPlatform(isLinux, isMac, isWindows, windowsReexec, autoAot, Runtime.version().feature(), cp.length())) {
 +            return;
 +        }
 +
++        String aotKeepName = null;
 +        if (autoAot) {
 +            try {
 +                String fp = computeAotFingerprint(jarsFingerprint, gcSig.toString(), effectiveCompactHeaders);
 +                Path aotFile = outputDir.resolve("pillow-" + fp + ".aot");
-+                cleanupStaleAotFiles(outputDir, aotFile.getFileName().toString());
++                aotKeepName = aotFile.getFileName().toString();
 +                if (Files.isRegularFile(aotFile) && Files.size(aotFile) > 1_048_576L) {
 +                    cmd.add("-XX:AOTCache=" + aotFile.toAbsolutePath());
 +                } else {
 +                    cmd.add("-XX:AOTCacheOutput=" + aotFile.toAbsolutePath());
 +                }
 +            } catch (Throwable ignored) {
++                aotKeepName = null;
 +            }
 +        }
 +
@@ -395,8 +407,14 @@ index 02c6eb198..dc0a08fb9 100644
 +            if (totalCmdLen > 30_000) {
 +                return;
 +            }
++            if (aotKeepName != null) {
++                cleanupStaleAotFiles(outputDir, aotKeepName);
++            }
 +            launchWindowsDirectChild(cmd);
 +            return;
++        }
++        if (aotKeepName != null) {
++            cleanupStaleAotFiles(outputDir, aotKeepName);
 +        }
 +
 +        Map<String, String> envMap = new HashMap<>(System.getenv());
@@ -437,45 +455,53 @@ index 02c6eb198..dc0a08fb9 100644
 +    }
 +
 +    private static void launchWindowsDirectChild(List<String> cmd) {
++        final Process child;
 +        try {
 +            ProcessBuilder pb = new ProcessBuilder(cmd);
 +            pb.inheritIO();
 +            System.out.flush();
 +            System.err.flush();
-+            Process child = pb.start();
-+            Thread forwarder = new Thread(() -> {
-+                if (child.isAlive()) {
-+                    child.destroy();
-+                    try {
-+                        if (!child.waitFor(10L, java.util.concurrent.TimeUnit.SECONDS)) {
-+                            child.destroyForcibly();
-+                        }
-+                    } catch (InterruptedException ignored) {
-+                        Thread.currentThread().interrupt();
++            child = pb.start();
++        } catch (Throwable ignored) {
++            // Only fall back to in-process URLClassLoader if child creation itself failed.
++            return;
++        }
++        Thread forwarder = new Thread(() -> {
++            if (child.isAlive()) {
++                try {
++                    // On Windows, Ctrl+C is delivered to the shared console process group so the child
++                    // JVM runs ServerShutdownThread and saves worlds cleanly; calling child.destroy()
++                    // immediately would invoke TerminateProcess and truncate world saves.
++                    if (!child.waitFor(30L, java.util.concurrent.TimeUnit.SECONDS) && child.isAlive()) {
 +                        child.destroyForcibly();
 +                    }
-+                }
-+            }, "PillowWindowsShutdownForwarder");
-+            Runtime.getRuntime().addShutdownHook(forwarder);
-+            int exitCode;
-+            while (true) {
-+                try {
-+                    exitCode = child.waitFor();
-+                    break;
 +                } catch (InterruptedException ignored) {
-+                    if (child.isAlive()) {
-+                        child.destroy();
-+                    }
++                    Thread.currentThread().interrupt();
 +                }
 +            }
++        }, "PillowWindowsShutdownForwarder");
++        boolean hookAdded = false;
++        try {
++            Runtime.getRuntime().addShutdownHook(forwarder);
++            hookAdded = true;
++        } catch (Throwable ignored) {
++        }
++        int exitCode = 1;
++        while (true) {
++            try {
++                exitCode = child.waitFor();
++                break;
++            } catch (InterruptedException ignored) {
++                // Keep waiting for graceful child shutdown instead of forcing TerminateProcess.
++            }
++        }
++        if (hookAdded) {
 +            try {
 +                Runtime.getRuntime().removeShutdownHook(forwarder);
 +            } catch (IllegalStateException ignored) {
 +            }
-+            System.exit(exitCode);
-+        } catch (Throwable ignored) {
-+            // Fall back cleanly to standard URLClassLoader launch if ProcessBuilder fails.
 +        }
++        System.exit(exitCode);
 +    }
 +
 +    private static java.lang.foreign.MemorySegment allocStringArray(java.lang.foreign.Arena arena, List<String> values) {
@@ -508,13 +534,9 @@ index 02c6eb198..dc0a08fb9 100644
 +                }
 +            }
 +        } catch (IOException ignored) {
-         }
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++        }
++    }
++
 +    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile, Map<String, String> stampCache, Map<String, String> newStamps, boolean[] stampDirty) throws Exception {
 +        String key = subdir + "/" + entry.path;
 +        if (Files.exists(outputFile)) {

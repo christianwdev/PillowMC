@@ -2396,10 +2396,19 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     com.sun.management.HotSpotDiagnosticMXBean.class, String.class);
             Method fpM = bootMain.getDeclaredMethod("computeAotFingerprint",
                     String.class, String.class, boolean.class);
-            Method platM = bootMain.getDeclaredMethod("isDirectExecPlatform",
-                    boolean.class, boolean.class, boolean.class, boolean.class);
-            Method shouldDirectM = bootMain.getDeclaredMethod("shouldLaunchDirectOnPlatform",
-                    boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class);
+            Method platM = null;
+            Method shouldDirectM = null;
+            boolean requireDirectLaunchHelpers = Runtime.version().feature() >= 25;
+            try {
+                platM = bootMain.getDeclaredMethod("isDirectExecPlatform",
+                        boolean.class, boolean.class, boolean.class, boolean.class);
+                shouldDirectM = bootMain.getDeclaredMethod("shouldLaunchDirectOnPlatform",
+                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class, int.class, int.class);
+            } catch (NoSuchMethodException missingOnLegacyJava) {
+                if (requireDirectLaunchHelpers) {
+                    throw missingOnLegacyJava;
+                }
+            }
             limitM.setAccessible(true);
             initM.setAccessible(true);
             appendM.setAccessible(true);
@@ -2408,63 +2417,69 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             readBoolM.setAccessible(true);
             readLongM.setAccessible(true);
             fpM.setAccessible(true);
-            platM.setAccessible(true);
-            shouldDirectM.setAccessible(true);
+            int launcherCount = 0;
+            if (platM != null && shouldDirectM != null) {
+                platM.setAccessible(true);
+                shouldDirectM.setAccessible(true);
 
-            // Windows Auto-AOT & direct launch gating (POSIX unchanged; Windows gated by windowsReexec + autoAot + Java 25+ + cp len)
-            check((Boolean) platM.invoke(null, true, false, false, false), "Linux must allow direct exec");
-            check((Boolean) platM.invoke(null, false, true, false, false), "macOS must allow direct exec");
-            check((Boolean) platM.invoke(null, false, false, true, true), "Windows with windowsReexec=true must allow direct launch");
-            check(!(Boolean) platM.invoke(null, false, false, true, false), "Windows with windowsReexec=false must disable direct launch");
-            check((Boolean) shouldDirectM.invoke(null, true, false, false, false, false, 21, 50_000), "Linux must always execve regardless of autoAot/cpLen");
-            check((Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 8_000), "Windows Java 25 autoAot=true normal cp must launch direct");
-            check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, false, 25, 8_000), "Windows autoAot=false must stay in-process");
-            check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 21, 8_000), "Windows Java 21 must stay in-process");
-            check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 24_001), "Windows oversized classpath must fall back in-process");
+                // Windows Auto-AOT & direct launch gating (POSIX unchanged; Windows gated by windowsReexec + autoAot + Java 25+ + cp len)
+                check((Boolean) platM.invoke(null, true, false, false, false), "Linux must allow direct exec"); launcherCount++;
+                check((Boolean) platM.invoke(null, false, true, false, false), "macOS must allow direct exec"); launcherCount++;
+                check((Boolean) platM.invoke(null, false, false, true, true), "Windows with windowsReexec=true must allow direct launch"); launcherCount++;
+                check(!(Boolean) platM.invoke(null, false, false, true, false), "Windows with windowsReexec=false must disable direct launch"); launcherCount++;
+                check(!(Boolean) platM.invoke(null, false, false, false, true), "Unknown OS must not allow direct launch"); launcherCount++;
+                check((Boolean) shouldDirectM.invoke(null, true, false, false, false, false, 21, 50_000), "Linux must always execve regardless of autoAot/cpLen"); launcherCount++;
+                check((Boolean) shouldDirectM.invoke(null, false, true, false, false, false, 21, 50_000), "macOS must always execve regardless of autoAot/cpLen"); launcherCount++;
+                check((Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 8_000), "Windows Java 25 autoAot=true normal cp must launch direct"); launcherCount++;
+                check((Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 24_000), "Windows Java 25 exact 24_000 cp boundary must launch direct"); launcherCount++;
+                check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, false, 25, 8_000), "Windows autoAot=false must stay in-process"); launcherCount++;
+                check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 21, 8_000), "Windows Java 21 must stay in-process"); launcherCount++;
+                check(!(Boolean) shouldDirectM.invoke(null, false, false, true, true, true, 25, 24_001), "Windows oversized classpath must fall back in-process"); launcherCount++;
+            }
 
             // Fail-closed when diagnostic MXBean is unavailable
             check(!(Boolean) originM.invoke(null, null, "InitialHeapSize"),
-                    "Null HotSpotDiagnosticMXBean must fail closed (treat option origin as unknown)");
+                    "Null HotSpotDiagnosticMXBean must fail closed (treat option origin as unknown)"); launcherCount++;
             check(!(Boolean) optTrueM.invoke(null, null, "UseJVMCICompiler"),
-                    "Null HotSpotDiagnosticMXBean must return false for optional VM flags");
+                    "Null HotSpotDiagnosticMXBean must return false for optional VM flags"); launcherCount++;
             check(readBoolM.invoke(null, null, "UseCompiler") == null,
-                    "Null HotSpotDiagnosticMXBean must return null for readBoolVmOptionOrNull");
+                    "Null HotSpotDiagnosticMXBean must return null for readBoolVmOptionOrNull"); launcherCount++;
             check(readLongM.invoke(null, null, "InitialHeapSize") == null,
-                    "Null HotSpotDiagnosticMXBean must return null for readLongVmOptionOrNull");
+                    "Null HotSpotDiagnosticMXBean must return null for readLongVmOptionOrNull"); launcherCount++;
 
             // CPU counts 1/4/5, JVMCI, and flag overrides
-            check((Boolean) limitM.invoke(null, 1, true, false, true, true, 4, 3, false), "1-core default should limit compilers");
-            check((Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3, false), "4-core default should limit compilers");
-            check(!(Boolean) limitM.invoke(null, 5, true, false, true, true, 4, 3, false), "5-core must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, false, false, true, true, 4, 3, false), "autoMemory=false must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, true, true, true, 4, 3, false), "Explicit compiler flag must NOT be overridden");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, false, true, 4, 3, false), "-Xint/UseCompiler=false must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, false, 4, 3, false), "-XX:-TieredCompilation must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 1, 3, false), "TieredStopAtLevel=1 must NOT limit compilers");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 2, false), "Already <=2 compiler threads must NOT inject flag");
-            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3, true), "Active JVMCI must NOT inject CICompilerCount=2");
+            check((Boolean) limitM.invoke(null, 1, true, false, true, true, 4, 3, false), "1-core default should limit compilers"); launcherCount++;
+            check((Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3, false), "4-core default should limit compilers"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 5, true, false, true, true, 4, 3, false), "5-core must NOT limit compilers"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, false, false, true, true, 4, 3, false), "autoMemory=false must NOT limit compilers"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, true, true, true, true, 4, 3, false), "Explicit compiler flag must NOT be overridden"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, true, false, false, true, 4, 3, false), "-Xint/UseCompiler=false must NOT limit compilers"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, false, 4, 3, false), "-XX:-TieredCompilation must NOT limit compilers"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 1, 3, false), "TieredStopAtLevel=1 must NOT limit compilers"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 2, false), "Already <=2 compiler threads must NOT inject flag"); launcherCount++;
+            check(!(Boolean) limitM.invoke(null, 4, true, false, true, true, 4, 3, true), "Active JVMCI must NOT inject CICompilerCount=2"); launcherCount++;
 
             // Heap maxima 255/256/512/1024 MiB, unknown negative initial heap, & never shrinking larger ergonomic initial heap
             long mib = 1_048_576L;
-            check((Long) initM.invoke(null, 255L * mib, 16L * mib, true, false) == 0L, "255 MiB max must skip initial heap");
-            check((Long) initM.invoke(null, 256L * mib, 16L * mib, true, false) == 128L, "256 MiB max must target 128 MiB");
-            check((Long) initM.invoke(null, 512L * mib, 16L * mib, true, false) == 256L, "512 MiB max must target 256 MiB");
-            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, false) == 256L, "1024 MiB max must clamp to 256 MiB");
-            check((Long) initM.invoke(null, 1024L * mib, 300L * mib, true, false) == 0L, "Must never shrink larger ergonomic initial heap");
-            check((Long) initM.invoke(null, 1024L * mib, -1L, true, false) == 0L, "Unknown negative initial heap must fail closed");
-            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, false, false) == 0L, "autoMemory=false must skip initial heap");
-            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, true) == 0L, "Explicit initial heap must skip injection");
+            check((Long) initM.invoke(null, 255L * mib, 16L * mib, true, false) == 0L, "255 MiB max must skip initial heap"); launcherCount++;
+            check((Long) initM.invoke(null, 256L * mib, 16L * mib, true, false) == 128L, "256 MiB max must target 128 MiB"); launcherCount++;
+            check((Long) initM.invoke(null, 512L * mib, 16L * mib, true, false) == 256L, "512 MiB max must target 256 MiB"); launcherCount++;
+            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, false) == 256L, "1024 MiB max must clamp to 256 MiB"); launcherCount++;
+            check((Long) initM.invoke(null, 1024L * mib, 300L * mib, true, false) == 0L, "Must never shrink larger ergonomic initial heap"); launcherCount++;
+            check((Long) initM.invoke(null, 1024L * mib, -1L, true, false) == 0L, "Unknown negative initial heap must fail closed"); launcherCount++;
+            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, false, false) == 0L, "autoMemory=false must skip initial heap"); launcherCount++;
+            check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, true) == 0L, "Explicit initial heap must skip injection"); launcherCount++;
 
             // Actual argument & gcSig construction + AOT fingerprint sensitivity (InitialHeapSize, CompactObjectHeaders, heap-layout flags)
             List<String> cmdA = new ArrayList<>();
             StringBuilder sigA = new StringBuilder("-Xmx1G+StrDedup");
             appendM.invoke(null, cmdA, sigA, true, 256L);
             check(cmdA.equals(List.of("-XX:CICompilerCount=2", "-XX:InitialHeapSize=256m")),
-                    "Unexpected appended boot tuning flags: " + cmdA);
+                    "Unexpected appended boot tuning flags: " + cmdA); launcherCount++;
             check(sigA.toString().contains("-XX:InitialHeapSize=256m"),
-                    "gcSig must include injected InitialHeapSize: " + sigA);
+                    "gcSig must include injected InitialHeapSize: " + sigA); launcherCount++;
             check(!sigA.toString().contains("CICompilerCount"),
-                    "gcSig should not invalidate AOT archive on CICompilerCount alone: " + sigA);
+                    "gcSig should not invalidate AOT archive on CICompilerCount alone: " + sigA); launcherCount++;
 
             List<String> cmdB = new ArrayList<>();
             StringBuilder sigB = new StringBuilder("-Xmx1G+StrDedup");
@@ -2473,10 +2488,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             String fpA2 = (String) fpM.invoke(null, "jarhash", sigA.toString(), false);
             String fpACompact = (String) fpM.invoke(null, "jarhash", sigA.toString(), true);
             String fpB = (String) fpM.invoke(null, "jarhash", sigB.toString(), false);
-            check(fpA.equals(fpA2), "AOT fingerprint must be deterministic");
-            check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes");
-            check(!fpA.equals(fpACompact), "AOT fingerprint must distinguish +UseCompactObjectHeaders from -UseCompactObjectHeaders");
-            launcherChecks = 28;
+            check(fpA.equals(fpA2), "AOT fingerprint must be deterministic"); launcherCount++;
+            check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes"); launcherCount++;
+            check(!fpA.equals(fpACompact), "AOT fingerprint must distinguish +UseCompactObjectHeaders from -UseCompactObjectHeaders"); launcherCount++;
+            launcherChecks = launcherCount;
             checks += launcherChecks;
         } finally {
             if (bootLoader != null) {

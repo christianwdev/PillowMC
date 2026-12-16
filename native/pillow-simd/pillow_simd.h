@@ -107,6 +107,12 @@ PILLOW_API void pillow_trilinear_interp_4x8x4(
         int32_t offY,
         int32_t offZ);
 
+/**
+ * Unpacks {@code wordCount} 64-bit words of 4-bit packed integers into {@code wordCount * 16} ints.
+ * Preconditions: caller must validate {@code wordCount >= 0}, {@code raw} has at least {@code wordCount}
+ * elements, {@code out} has at least {@code wordCount * 16} elements, and host target is little-endian
+ * (x86-64 / ARM64) matching the SIMD nibble byte layout.
+ */
 PILLOW_API void pillow_bitstorage_unpack_4(
         const int64_t *raw,
         int32_t *out,
