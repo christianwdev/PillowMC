@@ -237,11 +237,11 @@ public final class VerifyFlatPalette {
             // Covers partial last words, 4-bit SIMD 64-word threshold (1008 < 1024 == 64*16 < 1027), and 4096/4099
             for (int sz : new int[]{1, 7, 15, 16, 17, 64, 1008, 1024, 1027, 4096, 4099}) {
                 int[] src = new int[sz];
-                int[] expectedCounts = bits <= 8 ? new int[1 << bits] : null;
+                int[] expectedCounts = new int[1 << bits];
                 for (int i = 0; i < sz; ++i) {
                     int v = rng.nextInt(maxVal + 1);
                     src[i] = v;
-                    if (expectedCounts != null) expectedCounts[v]++;
+                    expectedCounts[v]++;
                 }
                 net.minecraft.util.SimpleBitStorage sbs = new net.minecraft.util.SimpleBitStorage(bits, sz, src);
                 int[] unpacked = new int[sz];
@@ -275,12 +275,10 @@ public final class VerifyFlatPalette {
                         throw new AssertionError("SimpleBitStorage.unpack accepted short destination bits=" + bits + " sz=" + sz);
                     }
                 }
-                if (expectedCounts != null) {
-                    int[] gotCounts = new int[1 << bits];
-                    sbs.countEntries(gotCounts);
-                    if (!Arrays.equals(expectedCounts, gotCounts)) {
-                        throw new AssertionError("SimpleBitStorage countEntries mismatch bits=" + bits + " sz=" + sz);
-                    }
+                int[] gotCounts = new int[1 << bits];
+                sbs.countEntries(gotCounts);
+                if (!Arrays.equals(expectedCounts, gotCounts)) {
+                    throw new AssertionError("SimpleBitStorage countEntries mismatch bits=" + bits + " sz=" + sz);
                 }
             }
         }
@@ -414,28 +412,40 @@ public final class VerifyFlatPalette {
                 throw new AssertionError("Reentrant GlobalPalette resize corrupted block cell " + i);
             }
         }
-        // 2b. 64-cell biome strategy (where createForBiomes uses 2 bits/axis): 8 distinct entries (3-bit) -> GlobalPalette
-        Strategy<Object> biomeStrategy = Strategy.createForBiomes(reentrantMap);
-        if (biomeStrategy.entryCount() == 64) {
-            triggered[0] = false;
-            triggerTarget[0] = 7;
-            PalettedContainer<Object> biomeContainer = new PalettedContainer<>(entries[0], biomeStrategy);
-            Object[] expectedCells = new Object[64];
-            for (int i = 0; i < 64; ++i) {
-                Object v = entries[i & 7];
-                biomeContainer.setUnchecked(i & 3, (i >> 4) & 3, (i >> 2) & 3, v);
-                expectedCells[i] = v;
-            }
-            biomeContainer.setUnchecked(3, 3, 3, entries[8]);
-            expectedCells[63] = entries[8];
-            if (!triggered[0]) {
-                throw new AssertionError("Reentrant GlobalPalette.idFor trigger did not execute during biome resize");
-            }
-            for (int i = 0; i < 64; ++i) {
-                Object actual = biomeContainer.get(i & 3, (i >> 4) & 3, (i >> 2) & 3);
-                if (actual != expectedCells[i]) {
-                    throw new AssertionError("Reentrant GlobalPalette resize corrupted biome cell " + i);
-                }
+        // 2b. 64-cell biome strategy on ALL versions: reflectively use createForNoiseBiomes on 26.4+, else createForBiomes
+        Strategy<Object> biomeStrategy;
+        try {
+            @SuppressWarnings("unchecked")
+            Strategy<Object> noiseBiomes = (Strategy<Object>) Strategy.class
+                    .getMethod("createForNoiseBiomes", net.minecraft.core.IdMap.class)
+                    .invoke(null, reentrantMap);
+            biomeStrategy = noiseBiomes;
+        } catch (NoSuchMethodException legacyBiomes) {
+            biomeStrategy = Strategy.createForBiomes(reentrantMap);
+        } catch (ReflectiveOperationException roe) {
+            throw new AssertionError("Failed to invoke Strategy.createForNoiseBiomes", roe);
+        }
+        if (biomeStrategy.entryCount() != 64) {
+            throw new AssertionError("Expected 64-cell biome strategy, got entryCount=" + biomeStrategy.entryCount());
+        }
+        triggered[0] = false;
+        triggerTarget[0] = 7;
+        PalettedContainer<Object> biomeContainer = new PalettedContainer<>(entries[0], biomeStrategy);
+        Object[] expectedCells = new Object[64];
+        for (int i = 0; i < 64; ++i) {
+            Object v = entries[i & 7];
+            biomeContainer.setUnchecked(i & 3, (i >> 4) & 3, (i >> 2) & 3, v);
+            expectedCells[i] = v;
+        }
+        biomeContainer.setUnchecked(3, 3, 3, entries[8]);
+        expectedCells[63] = entries[8];
+        if (!triggered[0]) {
+            throw new AssertionError("Reentrant GlobalPalette.idFor trigger did not execute during biome resize");
+        }
+        for (int i = 0; i < 64; ++i) {
+            Object actual = biomeContainer.get(i & 3, (i >> 4) & 3, (i >> 2) & 3);
+            if (actual != expectedCells[i]) {
+                throw new AssertionError("Reentrant GlobalPalette resize corrupted biome cell " + i);
             }
         }
     }
