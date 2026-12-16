@@ -58,23 +58,6 @@ function updateLaunch() {
   byId('helper').textContent = catalog.helpers[platform].split('/').at(-1);
 }
 
-function copyButton(button, target) {
-  const label = button.textContent;
-  let timer;
-  button.onclick = async () => {
-    clearTimeout(timer);
-    try {
-      await navigator.clipboard.writeText(target.textContent);
-      button.textContent = 'Copied!';
-    } catch {
-      target.hidden = false;
-      window.getSelection()?.selectAllChildren(target);
-      button.textContent = 'Copy manually';
-    }
-    timer = setTimeout(() => button.textContent = label, 1800);
-  };
-}
-
 function link(href, text) {
   const anchor = document.createElement('a');
   anchor.href = href;
@@ -99,7 +82,13 @@ function updateBuilds() {
   body.replaceChildren();
   for (const build of builds) {
     const row = body.insertRow();
-    row.insertCell().textContent = build.tag + (build.prerelease ? ' (pre-release)' : '');
+    const name = row.insertCell();
+    const badge = document.createElement('span');
+    const channel = !build.prerelease ? 'Stable' : /(?:^|[-.])rc(?=\d|[-.]|$)/i.test(build.tag) ? 'RC'
+      : /(?:^|[-.])(?:beta|b)(?=\d|[-.]|$)/i.test(build.tag) ? 'Beta' : 'Pre-release';
+    badge.className = channel === 'Stable' ? 'pill' : 'pill warn';
+    badge.textContent = channel;
+    name.append(build.tag, ' ', badge);
     row.insertCell().textContent = build.date;
     row.insertCell().textContent = minecraft;
     row.insertCell().append(link(build.history, build.commit?.slice(0,7) || 'View tag'));
@@ -118,6 +107,9 @@ function updateBuilds() {
     const download = link(build.download, 'Download .jar');
     download.className = 'button primary';
     row.insertCell().append(download);
+    for (const cell of row.cells) {
+      cell.dataset.label = body.parentElement.tHead.rows[0].cells[cell.cellIndex].textContent;
+    }
   }
 }
 
@@ -138,7 +130,13 @@ for (const item of catalog.versions) {
   const button = document.createElement('button');
   button.dataset.version = item.minecraft;
   button.setAttribute('aria-pressed', String(item === version));
-  button.textContent = 'Minecraft ' + item.minecraft;
+  button.textContent = item.minecraft;
+  button.setAttribute('aria-label', 'Minecraft ' + item.minecraft);
+  if (item === catalog.versions[0]) {
+    const label = document.createElement('span');
+    label.textContent = 'Default';
+    button.append(label);
+  }
   button.onclick = () => {
     for (const b of byId('versions').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b === button));
     version = item;
@@ -340,4 +338,163 @@ document.addEventListener('keydown', event => {
     setMenu(false);
     menu.focus();
   }
+});
+
+// Decorative isometric cutaway, independent of the measured benchmark data.
+function drawTerrain() {
+  const size = 26;
+  const tiles = [];
+  const random = (x, z) => Math.abs(Math.sin(x * 78.23 + z * 91.57) * 3287) % 1;
+  function height(x, z) {
+    if (x >= size || z >= size) return -4;
+    const river = Math.abs(x - 14 - 3 * Math.sin(z * .32));
+    const peak = (a, b, h) => h - Math.hypot(x - a, z - b) * 1.36;
+    return Math.max(0, Math.round(Math.min((river - 1.35) * 1.8,
+      Math.max(1, peak(6, 9, 13), peak(11, 6, 9), peak(21, 4, 9),
+        peak(4, 18, 6), peak(22, 15, 6), peak(16, 22, 4)) + random(x, z) * 1.65)));
+  }
+  function face(d, color) {
+    tiles.push('<path d="' + d + '" fill="' + color + '" stroke="' + color + '" stroke-width=".45"/>');
+  }
+  function cap(x, y, w, color) {
+    face(`M${x} ${y}l${w} ${w * .45} -${w} ${w * .45} -${w} -${w * .45}Z`, color);
+  }
+  function wall(x, y, w, h, color) {
+    face(`M${x} ${y}l${w} ${Math.abs(w) * .45}v${h}l${-w} ${-Math.abs(w) * .45}Z`, color);
+  }
+  for (let i = 0; i < size; i++) {
+    for (let j = 0; j < size; j++) {
+      const level = height(i, j);
+      const x = 280 + (i - j) * 7;
+      const y = Math.round(68 + (i + j) * 3.15) - level * 7;
+      const snow = level > 8, stone = level > 5, water = level === 0;
+      const tint = Math.floor(random(i + 6, j) * 4);
+      const top = water ? ['#2fa9cf','#52c9e6','#398ac4','#64d8ee']
+        : snow ? ['#edfffd','#c0f8ee','#d9ffff','#edfaff']
+        : stone ? ['#679f98','#83b6ab','#89c7b9','#97cfbc']
+        : ['#37bd90','#4dd4a3','#40ce95','#70e1aa'];
+      cap(x, y, 7, top[tint]);
+      for (const side of [-1, 1]) {
+        const edge = height(i + (side > 0), j + (side < 0));
+        for (let k = level; k > edge; k--) {
+          const colors = k < 0 || (k === 0 && !water) ? ['#163047','#112337','#23435c','#132e40']
+            : water ? ['#217fab','#135a9c','#2884ae','#14628f']
+            : snow ? ['#8fc6c9','#517a94','#6ab0b4','#568e9f']
+            : stone || k < level ? ['#37646b','#24455a','#3d7072','#2c5261']
+            : ['#228c72','#126055','#1c9875','#196858'];
+          wall(x - side * 7, y + 3.15 + (level - k) * 7, side * 7, 7,
+            colors[Number(side === -1) + 2 * Number(random(i + k, j) > .58)]);
+        }
+      }
+      if (!water && !stone && random(j + 7, i + 2) > .925) {
+        const trunk = y - 4;
+        for (const [w, offset] of [[1.5, 0], [6, 7], [4, 12], [2, 17]]) {
+          const topY = trunk - offset;
+          wall(x - w, topY + w * .45, w, 6, '#176457');
+          wall(x + w, topY + w * .45, -w, 6, '#0a413e');
+          cap(x, topY, w, '#36a682');
+        }
+      }
+    }
+  }
+  byId('terrain').innerHTML = `<defs>
+    <pattern id="lattice" width="42" height="18.9" patternUnits="userSpaceOnUse">
+      <path d="M0 0l42 18.9M42 0 0 18.9" stroke="#71eacb" opacity=".14" stroke-width=".65"/>
+    </pattern>
+    <radialGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+    <mask id="edges"><ellipse cx="280" cy="157" rx="365" ry="164" fill="url(#fade)"/></mask>
+  </defs>
+  <path fill="url(#lattice)" mask="url(#edges)" d="M0 0h560v276H0z"/>
+  <g stroke="#64e9c4" stroke-width=".8" opacity=".55" fill="none">
+    <path stroke-dasharray="3 4" d="M76 150 280 58 484 150 280 242zM98 150V65m364 85V46M280 236v40M155 127V40m252 71V29"/>
+    <path d="M72 150h8m-4-4v8M480 150h8m-4-4v8M94 65h8m-4-4v8M458 46h8m-4-4v8"/>
+  </g>${tiles.join('')}`;
+}
+drawTerrain();
+
+const summaries = [
+  ['MC 26.4', '4,096 chunks', ['AOT boot', '0.78', 's'], ['Worldgen', '1,450', 'ch/s'], ['vs Vanilla', '5.0', '×']],
+  ['Riptide 100', 'Async I/O', ['Tick rate', '20.0', 'TPS'], ['Peak RAM', '1,069', 'MB'], ['Max GC pause', '8', 'ms']],
+  ['5 versions', 'Audit coverage', ['Files audited', '1,837', ''], ['Java verifiers', '58', ''], ['JS tests', '87', '']]
+];
+
+function switches(id, update) {
+  const buttons = byId(id).querySelectorAll('button');
+  buttons.forEach((button, index) => {
+    button.onclick = () => {
+      buttons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+      update(index);
+    };
+  });
+  update(0);
+}
+
+switches('console-switch', index => {
+  const [context, detail, ...readings] = summaries[index];
+  byId('plot-context').textContent = context;
+  byId('plot-detail').textContent = detail;
+  byId('readings').innerHTML = readings.map(([label, value, unit]) =>
+    `<div><span>${label}</span><strong>${value}<small>${unit}</small></strong></div>`).join('');
+});
+
+// Each comparison has its own scale and units. Warm RSS used twice the generation workload.
+const comparisons = [
+  {
+    title: 'World generation', detail: 'Ryzen 9 9900X · 64 × 64 chunks · 8 GB heap · No tuning flags',
+    labels: ['PillowMC · warm', 'Cold Auto-AOT', 'Cold JVM', 'Stock Spigot', 'Vanilla'],
+    charts: [
+      ['Throughput ↑', 'ch/s', [1450, 1022, 818, 279, 290]],
+      ['Peak RSS ↓', 'MB', [1451, 1103, 1072, 2953, 3020]]
+    ],
+    note: 'Warm generation finished in 2.82 s with 100.00% biome parity across 6,291,456 cells. Warm peak RSS was measured at 8,192 chunks.',
+    anchor: 'wave15-264'
+  },
+  {
+    title: 'Sustained flight', detail: 'Riptide 100 · Async RegionFile I/O · All five versions',
+    labels: ['PillowMC', 'Stock Spigot'],
+    charts: [
+      ['Tick rate ↑', 'TPS', [20, 2.06], ['20.0', '2.06']],
+      ['PillowMC RSS ↓', 'MB', [1069, 718], null, ['Flight peak', 'After cooldown']]
+    ],
+    note: 'The longest GC pause was 8 ms, with zero old collections. Shutdown took 3.9 s after writing 1.7 GB across 580+ regions with sync-chunk-writes=true.',
+    anchor: 'riptide'
+  },
+  {
+    title: 'All five active versions', detail: '1,837/1,837 audited files · 58 Java verifiers · 87 JS tests',
+    labels: ['26.4', '26.3 · default', '26.2', '26.1.2', '1.21.11'],
+    charts: [['Audited files', '', [397,394,350,350,346], ['397/397','394/394','350/350','350/350','346/346']]],
+    note: 'Use JDK 25+ for the 26.x line and JDK 21+ for 1.21.11. Legacy versions peaked at about 1.17–1.34 GB RSS and improved world generation by 27–46%.',
+    anchor: 'versions'
+  },
+  {
+    title: 'Raspberry Pi 4', detail: 'ARM64 · 1 GB heap · Zero swap',
+    labels: ['PillowMC', 'Stock Spigot'],
+    charts: [
+      ['Saved world boot ↓', 's', [23.42, 51.50], ['23.42', '51.50']],
+      ['Peak RSS ↓', 'MiB', [465.3, 1046.2]]
+    ],
+    note: 'Auto-AOT booted a fresh world in 24.81 s. Saved-world boot took 54.5% less time and peak RSS fell 55.5% at 1,024 chunks. A separate 625-chunk run took 36.37 s at 17.19 ch/s, 4.07× faster than Stock Spigot.',
+    anchor: 'raspberry-pi'
+  }
+];
+
+switches('bench-switch', index => {
+  const data = comparisons[index];
+  const graphs = data.charts.map(([title, unit, values, formatted, labels = data.labels]) => {
+    const max = Math.max(...values);
+    const rows = values.map((value, i) => {
+      const highlight = index === 2 || labels !== data.labels || i < (index === 0 ? 3 : 1);
+      return `<div class="row ${highlight ? 'pillow' : ''}">
+        <span>${labels[i]}</span>
+        <svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
+          <rect width="${100 * value / max}" height="8"/>
+        </svg>
+        <strong>${formatted?.[i] ?? value.toLocaleString('en-US')} ${unit}</strong>
+      </div>`;
+    }).join('');
+    return `<div><h4>${title}</h4>${rows}</div>`;
+  }).join('');
+  byId('comparison').innerHTML = `<h3>${data.title}</h3><p>${data.detail}</p>
+    <div class="graphs">${graphs}</div>
+    <div class="note">${data.note} <a href="wiki/benchmarks.html#${data.anchor}">Methodology →</a></div>`;
 });
