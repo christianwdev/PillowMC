@@ -228,6 +228,16 @@ public final class VerifyFlatPalette {
         }
         if (PalettedContainer.unpackDirect(strategy, palette, new long[255]) != null)
             throw new AssertionError("Short row data accepted");
+        // Wave 12: verify packFourBitPackedRows collapses uniform-after-overwrite PackedRows to null rawStorage
+        long[] uniformWords = new long[256];
+        Arrays.fill(uniformWords, 0x5555555555555555L);
+        var uniformPackedRows = PalettedContainer.unpackDirect(strategy, palette, uniformWords);
+        if (uniformPackedRows == null || uniformPackedRows.packedRows() == null)
+            throw new AssertionError("Expected PackedRows for uniform multi-entry palette");
+        var fastUniform = uniformPackedRows.takePackedSnapshot(strategy);
+        if (fastUniform.rawStorage() != null || fastUniform.paletteEntries().size() != 1
+                || fastUniform.paletteEntries().get(0) != entries[5])
+            throw new AssertionError("packFourBitPackedRows failed to collapse uniform PackedRows to null storage");
     }
 
     private static void verifyBitStorageKernels() {
