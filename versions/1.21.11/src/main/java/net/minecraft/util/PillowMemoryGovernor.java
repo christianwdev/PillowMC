@@ -34,6 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class PillowMemoryGovernor {
 
     private static final String DISABLE_PROP = "pillowmc.autoMemory";
+    private static final String WORKER_NICE_PROP = "pillowmc.workerNice";
+    private static final int DEFAULT_WORKER_NICE = 10;
+    private static final int LINUX_PRIO_PROCESS = 0;
     private static final String PERIODIC_MS_IDLE = "2000";
     private static final String PERIODIC_MS_ACTIVE_PLAYERS = "30000";
     private static final int IDLE_MIN_FREE = 5;
@@ -49,6 +52,7 @@ public final class PillowMemoryGovernor {
     private static final int WORLDGEN_BURST_THRESHOLD = 4;
 
     private static final Object GC_LOCK = new Object();
+    private static final Object OS_PRIO_LOCK = new Object();
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
     private static final AtomicBoolean READY_GC_APPLIED = new AtomicBoolean(false);
     private static final AtomicBoolean TRIM_IN_FLIGHT = new AtomicBoolean(false);
@@ -73,6 +77,10 @@ public final class PillowMemoryGovernor {
     private static volatile boolean nettyCapped;
     private static volatile boolean nativeTrimAvailable;
     private static volatile @org.jspecify.annotations.Nullable MethodHandle mallocTrimHandle;
+    private static volatile @org.jspecify.annotations.Nullable MethodHandle getPriorityHandle;
+    private static volatile @org.jspecify.annotations.Nullable MethodHandle setPriorityHandle;
+    private static volatile boolean osPrioInitialized;
+    private static volatile boolean osPriorityAvailable;
     private static volatile boolean hasNativeTrimmed;
     private static volatile long lastNativeTrimNanos;
     private static volatile @org.jspecify.annotations.Nullable ExecutorService trimExecutor;
@@ -298,6 +306,182 @@ public final class PillowMemoryGovernor {
         } catch (Throwable ignored) {
             // Native access disabled, Java 21, or non-glibc (e.g. musl); stay silent and safe.
             nativeTrimAvailable = false;
+        }
+    }
+
+    /**
+     * Parses {@code -Dpillowmc.workerNice} (default {@code 10}, valid {@code 1..19}; {@code 0} or
+     * {@code false} disables Linux OS worker priority lowering).
+     */
+    static int computeWorkerNiceTarget(String rawProp) {
+        if (rawProp == null || rawProp.isBlank()) {
+            return DEFAULT_WORKER_NICE;
+        }
+        String trimmed = rawProp.trim().toLowerCase(Locale.ROOT);
+        if ("false".equals(trimmed) || "off".equals(trimmed) || "0".equals(trimmed)) {
+            return 0;
+        }
+        try {
+            int parsed = Integer.parseInt(trimmed);
+            if (parsed <= 0) {
+                return 0;
+            }
+            return Math.min(19, parsed);
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_WORKER_NICE;
+        }
+    }
+
+    private static void ensureOsPriorityHandles() {
+        if (osPrioInitialized) {
+            return;
+        }
+        synchronized (OS_PRIO_LOCK) {
+            if (osPrioInitialized) {
+                return;
+            }
+            try {
+                if (Runtime.version().feature() < 22) {
+                    return;
+                }
+                String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+                if (!os.contains("linux")) {
+                    return;
+                }
+                Class<?> linkerClass = Class.forName("java.lang.foreign.Linker");
+                Class<?> memSegClass = Class.forName("java.lang.foreign.MemorySegment");
+                Class<?> funcDescClass = Class.forName("java.lang.foreign.FunctionDescriptor");
+                Class<?> memLayoutClass = Class.forName("java.lang.foreign.MemoryLayout");
+                Class<?> valueLayoutClass = Class.forName("java.lang.foreign.ValueLayout");
+                Class<?> optionArrayClass = Class.forName("[Ljava.lang.foreign.Linker$Option;");
+                Class<?> symbolLookupClass = Class.forName("java.lang.foreign.SymbolLookup");
+
+                Object linker = linkerClass.getMethod("nativeLinker").invoke(null);
+                Object lookup = linkerClass.getMethod("defaultLookup").invoke(linker);
+                Method findMethod = symbolLookupClass.getMethod("find", String.class);
+                Optional<?> getSym = (Optional<?>) findMethod.invoke(lookup, "getpriority");
+                Optional<?> setSym = (Optional<?>) findMethod.invoke(lookup, "setpriority");
+                if (getSym.isPresent() && setSym.isPresent()) {
+                    Object javaInt = valueLayoutClass.getField("JAVA_INT").get(null);
+                    Method ofMethod = funcDescClass.getMethod("of", memLayoutClass, java.lang.reflect.Array.newInstance(memLayoutClass, 0).getClass());
+                    Object emptyOpts = java.lang.reflect.Array.newInstance(optionArrayClass.getComponentType(), 0);
+                    Method downcall = linkerClass.getMethod("downcallHandle", memSegClass, funcDescClass, optionArrayClass);
+
+                    Object getArgs = java.lang.reflect.Array.newInstance(memLayoutClass, 2);
+                    java.lang.reflect.Array.set(getArgs, 0, javaInt);
+                    java.lang.reflect.Array.set(getArgs, 1, javaInt);
+                    Object getDesc = ofMethod.invoke(null, javaInt, getArgs);
+
+                    Object setArgs = java.lang.reflect.Array.newInstance(memLayoutClass, 3);
+                    java.lang.reflect.Array.set(setArgs, 0, javaInt);
+                    java.lang.reflect.Array.set(setArgs, 1, javaInt);
+                    java.lang.reflect.Array.set(setArgs, 2, javaInt);
+                    Object setDesc = ofMethod.invoke(null, javaInt, setArgs);
+
+                    getPriorityHandle = (MethodHandle) downcall.invoke(linker, getSym.get(), getDesc, emptyOpts);
+                    setPriorityHandle = (MethodHandle) downcall.invoke(linker, setSym.get(), setDesc, emptyOpts);
+                    osPriorityAvailable = true;
+                }
+            } catch (Throwable ignored) {
+                osPriorityAvailable = false;
+            } finally {
+                osPrioInitialized = true;
+            }
+        }
+    }
+
+    /**
+     * Lowers ONLY the calling thread's Linux CFS scheduling priority (default nice {@code +10},
+     * ~9.3x lower weight than the nice-0 Server thread) via unprivileged {@code setpriority(PRIO_PROCESS, 0, nice)}.
+     * Safe to invoke from background worker thread {@code onStart()} before {@link #initEarly()}.
+     * Never raises priority if the process/thread already runs at an equal or higher nice value.
+     */
+    public static boolean lowerCurrentThreadOsPriority() {
+        int targetNice = computeWorkerNiceTarget(System.getProperty(WORKER_NICE_PROP));
+        if (targetNice <= 0) {
+            return false;
+        }
+        ensureOsPriorityHandles();
+        MethodHandle getMh = getPriorityHandle;
+        MethodHandle setMh = setPriorityHandle;
+        if (!osPriorityAvailable || getMh == null || setMh == null) {
+            return false;
+        }
+        try {
+            int currentNice = readCurrentThreadOsNice(getMh);
+            if (currentNice == Integer.MIN_VALUE) {
+                return false;
+            }
+            if (currentNice >= targetNice) {
+                return true;
+            }
+            int rc = (int) setMh.invokeExact(LINUX_PRIO_PROCESS, 0, targetNice);
+            return rc == 0;
+        } catch (Throwable ignored) {
+            osPriorityAvailable = false;
+            getPriorityHandle = null;
+            setPriorityHandle = null;
+            return false;
+        }
+    }
+
+    /**
+     * Returns the calling thread's Linux nice value via {@code getpriority(PRIO_PROCESS, 0)},
+     * disambiguating {@code -1} against {@code /proc/thread-self/stat}, or
+     * {@link Integer#MIN_VALUE} when unavailable or on syscall error.
+     */
+    public static int getCurrentThreadOsNice() {
+        ensureOsPriorityHandles();
+        MethodHandle getMh = getPriorityHandle;
+        if (!osPriorityAvailable || getMh == null) {
+            return Integer.MIN_VALUE;
+        }
+        try {
+            return readCurrentThreadOsNice(getMh);
+        } catch (Throwable ignored) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    private static int readCurrentThreadOsNice(MethodHandle getMh) throws Throwable {
+        int raw = (int) getMh.invokeExact(LINUX_PRIO_PROCESS, 0);
+        if (raw != -1) {
+            return raw;
+        }
+        // getpriority(2) returns -1 on both error and a legitimate nice value of -1.
+        // Confirm against /proc/thread-self/stat (field 19) so errors never masquerade as -1.
+        return resolveAmbiguousLinuxNice();
+    }
+
+    private static int resolveAmbiguousLinuxNice() {
+        try {
+            String stat = java.nio.file.Files.readString(
+                    java.nio.file.Path.of("/proc/thread-self/stat"),
+                    java.nio.charset.StandardCharsets.US_ASCII
+            );
+            int parsed = parseLinuxProcStatNice(stat);
+            return parsed == -1 ? -1 : Integer.MIN_VALUE;
+        } catch (Throwable ignored) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    static int parseLinuxProcStatNice(String statLine) {
+        if (statLine == null) {
+            return Integer.MIN_VALUE;
+        }
+        int closeParen = statLine.lastIndexOf(')');
+        if (closeParen < 0 || closeParen + 2 >= statLine.length()) {
+            return Integer.MIN_VALUE;
+        }
+        String[] fields = statLine.substring(closeParen + 2).trim().split("\\s+");
+        if (fields.length <= 16) {
+            return Integer.MIN_VALUE;
+        }
+        try {
+            return Integer.parseInt(fields[16]);
+        } catch (NumberFormatException ignored) {
+            return Integer.MIN_VALUE;
         }
     }
 
