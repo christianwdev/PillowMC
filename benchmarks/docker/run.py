@@ -12,7 +12,7 @@ import time
 import zlib
 
 SEED = "114862964781274189"
-CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"]) if hasattr(os, "sysconf") else 100
 
 
 def find_calcite_bin(directory: str) -> str:
