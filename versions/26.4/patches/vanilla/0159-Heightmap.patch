@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
-index 38fae7f..7211984 100644
+index 38fae7f..d56c7c9 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 @@ -3,9 +3,7 @@ package net.minecraft.world.level.levelgen;
@@ -309,17 +309,17 @@ index 38fae7f..7211984 100644
          }
      }
  
-@@ -98,23 +288,60 @@ public class Heightmap {
+@@ -97,29 +287,71 @@ public class Heightmap {
+ 
          if (localY <= l - 2) {
              return false;
-         } else {
+-        } else {
 -            if (this.isOpaque.test(state)) {
-+            if (this.testOpaqueFast(state)) {
-                 if (localY >= l) {
-                     this.setHeight(localX, localZ, localY + 1);
-                     return true;
-                 }
-             } else if (l - 1 == localY) {
+-                if (localY >= l) {
+-                    this.setHeight(localX, localZ, localY + 1);
+-                    return true;
+-                }
+-            } else if (l - 1 == localY) {
 -                BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
 -
 -                for (int i1 = localY - 1; i1 >= this.chunk.getMinY(); --i1) {
@@ -327,59 +327,80 @@ index 38fae7f..7211984 100644
 -                    if (this.isOpaque.test(this.chunk.getBlockState(blockpos_mutableblockpos))) {
 -                        this.setHeight(localX, localZ, i1 + 1);
 -                        return true;
-+                final LevelChunkSection[] sections = this.chunk.getSections();
-+                final int minSecY = this.chunk.getMinSectionY();
-+                final int worldMinY = this.chunk.getMinY();
-+                final int xzOff = (localZ << 4) | localX;
-+                for (int y = localY - 1; y >= worldMinY; ) {
-+                    int secIdx = (y >> 4) - minSecY;
-+                    if (secIdx < 0 || secIdx >= sections.length) {
-+                        --y;
-+                        continue;
-                     }
-+                    LevelChunkSection sec = sections[secIdx];
-+                    if (sec.hasOnlyAir()) {
-+                        y = ((minSecY + secIdx) << 4) - 1;
-+                        continue;
-+                    }
-+                    int lyStart = y & 15;
-+                    int secBaseY = (minSecY + secIdx) << 4;
-+                    short[] flat = sec.getFlatIdsOrNull();
-+                    if (flat != null) {
-+                        for (int ly = lyStart; ly >= 0; --ly) {
-+                            int sid = flat[(ly << 8) | xzOff] & 0xFFFF;
-+                            if (sid != 0 && this.testOpaqueSid(sid)) {
-+                                this.setHeight(localX, localZ, secBaseY + ly + 1);
-+                                return true;
-+                            }
-+                        }
-+                        y = secBaseY - 1;
-+                        continue;
-+                    }
-+                    BlockState single = sec.getSingleBlockState();
-+                    if (single != null) {
-+                        if (this.testOpaqueFast(single)) {
-+                            this.setHeight(localX, localZ, y + 1);
-+                            return true;
-+                        }
-+                        y = secBaseY - 1;
-+                        continue;
-+                    }
-+                    for (int ly = lyStart; ly >= 0; --ly) {
-+                        if (this.testOpaqueFast(sec.getBlockState(localX, ly, localZ))) {
-+                            this.setHeight(localX, localZ, secBaseY + ly + 1);
-+                            return true;
-+                        }
-+                    }
-+                    y = secBaseY - 1;
-                 }
- 
+-                    }
+-                }
+-
 -                this.setHeight(localX, localZ, this.chunk.getMinY());
-+                this.setHeight(localX, localZ, worldMinY);
++        }
++        if (this.testOpaqueFast(state)) {
++            if (localY >= l) {
++                this.setHeight(localX, localZ, localY + 1);
                  return true;
              }
+-
+             return false;
+         }
++        if (l - 1 == localY) {
++            this.scanDownForNewHeight(localX, localY, localZ);
++            return true;
++        }
++        return false;
++    }
++
++    // PillowMC: outlined rare downward height-drop scan keeps update() small (~55 B) so HotSpot inlines it cleanly without rare-branch deopts
++    private void scanDownForNewHeight(int localX, int localY, int localZ) {
++        final LevelChunkSection[] sections = this.chunk.getSections();
++        final int minSecY = this.chunk.getMinSectionY();
++        final int worldMinY = this.chunk.getMinY();
++        final int xzOff = (localZ << 4) | localX;
++        for (int y = localY - 1; y >= worldMinY; ) {
++            int secIdx = (y >> 4) - minSecY;
++            if (secIdx < 0 || secIdx >= sections.length) {
++                --y;
++                continue;
++            }
++            LevelChunkSection sec = sections[secIdx];
++            if (sec.hasOnlyAir()) {
++                y = ((minSecY + secIdx) << 4) - 1;
++                continue;
++            }
++            int lyStart = y & 15;
++            int secBaseY = (minSecY + secIdx) << 4;
++            short[] flat = sec.getFlatIdsOrNull();
++            if (flat != null) {
++                for (int ly = lyStart; ly >= 0; --ly) {
++                    int sid = flat[(ly << 8) | xzOff] & 0xFFFF;
++                    if (sid != 0 && this.testOpaqueSid(sid)) {
++                        this.setHeight(localX, localZ, secBaseY + ly + 1);
++                        return;
++                    }
++                }
++                y = secBaseY - 1;
++                continue;
++            }
++            BlockState single = sec.getSingleBlockState();
++            if (single != null) {
++                if (this.testOpaqueFast(single)) {
++                    this.setHeight(localX, localZ, y + 1);
++                    return;
++                }
++                y = secBaseY - 1;
++                continue;
++            }
++            for (int ly = lyStart; ly >= 0; --ly) {
++                if (this.testOpaqueFast(sec.getBlockState(localX, ly, localZ))) {
++                    this.setHeight(localX, localZ, secBaseY + ly + 1);
++                    return;
++                }
++            }
++            y = secBaseY - 1;
++        }
++
++        this.setHeight(localX, localZ, worldMinY);
+     }
  
-@@ -131,25 +358,52 @@ public class Heightmap {
+     public int getFirstAvailable(int x, int z) {
+@@ -131,25 +363,52 @@ public class Heightmap {
      }
  
      private int getFirstAvailable(int index) {

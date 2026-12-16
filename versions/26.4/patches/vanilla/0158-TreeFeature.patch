@@ -1,22 +1,196 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
-index 7ba1a0b..72b0711 100644
+index 7ba1a0b..38b0b4f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/TreeFeature.java
-@@ -200,9 +200,12 @@ public record TreeFeature(Holder<BlockStateProvider> trunkProvider, TrunkPlacer
+@@ -199,16 +199,179 @@ public record TreeFeature(Holder<BlockStateProvider> trunkProvider, TrunkPlacer
+         }
      }
  
++    // PillowMC: tag-epoch-keyed LUT for LeavesBlock.getOptionalDistanceAt(BlockState):
++    // 0 = uncached, 1 = empty (not log/leaf), 2 = log (dist 0), 3..9 = leaf (dist 1..7)
++    private record LeafDistCache(int epoch, byte[] table) {}
++    private static volatile LeafDistCache leafDistCache = new LeafDistCache(-1, new byte[65536]);
++
++    private static byte[] getLeafDistTable() {
++        int epoch = net.minecraft.world.level.chunk.FlatBlockStateIndex.tagEpoch();
++        LeafDistCache cur = leafDistCache;
++        if (cur.epoch != epoch) {
++            cur = new LeafDistCache(epoch, new byte[65536]);
++            leafDistCache = cur;
++        }
++        return cur.table;
++    }
++
++    private static int lookupLeafDistCode(byte[] lut, BlockState[] byId, int sid) {
++        if (sid >= 0 && sid < lut.length) {
++            byte c = lut[sid];
++            if (c != 0) {
++                return c;
++            }
++            OptionalInt oi = LeavesBlock.getOptionalDistanceAt(byId[sid]);
++            byte computed = oi.isPresent() ? (byte) (oi.getAsInt() + 2) : (byte) 1;
++            lut[sid] = computed;
++            return computed;
++        }
++        OptionalInt oi = LeavesBlock.getOptionalDistanceAt(byId[sid]);
++        return oi.isPresent() ? (oi.getAsInt() + 2) : 1;
++    }
++
++    private static int lookupLeafDistState(byte[] lut, BlockState state) {
++        int sid = state.pillowStateId;
++        if (sid >= 0 && sid < lut.length) {
++            byte c = lut[sid];
++            if (c != 0) {
++                return c;
++            }
++            OptionalInt oi = LeavesBlock.getOptionalDistanceAt(state);
++            byte computed = oi.isPresent() ? (byte) (oi.getAsInt() + 2) : (byte) 1;
++            lut[sid] = computed;
++            return computed;
++        }
++        OptionalInt oi = LeavesBlock.getOptionalDistanceAt(state);
++        return oi.isPresent() ? (oi.getAsInt() + 2) : 1;
++    }
++
++    private static final class LeafSectionReader {
++        final net.minecraft.server.level.WorldGenRegion wgr;
++        final int minWriteChunkX;
++        final int maxWriteChunkX;
++        final int minWriteChunkZ;
++        final int maxWriteChunkZ;
++        final BlockState[] byId;
++        final byte[] leafDistLut;
++        final BlockPos.MutableBlockPos fallbackPos = new BlockPos.MutableBlockPos();
++        int secX = Integer.MIN_VALUE;
++        int secY = Integer.MIN_VALUE;
++        int secZ = Integer.MIN_VALUE;
++        net.minecraft.world.level.chunk.LevelChunkSection sec;
++        short[] flat;
++        BlockState single;
++        int singleDistCode = 1;
++
++        LeafSectionReader(net.minecraft.server.level.WorldGenRegion wgr, BlockState[] byId, byte[] leafDistLut) {
++            this.wgr = wgr;
++            this.minWriteChunkX = wgr.pillowMinWriteBlockX() >> 4;
++            this.maxWriteChunkX = wgr.pillowMaxWriteBlockX() >> 4;
++            this.minWriteChunkZ = wgr.pillowMinWriteBlockZ() >> 4;
++            this.maxWriteChunkZ = wgr.pillowMaxWriteBlockZ() >> 4;
++            this.byId = byId;
++            this.leafDistLut = leafDistLut;
++        }
++
++        private void loadSection(int sx, int sy, int sz, int y) {
++            if (sx < this.minWriteChunkX || sx > this.maxWriteChunkX || sz < this.minWriteChunkZ || sz > this.maxWriteChunkZ) {
++                this.secX = Integer.MIN_VALUE;
++                this.sec = null;
++                this.flat = null;
++                this.single = null;
++                return;
++            }
++            net.minecraft.world.level.chunk.ChunkAccess chunk = this.wgr.getChunk(sx, sz);
++            if (chunk.getClass() != net.minecraft.world.level.chunk.ProtoChunk.class || chunk.isOutsideBuildHeight(y)) {
++                this.secX = Integer.MIN_VALUE;
++                this.sec = null;
++                this.flat = null;
++                this.single = null;
++                return;
++            }
++            net.minecraft.world.level.chunk.LevelChunkSection s = chunk.getSection(chunk.getSectionIndex(y));
++            this.secX = sx;
++            this.secY = sy;
++            this.secZ = sz;
++            this.sec = s;
++            if (s.hasOnlyAir()) {
++                this.flat = null;
++                this.single = Blocks.AIR.defaultBlockState();
++                this.singleDistCode = lookupLeafDistState(this.leafDistLut, this.single);
++            } else {
++                this.flat = s.getFlatIdsOrNull();
++                this.single = this.flat == null ? s.getSingleBlockState() : null;
++                this.singleDistCode = this.single != null ? lookupLeafDistState(this.leafDistLut, this.single) : 0;
++            }
++        }
++
++        BlockState getState(int x, int y, int z) {
++            int sx = x >> 4;
++            int sy = y >> 4;
++            int sz = z >> 4;
++            if (sx != this.secX || sy != this.secY || sz != this.secZ) {
++                this.loadSection(sx, sy, sz, y);
++            }
++            if (this.sec == null) {
++                return this.wgr.getBlockState(this.fallbackPos.set(x, y, z));
++            }
++            if (this.flat != null) {
++                return this.byId[this.flat[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] & 0xFFFF];
++            }
++            if (this.single != null) {
++                return this.single;
++            }
++            return this.sec.getBlockState(x & 15, y & 15, z & 15);
++        }
++
++        int getDistCode(int x, int y, int z) {
++            int sx = x >> 4;
++            int sy = y >> 4;
++            int sz = z >> 4;
++            if (sx != this.secX || sy != this.secY || sz != this.secZ) {
++                this.loadSection(sx, sy, sz, y);
++            }
++            if (this.sec == null) {
++                return lookupLeafDistState(this.leafDistLut, this.wgr.getBlockState(this.fallbackPos.set(x, y, z)));
++            }
++            if (this.flat != null) {
++                int sid = this.flat[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] & 0xFFFF;
++                return lookupLeafDistCode(this.leafDistLut, this.byId, sid);
++            }
++            if (this.single != null) {
++                return this.singleDistCode;
++            }
++            return lookupLeafDistState(this.leafDistLut, this.sec.getBlockState(x & 15, y & 15, z & 15));
++        }
++
++        void invalidate() {
++            this.secX = Integer.MIN_VALUE;
++            this.sec = null;
++        }
++    }
++
      private static DiscreteVoxelShape updateLeaves(LevelAccessor level, BoundingBox bounds, Set<BlockPos> logs, Set<BlockPos> decorations, Set<BlockPos> roots) {
+-        DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(bounds.getXSpan(), bounds.getYSpan(), bounds.getZSpan());
+-        Consumer<BlockPos> consumer = (blockpos) -> {
+-            discretevoxelshape.fill(blockpos.getX() - bounds.minX(), blockpos.getY() - bounds.minY(), blockpos.getZ() - bounds.minZ());
+-        };
 +        int minX = bounds.minX();
 +        int minY = bounds.minY();
 +        int minZ = bounds.minZ();
-         DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(bounds.getXSpan(), bounds.getYSpan(), bounds.getZSpan());
-         Consumer<BlockPos> consumer = (blockpos) -> {
--            discretevoxelshape.fill(blockpos.getX() - bounds.minX(), blockpos.getY() - bounds.minY(), blockpos.getZ() - bounds.minZ());
++        int xSpan = bounds.getXSpan();
++        int ySpan = bounds.getYSpan();
++        int zSpan = bounds.getZSpan();
++        DiscreteVoxelShape discretevoxelshape = new BitSetDiscreteVoxelShape(xSpan, ySpan, zSpan);
++        for (BlockPos blockpos : logs) {
 +            discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
-         };
++        }
++        for (BlockPos blockpos : decorations) {
++            discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
++        }
++        for (BlockPos blockpos : roots) {
++            discretevoxelshape.fill(blockpos.getX() - minX, blockpos.getY() - minY, blockpos.getZ() - minZ);
++        }
++
++        final byte[] leafDistLut = getLeafDistTable();
++        final LeafSectionReader reader = level.getClass() == net.minecraft.server.level.WorldGenRegion.class
++                ? new LeafSectionReader((net.minecraft.server.level.WorldGenRegion) level, net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable(), leafDistLut)
++                : null;
  
-         logs.forEach(consumer);
-@@ -221,8 +224,9 @@ public record TreeFeature(Holder<BlockStateProvider> trunkProvider, TrunkPlacer
+-        logs.forEach(consumer);
+-        decorations.forEach(consumer);
+-        roots.forEach(consumer);
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+         BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
+         int i = 0;
+         LongArrayList longarraylist = new LongArrayList(logs.size());
+@@ -221,30 +384,51 @@ public record TreeFeature(Holder<BlockStateProvider> trunkProvider, TrunkPlacer
  
          while (!longarraylist.isEmpty() || !longarraylist1.isEmpty()) {
              if (longarraylist.isEmpty()) {
@@ -28,16 +202,58 @@ index 7ba1a0b..72b0711 100644
                  ++i;
              }
  
-@@ -232,9 +236,9 @@ public record TreeFeature(Holder<BlockStateProvider> trunkProvider, TrunkPlacer
-             for (Direction direction : TreeFeature.DIRECTIONS) {
-                 blockpos_mutableblockpos1.setWithOffset(blockpos_mutableblockpos, direction);
-                 if (bounds.isInside(blockpos_mutableblockpos1)) {
+-            blockpos_mutableblockpos.set(longarraylist.popLong());
++            long packed = longarraylist.popLong();
++            int bx = BlockPos.getX(packed);
++            int by = BlockPos.getY(packed);
++            int bz = BlockPos.getZ(packed);
+             int j = i + 1;
+ 
+-            for (Direction direction : TreeFeature.DIRECTIONS) {
+-                blockpos_mutableblockpos1.setWithOffset(blockpos_mutableblockpos, direction);
+-                if (bounds.isInside(blockpos_mutableblockpos1)) {
 -                    int k = blockpos_mutableblockpos1.getX() - bounds.minX();
 -                    int l = blockpos_mutableblockpos1.getY() - bounds.minY();
 -                    int i1 = blockpos_mutableblockpos1.getZ() - bounds.minZ();
-+                    int k = blockpos_mutableblockpos1.getX() - minX;
-+                    int l = blockpos_mutableblockpos1.getY() - minY;
-+                    int i1 = blockpos_mutableblockpos1.getZ() - minZ;
- 
+-
++            for (int d = 0; d < 6; ++d) {
++                Direction direction = TreeFeature.DIRECTIONS[d];
++                int nx = bx + direction.getStepX();
++                int ny = by + direction.getStepY();
++                int nz = bz + direction.getStepZ();
++                int k = nx - minX;
++                int l = ny - minY;
++                int i1 = nz - minZ;
++                if (k >= 0 && k < xSpan && l >= 0 && l < ySpan && i1 >= 0 && i1 < zSpan) {
                      if (!discretevoxelshape.isFull(k, l, i1)) {
-                         BlockState blockstate = level.getBlockState(blockpos_mutableblockpos1);
+-                        BlockState blockstate = level.getBlockState(blockpos_mutableblockpos1);
+-                        OptionalInt optionalint = LeavesBlock.getOptionalDistanceAt(blockstate);
++                        BlockState blockstate;
++                        int distCode;
++                        if (reader != null) {
++                            distCode = reader.getDistCode(nx, ny, nz);
++                            blockstate = null;
++                        } else {
++                            blockpos_mutableblockpos1.set(nx, ny, nz);
++                            blockstate = level.getBlockState(blockpos_mutableblockpos1);
++                            distCode = lookupLeafDistState(leafDistLut, blockstate);
++                        }
+ 
+-                        if (!optionalint.isEmpty() && optionalint.getAsInt() >= j) {
+-                            setBlockKnownShape(level, blockpos_mutableblockpos1, (BlockState) blockstate.setValue(BlockStateProperties.DISTANCE, j));
++                        if (distCode >= j + 2) {
++                            if (reader != null) {
++                                blockstate = reader.getState(nx, ny, nz);
++                                blockpos_mutableblockpos1.set(nx, ny, nz);
++                                setBlockKnownShape(level, blockpos_mutableblockpos1, (BlockState) blockstate.setValue(BlockStateProperties.DISTANCE, j));
++                                reader.invalidate();
++                            } else {
++                                setBlockKnownShape(level, blockpos_mutableblockpos1, (BlockState) blockstate.setValue(BlockStateProperties.DISTANCE, j));
++                            }
+                             discretevoxelshape.fill(k, l, i1);
+                             if (j + 1 < 7) {
+-                                longarraylist1.push(blockpos_mutableblockpos1.asLong());
++                                longarraylist1.push(BlockPos.asLong(nx, ny, nz));
+                             }
+                         }
+                     }

@@ -2205,7 +2205,89 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "    String pPerAfterReady = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
                   + "    PillowMemoryGovernor.onServerTick(10.0F, 64);\n"
                   + "    String rPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
-                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary);\n"
+                  + "    boolean t1 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "    boolean t2 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "    boolean burstOn = PillowMemoryGovernor.isWorldgenBurstRelaxed();\n"
+                  + "    String wMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
+                  + "    String wMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
+                  + "    String wPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    String burstSummary = PillowMemoryGovernor.statusSummary();\n"
+                  + "    // Cooldown elapsed while active generation is still running MUST NOT exit burst\n"
+                  + "    try {\n"
+                  + "      java.lang.reflect.Field f = PillowMemoryGovernor.class.getDeclaredField(\"lastWorldgenEndNanos\");\n"
+                  + "      f.setAccessible(true);\n"
+                  + "      f.setLong(null, System.nanoTime() - 15_000_000_000L);\n"
+                  + "    } catch (Throwable ignored) {}\n"
+                  + "    PillowMemoryGovernor.onServerTick(10.0F, 96);\n"
+                  + "    boolean stillBurstWhileActive = !burstOn || PillowMemoryGovernor.isWorldgenBurstRelaxed();\n"
+                  + "    // Exceptional cleanup pattern must still decrement ACTIVE_WORLDGEN\n"
+                  + "    boolean t3 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "    try { throw new RuntimeException(\"simulated-wg-fail\"); } catch (RuntimeException ignored) {} finally { PillowMemoryGovernor.onWorldgenChunkEnd(t3); }\n"
+                  + "    // Tick-load periodic pause overlapping burst exit must keep G1PeriodicGCInterval=0 until healthy tick\n"
+                  + "    PillowMemoryGovernor.onServerTick(40.0F, 128);\n"
+                  + "    PillowMemoryGovernor.onWorldgenChunkEnd(t2);\n"
+                  + "    PillowMemoryGovernor.onWorldgenChunkEnd(t1);\n"
+                  + "    try {\n"
+                  + "      java.lang.reflect.Field f = PillowMemoryGovernor.class.getDeclaredField(\"lastWorldgenEndNanos\");\n"
+                  + "      f.setAccessible(true);\n"
+                  + "      f.setLong(null, System.nanoTime() - 15_000_000_000L);\n"
+                  + "    } catch (Throwable ignored) {}\n"
+                  + "    PillowMemoryGovernor.onServerTick(40.0F, 160);\n"
+                  + "    String overlapPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    PillowMemoryGovernor.onServerTick(10.0F, 192);\n"
+                  + "    boolean burstOff = !PillowMemoryGovernor.isWorldgenBurstRelaxed();\n"
+                  + "    String eMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
+                  + "    String eMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
+                  + "    String ePer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    // Concurrent burst start/exit race stress (4 workers + tick exit loop + worker exception & premature-exit checks)\n"
+                  + "    boolean concOk = true;\n"
+                  + "    try {\n"
+                  + "      java.util.concurrent.atomic.AtomicReference<Throwable> workerErr = new java.util.concurrent.atomic.AtomicReference<>();\n"
+                  + "      Thread[] workers = new Thread[4];\n"
+                  + "      java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);\n"
+                  + "      for (int w = 0; w < 4; ++w) {\n"
+                  + "        workers[w] = new Thread(() -> {\n"
+                  + "          try {\n"
+                  + "            startGate.await();\n"
+                  + "            for (int k = 0; k < 200; ++k) {\n"
+                  + "              boolean tr = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "              try {\n"
+                  + "                Thread.yield();\n"
+                  + "              } finally {\n"
+                  + "                PillowMemoryGovernor.onWorldgenChunkEnd(tr);\n"
+                  + "              }\n"
+                  + "            }\n"
+                  + "          } catch (Throwable t) {\n"
+                  + "            workerErr.compareAndSet(null, t);\n"
+                  + "          }\n"
+                  + "        });\n"
+                  + "        workers[w].start();\n"
+                  + "      }\n"
+                  + "      startGate.countDown();\n"
+                  + "      for (int k = 0; k < 40; ++k) {\n"
+                  + "        PillowMemoryGovernor.onServerTick(10.0F, 224 + (k << 5));\n"
+                  + "      }\n"
+                  + "      for (Thread wt : workers) {\n"
+                  + "        wt.join(5000L);\n"
+                  + "        if (wt.isAlive()) concOk = false;\n"
+                  + "      }\n"
+                  + "      if (workerErr.get() != null) concOk = false;\n"
+                  + "      // Freshly finished burst (<10s cooldown) MUST stay relaxed when ticked without aging timestamp\n"
+                  + "      if (burstOn && !PillowMemoryGovernor.isWorldgenBurstRelaxed()) concOk = false;\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2048);\n"
+                  + "      if (burstOn && !PillowMemoryGovernor.isWorldgenBurstRelaxed()) concOk = false;\n"
+                  + "      // Aging past 10s cooldown with active=0 MUST cleanly exit burst\n"
+                  + "      java.lang.reflect.Field fLast = PillowMemoryGovernor.class.getDeclaredField(\"lastWorldgenEndNanos\");\n"
+                  + "      fLast.setAccessible(true);\n"
+                  + "      fLast.setLong(null, System.nanoTime() - 15_000_000_000L);\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2080);\n"
+                  + "      if (PillowMemoryGovernor.isWorldgenBurstRelaxed()) concOk = false;\n"
+                  + "      java.lang.reflect.Field af = PillowMemoryGovernor.class.getDeclaredField(\"ACTIVE_WORLDGEN\");\n"
+                  + "      af.setAccessible(true);\n"
+                  + "      int rem = ((java.util.concurrent.atomic.AtomicInteger) af.get(null)).get();\n"
+                  + "      if (rem != 0) concOk = false;\n"
+                  + "    } catch (Throwable t) { concOk = false; }\n"
+                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary + \"|BURST|\" + burstOn + \"|\" + wMin + \"|\" + wMax + \"|\" + wPer + \"|\" + stillBurstWhileActive + \"|\" + overlapPer + \"|\" + burstOff + \"|\" + eMin + \"|\" + eMax + \"|\" + ePer + \"|\" + concOk + \"|\" + burstSummary);\n"
                   + "  }\n"
                   + "}\n",
                     StandardCharsets.UTF_8);
@@ -2215,51 +2297,64 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(rc == 0, "Failed to compile GovProbe helper");
             String probeCp = probeDir.toString() + java.io.File.pathSeparator + cp;
 
-            // Case 1: Default G1 -> deferred before ready (40/70/0), applied after ready (5/20/2000), pauses/resumes on tick
+            // Case 1: Default G1 -> deferred before ready (40/70/0), applied after ready (5/20/2000), pauses/resumes on tick,
+            // relaxes to 40/70/0 during worldgen burst, stays relaxed while active, preserves tick-pause overlap, and snaps back to 5/20/2000 after cooldown.
             String r1 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC"));
             check(r1.startsWith("PROBE|40|70|0|false|5|20|2000|true|0|0|2000|on(5%/20%,periodic=2s"),
                     "Default G1 deferred governor mismatch: " + r1);
+            check(r1.contains("|BURST|true|40|70|0|true|0|true|5|20|2000|true|on(40%/70%,periodic=burst"),
+                    "Default G1 worldgen burst relax/restore/overlap/concurrency mismatch: " + r1);
             probesRun++;
 
-            // Case 2: Explicit MinHeapFreeRatio=30 -> MaxHeapFreeRatio must stay 70 (30 > 20!), periodic still set to 2000
+            // Case 2: Explicit MinHeapFreeRatio=30 -> MaxHeapFreeRatio must stay 70 (30 > 20!), periodic still set to 2000 & pauses in burst
             String r2 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=30"));
             check(r2.startsWith("PROBE|30|70|0|false|30|70|2000|true|0|0|2000|on(periodic=2s"),
                     "Explicit MinHeapFreeRatio=30 governor mismatch: " + r2);
+            check(r2.contains("|BURST|true|30|70|0|true|0|true|30|70|2000|true|on(periodic=burst"),
+                    "Explicit MinHeapFreeRatio=30 burst mismatch: " + r2);
             probesRun++;
 
-            // Case 3: Valid explicit 5/10 pair -> both preserved, periodic set to 2000
+            // Case 3: Valid explicit 5/10 pair -> both preserved across ready & burst, periodic set to 2000
             String r3 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=10"));
             check(r3.startsWith("PROBE|5|10|0|false|5|10|2000|true|0|0|2000|on(periodic=2s"),
                     "Explicit 5/10 pair governor mismatch: " + r3);
+            check(r3.contains("|BURST|true|5|10|0|true|0|true|5|10|2000|true|on(periodic=burst"),
+                    "Explicit 5/10 burst mismatch: " + r3);
             probesRun++;
 
-            // Case 4: Explicit G1PeriodicGCInterval=0 -> ratios applied (5/20), periodic untouched (0)
+            // Case 4: Explicit G1PeriodicGCInterval=0 -> ratios applied (5/20), relax to 40/70 in burst, periodic untouched (0)
             String r4 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=0"));
             check(r4.startsWith("PROBE|40|70|0|false|5|20|0|true|0|0|0|on(5%/20%"),
                     "Explicit G1PeriodicGCInterval=0 governor mismatch: " + r4);
+            check(r4.contains("|BURST|true|40|70|0|true|0|true|5|20|0|true|on(40%/70%"),
+                    "Explicit G1PeriodicGCInterval=0 burst mismatch: " + r4);
             check(!r4.contains("periodic="), "statusSummary must not report periodic when user fixed it to 0: " + r4);
             probesRun++;
 
-            // Case 5: Explicit G1PeriodicGCInterval=5000 (Linux memory profile) -> preserved across ready + ticks
+            // Case 5: Explicit G1PeriodicGCInterval=5000 (Linux memory profile) -> preserved across ready, ticks & burst
             String r5 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-XX:G1PeriodicGCInterval=5000"));
             check(r5.startsWith("PROBE|40|70|5000|false|5|20|5000|true|5000|5000|5000|on(5%/20%"),
                     "Explicit G1PeriodicGCInterval=5000 governor mismatch: " + r5);
+            check(r5.contains("|BURST|true|40|70|5000|true|5000|true|5|20|5000|true|on(40%/70%"),
+                    "Explicit G1PeriodicGCInterval=5000 burst mismatch: " + r5);
             check(!r5.contains("periodic="), "statusSummary must not claim periodic ownership for explicit 5000ms: " + r5);
             probesRun++;
 
-            // Case 6: autoMemory=false -> completely disabled
+            // Case 6: autoMemory=false -> completely disabled across ready & burst
             String r6 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-Dpillowmc.autoMemory=false"));
-            check(r6.equals("PROBE|40|70|0|false|40|70|0|false|0|0|0|off"),
+            check(r6.equals("PROBE|40|70|0|false|40|70|0|false|0|0|0|off|BURST|false|40|70|0|true|0|true|40|70|0|true|off"),
                     "autoMemory=false governor mismatch: " + r6);
             probesRun++;
 
-            // Case 7: Non-G1 collector (SerialGC) -> ratios applied (5/20), G1 periodic NOT set
+            // Case 7: Non-G1 collector (SerialGC) -> ratios applied (5/20), relax to 40/70 in burst, G1 periodic NOT set
             String r7 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseSerialGC"));
             check(r7.startsWith("PROBE|40|70|0|false|5|20|0|true|0|0|0|on(5%/20%"),
                     "Non-G1 SerialGC governor mismatch: " + r7);
+            check(r7.contains("|BURST|true|40|70|0|true|0|true|5|20|0|true|on(40%/70%"),
+                    "Non-G1 SerialGC burst mismatch: " + r7);
             check(!r7.contains("periodic="), "Non-G1 statusSummary must not report periodic: " + r7);
             probesRun++;
-            checks += 10;
+            checks += 20;
         } finally {
             try (Stream<Path> walk = Files.walk(probeDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {

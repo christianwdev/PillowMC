@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 477d75be0..f5c5bdfd2 100644
+index 477d75be0..66d99f4d0 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -41,8 +41,10 @@ import net.minecraft.world.level.block.state.BlockState;
@@ -32,7 +32,57 @@ index 477d75be0..f5c5bdfd2 100644
      }
  
      @Override
-@@ -343,66 +351,181 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -299,29 +307,33 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         int k = Mth.floorDiv(noisesettings.height(), noisesettings.getCellHeight());
+ 
+         return k <= 0 ? CompletableFuture.completedFuture(centerChunk) : CompletableFuture.supplyAsync(() -> {
+-            int l = centerChunk.getSectionIndex(k * noisesettings.getCellHeight() - 1 + i);
+-            int i1 = centerChunk.getSectionIndex(i);
+-            Set<LevelChunkSection> set = Sets.newHashSet();
++            boolean burstTracked = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
++            try {
++                Set<LevelChunkSection> set = Sets.newHashSet();
++                ChunkAccess chunkaccess1;
+ 
+-            for (int j1 = l; j1 >= i1; --j1) {
+-                LevelChunkSection levelchunksection = centerChunk.getSection(j1);
++                try {
++                    int l = centerChunk.getSectionIndex(k * noisesettings.getCellHeight() - 1 + i);
++                    int i1 = centerChunk.getSectionIndex(i);
+ 
+-                levelchunksection.acquire();
+-                set.add(levelchunksection);
+-            }
++                    for (int j1 = l; j1 >= i1; --j1) {
++                        LevelChunkSection levelchunksection = centerChunk.getSection(j1);
+ 
+-            ChunkAccess chunkaccess1;
++                        levelchunksection.acquire();
++                        set.add(levelchunksection);
++                    }
+ 
+-            try {
+-                chunkaccess1 = this.doFill(blender, structureManager, randomState, centerChunk, j, k);
+-            } finally {
+-                for (LevelChunkSection levelchunksection1 : set) {
+-                    levelchunksection1.release();
++                    chunkaccess1 = this.doFill(blender, structureManager, randomState, centerChunk, j, k);
++                } finally {
++                    for (LevelChunkSection levelchunksection1 : set) {
++                        levelchunksection1.release();
++                    }
+                 }
+ 
++                return chunkaccess1;
++            } finally {
++                net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkEnd(burstTracked);
+             }
+-
+-            return chunkaccess1;
+         }, Util.backgroundExecutor().forName("wgen_fill_noise"));
+     }
+ 
+@@ -343,72 +355,199 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          int k1 = 16 / i1;
          int l1 = 16 / i1;
  
@@ -220,23 +270,11 @@ index 477d75be0..f5c5bdfd2 100644
 +                                                    secCanFastFlat[k2] = false;
 +                                                    currentFlat = null;
 +                                                    levelchunksection.packFlatStates(false);
-+                                                    levelchunksection.setBlockState(k4, k3, j5, blockstate, false);
-+                                                    heightmap.update(k4, j3, j5, blockstate);
-+                                                    heightmap1.update(k4, j3, j5, blockstate);
-+                                                    if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
-+                                                        blockpos_mutableblockpos.set(j4, j3, i5);
-+                                                        centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
-+                                                    }
++                                                    placeFallbackBlock(centerChunk, levelchunksection, aquifer, heightmap, heightmap1, blockpos_mutableblockpos, k4, k3, j5, j4, j3, i5, blockstate);
 +                                                }
 +                                            }
 +                                        } else {
-+                                            levelchunksection.setBlockState(k4, k3, j5, blockstate, false);
-+                                            heightmap.update(k4, j3, j5, blockstate);
-+                                            heightmap1.update(k4, j3, j5, blockstate);
-+                                            if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
-+                                                blockpos_mutableblockpos.set(j4, j3, i5);
-+                                                centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
-+                                            }
++                                            placeFallbackBlock(centerChunk, levelchunksection, aquifer, heightmap, heightmap1, blockpos_mutableblockpos, k4, k3, j5, j4, j3, i5, blockstate);
 +                                        }
                                      }
                                  }
@@ -258,3 +296,33 @@ index 477d75be0..f5c5bdfd2 100644
          }
  
          noisechunk.stopInterpolation();
+         return centerChunk;
+     }
+ 
++    // PillowMC: outlined rare non-flat fallback keeps doFill() bytecode smaller for HotSpot C2
++    private static void placeFallbackBlock(
++            ChunkAccess centerChunk,
++            LevelChunkSection section,
++            Aquifer aquifer,
++            Heightmap oceanFloor,
++            Heightmap worldSurface,
++            BlockPos.MutableBlockPos mutablePos,
++            int localX,
++            int localY,
++            int localZ,
++            int worldX,
++            int worldY,
++            int worldZ,
++            BlockState state) {
++        section.setBlockState(localX, localY, localZ, state, false);
++        oceanFloor.update(localX, worldY, localZ, state);
++        worldSurface.update(localX, worldY, localZ, state);
++        if (aquifer.shouldScheduleFluidUpdate() && !state.getFluidState().isEmpty()) {
++            mutablePos.set(worldX, worldY, worldZ);
++            centerChunk.markPosForPostprocessing(mutablePos);
++        }
++    }
++
+     private BlockState debugPreliminarySurfaceLevel(NoiseChunk noiseChunk, int posX, int posY, int posZ, BlockState state) {
+         if (SharedConstants.DEBUG_AQUIFERS && posZ >= 0 && posZ % 4 == 0) {
+             int l = noiseChunk.preliminarySurfaceLevel(posX, posZ);

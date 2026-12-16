@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
-index da29cb7..9992b11 100644
+index da29cb7..836c03d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java
 @@ -22,43 +22,23 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
@@ -60,7 +60,7 @@ index da29cb7..9992b11 100644
      }
  
      @Override
-@@ -85,28 +65,170 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+@@ -85,28 +65,125 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
          return RangeChoiceFunction.CODEC;
      }
  
@@ -105,9 +105,7 @@ index da29cb7..9992b11 100644
 +                        break;
 +                    }
 +                }
- 
--            try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(volume)) {
--                this.input.sampleVolume(context, scopeddensitybuffer, volume);
++
 +                if (maxOutY < 0) {
 +                    // 100% in range: skip whenOutOfRange completely
 +                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
@@ -119,8 +117,8 @@ index da29cb7..9992b11 100644
 +                    return;
 +                }
  
--                try (ScopedDensityBuffer scopeddensitybuffer1 = context.acquireBuffer(volume)) {
--                    this.whenOutOfRange.sampleVolume(context, scopeddensitybuffer1, volume);
+-            try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(volume)) {
+-                this.input.sampleVolume(context, scopeddensitybuffer, volume);
 +                final int stepY = volume.stepBlockY();
 +                final boolean canShrinkY = (stepY == 1 && sizeY > 32) || (stepY > 1 && sizeY > 8);
 +                int inY0 = 0;
@@ -139,8 +137,8 @@ index da29cb7..9992b11 100644
 +                    }
 +                }
  
--                    for (int i = 0; i < outputBuffer.size(); ++i) {
--                        float f = scopeddensitybuffer.get(i);
+-                try (ScopedDensityBuffer scopeddensitybuffer1 = context.acquireBuffer(volume)) {
+-                    this.whenOutOfRange.sampleVolume(context, scopeddensitybuffer1, volume);
 +                int outY0 = 0;
 +                int outSubSizeY = sizeY;
 +                boolean shrinkOut = false;
@@ -157,46 +155,27 @@ index da29cb7..9992b11 100644
 +                    }
 +                }
  
--                        if (f < this.minInclusive || f >= this.maxExclusive) {
--                            outputBuffer.set(i, scopeddensitybuffer1.get(i));
+-                    for (int i = 0; i < outputBuffer.size(); ++i) {
+-                        float f = scopeddensitybuffer.get(i);
 +                if (!shrinkIn && !shrinkOut) {
 +                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
 +                    try (ScopedDensityBuffer outBuf = context.acquireBuffer(volume)) {
 +                        this.whenOutOfRange.sampleVolume(context, outBuf, volume);
-+                        final float[] outVals = outBuf.rawValues();
-+                        final int total = outputBuffer.size();
-+                        for (int i = 0; i < total; ++i) {
-+                            float f = in[i];
-+                            if (f < minInc || f >= maxExc) {
-+                                out[i] = outVals[i];
-+                            }
-                         }
-                     }
++                        blendFullOut(in, outBuf.rawValues(), out, outputBuffer.size(), minInc, maxExc);
++                    }
 +                    return;
 +                }
-+
+ 
+-                        if (f < this.minInclusive || f >= this.maxExclusive) {
+-                            outputBuffer.set(i, scopeddensitybuffer1.get(i));
+-                        }
 +                // Evaluate whenInRange (shrunk or full)
 +                if (shrinkIn) {
 +                    DensityVolume subInVol = new DensityVolume(sizeX, inSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + inY0 * stepY, volume.minBlockZ(), volume.stepBlockX(), stepY, volume.stepBlockZ());
 +                    try (ScopedDensityBuffer subInBuf = context.acquireBuffer(subInVol)) {
 +                        this.whenInRange.sampleVolume(context, subInBuf, subInVol);
-+                        final float[] inVals = subInBuf.rawValues();
-+                        final int pureInEnd = Math.max(0, Math.min(inSubSizeY, minOutY - inY0));
-+                        for (int c = 0; c < columns; ++c) {
-+                            int colBase = c * sizeY + inY0;
-+                            int subBase = c * inSubSizeY;
-+                            if (pureInEnd > 0) {
-+                                System.arraycopy(inVals, subBase, out, colBase, pureInEnd);
-+                            }
-+                            for (int dy = pureInEnd; dy < inSubSizeY; ++dy) {
-+                                int dstIdx = colBase + dy;
-+                                float f = in[dstIdx];
-+                                if (f >= minInc && f < maxExc) {
-+                                    out[dstIdx] = inVals[subBase + dy];
-+                                }
-+                            }
-+                        }
-+                    }
++                        blendShrunkIn(in, subInBuf.rawValues(), out, columns, sizeY, inY0, inSubSizeY, minOutY, minInc, maxExc);
+                     }
 +                } else {
 +                    this.whenInRange.sampleVolume(context, outputBuffer, volume);
                  }
@@ -207,42 +186,19 @@ index da29cb7..9992b11 100644
 +                    DensityVolume subOutVol = new DensityVolume(sizeX, outSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + outY0 * stepY, volume.minBlockZ(), volume.stepBlockX(), stepY, volume.stepBlockZ());
 +                    try (ScopedDensityBuffer subOutBuf = context.acquireBuffer(subOutVol)) {
 +                        this.whenOutOfRange.sampleVolume(context, subOutBuf, subOutVol);
-+                        final float[] outVals = subOutBuf.rawValues();
-+                        final int ovEnd = Math.max(0, Math.min(outSubSizeY, maxInY - outY0 + 1));
-+                        final int pureOutLen = outSubSizeY - ovEnd;
-+                        for (int c = 0; c < columns; ++c) {
-+                            int colBase = c * sizeY + outY0;
-+                            int subBase = c * outSubSizeY;
-+                            for (int dy = 0; dy < ovEnd; ++dy) {
-+                                int dstIdx = colBase + dy;
-+                                float f = in[dstIdx];
-+                                if (f < minInc || f >= maxExc) {
-+                                    out[dstIdx] = outVals[subBase + dy];
-+                                }
-+                            }
-+                            if (pureOutLen > 0) {
-+                                System.arraycopy(outVals, subBase + ovEnd, out, colBase + ovEnd, pureOutLen);
-+                            }
-+                        }
++                        blendShrunkOut(in, subOutBuf.rawValues(), out, columns, sizeY, outY0, outSubSizeY, maxInY, minInc, maxExc);
 +                    }
 +                } else {
 +                    try (ScopedDensityBuffer outBuf = context.acquireBuffer(volume)) {
 +                        this.whenOutOfRange.sampleVolume(context, outBuf, volume);
-+                        final float[] outVals = outBuf.rawValues();
-+                        final int total = outputBuffer.size();
-+                        for (int i = 0; i < total; ++i) {
-+                            float f = in[i];
-+                            if (f < minInc || f >= maxExc) {
-+                                out[i] = outVals[i];
-+                            }
-+                        }
++                        blendFullOut(in, outBuf.rawValues(), out, outputBuffer.size(), minInc, maxExc);
 +                    }
 +                }
 +            }
          }
  
          @Override
-@@ -115,6 +237,14 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+@@ -115,6 +192,14 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
  
              return f >= this.minInclusive && f < this.maxExclusive ? this.whenInRange.sampleValue(context, blockX, blockY, blockZ) : this.whenOutOfRange.sampleValue(context, blockX, blockY, blockZ);
          }
@@ -257,7 +213,7 @@ index da29cb7..9992b11 100644
      }
  
      private static record ConstSampler(DensitySampler input, float minInclusive, float maxExclusive, float whenInRange, float whenOutOfRange) implements DensitySampler {
-@@ -126,11 +256,33 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+@@ -126,11 +211,33 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.input.sampleVolume(context, outputBuffer, volume);
@@ -294,7 +250,7 @@ index da29cb7..9992b11 100644
          }
  
          @Override
-@@ -138,4 +290,363 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
+@@ -138,4 +245,419 @@ public record RangeChoiceFunction(DensityFunction input, float minInclusive, flo
              return this.choose(this.input.sampleValue(context, blockX, blockY, blockZ));
          }
      }
@@ -339,14 +295,7 @@ index da29cb7..9992b11 100644
 +
 +            if (this.outIsInput) {
 +                this.input.sampleVolume(context, outputBuffer, volume);
-+                final float[] out = outputBuffer.rawValues();
-+                final int total = outputBuffer.size();
-+                for (int i = 0; i < total; ++i) {
-+                    float f = out[i];
-+                    if (f >= minInc && f < maxExc) {
-+                        out[i] = inConst;
-+                    }
-+                }
++                replaceInRangeInPlace(outputBuffer.rawValues(), outputBuffer.size(), minInc, maxExc, inConst);
 +                return;
 +            }
 +
@@ -399,31 +348,14 @@ index da29cb7..9992b11 100644
 +                        DensityVolume subOutVol = new DensityVolume(sizeX, outSubSizeY, sizeZ, volume.minBlockX(), volume.minBlockY() + outY0, volume.minBlockZ(), volume.stepBlockX(), 1, volume.stepBlockZ());
 +                        try (ScopedDensityBuffer subOutBuf = context.acquireBuffer(subOutVol)) {
 +                            this.whenOutOfRange.sampleVolume(context, subOutBuf, subOutVol);
-+                            final float[] outVals = subOutBuf.rawValues();
-+                            for (int c = 0; c < columns; ++c) {
-+                                int colBase = c * sizeY + outY0;
-+                                int subBase = c * outSubSizeY;
-+                                for (int dy = 0; dy < outSubSizeY; ++dy) {
-+                                    int dstIdx = colBase + dy;
-+                                    float f = in[dstIdx];
-+                                    if (f < minInc || f >= maxExc) {
-+                                        out[dstIdx] = outVals[subBase + dy];
-+                                    }
-+                                }
-+                            }
++                            blendConstInShrunk(in, subOutBuf.rawValues(), out, columns, sizeY, outY0, outSubSizeY, minInc, maxExc);
 +                        }
 +                        return;
 +                    }
 +                }
 +
 +                this.whenOutOfRange.sampleVolume(context, outputBuffer, volume);
-+                final int total = outputBuffer.size();
-+                for (int i = 0; i < total; ++i) {
-+                    float f = in[i];
-+                    if (f >= minInc && f < maxExc) {
-+                        out[i] = inConst;
-+                    }
-+                }
++                blendConstInFull(in, out, outputBuffer.size(), minInc, maxExc, inConst);
 +            }
 +        }
 +
@@ -431,6 +363,86 @@ index da29cb7..9992b11 100644
 +        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
 +            float f = this.input.sampleValue(context, blockX, blockY, blockZ);
 +            return f >= this.minInclusive && f < this.maxExclusive ? this.whenInRange : (this.outIsInput ? f : this.whenOutOfRange.sampleValue(context, blockX, blockY, blockZ));
++        }
++    }
++
++    // PillowMC: pure static float[] kernels keep Sampler/ConstInSampler.sampleVolume small and isolate tight
++    // array blend loops from polymorphic DensitySampler deopts so HotSpot C2 compiles & vectorizes them cleanly.
++    private static void blendFullOut(float[] in, float[] outVals, float[] out, int total, float minInc, float maxExc) {
++        for (int i = 0; i < total; ++i) {
++            float f = in[i];
++            if (f < minInc || f >= maxExc) {
++                out[i] = outVals[i];
++            }
++        }
++    }
++
++    private static void blendShrunkIn(float[] in, float[] inVals, float[] out, int columns, int sizeY, int inY0, int inSubSizeY, int minOutY, float minInc, float maxExc) {
++        final int pureInEnd = Math.max(0, Math.min(inSubSizeY, minOutY - inY0));
++        for (int c = 0; c < columns; ++c) {
++            int colBase = c * sizeY + inY0;
++            int subBase = c * inSubSizeY;
++            if (pureInEnd > 0) {
++                System.arraycopy(inVals, subBase, out, colBase, pureInEnd);
++            }
++            for (int dy = pureInEnd; dy < inSubSizeY; ++dy) {
++                int dstIdx = colBase + dy;
++                float f = in[dstIdx];
++                if (f >= minInc && f < maxExc) {
++                    out[dstIdx] = inVals[subBase + dy];
++                }
++            }
++        }
++    }
++
++    private static void blendShrunkOut(float[] in, float[] outVals, float[] out, int columns, int sizeY, int outY0, int outSubSizeY, int maxInY, float minInc, float maxExc) {
++        final int ovEnd = Math.max(0, Math.min(outSubSizeY, maxInY - outY0 + 1));
++        final int pureOutLen = outSubSizeY - ovEnd;
++        for (int c = 0; c < columns; ++c) {
++            int colBase = c * sizeY + outY0;
++            int subBase = c * outSubSizeY;
++            for (int dy = 0; dy < ovEnd; ++dy) {
++                int dstIdx = colBase + dy;
++                float f = in[dstIdx];
++                if (f < minInc || f >= maxExc) {
++                    out[dstIdx] = outVals[subBase + dy];
++                }
++            }
++            if (pureOutLen > 0) {
++                System.arraycopy(outVals, subBase + ovEnd, out, colBase + ovEnd, pureOutLen);
++            }
++        }
++    }
++
++    private static void replaceInRangeInPlace(float[] out, int total, float minInc, float maxExc, float inConst) {
++        for (int i = 0; i < total; ++i) {
++            float f = out[i];
++            if (f >= minInc && f < maxExc) {
++                out[i] = inConst;
++            }
++        }
++    }
++
++    private static void blendConstInShrunk(float[] in, float[] outVals, float[] out, int columns, int sizeY, int outY0, int outSubSizeY, float minInc, float maxExc) {
++        for (int c = 0; c < columns; ++c) {
++            int colBase = c * sizeY + outY0;
++            int subBase = c * outSubSizeY;
++            for (int dy = 0; dy < outSubSizeY; ++dy) {
++                int dstIdx = colBase + dy;
++                float f = in[dstIdx];
++                if (f < minInc || f >= maxExc) {
++                    out[dstIdx] = outVals[subBase + dy];
++                }
++            }
++        }
++    }
++
++    private static void blendConstInFull(float[] in, float[] out, int total, float minInc, float maxExc, float inConst) {
++        for (int i = 0; i < total; ++i) {
++            float f = in[i];
++            if (f >= minInc && f < maxExc) {
++                out[i] = inConst;
++            }
 +        }
 +    }
 +

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
-index 91eaccc..9f18b64 100644
+index 91eaccc..46e1cde 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
 @@ -70,6 +70,10 @@ public class NoiseStack implements Noise {
@@ -22,7 +22,7 @@ index 91eaccc..9f18b64 100644
  
          private Builder() {}
  
-@@ -95,75 +99,198 @@ public class NoiseStack implements Noise {
+@@ -95,75 +99,209 @@ public class NoiseStack implements Noise {
          }
  
          public NoiseStack build() {
@@ -59,6 +59,30 @@ index 91eaccc..9f18b64 100644
 +        private final PerlinNoise[] noises;
 +        private final double[] frequencies;
 +        private final float[] amplitudes;
++        // PillowMC: JMM §17.5 safe-published PerlinNoise.Slice[] holder skips PerlinNoise -> Slice indirection in 2D/Y=0 loops
++        private static final class SliceHolder {
++            final PerlinNoise.Slice[] slices;
++            SliceHolder(PerlinNoise[] noises) {
++                PerlinNoise.Slice[] s = new PerlinNoise.Slice[noises.length];
++                for (int i = 0; i < noises.length; ++i) {
++                    s[i] = noises[i].slice();
++                }
++                this.slices = s;
++            }
++        }
++        private SliceHolder y0Slices;
++
++        private PerlinNoise.Slice[] slices() {
++            SliceHolder h = this.y0Slices;
++            return h != null ? h.slices : this.initSlices();
++        }
++
++        private synchronized PerlinNoise.Slice[] initSlices() {
++            if (this.y0Slices != null) return this.y0Slices.slices;
++            SliceHolder created = new SliceHolder(this.noises);
++            this.y0Slices = created;
++            return created.slices;
++        }
  
          private Perlin(NoiseStack.Layer[] layers) {
              super(layers);
@@ -75,7 +99,6 @@ index 91eaccc..9f18b64 100644
  
          @Override
          public float get(double x, double y, double z) {
-+            final PerlinNoise[] ns = this.noises;
 +            final double[] freqs = this.frequencies;
 +            final float[] amps = this.amplitudes;
              float f = 0.0F;
@@ -85,12 +108,14 @@ index 91eaccc..9f18b64 100644
 -
 -                f += noisestack_layer.amplitude * noisestack_layer.noise.get(x * d3, y * d3, z * d3);
 +            if (y == 0.0D) {
-+                for (int i = 0, n = ns.length; i < n; ++i) {
++                final PerlinNoise.Slice[] sl = this.slices();
++                for (int i = 0, n = sl.length; i < n; ++i) {
 +                    double d3 = freqs[i];
-+                    f += amps[i] * ns[i].getAtY0(x * d3, z * d3);
++                    f += amps[i] * sl[i].evalY0(x * d3, z * d3);
 +                }
 +                return f;
 +            }
++            final PerlinNoise[] ns = this.noises;
 +            for (int i = 0, n = ns.length; i < n; ++i) {
 +                double d3 = freqs[i];
 +                f += amps[i] * ns[i].get(x * d3, y * d3, z * d3);
@@ -104,13 +129,13 @@ index 91eaccc..9f18b64 100644
 -            for (NoiseStack.Layer noisestack_layer : this.layers) {
 -                double d2 = noisestack_layer.frequency;
 +        public float get(double x, double y) {
-+            final PerlinNoise[] ns = this.noises;
++            final PerlinNoise.Slice[] sl = this.slices();
 +            final double[] freqs = this.frequencies;
 +            final float[] amps = this.amplitudes;
 +            float f = 0.0F;
-+            for (int i = 0, n = ns.length; i < n; ++i) {
++            for (int i = 0, n = sl.length; i < n; ++i) {
 +                double d2 = freqs[i];
-+                f += amps[i] * ns[i].get(x * d2, y * d2);
++                f += amps[i] * sl[i].evalY0(x * d2, y * d2);
 +            }
 +            return f;
 +        }
@@ -215,22 +240,8 @@ index 91eaccc..9f18b64 100644
 +            final int sizeZ = volume.sizeZ();
 +            final int totalCols = sizeX * sizeZ;
 +            final PerlinNoise.VolumeScratch scratch = PerlinNoise.borrowScratch();
-+            scratch.ensureMasked(totalCols, totalCols * sizeY);
-+            final int[] colActiveCount = scratch.colActiveCount;
-+            final int[] colActiveY = scratch.colActiveY;
-+            int totalActive = 0;
-+            int colBase = 0;
-+            for (int c = 0; c < totalCols; ++c) {
-+                int cnt = 0;
-+                for (int y = 0; y < sizeY; ++y) {
-+                    if (mask[colBase + y] != skipValue) {
-+                        colActiveY[colBase + cnt++] = y;
-+                    }
-+                }
-+                colActiveCount[c] = cnt;
-+                totalActive += cnt;
-+                colBase += sizeY;
-+            }
++            final net.minecraft.util.PillowNativeSimd.ActiveMask activeMask = scratch.activeMask;
++            final int totalActive = activeMask.populate(mask, sizeX, sizeY, sizeZ, skipValue);
 +            if (totalActive == 0) {
 +                return;
 +            }
@@ -246,7 +257,7 @@ index 91eaccc..9f18b64 100644
 +            }
 +            for (int i = 0, n = ns.length; i < n; ++i) {
 +                double d2 = freqs[i];
-+                ns[i].addToVolumeMaskedPrecomputed(buffer, volume, xzScale * d2, yScale * d2, amplitude * amps[i], scratch, colActiveCount, colActiveY);
++                ns[i].addToVolumeMaskedPrecomputed(buffer, volume, xzScale * d2, yScale * d2, amplitude * amps[i], scratch, activeMask);
 +            }
          }
      }

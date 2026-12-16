@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..0421f641a 100644
+index 29f5faf05..0058a4f3e 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -87,9 +87,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
@@ -46,11 +46,7 @@ index 29f5faf05..0421f641a 100644
 +                        sampleVol = new DensityVolume(1, subSizeY, 1, blockX, densityvolume.minBlockY(), blockZ, 1, 1, 1);
 +                    }
 +                }
- 
--                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(noisechunk.volume())) {
--                    for (int k = densityvolume.sizeY() - 1; k >= 0; --k) {
--                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(0, k, 0));
--                        int l = densityvolume.blockY(k);
++
 +                if (topSkippedStart < densityvolume.sizeY()) {
 +                    for (int k = densityvolume.sizeY() - 1; k >= topSkippedStart; --k) {
 +                        if (ablockstate != null) {
@@ -61,7 +57,11 @@ index 29f5faf05..0421f641a 100644
 +                        }
 +                    }
 +                }
-+
+ 
+-                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(noisechunk.volume())) {
+-                    for (int k = densityvolume.sizeY() - 1; k >= 0; --k) {
+-                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(0, k, 0));
+-                        int l = densityvolume.blockY(k);
 +                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(sampleVol)) {
 +                    for (int k = topSkippedStart - 1; k >= 0; --k) {
 +                        float f = scopeddensitybuffer.get(sampleVol.indexUnchecked(0, k, 0));
@@ -111,6 +111,14 @@ index 29f5faf05..0421f641a 100644
 +            int minMaskY = worldgenerationcontext.getMinGenY() + 1;
              int k = worldgenerationcontext.getMinGenY() + worldgenerationcontext.getGenDepth() - 1 - j;
 -            CarvingMask carvingmask = new CarvingMask(worldgenerationcontext.getMinGenY() + 1, k);
+-
+-            for (int l = -8; l <= 8; ++l) {
+-                for (int i1 = -8; i1 <= 8; ++i1) {
+-                    ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
+-                    BiomeGenerationSettings biomegenerationsettings;
+-
+-                    if (carverBiomeRegion != null) {
+-                        ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
 +            CarvingMask carvingmask = CARVING_MASK_SCRATCH.get();
 +            carvingmask.reset(minMaskY, k);
 +
@@ -130,28 +138,20 @@ index 29f5faf05..0421f641a 100644
 +                            biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 +                        }
  
--            for (int l = -8; l <= 8; ++l) {
--                for (int i1 = -8; i1 <= 8; ++i1) {
--                    ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
--                    BiomeGenerationSettings biomegenerationsettings;
-+                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
-+                        int j1 = 0;
- 
--                    if (carverBiomeRegion != null) {
--                        ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
-+                        for (Holder<WorldCarver> holder : iterable) {
-+                            WorldCarver worldcarver = holder.value();
- 
 -                        biomegenerationsettings = chunkaccess1.carverBiome(() -> {
 -                            return this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 -                        });
 -                    } else {
 -                        biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 -                    }
--
++                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
++                        int j1 = 0;
+ 
 -                    Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
 -                    int j1 = 0;
--
++                        for (Holder<WorldCarver> holder : iterable) {
++                            WorldCarver worldcarver = holder.value();
+ 
 -                    for (Holder<WorldCarver> holder : iterable) {
 -                        WorldCarver worldcarver = holder.value();
 +                            // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
@@ -280,7 +280,24 @@ index 29f5faf05..0421f641a 100644
                                  if (chunk.getBlockState(blockpos_mutableblockpos1).is(Blocks.DIRT)) {
                                      randomState.surfaceSystem().topMaterial(materialRule, randomState, context, biomeGetter, chunk, noiseChunk.cachingSamplers(), blockpos_mutableblockpos1, !blockstate1.getFluidState().isEmpty()).ifPresent((blockstate2) -> {
                                          chunk.setBlockState(blockpos_mutableblockpos1, blockstate2);
-@@ -404,23 +524,208 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -338,6 +458,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+ 
+         return noisesettings.height() > 0 && !SharedConstants.debugVoidTerrain(chunk.getPos()) ? CompletableFuture.supplyAsync(() -> {
+             ProfilerFiller profilerfiller = Profiler.get();
++            boolean burstTracked = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
+ 
+             ChunkAccess chunkaccess1;
+ 
+@@ -392,6 +513,8 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                 }
+ 
+                 chunkaccess1 = chunk;
++            } finally {
++                net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkEnd(burstTracked);
+             }
+ 
+             return chunkaccess1;
+@@ -404,30 +527,217 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer aquifer = noiseChunk.aquifer();
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          DensityVolume densityvolume = noiseChunk.volume();
@@ -335,7 +352,10 @@ index 29f5faf05..0421f641a 100644
 +                java.util.Arrays.fill(hmDone, (byte) 0);
 +                int hmRemaining = 512;
 +                try {
-+
+ 
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
+-                int j = densityvolume.blockZ(i);
 +                for (int secIdx = maxSecIdx; secIdx >= minSecIdx; --secIdx) {
 +                    final int secWorldMinY = (minSecY + secIdx) << 4;
 +                    final int yStart = Math.max(minBlockY, secWorldMinY);
@@ -360,109 +380,41 @@ index 29f5faf05..0421f641a 100644
 +                        }
 +                        if (anyPos && anyNonPos) break;
 +                    }
-+
+ 
+-                for (int k = 0; k < densityvolume.sizeX(); ++k) {
+-                    int l = densityvolume.blockX(k);
 +                    // Case 1: entire section is <= 0.0F and guaranteed AIR above aquifer/sea level -> skip all 4096 blocks!
 +                    if (!anyPos && yStart > airAboveY) {
 +                        continue;
 +                    }
-+
+ 
+-                    for (int i1 = densityvolume.sizeY() - 1; i1 >= 0; --i1) {
+-                        int j1 = densityvolume.blockY(i1);
+-                        LevelChunkSection levelchunksection = chunk.getSection(chunk.getSectionIndex(j1));
+-                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(k, i1, i));
+-                        BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
 +                    // Case 2: entire 16x16x16 section is > 0.0F -> bulk fill
 +                    if (!anyNonPos && sliceH == 16 && sectionWasEmpty) {
 +                        section.fillAll(defaultBlock);
 +                        if (hmRemaining > 0) {
-+                            for (int i = 0; i < 16; ++i) {
-+                                int rowBase = i << 4;
-+                                for (int k = 0; k < 16; ++k) {
-+                                    int col = rowBase | k;
-+                                    byte mask = hmDone[col];
-+                                    if (mask != 3) {
-+                                        if ((mask & 1) == 0 && heightmap.update(k, yEnd, i, defaultBlock)) {
-+                                            mask |= 1;
-+                                            --hmRemaining;
-+                                        }
-+                                        if ((mask & 2) == 0 && heightmap1.update(k, yEnd, i, defaultBlock)) {
-+                                            mask |= 2;
-+                                            --hmRemaining;
-+                                        }
-+                                        hmDone[col] = mask;
-+                                    }
-+                                }
-+                            }
++                            hmRemaining = updateAllSolidHeightmaps(heightmap, heightmap1, defaultBlock, yEnd, hmDone, hmRemaining);
 +                        }
 +                        continue;
 +                    }
-+
+ 
+-                        if (blockstate == null) {
+-                            blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
 +                    // Case 3: mixed section (or partial/aquifer section)
 +                    if (sectionWasEmpty && defaultPlainSolid) {
 +                        if (doFillMixedSectionFast(chunk, section, aquifer, defaultBlock, heightmap, heightmap1, raw, sizeY,
 +                                minBlockX, minBlockY, minBlockZ, relYStart, relYEnd, airAboveY, hmDone, blockpos_mutableblockpos)) {
 +                            continue;
-+                        }
+                         }
 +                    }
 +
-+                    for (int i = 0; i < 16; ++i) {
-+                        int j = minBlockZ + i;
-+                        int rowBase = i << 4;
-+
-+                        for (int k = 0; k < 16; ++k) {
-+                            int l = minBlockX + k;
-+                            int col = rowBase | k;
-+                            int colBase = col * sizeY;
-+                            byte mask = hmDone[col];
-+
-+                            for (int i1 = relYEnd; i1 >= relYStart; --i1) {
-+                                int j1 = minBlockY + i1;
-+                                float f = raw[colBase + i1];
-+
-+                                if (f > 0.0F) {
-+                                    if (sectionWasEmpty && defaultPlainSolid) {
-+                                        section.setSolidBlockFromAir(k, j1 & 15, i, defaultBlock);
-+                                    } else if (sectionWasEmpty) {
-+                                        section.setBlockStateFromAir(k, j1 & 15, i, defaultBlock);
-+                                    } else {
-+                                        section.setBlockState(k, j1 & 15, i, defaultBlock, false);
-+                                    }
-+                                    if (mask != 3) {
-+                                        if ((mask & 1) == 0 && heightmap.update(k, j1, i, defaultBlock)) {
-+                                            mask |= 1;
-+                                            --hmRemaining;
-+                                        }
-+                                        if ((mask & 2) == 0 && heightmap1.update(k, j1, i, defaultBlock)) {
-+                                            mask |= 2;
-+                                            --hmRemaining;
-+                                        }
-+                                    }
-+                                } else if (j1 <= airAboveY) {
-+                                    BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
-+                                    if (blockstate == null) {
-+                                        blockstate = defaultBlock;
-+                                    }
-+                                    if (blockstate != NoiseBasedChunkGenerator.AIR) {
-+                                        if (sectionWasEmpty) {
-+                                            section.setBlockStateFromAir(k, j1 & 15, i, blockstate);
-+                                        } else {
-+                                            section.setBlockState(k, j1 & 15, i, blockstate, false);
-+                                        }
-+                                        if (mask != 3) {
-+                                            if ((mask & 1) == 0 && heightmap.update(k, j1, i, blockstate)) {
-+                                                mask |= 1;
-+                                                --hmRemaining;
-+                                            }
-+                                            if ((mask & 2) == 0 && heightmap1.update(k, j1, i, blockstate)) {
-+                                                mask |= 2;
-+                                                --hmRemaining;
-+                                            }
-+                                        }
-+                                        if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
-+                                            blockpos_mutableblockpos.set(l, j1, j);
-+                                            chunk.markPosForPostProcessing(blockpos_mutableblockpos);
-+                                        }
-+                                    }
-+                                }
-+                            }
-+                            hmDone[col] = mask;
-+                        }
-+                    }
++                    hmRemaining = doFillMixedSectionSlow(chunk, section, sectionWasEmpty, defaultPlainSolid, aquifer, defaultBlock,
++                            heightmap, heightmap1, raw, sizeY, minBlockX, minBlockY, minBlockZ, relYStart, relYEnd, airAboveY,
++                            hmDone, hmRemaining, blockpos_mutableblockpos);
 +                }
 +                } finally {
 +                    if (hmPooled) {
@@ -471,37 +423,169 @@ index 29f5faf05..0421f641a 100644
 +                }
 +                return;
 +            }
- 
--        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
++
 +            // Fallback path for debug modes or non-standard volumes
-+            for (int i = 0; i < sizeZ; ++i) {
-                 int j = densityvolume.blockZ(i);
- 
--                for (int k = 0; k < densityvolume.sizeX(); ++k) {
-+                for (int k = 0; k < sizeX; ++k) {
-                     int l = densityvolume.blockX(k);
- 
--                    for (int i1 = densityvolume.sizeY() - 1; i1 >= 0; --i1) {
-+                    for (int i1 = sizeY - 1; i1 >= 0; --i1) {
-                         int j1 = densityvolume.blockY(i1);
-                         LevelChunkSection levelchunksection = chunk.getSection(chunk.getSectionIndex(j1));
--                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(k, i1, i));
-+                        float f = raw[densityvolume.indexUnchecked(k, i1, i)];
-                         BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
- 
-                         if (blockstate == null) {
--                            blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
-+                            blockstate = defaultBlock;
-                         }
- 
-                         blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
-@@ -437,7 +742,313 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
-                 }
-             }
-         }
++            this.doFillVolumeFallback(noiseChunk, chunk, densityvolume, aquifer, defaultBlock, heightmap, heightmap1, raw, sizeX, sizeY, sizeZ, blockpos_mutableblockpos);
++        }
 +    }
  
+-                        blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
++    // PillowMC: outlined rare/secondary fill helpers shrink doFill() from 1,696 B to ~380 B for faster C2 Regalloc & IdealLoop.
++    private static int updateAllSolidHeightmaps(Heightmap oceanFloor, Heightmap worldSurface, BlockState defaultBlock, int yEnd, byte[] hmDone, int hmRemaining) {
++        for (int i = 0; i < 16; ++i) {
++            int rowBase = i << 4;
++            for (int k = 0; k < 16; ++k) {
++                int col = rowBase | k;
++                byte mask = hmDone[col];
++                if (mask != 3) {
++                    if ((mask & 1) == 0 && oceanFloor.update(k, yEnd, i, defaultBlock)) {
++                        mask |= 1;
++                        --hmRemaining;
++                    }
++                    if ((mask & 2) == 0 && worldSurface.update(k, yEnd, i, defaultBlock)) {
++                        mask |= 2;
++                        --hmRemaining;
++                    }
++                    hmDone[col] = mask;
++                }
++            }
++        }
++        return hmRemaining;
++    }
++
++    private static int doFillMixedSectionSlow(
++            ChunkAccess chunk,
++            LevelChunkSection section,
++            boolean sectionWasEmpty,
++            boolean defaultPlainSolid,
++            Aquifer aquifer,
++            BlockState defaultBlock,
++            Heightmap heightmap,
++            Heightmap heightmap1,
++            float[] raw,
++            int sizeY,
++            int minBlockX,
++            int minBlockY,
++            int minBlockZ,
++            int relYStart,
++            int relYEnd,
++            int airAboveY,
++            byte[] hmDone,
++            int hmRemaining,
++            BlockPos.MutableBlockPos blockpos_mutableblockpos) {
++        for (int i = 0; i < 16; ++i) {
++            int j = minBlockZ + i;
++            int rowBase = i << 4;
++
++            for (int k = 0; k < 16; ++k) {
++                int l = minBlockX + k;
++                int col = rowBase | k;
++                int colBase = col * sizeY;
++                byte mask = hmDone[col];
++
++                for (int i1 = relYEnd; i1 >= relYStart; --i1) {
++                    int j1 = minBlockY + i1;
++                    float f = raw[colBase + i1];
++
++                    if (f > 0.0F) {
++                        if (sectionWasEmpty && defaultPlainSolid) {
++                            section.setSolidBlockFromAir(k, j1 & 15, i, defaultBlock);
++                        } else if (sectionWasEmpty) {
++                            section.setBlockStateFromAir(k, j1 & 15, i, defaultBlock);
++                        } else {
++                            section.setBlockState(k, j1 & 15, i, defaultBlock, false);
++                        }
++                        if (mask != 3) {
++                            if ((mask & 1) == 0 && heightmap.update(k, j1, i, defaultBlock)) {
++                                mask |= 1;
++                                --hmRemaining;
++                            }
++                            if ((mask & 2) == 0 && heightmap1.update(k, j1, i, defaultBlock)) {
++                                mask |= 2;
++                                --hmRemaining;
++                            }
++                        }
++                    } else if (j1 <= airAboveY) {
++                        BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
++                        if (blockstate == null) {
++                            blockstate = defaultBlock;
++                        }
+                         if (blockstate != NoiseBasedChunkGenerator.AIR) {
+-                            levelchunksection.setBlockState(k, SectionPos.sectionRelative(j1), i, blockstate, false);
+-                            heightmap.update(k, j1, i, blockstate);
+-                            heightmap1.update(k, j1, i, blockstate);
++                            if (sectionWasEmpty) {
++                                section.setBlockStateFromAir(k, j1 & 15, i, blockstate);
++                            } else {
++                                section.setBlockState(k, j1 & 15, i, blockstate, false);
++                            }
++                            if (mask != 3) {
++                                if ((mask & 1) == 0 && heightmap.update(k, j1, i, blockstate)) {
++                                    mask |= 1;
++                                    --hmRemaining;
++                                }
++                                if ((mask & 2) == 0 && heightmap1.update(k, j1, i, blockstate)) {
++                                    mask |= 2;
++                                    --hmRemaining;
++                                }
++                            }
+                             if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
+                                 blockpos_mutableblockpos.set(l, j1, j);
+                                 chunk.markPosForPostProcessing(blockpos_mutableblockpos);
+@@ -435,9 +745,361 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                         }
+                     }
+                 }
++                hmDone[col] = mask;
++            }
++        }
++        return hmRemaining;
++    }
++
++    private void doFillVolumeFallback(
++            NoiseChunk noiseChunk,
++            ChunkAccess chunk,
++            DensityVolume densityvolume,
++            Aquifer aquifer,
++            BlockState defaultBlock,
++            Heightmap heightmap,
++            Heightmap heightmap1,
++            float[] raw,
++            int sizeX,
++            int sizeY,
++            int sizeZ,
++            BlockPos.MutableBlockPos blockpos_mutableblockpos) {
++        for (int i = 0; i < sizeZ; ++i) {
++            int j = densityvolume.blockZ(i);
++
++            for (int k = 0; k < sizeX; ++k) {
++                int l = densityvolume.blockX(k);
++
++                for (int i1 = sizeY - 1; i1 >= 0; --i1) {
++                    int j1 = densityvolume.blockY(i1);
++                    LevelChunkSection levelchunksection = chunk.getSection(chunk.getSectionIndex(j1));
++                    float f = raw[densityvolume.indexUnchecked(k, i1, i)];
++                    BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
++
++                    if (blockstate == null) {
++                        blockstate = defaultBlock;
++                    }
++
++                    blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
++                    if (blockstate != NoiseBasedChunkGenerator.AIR) {
++                        levelchunksection.setBlockState(k, SectionPos.sectionRelative(j1), i, blockstate, false);
++                        heightmap.update(k, j1, i, blockstate);
++                        heightmap1.update(k, j1, i, blockstate);
++                        if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
++                            blockpos_mutableblockpos.set(l, j1, j);
++                            chunk.markPosForPostProcessing(blockpos_mutableblockpos);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
 +    // PillowMC: dedicated small JIT-friendly method for direct 4-bit raw section fill (avoids C2 huge-method deopt in doFill)
 +    private static boolean doFillMixedSectionFast(
 +            ChunkAccess chunk,
@@ -761,8 +845,8 @@ index 29f5faf05..0421f641a 100644
 +                    }
 +                }
 +                hmDone[col] = mask;
-+            }
-+        }
+             }
+         }
 +        section.finishFastFlatFill(nonEmpty, fluid, tickBlock, tickFluid, hasEmissive);
 +        return true;
 +    }
@@ -776,7 +860,7 @@ index 29f5faf05..0421f641a 100644
 +        }
 +        return mask;
 +    }
-+
+ 
 +    private static boolean finishMixedSectionFallback(
 +            ChunkAccess chunk, LevelChunkSection section, Aquifer aquifer, BlockState defaultBlock,
 +            Heightmap oceanFloor, Heightmap worldSurface, float[] raw, int sizeY,

@@ -278,6 +278,195 @@ public final class PillowNativeSimd {
         }
     }
 
+    /**
+     * Thread-confined, pre-validated active-Y mask for multi-octave {@link #smearedMasked} calls.
+     * Arrays are private and exclusively populated by {@link #populate} on the owning thread so
+     * callers can validate once per volume instead of re-scanning all active entries on every octave.
+     */
+    public static final class ActiveMask {
+        private final Thread owner = Thread.currentThread();
+        private int[] counts = new int[64];
+        private int[] activeY = new int[2048];
+        private int sizeX = -1;
+        private int sizeY = -1;
+        private int sizeZ = -1;
+        private int totalActive;
+
+        public int populate(float[] mask, int sizeX, int sizeY, int sizeZ, float skipValue) {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
+            this.sizeX = -1;
+            this.sizeY = -1;
+            this.sizeZ = -1;
+            this.totalActive = 0;
+            Objects.requireNonNull(mask, "mask");
+            if (sizeX < 0 || sizeY < 0 || sizeZ < 0) {
+                throw new IllegalArgumentException("Invalid masked volume dimensions");
+            }
+            int cols = Math.multiplyExact(sizeX, sizeZ);
+            int total = Math.multiplyExact(cols, sizeY);
+            if (mask.length < total) {
+                throw new IllegalArgumentException("Mask array too small: " + mask.length + " < " + total);
+            }
+            if (this.counts.length < cols) {
+                this.counts = new int[Math.max(cols, this.counts.length << 1)];
+            }
+            if (this.activeY.length < total) {
+                this.activeY = new int[Math.max(total, this.activeY.length << 1)];
+            }
+            final int[] cArr = this.counts;
+            final int[] yArr = this.activeY;
+            int totalAct = 0;
+            int colBase = 0;
+            for (int c = 0; c < cols; ++c) {
+                int cnt = 0;
+                for (int y = 0; y < sizeY; ++y) {
+                    if (mask[colBase + y] != skipValue) {
+                        yArr[colBase + cnt++] = y;
+                    }
+                }
+                cArr[c] = cnt;
+                totalAct += cnt;
+                colBase += sizeY;
+            }
+            this.sizeX = sizeX;
+            this.sizeY = sizeY;
+            this.sizeZ = sizeZ;
+            this.totalActive = totalAct;
+            return totalAct;
+        }
+
+        public int activeCount(int col) {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
+            if (this.sizeX < 0 || this.sizeY < 0 || this.sizeZ < 0) {
+                throw new IllegalStateException("ActiveMask is unpopulated or invalidated");
+            }
+            int cols = this.sizeX * this.sizeZ;
+            if (col < 0 || col >= cols) {
+                throw new IndexOutOfBoundsException("ActiveMask column out of bounds: " + col + " (cols=" + cols + ")");
+            }
+            return this.counts[col];
+        }
+
+        public int activeY(int index) {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
+            if (this.sizeX < 0 || this.sizeY < 0 || this.sizeZ < 0) {
+                throw new IllegalStateException("ActiveMask is unpopulated or invalidated");
+            }
+            int total = this.sizeX * this.sizeY * this.sizeZ;
+            if (index < 0 || index >= total) {
+                throw new IndexOutOfBoundsException("ActiveMask index out of bounds: " + index + " (total=" + total + ")");
+            }
+            int col = index / this.sizeY;
+            int slot = index - col * this.sizeY;
+            if (slot >= this.counts[col]) {
+                throw new IndexOutOfBoundsException("ActiveMask inactive slot: col=" + col + " slot=" + slot + " count=" + this.counts[col]);
+            }
+            return this.activeY[index];
+        }
+
+        public int totalActive() {
+            if (Thread.currentThread() != this.owner) {
+                throw new IllegalStateException("ActiveMask is thread-confined");
+            }
+            return this.totalActive;
+        }
+    }
+
+    public static void smearedMasked(
+            float[] raw,
+            int[] perm512, float[] permGx, float[] permGy, float[] permGz,
+            int[] xPerm0, int[] xPerm1, float[] xFrac, float[] xSmooth,
+            int[] zFloor, float[] zFrac, float[] zSmooth,
+            int[] yFloorArr, float[] yFudged, float[] ySmooth,
+            ActiveMask activeMask,
+            int sizeX, int sizeY, int sizeZ, float amplitude) {
+        smearedMasked(raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
+                zFloor, zFrac, zSmooth, yFloorArr, yFudged, ySmooth, activeMask,
+                sizeX, sizeY, sizeZ, amplitude, false);
+    }
+
+    public static void smearedMasked(
+            float[] raw,
+            int[] perm512, float[] permGx, float[] permGy, float[] permGz,
+            int[] xPerm0, int[] xPerm1, float[] xFrac, float[] xSmooth,
+            int[] zFloor, float[] zFrac, float[] zSmooth,
+            int[] yFloorArr, float[] yFudged, float[] ySmooth,
+            ActiveMask activeMask,
+            int sizeX, int sizeY, int sizeZ, float amplitude, boolean xOuter) {
+        if (!AVAILABLE) {
+            throw new IllegalStateException("PillowNativeSimd is not available");
+        }
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(perm512, "perm512");
+        Objects.requireNonNull(permGx, "permGx");
+        Objects.requireNonNull(permGy, "permGy");
+        Objects.requireNonNull(permGz, "permGz");
+        Objects.requireNonNull(xPerm0, "xPerm0");
+        Objects.requireNonNull(xPerm1, "xPerm1");
+        Objects.requireNonNull(xFrac, "xFrac");
+        Objects.requireNonNull(xSmooth, "xSmooth");
+        Objects.requireNonNull(zFloor, "zFloor");
+        Objects.requireNonNull(zFrac, "zFrac");
+        Objects.requireNonNull(zSmooth, "zSmooth");
+        Objects.requireNonNull(yFloorArr, "yFloorArr");
+        Objects.requireNonNull(yFudged, "yFudged");
+        Objects.requireNonNull(ySmooth, "ySmooth");
+        Objects.requireNonNull(activeMask, "activeMask");
+        if (Thread.currentThread() != activeMask.owner) {
+            throw new IllegalStateException("ActiveMask is thread-confined");
+        }
+        if (sizeX < 0 || sizeY < 0 || sizeZ < 0) {
+            throw new IllegalArgumentException("Invalid masked volume dimensions");
+        }
+        if (activeMask.sizeX != sizeX || activeMask.sizeY != sizeY || activeMask.sizeZ != sizeZ) {
+            throw new IllegalArgumentException("ActiveMask dimensions do not match volume");
+        }
+        int cols = Math.multiplyExact(sizeX, sizeZ);
+        int total = Math.multiplyExact(cols, sizeY);
+        if (total == 0 || activeMask.totalActive == 0) {
+            return;
+        }
+        if (total > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("Masked volume exceeds critical downcall bound: " + total);
+        }
+        if (raw.length < total
+                || perm512.length < 512 || permGx.length < 512 || permGy.length < 512 || permGz.length < 512
+                || xPerm0.length < sizeX || xPerm1.length < sizeX || xFrac.length < sizeX || xSmooth.length < sizeX
+                || zFloor.length < sizeZ || zFrac.length < sizeZ || zSmooth.length < sizeZ
+                || yFloorArr.length < sizeY || yFudged.length < sizeY || ySmooth.length < sizeY) {
+            throw new IllegalArgumentException("Array length too small for smearedMasked");
+        }
+        try {
+            MH_SMEARED_MASKED.invokeExact(
+                    MemorySegment.ofArray(raw),
+                    MemorySegment.ofArray(perm512),
+                    MemorySegment.ofArray(permGx),
+                    MemorySegment.ofArray(permGy),
+                    MemorySegment.ofArray(permGz),
+                    MemorySegment.ofArray(xPerm0),
+                    MemorySegment.ofArray(xPerm1),
+                    MemorySegment.ofArray(xFrac),
+                    MemorySegment.ofArray(xSmooth),
+                    MemorySegment.ofArray(zFloor),
+                    MemorySegment.ofArray(zFrac),
+                    MemorySegment.ofArray(zSmooth),
+                    MemorySegment.ofArray(yFloorArr),
+                    MemorySegment.ofArray(yFudged),
+                    MemorySegment.ofArray(ySmooth),
+                    MemorySegment.ofArray(activeMask.counts),
+                    MemorySegment.ofArray(activeMask.activeY),
+                    sizeX, sizeY, sizeZ, amplitude, xOuter ? 1 : 0);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_smeared_masked failed", t);
+        }
+    }
+
     public static void smearedMasked(
             float[] raw,
             int[] perm512, float[] permGx, float[] permGy, float[] permGz,
