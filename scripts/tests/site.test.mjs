@@ -44,7 +44,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
   assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.3', '26.4', '26.2', '26.1.2', '1.21.11']);
-  assert.equal(catalog.versions[0].latest.commit, '3b671c7');
+  assert.equal(catalog.versions[0].latest.commit, '5101393');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
@@ -84,6 +84,26 @@ test('Release list accepts matching server assets only and preserves published c
   assert.equal(partial.commit, null);
   assert.equal(partial.sha, undefined);
   assert.equal(partial.checksum, url + '.sha256');
+});
+
+test('Baked-in published snapshot resolves latest tags and verified JAR downloads for all 5 versions', () => {
+  assert.ok(Array.isArray(catalog.published) && catalog.published.length >= 5);
+  const latest = downloads.latestBuildsByVersion(catalog.published, catalog.repo, catalog.versions);
+  for (const v of catalog.versions) {
+    const build = latest[v.minecraft];
+    assert.ok(build, 'Missing published build for MC ' + v.minecraft);
+    assert.match(build.tag, new RegExp('^v' + v.minecraft.replaceAll('.', '\\.') + '-'));
+    assert.match(build.sha, /^[0-9a-f]{64}$/);
+    assert.ok(build.download.startsWith(catalog.releases + '/download/' + build.tag + '/'));
+    assert.equal(build.commit, '5101393');
+  }
+  const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions[0]);
+  assert.ok(v263.length >= 3, 'Expected full 26.3 release history');
+  assert.equal(v263[0].tag, 'v26.3-b4');
+  assert.equal(v263[1].tag, 'v26.3-b2');
+  assert.equal(v263[2].tag, 'v26.3-b1');
+  assert.equal(downloads.releaseChannel(v263[0]), 'Beta');
+  assert.equal(downloads.releaseChannel(v263[2]), 'Stable');
 });
 
 test('All 48 launch combinations keep training and native settings aligned and exclude Vector from AOT', () => {
