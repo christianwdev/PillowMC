@@ -552,6 +552,14 @@ public final class ParallelChunkLighter {
 
     // Outward 3x3 BFS from centerChunk's own sources (no center-distance pruning, no floating-gap shortcut needed).
     private static void drainSelfSourceQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
+        if (net.minecraft.util.PillowNativeSimd.hasLightBfsDrain()
+                && (ws.qTail - ws.qHead) >= 8
+                && worldSecCount > 0
+                && lightSecCount > 0 && lightSecCount <= 32
+                && maxLightHeight == (lightSecCount << 4)) {
+            drainSelfSourceQueueNative(ws, worldSecCount, lightSecCount, maxLightHeight);
+            return;
+        }
         final int[] colTopSec = ws.colTopSec;
         final byte[] secFill = ws.secFill;
         final byte[][] secBufs = ws.secBufs;
@@ -721,6 +729,252 @@ public final class ParallelChunkLighter {
         }
     }
 
+    private static void drainSelfSourceQueueNative(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
+        final int lTotal = 9 * lightSecCount;
+        final int wTotal = 9 * worldSecCount;
+        final int minCap = WorkState.LOW_HEAP ? 16 : 32;
+        ws.ensureSlabCapacity(Math.max(minCap, ws.dirtyCount + (WorkState.LOW_HEAP ? 4 : 16)), lTotal, wTotal);
+        final int[] slotToSlab = ws.slotToSlab;
+        Arrays.fill(slotToSlab, 0, lTotal, -1);
+        final int[] wIdxToFlat = ws.wIdxToFlatSlab;
+        Arrays.fill(wIdxToFlat, 0, wTotal, -1);
+        ws.flatSlabUsed = 0;
+
+        // Seed contiguous lightSlab with the already-dirty initial source sections (typically 2-6 slots)
+        final int initDirty = ws.dirtyCount;
+        final byte[] lightSlabInit = ws.lightSlab;
+        final int[] dirtySlotsInit = ws.dirtySlots;
+        final byte[][] secBufs = ws.secBufs;
+        for (int i = 0; i < initDirty; ++i) {
+            int slot = dirtySlotsInit[i];
+            slotToSlab[slot] = i;
+            System.arraycopy(secBufs[slot], 0, lightSlabInit, i << 12, 4096);
+        }
+        ws.usingLightSlab = true;
+
+        final byte[] dampTable = FlatBlockStateIndex.lightDampTable();
+        final byte[] emptyShapeBytes = FlatBlockStateIndex.emptyShapeByteTable();
+        final short[] faceMaskTable = FlatBlockStateIndex.faceOcclusionMaskTable();
+        final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
+        final BlockState[] byIdTable = FlatBlockStateIndex.byIdTable();
+        final short[][] secFlatIds = ws.secFlatIds;
+        final int[] state = ws.nativeState;
+        state[0] = ws.qHead;
+        state[1] = ws.qTail;
+        state[2] = initDirty;
+        state[3] = -1;
+
+        while (state[0] < state[1]) {
+            int rc = net.minecraft.util.PillowNativeSimd.lightBfsDrain(
+                    ws.queue, state,
+                    ws.lightSlab, ws.lightSlabCap,
+                    ws.slotToSlab, ws.secFill, ws.dirtySlots,
+                    ws.colTopSec, ws.secKind,
+                    ws.wIdxToFlatSlab, ws.flatSlab, ws.flatSlabCap,
+                    dampTable, emptyShapeBytes, faceMaskTable,
+                    worldSecCount, lightSecCount, maxLightHeight, 32768);
+            if (rc == 0) {
+                break;
+            }
+            if (rc == 5) {
+                // Safepoint yield: re-enter immediately
+                continue;
+            }
+            if (rc == 1) {
+                int wIdx = state[3];
+                short[] flat = secFlatIds[wIdx];
+                if (flat != null && flat.length >= 4096) {
+                    int idx = ws.flatSlabUsed++;
+                    ws.ensureFlatSlabCapacity(idx + 1);
+                    System.arraycopy(flat, 0, ws.flatSlab, idx << 12, 4096);
+                    ws.wIdxToFlatSlab[wIdx] = idx;
+                } else {
+                    ws.wIdxToFlatSlab[wIdx] = -2;
+                }
+            } else if (rc == 2) {
+                ws.queue = Arrays.copyOf(ws.queue, ws.queue.length << 1);
+            } else if (rc == 3) {
+                ws.ensureSlabCapacity(ws.lightSlabCap << 1, lTotal, wTotal);
+            } else {
+                // rc == 4: rare partial-vs-partial occlusion or non-flat section for this single entry
+                ws.qHead = state[0];
+                ws.qTail = state[1];
+                ws.dirtyCount = state[2];
+                processSingleSelfSourceEntryOnSlab(ws, worldSecCount, lightSecCount, maxLightHeight,
+                        dampTable, emptyShapeTable, byIdTable);
+                state[0] = ws.qHead;
+                state[1] = ws.qTail;
+                state[2] = ws.dirtyCount;
+            }
+        }
+        ws.qHead = state[0];
+        ws.qTail = state[1];
+        ws.dirtyCount = state[2];
+    }
+
+    private static void processSingleSelfSourceEntryOnSlab(
+            WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight,
+            byte[] dampTable, boolean[] emptyShapeTable, BlockState[] byIdTable) {
+        if (ws.qHead >= ws.qTail) {
+            return;
+        }
+        final int[] colTopSec = ws.colTopSec;
+        final byte[] secFill = ws.secFill;
+        final LevelChunkSection[] sections = ws.sections;
+        final byte[] secKind = ws.secKind;
+        final BlockState[] secSingle = ws.secSingle;
+        final short[][] secFlatIds = ws.secFlatIds;
+
+        final int entry = ws.queue[ws.qHead++];
+        final int gx = entry & 63;
+        final int gz = (entry >>> 6) & 63;
+        final int gy = (entry >>> 12) & 511;
+        final int fromLevel = (entry >>> 21) & 15;
+        final int dirMask = (entry >>> 25) & 63;
+        boolean fromEmptyShape = entry < 0;
+        if (gx >= 48 || gz >= 48 || gy >= maxLightHeight) {
+            return;
+        }
+
+        final int fromCidx = (gz >> 4) * 3 + (gx >> 4);
+        final int fromLsy = gy >> 4;
+        final int fromSlot = fromCidx * lightSecCount + fromLsy;
+        final int fx = gx & 15;
+        final int fy = gy & 15;
+        final int fz = gz & 15;
+        final int fromOff = (fy << 8) | (fz << 4) | fx;
+        final int fromSlabIdx = ws.slotToSlab[fromSlot];
+        final int curFromLevel = fromSlabIdx >= 0
+                ? (ws.lightSlab[(fromSlabIdx << 12) | fromOff] & 0xFF)
+                : (secFill[fromSlot] == FILL_FIFTEEN ? 15 : 0);
+        if (curFromLevel != fromLevel) {
+            return;
+        }
+
+        final int maxNewLevel = fromLevel - 1;
+        final int fromWorldSec = fromLsy - 1;
+        final int fromWIdx = (fromWorldSec >= 0 && fromWorldSec < worldSecCount) ? (fromCidx * worldSecCount + fromWorldSec) : -1;
+        final short[] fromSecFlat = fromWIdx >= 0 ? secFlatIds[fromWIdx] : null;
+        final byte fromSecKind = fromWIdx >= 0 ? secKind[fromWIdx] : SEC_EMPTY;
+
+        BlockState fromState = fromEmptyShape ? AIR_STATE : null;
+        boolean fromEmptyResolved = fromEmptyShape;
+        final int gxBase = gx & ~15;
+        final int gyBase = gy & ~15;
+        final int gzBase = gz & ~15;
+
+        for (int rem = dirMask; rem != 0; rem &= rem - 1) {
+            final int d = Integer.numberOfTrailingZeros(rem);
+            final int nx = gx + DIR_DX[d];
+            final int ny = gy + DIR_DY[d];
+            final int nz = gz + DIR_DZ[d];
+            if (nx < 0 || nx >= 48 || nz < 0 || nz >= 48 || ny < 0 || ny >= maxLightHeight) {
+                continue;
+            }
+            final boolean sameSec = ((nx & ~15) == gxBase) && ((ny & ~15) == gyBase) && ((nz & ~15) == gzBase);
+            final int toCidx, toLsy, toSlot;
+            if (sameSec) {
+                toCidx = fromCidx;
+                toLsy = fromLsy;
+                toSlot = fromSlot;
+            } else {
+                toCidx = (nz >> 4) * 3 + (nx >> 4);
+                toLsy = ny >> 4;
+                toSlot = toCidx * lightSecCount + toLsy;
+                if (toLsy >= colTopSec[toCidx]) {
+                    continue;
+                }
+            }
+            final int nlx = nx & 15;
+            final int nly = ny & 15;
+            final int nlz = nz & 15;
+            final int nOff = (nly << 8) | (nlz << 4) | nlx;
+            int toSlabIdx = ws.slotToSlab[toSlot];
+            final int curLevel = toSlabIdx >= 0
+                    ? (ws.lightSlab[(toSlabIdx << 12) | nOff] & 0xFF)
+                    : (secFill[toSlot] == FILL_FIFTEEN ? 15 : 0);
+            if (maxNewLevel <= curLevel) {
+                continue;
+            }
+
+            final int newLevel;
+            final boolean toEmpty;
+            final int wIdx;
+            final byte kind;
+            if (sameSec) {
+                wIdx = fromWIdx;
+                kind = fromSecKind;
+            } else {
+                int toWorldSec = toLsy - 1;
+                if (toWorldSec < 0 || toWorldSec >= worldSecCount) {
+                    wIdx = -1;
+                    kind = SEC_EMPTY;
+                } else {
+                    wIdx = toCidx * worldSecCount + toWorldSec;
+                    kind = secKind[wIdx];
+                }
+            }
+            if (wIdx < 0 || kind == SEC_EMPTY) {
+                if (!fromEmptyShape) {
+                    if (!fromEmptyResolved) {
+                        fromEmptyResolved = true;
+                        fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromWorldSec, worldSecCount, fx, fy, fz);
+                        fromEmptyShape = LightEngine.isEmptyShape(fromState);
+                    }
+                    if (!fromEmptyShape && isEdgeOccludedFast(false, fromState, true, AIR_STATE, -1, byIdTable, d)) {
+                        continue;
+                    }
+                }
+                newLevel = maxNewLevel;
+                toEmpty = true;
+            } else if (kind == SEC_SINGLE_OPAQUE) {
+                continue;
+            } else {
+                final short[] toFlat = sameSec ? fromSecFlat : secFlatIds[wIdx];
+                final BlockState toState;
+                final int toSid;
+                if (toFlat != null) {
+                    toSid = toFlat[nOff] & 0xFFFF;
+                    newLevel = fromLevel - (dampTable[toSid] & 0xFF);
+                    if (newLevel <= curLevel) {
+                        continue;
+                    }
+                    toEmpty = emptyShapeTable[toSid];
+                    toState = null;
+                } else {
+                    toState = (kind == SEC_SINGLE_OTHER)
+                            ? secSingle[wIdx]
+                            : sections[wIdx].getBlockState(nlx, nly, nlz);
+                    final int damp = toState.getLightDampening();
+                    newLevel = fromLevel - (damp > 1 ? damp : 1);
+                    if (newLevel <= curLevel) {
+                        continue;
+                    }
+                    toEmpty = LightEngine.isEmptyShape(toState);
+                    toSid = -1;
+                }
+                if (!fromEmptyShape || !toEmpty) {
+                    if (!fromEmptyResolved) {
+                        fromEmptyResolved = true;
+                        fromState = getBlockStateFast(sections, secKind, secSingle, secFlatIds, byIdTable, fromCidx, fromWorldSec, worldSecCount, fx, fy, fz);
+                        fromEmptyShape = LightEngine.isEmptyShape(fromState);
+                    }
+                    if ((!fromEmptyShape || !toEmpty) && isEdgeOccludedFast(fromEmptyShape, fromState, toEmpty, toState, toSid, byIdTable, d)) {
+                        continue;
+                    }
+                }
+            }
+
+            if (toSlabIdx < 0) {
+                toSlabIdx = ws.allocateWritableSlabSlot(toSlot, 9 * lightSecCount, 9 * worldSecCount);
+            }
+            ws.lightSlab[(toSlabIdx << 12) | nOff] = (byte) newLevel;
+            if (newLevel > 1) {
+                ws.enqueue(packEntry(nx, nz, ny, newLevel, DIR_SKIP_OPPOSITE[d], toEmpty));
+            }
+        }
+    }
+
     private static int extractSelfSourceLayers(
             WorkState ws, int cx, int cz, int minLightSec, int lightSecCount, boolean includeCenterFull15) {
         int count = 0;
@@ -737,10 +991,18 @@ public final class ParallelChunkLighter {
         final int[] dirtySlots = ws.dirtySlots;
         final byte[][] secBufs = ws.secBufs;
         final byte[] packBuf = ws.packBuf;
+        final boolean useSlab = ws.usingLightSlab;
+        final byte[] lightSlab = ws.lightSlab;
+        final int[] slotToSlab = ws.slotToSlab;
         for (int i = 0, dc = ws.dirtyCount; i < dc; ++i) {
             int slot = dirtySlots[i];
-            byte[] src = secBufs[slot];
-            DataLayer dl = packNibbleLayer(src, packBuf);
+            DataLayer dl;
+            if (useSlab) {
+                int slabIdx = slotToSlab[slot];
+                dl = packNibbleLayerSlice(lightSlab, slabIdx << 12, packBuf);
+            } else {
+                dl = packNibbleLayer(secBufs[slot], packBuf);
+            }
             if (dl != null) {
                 int cidx = slot / lightSecCount;
                 int lsy = slot - cidx * lightSecCount;
@@ -750,6 +1012,51 @@ public final class ParallelChunkLighter {
             }
         }
         return count;
+    }
+
+    private static @Nullable DataLayer packNibbleLayerSlice(byte[] slab, int base, byte[] packBuf) {
+        if (net.minecraft.util.PillowNativeSimd.hasPackLightNibbles()) {
+            int uniform = net.minecraft.util.PillowNativeSimd.packLightNibbles(slab, base, packBuf);
+            if (uniform >= 0) {
+                return uniform == 0 ? null : new DataLayer(uniform);
+            }
+            return new DataLayer(Arrays.copyOf(packBuf, 2048));
+        }
+        final int first = slab[base] & 15;
+        int diff = 0;
+        for (int i = 0; i < 4096; i += 8) {
+            int p = base + i;
+            int b0 = slab[p] & 15;
+            int b1 = slab[p + 1] & 15;
+            int b2 = slab[p + 2] & 15;
+            int b3 = slab[p + 3] & 15;
+            int b4 = slab[p + 4] & 15;
+            int b5 = slab[p + 5] & 15;
+            int b6 = slab[p + 6] & 15;
+            int b7 = slab[p + 7] & 15;
+            diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first) | (b4 ^ first) | (b5 ^ first) | (b6 ^ first) | (b7 ^ first);
+            if (diff != 0) {
+                byte[] out = new byte[2048];
+                if (i > 0) {
+                    byte fill = (byte) (first | (first << 4));
+                    Arrays.fill(out, 0, i >>> 1, fill);
+                }
+                int dst = i >>> 1;
+                out[dst]     = (byte) (b0 | (b1 << 4));
+                out[dst + 1] = (byte) (b2 | (b3 << 4));
+                out[dst + 2] = (byte) (b4 | (b5 << 4));
+                out[dst + 3] = (byte) (b6 | (b7 << 4));
+                for (int j = i + 8, d = dst + 4; j < 4096; j += 8, d += 4) {
+                    int q = base + j;
+                    out[d]     = (byte) ((slab[q] & 15)     | ((slab[q + 1] & 15) << 4));
+                    out[d + 1] = (byte) ((slab[q + 2] & 15) | ((slab[q + 3] & 15) << 4));
+                    out[d + 2] = (byte) ((slab[q + 4] & 15) | ((slab[q + 5] & 15) << 4));
+                    out[d + 3] = (byte) ((slab[q + 6] & 15) | ((slab[q + 7] & 15) << 4));
+                }
+                return new DataLayer(out);
+            }
+        }
+        return first == 0 ? null : new DataLayer(first);
     }
 
     private static @Nullable DataLayer packNibbleLayer(byte[] src, byte[] packBuf) {
@@ -1941,6 +2248,56 @@ public final class ParallelChunkLighter {
         int qHead;
         int qTail;
 
+        // Native FFM contiguous BFS slab scratch (allocated lazily only when native BFS runs)
+        final int[] nativeState = new int[4];
+        boolean usingLightSlab;
+        byte[] lightSlab = new byte[0];
+        int lightSlabCap;
+        int[] slotToSlab = new int[0];
+        int[] wIdxToFlatSlab = new int[0];
+        short[] flatSlab = new short[0];
+        int flatSlabCap;
+        int flatSlabUsed;
+
+        void ensureSlabCapacity(int minCap, int lTotal, int wTotal) {
+            if (this.slotToSlab.length < lTotal) {
+                this.slotToSlab = new int[Math.max(lTotal, 288)];
+            }
+            if (this.wIdxToFlatSlab.length < wTotal) {
+                this.wIdxToFlatSlab = new int[Math.max(wTotal, 270)];
+            }
+            if (this.lightSlabCap < minCap) {
+                int newCap = Math.max(minCap, Math.max(LOW_HEAP ? 16 : 32, this.lightSlabCap << 1));
+                this.lightSlab = Arrays.copyOf(this.lightSlab, newCap << 12);
+                this.lightSlabCap = newCap;
+            }
+            if (this.dirtySlots.length < this.lightSlabCap) {
+                this.dirtySlots = Arrays.copyOf(this.dirtySlots, this.lightSlabCap);
+            }
+        }
+
+        void ensureFlatSlabCapacity(int minCap) {
+            if (this.flatSlabCap < minCap) {
+                int newCap = Math.max(minCap, Math.max(16, this.flatSlabCap << 1));
+                this.flatSlab = Arrays.copyOf(this.flatSlab, newCap << 12);
+                this.flatSlabCap = newCap;
+            }
+        }
+
+        int allocateWritableSlabSlot(int toSlot, int lTotal, int wTotal) {
+            if (this.dirtyCount >= this.lightSlabCap) {
+                this.ensureSlabCapacity(this.lightSlabCap << 1, lTotal, wTotal);
+            }
+            int idx = this.dirtyCount;
+            this.dirtySlots[this.dirtyCount++] = toSlot;
+            this.slotToSlab[toSlot] = idx;
+            int base = idx << 12;
+            byte fillVal = this.secFill[toSlot] == FILL_FIFTEEN ? (byte) 15 : (byte) 0;
+            Arrays.fill(this.lightSlab, base, base + 4096, fillVal);
+            this.secFill[toSlot] = FILL_ARRAY;
+            return idx;
+        }
+
         void prepare(int worldSecCount, int lightSecCount) {
             if (worldSecCount > this.allocWorldSecs || lightSecCount > this.allocLightSecs) {
                 this.allocWorldSecs = Math.max(worldSecCount, 24);
@@ -1990,8 +2347,18 @@ public final class ParallelChunkLighter {
 
         void release(int lightSecCount) {
             this.resetBuffers(lightSecCount);
-            if (LOW_HEAP && this.queue.length > 65536) {
-                this.queue = new int[65536];
+            if (LOW_HEAP) {
+                if (this.queue.length > 65536) {
+                    this.queue = new int[65536];
+                }
+                if (this.lightSlabCap > 16) {
+                    this.lightSlab = new byte[0];
+                    this.lightSlabCap = 0;
+                }
+                if (this.flatSlabCap > 16) {
+                    this.flatSlab = new short[0];
+                    this.flatSlabCap = 0;
+                }
             }
             Arrays.fill(this.chunks, null);
             Arrays.fill(this.sections, null);
@@ -2016,6 +2383,7 @@ public final class ParallelChunkLighter {
                 }
             }
             this.dirtyCount = 0;
+            this.usingLightSlab = false;
             Arrays.fill(this.secFill, 0, 9 * lightSecCount, FILL_ZERO);
         }
 

@@ -22,6 +22,7 @@ public final class FlatBlockStateIndex {
     private static final byte[] lightDamp = new byte[TABLE_SIZE];
     private static final byte[] lightEmission = new byte[TABLE_SIZE];
     private static final boolean[] emptyShape = new boolean[TABLE_SIZE];
+    private static final byte[] emptyShapeBytes = new byte[TABLE_SIZE];
     // Bits 0..5: face occlusion shape is non-empty for Direction.values()[d]
     // Bits 6..11: face occlusion shape is full unit square (faceShapeOccludes(face, empty) == true)
     private static final short[] faceOcclusionMask = new short[TABLE_SIZE];
@@ -73,6 +74,10 @@ public final class FlatBlockStateIndex {
         return emptyShape;
     }
 
+    public static byte[] emptyShapeByteTable() {
+        return emptyShapeBytes;
+    }
+
     public static short[] faceOcclusionMaskTable() {
         return faceOcclusionMask;
     }
@@ -100,6 +105,7 @@ public final class FlatBlockStateIndex {
         lightEmission[id] = (byte) state.getLightEmission();
         boolean isEmpty = !state.canOcclude() || !state.useShapeForLightOcclusion();
         emptyShape[id] = isEmpty;
+        emptyShapeBytes[id] = isEmpty ? (byte) 1 : (byte) 0;
         int mask = 0;
         if (!isEmpty) {
             VoxelShape empty = Shapes.empty();

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java b/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
-index acf731a..2d23649 100644
+index acf731a..f75e60b 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
 @@ -1,6 +1,7 @@
@@ -236,8 +236,7 @@ index acf731a..2d23649 100644
 +            final boolean hasBadlands = pb == null || pb.stream().anyMatch(b -> b.is(Biomes.ERODED_BADLANDS));
 +            final boolean hasFrozenOcean = pb == null || pb.stream().anyMatch(b -> b.is(Biomes.FROZEN_OCEAN) || b.is(Biomes.DEEP_FROZEN_OCEAN));
 +            final boolean checkExtBiome = hasBadlands || hasFrozenOcean;
- 
--            for (int i = 0; i < densityvolume.sizeX(); ++i) {
++
 +            final boolean canUseSubSurfFast = !this.ruleEvaluator.subSurfaceUsesDepthOrWater()
 +                    && sizeX == 16 && sizeZ == 16
 +                    && densityvolume.stepBlockX() == 1 && densityvolume.stepBlockZ() == 1
@@ -289,7 +288,8 @@ index acf731a..2d23649 100644
 +                    }
 +                }
 +            }
-+
+ 
+-            for (int i = 0; i < densityvolume.sizeX(); ++i) {
 +            final Aquifer aquifer = noiseChunk.aquifer();
 +            for (int i = 0; i < sizeX; ++i) {
                  int j = densityvolume.blockX(i);
@@ -315,7 +315,9 @@ index acf731a..2d23649 100644
 -                    CarvingMask.Column carvingmask_column = carvingMask != null ? carvingMask.getColumn(i, k) : null;
 +                    CarvingMask.Column carvingmask_column = carvingMask != null ? carvingMask.getColumnIfCarved(i, k) : null;
 +                    int colIdx = colRow | k;
-+
+ 
+-                    this.fillColumn(chunk, noisecolumn, j, l, carvingmask_column, noiseChunk.aquifer());
+-                    if (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN)) {
 +                    if (canUseSubSurfFast) {
 +                        this.fillColumnSplit(
 +                                chunk, sections, minSecY, minBuildY, maxBuildY,
@@ -327,9 +329,7 @@ index acf731a..2d23649 100644
 +                    } else {
 +                        this.fillColumn(chunk, noisecolumn, j, l, carvingmask_column, aquifer);
 +                    }
- 
--                    this.fillColumn(chunk, noisecolumn, j, l, carvingmask_column, noiseChunk.aquifer());
--                    if (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN)) {
++
 +                    if (hasFrozenOcean && (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN))) {
                          BlockColumn blockcolumn = this.createBlockColumn(chunk, j, l, carvingmask_column);
  
@@ -359,7 +359,7 @@ index acf731a..2d23649 100644
          }
  
      }
-@@ -127,6 +371,727 @@ public class ChunkTerrainBuilder {
+@@ -127,6 +371,935 @@ public class ChunkTerrainBuilder {
          };
      }
  
@@ -404,12 +404,24 @@ index acf731a..2d23649 100644
 +        scratch.carryL1 = Integer.MIN_VALUE;
 +        scratch.carryFlag = false;
 +        if (topIdx >= surfaceStopIdx) {
-+            this.fillSurfaceBand(
-+                    chunk, sections, minSecY, minBuildY, maxBuildY, column,
-+                    blockX, blockZ, carvingColumn, aquifer, subSurfEval,
-+                    colMaxFloorDepth, colSurfaceDepthPos,
-+                    constSubState, constSubFastSid, constSubUncarvable,
-+                    useBiomeSpec, scratch, topIdx, surfaceStopIdx);
++            final int surfLoY = Math.max(minBuildY, column.minBlockY() + surfaceStopIdx);
++            final int surfHiY = Math.min(maxBuildY, column.minBlockY() + topIdx);
++            if (!column.hasFluidUpdates
++                    && (carvingColumn == null || !carvingColumn.hasCarvedInRange(surfLoY, surfHiY))) {
++                this.fillSurfaceBandUncarved(
++                        chunk, sections, minSecY, minBuildY, maxBuildY, column,
++                        blockX, blockZ, subSurfEval,
++                        colMaxFloorDepth, colSurfaceDepthPos,
++                        constSubState, constSubFastSid,
++                        useBiomeSpec, scratch, topIdx, surfaceStopIdx);
++            } else {
++                this.fillSurfaceBand(
++                        chunk, sections, minSecY, minBuildY, maxBuildY, column,
++                        blockX, blockZ, carvingColumn, aquifer, subSurfEval,
++                        colMaxFloorDepth, colSurfaceDepthPos,
++                        constSubState, constSubFastSid, constSubUncarvable,
++                        useBiomeSpec, scratch, topIdx, surfaceStopIdx);
++            }
 +        }
 +
 +        final int subTopIdx = Math.min(topIdx, surfaceStopIdx - 1);
@@ -819,6 +831,202 @@ index acf731a..2d23649 100644
 +        scratch.carryK1 = k1;
 +        scratch.carryL1 = l1;
 +        scratch.carryFlag = flag;
++    }
++
++    // Lean uncarved non-fluid surface band (~75-85% of columns): compact bytecode compiles quickly in C2 with zero carving/fluid deopts
++    private void fillSurfaceBandUncarved(
++            ChunkAccess chunk,
++            LevelChunkSection[] sections,
++            int minSecY,
++            int minBuildY,
++            int maxBuildY,
++            NoiseColumn column,
++            int blockX,
++            int blockZ,
++            RuleEvaluator subSurfEval,
++            int colMaxFloorDepth,
++            int colSurfaceDepthPos,
++            BlockState[] constSubState,
++            short[] constSubFastSid,
++            boolean useBiomeSpec,
++            TerrainScratch scratch,
++            int topIdx,
++            int stopIdx) {
++        final int lx = blockX & 15;
++        final int lz = blockZ & 15;
++        final int xzOff = (lz << 4) | lx;
++        final int minColY = column.minBlockY();
++        final BlockState[] colBlocks = column.blocks;
++        final boolean[] plainSolidTable = FlatBlockStateIndex.plainSolidTable();
++
++        int k1 = 0;
++        int l1 = Integer.MIN_VALUE;
++        int i2 = Integer.MAX_VALUE;
++
++        Holder<Biome> lastSpecBiome = null;
++        RuleEvaluator lastSpecEval = this.ruleEvaluator;
++        int lastSpecFloorDepth = colMaxFloorDepth;
++
++        int cachedSecIdx = -1;
++        LevelChunkSection cachedSec = null;
++        short[] cachedFlat = null;
++        int addedNonEmpty = 0;
++        int addedFluid = 0;
++        int addedTicking = 0;
++        short lastIncludedSid = -1;
++
++        for (int j2 = topIdx; j2 >= stopIdx; --j2) {
++            int y = minColY + j2;
++            BlockState bs = colBlocks[j2];
++            if (bs == NoiseColumn.AIR) {
++                k1 = 0;
++                l1 = Integer.MIN_VALUE;
++                continue;
++            }
++            if (bs != NoiseColumn.SOLID) {
++                if (l1 == Integer.MIN_VALUE) l1 = y + 1;
++                if (y >= minBuildY && y <= maxBuildY) {
++                    int sIdx = (y >> 4) - minSecY;
++                    if (sIdx != cachedSecIdx) {
++                        if ((addedNonEmpty | addedFluid | addedTicking) != 0) {
++                            cachedSec.addBlockCounts(addedNonEmpty, addedFluid, addedTicking);
++                            addedNonEmpty = 0; addedFluid = 0; addedTicking = 0;
++                        }
++                        cachedSecIdx = sIdx;
++                        cachedSec = (sIdx >= 0 && sIdx < sections.length) ? sections[sIdx] : null;
++                        cachedFlat = cachedSec != null ? cachedSec.ensureFlatForTerrain() : null;
++                        lastIncludedSid = -1;
++                    }
++                    if (bs == WATER_STATE && WATER_SID > 0 && cachedFlat != null) {
++                        int fIdx = ((y & 15) << 8) | xzOff;
++                        if (cachedFlat[fIdx] == 0) {
++                            if (WATER_SID != lastIncludedSid) {
++                                cachedSec.includeFlatPaletteId(WATER_SID, cachedFlat);
++                                lastIncludedSid = WATER_SID;
++                            }
++                            cachedFlat[fIdx] = WATER_SID;
++                            ++addedNonEmpty;
++                            ++addedFluid;
++                            continue;
++                        }
++                    }
++                    if ((addedNonEmpty | addedFluid | addedTicking) != 0) {
++                        cachedSec.addBlockCounts(addedNonEmpty, addedFluid, addedTicking);
++                        addedNonEmpty = 0; addedFluid = 0; addedTicking = 0;
++                    }
++                    setBlockDirect(chunk, sections, minSecY, lx, y, lz, bs);
++                    cachedFlat = cachedSec != null ? cachedSec.getFlatIdsOrNull() : null;
++                    lastIncludedSid = -1;
++                }
++                continue;
++            }
++            ++k1;
++            if (y < minBuildY || y > maxBuildY) {
++                if (j2 <= i2) i2 = column.getCeilingBelowIndex(j2);
++                continue;
++            }
++
++            int dy = y - minBuildY;
++            BlockState placed;
++            short sid = -1;
++
++            if (k1 > colMaxFloorDepth) {
++                placed = constSubState[dy];
++                if (placed != null) {
++                    sid = constSubFastSid[dy];
++                } else {
++                    this.ruleContext.updateY(0, 0, Integer.MIN_VALUE, y);
++                    placed = subSurfEval.tryApply(blockX, y, blockZ);
++                }
++            } else {
++                if (j2 <= i2) i2 = column.getCeilingBelowIndex(j2);
++                this.ruleContext.updateY(k1, j2 - i2 + 1, l1, y);
++                if (useBiomeSpec) {
++                    Holder<Biome> curBiome = this.ruleContext.getBiome();
++                    if (curBiome != lastSpecBiome) {
++                        int slot = this.lookupOrCompileBiomeRule(scratch, curBiome);
++                        lastSpecBiome = curBiome;
++                        if (slot >= 0) {
++                            lastSpecEval = scratch.specEvals[slot];
++                            int fb = scratch.specFloorBase[slot];
++                            lastSpecFloorDepth = fb == Integer.MAX_VALUE ? Integer.MAX_VALUE : fb + (scratch.specFloorAdd[slot] ? colSurfaceDepthPos : 0);
++                        } else {
++                            lastSpecEval = this.ruleEvaluator;
++                            lastSpecFloorDepth = colMaxFloorDepth;
++                        }
++                    }
++                    if (k1 > lastSpecFloorDepth) {
++                        placed = constSubState[dy];
++                        if (placed != null) {
++                            sid = constSubFastSid[dy];
++                        } else {
++                            placed = subSurfEval.tryApply(blockX, y, blockZ);
++                        }
++                    } else {
++                        placed = lastSpecEval.tryApply(blockX, y, blockZ);
++                    }
++                } else {
++                    placed = this.ruleEvaluator.tryApply(blockX, y, blockZ);
++                }
++            }
++
++            if (placed == null) continue;
++
++            int sIdx = (y >> 4) - minSecY;
++            if (sIdx != cachedSecIdx) {
++                if ((addedNonEmpty | addedFluid | addedTicking) != 0) {
++                    cachedSec.addBlockCounts(addedNonEmpty, addedFluid, addedTicking);
++                    addedNonEmpty = 0; addedFluid = 0; addedTicking = 0;
++                }
++                cachedSecIdx = sIdx;
++                cachedSec = (sIdx >= 0 && sIdx < sections.length) ? sections[sIdx] : null;
++                cachedFlat = cachedSec != null ? cachedSec.ensureFlatForTerrain() : null;
++                lastIncludedSid = -1;
++            }
++            if (cachedFlat != null) {
++                int fIdx = ((y & 15) << 8) | xzOff;
++                if (cachedFlat[fIdx] == 0) {
++                    if (placed == GRASS_STATE && GRASS_SID > 0) {
++                        if (GRASS_SID != lastIncludedSid) {
++                            cachedSec.includeFlatPaletteId(GRASS_SID, cachedFlat);
++                            lastIncludedSid = GRASS_SID;
++                        }
++                        cachedFlat[fIdx] = GRASS_SID;
++                        ++addedNonEmpty;
++                        ++addedTicking;
++                        continue;
++                    }
++                    if (sid < 0) {
++                        int id = FlatBlockStateIndex.idOf(placed);
++                        sid = (id > 0 && plainSolidTable[id] && placed.getLightEmission() == 0) ? (short) id : (short) -1;
++                    }
++                    if (sid > 0) {
++                        if (sid != lastIncludedSid) {
++                            cachedSec.includeFlatPaletteId(sid, cachedFlat);
++                            lastIncludedSid = sid;
++                        }
++                        cachedFlat[fIdx] = sid;
++                        ++addedNonEmpty;
++                        continue;
++                    }
++                }
++            }
++            if ((addedNonEmpty | addedFluid | addedTicking) != 0) {
++                cachedSec.addBlockCounts(addedNonEmpty, addedFluid, addedTicking);
++                addedNonEmpty = 0; addedFluid = 0; addedTicking = 0;
++            }
++            setBlockDirect(chunk, sections, minSecY, lx, y, lz, placed);
++            if (!placed.getFluidState().isEmpty()) {
++                chunk.markPosForPostProcessing(this.mutablePos.setY(y));
++            }
++            cachedFlat = cachedSec != null ? cachedSec.getFlatIdsOrNull() : null;
++            lastIncludedSid = -1;
++        }
++        if ((addedNonEmpty | addedFluid | addedTicking) != 0 && cachedSec != null) {
++            cachedSec.addBlockCounts(addedNonEmpty, addedFluid, addedTicking);
++        }
++        scratch.carryK1 = k1;
++        scratch.carryL1 = l1;
 +    }
 +
 +    private void fillSurfaceBand(

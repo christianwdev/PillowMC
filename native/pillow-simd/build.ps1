@@ -83,9 +83,11 @@ function Build-X64($target, $outSubdir, $outName, $extraLink) {
     $oDisp = Join-Path $tmp "$outSubdir-disp.o"
     $oAvx2 = Join-Path $tmp "$outSubdir-avx2.o"
     $oSse2 = Join-Path $tmp "$outSubdir-sse2.o"
+    $oWg = Join-Path $tmp "$outSubdir-wg.o"
     Compile-Obj $target ($noiseFlags + '-msse2') "$srcDir\pillow_simd.c" $oDisp; $objs.Add($oDisp)
     Compile-Obj $target ($noiseFlags + '-mavx2') "$srcDir\pillow_x86_avx2.c" $oAvx2; $objs.Add($oAvx2)
     Compile-Obj $target ($noiseFlags + '-msse2') "$srcDir\pillow_x86_sse2.c" $oSse2; $objs.Add($oSse2)
+    Compile-Obj $target ($noiseFlags + '-msse2') "$srcDir\pillow_worldgen.c" $oWg; $objs.Add($oWg)
 
     # Upstream MIT libdeflate v1.27 (runtime CPUID dispatch for AVX2/AVX-VNNI/BMI2/SSE2)
     $ldFlags = @('-O3', '-std=c99', '-fPIC', '-fvisibility=hidden', '-DLIBDEFLATE_DLL',
@@ -124,7 +126,9 @@ function Build-Arm64($target, $outSubdir, $outName, $extraLink) {
 
     $noiseFlags = @('-O3', '-ffp-contract=off', '-fno-math-errno', '-std=c11', '-Wall', '-Wextra', '-Wno-unused-function', '-fPIC', '-fvisibility=hidden')
     $oDisp = Join-Path $tmp "$outSubdir-disp.o"
+    $oWg = Join-Path $tmp "$outSubdir-wg.o"
     Compile-Obj $target $noiseFlags "$srcDir\pillow_simd.c" $oDisp; $objs.Add($oDisp)
+    Compile-Obj $target $noiseFlags "$srcDir\pillow_worldgen.c" $oWg; $objs.Add($oWg)
 
     # Upstream MIT libdeflate v1.27 (runtime ARM64 HWCAP dispatch for NEON/dot/etc.)
     $ldFlags = @('-O3', '-std=gnu99', '-D_GNU_SOURCE', '-fPIC', '-fvisibility=hidden', '-DLIBDEFLATE_DLL', "-I$ldDir", "-I$ldDir\lib")

@@ -30,6 +30,14 @@ extern void pillow_trilinear_interp_4x8x4_avx2(
         int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 extern void pillow_bitstorage_unpack_4_avx2(
         const int64_t*, int32_t*, int32_t);
+extern void pillow_upscale_trilinear_4x8x4_avx2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_upscale_trilinear_4x8x4_unaligned_y_avx2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_upscale_bilinear_2d_4x4_avx2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_unary_squeeze_avx2(
+        float*, int32_t, int32_t, float);
 
 extern void pillow_perlin_volume_3d_sse2(
         float*, const int32_t*, const float*, const float*, const float*,
@@ -51,6 +59,14 @@ extern void pillow_trilinear_interp_4x8x4_sse2(
         int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
 extern void pillow_bitstorage_unpack_4_sse2(
         const int64_t*, int32_t*, int32_t);
+extern void pillow_upscale_trilinear_4x8x4_sse2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_upscale_trilinear_4x8x4_unaligned_y_sse2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_upscale_bilinear_2d_4x4_sse2(
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+extern void pillow_unary_squeeze_sse2(
+        float*, int32_t, int32_t, float);
 
 static int32_t detect_x86_avx2(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -150,6 +166,57 @@ PILLOW_API void pillow_bitstorage_unpack_4(const int64_t *raw, int32_t *out, int
     }
 }
 
+PILLOW_API void pillow_upscale_trilinear_4x8x4(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ) {
+    if (has_avx2()) {
+        pillow_upscale_trilinear_4x8x4_avx2(in, out, cxCount, cyCount, czCount,
+                inStrideX, inStrideZ, outStrideX, outStrideZ);
+    } else {
+        pillow_upscale_trilinear_4x8x4_sse2(in, out, cxCount, cyCount, czCount,
+                inStrideX, inStrideZ, outStrideX, outStrideZ);
+    }
+}
+
+PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t minCellOutY, int32_t outSizeY,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ) {
+    if (has_avx2()) {
+        pillow_upscale_trilinear_4x8x4_unaligned_y_avx2(in, out, cxCount, cyCount, czCount,
+                minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
+    } else {
+        pillow_upscale_trilinear_4x8x4_unaligned_y_sse2(in, out, cxCount, cyCount, czCount,
+                minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
+    }
+}
+
+PILLOW_API void pillow_upscale_bilinear_2d_4x4(
+        const float *in, float *out,
+        int32_t cxCount, int32_t czCount,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ) {
+    if (has_avx2()) {
+        pillow_upscale_bilinear_2d_4x4_avx2(in, out, cxCount, czCount,
+                inStrideX, inStrideZ, outStrideX, outStrideZ);
+    } else {
+        pillow_upscale_bilinear_2d_4x4_sse2(in, out, cxCount, czCount,
+                inStrideX, inStrideZ, outStrideX, outStrideZ);
+    }
+}
+
+PILLOW_API void pillow_unary_squeeze(float *buf, int32_t count, int32_t hasMul, float mul) {
+    if (has_avx2()) {
+        pillow_unary_squeeze_avx2(buf, count, hasMul, mul);
+    } else {
+        pillow_unary_squeeze_sse2(buf, count, hasMul, mul);
+    }
+}
+
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
 #define PILLOW_USE_NEON 1
@@ -201,6 +268,38 @@ PILLOW_API void pillow_trilinear_interp_4x8x4(
 
 PILLOW_API void pillow_bitstorage_unpack_4(const int64_t *raw, int32_t *out, int32_t wordCount) {
     pillow_bitstorage_unpack_4_neon(raw, out, wordCount);
+}
+
+PILLOW_API void pillow_upscale_trilinear_4x8x4(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ) {
+    pillow_upscale_trilinear_4x8x4_neon(in, out, cxCount, cyCount, czCount,
+            inStrideX, inStrideZ, outStrideX, outStrideZ);
+}
+
+PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
+        const float *in, float *out,
+        int32_t cxCount, int32_t cyCount, int32_t czCount,
+        int32_t minCellOutY, int32_t outSizeY,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ) {
+    pillow_upscale_trilinear_4x8x4_unaligned_y_neon(in, out, cxCount, cyCount, czCount,
+            minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
+}
+
+PILLOW_API void pillow_upscale_bilinear_2d_4x4(
+        const float *in, float *out,
+        int32_t cxCount, int32_t czCount,
+        int32_t inStrideX, int32_t inStrideZ,
+        int32_t outStrideX, int32_t outStrideZ) {
+    pillow_upscale_bilinear_2d_4x4_neon(in, out, cxCount, czCount,
+            inStrideX, inStrideZ, outStrideX, outStrideZ);
+}
+
+PILLOW_API void pillow_unary_squeeze(float *buf, int32_t count, int32_t hasMul, float mul) {
+    pillow_unary_squeeze_neon(buf, count, hasMul, mul);
 }
 
 #else

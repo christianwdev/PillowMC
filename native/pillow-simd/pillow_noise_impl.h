@@ -1024,6 +1024,285 @@ void PILLOW_FN(pillow_bitstorage_unpack_4)(const int64_t *raw, int32_t *out, int
     }
 }
 
+/*
+ * Wave 14: Bit-exact IEEE-754 sequential-streaming 4x8x4 trilinear upscaler
+ * matching PolymorphicUpscaler.doUpscaleTrilinear4x8x4 (0.0 ULP, including f1 + f3 * 0.0f).
+ */
+void PILLOW_FN(pillow_upscale_trilinear_4x8x4)(
+        const float *in,
+        float *out,
+        int32_t cxCount,
+        int32_t cyCount,
+        int32_t czCount,
+        int32_t inStrideX,
+        int32_t inStrideZ,
+        int32_t outStrideX,
+        int32_t outStrideZ) {
+    const float invY = 0.125f;
+#if defined(PILLOW_USE_AVX2)
+    const __m256 vSeq = _mm256_setr_ps(0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f);
+#elif defined(PILLOW_USE_SSE2)
+    const __m128 vSeq0 = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
+    const __m128 vSeq1 = _mm_setr_ps(4.0f, 5.0f, 6.0f, 7.0f);
+#elif defined(PILLOW_USE_NEON)
+    const float32x4_t vSeq0 = {0.0f, 1.0f, 2.0f, 3.0f};
+    const float32x4_t vSeq1 = {4.0f, 5.0f, 6.0f, 7.0f};
+#endif
+
+    for (int32_t cx = 0; cx < cxCount; ++cx) {
+        const int32_t outXBase = (cx << 2) * outStrideX;
+        const int32_t inXBase = cx * inStrideX;
+        for (int32_t cz = 0; cz < czCount; ++cz) {
+            const int32_t outColBase = outXBase + (cz << 2) * outStrideZ;
+            const int32_t b00 = inXBase + cz * inStrideZ;
+            const int32_t b01 = b00 + inStrideZ;
+            const int32_t b10 = b00 + inStrideX;
+            const int32_t b11 = b10 + inStrideZ;
+
+            for (int32_t ix = 0; ix < 4; ++ix) {
+                const float cx2 = (float) ix * 0.25f;
+                const float cx1 = 1.0f - cx2;
+                int32_t outZBase = outColBase + ix * outStrideX;
+
+                for (int32_t iz = 0; iz < 4; ++iz) {
+                    const float cz2 = (float) iz * 0.25f;
+                    const float cz1 = 1.0f - cz2;
+                    float *dst = out + outZBase;
+                    float f1 = cz1 * (cx1 * in[b00] + cx2 * in[b10]) + cz2 * (cx1 * in[b01] + cx2 * in[b11]);
+                    for (int32_t cy = 0; cy < cyCount; ++cy) {
+                        const int32_t c1 = cy + 1;
+                        const float f2 = cz1 * (cx1 * in[b00 + c1] + cx2 * in[b10 + c1])
+                                + cz2 * (cx1 * in[b01 + c1] + cx2 * in[b11 + c1]);
+                        const float f3 = (f2 - f1) * invY;
+#if defined(PILLOW_USE_AVX2)
+                        __m256 vf1 = _mm256_set1_ps(f1);
+                        __m256 vf3 = _mm256_set1_ps(f3);
+                        _mm256_storeu_ps(dst, _mm256_add_ps(vf1, _mm256_mul_ps(vf3, vSeq)));
+#elif defined(PILLOW_USE_SSE2)
+                        __m128 vf1 = _mm_set1_ps(f1);
+                        __m128 vf3 = _mm_set1_ps(f3);
+                        _mm_storeu_ps(dst,     _mm_add_ps(vf1, _mm_mul_ps(vf3, vSeq0)));
+                        _mm_storeu_ps(dst + 4, _mm_add_ps(vf1, _mm_mul_ps(vf3, vSeq1)));
+#elif defined(PILLOW_USE_NEON)
+                        float32x4_t vf1 = vdupq_n_f32(f1);
+                        float32x4_t vf3 = vdupq_n_f32(f3);
+                        vst1q_f32(dst,     vaddq_f32(vf1, vmulq_f32(vf3, vSeq0)));
+                        vst1q_f32(dst + 4, vaddq_f32(vf1, vmulq_f32(vf3, vSeq1)));
+#else
+                        dst[0] = f1 + f3 * 0.0f;
+                        dst[1] = f1 + f3;
+                        dst[2] = f1 + f3 * 2.0f;
+                        dst[3] = f1 + f3 * 3.0f;
+                        dst[4] = f1 + f3 * 4.0f;
+                        dst[5] = f1 + f3 * 5.0f;
+                        dst[6] = f1 + f3 * 6.0f;
+                        dst[7] = f1 + f3 * 7.0f;
+#endif
+                        dst += 8;
+                        f1 = f2;
+                    }
+                    outZBase += outStrideZ;
+                }
+            }
+        }
+    }
+}
+
+void PILLOW_FN(pillow_upscale_trilinear_4x8x4_unaligned_y)(
+        const float *in,
+        float *out,
+        int32_t cxCount,
+        int32_t cyCount,
+        int32_t czCount,
+        int32_t minCellOutY,
+        int32_t outSizeY,
+        int32_t inStrideX,
+        int32_t inStrideZ,
+        int32_t outStrideX,
+        int32_t outStrideZ) {
+    const float invY = 0.125f;
+#if defined(PILLOW_USE_AVX2)
+    const __m256 vSeq = _mm256_setr_ps(0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f);
+#elif defined(PILLOW_USE_SSE2)
+    const __m128 vSeq0 = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
+    const __m128 vSeq1 = _mm_setr_ps(4.0f, 5.0f, 6.0f, 7.0f);
+#elif defined(PILLOW_USE_NEON)
+    const float32x4_t vSeq0 = {0.0f, 1.0f, 2.0f, 3.0f};
+    const float32x4_t vSeq1 = {4.0f, 5.0f, 6.0f, 7.0f};
+#endif
+
+    for (int32_t cx = 0; cx < cxCount; ++cx) {
+        const int32_t outXBase = (cx << 2) * outStrideX;
+        const int32_t inXBase = cx * inStrideX;
+        for (int32_t cz = 0; cz < czCount; ++cz) {
+            const int32_t outColBase = outXBase + (cz << 2) * outStrideZ;
+            const int32_t b00 = inXBase + cz * inStrideZ;
+            const int32_t b01 = b00 + inStrideZ;
+            const int32_t b10 = b00 + inStrideX;
+            const int32_t b11 = b10 + inStrideZ;
+
+            for (int32_t ix = 0; ix < 4; ++ix) {
+                const float cx2 = (float) ix * 0.25f;
+                const float cx1 = 1.0f - cx2;
+                int32_t outZBase = outColBase + ix * outStrideX;
+
+                for (int32_t iz = 0; iz < 4; ++iz) {
+                    const float cz2 = (float) iz * 0.25f;
+                    const float cz1 = 1.0f - cz2;
+                    float f1 = cz1 * (cx1 * in[b00] + cx2 * in[b10]) + cz2 * (cx1 * in[b01] + cx2 * in[b11]);
+                    for (int32_t cy = 0; cy < cyCount; ++cy) {
+                        const int32_t c1 = cy + 1;
+                        const float f2 = cz1 * (cx1 * in[b00 + c1] + cx2 * in[b10 + c1])
+                                + cz2 * (cx1 * in[b01 + c1] + cx2 * in[b11 + c1]);
+                        const int32_t cellOutY = minCellOutY + (cy << 3);
+                        const int32_t y0 = cellOutY < 0 ? -cellOutY : 0;
+                        int32_t y1 = outSizeY - cellOutY;
+                        if (y1 > 8) y1 = 8;
+                        --y1;
+                        if (y0 <= y1) {
+                            const float f3 = (f2 - f1) * invY;
+                            float *dst = out + outZBase + (cellOutY + y0);
+                            if (y0 == 0 && y1 == 7) {
+#if defined(PILLOW_USE_AVX2)
+                                __m256 vf1 = _mm256_set1_ps(f1);
+                                __m256 vf3 = _mm256_set1_ps(f3);
+                                _mm256_storeu_ps(dst, _mm256_add_ps(vf1, _mm256_mul_ps(vf3, vSeq)));
+#elif defined(PILLOW_USE_SSE2)
+                                __m128 vf1 = _mm_set1_ps(f1);
+                                __m128 vf3 = _mm_set1_ps(f3);
+                                _mm_storeu_ps(dst,     _mm_add_ps(vf1, _mm_mul_ps(vf3, vSeq0)));
+                                _mm_storeu_ps(dst + 4, _mm_add_ps(vf1, _mm_mul_ps(vf3, vSeq1)));
+#elif defined(PILLOW_USE_NEON)
+                                float32x4_t vf1 = vdupq_n_f32(f1);
+                                float32x4_t vf3 = vdupq_n_f32(f3);
+                                vst1q_f32(dst,     vaddq_f32(vf1, vmulq_f32(vf3, vSeq0)));
+                                vst1q_f32(dst + 4, vaddq_f32(vf1, vmulq_f32(vf3, vSeq1)));
+#else
+                                for (int32_t iy = 0; iy < 8; ++iy) dst[iy] = f1 + f3 * (float) iy;
+#endif
+                            } else {
+                                for (int32_t iy = y0; iy <= y1; ++iy) {
+                                    dst[iy - y0] = f1 + f3 * (float) iy;
+                                }
+                            }
+                        }
+                        f1 = f2;
+                    }
+                    outZBase += outStrideZ;
+                }
+            }
+        }
+    }
+}
+
+void PILLOW_FN(pillow_upscale_bilinear_2d_4x4)(
+        const float *in,
+        float *out,
+        int32_t cxCount,
+        int32_t czCount,
+        int32_t inStrideX,
+        int32_t inStrideZ,
+        int32_t outStrideX,
+        int32_t outStrideZ) {
+    for (int32_t cx = 0; cx < cxCount; ++cx) {
+        const int32_t outXBase = (cx << 2) * outStrideX;
+        const int32_t inXBase = cx * inStrideX;
+        for (int32_t cz = 0; cz < czCount; ++cz) {
+            const int32_t outColBase = outXBase + (cz << 2) * outStrideZ;
+            const int32_t b00 = inXBase + cz * inStrideZ;
+            const float v00 = in[b00];
+            const float v01 = in[b00 + inStrideZ];
+            const float v10 = in[b00 + inStrideX];
+            const float v11 = in[b00 + inStrideX + inStrideZ];
+            for (int32_t ix = 0; ix < 4; ++ix) {
+                const float cx2 = (float) ix * 0.25f;
+                const float cx1 = 1.0f - cx2;
+                const float x0 = cx1 * v00 + cx2 * v10;
+                const float x1 = cx1 * v01 + cx2 * v11;
+                const float f3 = (x1 - x0) * 0.25f;
+                int32_t outZBase = outColBase + ix * outStrideX;
+                out[outZBase]                  = x0 + f3 * 0.0f;
+                out[outZBase + outStrideZ]     = x0 + f3;
+                out[outZBase + 2 * outStrideZ] = x0 + f3 * 2.0f;
+                out[outZBase + 3 * outStrideZ] = x0 + f3 * 3.0f;
+            }
+        }
+    }
+}
+
+/*
+ * Wave 14: Bit-exact IEEE-754 UnaryFunction.Squeeze / SqueezeMul SIMD kernel.
+ * Preserves exact Java Math.max(-1.0f, Math.min(1.0f, v)) NaN & signed-zero semantics.
+ */
+void PILLOW_FN(pillow_unary_squeeze)(float *buf, int32_t count, int32_t hasMul, float mul) {
+    int32_t i = 0;
+#if defined(PILLOW_USE_AVX2)
+    const __m256 vNeg1 = _mm256_set1_ps(-1.0f);
+    const __m256 vPos1 = _mm256_set1_ps(1.0f);
+    const __m256 vHalf = _mm256_set1_ps(0.5f);
+    const __m256 v24 = _mm256_set1_ps(24.0f);
+    const __m256 vMul = _mm256_set1_ps(mul);
+    for (; i <= count - 8; i += 8) {
+        __m256 v = _mm256_loadu_ps(buf + i);
+        if (hasMul) {
+            v = _mm256_mul_ps(v, vMul);
+        }
+        /* Put v as second operand so x86 minps/maxps propagates NaN in v identically to Java Math.min/max */
+        __m256 f1 = _mm256_max_ps(vNeg1, _mm256_min_ps(vPos1, v));
+        __m256 f3 = _mm256_mul_ps(_mm256_mul_ps(f1, f1), f1);
+        __m256 res = _mm256_sub_ps(_mm256_mul_ps(f1, vHalf), _mm256_div_ps(f3, v24));
+        _mm256_storeu_ps(buf + i, res);
+    }
+#elif defined(PILLOW_USE_SSE2)
+    const __m128 vNeg1 = _mm_set1_ps(-1.0f);
+    const __m128 vPos1 = _mm_set1_ps(1.0f);
+    const __m128 vHalf = _mm_set1_ps(0.5f);
+    const __m128 v24 = _mm_set1_ps(24.0f);
+    const __m128 vMul = _mm_set1_ps(mul);
+    for (; i <= count - 4; i += 4) {
+        __m128 v = _mm_loadu_ps(buf + i);
+        if (hasMul) {
+            v = _mm_mul_ps(v, vMul);
+        }
+        __m128 f1 = _mm_max_ps(vNeg1, _mm_min_ps(vPos1, v));
+        __m128 f3 = _mm_mul_ps(_mm_mul_ps(f1, f1), f1);
+        __m128 res = _mm_sub_ps(_mm_mul_ps(f1, vHalf), _mm_div_ps(f3, v24));
+        _mm_storeu_ps(buf + i, res);
+    }
+#elif defined(PILLOW_USE_NEON)
+    const float32x4_t vNeg1 = vdupq_n_f32(-1.0f);
+    const float32x4_t vPos1 = vdupq_n_f32(1.0f);
+    const float32x4_t vHalf = vdupq_n_f32(0.5f);
+    const float32x4_t v24 = vdupq_n_f32(24.0f);
+    const float32x4_t vMul = vdupq_n_f32(mul);
+    for (; i <= count - 4; i += 4) {
+        float32x4_t v = vld1q_f32(buf + i);
+        if (hasMul) {
+            v = vmulq_f32(v, vMul);
+        }
+        /* ARMv8 fmin/fmax (vminq_f32/vmaxq_f32) propagates NaN per IEEE-754 */
+        float32x4_t f1 = vmaxq_f32(vNeg1, vminq_f32(vPos1, v));
+        float32x4_t f3 = vmulq_f32(vmulq_f32(f1, f1), f1);
+        float32x4_t res = vsubq_f32(vmulq_f32(f1, vHalf), vdivq_f32(f3, v24));
+        vst1q_f32(buf + i, res);
+    }
+#endif
+    for (; i < count; ++i) {
+        float v = hasMul ? (buf[i] * mul) : buf[i];
+        float f1;
+        if (v != v) {
+            f1 = v;
+        } else if (v < -1.0f) {
+            f1 = -1.0f;
+        } else if (v > 1.0f) {
+            f1 = 1.0f;
+        } else {
+            f1 = v;
+        }
+        buf[i] = f1 * 0.5f - (f1 * f1 * f1) / 24.0f;
+    }
+}
+
 #undef PILLOW_FN
 #undef PILLOW_CAT
 #undef PILLOW_CAT2

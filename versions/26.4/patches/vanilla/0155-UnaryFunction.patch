@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
-index 34bb239..b7198a3 100644
+index 34bb239..c7a44ee 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
 @@ -16,47 +16,25 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
@@ -331,20 +331,25 @@ index 34bb239..b7198a3 100644
      }
  
      public static record SqueezeSampler(DensitySampler input) implements DensitySampler {
-@@ -283,35 +278,91 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+@@ -283,35 +278,101 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.input.sampleVolume(context, outputBuffer, volume);
-+            final float[] out = outputBuffer.rawValues();
-+            final int len = outputBuffer.size();
- 
+-
 -            for (int i = 0; i < outputBuffer.size(); ++i) {
 -                outputBuffer.set(i, apply(outputBuffer.get(i)));
++            final float[] out = outputBuffer.rawValues();
++            final int len = outputBuffer.size();
++            if (len >= 16 && len <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME
++                    && net.minecraft.util.PillowNativeSimd.hasUnarySqueeze()) {
++                net.minecraft.util.PillowNativeSimd.unarySqueeze(out, len, false, 1.0F);
++                return;
+             }
+ 
 +            for (int i = 0; i < len; ++i) {
 +                float f1 = Math.max(-1.0F, Math.min(1.0F, out[i]));
 +                out[i] = f1 * 0.5F - (f1 * f1 * f1) / 24.0F;
-             }
--
++            }
          }
  
          @Override
@@ -376,6 +381,11 @@ index 34bb239..b7198a3 100644
 +            final float[] out = outputBuffer.rawValues();
 +            final int len = outputBuffer.size();
 +            final float m = this.mul;
++            if (len >= 16 && len <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME
++                    && net.minecraft.util.PillowNativeSimd.hasUnarySqueeze()) {
++                net.minecraft.util.PillowNativeSimd.unarySqueeze(out, len, true, m);
++                return;
++            }
  
 -            for (int i = 0; i < outputBuffer.size(); ++i) {
 -                outputBuffer.set(i, (float) Math.log((double) outputBuffer.get(i)));
@@ -384,7 +394,7 @@ index 34bb239..b7198a3 100644
 +                out[i] = f1 * 0.5F - (f1 * f1 * f1) / 24.0F;
              }
 +        }
-+
+ 
 +        @Override
 +        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
 +            return SqueezeSampler.apply(this.input.sampleValue(context, blockX, blockY, blockZ) * this.mul);
@@ -411,7 +421,7 @@ index 34bb239..b7198a3 100644
 +            this.input.sampleVolume(context, outputBuffer, volume);
 +            final float[] out = outputBuffer.rawValues();
 +            final int len = outputBuffer.size();
- 
++
 +            for (int i = 0; i < len; ++i) {
 +                out[i] = (float) Math.log((double) out[i]);
 +            }
@@ -429,7 +439,7 @@ index 34bb239..b7198a3 100644
      }
  
      public static record SignSampler(DensitySampler input) implements DensitySampler {
-@@ -319,16 +370,22 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+@@ -319,16 +380,22 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.input.sampleVolume(context, outputBuffer, volume);
