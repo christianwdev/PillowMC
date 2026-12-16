@@ -2194,12 +2194,17 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(java.util.Arrays.equals(target.getData(), expected), "DataLayer.mergeMaxFrom nibble parity mismatch");
             // Merging again into the same result must report unchanged (false)
             check(!target.mergeMaxFrom(compactOther), "Second identical mergeMaxFrom must return false");
-            // Source compact layer must remain untouched & unexpanded
+            // Source compact layer must remain untouched & unexpanded (both reference and contents)
             check(dlDataField.get(compactOther) == compactBackings[ci], "mergeMaxFrom must not expand/mutate source backing");
-            // Self-merge must return false and keep compact backing intact
+            byte[] srcAfter = new byte[net.minecraft.world.level.chunk.DataLayer.SIZE];
+            compactOther.copyInto(srcAfter);
+            check(java.util.Arrays.equals(srcAfter, otherTruth), "mergeMaxFrom must preserve source contents");
+            // Self-merge must return false and keep compact backing & contents intact
             check(!compactOther.mergeMaxFrom(compactOther), "Self mergeMaxFrom must return false");
             check(dlDataField.get(compactOther) == compactBackings[ci], "Self mergeMaxFrom must keep compact backing");
-            checks += 6;
+            compactOther.copyInto(srcAfter);
+            check(java.util.Arrays.equals(srcAfter, otherTruth), "Self mergeMaxFrom must preserve source contents");
+            checks += 8;
         }
         // No-op return-value edge cases: explicit all-0xFF + uniform 15, and empty + explicit all-0
         net.minecraft.world.level.chunk.DataLayer explicitFull15 = new net.minecraft.world.level.chunk.DataLayer(full15Truth.clone());
@@ -2247,29 +2252,64 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         poi.prefetch(new net.minecraft.world.level.ChunkPos(testCx, testCz)).join();
         check(poi.evictCleanEmptyChunk(testCk), "Completed empty prefetch must evict immediately on unload");
         check(getSectionM.invoke(poi, testSecKey) == null, "Evicted prefetched empty chunk must return null");
+        // In-flight prefetch followed by unload must defer eviction and drop when future completes empty
+        int inflightCx = 51235, inflightCz = -51235;
+        long inflightCk = (inflightCx & 0xFFFFFFFFL) | ((inflightCz & 0xFFFFFFFFL) << 32);
+        long inflightSecKey = net.minecraft.core.SectionPos.asLong(inflightCx, level.getMinSectionY(), inflightCz);
+        Field pendingLoadsField = net.minecraft.world.level.chunk.storage.SectionStorage.class.getDeclaredField("pendingLoads");
+        Field loadLockField = net.minecraft.world.level.chunk.storage.SectionStorage.class.getDeclaredField("loadLock");
+        Method unpackPendingM = net.minecraft.world.level.chunk.storage.SectionStorage.class.getDeclaredMethod("unpackPendingLoads");
+        pendingLoadsField.setAccessible(true);
+        loadLockField.setAccessible(true);
+        unpackPendingM.setAccessible(true);
+        java.util.concurrent.CompletableFuture<java.util.Optional<?>> inflightFut = new java.util.concurrent.CompletableFuture<>();
+        synchronized (loadLockField.get(poi)) {
+            ((it.unimi.dsi.fastutil.longs.Long2ObjectMap) pendingLoadsField.get(poi)).put(inflightCk, inflightFut);
+        }
+        check(!poi.evictCleanEmptyChunk(inflightCk), "In-flight prefetch must defer eviction");
+        inflightFut.complete(java.util.Optional.empty());
+        unpackPendingM.invoke(poi);
+        check(getSectionM.invoke(poi, inflightSecKey) == null,
+                "Deferred in-flight empty prefetch must be evicted upon completion");
         level.getChunkSource().chunkMap.trimUnloadedMapsIfIdle();
-        checks += 12;
+        checks += 14;
 
-        // 16d. StructureCheck: resident empty chunk survives emptyLoadedChunks rollover and clears on unload
+        // 16d. StructureCheck: resident empty chunk survives real 32,768 rollover and clears on unload
         Field scField = ServerLevel.class.getDeclaredField("structureCheck");
         scField.setAccessible(true);
         net.minecraft.world.level.levelgen.structure.StructureCheck sc =
                 (net.minecraft.world.level.levelgen.structure.StructureCheck) scField.get(level);
         Field resEmptyField = net.minecraft.world.level.levelgen.structure.StructureCheck.class.getDeclaredField("residentEmptyChunks");
         Field emptyLoadedField = net.minecraft.world.level.levelgen.structure.StructureCheck.class.getDeclaredField("emptyLoadedChunks");
+        Field cacheLockField = net.minecraft.world.level.levelgen.structure.StructureCheck.class.getDeclaredField("cacheLock");
         resEmptyField.setAccessible(true);
         emptyLoadedField.setAccessible(true);
-        net.minecraft.world.level.ChunkPos residentPos = new net.minecraft.world.level.ChunkPos(0, 0);
+        cacheLockField.setAccessible(true);
+        net.minecraft.world.level.chunk.LevelChunk residentChunk = level.getChunk(0, 0);
+        check(residentChunk.getAllStarts().isEmpty(), "Flat test world (0,0) must have no structure starts");
+        net.minecraft.world.level.ChunkPos residentPos = residentChunk.getPos();
         long residentKey = (0L & 0xFFFFFFFFL);
-        level.getChunk(0, 0);
-        sc.onStructureLoad(residentPos, java.util.Collections.emptyMap());
+        sc.onStructureLoad(residentPos, residentChunk.getAllStarts());
         it.unimi.dsi.fastutil.longs.LongOpenHashSet resSet = (it.unimi.dsi.fastutil.longs.LongOpenHashSet) resEmptyField.get(sc);
+        it.unimi.dsi.fastutil.longs.LongOpenHashSet emptySet = (it.unimi.dsi.fastutil.longs.LongOpenHashSet) emptyLoadedField.get(sc);
         check(resSet.contains(residentKey), "Resident empty chunk must be tracked in residentEmptyChunks");
+        // Fill emptyLoadedChunks to the 32,768 rollover limit and trigger rollover via a non-resident empty chunk
+        synchronized (cacheLockField.get(sc)) {
+            emptySet.clear();
+            for (int k = 0; k < 32768; ++k) {
+                emptySet.add((((long) (900000 + k)) & 0xFFFFFFFFL) | (((long) -900000) << 32));
+            }
+        }
+        sc.onStructureLoad(new net.minecraft.world.level.ChunkPos(999999, -999999), java.util.Collections.emptyMap());
+        synchronized (cacheLockField.get(sc)) {
+            check(emptySet.size() == 1, "emptyLoadedChunks must roll over at 32,768 entries, got " + emptySet.size());
+            check(resSet.contains(residentKey), "Resident empty chunk must survive emptyLoadedChunks rollover");
+            emptySet.clear();
+        }
         sc.onChunkUnload(residentKey);
         check(!resSet.contains(residentKey), "onChunkUnload must remove chunk from residentEmptyChunks");
-        // Re-record resident (0,0) empty so live server state stays accurate
-        sc.onStructureLoad(residentPos, java.util.Collections.emptyMap());
-        checks += 2;
+        sc.onStructureLoad(residentPos, residentChunk.getAllStarts());
+        checks += 5;
 
         // 16e. PillowMemoryGovernor.onPregenFinished(): immediate exit when active==0, no premature exit while active>0
         boolean activeToken = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();

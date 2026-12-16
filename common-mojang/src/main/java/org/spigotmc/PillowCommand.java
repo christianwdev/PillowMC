@@ -1315,7 +1315,7 @@ public class PillowCommand extends Command {
         PregenJob job = ACTIVE_JOB.get();
         if (job != null && job.level == level) {
             job.cancelled = true;
-            job.releaseTickets();
+            job.releaseTickets(true);
         }
     }
 
@@ -1323,7 +1323,7 @@ public class PillowCommand extends Command {
         PregenJob job = ACTIVE_JOB.get();
         if (job != null) {
             job.cancelled = true;
-            job.releaseTickets();
+            job.releaseTickets(true);
         }
     }
 
@@ -1441,73 +1441,80 @@ public class PillowCommand extends Command {
         public void cancel() {
             if (!finished && !cancelled) {
                 cancelled = true;
-                runOnMainNext(this::releaseTickets);
+                runOnMainNext(() -> releaseTickets(false));
             }
         }
 
         private final java.util.concurrent.atomic.AtomicBoolean terminalCleanupDone = new java.util.concurrent.atomic.AtomicBoolean(false);
 
-        private void finishTerminalMemoryCleanupNow() {
+        private boolean isWorldOpenAndActive() {
+            MinecraftServer srv = this.level.getServer();
+            ServerChunkCache cache = this.level.getChunkSource();
+            return cache != null && !cache.isClosed()
+                    && (srv == null || (srv.isRunning() && !srv.isStopped() && srv.getLevel(this.level.dimension()) == this.level));
+        }
+
+        private void finishTerminalMemoryCleanupNow(boolean allowTrim) {
             if (!terminalCleanupDone.compareAndSet(false, true)) {
                 return;
             }
             if (ACTIVE_JOB.get() != null) {
                 return;
             }
-            try {
-                MinecraftServer srv = this.level.getServer();
-                ServerChunkCache cache = this.level.getChunkSource();
-                if (cache != null && !cache.isClosed()
-                        && (srv == null || (srv.isRunning() && !srv.isStopped() && srv.getLevel(this.level.dimension()) == this.level))) {
-                    cache.chunkMap.trimUnloadedMapsIfIdle();
+            if (allowTrim) {
+                try {
+                    if (isWorldOpenAndActive()) {
+                        this.level.getChunkSource().chunkMap.trimUnloadedMapsIfIdle();
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
             net.minecraft.util.PillowMemoryGovernor.onPregenFinished();
         }
 
-        private void schedulePostCancelCleanup(ServerChunkCache cache) {
-            MinecraftServer srv = this.level.getServer();
-            if (cache == null || cache.isClosed()
-                    || (srv != null && (!srv.isRunning() || srv.isStopped() || srv.getLevel(this.level.dimension()) != this.level))) {
-                finishTerminalMemoryCleanupNow();
+        private void drainPostCancelAndCleanup() {
+            if (terminalCleanupDone.get() || ACTIVE_JOB.get() != null) {
+                return;
+            }
+            if (!isWorldOpenAndActive()) {
+                finishTerminalMemoryCleanupNow(false);
                 return;
             }
             try {
+                ServerChunkCache cache = this.level.getChunkSource();
                 cache.pollTask();
+                if (!isWorldOpenAndActive() || ACTIVE_JOB.get() != null) {
+                    finishTerminalMemoryCleanupNow(false);
+                    return;
+                }
                 cache.chunkMap.drainUnloads(() -> true);
+                if (!isWorldOpenAndActive() || ACTIVE_JOB.get() != null) {
+                    finishTerminalMemoryCleanupNow(false);
+                    return;
+                }
                 var pending = cache.chunkMap.pendingPregenUnloads(minCx, minCz, maxCx, maxCz);
-                if (pending == null || pending.isDone()) {
-                    finishTerminalMemoryCleanupNow();
+                if (pending == null) {
+                    finishTerminalMemoryCleanupNow(true);
                     return;
                 }
                 pending.whenComplete((ignored, err) -> {
                     MinecraftServer s = this.level.getServer();
                     if (s == null || !s.isRunning() || s.isStopped()) {
-                        finishTerminalMemoryCleanupNow();
+                        finishTerminalMemoryCleanupNow(false);
                         return;
                     }
                     try {
-                        s.schedule(new TickTask(s.getTickCount(), () -> {
-                            try {
-                                ServerChunkCache c = this.level.getChunkSource();
-                                if (c != null && !c.isClosed() && s.getLevel(this.level.dimension()) == this.level) {
-                                    c.chunkMap.drainUnloads(() -> true);
-                                }
-                            } catch (Throwable ignored2) {
-                            }
-                            finishTerminalMemoryCleanupNow();
-                        }));
+                        s.schedule(new TickTask(s.getTickCount(), this::drainPostCancelAndCleanup));
                     } catch (java.util.concurrent.RejectedExecutionException ignored2) {
-                        finishTerminalMemoryCleanupNow();
+                        finishTerminalMemoryCleanupNow(false);
                     }
                 });
             } catch (Throwable ignored) {
-                finishTerminalMemoryCleanupNow();
+                finishTerminalMemoryCleanupNow(false);
             }
         }
 
-        private synchronized void releaseTickets() {
+        private synchronized void releaseTickets(boolean teardown) {
             if (finished) return;
             ServerChunkCache cache = level.getChunkSource();
             try {
@@ -1519,12 +1526,16 @@ public class PillowCommand extends Command {
                 writes.clear();
                 finished = true;
                 ACTIVE_JOB.compareAndSet(this, null);
-                schedulePostCancelCleanup(cache);
+                if (teardown) {
+                    finishTerminalMemoryCleanupNow(false);
+                } else {
+                    drainPostCancelAndCleanup();
+                }
             }
         }
 
         private void fail(Throwable error) {
-            releaseTickets();
+            releaseTickets(false);
             Bukkit.getLogger().log(java.util.logging.Level.SEVERE,
                     "[PillowMC] Pregen " + worldName + " failed after " + completedChunks + " chunks", error);
             if (sender != null && !(sender instanceof org.bukkit.command.ConsoleCommandSender)) {
@@ -1647,7 +1658,7 @@ public class PillowCommand extends Command {
             this.finalWallSec = (System.nanoTime() - this.startNs) / 1e9;
             this.finished = true;
             ACTIVE_JOB.compareAndSet(this, null);
-            finishTerminalMemoryCleanupNow();
+            finishTerminalMemoryCleanupNow(true);
 
             double cps = this.totalTargetChunks / Math.max(1e-6, this.finalWallSec);
             String doneMsg = String.format(Locale.ROOT,
