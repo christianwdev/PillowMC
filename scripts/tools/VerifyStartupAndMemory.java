@@ -2570,7 +2570,34 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "      if (!ePer.equals(hs.getVMOption(\"G1PeriodicGCInterval\").getValue())) concOk = false;\n"
                   + "      if (!readySummary.equals(PillowMemoryGovernor.statusSummary())) concOk = false;\n"
                   + "    } catch (Throwable t) { concOk = false; }\n"
-                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary + \"|BURST|\" + burstOn + \"|\" + wMin + \"|\" + wMax + \"|\" + wPer + \"|\" + stillBurstWhileActive + \"|\" + overlapPer + \"|\" + burstOff + \"|\" + eMin + \"|\" + eMax + \"|\" + ePer + \"|\" + concOk + \"|\" + burstSummary);\n"
+                  + "    // Wave 17: active-player relaxation (immediate on tick 1), load pause, and 15s disconnect cooldown\n"
+                  + "    boolean pJoinOn = false, pStillOn = false, pOffAfterCd = false;\n"
+                  + "    String pJoinMin = \"\", pJoinMax = \"\", pJoinPer = \"\", pPausePer = \"\", pResPer = \"\", pEndMin = \"\", pEndMax = \"\", pEndPer = \"\", pJoinSummary = \"\";\n"
+                  + "    if (Boolean.getBoolean(\"pillow.test.players\")) {\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 1, 1);\n"
+                  + "      pJoinOn = PillowMemoryGovernor.isPlayersActive();\n"
+                  + "      pJoinMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
+                  + "      pJoinMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
+                  + "      pJoinPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "      pJoinSummary = PillowMemoryGovernor.statusSummary();\n"
+                  + "      PillowMemoryGovernor.onServerTick(30.0F, 2112, 1);\n"
+                  + "      pPausePer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2144, 1);\n"
+                  + "      pResPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2176, 0);\n"
+                  + "      pStillOn = PillowMemoryGovernor.isPlayersActive();\n"
+                  + "      try {\n"
+                  + "        java.lang.reflect.Field fp = PillowMemoryGovernor.class.getDeclaredField(\"lastPlayerSeenNanos\");\n"
+                  + "        fp.setAccessible(true);\n"
+                  + "        fp.setLong(null, System.nanoTime() - 20_000_000_000L);\n"
+                  + "      } catch (Throwable ignored) {}\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2208, 0);\n"
+                  + "      pOffAfterCd = !PillowMemoryGovernor.isPlayersActive();\n"
+                  + "      pEndMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
+                  + "      pEndMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
+                  + "      pEndPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "    }\n"
+                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary + \"|BURST|\" + burstOn + \"|\" + wMin + \"|\" + wMax + \"|\" + wPer + \"|\" + stillBurstWhileActive + \"|\" + overlapPer + \"|\" + burstOff + \"|\" + eMin + \"|\" + eMax + \"|\" + ePer + \"|\" + concOk + \"|\" + burstSummary + \"|PLAYERS|\" + pJoinOn + \"|\" + pJoinMin + \"|\" + pJoinMax + \"|\" + pJoinPer + \"|\" + pPausePer + \"|\" + pResPer + \"|\" + pStillOn + \"|\" + pOffAfterCd + \"|\" + pEndMin + \"|\" + pEndMax + \"|\" + pEndPer + \"|\" + pJoinSummary);\n"
                   + "  }\n"
                   + "}\n",
                     StandardCharsets.UTF_8);
@@ -2625,7 +2652,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
 
             // Case 6: autoMemory=false -> completely disabled across ready & burst
             String r6 = runForkedProbe(javaBin, probeCp, List.of("-Xmx256m", "-XX:+UseG1GC", "-Dpillowmc.autoMemory=false"));
-            check(r6.equals("PROBE|40|70|0|false|40|70|0|false|0|0|0|off|BURST|false|40|70|0|true|0|true|40|70|0|true|off"),
+            check(r6.startsWith("PROBE|40|70|0|false|40|70|0|false|0|0|0|off|BURST|false|40|70|0|true|0|true|40|70|0|true|off|PLAYERS|"),
                     "autoMemory=false governor mismatch: " + r6);
             probesRun++;
 
@@ -2688,7 +2715,35 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(r13.contains("|BURST|true|10|20|0|true|0|true|10|20|2000|true|on(max=20%,periodic=burst"),
                     "Large-heap max-only burst must stay max=20%: " + r13);
             probesRun++;
-            checks += 28;
+
+            // Case 14 (Wave 17): Default G1 on 2 GiB heap with active players -> immediately relaxes to 25%/50% and periodic=30s,
+            // pauses periodic to 0 on 30ms tick, resumes to 30s on 10ms tick, holds during cooldown, then restores to 5%/20%/2s.
+            String r14 = runForkedProbe(javaBin, probeCp, List.of("-Xmx2G", "-XX:+UseG1GC", "-Dpillow.test.players=true"));
+            check(r14.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|5|20|2000|on(25%/50%,periodic=30s"),
+                    "Active-player relaxation/cooldown mismatch: " + r14);
+            probesRun++;
+
+            // Case 15 (Wave 17): Direct launcher-owned 5%/20% (-Dpillowmc.directLaunched=true -Dpillowmc.autoG1Ratios=true)
+            // -> governor retains ratio ownership and relaxes 5/20 -> 25/50 when players join, then restores to 5/20.
+            String r15 = runForkedProbe(javaBin, probeCp, List.of(
+                    "-Xmx2G", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=20",
+                    "-Dpillowmc.directLaunched=true", "-Dpillowmc.autoG1Ratios=true", "-Dpillow.test.players=true"));
+            check(r15.startsWith("PROBE|5|20|0|false|5|20|2000|true|0|0|2000|on(5%/20%,periodic=2s"),
+                    "Launcher-owned autoG1Ratios ready mismatch: " + r15);
+            check(r15.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|5|20|2000|on(25%/50%,periodic=30s"),
+                    "Launcher-owned autoG1Ratios active-player mismatch: " + r15);
+            probesRun++;
+
+            // Case 16 (Wave 17): Spoofed autoG1Ratios with operator MinHeapFreeRatio=30 -> governor must NOT clobber operator's 30!
+            String r16 = runForkedProbe(javaBin, probeCp, List.of(
+                    "-Xmx2G", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=30",
+                    "-Dpillowmc.directLaunched=true", "-Dpillowmc.autoG1Ratios=true", "-Dpillow.test.players=true"));
+            check(r16.startsWith("PROBE|30|70|0|false|30|70|2000|true|0|0|2000|on(periodic=2s"),
+                    "Operator MinHeapFreeRatio=30 must not be overridden even with autoG1Ratios: " + r16);
+            check(r16.contains("|PLAYERS|true|30|70|30000|0|30000|true|true|30|70|2000|on(periodic=30s"),
+                    "Operator MinHeapFreeRatio=30 active-player mismatch: " + r16);
+            probesRun++;
+            checks += 33;
         } finally {
             try (Stream<Path> walk = Files.walk(probeDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {
@@ -2829,9 +2884,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes"); launcherCount++;
             check(!fpA.equals(fpACompact), "AOT fingerprint must distinguish +UseCompactObjectHeaders from -UseCompactObjectHeaders"); launcherCount++;
 
-            // Wave 15: low-RSS G1GC sizing and high-core GC thread cap helpers
+            // Wave 15 / Wave 17: low-RSS G1GC sizing (gated to >=5 CPUs so <=4-core Pi/VPS avoids GCTimeRatio=1 thrashing)
+            // and high-core GC thread cap helpers
             Method lowRssM = bootMain.getDeclaredMethod("shouldTuneG1LowRss",
-                    long.class, boolean.class, boolean.class, boolean.class, boolean.class);
+                    int.class, long.class, boolean.class, boolean.class, boolean.class, boolean.class);
             Method capGcM = bootMain.getDeclaredMethod("shouldCapHighCoreG1Threads",
                     int.class, long.class, boolean.class, boolean.class, boolean.class, boolean.class);
             Method appendLowRssM = bootMain.getDeclaredMethod("appendLowRssG1Flags",
@@ -2839,12 +2895,13 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             lowRssM.setAccessible(true);
             capGcM.setAccessible(true);
             appendLowRssM.setAccessible(true);
-            check(!(Boolean) lowRssM.invoke(null, 1024L * mib, true, true, true, false), "1 GiB heap must skip low-RSS G1 sizing"); launcherCount++;
-            check((Boolean) lowRssM.invoke(null, 1536L * mib, true, true, true, false), "1.5 GiB G1 heap must enable low-RSS G1 sizing"); launcherCount++;
-            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, false, true, true, false), "autoMemory=false must skip low-RSS G1 sizing"); launcherCount++;
-            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, true, false, true, false), "lowRssGc=false must skip low-RSS G1 sizing"); launcherCount++;
-            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, true, true, false, false), "Non-G1 collector must skip low-RSS G1 sizing"); launcherCount++;
-            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, true, true, true, true), "Explicit G1 sizing flag must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 8, 1024L * mib, true, true, true, false), "1 GiB heap must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 4, 2048L * mib, true, true, true, false), "4-core Pi/VPS must skip aggressive GCTimeRatio=1 G1 sizing"); launcherCount++;
+            check((Boolean) lowRssM.invoke(null, 5, 1536L * mib, true, true, true, false), "5+ CPU 1.5 GiB G1 heap must enable low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 12, 8192L * mib, false, true, true, false), "autoMemory=false must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 12, 8192L * mib, true, false, true, false), "lowRssGc=false must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 12, 8192L * mib, true, true, false, false), "Non-G1 collector must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 12, 8192L * mib, true, true, true, true), "Explicit G1 sizing flag must skip low-RSS G1 sizing"); launcherCount++;
 
             check(!(Boolean) capGcM.invoke(null, 15, 8192L * mib, true, true, true, false), "15 CPUs must not cap GC threads"); launcherCount++;
             check((Boolean) capGcM.invoke(null, 16, 8192L * mib, true, true, true, false), "16+ CPUs on >=1.5 GiB G1 heap must cap GC threads"); launcherCount++;
@@ -2861,11 +2918,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     "-XX:G1ReservePercent=5",
                     "-XX:InitiatingHeapOccupancyPercent=10",
                     "-XX:G1HeapWastePercent=2",
+                    "-Dpillowmc.autoG1Ratios=true",
                     "-XX:ParallelGCThreads=8",
                     "-XX:ConcGCThreads=2"
-            )), "Unexpected Wave 15 low-RSS G1 flags: " + lowCmd); launcherCount++;
+            )), "Unexpected Wave 17 low-RSS G1 flags: " + lowCmd); launcherCount++;
             check(lowSig.toString().contains("+LowRss2") && lowSig.toString().contains("+Gc8_2"),
-                    "Wave 15 gcSig must include +LowRss2 and +Gc8_2: " + lowSig); launcherCount++;
+                    "Wave 17 gcSig must include +LowRss2 and +Gc8_2: " + lowSig); launcherCount++;
 
             // Independent sizing-only vs thread-only AOT fingerprints
             List<String> sizeOnlyCmd = new ArrayList<>();
@@ -2878,7 +2936,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             String fpSizeOnly = (String) fpM.invoke(null, "jarhash", sizeOnlySig.toString(), true);
             String fpThreadOnly = (String) fpM.invoke(null, "jarhash", threadOnlySig.toString(), true);
             String fpBoth = (String) fpM.invoke(null, "jarhash", lowSig.toString(), true);
-            check(sizeOnlyCmd.size() == 6 && threadOnlyCmd.size() == 2
+            check(sizeOnlyCmd.size() == 7 && threadOnlyCmd.size() == 2
                     && !fpBase.equals(fpSizeOnly) && !fpBase.equals(fpThreadOnly)
                     && !fpSizeOnly.equals(fpThreadOnly) && !fpSizeOnly.equals(fpBoth) && !fpThreadOnly.equals(fpBoth),
                     "AOT fingerprint must independently distinguish +LowRss2, +Gc8_2, and both"); launcherCount++;
@@ -2929,8 +2987,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     check(defaultBg == expectedBg,
                             "Expected high-SMT default worker cap=" + expectedBg + " on " + hostCpus + " CPUs, got " + defaultBg);
                 } else {
-                    check(defaultBg >= 1 && defaultBg <= hostCpus,
-                            "Default worker count out of range: " + defaultBg);
+                    int maxReserve = Math.max(1, hostCpus - 1);
+                    check(defaultBg >= 1 && defaultBg <= maxReserve,
+                            "Default worker count must reserve 1 core for Server thread (<= " + maxReserve + "), got " + defaultBg);
                 }
                 launcherCount++;
                 System.setProperty("max.bg.threads", "1");

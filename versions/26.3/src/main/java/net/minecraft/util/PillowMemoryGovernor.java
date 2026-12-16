@@ -23,11 +23,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <ul>
  *   <li>Caps Netty pooled allocator arenas and chunk order before Netty initializes.</li>
  *   <li>Tunes HotSpot manageable G1 heap-free ratios ({@code MinHeapFreeRatio=5},
- *       {@code MaxHeapFreeRatio=20}) and adaptive {@code G1PeriodicGCInterval} via
- *       {@link HotSpotDiagnosticMXBean} so committed heap shrinks back to the OS once idle
- *       while pausing periodic GC automatically under heavy tick load.</li>
+ *       {@code MaxHeapFreeRatio=20} while idle; relaxed to {@code 25%/50%} while players are
+ *       connected and {@code 40%/70%} during small-heap or low-core active worldgen bursts)
+ *       and adaptive {@code G1PeriodicGCInterval} ({@code 2s} idle, {@code 30s} active players,
+ *       paused under load or worldgen bursts) via {@link HotSpotDiagnosticMXBean}.</li>
  *   <li>Invokes Linux glibc {@code malloc_trim(0)} off-thread via Java 25 Panama FFM when
- *       available to reclaim native allocator arenas automatically.</li>
+ *       available to reclaim native allocator arenas automatically while idle.</li>
  * </ul>
  *
  * <p>Explicit JVM CLI flags and system properties always take precedence. Set
@@ -36,10 +37,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class PillowMemoryGovernor {
 
     private static final String DISABLE_PROP = "pillowmc.autoMemory";
-    private static final String PERIODIC_MS_ACTIVE = "2000";
+    private static final String PERIODIC_MS_IDLE = "2000";
+    private static final String PERIODIC_MS_ACTIVE_PLAYERS = "30000";
+    private static final int IDLE_MIN_FREE = 5;
+    private static final int IDLE_MAX_FREE = 20;
+    private static final int ACTIVE_MIN_FREE = 25;
+    private static final int ACTIVE_MAX_FREE = 50;
+    private static final int BURST_MIN_FREE = 40;
+    private static final int BURST_MAX_FREE = 70;
     private static final long NATIVE_TRIM_MIN_INTERVAL_NANOS = 10_000_000_000L; // 10s
     private static final long WORLDGEN_BURST_WINDOW_NANOS = 2_000_000_000L; // 2s
     private static final long WORLDGEN_BURST_COOLDOWN_NANOS = 10_000_000_000L; // 10s
+    private static final long PLAYER_COOLDOWN_NANOS = 15_000_000_000L; // 15s
     private static final int WORLDGEN_BURST_THRESHOLD = 4;
 
     private static final Object GC_LOCK = new Object();
@@ -52,10 +61,13 @@ public final class PillowMemoryGovernor {
     private static volatile boolean gcManaged;
     private static volatile boolean minFreeManaged;
     private static volatile boolean maxFreeManaged;
-    private static volatile int appliedMinFree = 5;
-    private static volatile int appliedMaxFree = 20;
+    private static volatile int appliedMinFree = IDLE_MIN_FREE;
+    private static volatile int appliedMaxFree = IDLE_MAX_FREE;
     private static volatile boolean periodicManaged;
     private static volatile boolean periodicPaused;
+    private static volatile String appliedPeriodic = "";
+    private static volatile boolean playersActive;
+    private static volatile long lastPlayerSeenNanos;
     private static volatile boolean worldgenBurstRelaxed;
     private static volatile long lastWorldgenEndNanos;
     private static long burstWindowStartNanos;
@@ -73,10 +85,10 @@ public final class PillowMemoryGovernor {
      * Must be invoked as early as possible (before Netty, Log4j, or Minecraft bootstrap).
      * Idempotent across bootstrap and main entrypoints.
      *
-     * <p>Note: On heaps &lt;= 1 GiB (or when direct launch is bypassed), HotSpot G1 heap-free ratios and
+     * <p>Note: On heaps &lt;= 1 GiB or low-core hosts (&lt;= 4 CPUs), HotSpot G1 heap-free ratios and
      * periodic GC are deferred until {@link #onServerReady()} so startup allocations do not thrash G1
-     * evacuation pauses; on &gt;= 1.5 GiB G1 heaps, the direct launcher injects 5%/20% at JVM startup
-     * unless overridden by operator flags.
+     * evacuation pauses; on &gt;= 5-CPU, &gt;= 1.5 GiB G1 heaps, the direct launcher injects 5%/20%
+     * with {@code -Dpillowmc.autoG1Ratios=true} so this governor can still relax ratios when players join.
      */
     public static void initEarly() {
         if (!INITIALIZED.compareAndSet(false, true)) {
@@ -133,10 +145,10 @@ public final class PillowMemoryGovernor {
             // Apply MinHeapFreeRatio BEFORE MaxHeapFreeRatio so 40/70 -> 5/20 never violates Min <= Max,
             // and check each proposed value against the effective opposite bound with per-option isolation.
             try {
-                if (isOptionAutomaticallyManageable(hs, vmArgs, "MinHeapFreeRatio")) {
+                if (isRatioManageable(hs, vmArgs, "MinHeapFreeRatio", IDLE_MIN_FREE)) {
                     int effectiveMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
-                    if (effectiveMax >= 5) {
-                        hs.setVMOption("MinHeapFreeRatio", "5");
+                    if (effectiveMax >= IDLE_MIN_FREE) {
+                        hs.setVMOption("MinHeapFreeRatio", Integer.toString(IDLE_MIN_FREE));
                         minManaged = true;
                     }
                 }
@@ -144,10 +156,10 @@ public final class PillowMemoryGovernor {
             }
 
             try {
-                if (isOptionAutomaticallyManageable(hs, vmArgs, "MaxHeapFreeRatio")) {
+                if (isRatioManageable(hs, vmArgs, "MaxHeapFreeRatio", IDLE_MAX_FREE)) {
                     int effectiveMin = readIntOption(hs, "MinHeapFreeRatio", 40);
-                    if (effectiveMin <= 20) {
-                        hs.setVMOption("MaxHeapFreeRatio", "20");
+                    if (effectiveMin <= IDLE_MAX_FREE) {
+                        hs.setVMOption("MaxHeapFreeRatio", Integer.toString(IDLE_MAX_FREE));
                         maxManaged = true;
                     }
                 }
@@ -156,7 +168,7 @@ public final class PillowMemoryGovernor {
 
             try {
                 if (isG1Active(hs) && isOptionAutomaticallyManageable(hs, vmArgs, "G1PeriodicGCInterval")) {
-                    hs.setVMOption("G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
+                    hs.setVMOption("G1PeriodicGCInterval", PERIODIC_MS_IDLE);
                     periodicOk = true;
                 }
             } catch (Throwable ignored) {
@@ -166,13 +178,44 @@ public final class PillowMemoryGovernor {
             // cannot observe periodicManaged=true and have its pause overwritten by false.
             minFreeManaged = minManaged;
             maxFreeManaged = maxManaged;
-            appliedMinFree = 5;
-            appliedMaxFree = 20;
+            appliedMinFree = IDLE_MIN_FREE;
+            appliedMaxFree = IDLE_MAX_FREE;
+            appliedPeriodic = periodicOk ? PERIODIC_MS_IDLE : "";
             periodicPaused = false;
+            playersActive = false;
             worldgenBurstRelaxed = false;
             periodicManaged = periodicOk;
             gcManaged = minManaged || maxManaged || periodicOk;
         }
+    }
+
+    private static boolean isRatioManageable(HotSpotDiagnosticMXBean hs, List<String> vmArgs, String optionName, int launcherDefaultValue) {
+        if (isOptionAutomaticallyManageable(hs, vmArgs, optionName)) {
+            return true;
+        }
+        // When PillowMC's own direct launcher injected the 5%/20% G1 ratios (verified by exact
+        // single CLI flag match + directLaunched + autoG1Ratios), retain governor ownership so
+        // ratios can still relax when real players connect.
+        if (!Boolean.getBoolean("pillowmc.directLaunched") || !Boolean.getBoolean("pillowmc.autoG1Ratios")) {
+            return false;
+        }
+        String needle = "-XX:" + optionName + "=";
+        String expectedVal = Integer.toString(launcherDefaultValue);
+        String expectedFlag = needle + expectedVal;
+        int matches = 0;
+        for (String arg : vmArgs) {
+            if (arg.startsWith(needle)) {
+                if (!expectedFlag.equals(arg)) {
+                    return false;
+                }
+                matches++;
+            }
+        }
+        if (matches != 1) {
+            return false;
+        }
+        VMOption opt = hs.getVMOption(optionName);
+        return opt != null && expectedVal.equals(opt.getValue() != null ? opt.getValue().trim() : null);
     }
 
     private static boolean isOptionAutomaticallyManageable(HotSpotDiagnosticMXBean hs, List<String> vmArgs, String optionName) {
@@ -256,8 +299,8 @@ public final class PillowMemoryGovernor {
 
     /**
      * Lightweight hook called around terrain generation tasks. When sustained or concurrent
-     * worldgen begins, temporarily relaxes governor-owned G1 ratios (5%/20%/2s -> 40%/70%/0)
-     * to prevent evacuation-pause thrashing on small heaps, then snaps back once idle.
+     * worldgen begins, pauses periodic GC and relaxes governor-owned G1 ratios on small heaps
+     * (&lt;= 1 GiB) or low-core hosts (&lt;= 4 CPUs) with active players, then restores once idle.
      */
     public static boolean onWorldgenChunkStart() {
         if (!enabled) {
@@ -297,43 +340,87 @@ public final class PillowMemoryGovernor {
         }
     }
 
+    private static void applyMinFreeLocked(HotSpotDiagnosticMXBean hs, int targetMin) {
+        if (!minFreeManaged) {
+            return;
+        }
+        int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
+        int nextMin = Math.min(targetMin, effMax);
+        if (setVmOption(hs, "MinHeapFreeRatio", Integer.toString(nextMin))) {
+            appliedMinFree = nextMin;
+        } else {
+            appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
+        }
+    }
+
+    private static void applyMaxFreeLocked(HotSpotDiagnosticMXBean hs, int targetMax) {
+        if (!maxFreeManaged) {
+            return;
+        }
+        int effMin = readIntOption(hs, "MinHeapFreeRatio", IDLE_MIN_FREE);
+        int nextMax = Math.max(targetMax, effMin);
+        if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
+            appliedMaxFree = nextMax;
+        } else {
+            appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+        }
+    }
+
+    /**
+     * Reconciles HotSpot manageable G1 options against the current (playersActive,
+     * worldgenBurstRelaxed, periodicPaused) state. Caller must hold {@link #GC_LOCK}.
+     */
+    private static void applyDesiredGcStateLocked(HotSpotDiagnosticMXBean hs) {
+        if (hs == null || !gcManaged) {
+            return;
+        }
+        final boolean largeHeap = Runtime.getRuntime().maxMemory() > 1024L * 1024L * 1024L;
+        final boolean lowCoreHost = Runtime.getRuntime().availableProcessors() <= 4;
+        final boolean relaxForBurst = worldgenBurstRelaxed && (!largeHeap || (playersActive && lowCoreHost));
+        final int targetMin;
+        final int targetMax;
+        if (relaxForBurst) {
+            targetMin = BURST_MIN_FREE;
+            targetMax = BURST_MAX_FREE;
+        } else if (playersActive) {
+            targetMin = ACTIVE_MIN_FREE;
+            targetMax = ACTIVE_MAX_FREE;
+        } else {
+            targetMin = IDLE_MIN_FREE;
+            targetMax = IDLE_MAX_FREE;
+        }
+
+        // Preserve MinHeapFreeRatio <= MaxHeapFreeRatio at every intermediate step:
+        // raise Max before Min; lower Min before Max.
+        if (targetMax > appliedMaxFree || targetMin > appliedMinFree) {
+            applyMaxFreeLocked(hs, targetMax);
+            applyMinFreeLocked(hs, targetMin);
+        } else {
+            applyMinFreeLocked(hs, targetMin);
+            applyMaxFreeLocked(hs, targetMax);
+        }
+
+        if (periodicManaged) {
+            final String targetPeriodic = (worldgenBurstRelaxed || periodicPaused)
+                    ? "0"
+                    : (playersActive ? PERIODIC_MS_ACTIVE_PLAYERS : PERIODIC_MS_IDLE);
+            if (!targetPeriodic.equals(appliedPeriodic)) {
+                if (setVmOption(hs, "G1PeriodicGCInterval", targetPeriodic)) {
+                    appliedPeriodic = targetPeriodic;
+                }
+            }
+        }
+    }
+
     private static void enterWorldgenBurst() {
         synchronized (GC_LOCK) {
             if (worldgenBurstRelaxed || !READY_GC_APPLIED.get() || !gcManaged) {
                 return;
             }
-            HotSpotDiagnosticMXBean hs = getHotSpotBean();
-            if (hs == null) {
-                return;
-            }
-            if (periodicManaged) {
-                setVmOption(hs, "G1PeriodicGCInterval", "0");
-            }
-            // Raise MaxHeapFreeRatio BEFORE MinHeapFreeRatio so Min <= Max always holds.
-            // On >1 GiB heaps, keep the 5%/20% free-ratio targets during worldgen bursts (only pausing periodic GC)
-            // so G1GC does not over-commit 400+ MiB of empty heap headroom; keep 40%/70% relaxation on <=1 GiB heaps.
-            final boolean largeHeap = Runtime.getRuntime().maxMemory() > 1024L * 1024L * 1024L;
-            if (!largeHeap) {
-                if (maxFreeManaged) {
-                    if (setVmOption(hs, "MaxHeapFreeRatio", "70")) {
-                        appliedMaxFree = 70;
-                    } else {
-                        appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
-                    }
-                }
-                if (minFreeManaged) {
-                    int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
-                    int nextMin = Math.min(40, effMax);
-                    if (setVmOption(hs, "MinHeapFreeRatio", Integer.toString(nextMin))) {
-                        appliedMinFree = nextMin;
-                    } else {
-                        appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
-                    }
-                }
-            }
             lastWorldgenEndNanos = System.nanoTime();
             worldgenBurstRelaxed = true;
             burstWindowCount = 0;
+            applyDesiredGcStateLocked(getHotSpotBean());
         }
     }
 
@@ -350,46 +437,58 @@ public final class PillowMemoryGovernor {
             // Dekker publish-then-recheck: clear worldgenBurstRelaxed BEFORE re-reading ACTIVE_WORLDGEN.
             // Any concurrent onWorldgenChunkStart() either incremented ACTIVE_WORLDGEN before this read
             // (so we abort the exit) or observes worldgenBurstRelaxed == false and waits on GC_LOCK
-            // to immediately re-enter burst once we finish restoring idle settings.
+            // to immediately re-enter burst once we finish restoring settings.
             worldgenBurstRelaxed = false;
             if (ACTIVE_WORLDGEN.get() > 0
                     || (System.nanoTime() - lastWorldgenEndNanos) < WORLDGEN_BURST_COOLDOWN_NANOS) {
                 worldgenBurstRelaxed = true;
                 return;
             }
-            HotSpotDiagnosticMXBean hs = getHotSpotBean();
-            if (hs != null) {
-                // Lower MinHeapFreeRatio BEFORE MaxHeapFreeRatio so Min <= Max always holds.
-                if (minFreeManaged) {
-                    if (setVmOption(hs, "MinHeapFreeRatio", "5")) {
-                        appliedMinFree = 5;
-                    } else {
-                        appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
-                    }
-                }
-                if (maxFreeManaged) {
-                    int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
-                    int nextMax = Math.max(20, effMin);
-                    if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
-                        appliedMaxFree = nextMax;
-                    } else {
-                        appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
-                    }
-                }
-                if (periodicManaged && !periodicPaused) {
-                    setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
-                }
-            }
+            applyDesiredGcStateLocked(getHotSpotBean());
             burstWindowCount = 0;
             exited = true;
         }
-        if (exited && nativeTrimAvailable) {
+        if (exited && nativeTrimAvailable && !playersActive) {
+            requestNativeTrimAsync();
+        }
+    }
+
+    private static void enterActivePlayers() {
+        lastPlayerSeenNanos = System.nanoTime();
+        synchronized (GC_LOCK) {
+            if (playersActive || !READY_GC_APPLIED.get()) {
+                return;
+            }
+            playersActive = true;
+            lastPlayerSeenNanos = System.nanoTime();
+            if (gcManaged) {
+                applyDesiredGcStateLocked(getHotSpotBean());
+            }
+        }
+    }
+
+    private static void tryExitActivePlayers(long nowNanos) {
+        if ((nowNanos - lastPlayerSeenNanos) < PLAYER_COOLDOWN_NANOS) {
+            return;
+        }
+        boolean exited = false;
+        synchronized (GC_LOCK) {
+            if (!playersActive || (System.nanoTime() - lastPlayerSeenNanos) < PLAYER_COOLDOWN_NANOS) {
+                return;
+            }
+            playersActive = false;
+            if (gcManaged) {
+                applyDesiredGcStateLocked(getHotSpotBean());
+            }
+            exited = true;
+        }
+        if (exited && nativeTrimAvailable && !worldgenBurstRelaxed) {
             requestNativeTrimAsync();
         }
     }
 
     /**
-     * PillowMC: immediately reclaims transient worldgen scratch and restores tight idle heap ratios
+     * PillowMC: immediately reclaims transient worldgen scratch and restores steady-state heap ratios
      * when a /pillow pregen job finishes and flushes, avoiding a 10+ second post-pregen RSS tail.
      */
     public static void onPregenFinished() {
@@ -405,70 +504,68 @@ public final class PillowMemoryGovernor {
                     if (ACTIVE_WORLDGEN.get() > 0) {
                         worldgenBurstRelaxed = true;
                     } else {
-                        HotSpotDiagnosticMXBean hs = getHotSpotBean();
-                        if (hs != null) {
-                            if (minFreeManaged) {
-                                if (setVmOption(hs, "MinHeapFreeRatio", "5")) {
-                                    appliedMinFree = 5;
-                                } else {
-                                    appliedMinFree = readIntOption(hs, "MinHeapFreeRatio", appliedMinFree);
-                                }
-                            }
-                            if (maxFreeManaged) {
-                                int effMin = readIntOption(hs, "MinHeapFreeRatio", 5);
-                                int nextMax = Math.max(20, effMin);
-                                if (setVmOption(hs, "MaxHeapFreeRatio", Integer.toString(nextMax))) {
-                                    appliedMaxFree = nextMax;
-                                } else {
-                                    appliedMaxFree = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
-                                }
-                            }
-                            if (periodicManaged && !periodicPaused) {
-                                setVmOption(hs, "G1PeriodicGCInterval", PERIODIC_MS_ACTIVE);
-                            }
-                        }
+                        applyDesiredGcStateLocked(getHotSpotBean());
                         burstWindowCount = 0;
                         exited = true;
                     }
                 }
             }
         }
-        if ((exited || !worldgenBurstRelaxed) && nativeTrimAvailable) {
+        if ((exited || !worldgenBurstRelaxed) && nativeTrimAvailable && !playersActive) {
             requestNativeTrimAsync();
         }
     }
 
     /**
-     * Lightweight per-tick hook. Runs only once every 32 ticks with zero allocations after server ready.
-     * Pauses periodic G1 uncommit cycles during heavy tick load and restores tight heap ratios after worldgen bursts.
+     * Backwards-compatible 2-arg tick hook (assumes 0 connected players).
      */
     public static void onServerTick(float smoothedTickMs, int tickCount) {
-        if (!enabled || !READY_GC_APPLIED.get() || (tickCount & 31) != 0) {
+        onServerTick(smoothedTickMs, tickCount, 0);
+    }
+
+    /**
+     * Lightweight per-tick hook. Zero allocations after server ready.
+     * Immediately relaxes GC headroom when the first player connects, pauses periodic G1 cycles
+     * under heavy tick load, and restores tight idle heap ratios once players disconnect and worldgen cools down.
+     */
+    public static void onServerTick(float smoothedTickMs, int tickCount, int onlinePlayers) {
+        if (!enabled || !READY_GC_APPLIED.get()) {
             return;
         }
+        boolean hasPlayers = onlinePlayers > 0;
+        if (hasPlayers && !playersActive) {
+            enterActivePlayers();
+        }
+        if ((tickCount & 31) != 0) {
+            return;
+        }
+        long nowNanos = System.nanoTime();
+        if (hasPlayers) {
+            lastPlayerSeenNanos = nowNanos;
+        } else if (playersActive) {
+            tryExitActivePlayers(nowNanos);
+        }
         if (worldgenBurstRelaxed) {
-            tryExitWorldgenBurst(System.nanoTime());
+            tryExitWorldgenBurst(nowNanos);
         }
         if (periodicManaged) {
-            if (!periodicPaused && smoothedTickMs >= 30.0F) {
+            if (!periodicPaused && smoothedTickMs >= 25.0F) {
                 synchronized (GC_LOCK) {
                     if (!periodicPaused) {
-                        setPeriodicGcInterval("0");
                         periodicPaused = true;
+                        applyDesiredGcStateLocked(getHotSpotBean());
                     }
                 }
-            } else if (periodicPaused && smoothedTickMs <= 20.0F) {
+            } else if (periodicPaused && smoothedTickMs <= 18.0F) {
                 synchronized (GC_LOCK) {
                     if (periodicPaused) {
                         periodicPaused = false;
-                        if (!worldgenBurstRelaxed) {
-                            setPeriodicGcInterval(PERIODIC_MS_ACTIVE);
-                        }
+                        applyDesiredGcStateLocked(getHotSpotBean());
                     }
                 }
             }
         }
-        if (nativeTrimAvailable && !worldgenBurstRelaxed && smoothedTickMs <= 20.0F && tickCount > 0 && (tickCount & 255) == 0) {
+        if (nativeTrimAvailable && !worldgenBurstRelaxed && !playersActive && smoothedTickMs <= 20.0F && tickCount > 0 && (tickCount & 255) == 0) {
             requestNativeTrimAsync();
         }
     }
@@ -487,13 +584,6 @@ public final class PillowMemoryGovernor {
             return true;
         } catch (Throwable ignored) {
             return false;
-        }
-    }
-
-    private static void setPeriodicGcInterval(String value) {
-        HotSpotDiagnosticMXBean hs = getHotSpotBean();
-        if (hs != null) {
-            setVmOption(hs, "G1PeriodicGCInterval", value);
         }
     }
 
@@ -565,11 +655,16 @@ public final class PillowMemoryGovernor {
         return worldgenBurstRelaxed;
     }
 
+    public static boolean isPlayersActive() {
+        return playersActive;
+    }
+
     public static String statusSummary() {
         if (!enabled) {
             return "off";
         }
         boolean burst = worldgenBurstRelaxed;
+        boolean active = playersActive;
         int curMin = appliedMinFree;
         int curMax = appliedMaxFree;
         StringBuilder sb = new StringBuilder("on(");
@@ -588,7 +683,9 @@ public final class PillowMemoryGovernor {
             if (wrotePart) {
                 sb.append(',');
             }
-            sb.append(burst ? "periodic=burst" : (periodicPaused ? "periodic=paused" : "periodic=2s"));
+            sb.append(burst ? "periodic=burst"
+                    : (periodicPaused ? "periodic=paused"
+                    : (active ? "periodic=30s" : "periodic=2s")));
             wrotePart = true;
         }
         if (!wrotePart) {
