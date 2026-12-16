@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 0c4a6d43a..c12be6d39 100644
+index 0c4a6d43a..ffd9c9cda 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -64,7 +64,26 @@ index 0c4a6d43a..c12be6d39 100644
  
          for (ServerLevel serverlevel2 : this.getAllLevels()) {
              if (serverlevel2 != null) {
-@@ -1118,6 +1133,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1085,6 +1100,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+     // Spigot End
+ 
++    // PillowMC: cap post-tick delayed-task drain budget when a tick already overruns its deadline
++    // while players are online (and not tick-sprinting). Vanilla adds a full +tickInterval (+50ms),
++    // turning a 60ms chunk-join spike into a 110ms+ lag death spiral on low-core hosts (e.g. Pi 4).
++    static final long OVERLOADED_PLAYER_DELAYED_TASK_BUDGET_NANOS = 5_000_000L;
++
++    static long computeDelayedTaskBudgetNanos(long tickIntervalNanos, int onlinePlayers, boolean sprinting) {
++        if (tickIntervalNanos <= 0L || sprinting || onlinePlayers <= 0) {
++            return Math.max(0L, tickIntervalNanos);
++        }
++        return Math.min(tickIntervalNanos, OVERLOADED_PLAYER_DELAYED_TASK_BUDGET_NANOS);
++    }
++
+     protected void runServer() {
+         try {
+             if (!this.initServer()) {
+@@ -1118,6 +1145,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                          this.lastOverloadWarningNanos = this.nextTickTimeNanos;
                      }
                  }
@@ -75,7 +94,18 @@ index 0c4a6d43a..c12be6d39 100644
                  // Spigot start
                  if ( tickCount++ % SAMPLE_INTERVAL == 0 )
                  {
-@@ -1178,7 +1197,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1149,7 +1180,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+                         profilerfiller.push("nextTickWait");
+                         this.mayHaveDelayedTasks = true;
+-                        this.delayedTasksMaxNextTickTimeNanos = Math.max(Util.getNanos() + i, this.nextTickTimeNanos);
++                        int pillowOnlinePlayers = this.playerList != null ? this.playerList.getPlayerCount() : 0;
++                        long pillowDelayedBudget = computeDelayedTaskBudgetNanos(i, pillowOnlinePlayers, flag);
++                        this.delayedTasksMaxNextTickTimeNanos = Math.max(Util.getNanos() + pillowDelayedBudget, this.nextTickTimeNanos);
+                         this.startMeasuringTaskExecutionTime();
+                         this.waitUntilNextTick();
+                         this.finishMeasuringTaskExecutionTime();
+@@ -1178,7 +1211,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                      this.endMetricsRecordingTick();
                  }
  
@@ -93,7 +123,7 @@ index 0c4a6d43a..c12be6d39 100644
                  JvmProfiler.INSTANCE.onServerTick(this.smoothedTickTimeMillis);
              }
          } catch (Throwable throwable2) {
-@@ -1421,6 +1449,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1421,6 +1463,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          SpigotTimings.serverTickTimer.startTiming(); // Spigot
          ++this.tickCount;
@@ -105,7 +135,7 @@ index 0c4a6d43a..c12be6d39 100644
          this.tickRateManager.tick();
          this.tickChildren(haveTime);
          if (i - this.lastServerStatus >= MinecraftServer.STATUS_EXPIRE_TIME_NANOS) {
-@@ -1433,6 +1466,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1433,6 +1480,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              this.autoSave();
          }
  
@@ -121,7 +151,7 @@ index 0c4a6d43a..c12be6d39 100644
          ProfilerFiller profilerfiller = Profiler.get();
  
          profilerfiller.push("tallying");
-@@ -1442,7 +1484,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1442,7 +1498,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.aggregatedTickTimesNanos -= this.tickTimesNanos[l];
          this.aggregatedTickTimesNanos += k;
          this.tickTimesNanos[l] = k;
@@ -139,7 +169,7 @@ index 0c4a6d43a..c12be6d39 100644
          this.logTickMethodTime(i);
          profilerfiller.pop();
          SpigotTimings.serverTickTimer.stopTiming(); // Spigot
-@@ -1633,9 +1685,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1633,9 +1699,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          profilerfiller.popPush("send chunks");
  
@@ -161,7 +191,7 @@ index 0c4a6d43a..c12be6d39 100644
          }
  
          profilerfiller.pop();
-@@ -1810,11 +1871,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1810,11 +1885,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.singleplayerProfile != null;
      }
  
@@ -200,7 +230,7 @@ index 0c4a6d43a..c12be6d39 100644
          } catch (CryptException cryptexception) {
              throw new IllegalStateException("Failed to generate key pair", cryptexception);
          }
-@@ -2003,9 +2090,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2003,9 +2104,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return 29999984;
      }
  
@@ -245,7 +275,7 @@ index 0c4a6d43a..c12be6d39 100644
      }
  
      @Override
-@@ -2556,6 +2677,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2556,6 +2691,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.worldData;
      }
  
