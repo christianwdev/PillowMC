@@ -41,6 +41,27 @@ python3 scripts/soak/deep_soak_driver.py \
   --scanner-src scripts/release/java/RegionIntegrityScanner.java
 ```
 
+For continuous repeating multi-version rotation across all 5 active versions (`--repeat 0` runs continuously until `SIGINT`/`SIGTERM` or a failure; use `--repeat 3` for a fixed number of cycles):
+
+```bash
+python3 scripts/soak/deep_soak_driver.py \
+  --versions 26.4,26.3,26.2,26.1.2,1.21.11 \
+  --jars-dir /tmp/w15_all5/jars \
+  --stock-jars-dir /tmp/w15_all5/jars \
+  --jdk25 /home/user/jdk25 \
+  --jdk21 /tmp/w15_all5/jdk21 \
+  --duration 1200 \
+  --heap-mb 4096 \
+  --bots 4 \
+  --repeat 0 \
+  --cooldown-sec 10 \
+  --work-dir /tmp/pillow_deep_soak_continuous \
+  --plugin-src scripts/soak/DeepSoakPlugin.java \
+  --scanner-src scripts/release/java/RegionIntegrityScanner.java
+```
+
+Passed repeating cycles automatically prune bulky world/bundler directories while preserving every cycle's `deep-soak-report.json` and updating `deep-soak-repeat-summary.json` atomically after each run; any failing cycle preserves its full world and logs intact.
+
 ## Hard Pass/Fail Invariants
 - Zero unhandled exceptions, zero disk/chunk I/O errors, zero Watchdog stalls, zero `CrashReport`s, zero Netty `LEAK:` lines
 - 100% lossless outbound compression + AES-CFB8 wire frame decryption/decompression (`libdeflate` v1.27 `PacketDeflater.tryEncode` verified active on both direct and heap buffers + zero per-channel `CompressionEncoder` JDK `Deflater` fallback + `PillowNativeAes` active on `26.1.2`–`26.4`; pure-Java `FastDeflater`/JDK zlib + JDK AES-CFB8 on `1.21.11`) & bidirectional inbound keepalive/batch-ack/tick-end verification with empty residual framing buffer on teardown
