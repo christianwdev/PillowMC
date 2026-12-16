@@ -1166,11 +1166,17 @@ public final class VerifyTerrainKernels {
             var dstBuf = DensityBuffer.createUnpooled(dstVol.size());
             var r = new Random(26413L);
             for (int i = 0; i < srcVol.size(); ++i) srcBuf.set(i, r.nextFloat(-2.0F, 2.0F));
-            // Inject IEEE-754 edge cases: -0.0F -> 1.0F and -3e38F -> 3e38F (overflow => f3 = +Inf => f3 * 0.0F = NaN at Y=0)
+            // Inject IEEE-754 edge cases:
+            // (0,0,0) = -0.0F with negative neighbors (-1.0F) so XZ interpolation preserves f1 == -0.0F (0x80000000),
+            // distinguishing vanilla `f1 + f3 * 0.0F` (+0.0F) from `out[pos] = f1` (-0.0F).
+            // (2,0,0) = -3e38F -> (2,1,0) = +3e38F (overflow => f3 = +Inf => f3 * 0.0F = NaN at Y=0).
             srcBuf.set(srcVol.indexUnchecked(0, 0, 0), -0.0F);
+            srcBuf.set(srcVol.indexUnchecked(1, 0, 0), -1.0F);
+            srcBuf.set(srcVol.indexUnchecked(0, 0, 1), -1.0F);
+            srcBuf.set(srcVol.indexUnchecked(1, 0, 1), -1.0F);
             srcBuf.set(srcVol.indexUnchecked(0, 1, 0), 1.0F);
-            srcBuf.set(srcVol.indexUnchecked(1, 0, 0), -3.0E38F);
-            srcBuf.set(srcVol.indexUnchecked(1, 1, 0), 3.0E38F);
+            srcBuf.set(srcVol.indexUnchecked(2, 0, 0), -3.0E38F);
+            srcBuf.set(srcVol.indexUnchecked(2, 1, 0), 3.0E38F);
             var mUpscale = polyCls.getMethod("doUpscale", planCls, planCls, planCls, DensityBuffer.class, DensityVolume.class, DensityBuffer.class, DensityVolume.class);
             mUpscale.invoke(upscaler, xPlan, yPlan, zPlan, dstBuf, dstVol, srcBuf, srcVol);
             float[] src = srcBuf.rawValues();
@@ -1199,11 +1205,17 @@ public final class VerifyTerrainKernels {
                     }
                 }
             }
-            // Explicit raw-bit checks on the injected -0.0F and overflow NaN points
+            // Explicit raw-bit checks: confirm intermediate f1 is -0.0F (0x80000000) while output is +0.0F (0x00000000),
+            // and overflow cell (2,0,0 -> ix=8,iy=0,iz=0) produces NaN.
+            float f1NegZeroCheck = 1.0F * (1.0F * src[srcVol.indexUnchecked(0, 0, 0)] + 0.0F * src[srcVol.indexUnchecked(1, 0, 0)])
+                    + 0.0F * (1.0F * src[srcVol.indexUnchecked(0, 0, 1)] + 0.0F * src[srcVol.indexUnchecked(1, 0, 1)]);
+            if (Float.floatToRawIntBits(f1NegZeroCheck) != 0x80000000) {
+                throw new AssertionError("Test setup broken: expected f1 == -0.0F, got bits=" + Integer.toHexString(Float.floatToRawIntBits(f1NegZeroCheck)));
+            }
             if (Float.floatToRawIntBits(dst[dstVol.indexUnchecked(0, 0, 0)]) != 0x00000000) {
                 throw new AssertionError("4x8x4 -0.0F at Y=0 must canonicalize to +0.0F like vanilla");
             }
-            if (!Float.isNaN(dst[dstVol.indexUnchecked(4, 0, 0)])) {
+            if (!Float.isNaN(dst[dstVol.indexUnchecked(8, 0, 0)])) {
                 throw new AssertionError("4x8x4 overflow (-3e38..3e38) at Y=0 must produce NaN like vanilla");
             }
             // Generic aligned 2x4x2 trilinear + 2D bilinear (NEAREST_NEIGHBOR Y=1)
@@ -1282,7 +1294,7 @@ public final class VerifyTerrainKernels {
                 if (!((Boolean) mCanBulk.invoke(pc))) {
                     throw new AssertionError("Expected canBulkPack4096() == true for bits=" + bits);
                 }
-                int distinct = Math.min(1 << bits, 20);
+                int distinct = Math.min(1 << bits, 64);
                 int[] mappedIds = new int[distinct];
                 for (int k = 0; k < distinct; ++k) {
                     mappedIds[k] = (Integer) mIdFor.invoke(pc, idMap.byId(k));
