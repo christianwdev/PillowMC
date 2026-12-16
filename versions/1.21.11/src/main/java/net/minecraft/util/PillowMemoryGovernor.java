@@ -318,12 +318,17 @@ public final class PillowMemoryGovernor {
                 setVmOption(hs, "G1PeriodicGCInterval", "0");
             }
             // Raise MaxHeapFreeRatio BEFORE MinHeapFreeRatio so Min <= Max always holds.
-            if (maxFreeManaged) {
-                setVmOption(hs, "MaxHeapFreeRatio", "70");
-            }
-            if (minFreeManaged) {
-                int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
-                setVmOption(hs, "MinHeapFreeRatio", Integer.toString(Math.min(40, effMax)));
+            // On >1 GiB heaps, keep the 5%/20% free-ratio targets during worldgen bursts (only pausing periodic GC)
+            // so G1GC does not over-commit 400+ MiB of empty heap headroom; keep 40%/70% relaxation on <=1 GiB heaps.
+            final boolean largeHeap = Runtime.getRuntime().maxMemory() > 1024L * 1024L * 1024L;
+            if (!largeHeap) {
+                if (maxFreeManaged) {
+                    setVmOption(hs, "MaxHeapFreeRatio", "70");
+                }
+                if (minFreeManaged) {
+                    int effMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
+                    setVmOption(hs, "MinHeapFreeRatio", Integer.toString(Math.min(40, effMax)));
+                }
             }
             lastWorldgenEndNanos = System.nanoTime();
             worldgenBurstRelaxed = true;
@@ -544,16 +549,17 @@ public final class PillowMemoryGovernor {
             return "off";
         }
         boolean burst = worldgenBurstRelaxed;
+        boolean ratiosRelaxed = burst && Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
         StringBuilder sb = new StringBuilder("on(");
         boolean wrotePart = false;
         if (minFreeManaged && maxFreeManaged) {
-            sb.append(burst ? "40%/70%" : "5%/20%");
+            sb.append(ratiosRelaxed ? "40%/70%" : "5%/20%");
             wrotePart = true;
         } else if (minFreeManaged) {
-            sb.append(burst ? "min=40%" : "min=5%");
+            sb.append(ratiosRelaxed ? "min=40%" : "min=5%");
             wrotePart = true;
         } else if (maxFreeManaged) {
-            sb.append(burst ? "max=70%" : "max=20%");
+            sb.append(ratiosRelaxed ? "max=70%" : "max=20%");
             wrotePart = true;
         }
         if (periodicManaged) {

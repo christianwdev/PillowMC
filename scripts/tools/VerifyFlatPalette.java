@@ -28,6 +28,7 @@ public final class VerifyFlatPalette {
         verifySnapshot(registry, strategy, false);
         verifySnapshot(registry, strategy, true);
         verifyRows(registry, strategy);
+        verifyCompactLinear(registry, ids, strategy);
         verifyWidePalettes(registry, ids, strategy);
         verifyBitStorageKernels();
         verifyReentrantScratchIsolation(registry, strategy);
@@ -85,7 +86,10 @@ public final class VerifyFlatPalette {
             // Keep the original disposable-array ownership check on an uncompressed section.
             for (int i = 2; i < 255; i++) words[i] = (i & 3) | ((i & 12) << 2) | ((i & 48) << 4) | ((i & 192) << 6);
         }
-        var live = PalettedContainer.unpackDirect(strategy, List.of(a, b, a, entries[4]), words);
+        // Use a 10-entry 4-bit LinearPalette (indices 0..9) so both uncompressed fast4BitRaw reuse
+        // and 4-bit PackedRows isolation remain exercised alongside duplicate-entry collapsing (a, b, a).
+        var paletteList = List.of(a, b, a, entries[4], entries[5], entries[6], entries[7], entries[8], entries[9], entries[10]);
+        var live = PalettedContainer.unpackDirect(strategy, paletteList, words);
         var snapshot = live.copy();
         if ((snapshot.packedRows() != null) != compact) throw new AssertionError("Unexpected snapshot representation");
         var field = PalettedContainer.class.getDeclaredField("data");
@@ -238,6 +242,120 @@ public final class VerifyFlatPalette {
         if (fastUniform.rawStorage() != null || fastUniform.paletteEntries().size() != 1
                 || fastUniform.paletteEntries().get(0) != entries[5])
             throw new AssertionError("packFourBitPackedRows failed to collapse uniform PackedRows to null storage");
+    }
+
+    private static void verifyCompactLinear(Object[] entries, IdMapper<Object> ids, Strategy<Object> strategy) throws Exception {
+        // Verify 1/2/3-bit CompactLinear block containers (both PackedRows and SimpleBitStorage)
+        // produce byte-exact 4-bit Vanilla wire packets and 4-bit Anvil disk storage.
+        Random rng = new Random(150015L);
+        for (int bits : new int[]{1, 2, 3}) {
+            int palSize = 1 << bits;
+            List<Object> pal = Arrays.asList(entries).subList(0, palSize);
+            for (boolean noisy : new boolean[]{false, true}) {
+                // Build canonical 4-bit disk raw array
+                long[] raw4 = new long[256];
+                int[] expectedCells = new int[4096];
+                int[] expectedCounts = new int[palSize];
+                for (int i = 0; i < 4096; ++i) {
+                    int id = noisy ? rng.nextInt(palSize) : ((i >>> 8) + (i & 1)) % palSize;
+                    expectedCells[i] = id;
+                    expectedCounts[id]++;
+                    raw4[i >>> 4] |= ((long) id) << ((i & 15) << 2);
+                }
+                var loaded = PalettedContainer.unpackDirect(strategy, pal, raw4.clone());
+                if (loaded == null) {
+                    throw new AssertionError("CompactLinear unpackDirect returned null for bits=" + bits);
+                }
+                if (loaded.bitsPerEntry() != bits) {
+                    throw new AssertionError("Expected CompactLinear bits=" + bits + ", got " + loaded.bitsPerEntry());
+                }
+                // Verify every single one of 4096 cells (including index >= 2540 for 3-bit div21)
+                for (int i = 0; i < 4096; ++i) {
+                    if (loaded.get(i) != entries[expectedCells[i]]) {
+                        throw new AssertionError("CompactLinear get mismatch bits=" + bits + " noisy=" + noisy + " idx=" + i);
+                    }
+                }
+                // Verify count() histogram
+                int[] gotCounts = new int[palSize];
+                loaded.count((v, c) -> gotCounts[pal.indexOf(v)] += c);
+                if (!Arrays.equals(expectedCounts, gotCounts)) {
+                    throw new AssertionError("CompactLinear count mismatch bits=" + bits + " noisy=" + noisy);
+                }
+                // Build expected Vanilla 4-bit wire packet explicitly
+                FriendlyByteBuf refBuf = new FriendlyByteBuf(Unpooled.buffer());
+                byte[] refWire;
+                try {
+                    refBuf.writeByte(4);
+                    refBuf.writeVarInt(palSize);
+                    for (int p = 0; p < palSize; ++p) refBuf.writeVarInt(ids.getId(pal.get(p)));
+                    refBuf.writeFixedSizeLongArray(raw4);
+                    refWire = new byte[refBuf.readableBytes()];
+                    refBuf.readBytes(refWire);
+                } finally {
+                    refBuf.release();
+                }
+                byte[] heapWire = encode(loaded);
+                if (loaded.getSerializedSize() != refWire.length || !Arrays.equals(refWire, heapWire)) {
+                    throw new AssertionError("CompactLinear heap wire mismatch bits=" + bits + " noisy=" + noisy);
+                }
+                FriendlyByteBuf direct = new FriendlyByteBuf(Unpooled.directBuffer());
+                try {
+                    loaded.write(direct);
+                    byte[] directWire = new byte[direct.readableBytes()];
+                    direct.readBytes(directWire);
+                    if (!Arrays.equals(refWire, directWire)) {
+                        throw new AssertionError("CompactLinear direct wire mismatch bits=" + bits + " noisy=" + noisy);
+                    }
+                } finally {
+                    direct.release();
+                }
+                // Round-trip wire read() back into a fresh container
+                var decoded = new PalettedContainer<>(entries[0], strategy);
+                FriendlyByteBuf in = new FriendlyByteBuf(Unpooled.wrappedBuffer(heapWire));
+                try {
+                    decoded.read(in);
+                    if (in.isReadable() || !Arrays.equals(refWire, encode(decoded))) {
+                        throw new AssertionError("CompactLinear wire read roundtrip mismatch bits=" + bits);
+                    }
+                } finally {
+                    in.release();
+                }
+                // Verify disk pack / packFast / takePackedSnapshot produce standard 4-bit NBT
+                verifyStorage(loaded, strategy);
+                // Verify resize out of CompactLinear (up through 5-bit HashMapPalette)
+                var grown = loaded.copy();
+                for (int next = palSize; next <= 17; ++next) {
+                    grown.set(next & 15, next >>> 8, (next >>> 4) & 15, entries[next]);
+                    if (grown.get(next & 15, next >>> 8, (next >>> 4) & 15) != entries[next]) {
+                        throw new AssertionError("CompactLinear resize lost cell at palSize=" + next);
+                    }
+                }
+                for (int i = 18; i < 4096; ++i) {
+                    if (grown.get(i) != entries[expectedCells[i]]) {
+                        throw new AssertionError("CompactLinear resize corrupted untouched cell " + i);
+                    }
+                }
+            }
+        }
+        // Verify out-of-range index in 4-bit disk array for 2-entry palette is rejected cleanly
+        long[] badRaw = new long[256];
+        badRaw[100] = 0x2L; // index 2 is out of bounds for 2-entry palette
+        if (PalettedContainer.unpackDirect(strategy, List.of(entries[0], entries[1]), badRaw) != null) {
+            throw new AssertionError("CompactLinear accepted out-of-range disk palette index");
+        }
+        // Verify duplicate-object identity collapsing in 2-bit CompactLinear takePackedSnapshot
+        Object da = new String("dup"), db = new String("dup");
+        long[] dupWords = new long[256];
+        Arrays.fill(dupWords, 0x3120312031203120L);
+        var dupLive = PalettedContainer.unpackDirect(strategy, List.of(da, db, da, entries[4]), dupWords);
+        if (dupLive == null || dupLive.bitsPerEntry() != 2) {
+            throw new AssertionError("Expected 2-bit CompactLinear for 4-entry duplicate palette");
+        }
+        var dupSnap = dupLive.copy().takePackedSnapshot(strategy);
+        if (dupSnap.paletteEntries().size() != 3 || dupSnap.paletteEntries().get(0) != da
+                || dupSnap.paletteEntries().get(1) != db || dupSnap.rawStorage() == null || dupSnap.rawStorage().length != 256) {
+            throw new AssertionError("CompactLinear duplicate collapse mismatch");
+        }
     }
 
     private static void verifyBitStorageKernels() {

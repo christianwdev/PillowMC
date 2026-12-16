@@ -1,30 +1,33 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java
-index d3c0959..3de1da4 100644
+index d3c0959..d148c8b 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/DensityBufferArena.java
-@@ -2,14 +2,91 @@ package net.minecraft.world.level.levelgen.densityfunction;
+@@ -2,14 +2,117 @@ package net.minecraft.world.level.levelgen.densityfunction;
  
  public interface DensityBufferArena {
  
-+    // PillowMC: thread-local power-of-2 bucketed ScopedDensityBuffer pool (eliminates ~7.7% of all worldgen allocations)
++    // PillowMC: thread-local power-of-2 + exact 16x384x16 chunk bucketed ScopedDensityBuffer pool
++    // (eliminates worldgen allocations while keeping retained float[] footprint bounded across 24+ worker threads)
      DensityBufferArena GLOBAL = new DensityBufferArena() {
 +        private static final int MIN_SHIFT = 6;  // 64 floats
 +        private static final int MAX_SHIFT = 18; // 262,144 floats
 +        private static final int BUCKET_COUNT = MAX_SHIFT - MIN_SHIFT + 1;
-+        // PillowMC: size-tiered per-thread retention caps (smaller caps for large 128 KiB-1 MiB buffers)
++        // Exact full Overworld chunk density volume (16 * 384 * 16 = 98,304 floats = 384 KiB instead of 512 KiB)
++        private static final int EXACT_CHUNK_SIZE = 98_304;
 +        private static final boolean LOW_HEAP = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
++        private static final int EXACT_CHUNK_CAP = LOW_HEAP ? 2 : 6;
 +        private static final int[] BUCKET_CAPS = buildBucketCaps();
 +
 +        private static int[] buildBucketCaps() {
 +            int[] caps = new int[BUCKET_COUNT];
 +            for (int b = 0; b < BUCKET_COUNT; b++) {
 +                int shift = MIN_SHIFT + b;
-+                if (shift <= 14) {
++                if (shift <= 12) {
 +                    caps[b] = LOW_HEAP ? 4 : 24;
-+                } else if (shift == 15) {
++                } else if (shift <= 14) {
 +                    caps[b] = LOW_HEAP ? 2 : 12;
 +                } else {
-+                    caps[b] = LOW_HEAP ? 2 : 6;
++                    caps[b] = LOW_HEAP ? 1 : 6;
 +                }
 +            }
 +            return caps;
@@ -33,6 +36,8 @@ index d3c0959..3de1da4 100644
 +        private static final class Pool {
 +            final ScopedDensityBuffer[][] buckets;
 +            final int[] counts = new int[BUCKET_COUNT];
++            final ScopedDensityBuffer[] chunkExact = new ScopedDensityBuffer[EXACT_CHUNK_CAP];
++            int chunkExactCount;
 +
 +            Pool() {
 +                this.buckets = new ScopedDensityBuffer[BUCKET_COUNT][];
@@ -55,6 +60,18 @@ index d3c0959..3de1da4 100644
 +
          @Override
          public ScopedDensityBuffer acquire(int size) {
++            if (size > 65_536 && size <= EXACT_CHUNK_SIZE) {
++                Pool pool = this.pools.get();
++                int c = pool.chunkExactCount;
++                if (c > 0) {
++                    ScopedDensityBuffer buf = pool.chunkExact[--c];
++                    pool.chunkExact[c] = null;
++                    pool.chunkExactCount = c;
++                    buf.restore(size);
++                    return buf;
++                }
++                return new ScopedDensityBuffer(this, EXACT_CHUNK_SIZE, size);
++            }
 +            int bucket = bucketFor(size);
 +            if (bucket >= 0) {
 +                Pool pool = this.pools.get();
@@ -78,6 +95,15 @@ index d3c0959..3de1da4 100644
 -        public void release(ScopedDensityBuffer buffer) {}
 +        public void release(ScopedDensityBuffer buffer) {
 +            int cap = buffer.capacity();
++            if (cap == EXACT_CHUNK_SIZE) {
++                Pool pool = this.pools.get();
++                int c = pool.chunkExactCount;
++                if (c < EXACT_CHUNK_CAP) {
++                    pool.chunkExact[c] = buffer;
++                    pool.chunkExactCount = c + 1;
++                }
++                return;
++            }
 +            if (cap < (1 << MIN_SHIFT) || cap > (1 << MAX_SHIFT) || (cap & (cap - 1)) != 0) {
 +                return;
 +            }

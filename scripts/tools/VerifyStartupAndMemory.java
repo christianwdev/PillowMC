@@ -2620,7 +2620,16 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     "Non-G1 SerialGC burst mismatch: " + r7);
             check(!r7.contains("periodic="), "Non-G1 statusSummary must not report periodic: " + r7);
             probesRun++;
-            checks += 20;
+
+            // Case 8 (Wave 15): Large heap (> 1 GiB, -Xmx2G) -> ratios stay 5/20 during worldgen burst (no 40/70 expansion),
+            // while G1PeriodicGCInterval still pauses to 0 during burst and resumes to 2000 after cooldown.
+            String r8 = runForkedProbe(javaBin, probeCp, List.of("-Xmx2G", "-XX:+UseG1GC"));
+            check(r8.startsWith("PROBE|40|70|0|false|5|20|2000|true|0|0|2000|on(5%/20%,periodic=2s"),
+                    "Large-heap G1 deferred governor mismatch: " + r8);
+            check(r8.contains("|BURST|true|5|20|0|true|0|true|5|20|2000|true|on(5%/20%,periodic=burst"),
+                    "Large-heap G1 burst must keep 5%/20% ratios while pausing periodic GC: " + r8);
+            probesRun++;
+            checks += 22;
         } finally {
             try (Stream<Path> walk = Files.walk(probeDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {
@@ -2731,7 +2740,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check((Long) initM.invoke(null, 256L * mib, 16L * mib, true, false) == 128L, "256 MiB max must target 128 MiB"); launcherCount++;
             check((Long) initM.invoke(null, 512L * mib, 16L * mib, true, false) == 256L, "512 MiB max must target 256 MiB"); launcherCount++;
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, false) == 256L, "1024 MiB max must clamp to 256 MiB"); launcherCount++;
-            check((Long) initM.invoke(null, 1024L * mib, 300L * mib, true, false) == 0L, "Must never shrink larger ergonomic initial heap"); launcherCount++;
+            check((Long) initM.invoke(null, 1024L * mib, 300L * mib, true, false) == 0L, "Must never shrink larger ergonomic initial heap on <=1 GiB"); launcherCount++;
+            check((Long) initM.invoke(null, 1536L * mib, 1024L * mib, true, false) == 256L, "Large heap (>=1.5 GiB) with oversized ergonomic initial heap must cap to 256 MiB"); launcherCount++;
+            check((Long) initM.invoke(null, 8192L * mib, 1024L * mib, true, true) == 0L, "Explicit initial heap on large heap must NOT be overridden"); launcherCount++;
+            check((Long) initM.invoke(null, 8192L * mib, 256L * mib, true, false) == 0L, "Already 256 MiB initial heap on large heap must skip injection"); launcherCount++;
             check((Long) initM.invoke(null, 1024L * mib, -1L, true, false) == 0L, "Unknown negative initial heap must fail closed"); launcherCount++;
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, false, false) == 0L, "autoMemory=false must skip initial heap"); launcherCount++;
             check((Long) initM.invoke(null, 1024L * mib, 16L * mib, true, true) == 0L, "Explicit initial heap must skip injection"); launcherCount++;
@@ -2757,6 +2769,44 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             check(fpA.equals(fpA2), "AOT fingerprint must be deterministic"); launcherCount++;
             check(!fpA.equals(fpB), "AOT fingerprint must reflect injected InitialHeapSize changes"); launcherCount++;
             check(!fpA.equals(fpACompact), "AOT fingerprint must distinguish +UseCompactObjectHeaders from -UseCompactObjectHeaders"); launcherCount++;
+
+            // Wave 15: low-RSS G1GC sizing and high-core GC thread cap helpers
+            Method lowRssM = bootMain.getDeclaredMethod("shouldTuneG1LowRss",
+                    long.class, boolean.class, boolean.class, boolean.class, boolean.class);
+            Method capGcM = bootMain.getDeclaredMethod("shouldCapHighCoreG1Threads",
+                    int.class, long.class, boolean.class, boolean.class, boolean.class, boolean.class);
+            Method appendLowRssM = bootMain.getDeclaredMethod("appendLowRssG1Flags",
+                    List.class, StringBuilder.class, boolean.class, boolean.class);
+            lowRssM.setAccessible(true);
+            capGcM.setAccessible(true);
+            appendLowRssM.setAccessible(true);
+            check(!(Boolean) lowRssM.invoke(null, 1024L * mib, true, true, true, false), "1 GiB heap must skip low-RSS G1 sizing"); launcherCount++;
+            check((Boolean) lowRssM.invoke(null, 1536L * mib, true, true, true, false), "1.5 GiB G1 heap must enable low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, false, true, true, false), "autoMemory=false must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, true, false, true, false), "lowRssGc=false must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, true, true, false, false), "Non-G1 collector must skip low-RSS G1 sizing"); launcherCount++;
+            check(!(Boolean) lowRssM.invoke(null, 8192L * mib, true, true, true, true), "Explicit G1 sizing flag must skip low-RSS G1 sizing"); launcherCount++;
+
+            check(!(Boolean) capGcM.invoke(null, 15, 8192L * mib, true, true, true, false), "15 CPUs must not cap GC threads"); launcherCount++;
+            check((Boolean) capGcM.invoke(null, 16, 8192L * mib, true, true, true, false), "16+ CPUs on >=1.5 GiB G1 heap must cap GC threads"); launcherCount++;
+            check(!(Boolean) capGcM.invoke(null, 24, 1024L * mib, true, true, true, false), "1 GiB heap must not cap GC threads"); launcherCount++;
+            check(!(Boolean) capGcM.invoke(null, 24, 8192L * mib, true, true, true, true), "Explicit GC thread flag must not be overridden"); launcherCount++;
+
+            List<String> lowCmd = new ArrayList<>();
+            StringBuilder lowSig = new StringBuilder("-Xmx8G");
+            appendLowRssM.invoke(null, lowCmd, lowSig, true, true);
+            check(lowCmd.equals(List.of(
+                    "-XX:MinHeapFreeRatio=5",
+                    "-XX:MaxHeapFreeRatio=20",
+                    "-XX:GCTimeRatio=1",
+                    "-XX:G1ReservePercent=5",
+                    "-XX:InitiatingHeapOccupancyPercent=10",
+                    "-XX:G1HeapWastePercent=2",
+                    "-XX:ParallelGCThreads=8",
+                    "-XX:ConcGCThreads=2"
+            )), "Unexpected Wave 15 low-RSS G1 flags: " + lowCmd); launcherCount++;
+            check(lowSig.toString().contains("+LowRss2") && lowSig.toString().contains("+Gc8_2"),
+                    "Wave 15 gcSig must include +LowRss2 and +Gc8_2: " + lowSig); launcherCount++;
 
             // Wave 14: JDK 25 Auto-AOT JEP 515 worldgen flags (workaround for AOTInvokeDynamicLinking 256 KiB humongous abort + eager AOT replay)
             Method aotFlagsM = null;
