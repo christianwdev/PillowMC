@@ -67,6 +67,7 @@ public final class PillowMemoryGovernor {
     private static volatile boolean periodicPaused;
     private static volatile String appliedPeriodic = "";
     private static volatile boolean playersActive;
+    private static volatile boolean lastTickHadPlayers;
     private static volatile long lastPlayerSeenNanos;
     private static volatile boolean worldgenBurstRelaxed;
     private static volatile long lastWorldgenEndNanos;
@@ -144,8 +145,9 @@ public final class PillowMemoryGovernor {
 
             // Apply MinHeapFreeRatio BEFORE MaxHeapFreeRatio so 40/70 -> 5/20 never violates Min <= Max,
             // and check each proposed value against the effective opposite bound with per-option isolation.
+            boolean launcherOwnedPair = isLauncherOwnedRatioPair(hs, vmArgs);
             try {
-                if (isRatioManageable(hs, vmArgs, "MinHeapFreeRatio", IDLE_MIN_FREE)) {
+                if (launcherOwnedPair || isOptionAutomaticallyManageable(hs, vmArgs, "MinHeapFreeRatio")) {
                     int effectiveMax = readIntOption(hs, "MaxHeapFreeRatio", 70);
                     if (effectiveMax >= IDLE_MIN_FREE) {
                         hs.setVMOption("MinHeapFreeRatio", Integer.toString(IDLE_MIN_FREE));
@@ -156,7 +158,7 @@ public final class PillowMemoryGovernor {
             }
 
             try {
-                if (isRatioManageable(hs, vmArgs, "MaxHeapFreeRatio", IDLE_MAX_FREE)) {
+                if (launcherOwnedPair || isOptionAutomaticallyManageable(hs, vmArgs, "MaxHeapFreeRatio")) {
                     int effectiveMin = readIntOption(hs, "MinHeapFreeRatio", 40);
                     if (effectiveMin <= IDLE_MAX_FREE) {
                         hs.setVMOption("MaxHeapFreeRatio", Integer.toString(IDLE_MAX_FREE));
@@ -183,24 +185,28 @@ public final class PillowMemoryGovernor {
             appliedPeriodic = periodicOk ? PERIODIC_MS_IDLE : "";
             periodicPaused = false;
             playersActive = false;
+            lastTickHadPlayers = false;
             worldgenBurstRelaxed = false;
             periodicManaged = periodicOk;
             gcManaged = minManaged || maxManaged || periodicOk;
         }
     }
 
-    private static boolean isRatioManageable(HotSpotDiagnosticMXBean hs, List<String> vmArgs, String optionName, int launcherDefaultValue) {
-        if (isOptionAutomaticallyManageable(hs, vmArgs, optionName)) {
-            return true;
-        }
-        // When PillowMC's own direct launcher injected the 5%/20% G1 ratios (verified by exact
-        // single CLI flag match + directLaunched + autoG1Ratios), retain governor ownership so
-        // ratios can still relax when real players connect.
+    private static boolean isLauncherOwnedRatioPair(HotSpotDiagnosticMXBean hs, List<String> vmArgs) {
+        // When PillowMC's own direct launcher injected the exact 5%/20% G1 ratio pair (verified by
+        // directLaunched + autoG1Ratios + exact unique CLI flags + exact live values for BOTH bounds),
+        // retain governor ownership so ratios can still relax when real players connect.
+        // Requiring both bounds together prevents mixed operator flags (e.g. Min=5, Max=45) from being reclaimed.
         if (!Boolean.getBoolean("pillowmc.directLaunched") || !Boolean.getBoolean("pillowmc.autoG1Ratios")) {
             return false;
         }
+        return matchesExactSingleLiveFlag(hs, vmArgs, "MinHeapFreeRatio", IDLE_MIN_FREE)
+                && matchesExactSingleLiveFlag(hs, vmArgs, "MaxHeapFreeRatio", IDLE_MAX_FREE);
+    }
+
+    private static boolean matchesExactSingleLiveFlag(HotSpotDiagnosticMXBean hs, List<String> vmArgs, String optionName, int expectedInt) {
         String needle = "-XX:" + optionName + "=";
-        String expectedVal = Integer.toString(launcherDefaultValue);
+        String expectedVal = Integer.toString(expectedInt);
         String expectedFlag = needle + expectedVal;
         int matches = 0;
         for (String arg : vmArgs) {
@@ -390,9 +396,11 @@ public final class PillowMemoryGovernor {
             targetMax = IDLE_MAX_FREE;
         }
 
-        // Preserve MinHeapFreeRatio <= MaxHeapFreeRatio at every intermediate step:
-        // raise Max before Min; lower Min before Max.
-        if (targetMax > appliedMaxFree || targetMin > appliedMinFree) {
+        // Preserve MinHeapFreeRatio <= MaxHeapFreeRatio at every intermediate step using LIVE VM
+        // bounds (not cached values) so external jcmd ratio changes still reconcile cleanly to target:
+        // if targetMax >= liveMax (or targetMin > liveMax), raise Max before Min; else lower Min before Max.
+        int liveMax = readIntOption(hs, "MaxHeapFreeRatio", appliedMaxFree);
+        if (targetMax >= liveMax || targetMin > liveMax) {
             applyMaxFreeLocked(hs, targetMax);
             applyMinFreeLocked(hs, targetMin);
         } else {
@@ -533,20 +541,32 @@ public final class PillowMemoryGovernor {
             return;
         }
         boolean hasPlayers = onlinePlayers > 0;
-        if (hasPlayers && !playersActive) {
-            enterActivePlayers();
+        if (hasPlayers) {
+            if (!playersActive) {
+                enterActivePlayers();
+            } else if (!lastTickHadPlayers) {
+                // Reconnect during disconnect cooldown immediately resets the 15s idle timer
+                // even on non-32nd ticks.
+                lastPlayerSeenNanos = System.nanoTime();
+            }
+            lastTickHadPlayers = true;
+        } else {
+            lastTickHadPlayers = false;
+            if (playersActive) {
+                // Check disconnect cooldown BEFORE the (tickCount & 31) sampling gate so
+                // pause-when-empty-seconds freezing this.tickCount cannot trap active-player ratios forever.
+                tryExitActivePlayers(System.nanoTime());
+            }
+        }
+        if (worldgenBurstRelaxed && ACTIVE_WORLDGEN.get() == 0) {
+            // Also check burst cooldown before the tickCount sampling gate in case tickCount pauses while empty.
+            tryExitWorldgenBurst(System.nanoTime());
         }
         if ((tickCount & 31) != 0) {
             return;
         }
-        long nowNanos = System.nanoTime();
         if (hasPlayers) {
-            lastPlayerSeenNanos = nowNanos;
-        } else if (playersActive) {
-            tryExitActivePlayers(nowNanos);
-        }
-        if (worldgenBurstRelaxed) {
-            tryExitWorldgenBurst(nowNanos);
+            lastPlayerSeenNanos = System.nanoTime();
         }
         if (periodicManaged) {
             if (!periodicPaused && smoothedTickMs >= 25.0F) {

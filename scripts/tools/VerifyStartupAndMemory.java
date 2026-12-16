@@ -2570,10 +2570,15 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "      if (!ePer.equals(hs.getVMOption(\"G1PeriodicGCInterval\").getValue())) concOk = false;\n"
                   + "      if (!readySummary.equals(PillowMemoryGovernor.statusSummary())) concOk = false;\n"
                   + "    } catch (Throwable t) { concOk = false; }\n"
-                  + "    // Wave 17: active-player relaxation (immediate on tick 1), load pause, and 15s disconnect cooldown\n"
-                  + "    boolean pJoinOn = false, pStillOn = false, pOffAfterCd = false;\n"
+                  + "    // Wave 17: active-player relaxation (immediate on tick 1), external high-ratio reconciliation,\n"
+                  + "    // overlapping player+worldgen burst, reconnect-during-cooldown, and frozen non-32 tickCount exit\n"
+                  + "    boolean pJoinOn = false, pStillOn = false, pReconnectHeld = false, pOverlapOk = false, pOffFrozenTick = false;\n"
                   + "    String pJoinMin = \"\", pJoinMax = \"\", pJoinPer = \"\", pPausePer = \"\", pResPer = \"\", pEndMin = \"\", pEndMax = \"\", pEndPer = \"\", pJoinSummary = \"\";\n"
                   + "    if (Boolean.getBoolean(\"pillow.test.players\")) {\n"
+                  + "      if (Boolean.getBoolean(\"pillow.test.externalHigh\")) {\n"
+                  + "        hs.setVMOption(\"MaxHeapFreeRatio\", \"80\");\n"
+                  + "        hs.setVMOption(\"MinHeapFreeRatio\", \"60\");\n"
+                  + "      }\n"
                   + "      PillowMemoryGovernor.onServerTick(10.0F, 1, 1);\n"
                   + "      pJoinOn = PillowMemoryGovernor.isPlayersActive();\n"
                   + "      pJoinMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
@@ -2584,20 +2589,43 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                   + "      pPausePer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
                   + "      PillowMemoryGovernor.onServerTick(10.0F, 2144, 1);\n"
                   + "      pResPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
+                  + "      // Overlapping player + worldgen burst: periodic pauses to 0, then exits on non-32 tick back to 30000 (not 2000)\n"
+                  + "      boolean ob1 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "      boolean ob2 = PillowMemoryGovernor.onWorldgenChunkStart();\n"
+                  + "      boolean obPaused = \"0\".equals(hs.getVMOption(\"G1PeriodicGCInterval\").getValue());\n"
+                  + "      PillowMemoryGovernor.onWorldgenChunkEnd(ob2);\n"
+                  + "      PillowMemoryGovernor.onWorldgenChunkEnd(ob1);\n"
+                  + "      try {\n"
+                  + "        java.lang.reflect.Field fw = PillowMemoryGovernor.class.getDeclaredField(\"lastWorldgenEndNanos\");\n"
+                  + "        fw.setAccessible(true);\n"
+                  + "        fw.setLong(null, System.nanoTime() - 15_000_000_000L);\n"
+                  + "      } catch (Throwable ignored) {}\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2145, 1);\n"
+                  + "      pOverlapOk = obPaused && !PillowMemoryGovernor.isWorldgenBurstRelaxed() && \"30000\".equals(hs.getVMOption(\"G1PeriodicGCInterval\").getValue());\n"
+                  + "      // Disconnect + reconnect during cooldown on non-32 tick must reset cooldown\n"
                   + "      PillowMemoryGovernor.onServerTick(10.0F, 2176, 0);\n"
                   + "      pStillOn = PillowMemoryGovernor.isPlayersActive();\n"
                   + "      try {\n"
                   + "        java.lang.reflect.Field fp = PillowMemoryGovernor.class.getDeclaredField(\"lastPlayerSeenNanos\");\n"
                   + "        fp.setAccessible(true);\n"
+                  + "        fp.setLong(null, System.nanoTime() - 14_000_000_000L);\n"
+                  + "      } catch (Throwable ignored) {}\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2177, 1);\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2178, 0);\n"
+                  + "      pReconnectHeld = PillowMemoryGovernor.isPlayersActive();\n"
+                  + "      // Frozen non-32 tickCount (simulating pause-when-empty-seconds) MUST still exit after 15s cooldown\n"
+                  + "      try {\n"
+                  + "        java.lang.reflect.Field fp = PillowMemoryGovernor.class.getDeclaredField(\"lastPlayerSeenNanos\");\n"
+                  + "        fp.setAccessible(true);\n"
                   + "        fp.setLong(null, System.nanoTime() - 20_000_000_000L);\n"
                   + "      } catch (Throwable ignored) {}\n"
-                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2208, 0);\n"
-                  + "      pOffAfterCd = !PillowMemoryGovernor.isPlayersActive();\n"
+                  + "      PillowMemoryGovernor.onServerTick(10.0F, 2179, 0);\n"
+                  + "      pOffFrozenTick = !PillowMemoryGovernor.isPlayersActive();\n"
                   + "      pEndMin = hs.getVMOption(\"MinHeapFreeRatio\").getValue();\n"
                   + "      pEndMax = hs.getVMOption(\"MaxHeapFreeRatio\").getValue();\n"
                   + "      pEndPer = hs.getVMOption(\"G1PeriodicGCInterval\").getValue();\n"
                   + "    }\n"
-                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary + \"|BURST|\" + burstOn + \"|\" + wMin + \"|\" + wMax + \"|\" + wPer + \"|\" + stillBurstWhileActive + \"|\" + overlapPer + \"|\" + burstOff + \"|\" + eMin + \"|\" + eMax + \"|\" + ePer + \"|\" + concOk + \"|\" + burstSummary + \"|PLAYERS|\" + pJoinOn + \"|\" + pJoinMin + \"|\" + pJoinMax + \"|\" + pJoinPer + \"|\" + pPausePer + \"|\" + pResPer + \"|\" + pStillOn + \"|\" + pOffAfterCd + \"|\" + pEndMin + \"|\" + pEndMax + \"|\" + pEndPer + \"|\" + pJoinSummary);\n"
+                  + "    System.out.println(\"PROBE|\" + bMin + \"|\" + bMax + \"|\" + bPer + \"|\" + bGc + \"|\" + aMin + \"|\" + aMax + \"|\" + aPer + \"|\" + aGc + \"|\" + pPer + \"|\" + pPerAfterReady + \"|\" + rPer + \"|\" + readySummary + \"|BURST|\" + burstOn + \"|\" + wMin + \"|\" + wMax + \"|\" + wPer + \"|\" + stillBurstWhileActive + \"|\" + overlapPer + \"|\" + burstOff + \"|\" + eMin + \"|\" + eMax + \"|\" + ePer + \"|\" + concOk + \"|\" + burstSummary + \"|PLAYERS|\" + pJoinOn + \"|\" + pJoinMin + \"|\" + pJoinMax + \"|\" + pJoinPer + \"|\" + pPausePer + \"|\" + pResPer + \"|\" + pOverlapOk + \"|\" + pStillOn + \"|\" + pReconnectHeld + \"|\" + pOffFrozenTick + \"|\" + pEndMin + \"|\" + pEndMax + \"|\" + pEndPer + \"|\" + pJoinSummary);\n"
                   + "  }\n"
                   + "}\n",
                     StandardCharsets.UTF_8);
@@ -2717,20 +2745,20 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             probesRun++;
 
             // Case 14 (Wave 17): Default G1 on 2 GiB heap with active players -> immediately relaxes to 25%/50% and periodic=30s,
-            // pauses periodic to 0 on 30ms tick, resumes to 30s on 10ms tick, holds during cooldown, then restores to 5%/20%/2s.
+            // pauses periodic on 30ms tick & overlapping worldgen burst, resets cooldown on reconnect, and exits on frozen non-32 tickCount.
             String r14 = runForkedProbe(javaBin, probeCp, List.of("-Xmx2G", "-XX:+UseG1GC", "-Dpillow.test.players=true"));
-            check(r14.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|5|20|2000|on(25%/50%,periodic=30s"),
-                    "Active-player relaxation/cooldown mismatch: " + r14);
+            check(r14.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|true|true|5|20|2000|on(25%/50%,periodic=30s"),
+                    "Active-player relaxation/overlap/reconnect/frozen-tick mismatch: " + r14);
             probesRun++;
 
-            // Case 15 (Wave 17): Direct launcher-owned 5%/20% (-Dpillowmc.directLaunched=true -Dpillowmc.autoG1Ratios=true)
+            // Case 15 (Wave 17): Direct launcher-owned 5%/20% pair (-Dpillowmc.directLaunched=true -Dpillowmc.autoG1Ratios=true)
             // -> governor retains ratio ownership and relaxes 5/20 -> 25/50 when players join, then restores to 5/20.
             String r15 = runForkedProbe(javaBin, probeCp, List.of(
                     "-Xmx2G", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=20",
                     "-Dpillowmc.directLaunched=true", "-Dpillowmc.autoG1Ratios=true", "-Dpillow.test.players=true"));
             check(r15.startsWith("PROBE|5|20|0|false|5|20|2000|true|0|0|2000|on(5%/20%,periodic=2s"),
                     "Launcher-owned autoG1Ratios ready mismatch: " + r15);
-            check(r15.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|5|20|2000|on(25%/50%,periodic=30s"),
+            check(r15.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|true|true|5|20|2000|on(25%/50%,periodic=30s"),
                     "Launcher-owned autoG1Ratios active-player mismatch: " + r15);
             probesRun++;
 
@@ -2740,10 +2768,27 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     "-Dpillowmc.directLaunched=true", "-Dpillowmc.autoG1Ratios=true", "-Dpillow.test.players=true"));
             check(r16.startsWith("PROBE|30|70|0|false|30|70|2000|true|0|0|2000|on(periodic=2s"),
                     "Operator MinHeapFreeRatio=30 must not be overridden even with autoG1Ratios: " + r16);
-            check(r16.contains("|PLAYERS|true|30|70|30000|0|30000|true|true|30|70|2000|on(periodic=30s"),
+            check(r16.contains("|PLAYERS|true|30|70|30000|0|30000|true|true|true|true|30|70|2000|on(periodic=30s"),
                     "Operator MinHeapFreeRatio=30 active-player mismatch: " + r16);
             probesRun++;
-            checks += 33;
+
+            // Case 17 (Wave 17): Spoofed autoG1Ratios with mixed operator pair (Min=5, Max=45) -> MUST NOT reclaim Min=5!
+            String r17 = runForkedProbe(javaBin, probeCp, List.of(
+                    "-Xmx2G", "-XX:+UseG1GC", "-XX:MinHeapFreeRatio=5", "-XX:MaxHeapFreeRatio=45",
+                    "-Dpillowmc.directLaunched=true", "-Dpillowmc.autoG1Ratios=true", "-Dpillow.test.players=true"));
+            check(r17.startsWith("PROBE|5|45|0|false|5|45|2000|true|0|0|2000|on(periodic=2s"),
+                    "Mixed operator pair (5/45) must not reclaim Min=5 even with autoG1Ratios: " + r17);
+            check(r17.contains("|PLAYERS|true|5|45|30000|0|30000|true|true|true|true|5|45|2000|on(periodic=30s"),
+                    "Mixed operator pair (5/45) must stay 5/45 across player join: " + r17);
+            probesRun++;
+
+            // Case 18 (Wave 17): External VM change to 60/80 before player join -> MUST reconcile to exact 25/50 (not 25/60)!
+            String r18 = runForkedProbe(javaBin, probeCp, List.of(
+                    "-Xmx2G", "-XX:+UseG1GC", "-Dpillow.test.players=true", "-Dpillow.test.externalHigh=true"));
+            check(r18.contains("|PLAYERS|true|25|50|30000|0|30000|true|true|true|true|5|20|2000|on(25%/50%,periodic=30s"),
+                    "External 60/80 ratio change must reconcile cleanly to exact 25/50: " + r18);
+            probesRun++;
+            checks += 36;
         } finally {
             try (Stream<Path> walk = Files.walk(probeDir)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(p -> {
@@ -2995,6 +3040,18 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 System.setProperty("max.bg.threads", "1");
                 check(net.minecraft.util.Util.maxAllowedExecutorThreads() == 1,
                         "Explicit -Dmax.bg.threads=1 must override default cap"); launcherCount++;
+                // Wave 17: deterministic low-core & high-SMT worker-cap verification independent of test host CPU count
+                Method execLimitM = net.minecraft.util.Util.class.getDeclaredMethod("computeDefaultExecutorThreads", int.class, long.class);
+                execLimitM.setAccessible(true);
+                check((Integer) execLimitM.invoke(null, 1, 2048L * mib) == 1, "1-CPU host must get 1 worker");
+                check((Integer) execLimitM.invoke(null, 2, 2048L * mib) == 1, "2-CPU host must reserve 1 core -> 1 worker");
+                check((Integer) execLimitM.invoke(null, 3, 2048L * mib) == 2, "3-CPU host must reserve 1 core -> 2 workers");
+                check((Integer) execLimitM.invoke(null, 4, 2048L * mib) == 3, "4-CPU Pi 4 (2 GiB) must reserve 1 core -> 3 workers");
+                check((Integer) execLimitM.invoke(null, 4, 512L * mib) == 2, "4-CPU small heap (512 MiB) must cap to 2 workers");
+                check((Integer) execLimitM.invoke(null, 8, 4096L * mib) == 7, "8-CPU host must get 7 workers");
+                check((Integer) execLimitM.invoke(null, 24, 8192L * mib) == 12, "24-CPU host must cap to 12 workers");
+                check((Integer) execLimitM.invoke(null, 48, 8192L * mib) == 16, "48-CPU host must cap to 16 workers");
+                launcherCount++;
             } finally {
                 if (prevBgProp == null) {
                     System.clearProperty("max.bg.threads");
