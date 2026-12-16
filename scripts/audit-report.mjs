@@ -249,12 +249,190 @@ function auditVersion(versionId) {
   };
 }
 
+const CANONICAL_OPT_GROUPS = {
+  'look-control': [
+    'net/minecraft/world/entity/ai/control/LookControl.java',
+    'net/minecraft/world/entity/ai/control/StandardLookControl.java',
+  ],
+  'surface-and-terrain': [
+    'net/minecraft/world/level/levelgen/SurfaceRules.java',
+    'net/minecraft/world/level/levelgen/material/MaterialSystem.java',
+    'net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java',
+    'net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java',
+  ],
+  'density-upscaler': [
+    'net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction.java',
+    'net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java',
+    'net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java',
+  ],
+  'noise-chunk': [
+    'net/minecraft/world/level/levelgen/NoiseChunk.java',
+    'net/minecraft/world/level/levelgen/NoiseColumn.java',
+  ],
+};
+
+// Version-specific architectural additions or Java 25+ FFM classes that intentionally differ across eras/JDKs
+const JDK25_FFM_TARGETS = new Set([
+  'net/minecraft/util/NativeDeflater.java',
+  'net/minecraft/util/PillowNativeAes.java',
+  'net/minecraft/util/PillowNativeSimd.java',
+]);
+const ERA_SPECIFIC_TARGETS = new Set([
+  // 26.4 introduced 16x16x16 per-block biome upscaling via CachedChunkBiomeResolver (4x4x4 in <= 26.3)
+  'net/minecraft/world/level/biome/CachedChunkBiomeResolver.java',
+]);
+
+const REQUIRED_ALL_VERSION_TARGETS = [
+  'net/minecraft/server/commands/ForceLoadCommand.java',
+  'net/minecraft/server/level/ServerLevel.java',
+  'net/minecraft/server/level/ServerChunkCache.java',
+  'net/minecraft/world/level/lighting/ParallelChunkLighter.java',
+  'net/minecraft/world/level/chunk/PalettedContainer.java',
+  'net/minecraft/world/level/chunk/DataLayer.java',
+  'net/minecraft/world/level/chunk/storage/RegionFile.java',
+  'net/minecraft/world/level/chunk/storage/FastChunkDeserializer.java',
+  'net/minecraft/server/level/ChunkMap.java',
+  'net/minecraft/world/level/biome/BiomeManager.java',
+  'net/minecraft/world/level/biome/Climate.java',
+  'net/minecraft/world/level/levelgen/Beardifier.java',
+  'net/minecraft/world/level/levelgen/NoiseChunk.java',
+  'net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java',
+  'net/minecraft/world/level/levelgen/feature/OreFeature.java',
+  'net/minecraft/world/level/block/entity/HopperBlockEntity.java',
+  'net/minecraft/util/PillowMemoryGovernor.java',
+  'org/spigotmc/PillowCommand.java',
+  'org/spigotmc/PillowConfig.java',
+];
+
+const REQUIRED_MODERN_TARGETS = [
+  'net/minecraft/world/level/levelgen/material/MaterialSystem.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java',
+  'net/minecraft/world/level/levelgen/synth/GradientNoise.java',
+  'net/minecraft/world/level/levelgen/synth/PerlinNoise.java',
+];
+
+const REQUIRED_264_PLUS_TARGETS = [
+  'net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java',
+  'net/minecraft/world/level/levelgen/NoiseColumn.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java',
+  'net/minecraft/world/level/biome/CachedChunkBiomeResolver.java',
+];
+
+const REQUIRED_LEGACY_TARGETS = [
+  'net/minecraft/world/level/levelgen/SurfaceRules.java',
+  'net/minecraft/world/level/levelgen/SurfaceSystem.java',
+];
+
+const REQUIRED_ALL_VERSION_GROUPS = [
+  'look-control',
+  'surface-and-terrain',
+  'noise-chunk',
+];
+
+function classifyVersionEra(versionId) {
+  const parts = versionId.split('.').map(n => Number.parseInt(n, 10));
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  const is264Plus = major > 26 || (major === 26 && minor >= 4);
+  const isModern = major > 26 || (major === 26 && minor >= 3);
+  return { era: isModern ? 'modern' : 'legacy', is264Plus };
+}
+
+function auditCrossVersionParity(reports) {
+  const errors = [];
+  if (reports.length < 2) return errors;
+
+  const targetToGroup = new Map();
+  for (const [group, members] of Object.entries(CANONICAL_OPT_GROUPS)) {
+    for (const m of members) targetToGroup.set(m, group);
+  }
+
+  const byVer = new Map();
+  for (const rep of reports) {
+    const cfg = getVersionConfig(rep.version);
+    const javaVer = cfg.descriptor.java || 25;
+    const targetAdded = new Map();
+    const groupAdded = new Map();
+    for (const e of rep.entries) {
+      targetAdded.set(e.target, (targetAdded.get(e.target) ?? 0) + e.added);
+      const g = targetToGroup.get(e.target);
+      if (g) groupAdded.set(g, (groupAdded.get(g) ?? 0) + e.added);
+    }
+    const { era, is264Plus } = classifyVersionEra(rep.version);
+    byVer.set(rep.version, { targetAdded, groupAdded, era, is264Plus, javaVer });
+  }
+
+  for (const [ver, info] of byVer) {
+    for (const req of REQUIRED_ALL_VERSION_TARGETS) {
+      if (!info.targetAdded.has(req)) {
+        errors.push(`[cross-version] ${ver} is missing required core optimization target ${req}`);
+      }
+    }
+    const eraTargets = info.era === 'modern' ? REQUIRED_MODERN_TARGETS : REQUIRED_LEGACY_TARGETS;
+    for (const req of eraTargets) {
+      if (!info.targetAdded.has(req)) {
+        errors.push(`[cross-version/${info.era}] ${ver} is missing required era optimization target ${req}`);
+      }
+    }
+    if (info.is264Plus) {
+      for (const req of REQUIRED_264_PLUS_TARGETS) {
+        if (!info.targetAdded.has(req)) {
+          errors.push(`[cross-version/26.4+] ${ver} is missing required 26.4+ optimization target ${req}`);
+        }
+      }
+    }
+    for (const grp of REQUIRED_ALL_VERSION_GROUPS) {
+      if (!info.groupAdded.has(grp)) {
+        errors.push(`[cross-version] ${ver} is missing required optimization group "${grp}" (${CANONICAL_OPT_GROUPS[grp].join(' | ')})`);
+      }
+    }
+  }
+
+  // Flag silent large patch drops (>= 250 added lines dropping below 40% in a sibling of the same worldgen era)
+  for (const era of ['modern', 'legacy']) {
+    const siblings = [...byVer.entries()].filter(([, info]) => info.era === era);
+    if (siblings.length < 2) continue;
+    const allKeys = new Set();
+    for (const [, info] of siblings) {
+      for (const k of info.targetAdded.keys()) {
+        if (!targetToGroup.has(k) && !ERA_SPECIFIC_TARGETS.has(k)) allKeys.add(`file:${k}`);
+      }
+      for (const g of info.groupAdded.keys()) allKeys.add(`group:${g}`);
+    }
+    for (const key of [...allKeys].sort()) {
+      const isGroup = key.startsWith('group:');
+      const name = key.slice(isGroup ? 6 : 5);
+      const relevantSiblings = (!isGroup && JDK25_FFM_TARGETS.has(name))
+        ? siblings.filter(([, info]) => info.javaVer >= 25)
+        : siblings;
+      if (relevantSiblings.length < 2) continue;
+      const vals = relevantSiblings.map(([v, info]) => ({
+        ver: v,
+        added: isGroup ? (info.groupAdded.get(name) ?? 0) : (info.targetAdded.get(name) ?? 0),
+      }));
+      const max = vals.reduce((a, b) => (b.added > a.added ? b : a));
+      if (max.added < 250) continue;
+      for (const item of vals) {
+        if (item.added < Math.floor(max.added * 0.4)) {
+          errors.push(`[cross-version/${era}] ${item.ver} ${name} has +${item.added} lines vs ${max.ver} (+${max.added}) — possible dropped optimization during port`);
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
 const targetVersions = allMode ? listVersions(undefined, { activeOnly: true }) : [resolveVersionArg()];
 const reports = targetVersions.map(auditVersion);
-const allErrors = reports.flatMap(r => r.summary.errors);
+const crossVersionErrors = allMode ? auditCrossVersionParity(reports) : [];
+const allErrors = [...reports.flatMap(r => r.summary.errors), ...crossVersionErrors];
 
 if (jsonMode) {
-  console.log(JSON.stringify(allMode ? { versions: reports } : reports[0], null, 2));
+  console.log(JSON.stringify(allMode ? { versions: reports, crossVersionErrors } : reports[0], null, 2));
 } else {
   for (const { version, summary, entries } of reports) {
     console.log(`PillowMC Audit Report [${version}]`);
@@ -271,6 +449,14 @@ if (jsonMode) {
     if (summary.errors.length > 0) {
       console.error(`  AUDIT ERRORS (${summary.errors.length}):`);
       for (const err of summary.errors) console.error(`    - ${err}`);
+    }
+  }
+  if (allMode) {
+    if (crossVersionErrors.length === 0) {
+      console.log(`Cross-Version Optimization Parity: PASS (${reports.length} active versions verified)`);
+    } else {
+      console.error(`Cross-Version Optimization Parity ERRORS (${crossVersionErrors.length}):`);
+      for (const err of crossVersionErrors) console.error(`  - ${err}`);
     }
   }
 }

@@ -1,0 +1,515 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java b/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java
+index c14b231..98326e3 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java
+@@ -1,17 +1,19 @@
+ package net.minecraft.world.level.levelgen;
+ 
+-import com.google.common.base.Suppliers;
+-import com.google.common.collect.ImmutableList;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
++import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
++import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.IdentityHashMap;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
++import java.util.function.DoubleSupplier;
+ import java.util.function.Function;
+ import java.util.function.Predicate;
+-import java.util.function.Supplier;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Holder;
+ import net.minecraft.core.Registry;
+@@ -21,7 +23,6 @@ import net.minecraft.resources.Identifier;
+ import net.minecraft.resources.ResourceKey;
+ import net.minecraft.util.KeyDispatchDataCodec;
+ import net.minecraft.util.Mth;
+-import net.minecraft.util.RandomSource;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.biome.Biome;
+ import net.minecraft.world.level.block.state.BlockState;
+@@ -38,6 +39,10 @@ public class SurfaceRules {
+     public static final SurfaceRules.ConditionSource VERY_DEEP_UNDER_FLOOR = stoneDepthCheck(0, true, 30, CaveSurface.FLOOR);
+     public static final SurfaceRules.ConditionSource ON_CEILING = stoneDepthCheck(0, false, CaveSurface.CEILING);
+     public static final SurfaceRules.ConditionSource UNDER_CEILING = stoneDepthCheck(0, true, CaveSurface.CEILING);
++    // PillowMC: shared constant conditions & no-op rule enable dead-branch folding across biome-gated rule trees
++    private static final SurfaceRules.Condition ALWAYS_FALSE = () -> false;
++    private static final SurfaceRules.Condition ALWAYS_TRUE = () -> true;
++    private static final SurfaceRules.SurfaceRule NOOP_RULE = (blockX, blockY, blockZ) -> null;
+ 
+     public SurfaceRules() {}
+ 
+@@ -146,8 +151,10 @@ public class SurfaceRules {
+         private final NoiseChunk noiseChunk;
+         private final Function<BlockPos, Holder<Biome>> biomeGetter;
+         private final WorldGenerationContext context;
++        private final @Nullable Set<Holder<Biome>> possibleBiomes;
+         private long lastPreliminarySurfaceCellOrigin = Long.MAX_VALUE;
+         private final int[] preliminarySurfaceCache = new int[4];
++        private final Map<ResourceKey<NormalNoise.NoiseParameters>, DoubleSupplier> noiseSamplers2d = new IdentityHashMap<>();
+         private long lastUpdateXZ = -9223372036854775807L;
+         private int blockX;
+         private int blockZ;
+@@ -158,13 +165,19 @@ public class SurfaceRules {
+         private int minSurfaceLevel;
+         private long lastUpdateY;
+         private final BlockPos.MutableBlockPos pos;
+-        private Supplier<Holder<Biome>> biome;
++        private @Nullable Holder<Biome> biome;
++        private int biomeX;
++        private int biomeZ;
+         private int blockY;
+         private int waterHeight;
+         private int stoneDepthBelow;
+         private int stoneDepthAbove;
+ 
+         protected Context(SurfaceSystem system, RandomState randomState, ChunkAccess chunk, NoiseChunk noiseChunk, Function<BlockPos, Holder<Biome>> biomeGetter, Registry<Biome> biomes, WorldGenerationContext context) {
++            this(system, randomState, chunk, noiseChunk, biomeGetter, biomes, context, null);
++        }
++
++        protected Context(SurfaceSystem system, RandomState randomState, ChunkAccess chunk, NoiseChunk noiseChunk, Function<BlockPos, Holder<Biome>> biomeGetter, Registry<Biome> biomes, WorldGenerationContext context, @Nullable Set<Holder<Biome>> possibleBiomes) {
+             this.lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
+             this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
+             this.lastUpdateY = -9223372036854775807L;
+@@ -175,6 +188,7 @@ public class SurfaceRules {
+             this.noiseChunk = noiseChunk;
+             this.biomeGetter = biomeGetter;
+             this.context = context;
++            this.possibleBiomes = possibleBiomes;
+         }
+ 
+         protected void updateXZ(int blockX, int blockZ) {
+@@ -187,15 +201,46 @@ public class SurfaceRules {
+ 
+         protected void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight, int blockX, int blockY, int blockZ) {
+             ++this.lastUpdateY;
+-            this.biome = Suppliers.memoize(() -> {
+-                return (Holder) this.biomeGetter.apply(this.pos.set(blockX, blockY, blockZ));
+-            });
++            this.biome = null;
++            this.biomeX = blockX;
++            this.biomeZ = blockZ;
+             this.blockY = blockY;
+             this.waterHeight = waterHeight;
+             this.stoneDepthBelow = stoneDepthBelow;
+             this.stoneDepthAbove = stoneDepthAbove;
+         }
+ 
++        protected Holder<Biome> getBiome() {
++            if (this.biome == null) {
++                this.biome = this.biomeGetter.apply(this.pos.set(this.biomeX, this.blockY, this.biomeZ));
++            }
++
++            return this.biome;
++        }
++
++        protected DoubleSupplier getNoiseSampler2d(ResourceKey<NormalNoise.NoiseParameters> noiseId) {
++            return this.noiseSamplers2d.computeIfAbsent(noiseId, this::createNoiseSampler2d);
++        }
++
++        private DoubleSupplier createNoiseSampler2d(ResourceKey<NormalNoise.NoiseParameters> noiseId) {
++            final NormalNoise normalnoise = this.randomState.getOrCreateNoise(noiseId);
++
++            return new DoubleSupplier() {
++                private long lastUpdateXZ = Context.this.lastUpdateXZ - 1L;
++                private double lastNoise;
++
++                @Override
++                public double getAsDouble() {
++                    if (this.lastUpdateXZ != Context.this.lastUpdateXZ) {
++                        this.lastNoise = normalnoise.getValue((double) Context.this.blockX, 0.0D, (double) Context.this.blockZ);
++                        this.lastUpdateXZ = Context.this.lastUpdateXZ;
++                    }
++
++                    return this.lastNoise;
++                }
++            };
++        }
++
+         protected double getSurfaceSecondary() {
+             if (this.lastSurfaceDepth2Update != this.lastUpdateXZ) {
+                 this.lastSurfaceDepth2Update = this.lastUpdateXZ;
+@@ -254,10 +299,7 @@ public class SurfaceRules {
+ 
+         private final class AbovePreliminarySurfaceCondition implements SurfaceRules.Condition {
+ 
+-            private AbovePreliminarySurfaceCondition() {
+-                Objects.requireNonNull(Context.this);
+-                super();
+-            }
++            private AbovePreliminarySurfaceCondition() {}
+ 
+             @Override
+             public boolean test() {
+@@ -273,7 +315,7 @@ public class SurfaceRules {
+ 
+             @Override
+             protected boolean compute() {
+-                return ((Biome) ((Holder) this.context.biome.get()).value()).coldEnoughToSnow(this.context.pos.set(this.context.blockX, this.context.blockY, this.context.blockZ), this.context.getSeaLevel());
++                return this.context.getBiome().value().coldEnoughToSnow(this.context.pos.set(this.context.blockX, this.context.blockY, this.context.blockZ), this.context.getSeaLevel());
+             }
+         }
+ 
+@@ -310,9 +352,9 @@ public class SurfaceRules {
+     private abstract static class LazyCondition implements SurfaceRules.Condition {
+ 
+         protected final SurfaceRules.Context context;
+-        private long lastUpdate;
+-        @Nullable
+-        Boolean result;
++        protected long lastUpdate;
++        // PillowMC: primitive byte (-1 unset, 0 false, 1 true) eliminates Boolean boxing/unboxing on every test()
++        protected byte result = -1;
+ 
+         protected LazyCondition(SurfaceRules.Context context) {
+             this.context = context;
+@@ -324,15 +366,17 @@ public class SurfaceRules {
+             long i = this.getContextLastUpdate();
+ 
+             if (i == this.lastUpdate) {
+-                if (this.result == null) {
++                if (this.result < 0) {
+                     throw new IllegalStateException("Update triggered but the result is null");
+                 } else {
+-                    return this.result;
++                    return this.result != 0;
+                 }
+             } else {
+                 this.lastUpdate = i;
+-                this.result = this.compute();
+-                return this.result;
++                this.result = -1;
++                boolean computed = this.compute();
++                this.result = computed ? (byte) 1 : (byte) 0;
++                return computed;
+             }
+         }
+ 
+@@ -347,6 +391,25 @@ public class SurfaceRules {
+             super(context);
+         }
+ 
++        @Override
++        public boolean test() {
++            long i = this.context.lastUpdateXZ;
++
++            if (i == this.lastUpdate) {
++                if (this.result < 0) {
++                    throw new IllegalStateException("Update triggered but the result is null");
++                } else {
++                    return this.result != 0;
++                }
++            } else {
++                this.lastUpdate = i;
++                this.result = -1;
++                boolean computed = this.compute();
++                this.result = computed ? (byte) 1 : (byte) 0;
++                return computed;
++            }
++        }
++
+         @Override
+         protected long getContextLastUpdate() {
+             return this.context.lastUpdateXZ;
+@@ -359,6 +422,25 @@ public class SurfaceRules {
+             super(context);
+         }
+ 
++        @Override
++        public boolean test() {
++            long i = this.context.lastUpdateY;
++
++            if (i == this.lastUpdate) {
++                if (this.result < 0) {
++                    throw new IllegalStateException("Update triggered but the result is null");
++                } else {
++                    return this.result != 0;
++                }
++            } else {
++                this.lastUpdate = i;
++                this.result = -1;
++                boolean computed = this.compute();
++                this.result = computed ? (byte) 1 : (byte) 0;
++                return computed;
++            }
++        }
++
+         @Override
+         protected long getContextLastUpdate() {
+             return this.context.lastUpdateY;
+@@ -389,12 +471,20 @@ public class SurfaceRules {
+         }
+     }
+ 
+-    private static record SequenceRule(List<SurfaceRules.SurfaceRule> rules) implements SurfaceRules.SurfaceRule {
++    // PillowMC: indexed SurfaceRule[] iteration eliminates Iterators.forArrayWithPosition allocations (~12.3% of all worldgen allocs)
++    private static final class SequenceRule implements SurfaceRules.SurfaceRule {
++
++        private final SurfaceRules.SurfaceRule[] rules;
++
++        private SequenceRule(SurfaceRules.SurfaceRule[] rules) {
++            this.rules = rules;
++        }
+ 
+         @Override
+         public @Nullable BlockState tryApply(int blockX, int blockY, int blockZ) {
+-            for (SurfaceRules.SurfaceRule surfacerules_surfacerule : this.rules) {
+-                BlockState blockstate = surfacerules_surfacerule.tryApply(blockX, blockY, blockZ);
++            SurfaceRules.SurfaceRule[] arr = this.rules;
++            for (int i = 0, len = arr.length; i < len; ++i) {
++                BlockState blockstate = arr[i].tryApply(blockX, blockY, blockZ);
+ 
+                 if (blockstate != null) {
+                     return blockstate;
+@@ -454,7 +544,13 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.Condition apply(SurfaceRules.Context context) {
+-            return new SurfaceRules.NotCondition((SurfaceRules.Condition) this.target.apply(context));
++            SurfaceRules.Condition cond = this.target.apply(context);
++            if (cond == SurfaceRules.ALWAYS_FALSE) {
++                return SurfaceRules.ALWAYS_TRUE;
++            } else if (cond == SurfaceRules.ALWAYS_TRUE) {
++                return SurfaceRules.ALWAYS_FALSE;
++            }
++            return new SurfaceRules.NotCondition(cond);
+         }
+     }
+ 
+@@ -475,8 +571,7 @@ public class SurfaceRules {
+             class InnerStoneDepthCondition extends SurfaceRules.LazyYCondition {
+ 
+                 private InnerStoneDepthCondition() {
+-                    Objects.requireNonNull(StoneDepthCheck.this);
+-                    super(StoneDepthCheck.this);
++                    super(ruleContext);
+                 }
+ 
+                 @Override
+@@ -541,16 +636,17 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.Condition apply(final SurfaceRules.Context ruleContext) {
++            final int resolvedY = this.anchor.resolveY(ruleContext.context);
++
+             class InnerYCondition extends SurfaceRules.LazyYCondition {
+ 
+                 private InnerYCondition() {
+-                    Objects.requireNonNull(YConditionSource.this);
+-                    super(YConditionSource.this);
++                    super(ruleContext);
+                 }
+ 
+                 @Override
+                 protected boolean compute() {
+-                    return this.context.blockY + (YConditionSource.this.addStoneDepth ? this.context.stoneDepthAbove : 0) >= YConditionSource.this.anchor.resolveY(this.context.context) + this.context.surfaceDepth * YConditionSource.this.surfaceDepthMultiplier;
++                    return this.context.blockY + (YConditionSource.this.addStoneDepth ? this.context.stoneDepthAbove : 0) >= resolvedY + this.context.surfaceDepth * YConditionSource.this.surfaceDepthMultiplier;
+                 }
+             }
+ 
+@@ -573,8 +669,7 @@ public class SurfaceRules {
+             class InnerWaterCondition extends SurfaceRules.LazyYCondition {
+ 
+                 private InnerWaterCondition() {
+-                    Objects.requireNonNull(WaterConditionSource.this);
+-                    super(WaterConditionSource.this);
++                    super(ruleContext);
+                 }
+ 
+                 @Override
+@@ -609,16 +704,84 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.Condition apply(final SurfaceRules.Context ruleContext) {
++            if (ruleContext.possibleBiomes != null) {
++                int totalPossible = ruleContext.possibleBiomes.size();
++                if (totalPossible == 0) {
++                    return SurfaceRules.ALWAYS_FALSE;
++                }
++                Holder<Biome> match0 = null;
++                Holder<Biome> match1 = null;
++                ReferenceOpenHashSet<Holder<Biome>> matchSet = null;
++                int matchCount = 0;
++                boolean allRefs = true;
++
++                for (Holder<Biome> holder : ruleContext.possibleBiomes) {
++                    if (holder.is(this.biomeNameTest)) {
++                        if (!(holder instanceof Holder.Reference)) {
++                            allRefs = false;
++                        }
++                        if (matchCount == 0) {
++                            match0 = holder;
++                        } else if (matchCount == 1) {
++                            match1 = holder;
++                        } else if (allRefs) {
++                            if (matchSet == null) {
++                                matchSet = new ReferenceOpenHashSet<>(totalPossible);
++                                matchSet.add(match0);
++                                matchSet.add(match1);
++                            }
++                            matchSet.add(holder);
++                        }
++                        ++matchCount;
++                    }
++                }
++
++                if (matchCount == 0) {
++                    return SurfaceRules.ALWAYS_FALSE;
++                }
++                if (matchCount == totalPossible) {
++                    return SurfaceRules.ALWAYS_TRUE;
++                }
++                if (allRefs) {
++                    if (matchCount == 1) {
++                        final Holder<Biome> target0 = match0;
++                        return new SurfaceRules.LazyYCondition(ruleContext) {
++                            @Override
++                            protected boolean compute() {
++                                return this.context.getBiome() == target0;
++                            }
++                        };
++                    }
++                    if (matchCount == 2) {
++                        final Holder<Biome> target0 = match0;
++                        final Holder<Biome> target1 = match1;
++                        return new SurfaceRules.LazyYCondition(ruleContext) {
++                            @Override
++                            protected boolean compute() {
++                                Holder<Biome> b = this.context.getBiome();
++                                return b == target0 || b == target1;
++                            }
++                        };
++                    }
++                    final ReferenceOpenHashSet<Holder<Biome>> targetSet = matchSet;
++                    return new SurfaceRules.LazyYCondition(ruleContext) {
++                        @Override
++                        protected boolean compute() {
++                            return targetSet.contains(this.context.getBiome());
++                        }
++                    };
++                }
++            }
++
+             class InnerBiomeCondition extends SurfaceRules.LazyYCondition {
+ 
+                 private InnerBiomeCondition() {
+-                    Objects.requireNonNull(BiomeConditionSource.this);
+-                    super(BiomeConditionSource.this);
++                    super(ruleContext);
+                 }
+ 
+                 @Override
+                 protected boolean compute() {
+-                    return ((Holder) this.context.biome.get()).is(BiomeConditionSource.this.biomeNameTest);
++                    return this.context.getBiome().is(BiomeConditionSource.this.biomeNameTest);
+                 }
+             }
+ 
+@@ -658,18 +821,15 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.Condition apply(final SurfaceRules.Context ruleContext) {
+-            final NormalNoise normalnoise = ruleContext.randomState.getOrCreateNoise(this.noise);
++            final DoubleSupplier doublesupplier = ruleContext.getNoiseSampler2d(this.noise);
+ 
+-            class InnerNoiseThresholdCondition extends SurfaceRules.LazyXZCondition {
++            class InnerNoiseThresholdCondition implements SurfaceRules.Condition {
+ 
+-                private InnerNoiseThresholdCondition() {
+-                    Objects.requireNonNull(NoiseThresholdConditionSource.this);
+-                    super(NoiseThresholdConditionSource.this);
+-                }
++                private InnerNoiseThresholdCondition() {}
+ 
+                 @Override
+-                protected boolean compute() {
+-                    double d0 = normalnoise.getValue((double) this.context.blockX, 0.0D, (double) this.context.blockZ);
++                public boolean test() {
++                    double d0 = doublesupplier.getAsDouble();
+ 
+                     return d0 >= NoiseThresholdConditionSource.this.minThreshold && d0 <= NoiseThresholdConditionSource.this.maxThreshold;
+                 }
+@@ -698,8 +858,7 @@ public class SurfaceRules {
+             class InnerVerticalGradientCondition extends SurfaceRules.LazyYCondition {
+ 
+                 private InnerVerticalGradientCondition() {
+-                    Objects.requireNonNull(VerticalGradientConditionSource.this);
+-                    super(VerticalGradientConditionSource.this);
++                    super(ruleContext);
+                 }
+ 
+                 @Override
+@@ -712,9 +871,8 @@ public class SurfaceRules {
+                         return false;
+                     } else {
+                         double d0 = Mth.map((double) k, (double) i, (double) j, 1.0D, 0.0D);
+-                        RandomSource randomsource = positionalrandomfactory.at(this.context.blockX, k, this.context.blockZ);
+ 
+-                        return (double) randomsource.nextFloat() < d0;
++                        return (double) positionalrandomfactory.nextFloatAt(this.context.blockX, k, this.context.blockZ) < d0;
+                     }
+                 }
+             }
+@@ -789,7 +947,15 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.SurfaceRule apply(SurfaceRules.Context context) {
+-            return new SurfaceRules.TestRule((SurfaceRules.Condition) this.ifTrue.apply(context), (SurfaceRules.SurfaceRule) this.thenRun.apply(context));
++            SurfaceRules.Condition cond = this.ifTrue.apply(context);
++            if (cond == SurfaceRules.ALWAYS_FALSE) {
++                return SurfaceRules.NOOP_RULE;
++            }
++            SurfaceRules.SurfaceRule followup = this.thenRun.apply(context);
++            if (cond == SurfaceRules.ALWAYS_TRUE) {
++                return followup;
++            }
++            return followup == SurfaceRules.NOOP_RULE ? SurfaceRules.NOOP_RULE : new SurfaceRules.TestRule(cond, followup);
+         }
+     }
+ 
+@@ -803,16 +969,34 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.SurfaceRule apply(SurfaceRules.Context context) {
+-            if (this.sequence.size() == 1) {
+-                return (SurfaceRules.SurfaceRule) ((SurfaceRules.RuleSource) this.sequence.get(0)).apply(context);
++            int size = this.sequence.size();
++            if (size == 1) {
++                return this.sequence.get(0).apply(context);
+             } else {
+-                ImmutableList.Builder<SurfaceRules.SurfaceRule> immutablelist_builder = ImmutableList.builder();
++                List<SurfaceRules.SurfaceRule> list = new ArrayList<>(size);
+ 
+-                for (SurfaceRules.RuleSource surfacerules_rulesource : this.sequence) {
+-                    immutablelist_builder.add((SurfaceRules.SurfaceRule) surfacerules_rulesource.apply(context));
++                for (int i = 0; i < size; ++i) {
++                    SurfaceRules.SurfaceRule rule = this.sequence.get(i).apply(context);
++                    if (rule == SurfaceRules.NOOP_RULE) {
++                        continue;
++                    }
++                    if (rule instanceof SurfaceRules.SequenceRule nested) {
++                        for (SurfaceRules.SurfaceRule sub : nested.rules) {
++                            list.add(sub);
++                        }
++                    } else {
++                        list.add(rule);
++                    }
+                 }
+ 
+-                return new SurfaceRules.SequenceRule(immutablelist_builder.build());
++                int count = list.size();
++                if (count == 0) {
++                    return SurfaceRules.NOOP_RULE;
++                } else if (count == 1) {
++                    return list.get(0);
++                } else {
++                    return new SurfaceRules.SequenceRule(list.toArray(new SurfaceRules.SurfaceRule[0]));
++                }
+             }
+         }
+     }

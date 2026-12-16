@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 4a52799fe..23b1e398d 100644
+index 4a52799fe..0382723f5 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -41,8 +41,10 @@ import net.minecraft.world.level.block.state.BlockState;
@@ -32,7 +32,59 @@ index 4a52799fe..23b1e398d 100644
      }
  
      @Override
-@@ -274,29 +282,33 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -208,19 +216,49 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+     public void buildSurface(WorldGenRegion region, StructureManager structureManager, RandomState randomState, ChunkAccess protoChunk) {
+         if (!SharedConstants.debugVoidTerrain(protoChunk.getPos()) && !SharedConstants.DEBUG_DISABLE_SURFACE) {
+             WorldGenerationContext worldgenerationcontext = new WorldGenerationContext(this, region);
++            Set<Holder<Biome>> possibleBiomes = collectPossibleBiomes(region, protoChunk.getPos(), 1);
++
++            this.buildSurface(protoChunk, worldgenerationcontext, randomState, structureManager, region.getBiomeManager(), region.registryAccess().lookupOrThrow(Registries.BIOME), Blender.of(region), possibleBiomes);
++        }
++    }
+ 
+-            this.buildSurface(protoChunk, worldgenerationcontext, randomState, structureManager, region.getBiomeManager(), region.registryAccess().lookupOrThrow(Registries.BIOME), Blender.of(region));
++    // PillowMC: collect 3x3 chunk biome palette superset for SurfaceRules dead-branch folding (matches MC 26.2)
++    private static @Nullable Set<Holder<Biome>> collectPossibleBiomes(WorldGenRegion region, ChunkPos centerPos, int chunkRadius) {
++        it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Holder<Biome>> set = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
++        int cx = centerPos.x;
++        int cz = centerPos.z;
++        for (int j = cz - chunkRadius; j <= cz + chunkRadius; ++j) {
++            for (int k = cx - chunkRadius; k <= cx + chunkRadius; ++k) {
++                if (!region.hasChunk(k, j)) {
++                    return null;
++                }
++                ChunkAccess chunk = region.getChunk(k, j);
++                for (LevelChunkSection section : chunk.getSections()) {
++                    if (section == null) continue;
++                    net.minecraft.world.level.chunk.PalettedContainerRO<Holder<Biome>> biomes = section.getBiomes();
++                    if (biomes instanceof net.minecraft.world.level.chunk.PalettedContainer<Holder<Biome>> pc) {
++                        pc.forEachInPalette(set::add);
++                    } else {
++                        biomes.getAll(set::add);
++                    }
++                }
++            }
+         }
++        return set;
+     }
+ 
+     @VisibleForTesting
+     public void buildSurface(ChunkAccess protoChunk, WorldGenerationContext context, RandomState randomState, StructureManager structureManager, BiomeManager biomeManager, Registry<Biome> biomeRegistry, Blender blender) {
++        this.buildSurface(protoChunk, context, randomState, structureManager, biomeManager, biomeRegistry, blender, null);
++    }
++
++    public void buildSurface(ChunkAccess protoChunk, WorldGenerationContext context, RandomState randomState, StructureManager structureManager, BiomeManager biomeManager, Registry<Biome> biomeRegistry, Blender blender, @Nullable Set<Holder<Biome>> possibleBiomes) {
+         NoiseChunk noisechunk = protoChunk.getOrCreateNoiseChunk((chunkaccess1) -> {
+             return this.createNoiseChunk(chunkaccess1, structureManager, blender, randomState);
+         });
+         NoiseGeneratorSettings noisegeneratorsettings = this.settings.value();
+ 
+-        randomState.surfaceSystem().buildSurface(randomState, biomeManager, biomeRegistry, noisegeneratorsettings.useLegacyRandomSource(), context, protoChunk, noisechunk, noisegeneratorsettings.surfaceRule());
++        randomState.surfaceSystem().buildSurface(randomState, biomeManager, biomeRegistry, noisegeneratorsettings.useLegacyRandomSource(), context, protoChunk, noisechunk, noisegeneratorsettings.surfaceRule(), possibleBiomes);
+     }
+ 
+     @Override
+@@ -274,29 +312,33 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          int k = Mth.floorDiv(noisesettings.height(), noisesettings.getCellHeight());
  
          return k <= 0 ? CompletableFuture.completedFuture(centerChunk) : CompletableFuture.supplyAsync(() -> {
@@ -82,7 +134,7 @@ index 4a52799fe..23b1e398d 100644
          }, Util.backgroundExecutor().forName("wgen_fill_noise"));
      }
  
-@@ -318,72 +330,199 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -318,72 +360,199 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          int k1 = 16 / i1;
          int l1 = 16 / i1;
  

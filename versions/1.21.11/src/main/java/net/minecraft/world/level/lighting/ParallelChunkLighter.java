@@ -753,21 +753,41 @@ public final class ParallelChunkLighter {
     }
 
     private static @Nullable DataLayer packNibbleLayer(byte[] src, byte[] packBuf) {
-        int first = src[0] & 15;
-        boolean uniform = true;
-        for (int i = 1; i < 4096; ++i) {
-            if ((src[i] & 15) != first) {
-                uniform = false;
-                break;
+        final int first = src[0] & 15;
+        int diff = 0;
+        for (int i = 0; i < 4096; i += 8) {
+            int b0 = src[i] & 15;
+            int b1 = src[i + 1] & 15;
+            int b2 = src[i + 2] & 15;
+            int b3 = src[i + 3] & 15;
+            int b4 = src[i + 4] & 15;
+            int b5 = src[i + 5] & 15;
+            int b6 = src[i + 6] & 15;
+            int b7 = src[i + 7] & 15;
+            diff |= (b0 ^ first) | (b1 ^ first) | (b2 ^ first) | (b3 ^ first) | (b4 ^ first) | (b5 ^ first) | (b6 ^ first) | (b7 ^ first);
+            if (diff != 0) {
+                // Pack remaining directly into a fresh 2048-byte array (swapSectionMap compacts once on publish;
+                // skipping redundant intermediate DataLayer.fromStorageCopy avoids 9x indexRows churn during merge).
+                byte[] out = new byte[2048];
+                if (i > 0) {
+                    byte fill = (byte) (first | (first << 4));
+                    Arrays.fill(out, 0, i >>> 1, fill);
+                }
+                int dst = i >>> 1;
+                out[dst]     = (byte) (b0 | (b1 << 4));
+                out[dst + 1] = (byte) (b2 | (b3 << 4));
+                out[dst + 2] = (byte) (b4 | (b5 << 4));
+                out[dst + 3] = (byte) (b6 | (b7 << 4));
+                for (int j = i + 8, d = dst + 4; j < 4096; j += 8, d += 4) {
+                    out[d]     = (byte) ((src[j] & 15)     | ((src[j + 1] & 15) << 4));
+                    out[d + 1] = (byte) ((src[j + 2] & 15) | ((src[j + 3] & 15) << 4));
+                    out[d + 2] = (byte) ((src[j + 4] & 15) | ((src[j + 5] & 15) << 4));
+                    out[d + 3] = (byte) ((src[j + 6] & 15) | ((src[j + 7] & 15) << 4));
+                }
+                return new DataLayer(out);
             }
         }
-        if (uniform) {
-            return first == 0 ? null : new DataLayer(first);
-        }
-        for (int i = 0, j = 0; i < 2048; ++i, j += 2) {
-            packBuf[i] = (byte) ((src[j] & 15) | ((src[j + 1] & 15) << 4));
-        }
-        return DataLayer.fromStorageCopy(packBuf);
+        return first == 0 ? null : new DataLayer(first);
     }
 
     // The diagnostic verifier also calls this path on the server thread.

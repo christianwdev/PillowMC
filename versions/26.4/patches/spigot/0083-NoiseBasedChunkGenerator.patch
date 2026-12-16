@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index a04c11310..65985fc78 100644
+index a04c11310..578d590fa 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -74,9 +74,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
@@ -21,7 +21,7 @@ index a04c11310..65985fc78 100644
      }
  
      @Override
-@@ -160,24 +166,30 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -160,24 +166,40 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
              return new NoiseColumn(noisesettings.minY(), 0);
          } else {
              DensityVolume densityvolume = new DensityVolume(1, noisesettings.height(), 1, blockX, noisesettings.minY(), blockZ);
@@ -32,11 +32,17 @@ index a04c11310..65985fc78 100644
          }
      }
  
-+    // PillowMC: IdleScratch-pooled CarvingMask across chunks
-+    private static final net.minecraft.util.IdleScratch<CarvingMask> CARVING_MASK_SCRATCH =
-+            new net.minecraft.util.IdleScratch<>(() -> new CarvingMask(-63, 319));
+-    private @Nullable CarvingMask generateCarvingMask(ChunkAccess chunk, Blender blender, RandomState randomState, @Nullable WorldGenRegion carverBiomeRegion, NoiseBiomeResolver noiseBiomeResolver, LevelHeightAccessor heightAccessor, VerticalAnchor.Context verticalAnchorContext) {
++    // PillowMC: reentrancy-guarded IdleScratch-pooled CarvingMask across chunks
++    private static final class GuardedCarvingMask {
++        boolean inUse;
++        final CarvingMask mask = new CarvingMask(-63, 319);
++    }
 +
-     private @Nullable CarvingMask generateCarvingMask(ChunkAccess chunk, Blender blender, RandomState randomState, @Nullable WorldGenRegion carverBiomeRegion, NoiseBiomeResolver noiseBiomeResolver, LevelHeightAccessor heightAccessor, VerticalAnchor.Context verticalAnchorContext) {
++    private static final net.minecraft.util.IdleScratch<GuardedCarvingMask> CARVING_MASK_SCRATCH =
++            new net.minecraft.util.IdleScratch<>(GuardedCarvingMask::new);
++
++    private @Nullable CarvingMask generateCarvingMask(ChunkAccess chunk, Blender blender, RandomState randomState, @Nullable WorldGenRegion carverBiomeRegion, NoiseBiomeResolver noiseBiomeResolver, LevelHeightAccessor heightAccessor, VerticalAnchor.Context verticalAnchorContext, @Nullable CarvingMask pooledMask) {
          if (SharedConstants.DEBUG_DISABLE_CARVERS) {
              return null;
          } else {
@@ -51,12 +57,17 @@ index a04c11310..65985fc78 100644
              int k = Math.max(verticalAnchorContext.minY(), heightAccessor.getMinY()) + 1;
              int l = Math.min(verticalAnchorContext.maxY(), heightAccessor.getMaxY()) - j;
 -            CarvingMask carvingmask = new CarvingMask(k, l);
-+            CarvingMask carvingmask = CARVING_MASK_SCRATCH.get();
-+            carvingmask.reset(k, l);
++            CarvingMask carvingmask;
++            if (pooledMask != null) {
++                carvingmask = pooledMask;
++                carvingmask.reset(k, l);
++            } else {
++                carvingmask = new CarvingMask(k, l);
++            }
  
              for (int i1 = -8; i1 <= 8; ++i1) {
                  for (int j1 = -8; j1 <= 8; ++j1) {
-@@ -200,9 +212,22 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -200,9 +222,22 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                      for (Holder<WorldCarver> holder : iterable) {
                          WorldCarver worldcarver = holder.value();
  
@@ -82,7 +93,7 @@ index a04c11310..65985fc78 100644
                          }
  
                          ++k1;
-@@ -216,7 +241,11 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -216,7 +251,11 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                  carvingmask.applyFilter(carvingmask_filter);
              }
  
@@ -95,7 +106,7 @@ index a04c11310..65985fc78 100644
          }
      }
  
-@@ -238,31 +267,40 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -238,31 +277,46 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
  
      private ChunkAccess buildTerrain(ChunkAccess chunk, Blender blender, RandomState randomState, StructureManager structureManager, @Nullable WorldGenRegion carverBiomeRegion, Set<Holder<Biome>> possibleBiomes, NoiseSettings noiseSettings) {
          ProfilerFiller profilerfiller = Profiler.get();
@@ -109,6 +120,10 @@ index a04c11310..65985fc78 100644
 -            NoiseBiomeResolver noisebiomeresolver = this.biomeSource.createResolver(climate_sampler);
 -
 -            CarvingMask carvingmask;
+-
+-            try (Zone zone = profilerfiller.zone("generateCarvingMask")) {
+-                carvingmask = this.generateCarvingMask(chunk, blender, randomState, carverBiomeRegion, noisebiomeresolver, chunk.getHeightAccessorForGeneration(), randomState.verticalAnchors());
+-            }
 +        boolean burstTracked = net.minecraft.util.PillowMemoryGovernor.onWorldgenChunkStart();
 +        try {
 +            DensityVolume densityvolume = chunkVolume(chunk, noiseSettings);
@@ -119,24 +134,27 @@ index a04c11310..65985fc78 100644
 +                Climate.Sampler climate_sampler = ((NoiseGeneratorSettings) this.settings.value()).noiseRouter().createClimateSampler(noisechunk.cachingSamplers());
 +                NoiseBiomeResolver noisebiomeresolver = this.biomeSource.createResolver(climate_sampler);
 +
++                GuardedCarvingMask borrowedHolder = null;
++                GuardedCarvingMask candidate = CARVING_MASK_SCRATCH.get();
++                if (!candidate.inUse) {
++                    candidate.inUse = true;
++                    borrowedHolder = candidate;
++                }
 +                CarvingMask carvingmask = null;
 +                try {
 +                    try (Zone zone = profilerfiller.zone("generateCarvingMask")) {
-+                        carvingmask = this.generateCarvingMask(chunk, blender, randomState, carverBiomeRegion, noisebiomeresolver, chunk.getHeightAccessorForGeneration(), randomState.verticalAnchors());
++                        carvingmask = this.generateCarvingMask(chunk, blender, randomState, carverBiomeRegion, noisebiomeresolver, chunk.getHeightAccessorForGeneration(), randomState.verticalAnchors(), borrowedHolder != null ? borrowedHolder.mask : null);
 +                    }
  
--            try (Zone zone = profilerfiller.zone("generateCarvingMask")) {
--                carvingmask = this.generateCarvingMask(chunk, blender, randomState, carverBiomeRegion, noisebiomeresolver, chunk.getHeightAccessorForGeneration(), randomState.verticalAnchors());
--            }
-+                    ChunkTerrainBuilder chunkterrainbuilder = new ChunkTerrainBuilder(randomState, noisechunk.cachingSamplers(), noisechunk.volumeWithBlocks(), (MaterialRule) (this.settings.value()).materialRule().value(), chunk, possibleBiomes);
- 
 -            ChunkTerrainBuilder chunkterrainbuilder = new ChunkTerrainBuilder(randomState, noisechunk.cachingSamplers(), noisechunk.volumeWithBlocks(), (MaterialRule) (this.settings.value()).materialRule().value(), chunk, possibleBiomes);
-+                    try (Zone zone1 = profilerfiller.zone("fillChunk")) {
++                    try (ChunkTerrainBuilder chunkterrainbuilder = new ChunkTerrainBuilder(randomState, noisechunk.cachingSamplers(), noisechunk.volumeWithBlocks(), (MaterialRule) (this.settings.value()).materialRule().value(), chunk, possibleBiomes, noisechunk.bufferPool());
++                         Zone zone1 = profilerfiller.zone("fillChunk")) {
 +                        chunkterrainbuilder.fillChunk(chunk, noisechunk, carvingmask);
 +                    }
 +                } finally {
-+                    if (carvingmask != null) {
-+                        carvingmask.reset(0, 0);
++                    if (borrowedHolder != null) {
++                        borrowedHolder.mask.reset(0, 0);
++                        borrowedHolder.inUse = false;
 +                    }
 +                }
  

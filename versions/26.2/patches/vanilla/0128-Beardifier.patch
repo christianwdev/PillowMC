@@ -1,0 +1,382 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java b/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java
+index 534443e..545eb2a 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java
+@@ -22,7 +22,7 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+ 
+     public static final int BEARD_KERNEL_RADIUS = 12;
+     private static final int BEARD_KERNEL_SIZE = 24;
+-    private static final float[] BEARD_KERNEL = (float[]) Util.make(new float[13824], (afloat) -> {
++    private static final float[] BEARD_KERNEL = Util.make(new float[13824], (afloat) -> {
+         for (int i = 0; i < 24; ++i) {
+             for (int j = 0; j < 24; ++j) {
+                 for (int k = 0; k < 24; ++k) {
+@@ -32,9 +32,31 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+         }
+ 
+     });
++    // PillowMC: precomputed exact double contributions for BEARD_THIN (*0.8D) and JigsawJunction (*0.4D) — eliminates Mth.fastInvSqrt per sample
++    private static final double[] BEARD_CONTRIB_THIN_08 = new double[13824];
++    private static final double[] BEARD_CONTRIB_JUNC_04 = new double[13824];
++    static {
++        for (int i = 0; i < 24; ++i) {
++            int dz = i - 12;
++            for (int j = 0; j < 24; ++j) {
++                int dx = j - 12;
++                int base = i * 576 + j * 24;
++                for (int k = 0; k < 24; ++k) {
++                    double d0 = (double) (k - 12) + 0.5D;
++                    double d1 = Mth.lengthSquared((double) dx, d0, (double) dz);
++                    double d2 = -d0 * Mth.fastInvSqrt(d1 / 2.0D) / 2.0D;
++                    double val = d2 * (double) BEARD_KERNEL[base + k];
++                    BEARD_CONTRIB_THIN_08[base + k] = val * 0.8D;
++                    BEARD_CONTRIB_JUNC_04[base + k] = val * 0.4D;
++                }
++            }
++        }
++    }
+     public static final Beardifier EMPTY = new Beardifier(List.of(), List.of(), (BoundingBox) null);
+     private final List<Beardifier.Rigid> pieces;
+     private final List<JigsawJunction> junctions;
++    private final Beardifier.Rigid[] pieceArray;
++    private final JigsawJunction[] junctionArray;
+     private final @Nullable BoundingBox affectedBox;
+ 
+     public static Beardifier forStructuresInChunk(StructureManager structureManager, ChunkPos chunkPos) {
+@@ -47,8 +69,8 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+         } else {
+             int i = chunkPos.getMinBlockX();
+             int j = chunkPos.getMinBlockZ();
+-            List<Beardifier.Rigid> list1 = new ArrayList();
+-            List<JigsawJunction> list2 = new ArrayList();
++            List<Beardifier.Rigid> list1 = new ArrayList<>();
++            List<JigsawJunction> list2 = new ArrayList<>();
+             BoundingBox boundingbox = null;
+ 
+             for (StructureStart structurestart : list) {
+@@ -56,8 +78,7 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+ 
+                 for (StructurePiece structurepiece : structurestart.getPieces()) {
+                     if (structurepiece.isCloseToChunk(chunkPos, 12)) {
+-                        if (structurepiece instanceof PoolElementStructurePiece) {
+-                            PoolElementStructurePiece poolelementstructurepiece = (PoolElementStructurePiece) structurepiece;
++                        if (structurepiece instanceof PoolElementStructurePiece poolelementstructurepiece) {
+                             StructureTemplatePool.Projection structuretemplatepool_projection = poolelementstructurepiece.getElement().getProjection();
+ 
+                             if (structuretemplatepool_projection == StructureTemplatePool.Projection.RIGID) {
+@@ -102,6 +123,8 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+     public Beardifier(List<Beardifier.Rigid> pieces, List<JigsawJunction> junctions, @Nullable BoundingBox affectedBox) {
+         this.pieces = pieces;
+         this.junctions = junctions;
++        this.pieceArray = pieces.toArray(Beardifier.Rigid[]::new);
++        this.junctionArray = junctions.toArray(JigsawJunction[]::new);
+         this.affectedBox = affectedBox;
+     }
+ 
+@@ -109,12 +132,185 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+     public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
+         if (this.affectedBox == null) {
+             Arrays.fill(output, 0.0D);
++        } else if (contextProvider instanceof NoiseChunk nc) {
++            int w = nc.cellWidth();
++            int h = nc.cellHeight();
++            if (output.length == w * w * h) {
++                nc.forIndex(0);
++                int cellMinX = nc.blockX();
++                int cellMinZ = nc.blockZ();
++                int cellMinY = nc.blockY() - (h - 1);
++                this.fillNoiseCell(output, cellMinX, cellMinY, cellMinZ, w, h);
++            } else {
++                DensityFunctions.BeardifierOrMarker.super.fillArray(output, contextProvider);
++            }
+         } else {
+             DensityFunctions.BeardifierOrMarker.super.fillArray(output, contextProvider);
+         }
+ 
+     }
+ 
++    // PillowMC: piece-by-piece cell accumulation with LUTs and ENCAPSULATE interior hoist (bit-exact double parity)
++    private void fillNoiseCell(double[] output, int cellMinX, int cellMinY, int cellMinZ, int w, int h) {
++        Arrays.fill(output, 0.0D);
++        BoundingBox ab = this.affectedBox;
++        int abIx0 = Math.max(0, ab.minX() - cellMinX);
++        int abIx1 = Math.min(w - 1, ab.maxX() - cellMinX);
++        int abIy0 = Math.max(0, ab.minY() - cellMinY);
++        int abIy1 = Math.min(h - 1, ab.maxY() - cellMinY);
++        int abIz0 = Math.max(0, ab.minZ() - cellMinZ);
++        int abIz1 = Math.min(w - 1, ab.maxZ() - cellMinZ);
++        if (abIx0 > abIx1 || abIy0 > abIy1 || abIz0 > abIz1) {
++            return;
++        }
++
++        for (Beardifier.Rigid rigid : this.pieceArray) {
++            TerrainAdjustment adj = rigid.terrainAdjustment();
++            if (adj == TerrainAdjustment.NONE) continue;
++
++            BoundingBox box = rigid.box();
++            int bMinX = box.minX();
++            int bMaxX = box.maxX();
++            int bMinY = box.minY();
++            int bMaxY = box.maxY();
++            int bMinZ = box.minZ();
++            int bMaxZ = box.maxZ();
++            int groundY = bMinY + rigid.groundLevelDelta();
++
++            int padXZ;
++            int minWorldY;
++            int maxWorldY;
++            if (adj == TerrainAdjustment.BURY) {
++                padXZ = 5;
++                minWorldY = groundY - 11;
++                maxWorldY = groundY + 11;
++            } else if (adj == TerrainAdjustment.BEARD_THIN) {
++                padXZ = 11;
++                minWorldY = groundY - 12;
++                maxWorldY = groundY + 11;
++            } else if (adj == TerrainAdjustment.BEARD_BOX) {
++                padXZ = 11;
++                minWorldY = Math.min(groundY, bMaxY) - 11;
++                maxWorldY = Math.max(groundY, bMaxY) + 11;
++            } else { // ENCAPSULATE
++                padXZ = 11;
++                minWorldY = bMinY - 11;
++                maxWorldY = bMaxY + 11;
++            }
++
++            int ix0 = Math.max(abIx0, bMinX - padXZ - cellMinX);
++            int ix1 = Math.min(abIx1, bMaxX + padXZ - cellMinX);
++            if (ix0 > ix1) continue;
++            int iy0 = Math.max(abIy0, minWorldY - cellMinY);
++            int iy1 = Math.min(abIy1, maxWorldY - cellMinY);
++            if (iy0 > iy1) continue;
++            int iz0 = Math.max(abIz0, bMinZ - padXZ - cellMinZ);
++            int iz1 = Math.min(abIz1, bMaxZ + padXZ - cellMinZ);
++            if (iz0 > iz1) continue;
++
++            for (int ix = ix0; ix <= ix1; ++ix) {
++                int wx = cellMinX + ix;
++                int dx = Math.max(0, Math.max(bMinX - wx, wx - bMaxX));
++                if (dx > padXZ) continue;
++
++                for (int iz = iz0; iz <= iz1; ++iz) {
++                    int wz = cellMinZ + iz;
++                    int dz = Math.max(0, Math.max(bMinZ - wz, wz - bMaxZ));
++                    if (dz > padXZ) continue;
++
++                    if (adj == TerrainAdjustment.BEARD_THIN) {
++                        int kBase = (dz + 12) * 576 + (dx + 12) * 24;
++                        final double[] lut = BEARD_CONTRIB_THIN_08;
++                        for (int iy = iy0; iy <= iy1; ++iy) {
++                            int j1 = (cellMinY + iy) - groundY + 12;
++                            if (j1 >= 0 && j1 < 24) {
++                                output[((h - 1 - iy) * w + ix) * w + iz] += lut[kBase + j1];
++                            }
++                        }
++                    } else if (adj == TerrainAdjustment.BEARD_BOX) {
++                        int kBase = (dz + 12) * 576 + (dx + 12) * 24;
++                        final double[] lut = BEARD_CONTRIB_THIN_08;
++                        for (int iy = iy0; iy <= iy1; ++iy) {
++                            int wy = cellMinY + iy;
++                            int l1 = wy - groundY;
++                            int dy = Math.max(0, Math.max(groundY - wy, wy - bMaxY));
++                            int j1 = dy + 12;
++                            if (j1 >= 0 && j1 < 24) {
++                                if (dy == l1) {
++                                    output[((h - 1 - iy) * w + ix) * w + iz] += lut[kBase + j1];
++                                } else {
++                                    double d0 = (double) l1 + 0.5D;
++                                    double d1 = Mth.lengthSquared((double) dx, d0, (double) dz);
++                                    double d2 = -d0 * Mth.fastInvSqrt(d1 / 2.0D) / 2.0D;
++                                    output[((h - 1 - iy) * w + ix) * w + iz] += d2 * (double) BEARD_KERNEL[kBase + j1] * 0.8D;
++                                }
++                            }
++                        }
++                    } else if (adj == TerrainAdjustment.BURY) {
++                        double dx2dz2 = (double) (dx * dx + dz * dz);
++                        if (dx2dz2 >= 36.0D) continue;
++                        for (int iy = iy0; iy <= iy1; ++iy) {
++                            int wy = cellMinY + iy;
++                            double dyHalf = (double) (wy - groundY) / 2.0D;
++                            double lenSq = dx2dz2 + dyHalf * dyHalf;
++                            if (lenSq < 36.0D) {
++                                output[((h - 1 - iy) * w + ix) * w + iz] += Mth.clampedMap(Math.sqrt(lenSq), 0.0D, 6.0D, 1.0D, 0.0D);
++                            }
++                        }
++                    } else { // ENCAPSULATE
++                        double dxHalf = (double) dx / 2.0D;
++                        double dzHalf = (double) dz / 2.0D;
++                        double dx2dz2 = dxHalf * dxHalf + dzHalf * dzHalf;
++                        if (dx2dz2 >= 36.0D) continue;
++                        final double interiorContrib = Mth.clampedMap(Math.sqrt(dx2dz2), 0.0D, 6.0D, 1.0D, 0.0D) * 0.8D;
++                        for (int iy = iy0; iy <= iy1; ++iy) {
++                            int wy = cellMinY + iy;
++                            int outIdx = ((h - 1 - iy) * w + ix) * w + iz;
++                            if (wy >= bMinY && wy <= bMaxY) {
++                                output[outIdx] += interiorContrib;
++                            } else {
++                                int dy = wy < bMinY ? (bMinY - wy) : (wy - bMaxY);
++                                double dyHalf = (double) dy / 2.0D;
++                                double lenSq = dx2dz2 + dyHalf * dyHalf;
++                                if (lenSq < 36.0D) {
++                                    output[outIdx] += Mth.clampedMap(Math.sqrt(lenSq), 0.0D, 6.0D, 1.0D, 0.0D) * 0.8D;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        final double[] juncLut = BEARD_CONTRIB_JUNC_04;
++        for (JigsawJunction junc : this.junctionArray) {
++            int sx = junc.getSourceX();
++            int sy = junc.getSourceGroundY();
++            int sz = junc.getSourceZ();
++
++            int ix0 = Math.max(abIx0, sx - 12 - cellMinX);
++            int ix1 = Math.min(abIx1, sx + 11 - cellMinX);
++            if (ix0 > ix1) continue;
++            int iy0 = Math.max(abIy0, sy - 12 - cellMinY);
++            int iy1 = Math.min(abIy1, sy + 11 - cellMinY);
++            if (iy0 > iy1) continue;
++            int iz0 = Math.max(abIz0, sz - 12 - cellMinZ);
++            int iz1 = Math.min(abIz1, sz + 11 - cellMinZ);
++            if (iz0 > iz1) continue;
++
++            for (int ix = ix0; ix <= ix1; ++ix) {
++                int kxOff = ((cellMinX + ix) - sx + 12) * 24;
++                for (int iz = iz0; iz <= iz1; ++iz) {
++                    int kBase = ((cellMinZ + iz) - sz + 12) * 576 + kxOff;
++                    for (int iy = iy0; iy <= iy1; ++iy) {
++                        int j1 = (cellMinY + iy) - sy + 12;
++                        output[((h - 1 - iy) * w + ix) * w + iz] += juncLut[kBase + j1];
++                    }
++                }
++            }
++        }
++    }
++
+     @Override
+     public double compute(DensityFunction.FunctionContext context) {
+         if (this.affectedBox == null) {
+@@ -129,63 +325,57 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+             } else {
+                 double d0 = 0.0D;
+ 
+-                for (Beardifier.Rigid beardifier_rigid : this.pieces) {
++                for (Beardifier.Rigid beardifier_rigid : this.pieceArray) {
++                    TerrainAdjustment adj = beardifier_rigid.terrainAdjustment();
++                    if (adj == TerrainAdjustment.NONE) continue;
+                     BoundingBox boundingbox = beardifier_rigid.box();
+-                    int l = beardifier_rigid.groundLevelDelta();
+                     int i1 = Math.max(0, Math.max(boundingbox.minX() - i, i - boundingbox.maxX()));
+                     int j1 = Math.max(0, Math.max(boundingbox.minZ() - k, k - boundingbox.maxZ()));
+-                    int k1 = boundingbox.minY() + l;
+-                    int l1 = j - k1;
+-                    int i2;
+-
+-                    switch (beardifier_rigid.terrainAdjustment()) {
+-                        case NONE:
+-                            i2 = 0;
+-                            break;
+-                        case BURY:
+-                        case BEARD_THIN:
+-                            i2 = l1;
+-                            break;
+-                        case BEARD_BOX:
+-                            i2 = Math.max(0, Math.max(k1 - j, j - boundingbox.maxY()));
+-                            break;
+-                        case ENCAPSULATE:
+-                            i2 = Math.max(0, Math.max(boundingbox.minY() - j, j - boundingbox.maxY()));
+-                            break;
+-                        default:
+-                            throw new MatchException((String) null, (Throwable) null);
+-                    }
+-
+-                    int j2 = i2;
+-                    double d1;
+-
+-                    switch (beardifier_rigid.terrainAdjustment()) {
+-                        case NONE:
+-                            d1 = 0.0D;
+-                            break;
+-                        case BURY:
+-                            d1 = getBuryContribution((double) i1, (double) j2 / 2.0D, (double) j1);
+-                            break;
+-                        case BEARD_THIN:
+-                        case BEARD_BOX:
+-                            d1 = getBeardContribution(i1, j2, j1, l1) * 0.8D;
+-                            break;
+-                        case ENCAPSULATE:
+-                            d1 = getBuryContribution((double) i1 / 2.0D, (double) j2 / 2.0D, (double) j1 / 2.0D) * 0.8D;
+-                            break;
+-                        default:
+-                            throw new MatchException((String) null, (Throwable) null);
++                    switch (adj) {
++                        case NONE -> {}
++                        case BURY -> {
++                            if (i1 < 6 && j1 < 6) {
++                                int l1 = j - (boundingbox.minY() + beardifier_rigid.groundLevelDelta());
++                                d0 += getBuryContribution((double) i1, (double) l1 / 2.0D, (double) j1);
++                            }
++                        }
++                        case BEARD_THIN -> {
++                            if (i1 < 12 && j1 < 12) {
++                                int jIdx = j - (boundingbox.minY() + beardifier_rigid.groundLevelDelta()) + 12;
++                                if (jIdx >= 0 && jIdx < 24) {
++                                    d0 += BEARD_CONTRIB_THIN_08[(j1 + 12) * 576 + (i1 + 12) * 24 + jIdx];
++                                }
++                            }
++                        }
++                        case BEARD_BOX -> {
++                            if (i1 < 12 && j1 < 12) {
++                                int k1 = boundingbox.minY() + beardifier_rigid.groundLevelDelta();
++                                int l1 = j - k1;
++                                int j2 = Math.max(0, Math.max(k1 - j, j - boundingbox.maxY()));
++                                if (j2 < 12) {
++                                    d0 += (j2 == l1) ? BEARD_CONTRIB_THIN_08[(j1 + 12) * 576 + (i1 + 12) * 24 + (j2 + 12)] : getBeardContribution(i1, j2, j1, l1) * 0.8D;
++                                }
++                            }
++                        }
++                        case ENCAPSULATE -> {
++                            if (i1 < 12 && j1 < 12) {
++                                int j2 = Math.max(0, Math.max(boundingbox.minY() - j, j - boundingbox.maxY()));
++                                if (j2 < 12) {
++                                    d0 += getBuryContribution((double) i1 / 2.0D, (double) j2 / 2.0D, (double) j1 / 2.0D) * 0.8D;
++                                }
++                            }
++                        }
+                     }
+-
+-                    d0 += d1;
+                 }
+ 
+-                for (JigsawJunction jigsawjunction : this.junctions) {
+-                    int k2 = i - jigsawjunction.getSourceX();
+-                    int l2 = j - jigsawjunction.getSourceGroundY();
+-                    int i3 = k - jigsawjunction.getSourceZ();
+-
+-                    d0 += getBeardContribution(k2, l2, i3, l2) * 0.4D;
++                final double[] juncLut = BEARD_CONTRIB_JUNC_04;
++                for (JigsawJunction jigsawjunction : this.junctionArray) {
++                    int i1 = i - jigsawjunction.getSourceX() + 12;
++                    int j1 = j - jigsawjunction.getSourceGroundY() + 12;
++                    int k1 = k - jigsawjunction.getSourceZ() + 12;
++                    if (i1 >= 0 && i1 < 24 && j1 >= 0 && j1 < 24 && k1 >= 0 && k1 < 24) {
++                        d0 += juncLut[k1 * 576 + i1 * 24 + j1];
++                    }
+                 }
+ 
+                 return d0;
+@@ -204,9 +394,9 @@ public class Beardifier implements DensityFunctions.BeardifierOrMarker {
+     }
+ 
+     private static double getBuryContribution(double dx, double dy, double dz) {
+-        double d3 = Mth.length(dx, dy, dz);
++        double lenSq = Mth.lengthSquared(dx, dy, dz);
+ 
+-        return Mth.clampedMap(d3, 0.0D, 6.0D, 1.0D, 0.0D);
++        return lenSq >= 36.0D ? 0.0D : Mth.clampedMap(Math.sqrt(lenSq), 0.0D, 6.0D, 1.0D, 0.0D);
+     }
+ 
+     private static double getBeardContribution(int dx, int dy, int dz, int yToGround) {

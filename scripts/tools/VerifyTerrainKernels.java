@@ -902,6 +902,422 @@ public final class VerifyTerrainKernels {
                 throw new AssertionError("Nested reentrant SplineFunction sampleValue/sampleVolume mismatch at " + x + "," + y + "," + z);
             }
         }
+        verifyWave13Kernels(ctx, noise, noiseFn, vol);
+    }
+
+    private static void verifyWave13Kernels(SamplerContext ctx, PerlinNoise noise,
+            net.minecraft.world.level.levelgen.densityfunction.DensityFunction noiseFn,
+            DensityVolume vol) {
+        try {
+            verifyWave13KernelsChecked(ctx, noise, noiseFn, vol);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static void verifyWave13KernelsChecked(SamplerContext ctx, PerlinNoise noise,
+            net.minecraft.world.level.levelgen.densityfunction.DensityFunction noiseFn,
+            DensityVolume vol) throws Exception {
+        // 1. Interleaved permGrad4 exact parity with permGx/permGy/permGz across all 512 slots
+        var fGx = net.minecraft.world.level.levelgen.synth.GradientNoise.class.getDeclaredField("permGx");
+        var fGy = net.minecraft.world.level.levelgen.synth.GradientNoise.class.getDeclaredField("permGy");
+        var fGz = net.minecraft.world.level.levelgen.synth.GradientNoise.class.getDeclaredField("permGz");
+        var fG4 = net.minecraft.world.level.levelgen.synth.GradientNoise.class.getDeclaredField("permGrad4");
+        fGx.setAccessible(true); fGy.setAccessible(true); fGz.setAccessible(true); fG4.setAccessible(true);
+        float[] gx = (float[]) fGx.get(noise), gy = (float[]) fGy.get(noise), gz = (float[]) fGz.get(noise), g4 = (float[]) fG4.get(noise);
+        if (g4.length != 512 * 4) throw new AssertionError("permGrad4 length mismatch: " + g4.length);
+        for (int i = 0; i < 512; ++i) {
+            int o = i << 2;
+            if (Float.floatToRawIntBits(g4[o]) != Float.floatToRawIntBits(gx[i])
+                    || Float.floatToRawIntBits(g4[o + 1]) != Float.floatToRawIntBits(gy[i])
+                    || Float.floatToRawIntBits(g4[o + 2]) != Float.floatToRawIntBits(gz[i])) {
+                throw new AssertionError("permGrad4 mismatch at slot " + i);
+            }
+        }
+
+        // 2. Beardifier precomputed LUTs (BEARD_CONTRIB_THIN_08 & BEARD_CONTRIB_JUNC_04) exact parity
+        var beardCls = net.minecraft.world.level.levelgen.Beardifier.class;
+        var fThin = beardCls.getDeclaredField("BEARD_CONTRIB_THIN_08");
+        var fJunc = beardCls.getDeclaredField("BEARD_CONTRIB_JUNC_04");
+        var mContrib = beardCls.getDeclaredMethod("getBeardContribution", int.class, int.class, int.class, int.class);
+        fThin.setAccessible(true); fJunc.setAccessible(true); mContrib.setAccessible(true);
+        float[] thinLut = (float[]) fThin.get(null);
+        float[] juncLut = (float[]) fJunc.get(null);
+        if (thinLut.length != 24 * 24 * 24 || juncLut.length != 24 * 24 * 24) {
+            throw new AssertionError("Beardifier LUT length mismatch");
+        }
+        for (int dx = -12; dx < 12; ++dx) {
+            for (int dy = -12; dy < 12; ++dy) {
+                for (int dz = -12; dz < 12; ++dz) {
+                    int idx = (dz + 12) * 24 * 24 + (dx + 12) * 24 + (dy + 12);
+                    float raw = (float) mContrib.invoke(null, dx, dy, dz, dy);
+                    if (Float.floatToRawIntBits(thinLut[idx]) != Float.floatToRawIntBits(raw * 0.8F)
+                            || Float.floatToRawIntBits(juncLut[idx]) != Float.floatToRawIntBits(raw * 0.4F)) {
+                        throw new AssertionError("Beardifier LUT mismatch at (" + dx + "," + dy + "," + dz + ")");
+                    }
+                }
+            }
+        }
+
+        // 3. BinaryFunction (Min/Max Y-slice early exit, Add left-const), RangeChoiceFunction (Y-slice early exit), UnaryFunction (branchless Squeeze)
+        net.minecraft.world.level.levelgen.densityfunction.DensityFunction yGrad = new net.minecraft.world.level.levelgen.densityfunction.DensityFunction() {
+            @Override public DensitySampler compileSampler(CompileContext c) {
+                return new DensitySampler() {
+                    @Override public float sampleValue(SamplerContext s, int x, int y, int z) { return -2.0F + 4.0F * ((y + 64) / 192.0F); }
+                    @Override public void sampleVolume(SamplerContext s, DensityBuffer o, DensityVolume v) {
+                        for (int x = 0; x < v.sizeX(); x++) for (int z = 0; z < v.sizeZ(); z++) for (int y = 0; y < v.sizeY(); y++)
+                            o.set(v.indexUnchecked(x, y, z), sampleValue(s, v.blockX(x), v.blockY(y), v.blockZ(z)));
+                    }
+                };
+            }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(2.0F); }
+            @Override public int domainAxes() { return AXIS_Y; }
+            @Override public net.minecraft.world.level.levelgen.densityfunction.DensityFunction rewriteChildren(net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule rule) { return this; }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+        var addLeftConst = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.ADD,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.0F), noiseFn);
+        // True non-ConstantFunction AddSampler left-const +0.0F + (-0.0F) == +0.0F signed-zero check
+        net.minecraft.world.level.levelgen.densityfunction.DensityFunction dynZeroLeft = new net.minecraft.world.level.levelgen.densityfunction.DensityFunction() {
+            @Override public DensitySampler compileSampler(CompileContext c) {
+                return new DensitySampler() {
+                    @Override public float sampleValue(SamplerContext s, int x, int y, int z) { return 0.0F; }
+                    @Override public void sampleVolume(SamplerContext s, DensityBuffer o, DensityVolume v) { o.fill(0.0F); }
+                    @Override public float constantValueForVolume(SamplerContext s, DensityVolume v) { return 0.0F; }
+                };
+            }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(1.0F); }
+            @Override public int domainAxes() { return AXIS_X; }
+            @Override public net.minecraft.world.level.levelgen.densityfunction.DensityFunction rewriteChildren(net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule rule) { return this; }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+        net.minecraft.world.level.levelgen.densityfunction.DensityFunction negZeroRight = new net.minecraft.world.level.levelgen.densityfunction.DensityFunction() {
+            @Override public DensitySampler compileSampler(CompileContext c) {
+                return new DensitySampler() {
+                    @Override public float sampleValue(SamplerContext s, int x, int y, int z) { return (y & 1) == 0 ? -0.0F : 0.5F; }
+                    @Override public void sampleVolume(SamplerContext s, DensityBuffer o, DensityVolume v) {
+                        for (int i = 0; i < v.size(); ++i) o.set(i, (i & 1) == 0 ? -0.0F : 0.5F);
+                    }
+                };
+            }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(1.0F); }
+            @Override public int domainAxes() { return AXIS_Y; }
+            @Override public net.minecraft.world.level.levelgen.densityfunction.DensityFunction rewriteChildren(net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule rule) { return this; }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+        var dynAdd = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.ADD, dynZeroLeft, negZeroRight).compileSampler(null);
+        var szVol = new DensityVolume(2, 8, 2, 0, 0, 0, 1, 1, 1);
+        var szBuf = DensityBuffer.createUnpooled(szVol.size());
+        dynAdd.sampleVolume(ctx, szBuf, szVol);
+        for (int i = 0; i < szVol.size(); ++i) {
+            float exp = (i & 1) == 0 ? 0.0F : 0.5F;
+            if (Float.floatToRawIntBits(szBuf.get(i)) != Float.floatToRawIntBits(exp)) {
+                throw new AssertionError("AddSampler left +0.0F lost signed-zero parity at " + i + ": bits=" + Integer.toHexString(Float.floatToRawIntBits(szBuf.get(i))));
+            }
+        }
+
+        // RangeChoiceFunction NaN-only-out-of-range regression (unit-step sizeY=64, single NaN at y=32 -> must NOT compute negative outSubSizeY!)
+        net.minecraft.world.level.levelgen.densityfunction.DensityFunction nanOnlyOutInput = new net.minecraft.world.level.levelgen.densityfunction.DensityFunction() {
+            @Override public DensitySampler compileSampler(CompileContext c) {
+                return new DensitySampler() {
+                    @Override public float sampleValue(SamplerContext s, int x, int y, int z) { return (x == 0 && z == 0 && y == 32) ? Float.NaN : 0.0F; }
+                    @Override public void sampleVolume(SamplerContext s, DensityBuffer o, DensityVolume v) {
+                        for (int x = 0; x < v.sizeX(); ++x) for (int z = 0; z < v.sizeZ(); ++z) for (int y = 0; y < v.sizeY(); ++y)
+                            o.set(v.indexUnchecked(x, y, z), sampleValue(s, v.blockX(x), v.blockY(y), v.blockZ(z)));
+                    }
+                };
+            }
+            @Override public net.minecraft.util.Interval range() { return net.minecraft.util.Interval.ofSymmetric(2.0F); }
+            @Override public int domainAxes() { return AXIS_X | AXIS_Y | AXIS_Z; }
+            @Override public net.minecraft.world.level.levelgen.densityfunction.DensityFunction rewriteChildren(net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule rule) { return this; }
+            @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.densityfunction.DensityFunction> codec() { throw new UnsupportedOperationException(); }
+        };
+        var nanRcVol = new DensityVolume(2, 64, 2, 0, 0, 0, 1, 1, 1);
+        var nanRcBuf = DensityBuffer.createUnpooled(nanRcVol.size());
+        for (var nanRcFn : new net.minecraft.world.level.levelgen.densityfunction.DensityFunction[]{
+                new net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction(nanOnlyOutInput, -1.0F, 1.0F, noiseFn, yGrad),
+                new net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction(nanOnlyOutInput, -1.0F, 1.0F,
+                        new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.25F), yGrad),
+                new net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction(nanOnlyOutInput, -1.0F, 1.0F,
+                        noiseFn, new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(-0.25F))
+        }) {
+            var s = nanRcFn.compileSampler(null);
+            s.sampleVolume(ctx, nanRcBuf, nanRcVol);
+            for (int x = 0; x < nanRcVol.sizeX(); ++x) for (int z = 0; z < nanRcVol.sizeZ(); ++z) for (int y = 0; y < nanRcVol.sizeY(); ++y) {
+                float sv = s.sampleValue(ctx, nanRcVol.blockX(x), nanRcVol.blockY(y), nanRcVol.blockZ(z));
+                float bv = nanRcBuf.get(nanRcVol.indexUnchecked(x, y, z));
+                if (Float.floatToRawIntBits(sv) != Float.floatToRawIntBits(bv)) {
+                    throw new AssertionError("RangeChoice NaN-out regression mismatch at (" + x + "," + y + "," + z + "): val=" + sv + " vol=" + bv);
+                }
+            }
+        }
+        var minFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.MIN, yGrad, noiseFn);
+        var maxFn = new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.Type.MAX, yGrad, noiseFn);
+        var rcBoth = new net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction(
+                yGrad, -0.5F, 0.5F, noiseFn,
+                new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
+                        net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, noiseFn));
+        var rcConstIn = new net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction(
+                yGrad, -0.5F, 0.5F,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(0.75F), noiseFn);
+        var rcConstOut = new net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction(
+                yGrad, -0.5F, 0.5F, noiseFn,
+                new net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction(-0.75F));
+        var sqFn = new net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction(
+                net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction.Type.SQUEEZE, yGrad);
+        var w13Vol = new DensityVolume(4, 48, 4, -32, -64, 48, 4, 4, 4);
+        var w13Buf = DensityBuffer.createUnpooled(w13Vol.size());
+        for (var fn : new net.minecraft.world.level.levelgen.densityfunction.DensityFunction[]{addLeftConst, minFn, maxFn, rcBoth, rcConstIn, rcConstOut, sqFn}) {
+            var s = fn.compileSampler(null);
+            s.sampleVolume(ctx, w13Buf, w13Vol);
+            for (int x = 0; x < w13Vol.sizeX(); ++x) for (int z = 0; z < w13Vol.sizeZ(); ++z) for (int y = 0; y < w13Vol.sizeY(); ++y) {
+                float sv = s.sampleValue(ctx, w13Vol.blockX(x), w13Vol.blockY(y), w13Vol.blockZ(z));
+                float bv = w13Buf.get(w13Vol.indexUnchecked(x, y, z));
+                if (Float.floatToRawIntBits(sv) != Float.floatToRawIntBits(bv)) {
+                    throw new AssertionError("Wave 13 DF volume/value mismatch for " + fn.getClass().getSimpleName()
+                            + " at " + x + "," + y + "," + z + ": val=" + sv + " vol=" + bv);
+                }
+            }
+        }
+
+        // 4. Batch-parallel ForceLoad entry points present on ServerLevel & ServerChunkCache
+        net.minecraft.server.level.ServerLevel.class.getDeclaredMethod("setChunksForcedBatch",
+                net.minecraft.world.level.ChunkPos[].class, boolean.class);
+        net.minecraft.server.level.ServerChunkCache.class.getDeclaredMethod("loadForcedChunksBatch",
+                java.util.List.class);
+
+        // 5. 26.4-specific kernels (CarvingMask section bitmask, PolymorphicUpscaler sequential streaming & PalettedContainer.packIdsUnchecked)
+        try {
+            var polyCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.PolymorphicUpscaler");
+            // 5a. CarvingMask per-column & per-section bitmask + live Column view + applyFilter + reset (26.4+)
+            var cmCls = net.minecraft.world.level.chunk.CarvingMask.class;
+            var cm = cmCls.getConstructor(int.class, int.class).newInstance(-64, 319);
+            var mGetColIf = cmCls.getMethod("getColumnIfCarved", int.class, int.class);
+            var mGetCol = cmCls.getMethod("getColumn", int.class, int.class);
+            var mCarve = cmCls.getMethod("carve", int.class, int.class, int.class);
+            var mReset = cmCls.getMethod("reset", int.class, int.class);
+            var filterCls = Class.forName("net.minecraft.world.level.chunk.CarvingMask$Filter");
+            var mApplyFilter = cmCls.getMethod("applyFilter", filterCls);
+            if (mGetColIf.invoke(cm, 3, 5) != null) throw new AssertionError("Fresh CarvingMask column must be null");
+            Object liveCol = mGetCol.invoke(cm, 3, 5);
+            var mHasSec = liveCol.getClass().getMethod("hasCarvedInSection", int.class);
+            var mIsCarved = liveCol.getClass().getMethod("isCarved", int.class);
+            if ((Boolean) mHasSec.invoke(liveCol, -4) || (Boolean) mHasSec.invoke(liveCol, 0)) {
+                throw new AssertionError("Uncarved column must report hasCarvedInSection=false");
+            }
+            mCarve.invoke(cm, 3, -64, 5); // sec -4
+            mCarve.invoke(cm, 3, 15, 5);  // sec 0
+            mCarve.invoke(cm, 3, 16, 5);  // sec 1
+            if (!(Boolean) mHasSec.invoke(liveCol, -4) || (Boolean) mHasSec.invoke(liveCol, -3)
+                    || !(Boolean) mHasSec.invoke(liveCol, 0) || !(Boolean) mHasSec.invoke(liveCol, 1)
+                    || (Boolean) mHasSec.invoke(liveCol, 2)) {
+                throw new AssertionError("CarvingMask.Column live hasCarvedInSection mismatch");
+            }
+            Object filterGe16 = java.lang.reflect.Proxy.newProxyInstance(filterCls.getClassLoader(), new Class<?>[]{filterCls},
+                    (p, m, a) -> ((Integer) a[1]) >= 16);
+            mApplyFilter.invoke(cm, filterGe16);
+            if ((Boolean) mHasSec.invoke(liveCol, -4) || (Boolean) mHasSec.invoke(liveCol, 0)
+                    || !(Boolean) mHasSec.invoke(liveCol, 1)
+                    || (Boolean) mIsCarved.invoke(liveCol, -64) || (Boolean) mIsCarved.invoke(liveCol, 15)
+                    || !(Boolean) mIsCarved.invoke(liveCol, 16)) {
+                throw new AssertionError("CarvingMask.applyFilter failed to update section bits");
+            }
+            Object filterFalse = java.lang.reflect.Proxy.newProxyInstance(filterCls.getClassLoader(), new Class<?>[]{filterCls},
+                    (p, m, a) -> Boolean.FALSE);
+            mApplyFilter.invoke(cm, filterFalse);
+            if (mGetColIf.invoke(cm, 3, 5) != null || (Boolean) mHasSec.invoke(liveCol, 1)) {
+                throw new AssertionError("CarvingMask.applyFilter(false) must clear carved column and section bits");
+            }
+            mCarve.invoke(cm, 7, 0, 9);
+            mReset.invoke(cm, 0, 255);
+            if (mGetColIf.invoke(cm, 7, 9) != null || (Boolean) mHasSec.invoke(mGetCol.invoke(cm, 7, 9), 0)) {
+                throw new AssertionError("CarvingMask.reset failed to clear carved bits");
+            }
+            // Tall-world > 32 sections conservative fallback (-1 sectionBits)
+            var tallCm = cmCls.getConstructor(int.class, int.class).newInstance(-64, 575);
+            mCarve.invoke(tallCm, 1, 560, 2); // relSec = (560>>4) - (-4) = 39 >= 32 -> -1
+            Object tallCol = mGetCol.invoke(tallCm, 1, 2);
+            if (!(Boolean) mHasSec.invoke(tallCol, 35) || !(Boolean) mIsCarved.invoke(tallCol, 560)) {
+                throw new AssertionError("Tall-world CarvingMask conservative section fallback failed");
+            }
+
+            // 5b. PolymorphicUpscaler sequential streaming bit-exactness (4x8x4 + signed zero + overflow + 2x4x2 generic + 2D bilinear)
+            var planCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.Upscaler$AxisPlan");
+            var paramsCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.Upscaler$Parameters");
+            var modeCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction$Mode");
+            Object linMode = Enum.valueOf((Class<Enum>) modeCls, "INTERPOLATE_LINEAR");
+            Object nearMode = Enum.valueOf((Class<Enum>) modeCls, "NEAREST_NEIGHBOR");
+            Object params = paramsCls.getConstructor(modeCls, modeCls, modeCls, int.class, int.class, int.class)
+                    .newInstance(linMode, linMode, linMode, 4, 8, 4);
+            Object upscaler = polyCls.getConstructor(paramsCls).newInstance(params);
+            var planCtor = planCls.getConstructor(modeCls, boolean.class, int.class, int.class, int.class, int.class, int.class, int.class);
+            Object xPlan = planCtor.newInstance(linMode, false, 5, 0, 4, 4, 0, 4);
+            Object yPlan = planCtor.newInstance(linMode, false, 49, -64, 8, 48, 0, 8);
+            Object zPlan = planCtor.newInstance(linMode, false, 5, 0, 4, 4, 0, 4);
+            var srcVol = new DensityVolume(5, 49, 5, 0, -64, 0, 4, 8, 4);
+            var dstVol = new DensityVolume(16, 384, 16, 0, -64, 0, 1, 1, 1);
+            var srcBuf = DensityBuffer.createUnpooled(srcVol.size());
+            var dstBuf = DensityBuffer.createUnpooled(dstVol.size());
+            var r = new Random(26413L);
+            for (int i = 0; i < srcVol.size(); ++i) srcBuf.set(i, r.nextFloat(-2.0F, 2.0F));
+            // Inject IEEE-754 edge cases:
+            // (0,0,0) = -0.0F with negative neighbors (-1.0F) so XZ interpolation preserves f1 == -0.0F (0x80000000),
+            // distinguishing vanilla `f1 + f3 * 0.0F` (+0.0F) from `out[pos] = f1` (-0.0F).
+            // (2,0,0) = -3e38F -> (2,1,0) = +3e38F (overflow => f3 = +Inf => f3 * 0.0F = NaN at Y=0).
+            srcBuf.set(srcVol.indexUnchecked(0, 0, 0), -0.0F);
+            srcBuf.set(srcVol.indexUnchecked(1, 0, 0), -1.0F);
+            srcBuf.set(srcVol.indexUnchecked(0, 0, 1), -1.0F);
+            srcBuf.set(srcVol.indexUnchecked(1, 0, 1), -1.0F);
+            srcBuf.set(srcVol.indexUnchecked(0, 1, 0), 1.0F);
+            srcBuf.set(srcVol.indexUnchecked(2, 0, 0), -3.0E38F);
+            srcBuf.set(srcVol.indexUnchecked(2, 1, 0), 3.0E38F);
+            var mUpscale = polyCls.getMethod("doUpscale", planCls, planCls, planCls, DensityBuffer.class, DensityVolume.class, DensityBuffer.class, DensityVolume.class);
+            mUpscale.invoke(upscaler, xPlan, yPlan, zPlan, dstBuf, dstVol, srcBuf, srcVol);
+            float[] src = srcBuf.rawValues();
+            float[] dst = dstBuf.rawValues();
+            for (int ix = 0; ix < 16; ++ix) {
+                int cx = ix >> 2; float cx2 = (ix & 3) / 4.0F; float cx1 = 1.0F - cx2;
+                for (int iz = 0; iz < 16; ++iz) {
+                    int cz = iz >> 2; float cz2 = (iz & 3) / 4.0F; float cz1 = 1.0F - cz2;
+                    int b00 = srcVol.indexUnchecked(cx, 0, cz);
+                    int b10 = srcVol.indexUnchecked(cx + 1, 0, cz);
+                    int b01 = srcVol.indexUnchecked(cx, 0, cz + 1);
+                    int b11 = srcVol.indexUnchecked(cx + 1, 0, cz + 1);
+                    int dBase = dstVol.indexUnchecked(ix, 0, iz);
+                    for (int iy = 0; iy < 384; ++iy) {
+                        int cy = iy >> 3; int subY = iy & 7;
+                        float f1 = cz1 * (cx1 * src[b00 + cy] + cx2 * src[b10 + cy])
+                                + cz2 * (cx1 * src[b01 + cy] + cx2 * src[b11 + cy]);
+                        float f2 = cz1 * (cx1 * src[b00 + cy + 1] + cx2 * src[b10 + cy + 1])
+                                + cz2 * (cx1 * src[b01 + cy + 1] + cx2 * src[b11 + cy + 1]);
+                        float f3 = (f2 - f1) * (1.0F / 8.0F);
+                        float exp = f1 + f3 * (float) subY;
+                        float act = dst[dBase + iy];
+                        if (Float.floatToRawIntBits(act) != Float.floatToRawIntBits(exp)) {
+                            throw new AssertionError("PolymorphicUpscaler 4x8x4 mismatch at (" + ix + "," + iy + "," + iz + "): got=" + act + " exp=" + exp);
+                        }
+                    }
+                }
+            }
+            // Explicit raw-bit checks: confirm intermediate f1 is -0.0F (0x80000000) while output is +0.0F (0x00000000),
+            // and overflow cell (2,0,0 -> ix=8,iy=0,iz=0) produces NaN.
+            float f1NegZeroCheck = 1.0F * (1.0F * src[srcVol.indexUnchecked(0, 0, 0)] + 0.0F * src[srcVol.indexUnchecked(1, 0, 0)])
+                    + 0.0F * (1.0F * src[srcVol.indexUnchecked(0, 0, 1)] + 0.0F * src[srcVol.indexUnchecked(1, 0, 1)]);
+            if (Float.floatToRawIntBits(f1NegZeroCheck) != 0x80000000) {
+                throw new AssertionError("Test setup broken: expected f1 == -0.0F, got bits=" + Integer.toHexString(Float.floatToRawIntBits(f1NegZeroCheck)));
+            }
+            if (Float.floatToRawIntBits(dst[dstVol.indexUnchecked(0, 0, 0)]) != 0x00000000) {
+                throw new AssertionError("4x8x4 -0.0F at Y=0 must canonicalize to +0.0F like vanilla");
+            }
+            if (!Float.isNaN(dst[dstVol.indexUnchecked(8, 0, 0)])) {
+                throw new AssertionError("4x8x4 overflow (-3e38..3e38) at Y=0 must produce NaN like vanilla");
+            }
+            // Generic aligned 2x4x2 trilinear + 2D bilinear (NEAREST_NEIGHBOR Y=1)
+            Object params242 = paramsCls.getConstructor(modeCls, modeCls, modeCls, int.class, int.class, int.class)
+                    .newInstance(linMode, linMode, linMode, 2, 4, 2);
+            Object upscaler242 = polyCls.getConstructor(paramsCls).newInstance(params242);
+            var src242V = new DensityVolume(5, 5, 5, 0, 0, 0, 2, 4, 2);
+            var dst242V = new DensityVolume(8, 16, 8, 0, 0, 0, 1, 1, 1);
+            var src242B = DensityBuffer.createUnpooled(src242V.size());
+            var dst242B = DensityBuffer.createUnpooled(dst242V.size());
+            for (int i = 0; i < src242V.size(); ++i) src242B.set(i, r.nextFloat(-2.0F, 2.0F));
+            mUpscale.invoke(upscaler242,
+                    planCtor.newInstance(linMode, false, 5, 0, 2, 4, 0, 2),
+                    planCtor.newInstance(linMode, false, 5, 0, 4, 4, 0, 4),
+                    planCtor.newInstance(linMode, false, 5, 0, 2, 4, 0, 2),
+                    dst242B, dst242V, src242B, src242V);
+            float[] s242 = src242B.rawValues(), d242 = dst242B.rawValues();
+            for (int ix = 0; ix < 8; ++ix) for (int iz = 0; iz < 8; ++iz) for (int iy = 0; iy < 16; ++iy) {
+                int cx = ix >> 1, cz = iz >> 1, cy = iy >> 2;
+                float cx2 = (ix & 1) * 0.5F, cx1 = 1.0F - cx2, cz2 = (iz & 1) * 0.5F, cz1 = 1.0F - cz2;
+                int b00 = src242V.indexUnchecked(cx, 0, cz), b10 = src242V.indexUnchecked(cx + 1, 0, cz),
+                    b01 = src242V.indexUnchecked(cx, 0, cz + 1), b11 = src242V.indexUnchecked(cx + 1, 0, cz + 1);
+                float f1 = cz1 * (cx1 * s242[b00 + cy] + cx2 * s242[b10 + cy]) + cz2 * (cx1 * s242[b01 + cy] + cx2 * s242[b11 + cy]);
+                float f2 = cz1 * (cx1 * s242[b00 + cy + 1] + cx2 * s242[b10 + cy + 1]) + cz2 * (cx1 * s242[b01 + cy + 1] + cx2 * s242[b11 + cy + 1]);
+                float exp = f1 + ((f2 - f1) * 0.25F) * (float) (iy & 3);
+                if (Float.floatToRawIntBits(d242[dst242V.indexUnchecked(ix, iy, iz)]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("PolymorphicUpscaler 2x4x2 mismatch at (" + ix + "," + iy + "," + iz + ")");
+                }
+            }
+            Object params2d = paramsCls.getConstructor(modeCls, modeCls, modeCls, int.class, int.class, int.class)
+                    .newInstance(linMode, nearMode, linMode, 4, 1, 4);
+            Object upscaler2d = polyCls.getConstructor(paramsCls).newInstance(params2d);
+            var src2dV = new DensityVolume(5, 1, 5, 0, 0, 0, 4, 1, 4);
+            var dst2dV = new DensityVolume(16, 1, 16, 0, 0, 0, 1, 1, 1);
+            var src2dB = DensityBuffer.createUnpooled(src2dV.size());
+            var dst2dB = DensityBuffer.createUnpooled(dst2dV.size());
+            for (int i = 0; i < src2dV.size(); ++i) src2dB.set(i, r.nextFloat(-2.0F, 2.0F));
+            mUpscale.invoke(upscaler2d,
+                    planCtor.newInstance(linMode, false, 5, 0, 4, 4, 0, 4),
+                    planCtor.newInstance(nearMode, true, 1, 0, 1, 1, 0, 1),
+                    planCtor.newInstance(linMode, false, 5, 0, 4, 4, 0, 4),
+                    dst2dB, dst2dV, src2dB, src2dV);
+            float[] s2d = src2dB.rawValues(), d2d = dst2dB.rawValues();
+            for (int ix = 0; ix < 16; ++ix) for (int iz = 0; iz < 16; ++iz) {
+                int cx = ix >> 2, cz = iz >> 2;
+                float cx2 = (ix & 3) * 0.25F, cx1 = 1.0F - cx2;
+                float f = cx1 * s2d[src2dV.indexUnchecked(cx, 0, cz)] + cx2 * s2d[src2dV.indexUnchecked(cx + 1, 0, cz)];
+                float f1 = cx1 * s2d[src2dV.indexUnchecked(cx, 0, cz + 1)] + cx2 * s2d[src2dV.indexUnchecked(cx + 1, 0, cz + 1)];
+                float exp = f + ((f1 - f) * 0.25F) * (float) (iz & 3);
+                if (Float.floatToRawIntBits(d2d[dst2dV.indexUnchecked(ix, 0, iz)]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("PolymorphicUpscaler 2D bilinear mismatch at (" + ix + "," + iz + ")");
+                }
+            }
+
+            // PalettedContainer.packIdsUnchecked roundtrip across 1/2/3/4/5/6-bit 4096-cell biome containers
+            var strategyCls = net.minecraft.world.level.chunk.Strategy.class;
+            var mCreateForBiomes = strategyCls.getMethod("createForBiomes", net.minecraft.core.IdMap.class);
+            var idMap = new net.minecraft.core.IdMap<String>() {
+                private final String[] vals = new String[64];
+                { for (int i = 0; i < 64; ++i) vals[i] = "b" + i; }
+                @Override public int getId(String v) { for (int i = 0; i < 64; ++i) if (vals[i].equals(v)) return i; return -1; }
+                @Override public String byId(int id) { return id >= 0 && id < 64 ? vals[id] : null; }
+                @Override public int size() { return 64; }
+                @Override public java.util.Iterator<String> iterator() { return java.util.Arrays.asList(vals).iterator(); }
+            };
+            @SuppressWarnings("unchecked")
+            var strat = (net.minecraft.world.level.chunk.Strategy<String>) mCreateForBiomes.invoke(null, idMap);
+            var mCanBulk = net.minecraft.world.level.chunk.PalettedContainer.class.getMethod("canBulkPack4096");
+            var mIdFor = net.minecraft.world.level.chunk.PalettedContainer.class.getMethod("idForUnchecked", Object.class);
+            var mPackIds = net.minecraft.world.level.chunk.PalettedContainer.class.getMethod("packIdsUnchecked", int[].class);
+            var mRecreate = net.minecraft.world.level.chunk.PalettedContainer.class.getMethod("recreate", Object.class, int.class);
+            var basePc = new net.minecraft.world.level.chunk.PalettedContainer<>(idMap.byId(0), strat);
+            for (int bits : new int[]{1, 2, 3, 4, 5, 6}) {
+                @SuppressWarnings("unchecked")
+                var pc = (net.minecraft.world.level.chunk.PalettedContainer<String>) mRecreate.invoke(basePc, idMap.byId(0), bits);
+                if (!((Boolean) mCanBulk.invoke(pc))) {
+                    throw new AssertionError("Expected canBulkPack4096() == true for bits=" + bits);
+                }
+                int distinct = Math.min(1 << bits, 64);
+                int[] mappedIds = new int[distinct];
+                for (int k = 0; k < distinct; ++k) {
+                    mappedIds[k] = (Integer) mIdFor.invoke(pc, idMap.byId(k));
+                }
+                int[] cells = new int[4096];
+                String[] expected = new String[4096];
+                for (int idx = 0; idx < 4096; ++idx) {
+                    int k = r.nextInt(distinct);
+                    cells[idx] = mappedIds[k];
+                    expected[idx] = idMap.byId(k);
+                }
+                mPackIds.invoke(pc, (Object) cells);
+                for (int y = 0; y < 16; ++y) for (int z = 0; z < 16; ++z) for (int x = 0; x < 16; ++x) {
+                    int idx = (y << 8) | (z << 4) | x;
+                    String got = pc.get(x, y, z);
+                    if (!expected[idx].equals(got)) {
+                        throw new AssertionError("packIdsUnchecked mismatch bits=" + bits + " at (" + x + "," + y + "," + z + "): got=" + got + " exp=" + expected[idx]);
+                    }
+                }
+            }
+        } catch (ClassNotFoundException ignored) {
+            // 26.3 does not have PolymorphicUpscaler (uses InterpolatedFunction)
+        }
     }
 
     private static int verifyVolumes(PerlinNoise noise) {
