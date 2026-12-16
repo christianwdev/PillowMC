@@ -295,6 +295,8 @@ const REQUIRED_ALL_VERSION_TARGETS = [
   'net/minecraft/world/level/biome/BiomeManager.java',
   'net/minecraft/world/level/biome/Climate.java',
   'net/minecraft/world/level/levelgen/Beardifier.java',
+  'net/minecraft/world/level/levelgen/NoiseChunk.java',
+  'net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java',
   'net/minecraft/world/level/levelgen/feature/OreFeature.java',
   'net/minecraft/world/level/block/entity/HopperBlockEntity.java',
   'net/minecraft/util/PillowMemoryGovernor.java',
@@ -302,11 +304,42 @@ const REQUIRED_ALL_VERSION_TARGETS = [
   'org/spigotmc/PillowConfig.java',
 ];
 
+const REQUIRED_MODERN_TARGETS = [
+  'net/minecraft/world/level/levelgen/material/MaterialSystem.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java',
+  'net/minecraft/world/level/levelgen/synth/GradientNoise.java',
+  'net/minecraft/world/level/levelgen/synth/PerlinNoise.java',
+];
+
+const REQUIRED_264_PLUS_TARGETS = [
+  'net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java',
+  'net/minecraft/world/level/levelgen/NoiseColumn.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java',
+  'net/minecraft/world/level/levelgen/densityfunction/op/upscale/PolymorphicUpscaler.java',
+  'net/minecraft/world/level/biome/CachedChunkBiomeResolver.java',
+];
+
+const REQUIRED_LEGACY_TARGETS = [
+  'net/minecraft/world/level/levelgen/SurfaceRules.java',
+  'net/minecraft/world/level/levelgen/SurfaceSystem.java',
+];
+
 const REQUIRED_ALL_VERSION_GROUPS = [
   'look-control',
   'surface-and-terrain',
   'noise-chunk',
 ];
+
+function classifyVersionEra(versionId) {
+  const parts = versionId.split('.').map(n => Number.parseInt(n, 10));
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  const is264Plus = major > 26 || (major === 26 && minor >= 4);
+  const isModern = major > 26 || (major === 26 && minor >= 3);
+  return { era: isModern ? 'modern' : 'legacy', is264Plus };
+}
 
 function auditCrossVersionParity(reports) {
   const errors = [];
@@ -328,14 +361,27 @@ function auditCrossVersionParity(reports) {
       const g = targetToGroup.get(e.target);
       if (g) groupAdded.set(g, (groupAdded.get(g) ?? 0) + e.added);
     }
-    const era = targetAdded.has('net/minecraft/world/level/levelgen/material/MaterialSystem.java') ? 'modern' : 'legacy';
-    byVer.set(rep.version, { targetAdded, groupAdded, era, javaVer });
+    const { era, is264Plus } = classifyVersionEra(rep.version);
+    byVer.set(rep.version, { targetAdded, groupAdded, era, is264Plus, javaVer });
   }
 
   for (const [ver, info] of byVer) {
     for (const req of REQUIRED_ALL_VERSION_TARGETS) {
       if (!info.targetAdded.has(req)) {
         errors.push(`[cross-version] ${ver} is missing required core optimization target ${req}`);
+      }
+    }
+    const eraTargets = info.era === 'modern' ? REQUIRED_MODERN_TARGETS : REQUIRED_LEGACY_TARGETS;
+    for (const req of eraTargets) {
+      if (!info.targetAdded.has(req)) {
+        errors.push(`[cross-version/${info.era}] ${ver} is missing required era optimization target ${req}`);
+      }
+    }
+    if (info.is264Plus) {
+      for (const req of REQUIRED_264_PLUS_TARGETS) {
+        if (!info.targetAdded.has(req)) {
+          errors.push(`[cross-version/26.4+] ${ver} is missing required 26.4+ optimization target ${req}`);
+        }
       }
     }
     for (const grp of REQUIRED_ALL_VERSION_GROUPS) {

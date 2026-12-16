@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java b/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java
-index 9df6cf8..3f33192 100644
+index 9df6cf8..16dd130 100644
 --- a/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java
 +++ b/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java
 @@ -9,7 +9,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
@@ -11,7 +11,7 @@ index 9df6cf8..3f33192 100644
  
      private static final int QUART_PER_SECTION = 4;
      private static final int MARGIN = 1;
-@@ -18,45 +18,140 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -18,45 +18,184 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
      private static final int Y_OFFSET = 1;
      private static final int Z_OFFSET = 2;
      private static final int AXIS_COUNT = 3;
@@ -36,10 +36,10 @@ index 9df6cf8..3f33192 100644
 +            }
 +        }
 +
-+        int nextStamp(int n) {
++        int nextStamp() {
 +            int st = ++this.stamp;
 +            if (st == 0) {
-+                java.util.Arrays.fill(this.fiddleStamps, 0, n, 0);
++                java.util.Arrays.fill(this.fiddleStamps, 0);
 +                st = ++this.stamp;
 +            }
 +            return st;
@@ -53,7 +53,8 @@ index 9df6cf8..3f33192 100644
 -    private final double[] fiddle;
 +    private final int cellCount;
 +    private final @org.jspecify.annotations.Nullable BiomeScratch pooledScratch;
-+    private double @org.jspecify.annotations.Nullable [] fiddle;
++    private boolean closed;
++    private volatile double @org.jspecify.annotations.Nullable [] fiddle;
 +    private int @org.jspecify.annotations.Nullable [] fiddleStamps;
 +    private int activeStamp;
 +    private long fiddleSeed;
@@ -74,44 +75,48 @@ index 9df6cf8..3f33192 100644
          this.ySize = chunk.getSectionsCount() * 4 + 2;
 -        this.noiseBiomes = new Holder[6 * this.ySize * 6];
 -        this.fiddle = new double[6 * this.ySize * 6 * 3];
+-        this.fill(noiseBiomeResolver, biomeZoomSeed);
 +        this.cellCount = 6 * this.ySize * 6;
 +        BiomeScratch borrowed = null;
 +        if (usePool) {
 +            BiomeScratch candidate = BIOME_SCRATCH.get();
 +            if (!candidate.inUse) {
 +                candidate.inUse = true;
-+                candidate.ensure(this.cellCount);
-+                borrowed = candidate;
++                try {
++                    candidate.ensure(this.cellCount);
++                    borrowed = candidate;
++                } catch (Throwable t) {
++                    candidate.inUse = false;
++                    throw t;
++                }
 +            }
 +        }
 +        this.pooledScratch = borrowed;
 +        this.noiseBiomes = borrowed != null ? borrowed.noiseBiomes : new Holder[this.cellCount];
-         this.fill(noiseBiomeResolver, biomeZoomSeed);
-     }
- 
++        try {
++            this.fill(noiseBiomeResolver, biomeZoomSeed);
++        } catch (Throwable t) {
++            this.close();
++            throw t;
++        }
++    }
++
 +    @Override
 +    public void close() {
++        if (this.closed) {
++            return;
++        }
++        this.closed = true;
 +        BiomeScratch sc = this.pooledScratch;
 +        if (sc != null) {
 +            java.util.Arrays.fill(sc.noiseBiomes, 0, this.cellCount, null);
 +            sc.inUse = false;
 +        }
-+    }
-+
+     }
+ 
      public void fill(NoiseBiomeResolver noiseBiomeResolver, long seed) {
-+        this.fiddleSeed = seed;
-+        this.fiddle = null;
-+        this.fiddleStamps = null;
-+        this.activeStamp = 0;
-+        final Holder<Biome>[] biomes = this.noiseBiomes;
-+        final int ys = this.ySize;
-+        final int minX = this.minQuartX;
-+        final int minY = this.minQuartY;
-+        final int minZ = this.minQuartZ;
-         for (int j = 0; j < 6; ++j) {
-+            int wx = minX + j;
-+            int xOff = j * 6;
-             for (int k = 0; k < 6; ++k) {
+-        for (int j = 0; j < 6; ++j) {
+-            for (int k = 0; k < 6; ++k) {
 -                for (int l = 0; l < this.ySize; ++l) {
 -                    int i1 = this.getIndex(j, l, k);
 -                    int j1 = this.minQuartX + j;
@@ -127,13 +132,55 @@ index 9df6cf8..3f33192 100644
 -                    this.fiddle[i2 + 1] = BiomeManager.getFiddle(j2);
 -                    j2 = BiomeManager.nextFiddleSeed(seed, j2);
 -                    this.fiddle[i2 + 2] = BiomeManager.getFiddle(j2);
-+                int wz = minZ + k;
-+                int base = (xOff + k) * ys;
-+                for (int l = 0; l < ys; ++l) {
-+                    biomes[base + l] = noiseBiomeResolver.getNoiseBiome(wx, minY + l, wz);
++        this.fiddleSeed = seed;
++        final Holder<Biome>[] biomes = this.noiseBiomes;
++        final int ys = this.ySize;
++        final int minX = this.minQuartX;
++        final int minY = this.minQuartY;
++        final int minZ = this.minQuartZ;
++        if (this.pooledScratch != null) {
++            // Pooled single-thread ChunkGenerator path: lazy stamp-based fiddle initialization (zero alloc/work on uniform chunks)
++            this.fiddle = null;
++            this.fiddleStamps = null;
++            this.activeStamp = 0;
++            for (int j = 0; j < 6; ++j) {
++                int wx = minX + j;
++                int xOff = j * 6;
++                for (int k = 0; k < 6; ++k) {
++                    int wz = minZ + k;
++                    int base = (xOff + k) * ys;
++                    for (int l = 0; l < ys; ++l) {
++                        biomes[base + l] = noiseBiomeResolver.getNoiseBiome(wx, minY + l, wz);
++                    }
                  }
              }
-         }
++        } else {
++            // Public unpooled constructor: eagerly populate immutable fiddle array so concurrent readers are race-free (vanilla parity)
++            final double[] eagerFiddle = new double[this.cellCount * 3];
++            for (int j = 0; j < 6; ++j) {
++                int wx = minX + j;
++                int xOff = j * 6;
++                for (int k = 0; k < 6; ++k) {
++                    int wz = minZ + k;
++                    int base = (xOff + k) * ys;
++                    for (int l = 0; l < ys; ++l) {
++                        int wy = minY + l;
++                        int idx = base + l;
++                        biomes[idx] = noiseBiomeResolver.getNoiseBiome(wx, wy, wz);
++                        long s = BiomeManager.prepareFiddleSeed(seed, wx, wy, wz);
++                        int fi = idx * 3;
++                        eagerFiddle[fi] = BiomeManager.getFiddle(s);
++                        s = BiomeManager.nextFiddleSeed(seed, s);
++                        eagerFiddle[fi + 1] = BiomeManager.getFiddle(s);
++                        s = BiomeManager.nextFiddleSeed(seed, s);
++                        eagerFiddle[fi + 2] = BiomeManager.getFiddle(s);
++                    }
++                }
++            }
++            this.fiddleStamps = null;
++            this.activeStamp = 0;
++            this.fiddle = eagerFiddle;
++        }
 +    }
 +
 +    private double[] ensureFiddleArrays() {
@@ -142,21 +189,21 @@ index 9df6cf8..3f33192 100644
 +            BiomeScratch sc = this.pooledScratch;
 +            if (sc != null) {
 +                f = sc.fiddle;
-+                this.fiddle = f;
 +                this.fiddleStamps = sc.fiddleStamps;
-+                this.activeStamp = sc.nextStamp(this.cellCount);
++                this.activeStamp = sc.nextStamp();
++                this.fiddle = f;
 +            } else {
 +                f = new double[this.cellCount * 3];
-+                this.fiddle = f;
 +                this.fiddleStamps = new int[this.cellCount];
 +                this.activeStamp = 1;
++                this.fiddle = f;
 +            }
-+        }
+         }
 +        return f;
 +    }
  
-+    private void ensureFiddleEntry(int qx, int qy, int qz, int idx, double[] f, int[] stamps, int st) {
-+        if (stamps[idx] != st) {
++    private void ensureFiddleEntry(int qx, int qy, int qz, int idx, double[] f, int @org.jspecify.annotations.Nullable [] stamps, int st) {
++        if (stamps != null && stamps[idx] != st) {
 +            long seed = this.fiddleSeed;
 +            long s = BiomeManager.prepareFiddleSeed(seed, this.minQuartX + qx, this.minQuartY + qy, this.minQuartZ + qz);
 +            int fi = idx * 3;
@@ -170,7 +217,7 @@ index 9df6cf8..3f33192 100644
      }
  
      private static int getFiddleIndex(int index) {
-@@ -86,20 +181,62 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -86,20 +225,62 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
      }
  
      private int countPossibleBiomesInSection(int minQuartYInSection) {
@@ -236,19 +283,19 @@ index 9df6cf8..3f33192 100644
          int l = QuartPos.fromBlock(minY) - this.minQuartY - 1;
  
          for (int i1 = 0; i1 < 5; ++i1) {
-@@ -117,12 +254,187 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -117,7 +298,7 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
                      if (this.isUniformCell(i1, l + k2, l1)) {
                          newBiomes.fillUnchecked(j1, l2, i2, k1, i3, j2, this.getNoiseBiome(i1, l + k2, l1));
                      } else {
 -                        this.fillWithQuery(newBiomes, minX, minY, minZ, j1, l2, i2, k1, j2, i3);
 +                        this.fillWithQueryCell(newBiomes, minX, minY, minZ, i1, l + k2, l1, j1, l2, i2, k1, j2, i3);
-+                    }
-+                }
-+            }
-+        }
-+
-+    }
-+
+                     }
+                 }
+             }
+@@ -125,6 +306,181 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+ 
+     }
+ 
 +    private boolean fillUpscaledBiomesBulk(PalettedContainer<Holder<Biome>> newBiomes, int minX, int minY, int minZ, int[] ids) {
 +        final int origBits = newBiomes.currentStorageBits();
 +        final int l = QuartPos.fromBlock(minY) - this.minQuartY - 1;
@@ -300,14 +347,14 @@ index 9df6cf8..3f33192 100644
 +                        if (!this.fillWithQueryCellToIds(newBiomes, origBits, ids, minX, minY, minZ, i1, qy, l1, fromX, fromY, fromZ, toX, toZ, toY)) {
 +                            return false;
 +                        }
-                     }
-                 }
-             }
-         }
++                    }
++                }
++            }
++        }
 +        newBiomes.packIdsUnchecked(ids);
 +        return true;
 +    }
- 
++
 +    private boolean fillWithQueryCellToIds(PalettedContainer<Holder<Biome>> newBiomes, int origBits, int[] ids, int offsetX, int offsetY, int offsetZ, int qx, int qy, int qz, int fromX, int fromY, int fromZ, int toX, int toZ, int toY) {
 +        if (((offsetX + fromX - 2) >> 2) - this.minQuartX != qx
 +                || ((offsetY + fromY - 2) >> 2) - this.minQuartY != qy
@@ -422,10 +469,12 @@ index 9df6cf8..3f33192 100644
 +            }
 +        }
 +        return true;
-     }
- 
++    }
++
      private static int getInterpolationCellEnd(int quart) {
-@@ -134,9 +446,107 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+         return Math.min(QuartPos.toBlock(quart) + 2, 16) - 1;
+     }
+@@ -134,9 +490,107 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
      }
  
      private boolean isUniformCell(int quartX, int quartY, int quartZ) {
@@ -535,7 +584,7 @@ index 9df6cf8..3f33192 100644
      }
  
      private void fillWithQuery(PalettedContainer<Holder<Biome>> newBiomes, int offsetX, int offsetY, int offsetZ, int fromX, int fromY, int fromZ, int toX, int toZ, int toY) {
-@@ -158,6 +568,12 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -158,6 +612,12 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
          int k1 = (l >> 2) - this.minQuartX;
          int l1 = (i1 >> 2) - this.minQuartY;
          int i2 = (j1 >> 2) - this.minQuartZ;
@@ -548,7 +597,7 @@ index 9df6cf8..3f33192 100644
          double d0 = (double) (l & 3) / 4.0D;
          double d1 = (double) (i1 & 3) / 4.0D;
          double d2 = (double) (j1 & 3) / 4.0D;
-@@ -174,7 +590,10 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -174,7 +634,10 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
              double d4 = flag ? d0 : d0 - 1.0D;
              double d5 = flag1 ? d1 : d1 - 1.0D;
              double d6 = flag2 ? d2 : d2 - 1.0D;
@@ -560,7 +609,7 @@ index 9df6cf8..3f33192 100644
  
              if (d3 > d7) {
                  j2 = k2;
-@@ -188,10 +607,4 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -188,10 +651,4 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
  
          return this.getNoiseBiome(k3, l3, i4);
      }

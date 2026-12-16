@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
-index ffe62dd..d0d6d13 100644
+index ffe62dd..300323d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
 @@ -22,280 +22,85 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
@@ -380,7 +380,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      @Override
-@@ -368,26 +156,106 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -368,26 +156,107 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          }
      }
  
@@ -401,11 +401,12 @@ index ffe62dd..d0d6d13 100644
  
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
-+            // PillowMC: short-circuit left constant (e.g. Beardifier.EMPTY = 0.0F on 95% of chunks) BEFORE sampling or acquiring a second buffer
++            // PillowMC: short-circuit left constant (e.g. Beardifier.EMPTY = +0.0F on 95% of chunks) BEFORE sampling or acquiring a second buffer
++            // Preserve IEEE-754 +0.0F + (-0.0F) == +0.0F; only -0.0F (0x80000000) is an exact additive identity for all float bit patterns.
 +            float lConst = this.left.constantValueForVolume(context, volume);
 +            if (!Float.isNaN(lConst)) {
 +                this.right.sampleVolume(context, outputBuffer, volume);
-+                if (lConst != 0.0F) {
++                if (Float.floatToRawIntBits(lConst) != 0x80000000) {
 +                    final float[] out = outputBuffer.rawValues();
 +                    final int len = outputBuffer.size();
 +                    for (int i = 0; i < len; ++i) {
@@ -417,7 +418,7 @@ index ffe62dd..d0d6d13 100644
              this.left.sampleVolume(context, outputBuffer, volume);
 +            float rConst = this.right.constantValueForVolume(context, volume);
 +            if (!Float.isNaN(rConst)) {
-+                if (rConst != 0.0F) {
++                if (Float.floatToRawIntBits(rConst) != 0x80000000) {
 +                    final float[] out = outputBuffer.rawValues();
 +                    final int len = outputBuffer.size();
 +                    for (int i = 0; i < len; ++i) {
@@ -491,7 +492,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record ConstAddSampler(DensitySampler left, float right) implements DensitySampler {
-@@ -395,17 +263,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -395,17 +264,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);
@@ -519,7 +520,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record MulSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
-@@ -413,22 +288,29 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -413,22 +289,29 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);
@@ -554,7 +555,7 @@ index ffe62dd..d0d6d13 100644
          }
      }
  
-@@ -437,17 +319,61 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -437,17 +320,61 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);
@@ -619,7 +620,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record ConstDivSampler(float left, DensitySampler right) implements DensitySampler {
-@@ -455,17 +381,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -455,17 +382,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.right.sampleVolume(context, outputBuffer, volume);
@@ -647,7 +648,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record SubSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
-@@ -476,18 +409,25 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -476,18 +410,25 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(volume)) {
                  this.right.sampleVolume(context, scopeddensitybuffer, volume);
@@ -676,7 +677,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record ConstSubSampler(float left, DensitySampler right) implements DensitySampler {
-@@ -495,17 +435,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -495,17 +436,24 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.right.sampleVolume(context, outputBuffer, volume);
@@ -704,7 +705,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record DivSampler(DensitySampler left, DensitySampler right) implements DensitySampler {
-@@ -516,12 +463,14 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -516,12 +464,14 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(volume)) {
                  this.right.sampleVolume(context, scopeddensitybuffer, volume);
@@ -722,7 +723,7 @@ index ffe62dd..d0d6d13 100644
          }
  
          @Override
-@@ -530,26 +479,110 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -530,26 +480,110 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              return f == 0.0F ? 0.0F : f / this.right.sampleValue(context, blockX, blockY, blockZ);
          }
@@ -840,7 +841,7 @@ index ffe62dd..d0d6d13 100644
          }
  
          @Override
-@@ -558,26 +591,118 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -558,26 +592,118 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              return f <= this.rightMinValue ? f : Math.min(f, this.right.sampleValue(context, blockX, blockY, blockZ));
          }
@@ -966,7 +967,7 @@ index ffe62dd..d0d6d13 100644
          }
  
          @Override
-@@ -586,6 +711,11 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -586,6 +712,11 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              return f >= this.rightMaxValue ? f : Math.max(f, this.right.sampleValue(context, blockX, blockY, blockZ));
          }
@@ -978,7 +979,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record ConstMinSampler(DensitySampler left, float right) implements DensitySampler {
-@@ -593,19 +723,26 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -593,19 +724,26 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);
@@ -1009,7 +1010,7 @@ index ffe62dd..d0d6d13 100644
      }
  
      public static record ConstMaxSampler(DensitySampler left, float right) implements DensitySampler {
-@@ -613,18 +750,25 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -613,18 +751,25 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);
