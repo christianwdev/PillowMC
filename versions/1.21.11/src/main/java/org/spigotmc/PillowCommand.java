@@ -1565,10 +1565,29 @@ public class PillowCommand extends Command {
 
                 // Propagate arrivals and departures together, retaining shared generation dependencies.
                 cache.pollTask();
-                cache.chunkMap.drainUnloads(inFlightTiles::isEmpty);
-                // Re-check after pollTask/drainUnloads since ChunkLoad/UnloadEvent listeners may cancel pregen or unload the world
-                if (cancelled || finished || cache.isClosed() || (srv != null && (!srv.isRunning() || srv.isStopped()))) {
+                // Re-check immediately after pollTask since ChunkLoad/UnloadEvent listeners may unload the world or cancel pregen
+                if (!isWorldOpenAndActive()) {
                     cancelPregenOnUnload(level);
+                    return;
+                }
+                if (finished) {
+                    return;
+                }
+                if (cancelled) {
+                    releaseTickets(false);
+                    return;
+                }
+                cache.chunkMap.drainUnloads(inFlightTiles::isEmpty);
+                // Re-check again after drainUnloads for ChunkUnloadEvent listeners
+                if (!isWorldOpenAndActive()) {
+                    cancelPregenOnUnload(level);
+                    return;
+                }
+                if (finished) {
+                    return;
+                }
+                if (cancelled) {
+                    releaseTickets(false);
                     return;
                 }
                 for (int i = firstNew; i < inFlightTiles.size(); ++i) {
