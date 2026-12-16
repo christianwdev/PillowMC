@@ -44,7 +44,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
   assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.3', '26.4', '26.2', '26.1.2', '1.21.11']);
-  assert.equal(catalog.versions[0].latest.commit, 'f8ce167');
+  assert.equal(catalog.versions[0].latest.commit, '3b671c7');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
@@ -754,8 +754,8 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   assert.ok(html.includes('id="benchmarks"'));
   assert.ok(html.includes('Up to 48× faster'));
   assert.ok(html.includes('Up to 10× faster'));
-  assert.ok(html.includes('Up to 4× faster'));
-  assert.ok(html.includes('Up to 37% less RAM'));
+  assert.ok(html.includes('Up to 6.6× faster'));
+  assert.ok(html.includes('Up to 52% less RAM'));
   assert.ok(html.includes('value="pi4"'));
   assert.doesNotMatch(visibleHtml, /\b(Wave V|M21|Scalar|PSS|G1GC|SerialGC)\b/i);
 });
