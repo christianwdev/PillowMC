@@ -43,6 +43,8 @@ public final class PillowNativeSimd {
      */
     public static final int MAX_CRITICAL_VOLUME = 131_072;
     public static final int MAX_CRITICAL_SHIFTED = 65_536;
+    public static final long MAX_CRITICAL_BEARDIFIER_WORK = 1_048_576L;
+    public static final long MAX_CRITICAL_CLIMATE_WORK = 4_194_304L;
 
     private static final boolean AVAILABLE;
     private static final int ISA_MASK;
@@ -334,6 +336,7 @@ public final class PillowNativeSimd {
                             mhPackLight = linker.downcallHandle(packLightSym, FunctionDescriptor.of(
                                     ValueLayout.JAVA_INT,
                                     ValueLayout.ADDRESS, // src
+                                    ValueLayout.JAVA_INT, // srcOff
                                     ValueLayout.ADDRESS // dst
                             ), criticalHeap);
                         }
@@ -1162,7 +1165,9 @@ public final class PillowNativeSimd {
         if (total == 0 || (pieceCount == 0 && juncCount == 0)) {
             return;
         }
-        if (total > MAX_CRITICAL_VOLUME || pieceCount > 4096 || juncCount > 4096) {
+        long aggregateWork = (long) total * ((long) pieceCount + (long) juncCount);
+        if (total > MAX_CRITICAL_VOLUME || pieceCount > 4096 || juncCount > 4096
+                || aggregateWork > MAX_CRITICAL_BEARDIFIER_WORK) {
             throw new IllegalArgumentException("beardifierVolume exceeds critical downcall bound");
         }
         if (raw.length < total
@@ -1248,6 +1253,10 @@ public final class PillowNativeSimd {
         if (nodeCount <= 0 || colCount <= 0 || excLen < 0 || colCount > 1024 || nodeCount > 262_144) {
             throw new IllegalArgumentException("Invalid sizes for climatePrepareCols5d");
         }
+        long aggregateWork = (long) colCount * ((long) nodeCount + (long) excLen);
+        if (aggregateWork > MAX_CRITICAL_CLIMATE_WORK) {
+            throw new IllegalArgumentException("climatePrepareCols5d exceeds critical downcall bound: " + aggregateWork);
+        }
         int boundsLen = Math.multiplyExact(nodeCount, 12);
         int excTotal = Math.multiplyExact(colCount, excLen);
         if (bounds.length < boundsLen || offSq.length < nodeCount
@@ -1314,7 +1323,7 @@ public final class PillowNativeSimd {
         Objects.requireNonNull(emptyShapeTable, "emptyShapeTable");
         Objects.requireNonNull(faceMaskTable, "faceMaskTable");
         if (worldSecCount <= 0 || lightSecCount <= 0 || lightSecCount > 32
-                || maxLightHeight <= 0 || maxLightHeight > (lightSecCount << 4)
+                || maxLightHeight != (lightSecCount << 4)
                 || lightSlabCap < 0 || flatSlabCap < 0
                 || maxSteps <= 0 || maxSteps > 65_536) {
             throw new IllegalArgumentException("Invalid bounds for lightBfsDrain");
@@ -1355,17 +1364,25 @@ public final class PillowNativeSimd {
     }
 
     public static int packLightNibbles(byte[] src, byte[] dst) {
+        return packLightNibbles(src, 0, dst);
+    }
+
+    public static int packLightNibbles(byte[] src, int srcOff, byte[] dst) {
         if (!AVAILABLE || MH_PACK_LIGHT_NIBBLES == null) {
             throw new IllegalStateException("PillowNativeSimd packLightNibbles is not available");
         }
         Objects.requireNonNull(src, "src");
         Objects.requireNonNull(dst, "dst");
-        if (src.length < 4096 || dst.length < 2048) {
-            throw new IllegalArgumentException("Array length too small for packLightNibbles");
+        if (src == dst) {
+            throw new IllegalArgumentException("src and dst arrays must not alias");
+        }
+        if (srcOff < 0 || src.length - srcOff < 4096 || dst.length < 2048) {
+            throw new IllegalArgumentException("Array length or offset invalid for packLightNibbles");
         }
         try {
             return (int) MH_PACK_LIGHT_NIBBLES.invokeExact(
                     MemorySegment.ofArray(src),
+                    srcOff,
                     MemorySegment.ofArray(dst));
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_pack_light_nibbles failed", t);

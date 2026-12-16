@@ -7,6 +7,8 @@ package net.minecraft.util;
 public final class PillowNativeSimd {
     public static final int MAX_CRITICAL_VOLUME = 131_072;
     public static final int MAX_CRITICAL_SHIFTED = 65_536;
+    public static final long MAX_CRITICAL_BEARDIFIER_WORK = 1_048_576L;
+    public static final long MAX_CRITICAL_CLIMATE_WORK = 4_194_304L;
 
     private PillowNativeSimd() {}
 
@@ -38,6 +40,10 @@ public final class PillowNativeSimd {
     }
 
     public static int packLightNibbles(byte[] src, byte[] dst) {
+        throw new IllegalStateException("PillowNativeSimd is not available on Java 21");
+    }
+
+    public static int packLightNibbles(byte[] src, int srcOff, byte[] dst) {
         throw new IllegalStateException("PillowNativeSimd is not available on Java 21");
     }
 

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java b/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java
-index 2402f1d..23b2d72 100644
+index 2402f1d..d35c6a3 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/Beardifier.java
 @@ -29,7 +29,7 @@ public class Beardifier implements DensitySampler {
@@ -11,7 +11,7 @@ index 2402f1d..23b2d72 100644
          for (int i = 0; i < 24; ++i) {
              for (int j = 0; j < 24; ++j) {
                  for (int k = 0; k < 24; ++k) {
-@@ -39,10 +39,36 @@ public class Beardifier implements DensitySampler {
+@@ -39,10 +39,37 @@ public class Beardifier implements DensitySampler {
          }
  
      });
@@ -38,6 +38,7 @@ index 2402f1d..23b2d72 100644
 +        }
 +    }
      private static final float MAX_BURY_DISTANCE = 6.0F;
++    private static final int[] EMPTY_INTS = new int[0];
      public static final Beardifier EMPTY = new Beardifier(List.of(), List.of(), (BoundingBox) null);
      private final List<Beardifier.Rigid> pieces;
      private final List<JigsawJunction> junctions;
@@ -48,7 +49,7 @@ index 2402f1d..23b2d72 100644
      private final @Nullable BoundingBox affectedBox;
  
      public static Beardifier forStructuresInChunk(StructureManager structureManager, ChunkPos chunkPos) {
-@@ -55,8 +81,8 @@ public class Beardifier implements DensitySampler {
+@@ -55,8 +82,8 @@ public class Beardifier implements DensitySampler {
          } else {
              int i = chunkPos.getMinBlockX();
              int j = chunkPos.getMinBlockZ();
@@ -59,7 +60,7 @@ index 2402f1d..23b2d72 100644
              BoundingBox boundingbox = null;
  
              for (StructureStart structurestart : list) {
-@@ -64,8 +90,7 @@ public class Beardifier implements DensitySampler {
+@@ -64,8 +91,7 @@ public class Beardifier implements DensitySampler {
  
                  for (StructurePiece structurepiece : structurestart.getPieces()) {
                      if (structurepiece.isCloseToChunk(chunkPos, 12)) {
@@ -69,7 +70,7 @@ index 2402f1d..23b2d72 100644
                              StructureTemplatePool.Projection structuretemplatepool_projection = poolelementstructurepiece.getElement().getProjection();
  
                              if (structuretemplatepool_projection == StructureTemplatePool.Projection.RIGID) {
-@@ -110,35 +135,243 @@ public class Beardifier implements DensitySampler {
+@@ -110,35 +136,243 @@ public class Beardifier implements DensitySampler {
      public Beardifier(List<Beardifier.Rigid> pieces, List<JigsawJunction> junctions, @Nullable BoundingBox affectedBox) {
          this.pieces = pieces;
          this.junctions = junctions;
@@ -118,8 +119,6 @@ index 2402f1d..23b2d72 100644
 +        }
 +    }
 +
-+    private static final int[] EMPTY_INTS = new int[0];
-+
 +    @Override
 +    public float constantValueForVolume(SamplerContext context, DensityVolume volume) {
 +        return (this.affectedBox == null || !volume.intersects(this.affectedBox)) ? 0.0F : Float.NaN;
@@ -157,9 +156,11 @@ index 2402f1d..23b2d72 100644
 +        final int sizeZ = volume.sizeZ();
 +
 +        final long volTotal = (long) sizeX * (long) sizeY * (long) sizeZ;
++        final long beardWork = volTotal * ((long) this.pieceArray.length + (long) this.junctionArray.length);
 +        if (net.minecraft.util.PillowNativeSimd.hasBeardifierVolume()
 +                && volTotal > 0L
 +                && volTotal <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_VOLUME
++                && beardWork <= net.minecraft.util.PillowNativeSimd.MAX_CRITICAL_BEARDIFIER_WORK
 +                && stepX > 0 && stepY > 0 && stepZ > 0
 +                && this.pieceArray.length <= 4096
 +                && this.junctionArray.length <= 4096) {
@@ -330,7 +331,7 @@ index 2402f1d..23b2d72 100644
          }
      }
  
-@@ -150,58 +383,30 @@ public class Beardifier implements DensitySampler {
+@@ -150,58 +384,30 @@ public class Beardifier implements DensitySampler {
      private float sampleValueUnchecked(int blockX, int blockY, int blockZ) {
          float f = 0.0F;
  

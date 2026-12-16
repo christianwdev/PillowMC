@@ -398,7 +398,9 @@ static int32_t search_group_5d(
 
     int32_t stackStart[64];
     int32_t stackEnd[64];
+    int32_t stackDepth[64];
     int32_t sp = 0;
+    int32_t depth = 1;
     int32_t cur = start;
 
     while (1) {
@@ -436,12 +438,15 @@ static int32_t search_group_5d(
             } else {
                 const int32_t ce = childEnd[c];
                 if (ce < cs || ce > nodeCount) return 0;
+                if (depth >= 64) return 0;
                 if (cur < end) {
                     if (sp >= 64) return 0;
                     stackStart[sp] = cur;
                     stackEnd[sp] = end;
+                    stackDepth[sp] = depth;
                     ++sp;
                 }
+                ++depth;
                 cur = cs;
                 end = ce;
             }
@@ -450,6 +455,7 @@ static int32_t search_group_5d(
         --sp;
         cur = stackStart[sp];
         end = stackEnd[sp];
+        depth = stackDepth[sp];
     }
 
     *outNode = bestNode;
@@ -616,6 +622,9 @@ PILLOW_API int32_t pillow_light_bfs_drain(
         int32_t lightSecCount,
         int32_t maxLightHeight,
         int32_t maxSteps) {
+    if (lightSecCount <= 0 || lightSecCount > 32 || maxLightHeight != (lightSecCount << 4)) {
+        return 4;
+    }
     int32_t qHead = state[0];
     int32_t qTail = state[1];
     int32_t dirtyCount = state[2];
@@ -930,16 +939,17 @@ PILLOW_API int32_t pillow_light_bfs_drain(
 }
 
 /*
- * Pack 4096 light bytes (0..15) into 2048 nibble bytes (low=even, high=odd).
+ * Pack 4096 light bytes (0..15) starting at src[srcOff] into 2048 nibble bytes (low=even, high=odd).
  * Returns uniform nibble value 0..15 if all 4096 bytes share the same low nibble, else -1.
  */
-PILLOW_API int32_t pillow_pack_light_nibbles(const uint8_t *src, uint8_t *dst) {
-    const uint8_t first = (uint8_t) (src[0] & 15u);
+PILLOW_API int32_t pillow_pack_light_nibbles(const uint8_t *src, int32_t srcOff, uint8_t *dst) {
+    const uint8_t *const s = src + srcOff;
+    const uint8_t first = (uint8_t) (s[0] & 15u);
     const uint8_t expectedPair = (uint8_t) (first | (first << 4));
     uint8_t diff = 0u;
     for (int32_t i = 0; i < 2048; ++i) {
         const int32_t j = i << 1;
-        const uint8_t pair = (uint8_t) ((src[j] & 15u) | ((src[j + 1] & 15u) << 4));
+        const uint8_t pair = (uint8_t) ((s[j] & 15u) | ((s[j + 1] & 15u) << 4));
         dst[i] = pair;
         diff |= (uint8_t) (pair ^ expectedPair);
     }

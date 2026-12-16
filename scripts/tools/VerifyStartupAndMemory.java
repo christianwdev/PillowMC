@@ -2774,23 +2774,23 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
 
                 List<String> createTuned = new ArrayList<>();
                 aotFlagsM.invoke(null, createTuned, dummyAot, false, true);
-                check(createTuned.contains("-XX:+UnlockDiagnosticVMOptions")
-                        && createTuned.contains("-XX:-AOTInvokeDynamicLinking")
-                        && createTuned.contains("-XX:+AOTAdapterCaching")
-                        && createTuned.contains("-XX:+AOTStubCaching")
-                        && createTuned.contains("-XX:AOTCacheOutput=" + dummyAot)
-                        && !createTuned.contains("-XX:+AOTCompileEagerly"),
+                check(createTuned.equals(List.of(
+                        "-XX:+UnlockDiagnosticVMOptions",
+                        "-XX:+AOTAdapterCaching",
+                        "-XX:+AOTStubCaching",
+                        "-XX:-AOTInvokeDynamicLinking",
+                        "-XX:AOTCacheOutput=" + dummyAot)),
                         "Unexpected tuned AOT create flags: " + createTuned); launcherCount++;
 
                 List<String> replayTuned = new ArrayList<>();
                 aotFlagsM.invoke(null, replayTuned, dummyAot, true, true);
-                check(replayTuned.contains("-XX:+UnlockDiagnosticVMOptions")
-                        && replayTuned.contains("-XX:+AOTAdapterCaching")
-                        && replayTuned.contains("-XX:+AOTStubCaching")
-                        && replayTuned.contains("-XX:+UnlockExperimentalVMOptions")
-                        && replayTuned.contains("-XX:+AOTCompileEagerly")
-                        && replayTuned.contains("-XX:AOTCache=" + dummyAot)
-                        && !replayTuned.contains("-XX:-AOTInvokeDynamicLinking"),
+                check(replayTuned.equals(List.of(
+                        "-XX:+UnlockDiagnosticVMOptions",
+                        "-XX:+AOTAdapterCaching",
+                        "-XX:+AOTStubCaching",
+                        "-XX:+UnlockExperimentalVMOptions",
+                        "-XX:+AOTCompileEagerly",
+                        "-XX:AOTCache=" + dummyAot)),
                         "Unexpected tuned AOT replay flags: " + replayTuned); launcherCount++;
 
                 List<String> createUntuned = new ArrayList<>();
@@ -2802,6 +2802,18 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 aotFlagsM.invoke(null, replayUntuned, dummyAot, true, false);
                 check(replayUntuned.equals(List.of("-XX:AOTCache=" + dummyAot)),
                         "Unexpected untuned AOT replay flags: " + replayUntuned); launcherCount++;
+
+                Method isUserAotM = bootMain.getDeclaredMethod("isUserAotArg", String.class);
+                isUserAotM.setAccessible(true);
+                check((Boolean) isUserAotM.invoke(null, "-XX:AOTCache=/tmp/x.aot")
+                        && (Boolean) isUserAotM.invoke(null, "-XX:AOTMode=off")
+                        && (Boolean) isUserAotM.invoke(null, "-XX:+AOTAdapterCaching")
+                        && (Boolean) isUserAotM.invoke(null, "-XX:-AOTClassLinking")
+                        && (Boolean) isUserAotM.invoke(null, "-XX:SharedArchiveFile=/tmp/x.jsa")
+                        && !((Boolean) isUserAotM.invoke(null, "-Xmx4G"))
+                        && !((Boolean) isUserAotM.invoke(null, "-XX:+UseG1GC")),
+                        "isUserAotArg must detect all -XX:AOT / -XX:+AOT / -XX:-AOT / -XX:SharedArchiveFile forms");
+                launcherCount++;
             }
 
             launcherChecks = launcherCount;

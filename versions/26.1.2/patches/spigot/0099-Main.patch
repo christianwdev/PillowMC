@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..cea6118d8 100644
+index 02c6eb198..48e27c1f0 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,148 @@ import java.nio.file.StandardCopyOption;
@@ -190,7 +190,7 @@ index 02c6eb198..cea6118d8 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +236,437 @@ public class Main {
+@@ -90,16 +236,503 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -232,7 +232,7 @@ index 02c6eb198..cea6118d8 100644
 +        boolean hasExplicitInitialHeapFlag = false;
 +        StringBuilder gcSig = new StringBuilder();
 +        for (String arg : vmArgs) {
-+            if (arg.startsWith("-XX:AOT") || arg.startsWith("-XX:SharedArchiveFile")) hasUserAot = true;
++            if (isUserAotArg(arg)) hasUserAot = true;
 +            if (arg.startsWith("--add-modules") && arg.contains("jdk.incubator")) hasIncubatorOrAgent = true;
 +            if (arg.startsWith("-javaagent:") || arg.startsWith("-agentlib:") || arg.startsWith("-agentpath:") || arg.startsWith("-Xrunjdwp")) {
 +                hasDebugOrJfr = true;
@@ -293,15 +293,18 @@ index 02c6eb198..cea6118d8 100644
 +                break;
 +            }
 +        }
-+        boolean autoMemory = !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoMemory"));
-+        boolean autoAot = !readOnly && !hasUserAot && !hasIncubatorOrAgent && !isShortExitArg
-+                && !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoAot"));
-+
 +        com.sun.management.HotSpotDiagnosticMXBean hs = null;
 +        try {
 +            hs = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
 +        } catch (Throwable ignored) {
 +        }
++        boolean supportsAotCache = hs != null
++                && readStringVmOptionOrNull(hs, "AOTCache") != null
++                && readStringVmOptionOrNull(hs, "AOTCacheOutput") != null;
++        boolean autoMemory = !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoMemory"));
++        boolean autoAot = !readOnly && !hasUserAot && !hasIncubatorOrAgent && !isShortExitArg
++                && supportsAotCache
++                && !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoAot"));
 +        boolean compilerFlagsUntouched = hs != null && !hasExplicitCompilerFlag
 +                && isVmOptionDefaultOrErgonomic(hs, "CICompilerCount")
 +                && isVmOptionDefaultOrErgonomic(hs, "CICompilerCountPerCPU")
@@ -348,7 +351,7 @@ index 02c6eb198..cea6118d8 100644
 +        cmd.addAll(vmArgs);
 +        if (!hasCompactHeadersFlag && Runtime.version().feature() >= 25) {
 +            cmd.add("-XX:+UseCompactObjectHeaders");
-         }
++        }
 +        if (isLinux && !hasTrimFlag) {
 +            cmd.add("-XX:TrimNativeHeapInterval=2000");
 +        }
@@ -375,17 +378,28 @@ index 02c6eb198..cea6118d8 100644
 +        String aotKeepName = null;
 +        if (autoAot) {
 +            try {
-+                boolean tuneJdk25Aot = Runtime.version().feature() == 25
-+                        && hs != null
-+                        && readStringVmOptionOrNull(hs, "AOTCacheOutput") != null
++                boolean allowJdk25Tune = Runtime.version().feature() == 25
++                        && isHotSpotServerVm()
 +                        && !"false".equalsIgnoreCase(System.getProperty("pillowmc.aotTune"));
-+                if (tuneJdk25Aot) {
-+                    gcSig.append("+Aot25v2");
++                boolean tuneJdk25Aot = false;
++                Path aotFile = null;
++                boolean cacheReady = false;
++                if (allowJdk25Tune) {
++                    String fpTuned = computeAotFingerprint(jarsFingerprint, gcSig.toString() + "+Aot25v2", effectiveCompactHeaders);
++                    Path tunedFile = outputDir.resolve("pillow-" + fpTuned + ".aot");
++                    boolean tunedReady = Files.isRegularFile(tunedFile) && Files.size(tunedFile) > 1_048_576L;
++                    if (tunedReady || probeJdk25AotTuningFlags(javaExe)) {
++                        tuneJdk25Aot = true;
++                        aotFile = tunedFile;
++                        cacheReady = tunedReady;
++                    }
 +                }
-+                String fp = computeAotFingerprint(jarsFingerprint, gcSig.toString(), effectiveCompactHeaders);
-+                Path aotFile = outputDir.resolve("pillow-" + fp + ".aot");
++                if (aotFile == null) {
++                    String fp = computeAotFingerprint(jarsFingerprint, gcSig.toString(), effectiveCompactHeaders);
++                    aotFile = outputDir.resolve("pillow-" + fp + ".aot");
++                    cacheReady = Files.isRegularFile(aotFile) && Files.size(aotFile) > 1_048_576L;
++                }
 +                aotKeepName = aotFile.getFileName().toString();
-+                boolean cacheReady = Files.isRegularFile(aotFile) && Files.size(aotFile) > 1_048_576L;
 +                appendAutoAotFlags(cmd, aotFile, cacheReady, tuneJdk25Aot);
 +            } catch (Throwable ignored) {
 +                aotKeepName = null;
@@ -511,12 +525,8 @@ index 02c6eb198..cea6118d8 100644
 +        }
 +        arr.setAtIndex(java.lang.foreign.ValueLayout.ADDRESS, values.size(), java.lang.foreign.MemorySegment.NULL);
 +        return arr;
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++    }
++
 +    private static String computeAotFingerprint(String jarsFingerprint, String gcSig, boolean effectiveCompactHeaders) throws Exception {
 +        MessageDigest md = MessageDigest.getInstance("SHA-256");
 +        String payload = jarsFingerprint
@@ -560,6 +570,58 @@ index 02c6eb198..cea6118d8 100644
 +            cmd.add("-XX:AOTCache=" + aotFile.toAbsolutePath());
 +        } else {
 +            cmd.add("-XX:AOTCacheOutput=" + aotFile.toAbsolutePath());
++        }
++    }
++
++    static boolean isUserAotArg(String arg) {
++        return arg != null && (arg.startsWith("-XX:AOT")
++                || arg.startsWith("-XX:+AOT")
++                || arg.startsWith("-XX:-AOT")
++                || arg.startsWith("-XX:SharedArchiveFile"));
++    }
++
++    private static boolean isHotSpotServerVm() {
++        String vmName = System.getProperty("java.vm.name", "");
++        if (!vmName.contains("HotSpot") && !vmName.contains("OpenJDK")) {
++            return false;
++        }
++        return !vmName.contains("OpenJ9") && !vmName.contains("Graal")
++                && !vmName.contains("Zing") && !vmName.contains("Prime")
++                && !vmName.contains("Substrate");
++    }
++
++    private static boolean probeJdk25AotTuningFlags(String javaExe) {
++        Process p = null;
++        try {
++            ProcessBuilder pb = new ProcessBuilder(
++                    javaExe,
++                    "-XX:+UnlockDiagnosticVMOptions",
++                    "-XX:+UnlockExperimentalVMOptions",
++                    "-XX:+AOTAdapterCaching",
++                    "-XX:+AOTStubCaching",
++                    "-XX:-AOTInvokeDynamicLinking",
++                    "-XX:+AOTCompileEagerly",
++                    "-version"
++            );
++            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
++            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
++            p = pb.start();
++            if (!p.waitFor(3L, java.util.concurrent.TimeUnit.SECONDS)) {
++                p.destroyForcibly();
++                return false;
++            }
++            return p.exitValue() == 0;
++        } catch (InterruptedException ie) {
++            Thread.currentThread().interrupt();
++            if (p != null) {
++                p.destroyForcibly();
++            }
++            return false;
++        } catch (Throwable ignored) {
++            if (p != null) {
++                p.destroyForcibly();
++            }
++            return false;
 +        }
 +    }
 +
@@ -614,10 +676,14 @@ index 02c6eb198..cea6118d8 100644
 +            }
 +        } catch (IOException ignored) {
 +            map.clear();
-+        }
+         }
 +        return map;
-+    }
-+
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void saveStampCache(Path outputDir, Map<String, String> stamps) {
 +        Path stampFile = outputDir.resolve(".pillow-stamp");
 +        Path tmpFile = outputDir.resolve(".pillow-stamp.tmp");

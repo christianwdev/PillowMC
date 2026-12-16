@@ -67,22 +67,6 @@ public final class ParallelChunkLighter {
     };
 
     private static final net.minecraft.util.IdleScratch<WorkState> THREAD_WORK = new net.minecraft.util.IdleScratch<>(WorkState::new);
-    // PillowMC: cached byte[] mirror of FlatBlockStateIndex.emptyShapeTable() for native FFM BFS downcalls
-    private static volatile byte[] EMPTY_SHAPE_BYTES = new byte[0];
-
-    private static byte[] emptyShapeByteTable() {
-        boolean[] src = FlatBlockStateIndex.emptyShapeTable();
-        byte[] cur = EMPTY_SHAPE_BYTES;
-        if (cur.length == src.length) {
-            return cur;
-        }
-        byte[] built = new byte[src.length];
-        for (int i = 0; i < src.length; ++i) {
-            built[i] = src[i] ? (byte) 1 : (byte) 0;
-        }
-        EMPTY_SHAPE_BYTES = built;
-        return built;
-    }
     // PillowMC: lock-free 4096-entry direct-mapped cache for partial-shape pair occlusion ((fSid<<20)|(tSid<<4)|d)+1 in bits 0..36, result in bit 62
     // The key and result share a single word. Opaque access prevents tearing
     // on 32-bit VMs without imposing ordering between independent slots.
@@ -568,7 +552,11 @@ public final class ParallelChunkLighter {
 
     // Outward 3x3 BFS from centerChunk's own sources (no center-distance pruning, no floating-gap shortcut needed).
     private static void drainSelfSourceQueue(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
-        if (net.minecraft.util.PillowNativeSimd.hasLightBfsDrain() && (ws.qTail - ws.qHead) >= 8) {
+        if (net.minecraft.util.PillowNativeSimd.hasLightBfsDrain()
+                && (ws.qTail - ws.qHead) >= 8
+                && worldSecCount > 0
+                && lightSecCount > 0 && lightSecCount <= 32
+                && maxLightHeight == (lightSecCount << 4)) {
             drainSelfSourceQueueNative(ws, worldSecCount, lightSecCount, maxLightHeight);
             return;
         }
@@ -744,7 +732,8 @@ public final class ParallelChunkLighter {
     private static void drainSelfSourceQueueNative(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight) {
         final int lTotal = 9 * lightSecCount;
         final int wTotal = 9 * worldSecCount;
-        ws.ensureSlabCapacity(Math.max(32, ws.dirtyCount + 16), lTotal, wTotal);
+        final int minCap = WorkState.LOW_HEAP ? 16 : 32;
+        ws.ensureSlabCapacity(Math.max(minCap, ws.dirtyCount + (WorkState.LOW_HEAP ? 4 : 16)), lTotal, wTotal);
         final int[] slotToSlab = ws.slotToSlab;
         Arrays.fill(slotToSlab, 0, lTotal, -1);
         final int[] wIdxToFlat = ws.wIdxToFlatSlab;
@@ -764,7 +753,7 @@ public final class ParallelChunkLighter {
         ws.usingLightSlab = true;
 
         final byte[] dampTable = FlatBlockStateIndex.lightDampTable();
-        final byte[] emptyShapeBytes = emptyShapeByteTable();
+        final byte[] emptyShapeBytes = FlatBlockStateIndex.emptyShapeByteTable();
         final short[] faceMaskTable = FlatBlockStateIndex.faceOcclusionMaskTable();
         final boolean[] emptyShapeTable = FlatBlockStateIndex.emptyShapeTable();
         final BlockState[] byIdTable = FlatBlockStateIndex.byIdTable();
@@ -1010,7 +999,7 @@ public final class ParallelChunkLighter {
             DataLayer dl;
             if (useSlab) {
                 int slabIdx = slotToSlab[slot];
-                dl = packNibbleLayerSlice(lightSlab, slabIdx << 12);
+                dl = packNibbleLayerSlice(lightSlab, slabIdx << 12, packBuf);
             } else {
                 dl = packNibbleLayer(secBufs[slot], packBuf);
             }
@@ -1025,7 +1014,14 @@ public final class ParallelChunkLighter {
         return count;
     }
 
-    private static @Nullable DataLayer packNibbleLayerSlice(byte[] slab, int base) {
+    private static @Nullable DataLayer packNibbleLayerSlice(byte[] slab, int base, byte[] packBuf) {
+        if (net.minecraft.util.PillowNativeSimd.hasPackLightNibbles()) {
+            int uniform = net.minecraft.util.PillowNativeSimd.packLightNibbles(slab, base, packBuf);
+            if (uniform >= 0) {
+                return uniform == 0 ? null : new DataLayer(uniform);
+            }
+            return new DataLayer(Arrays.copyOf(packBuf, 2048));
+        }
         final int first = slab[base] & 15;
         int diff = 0;
         for (int i = 0; i < 4096; i += 8) {

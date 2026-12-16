@@ -1161,7 +1161,7 @@ void PILLOW_FN(pillow_upscale_trilinear_4x8x4_unaligned_y)(
                         --y1;
                         if (y0 <= y1) {
                             const float f3 = (f2 - f1) * invY;
-                            float *dst = out + outZBase + cellOutY;
+                            float *dst = out + outZBase + (cellOutY + y0);
                             if (y0 == 0 && y1 == 7) {
 #if defined(PILLOW_USE_AVX2)
                                 __m256 vf1 = _mm256_set1_ps(f1);
@@ -1182,7 +1182,7 @@ void PILLOW_FN(pillow_upscale_trilinear_4x8x4_unaligned_y)(
 #endif
                             } else {
                                 for (int32_t iy = y0; iy <= y1; ++iy) {
-                                    dst[iy] = f1 + f3 * (float) iy;
+                                    dst[iy - y0] = f1 + f3 * (float) iy;
                                 }
                             }
                         }

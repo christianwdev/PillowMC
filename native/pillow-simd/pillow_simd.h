@@ -237,6 +237,7 @@ PILLOW_API int32_t pillow_light_bfs_drain(
 
 PILLOW_API int32_t pillow_pack_light_nibbles(
         const uint8_t *src,
+        int32_t srcOff,
         uint8_t *dst);
 
 /**
