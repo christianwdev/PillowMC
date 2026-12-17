@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index a1bff0c27..3f9da7688 100644
+index a1bff0c27..b16e96228 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -50,7 +50,45 @@ index a1bff0c27..3f9da7688 100644
              this.executor = Util.backgroundExecutor();
              this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
              this.tickFrame = TracyClient.createDiscontinuousFrame("Server Tick");
-@@ -1005,6 +1020,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -917,6 +932,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     public abstract boolean shouldRconBroadcast();
+ 
+     public boolean saveAllChunks(boolean silent, boolean flush, boolean force) {
++        return this.saveAllChunks(silent, flush, force, false);
++    }
++
++    private boolean saveAllChunks(boolean silent, boolean flush, boolean force, boolean incrementalAutoSave) {
+         this.scoreboard.storeToSaveDataIfDirty((ScoreboardSaveData) this.getDataStorage().computeIfAbsent(ScoreboardSaveData.TYPE));
+         boolean flag3 = false;
+ 
+@@ -925,7 +944,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 MinecraftServer.LOGGER.info("Saving chunks for level '{}'/{}", serverlevel, serverlevel.dimension().identifier());
+             }
+ 
+-            serverlevel.save((ProgressListener) null, flush, SharedConstants.DEBUG_DONT_SAVE_WORLD || serverlevel.noSave && !force);
++            serverlevel.save((ProgressListener) null, flush, SharedConstants.DEBUG_DONT_SAVE_WORLD || serverlevel.noSave && !force, incrementalAutoSave && !flush);
+             flag3 = true;
+         }
+ 
+@@ -946,12 +965,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     public boolean saveEverything(boolean silent, boolean flush, boolean force) {
++        return this.saveEverything(silent, flush, force, false);
++    }
++
++    private boolean saveEverything(boolean silent, boolean flush, boolean force, boolean incrementalAutoSave) {
+         boolean flag3;
+ 
+         try {
+             this.isSaving = true;
+             this.getPlayerList().saveAll();
+-            boolean flag4 = this.saveAllChunks(silent, flush, force);
++            boolean flag4 = this.saveAllChunks(silent, flush, force, incrementalAutoSave);
+ 
+             this.warnOnLowDiskSpace();
+             flag3 = flag4;
+@@ -1005,6 +1028,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
  
          MinecraftServer.LOGGER.info("Saving worlds");
@@ -58,7 +96,7 @@ index a1bff0c27..3f9da7688 100644
  
          for (ServerLevel serverlevel : this.getAllLevels()) {
              if (serverlevel != null) {
-@@ -1028,6 +1044,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1028,6 +1052,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
  
          this.saveAllChunks(false, true, false);
@@ -66,7 +104,7 @@ index a1bff0c27..3f9da7688 100644
  
          for (ServerLevel serverlevel2 : this.getAllLevels()) {
              if (serverlevel2 != null) {
-@@ -1088,6 +1105,21 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1088,6 +1113,21 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      }
      // Spigot End
  
@@ -88,7 +126,7 @@ index a1bff0c27..3f9da7688 100644
      protected void runServer() {
          try {
              if (!this.initServer()) {
-@@ -1121,6 +1153,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1121,6 +1161,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                          this.lastOverloadWarningNanos = this.nextTickTimeNanos;
                      }
                  }
@@ -99,7 +137,7 @@ index a1bff0c27..3f9da7688 100644
                  // Spigot start
                  if ( tickCount++ % SAMPLE_INTERVAL == 0 )
                  {
-@@ -1152,7 +1188,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1152,7 +1196,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
                          profilerfiller.push("nextTickWait");
                          this.mayHaveDelayedTasks = true;
@@ -109,7 +147,7 @@ index a1bff0c27..3f9da7688 100644
                          this.startMeasuringTaskExecutionTime();
                          this.waitUntilNextTick();
                          this.finishMeasuringTaskExecutionTime();
-@@ -1181,7 +1218,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1181,7 +1226,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                      this.endMetricsRecordingTick();
                  }
  
@@ -129,7 +167,7 @@ index a1bff0c27..3f9da7688 100644
                  JvmProfiler.INSTANCE.onServerTick(this.smoothedTickTimeMillis);
              }
          } catch (Throwable throwable2) {
-@@ -1428,6 +1476,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1428,6 +1484,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          SpigotTimings.serverTickTimer.startTiming(); // Spigot
          ++this.tickCount;
@@ -141,8 +179,13 @@ index a1bff0c27..3f9da7688 100644
          this.tickRateManager.tick();
          this.tickChildren(haveTime);
          if (i - this.lastServerStatus >= MinecraftServer.STATUS_EXPIRE_TIME_NANOS) {
-@@ -1440,6 +1493,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
-             this.autoSave();
+@@ -1437,9 +1498,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         --this.ticksUntilAutosave;
+         if (this.autosavePeriod > 0 && this.ticksUntilAutosave <= 0) { // CraftBukkit
+-            this.autoSave();
++            int pillowSavePlayers = this.playerList != null ? this.playerList.getPlayerCount() : 0;
++            this.autoSave(shouldUseIncrementalAutoSave(pillowSavePlayers));
          }
  
 +        // PillowMC start - ServerTickEndEvent (zero steady-state allocation when unused)
@@ -157,7 +200,7 @@ index a1bff0c27..3f9da7688 100644
          ProfilerFiller profilerfiller = Profiler.get();
  
          profilerfiller.push("tallying");
-@@ -1449,7 +1511,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1449,7 +1520,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.aggregatedTickTimesNanos -= this.tickTimesNanos[l];
          this.aggregatedTickTimesNanos += k;
          this.tickTimesNanos[l] = k;
@@ -175,7 +218,31 @@ index a1bff0c27..3f9da7688 100644
          this.logTickMethodTime(i);
          profilerfiller.pop();
          SpigotTimings.serverTickTimer.stopTiming(); // Spigot
-@@ -1637,10 +1709,21 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1471,14 +1552,22 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         profilerfiller.pop();
+     }
+ 
++    static boolean shouldUseIncrementalAutoSave(int onlinePlayers) {
++        return onlinePlayers > 0;
++    }
++
+     private void autoSave() {
++        this.autoSave(false);
++    }
++
++    private void autoSave(boolean incremental) {
+         this.ticksUntilAutosave = this.autosavePeriod; // CraftBukkit
+         SpigotTimings.worldSaveTimer.startTiming(); // Spigot
+         MinecraftServer.LOGGER.debug("Autosave started");
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("save");
+-        this.saveEverything(true, false, false);
++        this.saveEverything(true, false, false, incremental);
+         profilerfiller.pop();
+         MinecraftServer.LOGGER.debug("Autosave finished");
+         SpigotTimings.worldSaveTimer.stopTiming(); // Spigot
+@@ -1637,10 +1726,21 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          profilerfiller.popPush("send chunks");
  
@@ -200,7 +267,7 @@ index a1bff0c27..3f9da7688 100644
  
          profilerfiller.pop();
          this.serverActivityMonitor.tick();
-@@ -2004,9 +2087,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2004,9 +2104,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return 29999984;
      }
  
@@ -245,7 +312,7 @@ index a1bff0c27..3f9da7688 100644
      }
  
      @Override
-@@ -2564,6 +2681,32 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2564,6 +2698,32 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.worldData;
      }
  

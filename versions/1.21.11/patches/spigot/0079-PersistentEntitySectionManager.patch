@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-index 076793272..eea24ce41 100644
+index 076793272..e97a79bdd 100644
 --- a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
 +++ b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-@@ -47,6 +47,22 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -47,10 +47,32 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      private final EntityLookup<T> visibleEntityStorage = new EntityLookup<T>();
      private final EntitySectionStorage<T> sectionStorage;
      private final LevelEntityGetter<T> entityGetter;
@@ -25,7 +25,17 @@ index 076793272..eea24ce41 100644
      private final Long2ObjectMap<Visibility> chunkVisibility = new Long2ObjectOpenHashMap();
      private final Long2ObjectMap<PersistentEntitySectionManager.ChunkLoadStatus> chunkLoadStatuses = new Long2ObjectOpenHashMap();
      private final LongSet chunksToUnload = new LongOpenHashSet();
-@@ -128,7 +144,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+     private final Queue<ChunkEntities<T>> loadingInbox = Queues.newConcurrentLinkedQueue();
++    // PillowMC: bounded per-tick incremental periodic entity autosave queue so 5-minute autosaves
++    // never stall the Server thread serializing all loaded entities in a single tick.
++    static final long INCREMENTAL_AUTOSAVE_BUDGET_NANOS = 4_000_000L;
++    private final it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue incrementalAutoSaveQueue = new it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue();
++    private final LongSet incrementalAutoSavePending = new LongOpenHashSet();
++    private boolean drainingIncrementalAutoSave;
+ 
+     public PersistentEntitySectionManager(Class<T> entityClass, LevelCallback<T> callbacks, EntityPersistentStorage<T> permanentStorage) {
+         this.sectionStorage = new EntitySectionStorage<T>(entityClass, this.chunkVisibility);
+@@ -128,7 +150,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public boolean isTicking(ChunkPos pos) {
@@ -34,7 +44,7 @@ index 076793272..eea24ce41 100644
      }
  
      public void addLegacyChunkEntities(Stream<T> entities) {
-@@ -170,6 +186,11 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -170,6 +192,11 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      public void updateChunkStatus(ChunkPos pos, Visibility chunkStatus) {
          long i = pos.toLong();
  
@@ -46,7 +56,7 @@ index 076793272..eea24ce41 100644
          if (chunkStatus == Visibility.HIDDEN) {
              this.chunkVisibility.remove(i);
              this.chunksToUnload.add(i);
-@@ -256,6 +277,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -256,6 +283,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      private void requestChunkLoad(long chunkKey) {
@@ -57,7 +67,7 @@ index 076793272..eea24ce41 100644
          this.chunkLoadStatuses.put(chunkKey, PersistentEntitySectionManager.ChunkLoadStatus.PENDING);
          ChunkPos chunkpos = new ChunkPos(chunkKey);
          CompletableFuture completablefuture = this.permanentStorage.loadEntities(chunkpos);
-@@ -276,6 +301,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -276,7 +307,12 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          if (!flag) {
              return false;
          } else {
@@ -66,9 +76,11 @@ index 076793272..eea24ce41 100644
 +            }
 +            this.loadStatusCache[visibilitySlot(chunkKey)] = 0;
              this.chunkLoadStatuses.remove(chunkKey);
++            this.incrementalAutoSavePending.remove(chunkKey);
              return true;
          }
-@@ -299,7 +328,12 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+     }
+@@ -299,7 +335,12 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
              chunkentities.getEntities().forEach((entityaccess) -> {
                  this.addEntity(entityaccess, true);
              });
@@ -82,7 +94,108 @@ index 076793272..eea24ce41 100644
              // CraftBukkit start - call entity load event
              List<Entity> entities = getEntities(chunkentities.getPos());
              CraftEventFactory.callEntitiesLoadEvent(((EntityStorage) permanentStorage).level, chunkentities.getPos(), entities);
-@@ -380,16 +414,54 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -309,8 +350,15 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+     }
+ 
+     public void tick() {
++        this.tick(true);
++    }
++
++    public void tick(boolean allowIncrementalAutoSave) {
+         this.processPendingLoads();
+         this.processUnloads();
++        if (allowIncrementalAutoSave) {
++            this.drainIncrementalAutoSave(INCREMENTAL_AUTOSAVE_BUDGET_NANOS);
++        }
+     }
+ 
+     private LongSet getAllChunksToSave() {
+@@ -328,7 +376,67 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+         return longset;
+     }
+ 
++    private void clearIncrementalAutoSave() {
++        this.incrementalAutoSaveQueue.clear();
++        this.incrementalAutoSavePending.clear();
++    }
++
++    int pendingIncrementalAutoSaveCount() {
++        return this.incrementalAutoSavePending.size();
++    }
++
++    public void scheduleIncrementalAutoSave() {
++        LongSet toSave = this.getAllChunksToSave();
++        it.unimi.dsi.fastutil.longs.LongIterator it = toSave.iterator();
++        while (it.hasNext()) {
++            long chunkPos = it.nextLong();
++            if (this.incrementalAutoSavePending.add(chunkPos)) {
++                this.incrementalAutoSaveQueue.enqueue(chunkPos);
++            }
++        }
++        this.drainIncrementalAutoSave(INCREMENTAL_AUTOSAVE_BUDGET_NANOS);
++    }
++
++    int drainIncrementalAutoSave(long budgetNanos) {
++        if (this.drainingIncrementalAutoSave || this.incrementalAutoSaveQueue.isEmpty()) {
++            return 0;
++        }
++        this.drainingIncrementalAutoSave = true;
++        long startNanos = System.nanoTime();
++        int processed = 0;
++        int skipped = 0;
++        try {
++            while (!this.incrementalAutoSaveQueue.isEmpty()) {
++                long chunkPos = this.incrementalAutoSaveQueue.dequeueLong();
++                if (!this.incrementalAutoSavePending.remove(chunkPos)) {
++                    if (++skipped >= 256 && budgetNanos > 0L && (System.nanoTime() - startNanos) >= budgetNanos) {
++                        break;
++                    }
++                    continue;
++                }
++                boolean flag = this.chunkVisibility.get(chunkPos) == Visibility.HIDDEN;
++                if (flag) {
++                    this.processChunkUnload(chunkPos);
++                } else {
++                    this.storeChunkSections(chunkPos, (entityaccess) -> {
++                    });
++                }
++                ++processed;
++                if (budgetNanos <= 0L || (System.nanoTime() - startNanos) >= budgetNanos) {
++                    break;
++                }
++            }
++        } finally {
++            this.drainingIncrementalAutoSave = false;
++            if (this.incrementalAutoSavePending.isEmpty() && !this.incrementalAutoSaveQueue.isEmpty()) {
++                this.incrementalAutoSaveQueue.clear();
++            }
++        }
++        return processed;
++    }
++
+     public void autoSave() {
++        this.clearIncrementalAutoSave();
+         this.getAllChunksToSave().forEach((java.util.function.LongConsumer) (i) -> { // CraftBukkit - decompile error
+             boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
+ 
+@@ -343,6 +451,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+     }
+ 
+     public void saveAll() {
++        this.clearIncrementalAutoSave();
+         LongSet longset = this.getAllChunksToSave();
+ 
+         while (!longset.isEmpty()) {
+@@ -367,6 +476,8 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+     public void close(boolean save) throws IOException {
+         if (save) {
+             this.saveAll();
++        } else {
++            this.clearIncrementalAutoSave();
+         }
+         // CraftBukkit end
+         this.permanentStorage.close();
+@@ -380,16 +491,54 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return this.entityGetter;
      }
  
