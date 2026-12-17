@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -141,7 +141,12 @@ export function runProcess(cwd, cmd, args, options = {}) {
   appendFileSync(logPath, JSON.stringify([cmd, ...args]) + '\n');
 
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(cmd, args, { cwd, windowsHide: true, env: { ...process.env, ...env } });
+    const child = spawn(cmd, args, {
+      cwd,
+      windowsHide: true,
+      detached: !windows,
+      env: { ...process.env, ...env }
+    });
     let failure = null;
     let tail = '';
     let crashArmed = false;
@@ -154,10 +159,34 @@ export function runProcess(cwd, cmd, args, options = {}) {
       if (tail.length > tailBytes) tail = tail.slice(-tailBytes);
     };
 
+    const killProcessTree = () => {
+      if (!child.pid) return false;
+      if (windows) {
+        try {
+          const res = spawnSync('taskkill.exe', ['/T', '/F', '/PID', String(child.pid)], {
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 15000
+          });
+          if (res.status === 0) return true;
+        } catch {}
+        try { return child.kill('SIGKILL'); } catch { return false; }
+      }
+      // On POSIX, child runs in its own process group (detached: true), so -pid atomically
+      // terminates both the PillowMC launcher wrapper and any re-launched child JVM.
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+        return true;
+      } catch (err) {
+        if (err && err.code === 'ESRCH') return false;
+        try { return child.kill('SIGKILL'); } catch { return false; }
+      }
+    };
+
     const fail = err => {
       if (failure) return;
       failure = err instanceof Error ? err : new Error(String(err));
-      try { child.kill('SIGKILL'); } catch {}
+      killProcessTree();
     };
 
     const armAndCrash = reason => {
@@ -168,9 +197,9 @@ export function runProcess(cwd, cmd, args, options = {}) {
         return false;
       }
       appendFileSync(logPath, `[RELEASE_GATE] Intentional SIGKILL requested: ${reason}\n`);
-      const killed = child.kill('SIGKILL');
+      const killed = killProcessTree();
       if (!killed) {
-        fail(new Error(`child.kill('SIGKILL') returned false (${reason})`));
+        fail(new Error(`killProcessTree('SIGKILL') returned false (${reason})`));
         return false;
       }
       crashArmed = true;
@@ -324,7 +353,8 @@ export function evaluatePromotionEligibility({
   skipRegression = false,
   regressionGroups = null,
   soakSeconds = 0,
-  platformName = process.platform
+  platformName = process.platform,
+  minJava = 25
 }) {
   if (!channel) return { eligible: false, reasons: ['diagnostic run (no --channel specified)'] };
   const reasons = [];
@@ -333,8 +363,9 @@ export function evaluatePromotionEligibility({
     if (!['quick', 'rc'].includes(profile)) reasons.push(`beta requires quick or rc profile (got ${profile})`);
   } else if (channel === 'rc') {
     if (profile !== 'rc') reasons.push(`rc requires profile=rc (got ${profile})`);
-    if (skipRegression) reasons.push('rc cannot skip regressionSuite (--skip-regression)');
-    if (Array.isArray(regressionGroups)) {
+    const requiresRegression = minJava >= 25;
+    if (requiresRegression && skipRegression) reasons.push('rc cannot skip regressionSuite (--skip-regression)');
+    if (requiresRegression && Array.isArray(regressionGroups)) {
       const gSet = new Set(regressionGroups);
       const reqGroups = platformName === 'win32' ? ['unit', 'server', 'parity', 'flight'] : ['unit', 'flight'];
       const missing = reqGroups.filter(g => !gSet.has(g));

@@ -161,7 +161,9 @@ export async function gateWorldRoundTrip(ctx) {
 
   const runBoot = async (label, jarPath, expectedEngine, mode, expectedDigest, worldCopyFrom) => {
     const work = ensureDir(join(cwd, label));
-    writeServerFiles(work, { flat: false, allowNether: true });
+    // Disable structure generation to avoid upstream Stock Spigot 1.21.11's AsyncStructureSpawnEvent
+    // shutdown race on Worker-Main threads while preserving full natural Overworld + Nether terrain.
+    writeServerFiles(work, { flat: false, allowNether: true, properties: { 'generate-structures': false } });
     if (worldCopyFrom) {
       for (const wdir of ['world', 'world_nether']) {
         const src = join(worldCopyFrom, wdir);

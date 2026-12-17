@@ -87,8 +87,8 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
     function fail(error) {
       if (failure) return;
       failure = error;
-      if (windows && child.pid && child.exitCode === null && cmd === 'powershell.exe') {
-        // The parity driver launches Java. End the entire timed-out subprocess tree.
+      if (windows && child.pid && child.exitCode === null) {
+        // End the entire subprocess tree (including PillowMC's re-launched child JVM on Windows).
         const stop = spawn('taskkill.exe', ['/T','/F','/PID',String(child.pid)], {windowsHide:true,stdio:'ignore'});
         stop.on('error', () => child.kill());
         stop.on('exit', code => { if (code) child.kill(); });

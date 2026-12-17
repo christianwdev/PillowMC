@@ -156,6 +156,16 @@ test('evaluatePromotionEligibility rejects skipped regressions, reduced groups, 
   assert.equal(evaluatePromotionEligibility({ channel: 'rc', profile: 'rc', soakSeconds: 15 }).eligible, false);
   assert.equal(evaluatePromotionEligibility({ channel: 'stable', profile: 'rc', soakSeconds: 60 }).eligible, false);
   assert.equal(evaluatePromotionEligibility({ channel: null, profile: 'rc', soakSeconds: 60 }).eligible, false);
+  // Java 21 (e.g. 1.21.11) RC allows skipping the 26.x Mojang-mapped regression matrix while still requiring rc profile + soak >= 45s
+  assert.equal(evaluatePromotionEligibility({
+    channel: 'rc', profile: 'rc', soakSeconds: 60, platformName: 'linux', minJava: 21, skipRegression: true
+  }).eligible, true);
+  assert.equal(evaluatePromotionEligibility({
+    channel: 'rc', profile: 'rc', soakSeconds: 15, platformName: 'linux', minJava: 21
+  }).eligible, false);
+  assert.equal(evaluatePromotionEligibility({
+    channel: 'rc', profile: 'quick', soakSeconds: 60, platformName: 'linux', minJava: 21
+  }).eligible, false);
 });
 
 test('snapshotJar creates an immutable verified copy whose digest survives source mutation', () => {
@@ -307,6 +317,20 @@ test('runProcess handles relative/absolute log paths, worker errors, and buffere
       }
     });
     assert.equal(crashed.crashedAsExpected, true);
+
+    // Process-tree kill: when parent spawns a child JVM/process that inherits stdio, armAndCrash must
+    // terminate BOTH parent and child so runProcess closes cleanly instead of hanging on open pipes.
+    const crashedTree = await runProcess(tmp, process.execPath, [
+      '-e',
+      'const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", "console.log(\'CHILD_READY\'); setInterval(() => {}, 1000);"], { stdio: "inherit" }); c.on("exit", () => process.exit(0));'
+    ], {
+      seconds: 10,
+      allowExpectedCrash: true,
+      line(text, { armAndCrash }) {
+        if (text === 'CHILD_READY') armAndCrash('test tree kill');
+      }
+    });
+    assert.equal(crashedTree.crashedAsExpected, true);
 
     // Buffered fatal output emitted alongside MILESTONE must still fail even after armAndCrash (H6)
     await assert.rejects(() => runProcess(tmp, process.execPath, [

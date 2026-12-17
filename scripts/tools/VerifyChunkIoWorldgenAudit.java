@@ -597,7 +597,7 @@ public final class VerifyChunkIoWorldgenAudit {
             public void reportChunkLoadFailure(Throwable e, RegionStorageInfo i, ChunkPos p) { throw new AssertionError(); }
             public void reportChunkSaveFailure(Throwable e, RegionStorageInfo i, ChunkPos p) { reported.set(e); }
         };
-        method(ChunkMap.class, "trackWrite").invoke(map, chunk, write, reporter, info);
+        method(ChunkMap.class, "trackWrite").invoke(map, chunk, false, write, reporter, info);
         check(active.get() == 1 && !chunk.isUnsaved(), "pending save");
         CompletableFuture.runAsync(() -> write.completeExceptionally(error)).join();
         check(chunk.isUnsaved() && active.get() == 0 && reported.get() == error && failure.get() == error, "lost save error");
@@ -683,7 +683,7 @@ public final class VerifyChunkIoWorldgenAudit {
             var callback = new AtomicReference<Thread>();
             full.setUnsavedListener(pos -> callback.set(Thread.currentThread()));
             var failed = new CompletableFuture<Void>();
-            method(ChunkMap.class, "trackWrite").invoke(map, full, failed, reporter, info);
+            method(ChunkMap.class, "trackWrite").invoke(map, full, false, failed, reporter, info);
             CompletableFuture.runAsync(() -> failed.completeExceptionally(error)).join();
             check(callback.get() == null && pending.size() == 1, "off-thread eager-save mutation");
             pending.remove().run();

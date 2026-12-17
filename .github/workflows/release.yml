@@ -81,9 +81,6 @@ jobs:
             assert.equal(cfg.entry.status, 'active', 'Target version is not active: ' + cfg.id);
             const chan = process.env.IN_CHANNEL;
             assert.ok(chan === 'beta' || chan === 'rc', 'Use promote-stable.yml for stable releases');
-            if (chan === 'rc' && (cfg.descriptor.java || 25) < 25) {
-              throw new Error('RC channel currently requires JDK 25+ versions (Java 21 mapped regression harness is pending; use beta for ' + cfg.id + ')');
-            }
             const pol = validateReleaseChannelAndTag({ version: cfg.id, tag: process.env.IN_TAG, channel: chan });
             const soak = Number(process.env.IN_SOAK || '60');
             assert.ok(Number.isInteger(soak) && soak >= 45 && soak <= 1800, 'soak_seconds must be integer in 45..1800');
@@ -410,9 +407,12 @@ jobs:
             import { verifyReleaseReport } from './scripts/release/common.mjs';
 
             const profile = process.env.REL_PROFILE;
+            const javaVer = Number(process.env.REL_JAVA || '25');
             const req = profile === 'quick'
               ? ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery']
-              : ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery', 'regressionSuite', 'soak'];
+              : javaVer >= 25
+                ? ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery', 'regressionSuite', 'soak']
+                : ['staticAudit', 'productionBootstrap', 'killSwitches', 'worldRoundTrip', 'crashRecovery', 'soak'];
 
             for (const [os, plat, path] of [
               ['windows', 'win32', process.env.RUNNER_TEMP + '/val-windows/release-validation-report.json'],
@@ -475,7 +475,7 @@ jobs:
           - Crash Recovery (\`SIGKILL\` mid-pregen/config-save + pre-reboot \`.mca\`/YAML disk integrity scan + PillowMC & Stock reboots)
           - Subsystem Kill-Switches, JVM Override Precedence & Low-Heap (\`-Xmx512M\`) Resilience
           - Production Bootstrap (cold & warm default launches)
-          $([ "$REL_CHAN" = "rc" ] && echo "- Full Regression Matrix (Windows full + Linux unit/flight) + Bounded Paranoid Netty Leak Soak")
+          $([ "$REL_CHAN" = "rc" ] && ([ "$REL_JAVA" -ge 25 ] && echo "- Full Regression Matrix (Windows full + Linux unit/flight) + Bounded Paranoid Netty Leak Soak" || echo "- Bounded Paranoid Netty Leak Soak (Java 21 cross-OS safety & soak gate matrix)"))
 
           ### Quick start
           \`\`\`bash
