@@ -779,7 +779,7 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   assert.ok(html.includes('id="benchmarks"'));
   assert.ok(html.includes('Up to 48× faster'));
   assert.ok(html.includes('Up to 10× faster'));
-  assert.ok(html.includes('Up to 7.6× faster'));
+  assert.ok(html.includes('Up to 10× faster</b><span>World generation'));
   assert.ok(html.includes('Up to 78% less RAM'));
   assert.ok(html.includes('value="pi4"'));
   const css = readFileSync('site/style.css', 'utf8');
