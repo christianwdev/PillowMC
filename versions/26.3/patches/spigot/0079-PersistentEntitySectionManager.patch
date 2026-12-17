@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-index 8aec71e0c..cf1787239 100644
+index 8aec71e0c..c61cb2653 100644
 --- a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
 +++ b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-@@ -47,10 +47,44 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -47,10 +47,45 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      private final EntityLookup<T> visibleEntityStorage = new EntityLookup<T>();
      private final EntitySectionStorage<T> sectionStorage;
      private final LevelEntityGetter<T> entityGetter;
@@ -38,6 +38,7 @@ index 8aec71e0c..cf1787239 100644
 +    private final it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue incrementalAutoSaveDeferredNormal = new it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue();
 +    private final LongSet incrementalAutoSavePending = new LongOpenHashSet();
 +    private final LongSet incrementalAutoSavePriorityPending = new LongOpenHashSet();
++    private final LongSet incrementalAutoSaveDeferredPending = new LongOpenHashSet();
 +    private final LongSet incrementalAutoSaveSaved = new LongOpenHashSet();
 +    private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap incrementalAutoSaveRetries = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
 +    private int incrementalAutoSaveReconciles;
@@ -47,7 +48,7 @@ index 8aec71e0c..cf1787239 100644
  
      public PersistentEntitySectionManager(Class<T> entityClass, LevelCallback<T> callbacks, EntityPersistentStorage<T> permanentStorage) {
          this.sectionStorage = new EntitySectionStorage<T>(entityClass, this.chunkVisibility);
-@@ -101,6 +135,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -101,6 +136,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
              entitysection.add(entity);
              entity.setLevelCallback(new PersistentEntitySectionManager.Callback(entity, i, entitysection));
              if (!loaded) {
@@ -58,7 +59,7 @@ index 8aec71e0c..cf1787239 100644
                  this.callbacks.onCreated(entity);
              }
              // CraftBukkit - Mark entity as in world
-@@ -128,7 +166,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -128,7 +167,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public boolean isTicking(ChunkPos pos) {
@@ -67,7 +68,7 @@ index 8aec71e0c..cf1787239 100644
      }
  
      public void addLegacyChunkEntities(Stream<T> entities) {
-@@ -170,6 +208,11 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -170,6 +209,11 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      public void updateChunkStatus(ChunkPos pos, Visibility chunkStatus) {
          long i = pos.pack();
  
@@ -79,7 +80,7 @@ index 8aec71e0c..cf1787239 100644
          if (chunkStatus == Visibility.HIDDEN) {
              this.chunkVisibility.remove(i);
              this.chunksToUnload.add(i);
-@@ -239,6 +282,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -239,6 +283,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
              if (list.isEmpty()) {
                  if (persistententitysectionmanager_chunkloadstatus == PersistentEntitySectionManager.ChunkLoadStatus.LOADED) {
                      if (callEvent) CraftEventFactory.callEntitiesUnloadEvent(((EntityStorage) permanentStorage).level, ChunkPos.unpack(chunkPos), ImmutableList.of()); // CraftBukkit
@@ -87,7 +88,7 @@ index 8aec71e0c..cf1787239 100644
                      this.permanentStorage.storeEntities(new ChunkEntities(ChunkPos.unpack(chunkPos), ImmutableList.of()));
                  }
  
-@@ -248,6 +292,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -248,6 +293,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
                  return false;
              } else {
                  if (callEvent) CraftEventFactory.callEntitiesUnloadEvent(((EntityStorage) permanentStorage).level, ChunkPos.unpack(chunkPos), list.stream().map(entity -> (Entity) entity).collect(Collectors.toList())); // CraftBukkit
@@ -95,7 +96,7 @@ index 8aec71e0c..cf1787239 100644
                  this.permanentStorage.storeEntities(new ChunkEntities(ChunkPos.unpack(chunkPos), list));
                  list.forEach(savedEntityVisitor);
                  return true;
-@@ -256,6 +301,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -256,6 +302,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      private void requestChunkLoad(long chunkKey) {
@@ -106,7 +107,7 @@ index 8aec71e0c..cf1787239 100644
          this.chunkLoadStatuses.put(chunkKey, PersistentEntitySectionManager.ChunkLoadStatus.PENDING);
          ChunkPos chunkpos = ChunkPos.unpack(chunkKey);
          CompletableFuture completablefuture = this.permanentStorage.loadEntities(chunkpos);
-@@ -276,7 +325,15 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -276,7 +326,16 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          if (!flag) {
              return false;
          } else {
@@ -117,12 +118,13 @@ index 8aec71e0c..cf1787239 100644
              this.chunkLoadStatuses.remove(chunkKey);
 +            this.incrementalAutoSavePending.remove(chunkKey);
 +            this.incrementalAutoSavePriorityPending.remove(chunkKey);
++            this.incrementalAutoSaveDeferredPending.remove(chunkKey);
 +            this.incrementalAutoSaveSaved.remove(chunkKey);
 +            this.incrementalAutoSaveRetries.remove(chunkKey);
              return true;
          }
      }
-@@ -299,7 +356,12 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -299,7 +358,12 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
              chunkentities.getEntities().forEach((entityaccess) -> {
                  this.addEntity(entityaccess, true);
              });
@@ -136,7 +138,7 @@ index 8aec71e0c..cf1787239 100644
              // CraftBukkit start - call entity load event
              List<Entity> entities = getEntities(chunkentities.getPos());
              CraftEventFactory.callEntitiesLoadEvent(((EntityStorage) permanentStorage).level, chunkentities.getPos(), entities);
-@@ -309,8 +371,29 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -309,8 +373,37 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public void tick() {
@@ -146,28 +148,36 @@ index 8aec71e0c..cf1787239 100644
 +    public void tick(boolean allowIncrementalAutoSave) {
          this.processPendingLoads();
 -        this.processUnloads();
++        long remainingBudgetNanos = INCREMENTAL_AUTOSAVE_BUDGET_NANOS;
 +        if (allowIncrementalAutoSave) {
 +            this.promoteDeferredIncrementalRetries();
 +            if (this.incrementalAutoSaveFallbackSync) {
-+                this.autoSave();
++                this.runIncrementalAutoSaveFallback();
++                remainingBudgetNanos = 0L;
 +            } else if (!this.incrementalAutoSavePriorityQueue.isEmpty()) {
-+                this.drainIncrementalAutoSavePriority();
++                long startNanos = System.nanoTime();
++                this.drainIncrementalAutoSavePriority(remainingBudgetNanos);
++                remainingBudgetNanos = Math.max(0L, remainingBudgetNanos - (System.nanoTime() - startNanos));
++            }
++            if (this.incrementalAutoSaveFallbackSync) {
++                this.runIncrementalAutoSaveFallback();
++                remainingBudgetNanos = 0L;
 +            }
 +        }
-+        if (!allowIncrementalAutoSave || this.incrementalAutoSaveDeferredPriority.isEmpty()) {
++        if (!allowIncrementalAutoSave || (this.incrementalAutoSavePriorityQueue.isEmpty() && this.incrementalAutoSaveDeferredPriority.isEmpty() && !this.incrementalAutoSaveFallbackSync)) {
 +            this.processUnloads();
 +        }
 +        if (allowIncrementalAutoSave) {
 +            if (this.incrementalAutoSaveFallbackSync) {
-+                this.autoSave();
-+            } else {
-+                this.drainIncrementalAutoSave(INCREMENTAL_AUTOSAVE_BUDGET_NANOS);
++                this.runIncrementalAutoSaveFallback();
++            } else if (remainingBudgetNanos > 0L) {
++                this.drainIncrementalAutoSave(remainingBudgetNanos);
 +            }
 +        }
      }
  
      private LongSet getAllChunksToSave() {
-@@ -328,7 +411,229 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -328,7 +421,273 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return longset;
      }
  
@@ -178,6 +188,7 @@ index 8aec71e0c..cf1787239 100644
 +        this.incrementalAutoSaveDeferredNormal.clear();
 +        this.incrementalAutoSavePending.clear();
 +        this.incrementalAutoSavePriorityPending.clear();
++        this.incrementalAutoSaveDeferredPending.clear();
 +        this.incrementalAutoSaveSaved.clear();
 +        this.incrementalAutoSaveRetries.clear();
 +        this.incrementalAutoSaveReconciles = 0;
@@ -186,13 +197,6 @@ index 8aec71e0c..cf1787239 100644
 +
 +    int pendingIncrementalAutoSaveCount() {
 +        return this.incrementalAutoSavePending.size();
-+    }
-+
-+    private void enqueuePriorityIncremental(long chunkPos) {
-+        this.incrementalAutoSavePending.add(chunkPos);
-+        if (this.incrementalAutoSavePriorityPending.add(chunkPos)) {
-+            this.incrementalAutoSavePriorityQueue.enqueue(chunkPos);
-+        }
 +    }
 +
 +    private void enqueueNormalIncremental(long chunkPos) {
@@ -210,10 +214,12 @@ index 8aec71e0c..cf1787239 100644
 +            this.incrementalAutoSaveRetries.put(chunkPos, attempts);
 +            if (priority) {
 +                this.incrementalAutoSavePending.add(chunkPos);
++                this.incrementalAutoSaveDeferredPending.add(chunkPos);
 +                if (this.incrementalAutoSavePriorityPending.add(chunkPos)) {
 +                    this.incrementalAutoSaveDeferredPriority.enqueue(chunkPos);
 +                }
 +            } else if (this.incrementalAutoSavePending.add(chunkPos)) {
++                this.incrementalAutoSaveDeferredPending.add(chunkPos);
 +                this.incrementalAutoSaveDeferredNormal.enqueue(chunkPos);
 +            }
 +        } else {
@@ -225,8 +231,9 @@ index 8aec71e0c..cf1787239 100644
 +    }
 +
 +    void promoteDeferredIncrementalRetries() {
++        this.incrementalAutoSaveDeferredPending.clear();
 +        while (!this.incrementalAutoSaveDeferredPriority.isEmpty()) {
-+            this.incrementalAutoSavePriorityQueue.enqueue(this.incrementalAutoSaveDeferredPriority.dequeueLong());
++            this.incrementalAutoSavePriorityQueue.enqueueFirst(this.incrementalAutoSaveDeferredPriority.dequeueLong());
 +        }
 +        while (!this.incrementalAutoSaveDeferredNormal.isEmpty()) {
 +            this.incrementalAutoSaveQueue.enqueue(this.incrementalAutoSaveDeferredNormal.dequeueLong());
@@ -241,46 +248,86 @@ index 8aec71e0c..cf1787239 100644
 +            if (++this.incrementalAutoSaveReconciles >= MAX_INCREMENTAL_RECONCILES) {
 +                this.incrementalAutoSaveFallbackSync = true;
 +            }
-+            this.enqueuePriorityIncremental(chunkKey);
++            this.incrementalAutoSavePending.add(chunkKey);
++            this.incrementalAutoSavePriorityPending.add(chunkKey);
++            this.incrementalAutoSavePriorityQueue.enqueueFirst(chunkKey);
 +        }
 +    }
 +
 +    private void onPersistentEntityCrossChunkMove(long oldChunkKey, long newChunkKey) {
-+        if (this.closed || this.incrementalAutoSavePending.isEmpty() || this.incrementalAutoSaveSaved.isEmpty()) {
++        if (this.closed || this.incrementalAutoSavePending.isEmpty()) {
 +            return;
 +        }
-+        // If destination chunk was already saved empty in this cycle, save it FIRST (priority queue)
-+        // before source chunk can be saved or unloaded empty -> prevents entity loss on crash.
-+        if (this.incrementalAutoSaveSaved.remove(newChunkKey)) {
-+            if (++this.incrementalAutoSaveReconciles >= MAX_INCREMENTAL_RECONCILES) {
-+                this.incrementalAutoSaveFallbackSync = true;
-+            }
-+            this.enqueuePriorityIncremental(newChunkKey);
++        boolean newWasSaved = this.incrementalAutoSaveSaved.remove(newChunkKey);
++        boolean oldWasSaved = this.incrementalAutoSaveSaved.remove(oldChunkKey);
++        boolean oldIsPending = this.incrementalAutoSavePending.contains(oldChunkKey);
++        if (!newWasSaved && !oldWasSaved && !oldIsPending) {
++            return;
 +        }
-+        // If source chunk was already saved WITH the entity in this cycle, schedule destination first
-+        // (if not already saved/pending) and re-save source empty -> prevents entity duplication.
-+        if (this.incrementalAutoSaveSaved.remove(oldChunkKey)) {
-+            if (++this.incrementalAutoSaveReconciles >= MAX_INCREMENTAL_RECONCILES) {
-+                this.incrementalAutoSaveFallbackSync = true;
-+            }
-+            if (!this.incrementalAutoSaveSaved.contains(newChunkKey)) {
-+                this.enqueuePriorityIncremental(newChunkKey);
-+            }
++        if (++this.incrementalAutoSaveReconciles >= MAX_INCREMENTAL_RECONCILES) {
++            this.incrementalAutoSaveFallbackSync = true;
++        }
++        // Always place destination at the front of the priority queue so it saves strictly
++        // before oldChunkKey can be saved empty or unloaded (handles chains A -> B -> C -> B).
++        this.incrementalAutoSavePending.add(newChunkKey);
++        this.incrementalAutoSavePriorityPending.add(newChunkKey);
++        this.incrementalAutoSavePriorityQueue.enqueueFirst(newChunkKey);
++        if (oldWasSaved) {
 +            this.enqueueNormalIncremental(oldChunkKey);
 +        }
 +    }
 +
-+    private int drainIncrementalAutoSavePriority() {
++    private void runIncrementalAutoSaveFallback() {
++        this.clearIncrementalAutoSave();
++        if (this.closed) {
++            return;
++        }
++        this.permanentStorage.flush(false);
++        this.processPendingLoads();
++        LongSet longset = this.getAllChunksToSave();
++        longset.forEach((java.util.function.LongConsumer) this::ensureChunkQueuedForLoad);
++        int stalledPasses = 0;
++        while (!this.closed && !longset.isEmpty()) {
++            int before = longset.size();
++            this.permanentStorage.flush(false);
++            this.processPendingLoads();
++            longset.removeIf((java.util.function.LongPredicate) (i) -> {
++                if (this.closed) {
++                    return true;
++                }
++                boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
++                return flag ? this.processChunkUnload(i) : this.storeChunkSections(i, (entityaccess) -> {
++                });
++            });
++            if (longset.size() == before) {
++                if (++stalledPasses >= 2) {
++                    break;
++                }
++            } else {
++                stalledPasses = 0;
++            }
++        }
++        if (!this.closed) {
++            this.permanentStorage.flush(false);
++        }
++    }
++
++    private int drainIncrementalAutoSavePriority(long budgetNanos) {
 +        if (this.closed || this.drainingIncrementalAutoSave || this.incrementalAutoSavePriorityQueue.isEmpty()) {
 +            return 0;
 +        }
 +        this.drainingIncrementalAutoSave = true;
++        long startNanos = System.nanoTime();
 +        int processed = 0;
++        int skipped = 0;
 +        try {
 +            while (!this.closed && !this.incrementalAutoSavePriorityQueue.isEmpty()) {
 +                long chunkPos = this.incrementalAutoSavePriorityQueue.dequeueLong();
 +                this.incrementalAutoSavePriorityPending.remove(chunkPos);
-+                if (!this.incrementalAutoSavePending.remove(chunkPos)) {
++                if (this.incrementalAutoSaveDeferredPending.contains(chunkPos) || !this.incrementalAutoSavePending.remove(chunkPos)) {
++                    if (++skipped >= MAX_INCREMENTAL_STALE_SKIPS && processed > 0 && budgetNanos > 0L && (System.nanoTime() - startNanos) >= budgetNanos) {
++                        break;
++                    }
 +                    continue;
 +                }
 +                boolean hidden = this.chunkVisibility.get(chunkPos) == Visibility.HIDDEN;
@@ -303,8 +350,12 @@ index 8aec71e0c..cf1787239 100644
 +                    }
 +                } else {
 +                    this.deferIncrementalRetry(chunkPos, true);
++                    break;
 +                }
 +                ++processed;
++                if (budgetNanos <= 0L || (System.nanoTime() - startNanos) >= budgetNanos) {
++                    break;
++                }
 +            }
 +        } finally {
 +            this.drainingIncrementalAutoSave = false;
@@ -351,7 +402,7 @@ index 8aec71e0c..cf1787239 100644
 +                if (fromPriority) {
 +                    this.incrementalAutoSavePriorityPending.remove(chunkPos);
 +                }
-+                if (!this.incrementalAutoSavePending.remove(chunkPos)) {
++                if (this.incrementalAutoSaveDeferredPending.contains(chunkPos) || !this.incrementalAutoSavePending.remove(chunkPos)) {
 +                    if (++skipped >= MAX_INCREMENTAL_STALE_SKIPS && processed > 0 && budgetNanos > 0L && (System.nanoTime() - startNanos) >= budgetNanos) {
 +                        break;
 +                    }
@@ -377,6 +428,9 @@ index 8aec71e0c..cf1787239 100644
 +                    }
 +                } else {
 +                    this.deferIncrementalRetry(chunkPos, fromPriority);
++                    if (fromPriority) {
++                        break;
++                    }
 +                }
 +                ++processed;
 +                if (budgetNanos <= 0L || (System.nanoTime() - startNanos) >= budgetNanos) {
@@ -397,15 +451,36 @@ index 8aec71e0c..cf1787239 100644
          this.getAllChunksToSave().forEach((java.util.function.LongConsumer) (i) -> { // CraftBukkit - decompile error
              boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
  
-@@ -343,6 +648,7 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -343,12 +702,16 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public void saveAll() {
 +        this.clearIncrementalAutoSave();
          LongSet longset = this.getAllChunksToSave();
  
-         while (!longset.isEmpty()) {
-@@ -367,7 +673,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+-        while (!longset.isEmpty()) {
++        while (!this.closed && !longset.isEmpty()) {
+             this.permanentStorage.flush(false);
+             this.processPendingLoads();
+             longset.removeIf((java.util.function.LongPredicate) (i) -> { // CraftBukkit - decompile error
++                if (this.closed) {
++                    return true;
++                }
+                 boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
+ 
+                 return flag ? this.processChunkUnload(i) : this.storeChunkSections(i, (entityaccess) -> {
+@@ -356,7 +719,9 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+             });
+         }
+ 
+-        this.permanentStorage.flush(true);
++        if (!this.closed) {
++            this.permanentStorage.flush(true);
++        }
+     }
+ 
+     public void close() throws IOException {
+@@ -367,7 +732,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      public void close(boolean save) throws IOException {
          if (save) {
              this.saveAll();
@@ -416,7 +491,7 @@ index 8aec71e0c..cf1787239 100644
          // CraftBukkit end
          this.permanentStorage.close();
      }
-@@ -380,16 +689,54 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -380,16 +748,54 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return this.entityGetter;
      }
  
@@ -474,7 +549,7 @@ index 8aec71e0c..cf1787239 100644
      }
  
      public void dumpSections(Writer output) throws IOException {
-@@ -461,9 +808,17 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -461,9 +867,17 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
                  PersistentEntitySectionManager.this.removeSectionIfEmpty(this.currentSectionKey, this.currentSection);
                  EntitySection<T> entitysection = PersistentEntitySectionManager.this.sectionStorage.getOrCreateSection(i);
  

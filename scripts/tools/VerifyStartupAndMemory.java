@@ -4178,8 +4178,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 notifSvcClass.getClassLoader(),
                 new Class<?>[]{notifSvcClass},
                 (proxy, method, args) -> {
-                    if ("serverSaveStarted".equals(method.getName())) saveStartedHits.incrementAndGet();
-                    else if ("serverSaveCompleted".equals(method.getName())) saveCompletedHits.incrementAndGet();
+                    String name = method.getName();
+                    if ("equals".equals(name)) return proxy == args[0];
+                    if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                    if ("toString".equals(name)) return "SpyNotificationService";
+                    if ("serverSaveStarted".equals(name)) saveStartedHits.incrementAndGet();
+                    else if ("serverSaveCompleted".equals(name)) saveCompletedHits.incrementAndGet();
                     return null;
                 });
         Method autoSaveBool = MinecraftServer.class.getDeclaredMethod("autoSave", boolean.class);
@@ -4202,6 +4206,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         AtomicBoolean throwOnStore = new AtomicBoolean(false);
         AtomicInteger reentrantResult = new AtomicInteger(-99);
         AtomicInteger postCloseStores = new AtomicInteger(0);
+        AtomicInteger flushCalls = new AtomicInteger(0);
+        AtomicReference<Runnable> onFlushHook = new AtomicReference<>(null);
         AtomicBoolean storageClosed = new AtomicBoolean(false);
         List<Long> storedOrder = new ArrayList<>();
         List<Integer> storedEntityCounts = new ArrayList<>();
@@ -4301,7 +4307,11 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                             }
                         }
                     }
-                    @Override public void flush(boolean sync) {}
+                    @Override public void flush(boolean sync) {
+                        flushCalls.incrementAndGet();
+                        Runnable hook = onFlushHook.getAndSet(null);
+                        if (hook != null) hook.run();
+                    }
                     @Override public void close() { storageClosed.set(true); }
                 };
 
@@ -4393,14 +4403,20 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(storedCalls.get() == beforeRecover + 2 && ((Integer) pendingFn.invoke(mgr)) == 0,
                 "Deferred priority chunk must save cleanly once LOADED and unblock normal queue");
         pSet.add(stuckKey);
-        pq.enqueue(stuckKey); // priority retry exhaustion must arm fallbackSync!
+        pq.enqueue(stuckKey); // priority retry exhaustion must arm fallbackSync and persist destination on tick(true)!
         for (int attempt = 0; attempt < 4; attempt++) {
             promoteFn.invoke(mgr);
             drainFn.invoke(mgr, 4_000_000L);
         }
         check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 0,
                 "Exhausted priority chunk must arm fallbackSync instead of dropping reconciliation");
-        mgr.autoSave(); // clear fallbackSync cleanly
+        storedOrder.clear();
+        int flushBefore = flushCalls.get();
+        onFlushHook.set(() -> loadMap.put(stuckKey, loadedStatus));
+        mgr.tick(true); // fallbackSync MUST flush pending load and ACTUALLY persist stuckKey!
+        check(!fallbackSyncField.getBoolean(mgr) && flushCalls.get() > flushBefore && storedOrder.contains(stuckKey),
+                "fallbackSync tick(true) must flush pending loads and actually persist exhausted priority destination");
+        loadMap.put(stuckKey, pendingStatus);
         pSet.add(stuckKey);
         q.enqueue(stuckKey);
         for (int attempt = 0; attempt < 4; attempt++) {
@@ -4411,7 +4427,21 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 "Permanently PENDING normal chunk must stop retrying after MAX_INCREMENTAL_RETRIES without fallbackSync");
         loadMap.remove(deferredKey);
         loadMap.remove(stuckKey);
-        checks += 6;
+        // Priority drain inside tick(true) must also respect the unified 4ms tick budget!
+        slowStore.set(true);
+        int beforePrioBudget = storedCalls.get();
+        for (int cx = 0; cx < 3; cx++) {
+            long k = Integer.toUnsignedLong(cx);
+            pSet.add(k);
+            pq.enqueue(k);
+        }
+        mgr.tick(true);
+        check(storedCalls.get() == beforePrioBudget + 1 && ((Integer) pendingFn.invoke(mgr)) == 2,
+                "Priority drain in tick(true) must obey 4ms budget (expected 1 store / 2 pending), got stores="
+                        + (storedCalls.get() - beforePrioBudget) + " pending=" + pendingFn.invoke(mgr));
+        slowStore.set(false);
+        mgr.autoSave();
+        checks += 8;
 
         // 17c. Crash-consistent cross-chunk entity movement reconciliation (lost-entity AND duplicate-entity prevention)
         AtomicReference<BlockPos> entPos = new AtomicReference<>(new BlockPos(8, 64, 8)); // chunk (0, 0) = key 0
@@ -4466,6 +4496,32 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 && storedOrder.get(2) == keyB && storedEntityCounts.get(2) == 0,
                 "Cross-chunk move B->A after B saved must save A(1) then re-save B(0)! order=" + storedOrder + " counts=" + storedEntityCounts);
 
+        // Multi-hop chain A -> B -> C where C was loaded AFTER scheduling (neither in saved nor pending):
+        // C MUST be priority-saved WITH entity before B and A save empty!
+        long keyC = Integer.toUnsignedLong(12);
+        loadMap.put(keyC, loadedStatus);
+        visMap.put(keyC, net.minecraft.world.level.entity.Visibility.TICKING);
+        storedOrder.clear();
+        storedEntityCounts.clear();
+        pSet.add(keyA); q.enqueue(keyA);
+        pSet.add(keyB); q.enqueue(keyB);
+        drainFn.invoke(mgr, 0L); // saves A with 1 entity (A in saved, B in pending, C in neither)
+        entPos.set(new BlockPos(24, 64, 8)); // move A -> B
+        entCb.get().onMove();
+        entPos.set(new BlockPos(12 * 16 + 8, 64, 8)); // move B -> C before draining!
+        entCb.get().onMove();
+        drainFn.invoke(mgr, 0L); // MUST save C with 1 entity FIRST!
+        drainFn.invoke(mgr, 0L); // saves B empty
+        drainFn.invoke(mgr, 0L); // saves A empty
+        check(storedOrder.size() == 4
+                && storedOrder.get(1) == keyC && storedEntityCounts.get(1) == 1
+                && storedOrder.get(2) == keyB && storedEntityCounts.get(2) == 0
+                && storedOrder.get(3) == keyA && storedEntityCounts.get(3) == 0,
+                "Multi-hop move A->B->C must save C(1) before B(0) and A(0)! order=" + storedOrder + " counts=" + storedEntityCounts);
+        entPos.set(new BlockPos(8, 64, 8)); // restore entity to chunk A for subsequent test
+        entCb.get().onMove();
+        loadMap.remove(keyC);
+
         // Newly added persistent entity into an already-saved chunk triggers priority re-save; reconcile cap triggers fallbackSync
         storedOrder.clear();
         storedEntityCounts.clear();
@@ -4493,9 +4549,42 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         mgr.tick(true); // fallbackSync runs synchronous autoSave -> clears everything cleanly!
         check(((Integer) pendingFn.invoke(mgr)) == 0 && !fallbackSyncField.getBoolean(mgr),
                 "fallbackSync tick(true) must synchronously finish cycle and reset fallback flag");
-        checks += 9;
+        checks += 10;
 
-        // 17d. Reentrant close(false) during active drain must halt immediately without post-close storage writes
+        // 17d. Reentrant close(false) during active drain AND during synchronous saveAll() must halt immediately
+        var saveAllMgrRef = new AtomicReference<net.minecraft.world.level.entity.PersistentEntitySectionManager<net.minecraft.world.level.entity.EntityAccess>>();
+        AtomicBoolean saveAllClosed = new AtomicBoolean(false);
+        AtomicInteger saveAllPostClose = new AtomicInteger(0);
+        AtomicBoolean saveAllTriggerClose = new AtomicBoolean(true);
+        var saveAllStorage = new net.minecraft.world.level.entity.EntityPersistentStorage<net.minecraft.world.level.entity.EntityAccess>() {
+            @Override public CompletableFuture<net.minecraft.world.level.entity.ChunkEntities<net.minecraft.world.level.entity.EntityAccess>> loadEntities(ChunkPos pos) {
+                return CompletableFuture.completedFuture(new net.minecraft.world.level.entity.ChunkEntities<>(pos, List.of()));
+            }
+            @Override public void storeEntities(net.minecraft.world.level.entity.ChunkEntities<net.minecraft.world.level.entity.EntityAccess> data) {
+                if (saveAllClosed.get()) { saveAllPostClose.incrementAndGet(); return; }
+                if (saveAllTriggerClose.compareAndSet(true, false)) {
+                    try { saveAllMgrRef.get().close(false); } catch (Exception ex) { throw new RuntimeException(ex); }
+                }
+            }
+            @Override public void flush(boolean sync) {}
+            @Override public void close() { saveAllClosed.set(true); }
+        };
+        var saveAllMgr = new net.minecraft.world.level.entity.PersistentEntitySectionManager<>(
+                net.minecraft.world.level.entity.EntityAccess.class, noopCb, saveAllStorage);
+        saveAllMgrRef.set(saveAllMgr);
+        @SuppressWarnings("unchecked")
+        var saveAllLoadMap = (it.unimi.dsi.fastutil.longs.Long2ObjectMap<Object>) loadStatusesField.get(saveAllMgr);
+        @SuppressWarnings("unchecked")
+        var saveAllVisMap = (it.unimi.dsi.fastutil.longs.Long2ObjectMap<net.minecraft.world.level.entity.Visibility>) visibilityField.get(saveAllMgr);
+        for (int cx = 0; cx < 3; cx++) {
+            long k = Integer.toUnsignedLong(cx);
+            saveAllLoadMap.put(k, loadedStatus);
+            saveAllVisMap.put(k, net.minecraft.world.level.entity.Visibility.TICKING);
+        }
+        saveAllMgr.saveAll(); // must terminate cleanly without hanging or writing post-close!
+        check(saveAllClosed.get() && saveAllPostClose.get() == 0,
+                "Reentrant close(false) during saveAll() must terminate cleanly with 0 post-close writes");
+
         slowStore.set(false);
         for (int cx = 0; cx < 4; cx++) {
             long key = Integer.toUnsignedLong(cx);
@@ -4507,7 +4596,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(storageClosed.get() && postCloseStores.get() == 0 && ((Integer) pendingFn.invoke(mgr)) == 0
                 && q.isEmpty() && ((it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue) prioQueueField.get(mgr)).isEmpty(),
                 "Reentrant close(false) during drain must halt immediately with 0 post-close writes");
-        checks++;
+        checks += 2;
 
         // 17e. Live ServerLevel: non-starving periodic chunk save when haveTime=false + selective flush preservation
         var chunkMap = level.getChunkSource().chunkMap;
