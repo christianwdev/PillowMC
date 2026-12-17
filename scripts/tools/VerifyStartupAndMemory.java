@@ -4147,25 +4147,37 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         return checks;
     }
 
-    // 17. Wave 19: Incremental Periodic Entity & Chunk Auto-Save
+    // 17. Wave 19: Crash-Consistent Incremental Periodic Entity & Chunk Auto-Save
     private int verifyWave19IncrementalAutoSave(ServerLevel level) throws Exception {
         int checks = 0;
 
-        // 17a. MinecraftServer.shouldUseIncrementalAutoSave policy
+        // 17a. MinecraftServer.shouldUseIncrementalAutoSave policy & DedicatedServer virtual dispatch preservation
         Method shouldInc = MinecraftServer.class.getDeclaredMethod("shouldUseIncrementalAutoSave", int.class);
         shouldInc.setAccessible(true);
         check(!((Boolean) shouldInc.invoke(null, -1)), "negative players must not use incremental autosave");
         check(!((Boolean) shouldInc.invoke(null, 0)), "0 players must use synchronous autosave");
         check((Boolean) shouldInc.invoke(null, 1), "1 player must use incremental autosave");
         check((Boolean) shouldInc.invoke(null, 100), "100 players must use incremental autosave");
-        checks += 4;
+        boolean hasPrivateSaveAllChunks4 = false;
+        for (Method m : MinecraftServer.class.getDeclaredMethods()) {
+            if ("saveAllChunks".equals(m.getName()) && m.getParameterCount() == 4) {
+                hasPrivateSaveAllChunks4 = true;
+            }
+        }
+        check(!hasPrivateSaveAllChunks4, "MinecraftServer must preserve virtual 3-arg saveAllChunks dispatch for DedicatedServer notifications");
+        checks += 5;
 
-        // 17b. Standalone PersistentEntitySectionManager budget, /save-off pause, dedup, reentrancy, exception & close(false)
+        // 17b. Standalone PersistentEntitySectionManager tests
         AtomicInteger storedCalls = new AtomicInteger(0);
         AtomicBoolean slowStore = new AtomicBoolean(false);
         AtomicBoolean triggerReentrant = new AtomicBoolean(false);
+        AtomicBoolean triggerClose = new AtomicBoolean(false);
         AtomicBoolean throwOnStore = new AtomicBoolean(false);
         AtomicInteger reentrantResult = new AtomicInteger(-99);
+        AtomicInteger postCloseStores = new AtomicInteger(0);
+        AtomicBoolean storageClosed = new AtomicBoolean(false);
+        List<Long> storedOrder = new ArrayList<>();
+        List<Integer> storedEntityCounts = new ArrayList<>();
         AtomicReference<net.minecraft.world.level.entity.PersistentEntitySectionManager<net.minecraft.world.level.entity.EntityAccess>> mgrRef = new AtomicReference<>();
 
         net.minecraft.world.level.entity.LevelCallback<net.minecraft.world.level.entity.EntityAccess> noopCb =
@@ -4179,28 +4191,33 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     @Override public void onSectionChange(net.minecraft.world.level.entity.EntityAccess e) {}
                 };
 
-        Method drainFn = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
-                .getDeclaredMethod("drainIncrementalAutoSave", long.class);
+        Class<?> emClass = net.minecraft.world.level.entity.PersistentEntitySectionManager.class;
+        Method drainFn = emClass.getDeclaredMethod("drainIncrementalAutoSave", long.class);
         drainFn.setAccessible(true);
-        Method pendingFn = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
-                .getDeclaredMethod("pendingIncrementalAutoSaveCount");
+        Method pendingFn = emClass.getDeclaredMethod("pendingIncrementalAutoSaveCount");
         pendingFn.setAccessible(true);
-        Field loadStatusesField = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
-                .getDeclaredField("chunkLoadStatuses");
+        Field loadStatusesField = emClass.getDeclaredField("chunkLoadStatuses");
         loadStatusesField.setAccessible(true);
-        Field visibilityField = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
-                .getDeclaredField("chunkVisibility");
+        Field visibilityField = emClass.getDeclaredField("chunkVisibility");
         visibilityField.setAccessible(true);
-        Field queueField = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
-                .getDeclaredField("incrementalAutoSaveQueue");
+        Field queueField = emClass.getDeclaredField("incrementalAutoSaveQueue");
         queueField.setAccessible(true);
-        Field drainingField = net.minecraft.world.level.entity.PersistentEntitySectionManager.class
-                .getDeclaredField("drainingIncrementalAutoSave");
+        Field prioQueueField = emClass.getDeclaredField("incrementalAutoSavePriorityQueue");
+        prioQueueField.setAccessible(true);
+        Field pendingSetField = emClass.getDeclaredField("incrementalAutoSavePending");
+        pendingSetField.setAccessible(true);
+        Field savedSetField = emClass.getDeclaredField("incrementalAutoSaveSaved");
+        savedSetField.setAccessible(true);
+        Field retriesField = emClass.getDeclaredField("incrementalAutoSaveRetries");
+        retriesField.setAccessible(true);
+        Field drainingField = emClass.getDeclaredField("drainingIncrementalAutoSave");
         drainingField.setAccessible(true);
 
         Class<?> loadStatusEnum = Class.forName("net.minecraft.world.level.entity.PersistentEntitySectionManager$ChunkLoadStatus");
         @SuppressWarnings("unchecked")
         Object loadedStatus = Enum.valueOf((Class<? extends Enum>) loadStatusEnum, "LOADED");
+        @SuppressWarnings("unchecked")
+        Object pendingStatus = Enum.valueOf((Class<? extends Enum>) loadStatusEnum, "PENDING");
 
         net.minecraft.world.level.entity.EntityPersistentStorage<net.minecraft.world.level.entity.EntityAccess> mockStorage =
                 new net.minecraft.world.level.entity.EntityPersistentStorage<>() {
@@ -4211,13 +4228,29 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                     }
                     @Override
                     public void storeEntities(net.minecraft.world.level.entity.ChunkEntities<net.minecraft.world.level.entity.EntityAccess> data) {
+                        if (storageClosed.get()) {
+                            postCloseStores.incrementAndGet();
+                            throw new IllegalStateException("storeEntities called after close");
+                        }
                         storedCalls.incrementAndGet();
+                        int cx = data.getPos().x();
+                        int cz = data.getPos().z();
+                        storedOrder.add(((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32));
+                        storedEntityCounts.add((int) data.getEntities().count());
                         if (triggerReentrant.compareAndSet(true, false)) {
                             try {
                                 reentrantResult.set((Integer) drainFn.invoke(mgrRef.get(), 4_000_000L));
                             } catch (Exception ex) {
                                 throw new RuntimeException(ex);
                             }
+                        }
+                        if (triggerClose.compareAndSet(true, false)) {
+                            try {
+                                mgrRef.get().close(false);
+                            } catch (Exception ex) {
+                                throw new RuntimeException(ex);
+                            }
+                            return;
                         }
                         if (throwOnStore.compareAndSet(true, false)) {
                             throw new RuntimeException("simulated-entity-store-error");
@@ -4230,7 +4263,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                         }
                     }
                     @Override public void flush(boolean sync) {}
-                    @Override public void close() {}
+                    @Override public void close() { storageClosed.set(true); }
                 };
 
         var mgr = new net.minecraft.world.level.entity.PersistentEntitySectionManager<>(
@@ -4244,7 +4277,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 (it.unimi.dsi.fastutil.longs.Long2ObjectMap<net.minecraft.world.level.entity.Visibility>) visibilityField.get(mgr);
 
         for (int cx = 0; cx < 8; cx++) {
-            long key = net.minecraft.world.level.ChunkPos.pack(cx, 0);
+            long key = Integer.toUnsignedLong(cx);
             loadMap.put(key, loadedStatus);
             visMap.put(key, net.minecraft.world.level.entity.Visibility.TICKING);
         }
@@ -4256,11 +4289,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(((Integer) pendingFn.invoke(mgr)) == 7, "Expected 7 remaining pending chunks, got " + pendingFn.invoke(mgr));
         checks += 2;
 
-        // /save-off pause: tick(false) must NOT drain any incremental chunks
+        // /save-off pause & Bukkit 0-arg tick() safety (CraftChunk.getEntities must never drain autosaves!)
         slowStore.set(false);
         mgr.tick(false);
+        mgr.tick();
         check(storedCalls.get() == 1 && ((Integer) pendingFn.invoke(mgr)) == 7,
-                "tick(false) must pause incremental autosave writes");
+                "tick(false) and 0-arg tick() must never drain incremental autosaves");
         checks++;
 
         // Single-chunk step via drainIncrementalAutoSave(0L)
@@ -4269,7 +4303,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 "drainIncrementalAutoSave(0L) must process exactly 1 chunk");
         checks++;
 
-        // Reentrancy guard + deduplication: overlapping scheduleIncrementalAutoSave must not duplicate pending entries
+        // Reentrancy guard + deduplication
         triggerReentrant.set(true);
         slowStore.set(true);
         mgr.scheduleIncrementalAutoSave();
@@ -4277,7 +4311,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(((Integer) pendingFn.invoke(mgr)) == 7, "Overlapping schedule must deduplicate to 7 pending, got " + pendingFn.invoke(mgr));
         checks += 2;
 
-        // Exception safety: draining flag must reset cleanly in finally
+        // Exception safety: failed store MUST preserve chunk in pending queue for retry AND reset draining flag
         slowStore.set(false);
         throwOnStore.set(true);
         boolean caught = false;
@@ -4288,38 +4322,142 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         }
         check(caught, "Expected simulated-entity-store-error propagation");
         check(!drainingField.getBoolean(mgr), "drainingIncrementalAutoSave must reset to false after exception");
-        checks += 2;
+        check(((Integer) pendingFn.invoke(mgr)) == 7, "Failed store must re-queue chunk for retry (expected 7 pending), got " + pendingFn.invoke(mgr));
+        checks += 3;
 
-        // Synchronous autoSave() must clear pending queue and save all 8 chunks immediately
-        int beforeSync = storedCalls.get();
+        // Deferred PENDING chunk bounded retry (recovers once LOADED; drops permanently PENDING after MAX_INCREMENTAL_RETRIES)
         mgr.autoSave();
         check(((Integer) pendingFn.invoke(mgr)) == 0, "Synchronous autoSave() must clear pending queue");
-        check(storedCalls.get() == beforeSync + 8, "Synchronous autoSave() must store all 8 chunks");
-        checks += 2;
-
-        // close(false) must clear pending queue without calling storeEntities
-        slowStore.set(true);
-        mgr.scheduleIncrementalAutoSave();
-        check(((Integer) pendingFn.invoke(mgr)) == 7, "Expected 7 pending before close(false)");
-        int beforeClose = storedCalls.get();
-        mgr.close(false);
-        check(((Integer) pendingFn.invoke(mgr)) == 0, "close(false) must clear pending set");
-        check(((it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue) queueField.get(mgr)).isEmpty(), "close(false) must clear FIFO queue");
-        check(storedCalls.get() == beforeClose, "close(false) must not write entities");
+        long deferredKey = Integer.toUnsignedLong(10);
+        long stuckKey = Integer.toUnsignedLong(11);
+        loadMap.put(deferredKey, pendingStatus);
+        visMap.put(deferredKey, net.minecraft.world.level.entity.Visibility.TICKING);
+        loadMap.put(stuckKey, pendingStatus);
+        visMap.put(stuckKey, net.minecraft.world.level.entity.Visibility.TICKING);
+        var q = (it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue) queueField.get(mgr);
+        var pSet = (it.unimi.dsi.fastutil.longs.LongSet) pendingSetField.get(mgr);
+        pSet.add(deferredKey);
+        q.enqueue(deferredKey);
+        drainFn.invoke(mgr, 0L); // PENDING -> false -> re-queued with retry=1
+        check(((Integer) pendingFn.invoke(mgr)) == 1, "Deferred PENDING chunk must stay queued for retry");
+        loadMap.put(deferredKey, loadedStatus);
+        int beforeRecover = storedCalls.get();
+        drainFn.invoke(mgr, 0L); // now LOADED -> succeeds
+        check(storedCalls.get() == beforeRecover + 1 && ((Integer) pendingFn.invoke(mgr)) == 0,
+                "Deferred chunk must save cleanly once LOADED");
+        pSet.add(stuckKey);
+        q.enqueue(stuckKey);
+        for (int attempt = 0; attempt < 4; attempt++) {
+            drainFn.invoke(mgr, 0L);
+        }
+        check(((Integer) pendingFn.invoke(mgr)) == 0, "Permanently PENDING chunk must stop retrying after MAX_INCREMENTAL_RETRIES");
+        loadMap.remove(deferredKey);
+        loadMap.remove(stuckKey);
         checks += 4;
 
-        // 17c. Live ServerLevel incremental save + flush=true override clearing eagerly-saved chunks & entity queue
-        level.save(null, false, false, true);
-        level.entityManager.tick(false);
-        level.entityManager.tick(true);
-        level.save(null, true, false, true);
-        check(((Integer) pendingFn.invoke(level.entityManager)) == 0,
-                "Live ServerLevel flush=true save must leave 0 pending incremental entity autosaves");
+        // 17c. Crash-consistent cross-chunk entity movement reconciliation (lost-entity AND duplicate-entity prevention)
+        AtomicReference<BlockPos> entPos = new AtomicReference<>(new BlockPos(8, 64, 8)); // chunk (0, 0) = key 0
+        AtomicReference<net.minecraft.world.level.entity.EntityInLevelCallback> entCb = new AtomicReference<>(net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
+        UUID entUuid = UUID.randomUUID();
+        net.minecraft.world.level.entity.EntityAccess mockEntity = new net.minecraft.world.level.entity.EntityAccess() {
+            @Override public int getId() { return 424242; }
+            @Override public UUID getUUID() { return entUuid; }
+            @Override public BlockPos blockPosition() { return entPos.get(); }
+            @Override public net.minecraft.world.phys.AABB getBoundingBox() { return new net.minecraft.world.phys.AABB(entPos.get()); }
+            @Override public void setLevelCallback(net.minecraft.world.level.entity.EntityInLevelCallback cb) { entCb.set(cb); }
+            @Override public Stream<? extends net.minecraft.world.level.entity.EntityAccess> getSelfAndPassengers() { return Stream.of(this); }
+            @Override public Stream<? extends net.minecraft.world.level.entity.EntityAccess> getPassengersAndSelf() { return Stream.of(this); }
+            @Override public void setRemoved(net.minecraft.world.entity.Entity.RemovalReason r) {}
+            @Override public boolean shouldBeSaved() { return true; }
+            @Override public boolean isAlwaysTicking() { return false; }
+        };
+        check(mgr.addNewEntity(mockEntity), "Mock persistent entity must add cleanly to chunk (0,0)");
+        // Lost-entity scenario: chunk B (1,0) saved empty -> entity moves A (0,0) -> B (1,0) -> B MUST re-save BEFORE A!
+        storedOrder.clear();
+        storedEntityCounts.clear();
+        long keyA = Integer.toUnsignedLong(0);
+        long keyB = Integer.toUnsignedLong(1);
+        pSet.add(keyB); q.enqueue(keyB);
+        pSet.add(keyA); q.enqueue(keyA);
+        drainFn.invoke(mgr, 0L); // saves B empty
+        check(storedOrder.size() == 1 && storedOrder.get(0) == keyB && storedEntityCounts.get(0) == 0,
+                "Step 1 must save chunk B empty");
+        entPos.set(new BlockPos(24, 64, 8)); // move into chunk B (1, 0)
+        entCb.get().onMove();
+        drainFn.invoke(mgr, 0L); // MUST save B (priority) WITH entity BEFORE A!
+        check(storedOrder.size() == 2 && storedOrder.get(1) == keyB && storedEntityCounts.get(1) == 1,
+                "Cross-chunk move A->B after B saved must priority-save B WITH entity before A! order=" + storedOrder + " counts=" + storedEntityCounts);
+        drainFn.invoke(mgr, 0L); // now saves A empty
+        check(storedOrder.size() == 3 && storedOrder.get(2) == keyA && storedEntityCounts.get(2) == 0
+                && ((Integer) pendingFn.invoke(mgr)) == 0 && ((it.unimi.dsi.fastutil.longs.LongSet) savedSetField.get(mgr)).isEmpty(),
+                "Cycle must finish by saving A empty and clearing saved set");
+        // Duplicate-entity scenario: chunk B saved WITH entity -> entity moves B -> A -> A saved WITH entity, then B re-saved empty!
+        storedOrder.clear();
+        storedEntityCounts.clear();
+        pSet.add(keyB); q.enqueue(keyB);
+        pSet.add(keyA); q.enqueue(keyA);
+        drainFn.invoke(mgr, 0L); // saves B with 1 entity
+        check(storedOrder.size() == 1 && storedOrder.get(0) == keyB && storedEntityCounts.get(0) == 1,
+                "Dup-test step 1 must save B with 1 entity");
+        entPos.set(new BlockPos(8, 64, 8)); // move back to chunk A (0, 0)
+        entCb.get().onMove();
+        drainFn.invoke(mgr, 0L); // saves A with 1 entity
+        drainFn.invoke(mgr, 0L); // re-saves B empty
+        check(storedOrder.size() == 3 && storedOrder.get(1) == keyA && storedEntityCounts.get(1) == 1
+                && storedOrder.get(2) == keyB && storedEntityCounts.get(2) == 0,
+                "Cross-chunk move B->A after B saved must save A(1) then re-save B(0)! order=" + storedOrder + " counts=" + storedEntityCounts);
+        checks += 6;
+
+        // 17d. Reentrant close(false) during active drain must halt immediately without post-close storage writes
+        slowStore.set(false);
+        for (int cx = 0; cx < 4; cx++) {
+            long key = Integer.toUnsignedLong(cx);
+            pSet.add(key);
+            q.enqueue(key);
+        }
+        triggerClose.set(true);
+        drainFn.invoke(mgr, 4_000_000L);
+        check(storageClosed.get() && postCloseStores.get() == 0 && ((Integer) pendingFn.invoke(mgr)) == 0
+                && q.isEmpty() && ((it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue) prioQueueField.get(mgr)).isEmpty(),
+                "Reentrant close(false) during drain must halt immediately with 0 post-close writes");
+        checks++;
+
+        // 17e. Live ServerLevel: non-starving periodic chunk save when haveTime=false + selective flush preservation
+        var chunkMap = level.getChunkSource().chunkMap;
         Field eagerField = net.minecraft.server.level.ChunkMap.class.getDeclaredField("chunksToEagerlySave");
         eagerField.setAccessible(true);
-        check(((it.unimi.dsi.fastutil.longs.LongSet) eagerField.get(level.getChunkSource().chunkMap)).isEmpty(),
-                "Live ServerLevel flush=true save must clear chunksToEagerlySave");
-        checks += 2;
+        Field periodicField = net.minecraft.server.level.ChunkMap.class.getDeclaredField("periodicAutoSaveChunks");
+        periodicField.setAccessible(true);
+        Method saveEagerlyFn = net.minecraft.server.level.ChunkMap.class
+                .getDeclaredMethod("saveChunksEagerly", java.util.function.BooleanSupplier.class);
+        saveEagerlyFn.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        it.unimi.dsi.fastutil.longs.LongSet eagerSet = (it.unimi.dsi.fastutil.longs.LongSet) eagerField.get(chunkMap);
+        @SuppressWarnings("unchecked")
+        it.unimi.dsi.fastutil.longs.LongSet periodicSet = (it.unimi.dsi.fastutil.longs.LongSet) periodicField.get(chunkMap);
+
+        LevelChunk dirtyChunk = level.getChunk(0, 0);
+        dirtyChunk.markUnsaved();
+        level.save(null, false, false, true);
+        int periodicBefore = periodicSet.size();
+        check(periodicBefore >= 1, "Incremental ServerLevel save must enqueue dirty chunk into periodicAutoSaveChunks");
+        // Continuously exhausted tick time (haveTime = () -> false) MUST still make forward progress!
+        saveEagerlyFn.invoke(chunkMap, (java.util.function.BooleanSupplier) () -> false);
+        check(periodicSet.size() < periodicBefore,
+                "Periodic chunk autosave must make forward progress even when haveTime=false (before=" + periodicBefore + " after=" + periodicSet.size() + ")");
+        // Selective flush preservation: unrelated sentinel entry in chunksToEagerlySave must NOT be wiped by saveAllChunks(true)
+        long sentinelKey = 0x7FFF_1234_5678_9ABCL;
+        eagerSet.add(sentinelKey);
+        try {
+            level.save(null, true, false, true);
+            check(((Integer) pendingFn.invoke(level.entityManager)) == 0,
+                    "Live ServerLevel flush=true save must leave 0 pending incremental entity autosaves");
+            check(eagerSet.contains(sentinelKey),
+                    "ChunkMap.saveAllChunks(true) must remove saved keys selectively without wiping unrelated dirty entries");
+        } finally {
+            eagerSet.remove(sentinelKey);
+        }
+        checks += 4;
 
         return checks;
     }
