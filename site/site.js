@@ -367,7 +367,7 @@ function estimate() {
   const chunks = (Math.floor(r / 16) - Math.floor(-r / 16) + 1) ** 2;
   byId('chunks').textContent = valid ? number(chunks) : '—';
   const host = estHost.value;
-  const pregen264 = { many: 2000, one: 188.6 };
+  const pregen264 = { many: 2254, one: 188.6 };
   const rate = host === 'pi4' ? results.pi4.genCps.pillow : pregen264[host];
   byId('est-time').textContent = valid ? duration(chunks / rate) : '—';
   command.textContent = valid ? '/pillow pregen 0 0 ' + r + ' world' : '';
@@ -471,7 +471,7 @@ function drawTerrain() {
 drawTerrain();
 
 const summaries = [
-  ['MC 26.3 / 26.4', 'Peak world gen', ['World gen', '2,597', 'ch/s'], ['Startup', '0.73', 's'], ['vs Spigot', '7.6', '×']],
+  ['MC 26.3 / 26.4', 'Sustained world gen', ['World gen', '2,340', 'ch/s'], ['Startup', '0.73', 's'], ['vs Spigot', '8.9', '×']],
   ['Fast flight', 'Riptide 100 stress', ['Server speed', '20.0', 'TPS'], ['Peak RAM', '1,069', 'MB'], ['Max stutter', '8', 'ms']],
   ['Raspberry Pi 4', 'Saved survival world', ['Startup', '0.90', 's'], ['Playtest', '20.0', 'TPS'], ['Less RAM', '56', '%']]
 ];
@@ -501,10 +501,10 @@ const comparisons = [
     title: 'World generation', detail: 'Desktop (Ryzen 9 9900X) · Sustained pregen & 4,096-chunk peak RAM · Default settings',
     labels: ['PillowMC 26.3', 'PillowMC 26.4', 'Paper + Chunky', 'Fabric + C2ME', 'Stock Spigot'],
     charts: [
-      ['Chunks per second ↑', 'ch/s', [2597, 2000, 925, 812, 262]],
+      ['Chunks per second ↑', 'ch/s', [2340, 2254, 925, 812, 262]],
       ['Peak RAM (4,096 chunks) ↓', 'MB', [1149, 3020, 4043], null, ['PillowMC 26.4', 'Vanilla 26.4', 'Stock Spigot 26.4']]
     ],
-    note: 'Peaks up to 2,690 ch/s (2,597 ch/s sustained on MC 26.3; 2,000 ch/s sustained on MC 26.4, 1,692 ch/s on fresh 4,096-chunk bursts, 1,131 ch/s on first run) — up to 7.6× faster than Stock Spigot with 72% less RAM and 100% vanilla terrain and biomes.',
+    note: 'Measured side-by-side with default settings: 2,340 ch/s sustained on MC 26.3 (2,452 ch/s peak) and 2,254 ch/s sustained on MC 26.4 (2,434 ch/s peak; 1,692 ch/s on short bursts, 1,131 ch/s on first run) — up to 8.9× faster than Stock Spigot with 72% less RAM and 100% vanilla terrain and biomes.',
     anchor: 'wave15-264'
   },
   {
