@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/MinecraftServer.java b/src/main/java/net/minecraft/server/MinecraftServer.java
-index 0c4a6d43a..dab663a5b 100644
+index 0c4a6d43a..0b6a57007 100644
 --- a/src/main/java/net/minecraft/server/MinecraftServer.java
 +++ b/src/main/java/net/minecraft/server/MinecraftServer.java
 @@ -36,6 +36,7 @@ import java.util.UUID;
@@ -48,7 +48,32 @@ index 0c4a6d43a..dab663a5b 100644
              this.executor = Util.backgroundExecutor();
              this.potionBrewing = PotionBrewing.bootstrap(this.worldData.enabledFeatures());
              this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
-@@ -1002,6 +1015,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -903,6 +916,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     public abstract boolean shouldRconBroadcast();
+ 
++    private boolean incrementalAutoSaveActive;
++
+     public boolean saveAllChunks(boolean silent, boolean flush, boolean force) {
+         this.scoreboard.storeToSaveDataIfDirty((ScoreboardSaveData) this.getDataStorage().computeIfAbsent(ScoreboardSaveData.TYPE));
+         boolean flag3 = false;
+@@ -912,7 +927,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 MinecraftServer.LOGGER.info("Saving chunks for level '{}'/{}", serverlevel, serverlevel.dimension().identifier());
+             }
+ 
+-            serverlevel.save((ProgressListener) null, flush, SharedConstants.DEBUG_DONT_SAVE_WORLD || serverlevel.noSave && !force);
++            boolean pillowUseIncremental = this.incrementalAutoSaveActive && !flush;
++            boolean pillowPrevIncremental = this.incrementalAutoSaveActive;
++            this.incrementalAutoSaveActive = false;
++            try {
++                serverlevel.save((ProgressListener) null, flush, SharedConstants.DEBUG_DONT_SAVE_WORLD || serverlevel.noSave && !force, pillowUseIncremental);
++            } finally {
++                this.incrementalAutoSaveActive = pillowPrevIncremental;
++            }
+             flag3 = true;
+         }
+ 
+@@ -1002,6 +1024,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
  
          MinecraftServer.LOGGER.info("Saving worlds");
@@ -56,7 +81,7 @@ index 0c4a6d43a..dab663a5b 100644
  
          for (ServerLevel serverlevel : this.getAllLevels()) {
              if (serverlevel != null) {
-@@ -1025,6 +1039,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1025,6 +1048,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
  
          this.saveAllChunks(false, true, false);
@@ -64,7 +89,7 @@ index 0c4a6d43a..dab663a5b 100644
  
          for (ServerLevel serverlevel2 : this.getAllLevels()) {
              if (serverlevel2 != null) {
-@@ -1085,6 +1100,21 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1085,6 +1109,21 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      }
      // Spigot End
  
@@ -86,7 +111,7 @@ index 0c4a6d43a..dab663a5b 100644
      protected void runServer() {
          try {
              if (!this.initServer()) {
-@@ -1118,6 +1148,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1118,6 +1157,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                          this.lastOverloadWarningNanos = this.nextTickTimeNanos;
                      }
                  }
@@ -97,7 +122,7 @@ index 0c4a6d43a..dab663a5b 100644
                  // Spigot start
                  if ( tickCount++ % SAMPLE_INTERVAL == 0 )
                  {
-@@ -1149,7 +1183,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1149,7 +1192,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
                          profilerfiller.push("nextTickWait");
                          this.mayHaveDelayedTasks = true;
@@ -107,7 +132,7 @@ index 0c4a6d43a..dab663a5b 100644
                          this.startMeasuringTaskExecutionTime();
                          this.waitUntilNextTick();
                          this.finishMeasuringTaskExecutionTime();
-@@ -1178,7 +1213,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1178,7 +1222,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                      this.endMetricsRecordingTick();
                  }
  
@@ -125,7 +150,7 @@ index 0c4a6d43a..dab663a5b 100644
                  JvmProfiler.INSTANCE.onServerTick(this.smoothedTickTimeMillis);
              }
          } catch (Throwable throwable2) {
-@@ -1421,6 +1465,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1421,6 +1474,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          SpigotTimings.serverTickTimer.startTiming(); // Spigot
          ++this.tickCount;
@@ -137,8 +162,13 @@ index 0c4a6d43a..dab663a5b 100644
          this.tickRateManager.tick();
          this.tickChildren(haveTime);
          if (i - this.lastServerStatus >= MinecraftServer.STATUS_EXPIRE_TIME_NANOS) {
-@@ -1433,6 +1482,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
-             this.autoSave();
+@@ -1430,9 +1488,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         --this.ticksUntilAutosave;
+         if (this.autosavePeriod > 0 && this.ticksUntilAutosave <= 0) { // CraftBukkit
+-            this.autoSave();
++            int pillowSavePlayers = this.playerList != null ? this.playerList.getPlayerCount() : 0;
++            this.autoSave(shouldUseIncrementalAutoSave(pillowSavePlayers));
          }
  
 +        // PillowMC start - ServerTickEndEvent (zero steady-state allocation when unused)
@@ -153,7 +183,7 @@ index 0c4a6d43a..dab663a5b 100644
          ProfilerFiller profilerfiller = Profiler.get();
  
          profilerfiller.push("tallying");
-@@ -1442,7 +1500,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1442,7 +1510,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.aggregatedTickTimesNanos -= this.tickTimesNanos[l];
          this.aggregatedTickTimesNanos += k;
          this.tickTimesNanos[l] = k;
@@ -171,7 +201,37 @@ index 0c4a6d43a..dab663a5b 100644
          this.logTickMethodTime(i);
          profilerfiller.pop();
          SpigotTimings.serverTickTimer.stopTiming(); // Spigot
-@@ -1633,9 +1701,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1464,14 +1542,28 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         profilerfiller.pop();
+     }
+ 
++    static boolean shouldUseIncrementalAutoSave(int onlinePlayers) {
++        return onlinePlayers > 0;
++    }
++
+     private void autoSave() {
++        this.autoSave(false);
++    }
++
++    private void autoSave(boolean incremental) {
+         this.ticksUntilAutosave = this.autosavePeriod; // CraftBukkit
+         SpigotTimings.worldSaveTimer.startTiming(); // Spigot
+         MinecraftServer.LOGGER.debug("Autosave started");
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("save");
+-        this.saveEverything(true, false, false);
++        boolean prevIncremental = this.incrementalAutoSaveActive;
++        this.incrementalAutoSaveActive = incremental;
++        try {
++            this.saveEverything(true, false, false);
++        } finally {
++            this.incrementalAutoSaveActive = prevIncremental;
++        }
+         profilerfiller.pop();
+         MinecraftServer.LOGGER.debug("Autosave finished");
+         SpigotTimings.worldSaveTimer.stopTiming(); // Spigot
+@@ -1633,9 +1725,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
          profilerfiller.popPush("send chunks");
  
@@ -193,7 +253,7 @@ index 0c4a6d43a..dab663a5b 100644
          }
  
          profilerfiller.pop();
-@@ -1810,11 +1887,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1810,11 +1911,37 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.singleplayerProfile != null;
      }
  
@@ -232,7 +292,7 @@ index 0c4a6d43a..dab663a5b 100644
          } catch (CryptException cryptexception) {
              throw new IllegalStateException("Failed to generate key pair", cryptexception);
          }
-@@ -2003,9 +2106,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2003,9 +2130,43 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return 29999984;
      }
  
@@ -277,7 +337,7 @@ index 0c4a6d43a..dab663a5b 100644
      }
  
      @Override
-@@ -2556,6 +2693,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2556,6 +2717,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.worldData;
      }
  
