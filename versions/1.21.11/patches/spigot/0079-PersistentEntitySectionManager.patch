@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
-index 076793272..ae2fb5d1a 100644
+index 076793272..7af6f3528 100644
 --- a/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
 +++ b/src/main/java/net/minecraft/world/level/entity/PersistentEntitySectionManager.java
 @@ -47,10 +47,45 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
@@ -138,7 +138,7 @@ index 076793272..ae2fb5d1a 100644
              // CraftBukkit start - call entity load event
              List<Entity> entities = getEntities(chunkentities.getPos());
              CraftEventFactory.callEntitiesLoadEvent(((EntityStorage) permanentStorage).level, chunkentities.getPos(), entities);
-@@ -309,8 +373,37 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -309,8 +373,33 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public void tick() {
@@ -158,26 +158,22 @@ index 076793272..ae2fb5d1a 100644
 +                long startNanos = System.nanoTime();
 +                this.drainIncrementalAutoSavePriority(remainingBudgetNanos);
 +                remainingBudgetNanos = Math.max(0L, remainingBudgetNanos - (System.nanoTime() - startNanos));
-+            }
-+            if (this.incrementalAutoSaveFallbackSync) {
-+                this.runIncrementalAutoSaveFallback();
-+                remainingBudgetNanos = 0L;
++                if (this.incrementalAutoSaveFallbackSync) {
++                    this.runIncrementalAutoSaveFallback();
++                    remainingBudgetNanos = 0L;
++                }
 +            }
 +        }
 +        if (!allowIncrementalAutoSave || (this.incrementalAutoSavePriorityQueue.isEmpty() && this.incrementalAutoSaveDeferredPriority.isEmpty() && !this.incrementalAutoSaveFallbackSync)) {
 +            this.processUnloads();
 +        }
-+        if (allowIncrementalAutoSave) {
-+            if (this.incrementalAutoSaveFallbackSync) {
-+                this.runIncrementalAutoSaveFallback();
-+            } else if (remainingBudgetNanos > 0L) {
-+                this.drainIncrementalAutoSave(remainingBudgetNanos);
-+            }
++        if (allowIncrementalAutoSave && remainingBudgetNanos > 0L && this.incrementalAutoSaveDeferredPriority.isEmpty() && !this.incrementalAutoSaveFallbackSync) {
++            this.drainIncrementalAutoSave(remainingBudgetNanos);
 +        }
      }
  
      private LongSet getAllChunksToSave() {
-@@ -328,7 +421,273 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -328,7 +417,333 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return longset;
      }
  
@@ -225,6 +221,11 @@ index 076793272..ae2fb5d1a 100644
 +        } else {
 +            this.incrementalAutoSaveRetries.remove(chunkPos);
 +            if (priority) {
++                this.incrementalAutoSavePending.add(chunkPos);
++                this.incrementalAutoSaveDeferredPending.add(chunkPos);
++                if (this.incrementalAutoSavePriorityPending.add(chunkPos)) {
++                    this.incrementalAutoSaveDeferredPriority.enqueue(chunkPos);
++                }
 +                this.incrementalAutoSaveFallbackSync = true;
 +            }
 +        }
@@ -278,37 +279,90 @@ index 076793272..ae2fb5d1a 100644
 +    }
 +
 +    private void runIncrementalAutoSaveFallback() {
-+        this.clearIncrementalAutoSave();
 +        if (this.closed) {
++            this.clearIncrementalAutoSave();
 +            return;
 +        }
-+        this.permanentStorage.flush(false);
-+        this.processPendingLoads();
-+        LongSet longset = this.getAllChunksToSave();
-+        longset.forEach((java.util.function.LongConsumer) this::ensureChunkQueuedForLoad);
-+        int stalledPasses = 0;
-+        while (!this.closed && !longset.isEmpty()) {
-+            int before = longset.size();
++        if (this.drainingIncrementalAutoSave) {
++            return;
++        }
++        this.drainingIncrementalAutoSave = true;
++        try {
++            this.promoteDeferredIncrementalRetries();
++            this.incrementalAutoSavePending.forEach((java.util.function.LongConsumer) this::ensureChunkQueuedForLoad);
 +            this.permanentStorage.flush(false);
 +            this.processPendingLoads();
-+            longset.removeIf((java.util.function.LongPredicate) (i) -> {
++            // Persist all priority reconciliation destinations in exact destination-first order
++            // BEFORE allowing any source chunk to save empty or unload. If a destination stays
++            // stalled PENDING even after flushing storage, preserve it and retry on the next tick.
++            while (!this.closed && !this.incrementalAutoSavePriorityQueue.isEmpty()) {
++                long chunkPos = this.incrementalAutoSavePriorityQueue.dequeueLong();
++                this.incrementalAutoSavePriorityPending.remove(chunkPos);
++                if (this.incrementalAutoSaveDeferredPending.contains(chunkPos) || !this.incrementalAutoSavePending.remove(chunkPos)) {
++                    continue;
++                }
++                boolean hidden = this.chunkVisibility.get(chunkPos) == Visibility.HIDDEN;
++                boolean saved;
++                try {
++                    if (hidden) {
++                        saved = this.processChunkUnload(chunkPos);
++                    } else {
++                        saved = this.storeChunkSections(chunkPos, (entityaccess) -> {
++                        });
++                    }
++                } catch (Throwable t) {
++                    this.incrementalAutoSavePending.add(chunkPos);
++                    this.incrementalAutoSaveDeferredPending.add(chunkPos);
++                    if (this.incrementalAutoSavePriorityPending.add(chunkPos)) {
++                        this.incrementalAutoSaveDeferredPriority.enqueue(chunkPos);
++                    }
++                    throw t;
++                }
++                if (saved) {
++                    this.incrementalAutoSaveRetries.remove(chunkPos);
++                    if (!hidden && !this.closed) {
++                        this.incrementalAutoSaveSaved.add(chunkPos);
++                    }
++                } else if (!this.closed) {
++                    this.incrementalAutoSavePending.add(chunkPos);
++                    this.incrementalAutoSaveDeferredPending.add(chunkPos);
++                    if (this.incrementalAutoSavePriorityPending.add(chunkPos)) {
++                        this.incrementalAutoSaveDeferredPriority.enqueue(chunkPos);
++                    }
++                    this.incrementalAutoSaveFallbackSync = true;
++                    return;
++                }
++            }
++            if (this.closed) {
++                this.clearIncrementalAutoSave();
++                return;
++            }
++            // All priority destinations persisted cleanly; flush remaining chunks synchronously.
++            this.clearIncrementalAutoSave();
++            LongSet longset = this.getAllChunksToSave();
++            longset.forEach((java.util.function.LongConsumer) this::ensureChunkQueuedForLoad);
++            this.permanentStorage.flush(false);
++            this.processPendingLoads();
++            longset.forEach((java.util.function.LongConsumer) (i) -> {
 +                if (this.closed) {
-+                    return true;
++                    return;
 +                }
 +                boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
-+                return flag ? this.processChunkUnload(i) : this.storeChunkSections(i, (entityaccess) -> {
-+                });
-+            });
-+            if (longset.size() == before) {
-+                if (++stalledPasses >= 2) {
-+                    break;
++                if (flag) {
++                    this.processChunkUnload(i);
++                } else {
++                    this.storeChunkSections(i, (entityaccess) -> {
++                    });
 +                }
-+            } else {
-+                stalledPasses = 0;
++            });
++            if (!this.closed) {
++                this.permanentStorage.flush(false);
 +            }
-+        }
-+        if (!this.closed) {
-+            this.permanentStorage.flush(false);
++        } finally {
++            this.drainingIncrementalAutoSave = false;
++            if (this.closed) {
++                this.clearIncrementalAutoSave();
++            }
 +        }
 +    }
 +
@@ -383,6 +437,8 @@ index 076793272..ae2fb5d1a 100644
 +
 +    int drainIncrementalAutoSave(long budgetNanos) {
 +        if (this.closed || this.drainingIncrementalAutoSave
++                || !this.incrementalAutoSaveDeferredPriority.isEmpty()
++                || this.incrementalAutoSaveFallbackSync
 +                || (this.incrementalAutoSavePriorityQueue.isEmpty() && this.incrementalAutoSaveQueue.isEmpty())) {
 +            return 0;
 +        }
@@ -451,7 +507,7 @@ index 076793272..ae2fb5d1a 100644
          this.getAllChunksToSave().forEach((java.util.function.LongConsumer) (i) -> { // CraftBukkit - decompile error
              boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
  
-@@ -343,12 +702,16 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -343,12 +758,16 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      }
  
      public void saveAll() {
@@ -469,7 +525,7 @@ index 076793272..ae2fb5d1a 100644
                  boolean flag = this.chunkVisibility.get(i) == Visibility.HIDDEN;
  
                  return flag ? this.processChunkUnload(i) : this.storeChunkSections(i, (entityaccess) -> {
-@@ -356,7 +719,9 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -356,7 +775,9 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
              });
          }
  
@@ -480,7 +536,7 @@ index 076793272..ae2fb5d1a 100644
      }
  
      public void close() throws IOException {
-@@ -367,7 +732,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -367,7 +788,10 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
      public void close(boolean save) throws IOException {
          if (save) {
              this.saveAll();
@@ -491,7 +547,7 @@ index 076793272..ae2fb5d1a 100644
          // CraftBukkit end
          this.permanentStorage.close();
      }
-@@ -380,16 +748,54 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -380,16 +804,54 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
          return this.entityGetter;
      }
  
@@ -549,7 +605,7 @@ index 076793272..ae2fb5d1a 100644
      }
  
      public void dumpSections(Writer output) throws IOException {
-@@ -459,9 +865,17 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
+@@ -459,9 +921,17 @@ public class PersistentEntitySectionManager<T extends EntityAccess> implements A
                  PersistentEntitySectionManager.this.removeSectionIfEmpty(this.currentSectionKey, this.currentSection);
                  EntitySection<T> entitysection = PersistentEntitySectionManager.this.sectionStorage.getOrCreateSection(i);
  
@@ -557,7 +613,7 @@ index 076793272..ae2fb5d1a 100644
                  entitysection.add(this.entity);
                  this.currentSection = entitysection;
                  this.currentSectionKey = i;
-+                if (!PersistentEntitySectionManager.this.incrementalAutoSaveSaved.isEmpty() && this.entity.shouldBeSaved()) {
++                if (!PersistentEntitySectionManager.this.incrementalAutoSavePending.isEmpty() && this.entity.shouldBeSaved()) {
 +                    long oldChunkKey = ((long) SectionPos.x(oldSectionKey) & 0xFFFFFFFFL) | (((long) SectionPos.z(oldSectionKey) & 0xFFFFFFFFL) << 32);
 +                    long newChunkKey = ((long) SectionPos.x(i) & 0xFFFFFFFFL) | (((long) SectionPos.z(i) & 0xFFFFFFFFL) << 32);
 +                    if (oldChunkKey != newChunkKey) {

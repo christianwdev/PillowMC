@@ -4389,33 +4389,46 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         var retryMap = (it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap) retriesField.get(mgr);
         pSet.add(deferredKey);
         pq.enqueue(deferredKey); // test priority-preserved retry!
+        pSet.add(Integer.toUnsignedLong(1));
+        pq.enqueue(Integer.toUnsignedLong(1)); // priority sibling behind deferredKey MUST NOT be drained on same tick!
         pSet.add(Integer.toUnsignedLong(0));
         q.enqueue(Integer.toUnsignedLong(0)); // normal chunk MUST wait while deferredPriority is non-empty!
         int beforeDeferred = storedCalls.get();
-        drainFn.invoke(mgr, 4_000_000L); // full 4ms budget -> must attempt ONCE and defer to NEXT tick, blocking normal queue!
-        check(((Integer) pendingFn.invoke(mgr)) == 2 && retryMap.get(deferredKey) == 1 && storedCalls.get() == beforeDeferred,
-                "Deferred PENDING priority chunk must consume 1 retry and block normal queue until priority saves, got retries=" + retryMap.get(deferredKey) + " stores=" + (storedCalls.get() - beforeDeferred));
+        mgr.tick(true); // full tick(true) -> must defer deferredKey once and block BOTH priority sibling AND normal queue!
+        check(((Integer) pendingFn.invoke(mgr)) == 3 && retryMap.get(deferredKey) == 1 && storedCalls.get() == beforeDeferred,
+                "Deferred PENDING priority chunk must consume 1 retry and block remaining priority/normal queues in tick(true), got retries="
+                        + retryMap.get(deferredKey) + " stores=" + (storedCalls.get() - beforeDeferred));
         promoteFn.invoke(mgr);
         check(!pq.isEmpty(), "Failed priority chunk must promote back to priority queue, not normal queue");
         loadMap.put(deferredKey, loadedStatus);
         int beforeRecover = storedCalls.get();
-        drainFn.invoke(mgr, 4_000_000L); // now LOADED -> succeeds and unblocks normal chunk (2 stores total)
-        check(storedCalls.get() == beforeRecover + 2 && ((Integer) pendingFn.invoke(mgr)) == 0,
-                "Deferred priority chunk must save cleanly once LOADED and unblock normal queue");
+        drainFn.invoke(mgr, 4_000_000L); // now LOADED -> succeeds and unblocks priority sibling + normal chunk (3 stores total)
+        check(storedCalls.get() == beforeRecover + 3 && ((Integer) pendingFn.invoke(mgr)) == 0,
+                "Deferred priority chunk must save cleanly once LOADED and unblock remaining queues");
         pSet.add(stuckKey);
-        pq.enqueue(stuckKey); // priority retry exhaustion must arm fallbackSync and persist destination on tick(true)!
+        pq.enqueue(stuckKey); // priority retry exhaustion must preserve stuckKey, arm fallbackSync, and hold source across stalled loads!
+        pSet.add(Integer.toUnsignedLong(0));
+        q.enqueue(Integer.toUnsignedLong(0));
         for (int attempt = 0; attempt < 4; attempt++) {
             promoteFn.invoke(mgr);
             drainFn.invoke(mgr, 4_000_000L);
         }
-        check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 0,
-                "Exhausted priority chunk must arm fallbackSync instead of dropping reconciliation");
+        check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 2,
+                "Exhausted priority chunk must preserve pending destination and arm fallbackSync, got pending=" + pendingFn.invoke(mgr));
+        // Stalled load: flush(false) does NOT resolve stuckKey yet -> fallback MUST keep stuckKey pending and NOT save source empty!
         storedOrder.clear();
+        int flushBeforeStall = flushCalls.get();
+        mgr.tick(true);
+        check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 2
+                && flushCalls.get() > flushBeforeStall && storedOrder.isEmpty(),
+                "Stalled fallback tick must preserve unresolved destination and save 0 source chunks, got stores=" + storedOrder);
+        // Once flush(false) resolves stuckKey to LOADED -> fallback MUST persist stuckKey FIRST, then finish cycle cleanly!
         int flushBefore = flushCalls.get();
         onFlushHook.set(() -> loadMap.put(stuckKey, loadedStatus));
-        mgr.tick(true); // fallbackSync MUST flush pending load and ACTUALLY persist stuckKey!
-        check(!fallbackSyncField.getBoolean(mgr) && flushCalls.get() > flushBefore && storedOrder.contains(stuckKey),
-                "fallbackSync tick(true) must flush pending loads and actually persist exhausted priority destination");
+        mgr.tick(true);
+        check(!fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 0
+                && flushCalls.get() > flushBefore && !storedOrder.isEmpty() && storedOrder.get(0) == stuckKey,
+                "Resolved fallback tick(true) must persist priority destination FIRST and clear fallbackSync, got order=" + storedOrder);
         loadMap.put(stuckKey, pendingStatus);
         pSet.add(stuckKey);
         q.enqueue(stuckKey);
@@ -4441,7 +4454,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                         + (storedCalls.get() - beforePrioBudget) + " pending=" + pendingFn.invoke(mgr));
         slowStore.set(false);
         mgr.autoSave();
-        checks += 8;
+        checks += 9;
 
         // 17c. Crash-consistent cross-chunk entity movement reconciliation (lost-entity AND duplicate-entity prevention)
         AtomicReference<BlockPos> entPos = new AtomicReference<>(new BlockPos(8, 64, 8)); // chunk (0, 0) = key 0
@@ -4557,8 +4570,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         AtomicInteger saveAllPostClose = new AtomicInteger(0);
         AtomicBoolean saveAllTriggerClose = new AtomicBoolean(true);
         var saveAllStorage = new net.minecraft.world.level.entity.EntityPersistentStorage<net.minecraft.world.level.entity.EntityAccess>() {
-            @Override public CompletableFuture<net.minecraft.world.level.entity.ChunkEntities<net.minecraft.world.level.entity.EntityAccess>> loadEntities(ChunkPos pos) {
-                return CompletableFuture.completedFuture(new net.minecraft.world.level.entity.ChunkEntities<>(pos, List.of()));
+            @Override public java.util.concurrent.CompletableFuture<net.minecraft.world.level.entity.ChunkEntities<net.minecraft.world.level.entity.EntityAccess>> loadEntities(net.minecraft.world.level.ChunkPos pos) {
+                return java.util.concurrent.CompletableFuture.completedFuture(new net.minecraft.world.level.entity.ChunkEntities<>(pos, List.of()));
             }
             @Override public void storeEntities(net.minecraft.world.level.entity.ChunkEntities<net.minecraft.world.level.entity.EntityAccess> data) {
                 if (saveAllClosed.get()) { saveAllPostClose.incrementAndGet(); return; }
