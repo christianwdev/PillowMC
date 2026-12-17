@@ -87,8 +87,25 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         Bukkit.getScheduler().runTask(this, () -> {
             world = Bukkit.getWorlds().getFirst();
             for (int x = -2; x <= 1; x++) for (int z = -1; z <= 0; z++) world.setChunkForceLoaded(x, z, true);
-            Bukkit.getScheduler().runTaskLater(this, this::runChecks, 10L);
+            waitForForcedChunks(0);
         });
+    }
+
+    private void waitForForcedChunks(int waitedTicks) {
+        var level = ((CraftWorld) world).getHandle();
+        boolean ready = true;
+        for (int x = -2; x <= 1 && ready; x++) {
+            for (int z = -1; z <= 0 && ready; z++) {
+                if (!world.isChunkLoaded(x, z) || !level.isPositionEntityTicking(new BlockPos((x << 4) + 8, 64, (z << 4) + 8))) {
+                    ready = false;
+                }
+            }
+        }
+        if (!ready && waitedTicks < 200) {
+            Bukkit.getScheduler().runTaskLater(this, () -> waitForForcedChunks(waitedTicks + 1), 1L);
+            return;
+        }
+        Bukkit.getScheduler().runTaskLater(this, this::runChecks, 2L);
     }
 
     @EventHandler(priority = EventPriority.LOWEST) public void physics(BlockPhysicsEvent e) {
@@ -230,7 +247,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
 
     private void blockContacts() {
         var level = ((CraftWorld) world).getHandle();
-        Pig pig = world.spawn(new Location(world, -16, 80, 0), Pig.class);
+        Pig pig = world.spawn(new Location(world, -16, 80, 0), Pig.class, p -> p.setAdult());
         var mob = ((CraftPig) pig).getHandle();
         AABB feet = new AABB(-16.4, 79.999999, -0.4, -15.6, 80, 0.4);
         check(level.findSupportingBlock(mob, feet).isEmpty(), "unsupported");
@@ -278,7 +295,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
     }
 
     private void blockEffects() {
-        Pig pig = world.spawn(new Location(world, 4, -60, 4), Pig.class);
+        Pig pig = world.spawn(new Location(world, 4, -60, 4), Pig.class, p -> p.setAdult());
         var mob = ((CraftPig) pig).getHandle();
         var effects = new StepBasedCollector();
         var freeze = InsideBlockEffectType.FREEZE;
@@ -351,6 +368,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         Zombie z = world.spawn(new Location(world, 0.5, 64.0, 14.5), Zombie.class, mob -> {
             mob.setAdult();
             mob.setAI(false);
+            mob.setCanPickupItems(false);
             mob.getEquipment().clear();
         });
         org.bukkit.entity.Allay allay = world.spawn(new Location(world, 1.5, 65.0, 14.5), org.bukkit.entity.Allay.class, mob -> mob.setAI(false));
@@ -384,7 +402,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         // 3. Entity collisions (Boat + Shulker) & EntityTypeTest cache parity
         Shulker shulker = world.spawn(new Location(world, -14.5, 64.0, 14.5), Shulker.class, s -> s.setAI(false));
         Boat boat = (Boat) world.spawnEntity(new Location(world, -13.5, 64.0, 14.5), EntityType.OAK_BOAT);
-        Pig probe = world.spawn(new Location(world, -14.0, 64.0, 14.5), Pig.class, p -> p.setAI(false));
+        Pig probe = world.spawn(new Location(world, -14.0, 64.0, 14.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         Entity nmsProbe = ((CraftEntity) probe).getHandle();
         AABB colBox = new AABB(-16, 63, 13, -12, 66, 16);
         record(level.getEntityCollisions(nmsProbe, colBox).size());
@@ -397,7 +415,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         // 4. Entity.isInWall + getOnPos fence vs stone + oldPosition
         world.getBlockAt(-10, 64, 14).setType(Material.STONE, false);
         world.getBlockAt(-10, 65, 14).setType(Material.STONE, false);
-        Pig walled = world.spawn(new Location(world, -9.5, 64.0, 14.5), Pig.class, p -> p.setAI(false));
+        Pig walled = world.spawn(new Location(world, -9.5, 64.0, 14.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         check(((CraftEntity) walled).getHandle().isInWall(), "walled pig isInWall");
         check(!nmsProbe.isInWall(), "open pig !isInWall");
         record(nmsProbe.getBlockPosBelowThatAffectsMyMovement().getY());
@@ -405,6 +423,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         // 5. ItemEntity & ExperienceOrb merge parity (tick 4x synchronously via tick())
         Location dropLoc = new Location(world, -10.5, 65.0, 10.5);
         world.getBlockAt(-11, 64, 10).setType(Material.STONE, false);
+        world.getBlockAt(-11, 65, 10).setType(Material.AIR, false);
         Item i1 = world.dropItem(dropLoc, new org.bukkit.inventory.ItemStack(Material.COBBLESTONE, 20));
         Item i2 = world.dropItem(dropLoc, new org.bukkit.inventory.ItemStack(Material.COBBLESTONE, 20));
         Item i3 = world.dropItem(dropLoc, new org.bukkit.inventory.ItemStack(Material.DIAMOND, 5));
@@ -412,12 +431,15 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         i2.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
         i3.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
         for (int t = 0; t < 4; t++) {
-            ((CraftEntity) i1).getHandle().tick();
-            ((CraftEntity) i2).getHandle().tick();
-            ((CraftEntity) i3).getHandle().tick();
+            if (i1.isValid()) ((CraftEntity) i1).getHandle().tick();
+            if (i2.isValid()) ((CraftEntity) i2).getHandle().tick();
+            if (i3.isValid()) ((CraftEntity) i3).getHandle().tick();
         }
         int cobbleTotal = (i1.isValid() ? i1.getItemStack().getAmount() : 0) + (i2.isValid() ? i2.getItemStack().getAmount() : 0);
-        check(cobbleTotal == 40 && i3.isValid() && i3.getItemStack().getAmount() == 5, "item merge parity");
+        check(cobbleTotal == 40 && i3.isValid() && i3.getItemStack().getAmount() == 5,
+                "item merge parity cobble=" + cobbleTotal + " i1=" + i1.isValid() + " i2=" + i2.isValid()
+                        + " i3=" + i3.isValid() + " d=" + i3.getItemStack().getAmount()
+                        + " ticking=" + level.isPositionEntityTicking(new BlockPos(-11, 65, 10)));
         record(cobbleTotal);
 
         ExperienceOrb o1 = world.spawn(dropLoc, ExperienceOrb.class, o -> o.setExperience(10));
@@ -449,10 +471,12 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         world.getBlockAt(12, 63, -10).setType(Material.FARMLAND, false);
         world.getBlockAt(8, 63, -11).setType(Material.FARMLAND, false);
         Villager librarian = world.spawn(new Location(world, 10.5, 64.0, -10.5), Villager.class, v -> {
+            v.setAdult();
             v.setAI(false);
             v.setProfession(Villager.Profession.LIBRARIAN);
         });
         Villager farmer = world.spawn(new Location(world, 10.5, 64.0, -10.5), Villager.class, v -> {
+            v.setAdult();
             v.setAI(false);
             v.setProfession(Villager.Profession.FARMER);
         });
@@ -473,7 +497,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
 
         // 2. NearestLivingEntitySensor, NearestVisibleLivingEntities, VillagerHostilesSensor, NearestItemSensor
         Zombie hostile = world.spawn(new Location(world, 14.5, 64.0, -10.5), Zombie.class, z -> {
-            z.setAdult(); z.setAI(false); z.getEquipment().clear();
+            z.setAdult(); z.setAI(false); z.setCanPickupItems(false); z.getEquipment().clear();
         });
         Item bread = world.dropItem(new Location(world, 12.5, 64.2, -10.5), new org.bukkit.inventory.ItemStack(Material.BREAD, 2));
         bread.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
@@ -503,7 +527,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(nmsFarm.getBrain().getMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM).isPresent(), "wanted bread detected");
 
         // 3. LookControl, SmoothSwimmingLookControl, MoveControl, Mob.pathfindingMalus, LandRandomPos, BehaviorUtils
-        Dolphin dolphin = world.spawn(new Location(world, 10.5, 65.0, -14.5), Dolphin.class, d -> d.setAI(false));
+        Dolphin dolphin = world.spawn(new Location(world, 10.5, 65.0, -14.5), Dolphin.class, d -> { d.setAdult(); d.setAI(false); });
         Mob nmsDolphin = (Mob) ((CraftEntity) dolphin).getHandle();
         nmsFarm.getLookControl().setLookAt(14.5, 65.5, -10.5);
         nmsDolphin.getLookControl().setLookAt(14.5, 65.5, -10.5);
@@ -523,7 +547,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(nmsFarm.getPathfindingMalus(PathType.WALKABLE) == PathType.WALKABLE.getMalus(), "malus default");
 
         // Seeded LandRandomPos exact parity
-        var pig = world.spawn(new Location(world, 10.5, 64.0, -10.5), Pig.class, p -> p.setAI(false));
+        var pig = world.spawn(new Location(world, 10.5, 64.0, -10.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         PathfinderMob nmsPig = (PathfinderMob) ((CraftEntity) pig).getHandle();
         nmsPig.getRandom().setSeed(0xCAFEBABEL);
         for (int i = 0; i < 8; i++) {
@@ -868,8 +892,8 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(world.getLoadedChunks().length >= 1, "getLoadedChunks parity");
 
         // 2. CraftEntity lazy PDC identity + getNearbyEntities + getPose + Villager.canBreed + ActivationRange
-        Pig p1 = world.spawn(new Location(world, 2.5, 72.0, 2.5), Pig.class, p -> p.setAI(false));
-        Pig p2 = world.spawn(new Location(world, 3.5, 72.0, 2.5), Pig.class, p -> p.setAI(false));
+        Pig p1 = world.spawn(new Location(world, 2.5, 72.0, 2.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
+        Pig p2 = world.spawn(new Location(world, 3.5, 72.0, 2.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         var pdc1 = p1.getPersistentDataContainer();
         check(pdc1 == p1.getPersistentDataContainer(), "PDC instance identity");
         var key = new org.bukkit.NamespacedKey(this, "m6_key");
@@ -880,7 +904,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         check(near.contains(p2) && !near.contains(p1), "CraftEntity.getNearbyEntities parity");
         record(near.size());
 
-        Villager v = world.spawn(new Location(world, 2.5, 72.0, 4.5), Villager.class, vil -> vil.setAI(false));
+        Villager v = world.spawn(new Location(world, 2.5, 72.0, 4.5), Villager.class, vil -> { vil.setAdult(); vil.setAI(false); });
         var nmsV = (net.minecraft.world.entity.npc.villager.Villager) ((CraftEntity) v).getHandle();
         check(!nmsV.canBreed(), "empty villager !canBreed");
         nmsV.getInventory().addItem(new ItemStack(Items.BREAD, 4));
@@ -986,15 +1010,21 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         }
 
         // NaturalSpawner.createState + LocalMobCapCalculator + PotentialCalculator
-        Pig spPig1 = world.spawn(new Location(world, 6.5, 72.0, 6.5), Pig.class, p -> p.setAI(false));
-        Pig spPig2 = world.spawn(new Location(world, 7.5, 72.0, 6.5), Pig.class, p -> p.setAI(false));
         var localCap = new net.minecraft.world.level.LocalMobCapCalculator(level.getChunkSource().chunkMap);
+        var beforeSpawnState = createSpawnStateCompat(1, level, (ck, cb) -> {
+            var ch = level.getChunkSource().getChunkNow(net.minecraft.world.level.ChunkPos.getX(ck), net.minecraft.world.level.ChunkPos.getZ(ck));
+            if (ch != null) cb.accept(ch);
+        }, localCap);
+        int creaturesBefore = beforeSpawnState.getMobCategoryCounts().getInt(net.minecraft.world.entity.MobCategory.CREATURE);
+        Pig spPig1 = world.spawn(new Location(world, 6.5, 72.0, 6.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
+        Pig spPig2 = world.spawn(new Location(world, 7.5, 72.0, 6.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         var spawnState = createSpawnStateCompat(1, level, (ck, cb) -> {
             var ch = level.getChunkSource().getChunkNow(net.minecraft.world.level.ChunkPos.getX(ck), net.minecraft.world.level.ChunkPos.getZ(ck));
             if (ch != null) cb.accept(ch);
         }, localCap);
-        check(spawnState.getMobCategoryCounts().getInt(net.minecraft.world.entity.MobCategory.CREATURE) >= 2, "NaturalSpawner counted pigs");
-        record(spawnState.getMobCategoryCounts().getInt(net.minecraft.world.entity.MobCategory.CREATURE));
+        int creaturesDelta = spawnState.getMobCategoryCounts().getInt(net.minecraft.world.entity.MobCategory.CREATURE) - creaturesBefore;
+        check(creaturesDelta == 2, "NaturalSpawner counted pigs delta=" + creaturesDelta);
+        record(creaturesDelta);
         spPig1.remove();
         spPig2.remove();
 
@@ -1378,7 +1408,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         record(Float.floatToRawIntBits(nmsIceBoat.getGroundFriction()));
 
         // 3. Villager gossip add/decay + VillagerReputationChangeEvent + Sensing 4-target overflow
-        Villager v = world.spawn(new Location(world, 36.5, 64.0, 34.5), Villager.class, vil -> vil.setAI(false));
+        Villager v = world.spawn(new Location(world, 36.5, 64.0, 34.5), Villager.class, vil -> { vil.setAdult(); vil.setAI(false); });
         var nmsVil = (net.minecraft.world.entity.npc.villager.Villager) ((CraftEntity) v).getHandle();
         java.util.UUID fakePlayer = new java.util.UUID(42L, 99L);
         int[] repEvents = new int[]{0};
@@ -1402,9 +1432,9 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         }
 
         // 4. Sensing 2-slot + overflow cache & LivingEntity.getVisibilityPercent
-        Pig p1 = world.spawn(new Location(world, 36.5, 64.0, 36.5), Pig.class, p -> p.setAI(false));
-        Pig p2 = world.spawn(new Location(world, 37.5, 64.0, 36.5), Pig.class, p -> p.setAI(false));
-        Pig p3 = world.spawn(new Location(world, 38.5, 64.0, 36.5), Pig.class, p -> p.setAI(false));
+        Pig p1 = world.spawn(new Location(world, 36.5, 64.0, 36.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
+        Pig p2 = world.spawn(new Location(world, 37.5, 64.0, 36.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
+        Pig p3 = world.spawn(new Location(world, 38.5, 64.0, 36.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         var sensing = nmsVil.getSensing();
         sensing.tick();
         for (Pig tp : new Pig[]{p1, p2, p3}) {
@@ -1603,7 +1633,7 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         // 5. ServerLevel.sendParticles (0 players -> 0 sent) + SpigotTimings ClassValue populates public map
         int sent = level.sendParticles(net.minecraft.core.particles.ParticleTypes.FLAME, 0.5, 65.5, 0.5, 5, 0.1, 0.1, 0.1, 0.01);
         check(sent == 0, "sendParticles with 0 players");
-        Pig tp = world.spawn(new Location(world, 48.5, 65.0, 30.5), Pig.class, p -> p.setAI(false));
+        Pig tp = world.spawn(new Location(world, 48.5, 65.0, 30.5), Pig.class, p -> { p.setAdult(); p.setAI(false); });
         var nmsPig = ((CraftEntity) tp).getHandle();
         var pigTiming = org.bukkit.craftbukkit.SpigotTimings.getEntityTimings(nmsPig);
         check(pigTiming != null && org.bukkit.craftbukkit.SpigotTimings.entityTypeTimingMap.get(nmsPig.getClass().getName()) == pigTiming, "SpigotTimings map parity");
@@ -1624,8 +1654,11 @@ public final class VerifyGameplay extends JavaPlugin implements Listener {
         aiPathPhysicsLiveParity();
         recipesHoppersWorldBorderLiveParity();
         networkCraftBukkitLiveParity();
-        Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class);
-        Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class);
+        for (var existing : world.getNearbyEntities(new Location(world, 0, -60, 0), 4, 4, 4)) {
+            if (!(existing instanceof org.bukkit.entity.Player)) existing.remove();
+        }
+        Pig a = world.spawn(new Location(world, -0.25, -60, -0.25), Pig.class, p -> p.setAdult());
+        Pig b = world.spawn(new Location(world, 0.25, -60, -0.25), Pig.class, p -> p.setAdult());
         collision(a, b);
         Block input = world.getBlockAt(-9, 70, -1);
         for (int x = -9; x <= 3; x++) world.getBlockAt(x, 69, -1).setType(Material.STONE, false);

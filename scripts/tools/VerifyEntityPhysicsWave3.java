@@ -116,6 +116,8 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
             zombies[i].setAdult();
             zombies[i].setAI(false);
             zombies[i].setSilent(true);
+            zombies[i].setCanPickupItems(false);
+            zombies[i].getEquipment().clear();
         }
         Entity z0 = ((CraftEntity) zombies[0]).getHandle();
         AABB queryBox = new AABB(bx - 2, by - 1, bz - 2, bx + 6, by + 3, bz + 6);
@@ -213,6 +215,8 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         z.setAdult();
         z.setAI(false);
         z.setSilent(true);
+        z.setCanPickupItems(false);
+        z.getEquipment().clear();
         Entity nmsZ = ((CraftEntity) z).getHandle();
 
         // 1. Scaffolding: standing above (not descending) -> solid; descending -> pass through!
@@ -456,6 +460,8 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         Zombie fallZombie = (Zombie) world.spawnEntity(new Location(world, bx + 2.5, by + 0.5, bz + 5.5), EntityType.ZOMBIE);
         fallZombie.setAdult();
         fallZombie.setAI(false);
+        fallZombie.setCanPickupItems(false);
+        fallZombie.getEquipment().clear();
         Entity nmsFallZombie = ((CraftEntity) fallZombie).getHandle();
 
         Pig lavaPig = (Pig) world.spawnEntity(new Location(world, bx + 7.5, by, bz + 6.5), EntityType.PIG);
@@ -496,6 +502,20 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         w.setDifficulty(org.bukkit.Difficulty.NORMAL);
         w.setChunkForceLoaded(100 >> 4, 100 >> 4, true);
         w.setChunkForceLoaded(148 >> 4, 100 >> 4, true);
+        scheduleWhenReady(0);
+    }
+
+    private void scheduleWhenReady(int waitedTicks) {
+        World w = Bukkit.getWorlds().get(0);
+        ServerLevel level = ((CraftWorld) w).getHandle();
+        boolean ready = w.isChunkLoaded(100 >> 4, 100 >> 4)
+                && w.isChunkLoaded(148 >> 4, 100 >> 4)
+                && level.isPositionEntityTicking(new BlockPos(100, 64, 100))
+                && level.isPositionEntityTicking(new BlockPos(148, 64, 100));
+        if (!ready && waitedTicks < 200) {
+            Bukkit.getScheduler().runTaskLater(this, () -> scheduleWhenReady(waitedTicks + 1), 1L);
+            return;
+        }
         Bukkit.getScheduler().runTaskLater(this, () -> {
             try {
                 digest = MessageDigest.getInstance("SHA-256");
