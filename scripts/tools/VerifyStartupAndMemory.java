@@ -4231,6 +4231,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         pendingFn.setAccessible(true);
         Field loadStatusesField = emClass.getDeclaredField("chunkLoadStatuses");
         loadStatusesField.setAccessible(true);
+        Field unloadField = emClass.getDeclaredField("chunksToUnload");
+        unloadField.setAccessible(true);
         Field visibilityField = emClass.getDeclaredField("chunkVisibility");
         visibilityField.setAccessible(true);
         Field queueField = emClass.getDeclaredField("incrementalAutoSaveQueue");
@@ -4416,12 +4418,21 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 2,
                 "Exhausted priority chunk must preserve pending destination and arm fallbackSync, got pending=" + pendingFn.invoke(mgr));
         // Stalled load: flush(false) does NOT resolve stuckKey yet -> fallback MUST keep stuckKey pending and NOT save source empty!
+        // Also verify 0-arg tick() (CraftChunk.getEntities) does NOT bypass unload protection while priority destination is unresolved!
+        @SuppressWarnings("unchecked")
+        it.unimi.dsi.fastutil.longs.LongSet unloadSet = (it.unimi.dsi.fastutil.longs.LongSet) unloadField.get(mgr);
+        long hiddenSrcKey = Integer.toUnsignedLong(2);
+        visMap.put(hiddenSrcKey, net.minecraft.world.level.entity.Visibility.HIDDEN);
+        unloadSet.add(hiddenSrcKey);
         storedOrder.clear();
         int flushBeforeStall = flushCalls.get();
         mgr.tick(true);
+        mgr.tick(); // 0-arg tick() MUST NOT unload hiddenSrcKey while fallbackSync/priority destination is unresolved!
         check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 2
-                && flushCalls.get() > flushBeforeStall && storedOrder.isEmpty(),
-                "Stalled fallback tick must preserve unresolved destination and save 0 source chunks, got stores=" + storedOrder);
+                && flushCalls.get() > flushBeforeStall && storedOrder.isEmpty() && unloadSet.contains(hiddenSrcKey),
+                "Stalled fallback and 0-arg tick() must preserve unresolved destination and block hidden source unloads, got stores=" + storedOrder);
+        unloadSet.remove(hiddenSrcKey);
+        visMap.put(hiddenSrcKey, net.minecraft.world.level.entity.Visibility.TICKING);
         // Once flush(false) resolves stuckKey to LOADED -> fallback MUST persist stuckKey FIRST, then finish cycle cleanly!
         int flushBefore = flushCalls.get();
         onFlushHook.set(() -> loadMap.put(stuckKey, loadedStatus));
@@ -4535,6 +4546,30 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         entCb.get().onMove();
         loadMap.remove(keyC);
 
+        // Deferred priority B + movement B -> C before next tick: newer destination C MUST stay strictly AHEAD of deferred B!
+        loadMap.put(keyC, loadedStatus);
+        visMap.put(keyC, net.minecraft.world.level.entity.Visibility.TICKING);
+        storedOrder.clear();
+        storedEntityCounts.clear();
+        entPos.set(new BlockPos(24, 64, 8)); // place entity in chunk B (1, 0)
+        entCb.get().onMove();
+        loadMap.put(keyB, pendingStatus); // B is PENDING when attempted in tick(true) -> defers!
+        pSet.add(keyB); pq.enqueue(keyB);
+        mgr.tick(true); // B defers at front of priorityQueue
+        check(storedOrder.isEmpty() && ((Integer) pendingFn.invoke(mgr)) == 1,
+                "Deferred B must save 0 chunks before movement");
+        entPos.set(new BlockPos(12 * 16 + 8, 64, 8)); // entity moves B -> C while B is deferred!
+        entCb.get().onMove();
+        loadMap.put(keyB, loadedStatus); // B finishes loading before next tick
+        mgr.tick(true); // MUST save C(1) BEFORE B(0) (never reversed by retry promotion)!
+        check(storedOrder.size() == 2
+                && storedOrder.get(0) == keyC && storedEntityCounts.get(0) == 1
+                && storedOrder.get(1) == keyB && storedEntityCounts.get(1) == 0,
+                "Deferred B followed by B->C must save C(1) strictly BEFORE B(0)! order=" + storedOrder + " counts=" + storedEntityCounts);
+        entPos.set(new BlockPos(8, 64, 8)); // restore entity to chunk A for subsequent test
+        entCb.get().onMove();
+        loadMap.remove(keyC);
+
         // Newly added persistent entity into an already-saved chunk triggers priority re-save; reconcile cap triggers fallbackSync
         storedOrder.clear();
         storedEntityCounts.clear();
@@ -4562,7 +4597,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         mgr.tick(true); // fallbackSync runs synchronous autoSave -> clears everything cleanly!
         check(((Integer) pendingFn.invoke(mgr)) == 0 && !fallbackSyncField.getBoolean(mgr),
                 "fallbackSync tick(true) must synchronously finish cycle and reset fallback flag");
-        checks += 10;
+        checks += 12;
 
         // 17d. Reentrant close(false) during active drain AND during synchronous saveAll() must halt immediately
         var saveAllMgrRef = new AtomicReference<net.minecraft.world.level.entity.PersistentEntitySectionManager<net.minecraft.world.level.entity.EntityAccess>>();
