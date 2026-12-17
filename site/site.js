@@ -245,7 +245,7 @@ function updateWorld() {
       c2me: 'Fabric + C2ME'
     }, 1);
     byId('world-note').textContent = (host === 'many' ? '24 CPUs (Ryzen 9 9900X)' : '1 CPU (Ryzen 9 9900X)') +
-      ' · Sustained world generation on the same Minecraft 26.3 seed, save flush included.';
+      ' · Sustained /pillow pregen on MC 26.3 (same seed, save flush included). See top 26.4 card for full 4,096-chunk forceload parity.';
     byId('world-poster').href = 'pillowmc-world-generation.svg';
   }
 }
@@ -261,7 +261,7 @@ function updateMemory() {
       spigot: 'Stock Spigot',
       paper: 'Paper'
     }, 1);
-    byId('memory-note').textContent = 'Ryzen 9 9900X · 4 GB Java heap limit · Same saved Vanilla world, median of three starts.';
+    byId('memory-note').textContent = 'Ryzen 9 9900X · MC 26.3 saved-world baseline (4 GB heap, median of 3 starts). See top 26.4 card for Wave 15 AutoRAM (−64% peak RSS).';
     byId('memory-poster').href = 'pillowmc-memory.svg';
   } else if (env === 'pi4-1g') {
     byId('memory-metric').textContent = 'Peak RAM across 1,024 chunks (MiB)';
@@ -341,7 +341,7 @@ function updatePlay() {
       pillow: 'PillowMC (built-in)',
       stock: 'Stock Spigot'
     }, 0);
-    byId('play-note').textContent = 'Built-in pure-Java packet compression on Ryzen 9 9900X (no native setup required) — 3.22× faster with 99.94% less temporary memory.';
+    byId('play-note').textContent = 'MC 26.3 pure-Java FastDeflater on Ryzen 9 9900X (3.22× faster, 99.94% less temporary heap). Current builds also bundle native libdeflate v1.27 automatically.';
     byId('play-poster').href = 'pillowmc-compression.svg';
   } else if (test === 'aot') {
     setMetric('play-metric', 'Seconds until server ready', '↓ Lower is better');
@@ -352,7 +352,7 @@ function updatePlay() {
       'bundled-aot': 'PillowMC + Java 25 AOT',
       standard: 'PillowMC (standard)'
     }, 2);
-    byId('play-note').textContent = 'Java 25 AOT cache cuts server startup time by 31% on desktop hardware.';
+    byId('play-note').textContent = 'MC 26.3 manual AOT cache (−31% vs standard). Current built-in zero-flag Auto-AOT boots MC 26.4 in 0.78 s on desktop and 0.97 s on Raspberry Pi 4.';
     byId('play-poster').href = 'pillowmc-aot.svg';
   }
 }
@@ -543,13 +543,13 @@ const comparisons = [
     anchor: 'versions'
   },
   {
-    title: 'Raspberry Pi 4', detail: 'ARM64 · 1 GB heap · Zero swap',
+    title: 'Raspberry Pi 4', detail: 'ARM64 · Zero-flag Auto-AOT · Linux nice +10 chunk workers · Zero swap',
     labels: ['PillowMC', 'Stock Spigot'],
     charts: [
-      ['Saved world boot ↓', 's', [23.42, 51.50], ['23.42', '51.50']],
-      ['Peak RSS ↓', 'MiB', [465.3, 1046.2]]
+      ['Warm saved-world boot ↓', 's', [0.97, 51.50], ['0.97', '51.50']],
+      ['Peak RSS (1,024 ch, 1G) ↓', 'MiB', [465.3, 1046.2]]
     ],
-    note: 'Auto-AOT booted a fresh world in 24.81 s. Saved-world boot took 54.5% less time and peak RSS fell 55.5% at 1,024 chunks. A separate 625-chunk run took 36.37 s at 17.19 ch/s, 4.07× faster than Stock Spigot.',
+    note: 'Wave 18 warm ARM64 Auto-AOT booted a saved MC 26.4 world in 0.97 s (fresh world 11.85 s) at 83–159 MiB live heap and 20.0 TPS with Server thread at NI=0 vs NI=10 workers. 1,024-chunk peak RSS fell 55.5% (zero swap) and 625-chunk gen hit 17.19 ch/s (4.07× faster than Stock Spigot).',
     anchor: 'raspberry-pi'
   }
 ];
