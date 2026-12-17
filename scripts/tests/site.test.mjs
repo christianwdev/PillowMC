@@ -19,9 +19,10 @@ test('Every homepage section and wiki page is linked cleanly with valid targets'
   assert.equal(new Set(sections).size, sections.length);
   assert.deepEqual(links.sort(), sections.sort());
   for (const [, id] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(' id="' + id + '"'), id);
-  for (const selectId of ['world-host', 'mem-host', 'play-test', 'est-host', 'opt-platform', 'opt-heap', 'opt-profile']) {
+  for (const selectId of ['mem-host', 'play-test', 'est-host', 'opt-platform', 'opt-heap', 'opt-profile']) {
     assert.ok(html.includes('id="' + selectId + '"'), 'Missing dropdown #' + selectId);
   }
+  assert.ok(!html.includes('id="world-host"'), 'Homepage should not duplicate world generation into a second conflicting card');
 
   const wikiPages = ['index.html', 'configuration.html', 'commands.html', 'tuning.html', 'storage.html', 'benchmarks.html', 'developers.html'];
   for (const page of wikiPages) {
@@ -775,12 +776,14 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   assert.ok(html.includes('id="benchmarks"'));
   assert.ok(html.includes('Up to 48× faster'));
   assert.ok(html.includes('Up to 10× faster'));
-  assert.ok(html.includes('Up to 6.6× faster'));
-  assert.ok(html.includes('Up to 64% less RAM'));
+  assert.ok(html.includes('Up to 6.5× faster'));
+  assert.ok(html.includes('Up to 78% less RAM'));
   assert.ok(html.includes('value="pi4"'));
   const css = readFileSync('site/style.css', 'utf8');
   assert.ok(css.includes('appearance: none') && css.includes('appearance: base-select'), 'Custom select dropdown styles missing');
   assert.doesNotMatch(visibleHtml, /\b(Wave V|M21|Scalar|PSS|G1GC|SerialGC)\b/i);
+  const siteJs = readFileSync('site/site.js', 'utf8');
+  assert.doesNotMatch(siteJs, /\b(Peak RSS|NI=0|old collections|sync-chunk-writes|Cold JVM|6,291,456)\b/i, 'Homepage JS should stay player-friendly and jargon-free');
 });
 
 test('Built website, posters, wiki and README exclude Calcite and render cleanly', () => {

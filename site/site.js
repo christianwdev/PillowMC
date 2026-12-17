@@ -228,96 +228,82 @@ byId('launch').hidden = false;
 updateBuilds();
 loadReleases();
 
-// --- Benchmark Card 1: World Generation ---
-function updateWorld() {
-  const host = byId('world-host').value;
-  if (host === 'pi4') {
-    chart('world-chart', { pillow: results.pi4.genCps.pillow, stock: results.pi4.genCps.stock }, {
-      pillow: 'PillowMC',
-      stock: 'Stock Spigot'
-    }, 2);
-    byId('world-note').textContent = 'Raspberry Pi 4 · 625 chunks generated and saved to disk · PillowMC finished in 36.4 s vs Stock Spigot 147.9 s (4.07× faster).';
-    byId('world-poster').href = 'pillowmc-pi4.svg';
-  } else {
-    chart('world-chart', results.world[host].sustained, {
-      pillow: 'PillowMC',
-      paper: 'Paper + Chunky',
-      c2me: 'Fabric + C2ME'
-    }, 1);
-    byId('world-note').textContent = (host === 'many' ? '24 CPUs (Ryzen 9 9900X)' : '1 CPU (Ryzen 9 9900X)') +
-      ' · Sustained /pillow pregen on MC 26.3 (same seed, save flush included). See top 26.4 card for full 4,096-chunk forceload parity.';
-    byId('world-poster').href = 'pillowmc-world-generation.svg';
-  }
-}
-
-// --- Benchmark Card 2: Memory Usage ---
+// --- Benchmark Card: Memory by Server Size ---
 function updateMemory() {
   const env = byId('mem-host').value;
-  if (env === 'desktop') {
-    byId('memory-metric').textContent = 'Total RAM used with 1,024 chunks loaded (MiB)';
+  if (env === 'desktop264') {
+    byId('memory-metric').textContent = 'RAM used with 1,024 chunks loaded (MB)';
+    chart('memory-chart', { pillow: 972, stock: 4324 }, {
+      pillow: 'PillowMC 26.4',
+      stock: 'Stock Spigot 26.4'
+    }, 0);
+    byId('memory-note').textContent = 'Desktop 4 GB server (Ryzen 9 9900X) · 78% less RAM while chunks are loaded, and drops to 816 MB after chunks unload vs 4,785 MB on Stock Spigot.';
+    byId('memory-poster').href = 'pillowmc-memory.svg';
+  } else if (env === 'desktop') {
+    byId('memory-metric').textContent = 'RAM used with 1,024 chunks loaded (MB)';
     chart('memory-chart', results.memory['1024'], {
       pillow: 'PillowMC',
       vanilla: 'Vanilla',
       spigot: 'Stock Spigot',
       paper: 'Paper'
-    }, 1);
-    byId('memory-note').textContent = 'Ryzen 9 9900X · MC 26.3 saved-world baseline (4 GB heap, median of 3 starts). See top 26.4 card for Wave 15 AutoRAM (−64% peak RSS).';
+    }, 0);
+    byId('memory-note').textContent = 'Desktop 4 GB server (MC 26.3 saved world, median of 3 runs) comparing PillowMC against Vanilla, Stock Spigot, and Paper.';
     byId('memory-poster').href = 'pillowmc-memory.svg';
   } else if (env === 'pi4-1g') {
-    byId('memory-metric').textContent = 'Peak RAM across 1,024 chunks (MiB)';
+    byId('memory-metric').textContent = 'Peak RAM across 1,024 chunks (MB)';
     chart('memory-chart', results.pi4.ram1g.peak, {
       pillow: 'PillowMC',
       stock: 'Stock Spigot'
-    }, 1);
-    byId('memory-note').textContent = 'Raspberry Pi 4 · 1 GB Java heap limit · 37% lower peak RAM than Stock Spigot with zero swap.';
+    }, 0);
+    byId('memory-note').textContent = 'Raspberry Pi 4 · 1 GB server limit · 56% lower peak RAM than Stock Spigot with zero swap.';
     byId('memory-poster').href = 'pillowmc-pi4-memory.svg';
   } else if (env === 'pi4-512m') {
-    byId('memory-metric').textContent = 'Peak RAM across 1,024 chunks (MiB)';
+    byId('memory-metric').textContent = 'Peak RAM across 1,024 chunks (MB)';
     chart('memory-chart', results.pi4.ram512.peak, {
       pillow: 'PillowMC',
       stock: 'Stock Spigot'
-    }, 1);
-    byId('memory-note').textContent = 'Raspberry Pi 4 · 512 MB Java heap limit · 30% lower peak RAM than Stock Spigot with zero swap.';
+    }, 0);
+    byId('memory-note').textContent = 'Raspberry Pi 4 · 512 MB server limit · 30% lower peak RAM than Stock Spigot with zero swap.';
     byId('memory-poster').href = 'pillowmc-pi4-memory.svg';
   } else {
-    byId('memory-metric').textContent = 'Total RAM used with 1,024 chunks loaded (MiB)';
+    byId('memory-metric').textContent = 'RAM used with 1,024 chunks loaded (MB)';
     chart('memory-chart', results.budget.small['1024'], {
       pillow: 'PillowMC',
       vanilla: 'Vanilla',
       spigot: 'Stock Spigot'
-    }, 1);
-    byId('memory-note').textContent = 'Small 2-CPU Linux server · 512 MB Java heap limit · Same saved Vanilla world.';
+    }, 0);
+    byId('memory-note').textContent = 'Small 2-core Linux server · 512 MB server limit · Same saved survival world.';
     byId('memory-poster').href = 'pillowmc-small.svg';
   }
 }
 
-// --- Benchmark Card 3: Gameplay, Plugins & Network ---
+// --- Benchmark Card: Gameplay & Server Load ---
 function updatePlay() {
   const test = byId('play-test').value;
   if (test === 'hoppers') {
-    setMetric('play-metric', 'Median milliseconds per tick', '↓ Lower is better');
+    setMetric('play-metric', 'Tick time in milliseconds (lower = less lag)', '↓ Lower is better · 50 ms budget');
     chart('play-chart', results.hopper[100000], {
       pillow: 'PillowMC',
       vanilla: 'Vanilla',
       stock: 'Stock Spigot'
     }, 2);
-    byId('play-note').textContent = '100,000 active hoppers moving 5.7 million items alongside furnaces and entities (Ryzen 9 9900X).';
+    byId('play-note').textContent = '100,000 active hoppers moving 5.7 million items alongside furnaces and mobs — up to 48× faster than Stock Spigot.';
     byId('play-poster').href = 'pillowmc-hoppers.svg';
   } else if (test === 'tracking') {
-    setMetric('play-metric', 'Median milliseconds per tick', '↓ Lower is better');
+    setMetric('play-metric', 'Tick time in milliseconds (lower = less lag)', '↓ Lower is better · 50 ms budget');
     chart('play-chart', results.tracking[48].tick50, {
       pillow: 'PillowMC',
       stock: 'Stock Spigot'
     }, 2);
-    byId('play-note').textContent = '48 connected players + 1,024 entities with nearby-entity plugin queries every tick (Ryzen 9 9900X).';
+    byId('play-note').textContent = '48 players and 1,024 mobs with active plugins checking nearby players and entities every tick.';
     byId('play-poster').href = 'pillowmc-tracking.svg';
   } else if (test === 'mobs') {
-    setMetric('play-metric', 'Median milliseconds per tick', '↓ Lower is better');
+    setMetric('play-metric', 'Tick time in milliseconds (lower = less lag)', '↓ Lower is better · 50 ms budget');
     chart('play-chart', results.mobs.tick50, {
       pillow: 'PillowMC',
       stock: 'Stock Spigot'
     }, 2);
-    byId('play-note').textContent = '640 active mobs with AI and plugin event listeners running every tick (Ryzen 9 9900X).';
+    byId('play-note').textContent = '640 active mobs with full AI, pathfinding, and plugin listeners running every tick.';
     byId('play-poster').href = 'pillowmc-mobs.svg';
   } else if (test === 'wires') {
     setMetric('play-metric', 'Microseconds per redstone pulse', '↓ Lower is better');
@@ -325,7 +311,7 @@ function updatePlay() {
       pillow: 'PillowMC',
       stock: 'Stock Spigot'
     }, 2);
-    byId('play-note').textContent = '2,048 redstone pulses across a chunk boundary with physics and redstone plugin listeners enabled (Ryzen 9 9900X).';
+    byId('play-note').textContent = '2,048 redstone pulses crossing chunk borders with protection and redstone plugins listening.';
     byId('play-poster').href = 'pillowmc-wires.svg';
   } else if (test === 'events') {
     setMetric('play-metric', 'Milliseconds per 500,000 plugin events', '↓ Lower is better');
@@ -333,34 +319,29 @@ function updatePlay() {
       pillow: 'PillowMC',
       stock: 'Stock Spigot'
     }, 2);
-    byId('play-note').textContent = 'Eight plugin listeners across all six Bukkit priorities with identical event checksums (Ryzen 9 9900X).';
+    byId('play-note').textContent = 'Eight plugin listeners across all Bukkit priority levels with identical event order.';
     byId('play-poster').href = 'pillowmc-events.svg';
   } else if (test === 'compression') {
-    setMetric('play-metric', 'Compressed chunk packets per second', '↑ Higher is better');
+    setMetric('play-metric', 'Chunk packets compressed per second', '↑ Higher is better');
     chart('play-chart', { pillow: results.compression.rate.pillow, stock: results.compression.rate.stock }, {
       pillow: 'PillowMC (built-in)',
       stock: 'Stock Spigot'
     }, 0);
-    byId('play-note').textContent = 'MC 26.3 pure-Java FastDeflater on Ryzen 9 9900X (3.22× faster, 99.94% less temporary heap). Current builds also bundle native libdeflate v1.27 automatically.';
+    byId('play-note').textContent = '3.2× faster chunk packet compression out of the box with almost zero garbage collection, plus native compression bundled automatically.';
     byId('play-poster').href = 'pillowmc-compression.svg';
   } else if (test === 'aot') {
-    setMetric('play-metric', 'Seconds until server ready', '↓ Lower is better');
-    chart('play-chart', {
-      'bundled-aot': results.aot.many.ready['bundled-aot'],
-      standard: results.aot.many.ready.standard
-    }, {
-      'bundled-aot': 'PillowMC + Java 25 AOT',
-      standard: 'PillowMC (standard)'
+    setMetric('play-metric', 'Seconds until players can join', '↓ Lower is better');
+    chart('play-chart', { pillow: 0.73, stock: 1.61 }, {
+      pillow: 'PillowMC 26.4',
+      stock: 'Stock Spigot 26.4'
     }, 2);
-    byId('play-note').textContent = 'MC 26.3 manual AOT cache (−31% vs standard). Current built-in zero-flag Auto-AOT boots MC 26.4 in 0.78 s on desktop and 0.97 s on Raspberry Pi 4.';
+    byId('play-note').textContent = 'Built-in automatic startup caching boots MC 26.4 in 0.73 s on desktop and 0.90 s on a Raspberry Pi 4 — no startup scripts needed.';
     byId('play-poster').href = 'pillowmc-aot.svg';
   }
 }
 
-byId('world-host').onchange = updateWorld;
 byId('mem-host').onchange = updateMemory;
 byId('play-test').onchange = updatePlay;
-updateWorld();
 updateMemory();
 updatePlay();
 
@@ -386,7 +367,8 @@ function estimate() {
   const chunks = (Math.floor(r / 16) - Math.floor(-r / 16) + 1) ** 2;
   byId('chunks').textContent = valid ? number(chunks) : '—';
   const host = estHost.value;
-  const rate = host === 'pi4' ? results.pi4.genCps.pillow : results.world[host].sustained.pillow;
+  const pregen264 = { many: 2000, one: 188.6 };
+  const rate = host === 'pi4' ? results.pi4.genCps.pillow : pregen264[host];
   byId('est-time').textContent = valid ? duration(chunks / rate) : '—';
   command.textContent = valid ? '/pillow pregen 0 0 ' + r + ' world' : '';
 }
@@ -489,9 +471,9 @@ function drawTerrain() {
 drawTerrain();
 
 const summaries = [
-  ['MC 26.4', '4,096 chunks', ['AOT boot', '0.78', 's'], ['Worldgen', '1,450', 'ch/s'], ['vs Vanilla', '5.0', '×']],
-  ['Riptide 100', 'Async I/O', ['Tick rate', '20.0', 'TPS'], ['Peak RAM', '1,069', 'MB'], ['Max GC pause', '8', 'ms']],
-  ['5 versions', 'Audit coverage', ['Files audited', '1,837', ''], ['Java verifiers', '58', ''], ['JS tests', '87', '']]
+  ['MC 26.4', '4,096 new chunks', ['Startup', '0.73', 's'], ['World gen', '1,692', 'ch/s'], ['vs Spigot', '6.5', '×']],
+  ['Fast flight', 'Riptide 100 stress', ['Server speed', '20.0', 'TPS'], ['Peak RAM', '1,069', 'MB'], ['Max stutter', '8', 'ms']],
+  ['Raspberry Pi 4', 'Saved survival world', ['Startup', '0.90', 's'], ['Playtest', '20.0', 'TPS'], ['Less RAM', '56', '%']]
 ];
 
 function switches(id, update) {
@@ -513,43 +495,46 @@ switches('console-switch', index => {
     `<div><span>${label}</span><strong>${value}<small>${unit}</small></strong></div>`).join('');
 });
 
-// Each comparison has its own scale and units. Warm RSS used twice the generation workload.
+// Plain-English headline benchmarks (latest MC 26.4 measurements on Ryzen 9 9900X & Raspberry Pi 4).
 const comparisons = [
   {
-    title: 'World generation', detail: 'Ryzen 9 9900X · 64 × 64 chunks · 8 GB heap · No tuning flags',
-    labels: ['PillowMC · warm', 'Cold Auto-AOT', 'Cold JVM', 'Stock Spigot', 'Vanilla'],
+    title: 'World generation', detail: 'MC 26.4 · 4,096 new chunks · Desktop (Ryzen 9 9900X) · Default settings',
+    labels: ['PillowMC (warm)', 'PillowMC (first run)', 'Stock Spigot', 'Vanilla'],
     charts: [
-      ['Throughput ↑', 'ch/s', [1450, 1022, 818, 279, 290]],
-      ['Peak RSS ↓', 'MB', [1451, 1103, 1072, 2953, 3020]]
+      ['Chunks per second ↑', 'ch/s', [1692, 1131, 262, 290]],
+      ['Peak RAM used ↓', 'MB', [1332, 1149, 4043, 3020]]
     ],
-    note: 'Warm generation finished in 2.82 s with 100.00% biome parity across 6,291,456 cells. Warm peak RSS was measured at 8,192 chunks.',
+    note: 'Generated 4,096 new chunks in 2.42 seconds (6.5× faster than Stock Spigot) using 67–72% less RAM, with 100% vanilla terrain and biomes — no startup flags needed.',
     anchor: 'wave15-264'
   },
   {
-    title: 'Sustained flight', detail: 'Riptide 100 · Async RegionFile I/O · All five versions',
+    title: 'Memory usage', detail: 'MC 26.4 · 1,024 loaded chunks · 4 GB server · Default settings',
     labels: ['PillowMC', 'Stock Spigot'],
     charts: [
-      ['Tick rate ↑', 'TPS', [20, 2.06], ['20.0', '2.06']],
-      ['PillowMC RSS ↓', 'MB', [1069, 718], null, ['Flight peak', 'After cooldown']]
+      ['RAM with 1,024 chunks loaded ↓', 'MB', [972, 4324]],
+      ['RAM after chunks unload ↓', 'MB', [816, 4785]]
     ],
-    note: 'The longest GC pause was 8 ms, with zero old collections. Shutdown took 3.9 s after writing 1.7 GB across 580+ regions with sync-chunk-writes=true.',
+    note: 'Uses 78% less RAM while chunks are loaded and automatically gives memory back to your system when players leave — while Stock Spigot holds onto 4.7 GB.',
+    anchor: 'memory'
+  },
+  {
+    title: 'Fast flight stress test', detail: 'Riptide 100 rapid flight · Loading and saving hundreds of chunks per second',
+    labels: ['PillowMC', 'Stock Spigot'],
+    charts: [
+      ['Server speed (20 = smooth) ↑', 'TPS', [20, 2.06], ['20.0', '2.06']],
+      ['PillowMC RAM used ↓', 'MB', [1069, 718], null, ['During flight', 'After landing']]
+    ],
+    note: 'Stays locked at a smooth 20 TPS with under 8 ms max stutter during extreme chunk loading, then shrinks back to 718 MB and saves cleanly in 3.9 seconds on stop.',
     anchor: 'riptide'
   },
   {
-    title: 'All five active versions', detail: '1,837/1,837 audited files · 58 Java verifiers · 87 JS tests',
-    labels: ['26.4', '26.3 · default', '26.2', '26.1.2', '1.21.11'],
-    charts: [['Audited files', '', [397,394,350,350,346], ['397/397','394/394','350/350','350/350','346/346']]],
-    note: 'Use JDK 25+ for the 26.x line and JDK 21+ for 1.21.11. Legacy versions peaked at about 1.17–1.34 GB RSS and improved world generation by 27–46%.',
-    anchor: 'versions'
-  },
-  {
-    title: 'Raspberry Pi 4', detail: 'ARM64 · Zero-flag Auto-AOT · Linux nice +10 chunk workers · Zero swap',
+    title: 'Raspberry Pi 4', detail: '4 GB Pi 4 · Saved MC 26.4 survival world · Default settings',
     labels: ['PillowMC', 'Stock Spigot'],
     charts: [
-      ['Warm saved-world boot ↓', 's', [0.97, 51.50], ['0.97', '51.50']],
-      ['Peak RSS (1,024 ch, 1G) ↓', 'MiB', [465.3, 1046.2]]
+      ['Server startup time ↓', 's', [0.90, 51.50], ['0.90', '51.50']],
+      ['Peak RAM (1 GB server) ↓', 'MB', [465, 1046]]
     ],
-    note: 'Wave 18 warm ARM64 Auto-AOT booted a saved MC 26.4 world in 0.97 s (fresh world 11.85 s) at 83–159 MiB live heap and 20.0 TPS with Server thread at NI=0 vs NI=10 workers. 1,024-chunk peak RSS fell 55.5% (zero swap) and 625-chunk gen hit 17.19 ch/s (4.07× faster than Stock Spigot).',
+    note: 'Boots a saved survival world in under a second (57× faster than Stock Spigot), stays at 20 TPS during live play with zero swap, and generates worlds 4× faster.',
     anchor: 'raspberry-pi'
   }
 ];
@@ -559,7 +544,7 @@ switches('bench-switch', index => {
   const graphs = data.charts.map(([title, unit, values, formatted, labels = data.labels]) => {
     const max = Math.max(...values);
     const rows = values.map((value, i) => {
-      const highlight = index === 2 || labels !== data.labels || i < (index === 0 ? 3 : 1);
+      const highlight = labels !== data.labels || i < (index === 0 ? 2 : 1);
       return `<div class="row ${highlight ? 'pillow' : ''}">
         <span>${labels[i]}</span>
         <svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
@@ -572,5 +557,5 @@ switches('bench-switch', index => {
   }).join('');
   byId('comparison').innerHTML = `<h3>${data.title}</h3><p>${data.detail}</p>
     <div class="graphs">${graphs}</div>
-    <div class="note">${data.note} <a href="wiki/benchmarks.html#${data.anchor}">Methodology →</a></div>`;
+    <div class="note">${data.note} <a href="wiki/benchmarks.html#${data.anchor}">Full details →</a></div>`;
 });
