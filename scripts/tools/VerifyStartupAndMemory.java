@@ -4202,6 +4202,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         AtomicInteger storedCalls = new AtomicInteger(0);
         AtomicBoolean slowStore = new AtomicBoolean(false);
         AtomicBoolean triggerReentrant = new AtomicBoolean(false);
+        AtomicBoolean triggerReentrantTick = new AtomicBoolean(false);
         AtomicBoolean triggerClose = new AtomicBoolean(false);
         AtomicBoolean throwOnStore = new AtomicBoolean(false);
         AtomicInteger reentrantResult = new AtomicInteger(-99);
@@ -4290,6 +4291,9 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                             } catch (Exception ex) {
                                 throw new RuntimeException(ex);
                             }
+                        }
+                        if (triggerReentrantTick.compareAndSet(true, false)) {
+                            mgrRef.get().tick();
                         }
                         if (triggerClose.compareAndSet(true, false)) {
                             try {
@@ -4570,6 +4574,18 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         entCb.get().onMove();
         loadMap.remove(keyC);
 
+        // Reentrant 0-arg tick() during the final priority save MUST NOT unload hidden sources while drainingIncrementalAutoSave is true!
+        visMap.put(hiddenSrcKey, net.minecraft.world.level.entity.Visibility.HIDDEN);
+        unloadSet.add(hiddenSrcKey);
+        storedOrder.clear();
+        pSet.add(keyA); pq.enqueue(keyA); // final (only) priority chunk -> pq becomes empty before storeEntities runs!
+        triggerReentrantTick.set(true);
+        drainFn.invoke(mgr, 4_000_000L);
+        check(unloadSet.contains(hiddenSrcKey) && !storedOrder.contains(hiddenSrcKey),
+                "Reentrant tick() during final priority save must NOT unload hidden source while drainingIncrementalAutoSave is true");
+        unloadSet.remove(hiddenSrcKey);
+        visMap.put(hiddenSrcKey, net.minecraft.world.level.entity.Visibility.TICKING);
+
         // Newly added persistent entity into an already-saved chunk triggers priority re-save; reconcile cap triggers fallbackSync
         storedOrder.clear();
         storedEntityCounts.clear();
@@ -4597,7 +4613,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         mgr.tick(true); // fallbackSync runs synchronous autoSave -> clears everything cleanly!
         check(((Integer) pendingFn.invoke(mgr)) == 0 && !fallbackSyncField.getBoolean(mgr),
                 "fallbackSync tick(true) must synchronously finish cycle and reset fallback flag");
-        checks += 12;
+        checks += 13;
 
         // 17d. Reentrant close(false) during active drain AND during synchronous saveAll() must halt immediately
         var saveAllMgrRef = new AtomicReference<net.minecraft.world.level.entity.PersistentEntitySectionManager<net.minecraft.world.level.entity.EntityAccess>>();
