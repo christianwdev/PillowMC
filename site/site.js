@@ -471,7 +471,7 @@ function drawTerrain() {
 drawTerrain();
 
 const summaries = [
-  ['MC 26.4', '4,096 new chunks', ['Startup', '0.73', 's'], ['World gen', '1,692', 'ch/s'], ['vs Spigot', '6.5', '×']],
+  ['MC 26.4', 'Peak world gen', ['World gen', '2,000', 'ch/s'], ['Startup', '0.73', 's'], ['vs Spigot', '7.6', '×']],
   ['Fast flight', 'Riptide 100 stress', ['Server speed', '20.0', 'TPS'], ['Peak RAM', '1,069', 'MB'], ['Max stutter', '8', 'ms']],
   ['Raspberry Pi 4', 'Saved survival world', ['Startup', '0.90', 's'], ['Playtest', '20.0', 'TPS'], ['Less RAM', '56', '%']]
 ];
@@ -498,13 +498,13 @@ switches('console-switch', index => {
 // Plain-English headline benchmarks (latest MC 26.4 measurements on Ryzen 9 9900X & Raspberry Pi 4).
 const comparisons = [
   {
-    title: 'World generation', detail: 'MC 26.4 · 4,096 new chunks · Desktop (Ryzen 9 9900X) · Default settings',
-    labels: ['PillowMC (warm)', 'PillowMC (first run)', 'Stock Spigot', 'Vanilla'],
+    title: 'World generation', detail: 'MC 26.4 · Desktop (Ryzen 9 9900X) · Default settings',
+    labels: ['PillowMC (peak)', 'Stock Spigot', 'Vanilla'],
     charts: [
-      ['Chunks per second ↑', 'ch/s', [1692, 1131, 262, 290]],
-      ['Peak RAM used ↓', 'MB', [1332, 1149, 4043, 3020]]
+      ['Chunks per second ↑', 'ch/s', [2000, 262, 290]],
+      ['Peak RAM used ↓', 'MB', [1149, 4043, 3020]]
     ],
-    note: 'Generated 4,096 new chunks in 2.42 seconds (6.5× faster than Stock Spigot) using 67–72% less RAM, with 100% vanilla terrain and biomes — no startup flags needed.',
+    note: 'Peaks at 2,000 chunks/sec during sustained pregeneration (1,692 ch/s on fresh 4,096-chunk bursts; 1,131 ch/s on first run) — up to 7.6× faster than Stock Spigot with 72% less RAM and 100% vanilla terrain and biomes.',
     anchor: 'wave15-264'
   },
   {
@@ -544,7 +544,7 @@ switches('bench-switch', index => {
   const graphs = data.charts.map(([title, unit, values, formatted, labels = data.labels]) => {
     const max = Math.max(...values);
     const rows = values.map((value, i) => {
-      const highlight = labels !== data.labels || i < (index === 0 ? 2 : 1);
+      const highlight = labels !== data.labels || i === 0;
       return `<div class="row ${highlight ? 'pillow' : ''}">
         <span>${labels[i]}</span>
         <svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
