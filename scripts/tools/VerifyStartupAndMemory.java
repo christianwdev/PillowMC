@@ -4151,7 +4151,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
     private int verifyWave19IncrementalAutoSave(ServerLevel level) throws Exception {
         int checks = 0;
 
-        // 17a. MinecraftServer.shouldUseIncrementalAutoSave policy & DedicatedServer virtual dispatch preservation
+        // 17a. MinecraftServer.shouldUseIncrementalAutoSave policy & DedicatedServer notification delivery
         Method shouldInc = MinecraftServer.class.getDeclaredMethod("shouldUseIncrementalAutoSave", int.class);
         shouldInc.setAccessible(true);
         check(!((Boolean) shouldInc.invoke(null, -1)), "negative players must not use incremental autosave");
@@ -4165,7 +4165,34 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             }
         }
         check(!hasPrivateSaveAllChunks4, "MinecraftServer must preserve virtual 3-arg saveAllChunks dispatch for DedicatedServer notifications");
-        checks += 5;
+        // Verify DedicatedServer.saveAllChunks actually delivers serverSaveStarted & serverSaveCompleted during incremental autoSave(true)
+        AtomicInteger saveStartedHits = new AtomicInteger(0);
+        AtomicInteger saveCompletedHits = new AtomicInteger(0);
+        Object notifMgr = level.getServer().notificationManager();
+        Field servicesField = notifMgr.getClass().getDeclaredField("notificationServices");
+        servicesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<Object> notifServices = (List<Object>) servicesField.get(notifMgr);
+        Class<?> notifSvcClass = Class.forName("net.minecraft.server.notifications.NotificationService");
+        Object spyProxy = java.lang.reflect.Proxy.newProxyInstance(
+                notifSvcClass.getClassLoader(),
+                new Class<?>[]{notifSvcClass},
+                (proxy, method, args) -> {
+                    if ("serverSaveStarted".equals(method.getName())) saveStartedHits.incrementAndGet();
+                    else if ("serverSaveCompleted".equals(method.getName())) saveCompletedHits.incrementAndGet();
+                    return null;
+                });
+        Method autoSaveBool = MinecraftServer.class.getDeclaredMethod("autoSave", boolean.class);
+        autoSaveBool.setAccessible(true);
+        notifServices.add(spyProxy);
+        try {
+            autoSaveBool.invoke(level.getServer(), true);
+        } finally {
+            notifServices.remove(spyProxy);
+        }
+        check(saveStartedHits.get() == 1 && saveCompletedHits.get() == 1,
+                "DedicatedServer must deliver serverSaveStarted & serverSaveCompleted during incremental autoSave: started=" + saveStartedHits.get() + " completed=" + saveCompletedHits.get());
+        checks += 6;
 
         // 17b. Standalone PersistentEntitySectionManager tests
         AtomicInteger storedCalls = new AtomicInteger(0);
@@ -4210,6 +4237,12 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         savedSetField.setAccessible(true);
         Field retriesField = emClass.getDeclaredField("incrementalAutoSaveRetries");
         retriesField.setAccessible(true);
+        Field reconcilesField = emClass.getDeclaredField("incrementalAutoSaveReconciles");
+        reconcilesField.setAccessible(true);
+        Field fallbackSyncField = emClass.getDeclaredField("incrementalAutoSaveFallbackSync");
+        fallbackSyncField.setAccessible(true);
+        Method promoteFn = emClass.getDeclaredMethod("promoteDeferredIncrementalRetries");
+        promoteFn.setAccessible(true);
         Field drainingField = emClass.getDeclaredField("drainingIncrementalAutoSave");
         drainingField.setAccessible(true);
 
@@ -4233,8 +4266,14 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                             throw new IllegalStateException("storeEntities called after close");
                         }
                         storedCalls.incrementAndGet();
-                        int cx = data.getPos().x();
-                        int cz = data.getPos().z();
+                        int cx;
+                        int cz;
+                        try {
+                            cx = chunkCoord(data.getPos(), "x");
+                            cz = chunkCoord(data.getPos(), "z");
+                        } catch (Exception ex) {
+                            throw new RuntimeException(ex);
+                        }
                         storedOrder.add(((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32));
                         storedEntityCounts.add((int) data.getEntities().count());
                         if (triggerReentrant.compareAndSet(true, false)) {
@@ -4325,7 +4364,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(((Integer) pendingFn.invoke(mgr)) == 7, "Failed store must re-queue chunk for retry (expected 7 pending), got " + pendingFn.invoke(mgr));
         checks += 3;
 
-        // Deferred PENDING chunk bounded retry (recovers once LOADED; drops permanently PENDING after MAX_INCREMENTAL_RETRIES)
+        // Deferred PENDING chunk next-tick retry (must NOT burn retries within a single 4ms drain; recovers once LOADED; drops after MAX_INCREMENTAL_RETRIES ticks)
         mgr.autoSave();
         check(((Integer) pendingFn.invoke(mgr)) == 0, "Synchronous autoSave() must clear pending queue");
         long deferredKey = Integer.toUnsignedLong(10);
@@ -4335,25 +4374,44 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         loadMap.put(stuckKey, pendingStatus);
         visMap.put(stuckKey, net.minecraft.world.level.entity.Visibility.TICKING);
         var q = (it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue) queueField.get(mgr);
+        var pq = (it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue) prioQueueField.get(mgr);
         var pSet = (it.unimi.dsi.fastutil.longs.LongSet) pendingSetField.get(mgr);
+        var retryMap = (it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap) retriesField.get(mgr);
         pSet.add(deferredKey);
-        q.enqueue(deferredKey);
-        drainFn.invoke(mgr, 0L); // PENDING -> false -> re-queued with retry=1
-        check(((Integer) pendingFn.invoke(mgr)) == 1, "Deferred PENDING chunk must stay queued for retry");
+        pq.enqueue(deferredKey); // test priority-preserved retry!
+        pSet.add(Integer.toUnsignedLong(0));
+        q.enqueue(Integer.toUnsignedLong(0)); // normal chunk MUST wait while deferredPriority is non-empty!
+        int beforeDeferred = storedCalls.get();
+        drainFn.invoke(mgr, 4_000_000L); // full 4ms budget -> must attempt ONCE and defer to NEXT tick, blocking normal queue!
+        check(((Integer) pendingFn.invoke(mgr)) == 2 && retryMap.get(deferredKey) == 1 && storedCalls.get() == beforeDeferred,
+                "Deferred PENDING priority chunk must consume 1 retry and block normal queue until priority saves, got retries=" + retryMap.get(deferredKey) + " stores=" + (storedCalls.get() - beforeDeferred));
+        promoteFn.invoke(mgr);
+        check(!pq.isEmpty(), "Failed priority chunk must promote back to priority queue, not normal queue");
         loadMap.put(deferredKey, loadedStatus);
         int beforeRecover = storedCalls.get();
-        drainFn.invoke(mgr, 0L); // now LOADED -> succeeds
-        check(storedCalls.get() == beforeRecover + 1 && ((Integer) pendingFn.invoke(mgr)) == 0,
-                "Deferred chunk must save cleanly once LOADED");
+        drainFn.invoke(mgr, 4_000_000L); // now LOADED -> succeeds and unblocks normal chunk (2 stores total)
+        check(storedCalls.get() == beforeRecover + 2 && ((Integer) pendingFn.invoke(mgr)) == 0,
+                "Deferred priority chunk must save cleanly once LOADED and unblock normal queue");
+        pSet.add(stuckKey);
+        pq.enqueue(stuckKey); // priority retry exhaustion must arm fallbackSync!
+        for (int attempt = 0; attempt < 4; attempt++) {
+            promoteFn.invoke(mgr);
+            drainFn.invoke(mgr, 4_000_000L);
+        }
+        check(fallbackSyncField.getBoolean(mgr) && ((Integer) pendingFn.invoke(mgr)) == 0,
+                "Exhausted priority chunk must arm fallbackSync instead of dropping reconciliation");
+        mgr.autoSave(); // clear fallbackSync cleanly
         pSet.add(stuckKey);
         q.enqueue(stuckKey);
         for (int attempt = 0; attempt < 4; attempt++) {
-            drainFn.invoke(mgr, 0L);
+            promoteFn.invoke(mgr);
+            drainFn.invoke(mgr, 4_000_000L);
         }
-        check(((Integer) pendingFn.invoke(mgr)) == 0, "Permanently PENDING chunk must stop retrying after MAX_INCREMENTAL_RETRIES");
+        check(((Integer) pendingFn.invoke(mgr)) == 0 && !fallbackSyncField.getBoolean(mgr),
+                "Permanently PENDING normal chunk must stop retrying after MAX_INCREMENTAL_RETRIES without fallbackSync");
         loadMap.remove(deferredKey);
         loadMap.remove(stuckKey);
-        checks += 4;
+        checks += 6;
 
         // 17c. Crash-consistent cross-chunk entity movement reconciliation (lost-entity AND duplicate-entity prevention)
         AtomicReference<BlockPos> entPos = new AtomicReference<>(new BlockPos(8, 64, 8)); // chunk (0, 0) = key 0
@@ -4368,6 +4426,7 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
             @Override public Stream<? extends net.minecraft.world.level.entity.EntityAccess> getSelfAndPassengers() { return Stream.of(this); }
             @Override public Stream<? extends net.minecraft.world.level.entity.EntityAccess> getPassengersAndSelf() { return Stream.of(this); }
             @Override public void setRemoved(net.minecraft.world.entity.Entity.RemovalReason r) {}
+            @Override public boolean isRemoved() { return false; }
             @Override public boolean shouldBeSaved() { return true; }
             @Override public boolean isAlwaysTicking() { return false; }
         };
@@ -4406,7 +4465,35 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         check(storedOrder.size() == 3 && storedOrder.get(1) == keyA && storedEntityCounts.get(1) == 1
                 && storedOrder.get(2) == keyB && storedEntityCounts.get(2) == 0,
                 "Cross-chunk move B->A after B saved must save A(1) then re-save B(0)! order=" + storedOrder + " counts=" + storedEntityCounts);
-        checks += 6;
+
+        // Newly added persistent entity into an already-saved chunk triggers priority re-save; reconcile cap triggers fallbackSync
+        storedOrder.clear();
+        storedEntityCounts.clear();
+        pSet.add(keyB); q.enqueue(keyB);
+        pSet.add(keyA); q.enqueue(keyA);
+        drainFn.invoke(mgr, 0L); // saves B empty (now B is in saved set, A still pending)
+        reconcilesField.setInt(mgr, 255);
+        UUID newEntUuid = UUID.randomUUID();
+        net.minecraft.world.level.entity.EntityAccess addedEntity = new net.minecraft.world.level.entity.EntityAccess() {
+            @Override public int getId() { return 424243; }
+            @Override public UUID getUUID() { return newEntUuid; }
+            @Override public BlockPos blockPosition() { return new BlockPos(24, 64, 8); } // chunk B (1, 0)
+            @Override public net.minecraft.world.phys.AABB getBoundingBox() { return new net.minecraft.world.phys.AABB(new BlockPos(24, 64, 8)); }
+            @Override public void setLevelCallback(net.minecraft.world.level.entity.EntityInLevelCallback cb) {}
+            @Override public Stream<? extends net.minecraft.world.level.entity.EntityAccess> getSelfAndPassengers() { return Stream.of(this); }
+            @Override public Stream<? extends net.minecraft.world.level.entity.EntityAccess> getPassengersAndSelf() { return Stream.of(this); }
+            @Override public void setRemoved(net.minecraft.world.entity.Entity.RemovalReason r) {}
+            @Override public boolean isRemoved() { return false; }
+            @Override public boolean shouldBeSaved() { return true; }
+            @Override public boolean isAlwaysTicking() { return false; }
+        };
+        check(mgr.addNewEntity(addedEntity), "New persistent entity must add cleanly to already-saved chunk B");
+        check(fallbackSyncField.getBoolean(mgr) && !pq.isEmpty(),
+                "Adding persistent entity to already-saved chunk at cap must enqueue priority re-save and arm fallbackSync");
+        mgr.tick(true); // fallbackSync runs synchronous autoSave -> clears everything cleanly!
+        check(((Integer) pendingFn.invoke(mgr)) == 0 && !fallbackSyncField.getBoolean(mgr),
+                "fallbackSync tick(true) must synchronously finish cycle and reset fallback flag");
+        checks += 9;
 
         // 17d. Reentrant close(false) during active drain must halt immediately without post-close storage writes
         slowStore.set(false);
@@ -4440,22 +4527,35 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         dirtyChunk.markUnsaved();
         level.save(null, false, false, true);
         int periodicBefore = periodicSet.size();
-        check(periodicBefore >= 1, "Incremental ServerLevel save must enqueue dirty chunk into periodicAutoSaveChunks");
-        // Continuously exhausted tick time (haveTime = () -> false) MUST still make forward progress!
+        check(periodicBefore >= 1 && dirtyChunk.isUnsaved(), "Incremental ServerLevel save must enqueue dirty chunk into periodicAutoSaveChunks");
+        // Continuously exhausted tick time (haveTime = () -> false) MUST actually save >= 1 periodic chunk!
         saveEagerlyFn.invoke(chunkMap, (java.util.function.BooleanSupplier) () -> false);
-        check(periodicSet.size() < periodicBefore,
-                "Periodic chunk autosave must make forward progress even when haveTime=false (before=" + periodicBefore + " after=" + periodicSet.size() + ")");
-        // Selective flush preservation: unrelated sentinel entry in chunksToEagerlySave must NOT be wiped by saveAllChunks(true)
-        long sentinelKey = 0x7FFF_1234_5678_9ABCL;
-        eagerSet.add(sentinelKey);
+        check(periodicSet.size() < periodicBefore && !dirtyChunk.isUnsaved(),
+                "Periodic chunk autosave must actually save dirty chunk even when haveTime=false (before=" + periodicBefore + " after=" + periodicSet.size() + " unsaved=" + dirtyChunk.isUnsaved() + ")");
+        // Selective flush preservation: an unsaved loaded chunk skipped by the flush pass must NOT be wiped by saveAllChunks(true)
+        LevelChunk extraDirty = level.getChunk(1, 0);
+        extraDirty.markUnsaved();
+        long extraKey = Integer.toUnsignedLong(1);
+        Field visibleMapField = net.minecraft.server.level.ChunkMap.class.getDeclaredField("visibleChunkMap");
+        visibleMapField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        it.unimi.dsi.fastutil.longs.Long2ObjectMap<net.minecraft.server.level.ChunkHolder> visChunkMap =
+                (it.unimi.dsi.fastutil.longs.Long2ObjectMap<net.minecraft.server.level.ChunkHolder>) visibleMapField.get(chunkMap);
+        net.minecraft.server.level.ChunkHolder extraHolder = visChunkMap.get(extraKey);
+        Field wasAccField = net.minecraft.server.level.ChunkHolder.class.getDeclaredField("wasAccessibleSinceLastSave");
+        wasAccField.setAccessible(true);
+        boolean origAcc = wasAccField.getBoolean(extraHolder);
+        eagerSet.add(extraKey);
+        wasAccField.setBoolean(extraHolder, false);
         try {
             level.save(null, true, false, true);
             check(((Integer) pendingFn.invoke(level.entityManager)) == 0,
                     "Live ServerLevel flush=true save must leave 0 pending incremental entity autosaves");
-            check(eagerSet.contains(sentinelKey),
+            check(eagerSet.contains(extraKey),
                     "ChunkMap.saveAllChunks(true) must remove saved keys selectively without wiping unrelated dirty entries");
         } finally {
-            eagerSet.remove(sentinelKey);
+            wasAccField.setBoolean(extraHolder, origAcc);
+            eagerSet.remove(extraKey);
         }
         checks += 4;
 
