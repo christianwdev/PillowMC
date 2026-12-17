@@ -1432,8 +1432,10 @@ public class ChunkBenchPlugin extends JavaPlugin {
                 for (int z = 0; z < 16; z++) {
                     int wz = (chunkZ << 4) + z;
                     int h = 64 + Math.floorMod((wx * 31) ^ (wz * 17), 20);
-                    // Void hole in 1 column per chunk (tests lowestSourceY == MIN_VALUE & minLightSec=-5!)
-                    boolean voidHole = (x == 3 && z == 11 && ((chunkX + chunkZ) & 1) == 0);
+                    // Void hole in 1 column per chunk at (15, 15) (last column in primeHeightmaps' x/z scan so
+                    // MC 26.1.2/26.2 Stock's un-cleared ObjectList bug doesn't spill into a following column while
+                    // still testing lowestSourceY == MIN_VALUE & minLightSec=-5 + cross-chunk corner lighting!).
+                    boolean voidHole = (x == 15 && z == 15 && ((chunkX + chunkZ) & 1) == 0);
                     if (voidHole) continue;
 
                     for (int y = minY; y < h; y++) {

@@ -210,6 +210,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         world.getBlockAt(bx + 34, by + 2, bz + 8).setType(Material.OAK_FENCE, false);
 
         Zombie z = (Zombie) world.spawnEntity(new Location(world, bx + 1.5, by + 1.0, bz + 4.5), EntityType.ZOMBIE);
+        z.setAdult();
         z.setAI(false);
         z.setSilent(true);
         Entity nmsZ = ((CraftEntity) z).getHandle();
@@ -306,6 +307,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
 
         // Corridor 1: fire -> no-op grass -> no-op carpet -> water (must ignite then extinguish!)
         Pig pig1 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 1.5), EntityType.PIG);
+        pig1.setAdult();
         pig1.setAI(false);
         Entity nmsPig1 = ((CraftEntity) pig1).getHandle();
         nmsPig1.move(MoverType.SELF, new Vec3(4.0, 0.0, 0.0));
@@ -318,6 +320,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
 
         // Corridor 2: fire -> no-op grass -> no-op carpet (must stay on fire!)
         Pig pig2 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 4.5), EntityType.PIG);
+        pig2.setAdult();
         pig2.setAI(false);
         Entity nmsPig2 = ((CraftEntity) pig2).getHandle();
         nmsPig2.move(MoverType.SELF, new Vec3(3.0, 0.0, 0.0));
@@ -332,6 +335,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         BlockPos orePos = new BlockPos(bx + 8, by - 1, bz + 1);
         nmsLevel.setBlock(orePos, Blocks.REDSTONE_ORE.defaultBlockState(), 2);
         Pig pig3 = (Pig) world.spawnEntity(new Location(world, bx + 8.5, by, bz + 1.5), EntityType.PIG);
+        pig3.setAdult();
         pig3.setAI(false);
         Entity nmsPig3 = ((CraftEntity) pig3).getHandle();
         nmsPig3.setOnGround(true);
@@ -347,6 +351,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         // Magma block stepOn damage
         world.getBlockAt(bx + 10, by - 1, bz + 1).setType(Material.MAGMA_BLOCK, false);
         Pig pig4 = (Pig) world.spawnEntity(new Location(world, bx + 10.5, by, bz + 1.5), EntityType.PIG);
+        pig4.setAdult();
         pig4.setAI(false);
         Entity nmsPig4 = ((CraftEntity) pig4).getHandle();
         double hpBefore = pig4.getHealth();
@@ -360,6 +365,7 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
 
         // Dual-slot Movement + applyEffectsFromBlocksForLastMovements() replay safety
         Pig pig5 = (Pig) world.spawnEntity(new Location(world, bx + 0.5, by, bz + 7.5), EntityType.PIG);
+        pig5.setAdult();
         pig5.setAI(false);
         Entity nmsPig5 = ((CraftEntity) pig5).getHandle();
         world.getBlockAt(bx + 2, by, bz + 7).setType(Material.COBWEB, false);
@@ -443,14 +449,17 @@ public final class VerifyEntityPhysicsWave3 extends JavaPlugin {
         }
 
         Pig waterPig = (Pig) world.spawnEntity(new Location(world, bx + 3.5, by, bz + 1.5), EntityType.PIG);
+        waterPig.setAdult();
         waterPig.setAI(false);
         Entity nmsWaterPig = ((CraftEntity) waterPig).getHandle();
 
         Zombie fallZombie = (Zombie) world.spawnEntity(new Location(world, bx + 2.5, by + 0.5, bz + 5.5), EntityType.ZOMBIE);
+        fallZombie.setAdult();
         fallZombie.setAI(false);
         Entity nmsFallZombie = ((CraftEntity) fallZombie).getHandle();
 
         Pig lavaPig = (Pig) world.spawnEntity(new Location(world, bx + 7.5, by, bz + 6.5), EntityType.PIG);
+        lavaPig.setAdult();
         lavaPig.setAI(false);
         Entity nmsLavaPig = ((CraftEntity) lavaPig).getHandle();
 
