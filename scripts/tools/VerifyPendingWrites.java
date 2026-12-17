@@ -245,6 +245,15 @@ public final class VerifyPendingWrites {
         Path failDir = Files.createDirectories(root.resolve("syncfail"));
         // Place a directory at r.5.5.mca so RegionFile opening deterministically fails with IOException
         Files.createDirectories(failDir.resolve("r.5.5.mca"));
+        // Silence expected IOWorker/Util error logs for this intentional failure-injection case so harness log scanning stays clean.
+        org.apache.logging.log4j.Level prevIoWorkerLevel =
+                org.apache.logging.log4j.LogManager.getLogger(IOWorker.class.getName()).getLevel();
+        org.apache.logging.log4j.Level prevUtilLevel =
+                org.apache.logging.log4j.LogManager.getLogger(net.minecraft.util.Util.class.getName()).getLevel();
+        org.apache.logging.log4j.core.config.Configurator.setLevel(
+                IOWorker.class.getName(), org.apache.logging.log4j.Level.OFF);
+        org.apache.logging.log4j.core.config.Configurator.setLevel(
+                net.minecraft.util.Util.class.getName(), org.apache.logging.log4j.Level.OFF);
         try (IOWorker worker = new IOWorker(info, failDir, false)) {
             CompletableFuture<Void> gateEntered = new CompletableFuture<>();
             CompletableFuture<Void> gate = new CompletableFuture<>();
@@ -296,6 +305,13 @@ public final class VerifyPendingWrites {
             if (!caughtErr) {
                 throw new AssertionError("Supplier Error did not complete storePrecompressed future exceptionally");
             }
+        } finally {
+            // Allow the dying IO-Worker thread's uncaught-exception handler from the injected Error to finish before restoring Util logging.
+            Thread.sleep(100);
+            org.apache.logging.log4j.core.config.Configurator.setLevel(
+                    IOWorker.class.getName(), prevIoWorkerLevel);
+            org.apache.logging.log4j.core.config.Configurator.setLevel(
+                    net.minecraft.util.Util.class.getName(), prevUtilLevel);
         }
 
         // 4) Sustained sparse-region FOREGROUND saturation (1 chunk per distinct region) MUST remain strictly

@@ -235,8 +235,10 @@ async function main() {
   }
 
   // 4. Full regression matrix via subprocess, validated against an independent expected plan + structured report.json!
+  //    (Java 21 versions such as 1.21.11 use Spigot-remapped runtime JARs; their RC gate runs all cross-OS safety gates + soak.)
+  const supportsRegressionSuite = (desc.java || 25) >= 25;
   const activeRegressionGroups = opts.regressionGroups || ['unit', 'server', 'parity', 'flight'];
-  if (opts.profile === 'rc' && !opts.skipRegression) {
+  if (opts.profile === 'rc' && supportsRegressionSuite && !opts.skipRegression) {
     await runGate('regressionSuite', async () => {
       const groups = activeRegressionGroups;
       // Derive independent expected case list from `scripts/test.mjs --list`.
@@ -307,7 +309,8 @@ async function main() {
     skipRegression: opts.skipRegression,
     regressionGroups: activeRegressionGroups,
     soakSeconds: opts.soakSeconds,
-    platformName: platform()
+    platformName: platform(),
+    minJava: desc.java || 25
   });
   const git = gitMeta();
   const promotionIneligibilityReasons = [...elig.reasons];
