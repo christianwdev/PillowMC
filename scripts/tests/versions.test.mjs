@@ -11,9 +11,9 @@ test('versions.json registry and active version descriptors are valid and consis
   const reg = loadRegistry();
   assert.equal(reg.schemaVersion, 1);
   assert.equal(reg.defaultVersion, '26.3');
-  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4']);
+  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']);
 
-  for (const ver of ['1.21.11', '26.1.2', '26.2', '26.3', '26.4']) {
+  for (const ver of ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']) {
     const cfg = getVersionConfig(ver);
     assert.equal(cfg.descriptor.minecraft, ver);
     assert.equal(cfg.descriptor.buildToolsRev, ver);
@@ -74,12 +74,12 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
   const tmp = mkdtempSync(join(tmpdir(), 'pillow-multi-ver-'));
   try {
     cpSync('versions.json', join(tmp, 'versions.json'));
-    cpSync('versions/26.4/version.json', join(tmp, 'versions/26.4/version.json'));
-    cpSync('versions/26.4/coverage.json', join(tmp, 'versions/26.4/coverage.json'));
-    cpSync('versions/26.4/patches', join(tmp, 'versions/26.4/patches'), { recursive: true });
-    cpSync('versions/26.4/src', join(tmp, 'versions/26.4/src'), { recursive: true });
+    cpSync('versions/26.4.1/version.json', join(tmp, 'versions/26.4.1/version.json'));
+    cpSync('versions/26.4.1/coverage.json', join(tmp, 'versions/26.4.1/coverage.json'));
+    cpSync('versions/26.4.1/patches', join(tmp, 'versions/26.4.1/patches'), { recursive: true });
+    cpSync('versions/26.4.1/src', join(tmp, 'versions/26.4.1/src'), { recursive: true });
 
-    const forward = scaffoldVersion({ version: '26.5', from: '26.4', java: 25, protocolVersion: 779, root: tmp });
+    const forward = scaffoldVersion({ version: '26.5', from: '26.4.1', java: 25, protocolVersion: 780, root: tmp });
     assert.equal(forward.descriptor.minecraft, '26.5');
     assert.equal(forward.descriptor.status, 'wip');
     assert.equal(forward.descriptor.bootstrapJar, 'spigot-26.5-R0.1-SNAPSHOT-bootstrap.jar');
@@ -93,8 +93,8 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
     assert.equal(readFileSync(join(tmp, 'versions/1.21.4/patches/vanilla/manifest.txt'), 'utf8'), '');
 
     const updated = loadRegistry(tmp);
-    assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.11', '1.21.4', '26.1.2', '26.2', '26.3', '26.4', '26.5']);
-    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4']);
+    assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.11', '1.21.4', '26.1.2', '26.2', '26.3', '26.4.1', '26.5']);
+    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']);
     assert.throws(() => scaffoldVersion({ version: '26.5', root: tmp }), /already exists/);
     assert.throws(() => scaffoldVersion({ version: 'bad-ver', root: tmp }), /Invalid Minecraft version/);
   } finally {
@@ -105,7 +105,7 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
 test('audit-report.mjs --all --check passes cleanly across all active versions', () => {
   const out = execFileSync(process.execPath, ['scripts/audit-report.mjs', '--all', '--check', '--json'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   const parsed = JSON.parse(out);
-  assert.deepEqual(parsed.versions.map(v => v.version), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4']);
+  assert.deepEqual(parsed.versions.map(v => v.version), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']);
   for (const v of parsed.versions) {
     assert.equal(v.summary.unmappedFiles, 0);
     if (v.version === '1.21.11') {

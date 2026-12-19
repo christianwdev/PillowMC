@@ -3,7 +3,7 @@ import net from 'node:net';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { once } from 'node:events';
 
-// Default to 26.3 (777). The swarm also negotiates 26.4 (778) with Calcite.
+// Default to 26.3 (777). Also supports 26.4 (778) and 26.4.1 (779).
 // Callers handle version-specific play IDs. Both use negotiated zlib compression.
 export function varint(n) {
   const bytes = [];
@@ -37,7 +37,7 @@ export async function loopbackPort() {
 }
 
 export function playPackets(protocol = 777) {
-  if (protocol === 778) {
+  if (protocol === 778 || protocol === 779) {
     return {
       sbAcceptTp: 0, sbBatchAck: 11, sbTickEnd: 13, sbKeepAlive: 28, sbMovePos: 30, sbPlayerLoaded: 44,
       cbAddEntity: 1, cbBatchDone: 12, cbBatchStart: 13, cbDisconnect: 33, cbForgetChunk: 39,
@@ -69,7 +69,7 @@ export function playPackets(protocol = 777) {
 }
 
 export function connectClient({port, name, index, radius, threshold = -1, protocol = 777, fail, done, play}) {
-  assert.ok([774, 775, 776, 777, 778].includes(protocol), 'Unsupported protocol ' + protocol);
+  assert.ok([774, 775, 776, 777, 778, 779].includes(protocol), 'Unsupported protocol ' + protocol);
   const knownPacksId = protocol >= 777 ? 15 : 14;
   let state = 'login', compression = -1, offered = -1, buffer = Buffer.alloc(0);
   function send(id, ...payload) {
