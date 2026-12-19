@@ -44,8 +44,8 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.equal(catalog.workflow, base + '/blob/main/.github/workflows/release.yml');
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
-  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.3', '26.4', '26.2', '26.1.2', '1.21.11']);
-  assert.equal(catalog.versions[0].latest.commit, 'eb2833c');
+  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.3', '26.4.1', '26.2', '26.1.2', '1.21.11']);
+  assert.equal(catalog.versions[0].latest.commit, 'fd6c8c1');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);

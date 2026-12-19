@@ -1,6 +1,6 @@
 # PillowMC
 
-PillowMC is a performance-focused fork of **Spigot** supporting **Minecraft `1.21.11`, `26.1.2`, `26.2`, `26.3` (default), and `26.4`**. It cuts boot time, tick time, and RAM usage while preserving Minecraft world generation, Spigot behavior, and Bukkit plugin compatibility—from multi-core Ryzen servers down to a Raspberry Pi 4.
+PillowMC is a performance-focused fork of **Spigot** supporting **Minecraft `1.21.11`, `26.1.2`, `26.2`, `26.3` (default), and `26.4.1`**. It cuts boot time, tick time, and RAM usage while preserving Minecraft world generation, Spigot behavior, and Bukkit plugin compatibility—from multi-core Ryzen servers down to a Raspberry Pi 4.
 
 [Homepage & Downloads](https://christianwdev.github.io/PillowMC/) · [PillowMC Wiki](https://christianwdev.github.io/PillowMC/wiki/) · [Supported versions](#supported-versions) · [Build from source](#build-from-source) · [Configuration & commands](#configuration-and-commands) · [Release process](docs/release-process.md) · [Multi-version guide](docs/multi-version.md) · [Auditor guide](docs/auditor-guide.md) · [Development guide](docs/development.md)
 
@@ -10,7 +10,7 @@ All five active versions share PillowMC’s full optimization stack (Waves 4–1
 
 | Minecraft | Java | Audited Files | Status |
 | --- | --- | ---: | --- |
-| **`26.4`** | JDK 25+ | 397 / 397 | Active (Beta) |
+| **`26.4.1`** | JDK 25+ | 397 / 397 | Active (RC) |
 | **`26.3`** *(default)* | JDK 25+ | 394 / 394 | Active (Beta) |
 | **`26.2`** | JDK 25+ | 350 / 350 | Active (Beta) |
 | **`26.1.2`** | JDK 25+ | 350 / 350 | Active (Beta) |
@@ -27,7 +27,7 @@ PillowMC is a development build. Back up your world and test a copy with your pl
 
 ## Build from source
 
-On Windows, install Git and JDK 25 (or JDK 21+ for `1.21.11`). Download [Spigot BuildTools](https://www.spigotmc.org/wiki/buildtools/) to `buildtools\BuildTools.jar` in a fresh checkout. Run the following in PowerShell from the repository root (pass `-Version <ver>` for `26.4`, `26.2`, `26.1.2`, or `1.21.11`; defaults to `26.3`):
+On Windows, install Git and JDK 25 (or JDK 21+ for `1.21.11`). Download [Spigot BuildTools](https://www.spigotmc.org/wiki/buildtools/) to `buildtools\BuildTools.jar` in a fresh checkout. Run the following in PowerShell from the repository root (pass `-Version <ver>` for `26.4.1`, `26.2`, `26.1.2`, or `1.21.11`; defaults to `26.3`):
 
 ```powershell
 Push-Location .\buildtools
