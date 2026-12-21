@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
-index 34bb239..c7a44ee 100644
+index 34bb239..97fe24b 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/UnaryFunction.java
 @@ -16,47 +16,25 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
@@ -331,7 +331,7 @@ index 34bb239..c7a44ee 100644
      }
  
      public static record SqueezeSampler(DensitySampler input) implements DensitySampler {
-@@ -283,35 +278,101 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+@@ -283,35 +278,111 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.input.sampleVolume(context, outputBuffer, volume);
@@ -359,8 +359,13 @@ index 34bb239..c7a44ee 100644
 +
 +        @Override
 +        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
-+            if (minBound == Float.NEGATIVE_INFINITY) {
-+                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, Float.NEGATIVE_INFINITY);
++            return this.highestOutsideNegRangeY(context, volume, minCheckY, minBound, 0.0F);
++        }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound, float maxBound) {
++            if (minBound == Float.NEGATIVE_INFINITY && maxBound == 0.0F) {
++                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, Float.NEGATIVE_INFINITY, 0.0F);
 +            }
 +            return volume.maxBlockY();
 +        }
@@ -392,9 +397,9 @@ index 34bb239..c7a44ee 100644
 +            for (int i = 0; i < len; ++i) {
 +                float f1 = Math.max(-1.0F, Math.min(1.0F, out[i] * m));
 +                out[i] = f1 * 0.5F - (f1 * f1 * f1) / 24.0F;
-             }
++            }
 +        }
- 
++
 +        @Override
 +        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
 +            return SqueezeSampler.apply(this.input.sampleValue(context, blockX, blockY, blockZ) * this.mul);
@@ -402,12 +407,17 @@ index 34bb239..c7a44ee 100644
 +
 +        @Override
 +        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
-+            if (minBound == Float.NEGATIVE_INFINITY && this.mul > 0.0F) {
-+                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, Float.NEGATIVE_INFINITY);
-+            }
-+            return volume.maxBlockY();
++            return this.highestOutsideNegRangeY(context, volume, minCheckY, minBound, 0.0F);
 +        }
 +
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound, float maxBound) {
++            if (minBound == Float.NEGATIVE_INFINITY && maxBound == 0.0F && this.mul > 0.0F && Float.isFinite(this.mul)) {
++                return this.input.highestOutsideNegRangeY(context, volume, minCheckY, Float.NEGATIVE_INFINITY, 0.0F);
+             }
++            return volume.maxBlockY();
++        }
+ 
 +        @Override
 +        public boolean isYInvariant(SamplerContext context) {
 +            return this.input.isYInvariant(context);
@@ -439,7 +449,7 @@ index 34bb239..c7a44ee 100644
      }
  
      public static record SignSampler(DensitySampler input) implements DensitySampler {
-@@ -319,16 +380,22 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
+@@ -319,16 +390,22 @@ public record UnaryFunction(UnaryFunction.Type type, DensityFunction input) impl
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.input.sampleVolume(context, outputBuffer, volume);

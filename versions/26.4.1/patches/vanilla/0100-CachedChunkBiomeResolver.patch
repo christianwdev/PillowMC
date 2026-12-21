@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java b/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java
-index 9df6cf8..2a83df2 100644
+index 9df6cf8..8ddb1f6 100644
 --- a/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java
 +++ b/src/main/java/net/minecraft/world/level/biome/CachedChunkBiomeResolver.java
 @@ -9,7 +9,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
@@ -180,9 +180,9 @@ index 9df6cf8..2a83df2 100644
 +            this.fiddleStamps = null;
 +            this.activeStamp = 0;
 +            this.fiddle = eagerFiddle;
-+        }
+         }
 +    }
-+
+ 
 +    private double[] ensureFiddleArrays() {
 +        double[] f = this.fiddle;
 +        if (f == null) {
@@ -198,10 +198,10 @@ index 9df6cf8..2a83df2 100644
 +                this.activeStamp = 1;
 +                this.fiddle = f;
 +            }
-         }
++        }
 +        return f;
 +    }
- 
++
 +    private void ensureFiddleEntry(int qx, int qy, int qz, int idx, double[] f, int @org.jspecify.annotations.Nullable [] stamps, int st) {
 +        if (stamps != null && stamps[idx] != st) {
 +            long seed = this.fiddleSeed;
@@ -292,7 +292,7 @@ index 9df6cf8..2a83df2 100644
                      }
                  }
              }
-@@ -125,6 +306,182 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -125,6 +306,176 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
  
      }
  
@@ -406,10 +406,8 @@ index 9df6cf8..2a83df2 100644
 +
 +        final Holder<Biome> b0 = biomes[i0], b1 = biomes[i1], b2 = biomes[i2], b3 = biomes[i3];
 +        final Holder<Biome> b4 = biomes[i4], b5 = biomes[i5], b6 = biomes[i6], b7 = biomes[i7];
-+        Holder<Biome> lastB = null;
-+        int lastId = -1;
-+        Holder<Biome> prevB = null;
-+        int prevId = -1;
++        // PillowMC: lazy per-corner palette IDs (resolved at first winning block to preserve exact Vanilla palette insertion order)
++        int cid0 = -1, cid1 = -1, cid2 = -1, cid3 = -1, cid4 = -1, cid5 = -1, cid6 = -1, cid7 = -1;
 +
 +        for (int lx = fromX; lx <= toX; ++lx) {
 +            final double d0 = (double) ((offsetX + lx - 2) & 3) * 0.25D;
@@ -441,29 +439,25 @@ index 9df6cf8..2a83df2 100644
 +                    final double d1m = d1 - 1.0D;
 +                    // Exact (dx^2 + dy^2) + dz^2 evaluation order, strict `best > cand` tie-breaking, and Vanilla (lx, lz, ly) palette insertion order
 +                    double best = (x0 + Mth.square(d1 + fy0)) + z0;
-+                    Holder<Biome> bestB = b0;
++                    int winner = 0;
 +                    double c;
-+                    if (best > (c = (x1 + Mth.square(d1 + fy1)) + z1))  { best = c; bestB = b1; }
-+                    if (best > (c = (x2 + Mth.square(d1m + fy2)) + z2)) { best = c; bestB = b2; }
-+                    if (best > (c = (x3 + Mth.square(d1m + fy3)) + z3)) { best = c; bestB = b3; }
-+                    if (best > (c = (x4 + Mth.square(d1 + fy4)) + z4))  { best = c; bestB = b4; }
-+                    if (best > (c = (x5 + Mth.square(d1 + fy5)) + z5))  { best = c; bestB = b5; }
-+                    if (best > (c = (x6 + Mth.square(d1m + fy6)) + z6)) { best = c; bestB = b6; }
-+                    if (best > (c = (x7 + Mth.square(d1m + fy7)) + z7)) { bestB = b7; }
-+                    final int id;
-+                    if (bestB == lastB) {
-+                        id = lastId;
-+                    } else if (bestB == prevB) {
-+                        id = prevId;
-+                    } else {
-+                        id = newBiomes.idForUnchecked(bestB);
-+                        if (newBiomes.currentStorageBits() != origBits) {
-+                            return false;
-+                        }
-+                        prevB = lastB;
-+                        prevId = lastId;
-+                        lastB = bestB;
-+                        lastId = id;
++                    if (best > (c = (x1 + Mth.square(d1 + fy1)) + z1))  { best = c; winner = 1; }
++                    if (best > (c = (x2 + Mth.square(d1m + fy2)) + z2)) { best = c; winner = 2; }
++                    if (best > (c = (x3 + Mth.square(d1m + fy3)) + z3)) { best = c; winner = 3; }
++                    if (best > (c = (x4 + Mth.square(d1 + fy4)) + z4))  { best = c; winner = 4; }
++                    if (best > (c = (x5 + Mth.square(d1 + fy5)) + z5))  { best = c; winner = 5; }
++                    if (best > (c = (x6 + Mth.square(d1m + fy6)) + z6)) { best = c; winner = 6; }
++                    if (best > (c = (x7 + Mth.square(d1m + fy7)) + z7)) { winner = 7; }
++                    int id;
++                    switch (winner) {
++                        case 0 -> { id = cid0; if (id < 0) { id = newBiomes.idForUnchecked(b0); if (newBiomes.currentStorageBits() != origBits) return false; cid0 = id; } }
++                        case 1 -> { id = cid1; if (id < 0) { id = newBiomes.idForUnchecked(b1); if (newBiomes.currentStorageBits() != origBits) return false; cid1 = id; } }
++                        case 2 -> { id = cid2; if (id < 0) { id = newBiomes.idForUnchecked(b2); if (newBiomes.currentStorageBits() != origBits) return false; cid2 = id; } }
++                        case 3 -> { id = cid3; if (id < 0) { id = newBiomes.idForUnchecked(b3); if (newBiomes.currentStorageBits() != origBits) return false; cid3 = id; } }
++                        case 4 -> { id = cid4; if (id < 0) { id = newBiomes.idForUnchecked(b4); if (newBiomes.currentStorageBits() != origBits) return false; cid4 = id; } }
++                        case 5 -> { id = cid5; if (id < 0) { id = newBiomes.idForUnchecked(b5); if (newBiomes.currentStorageBits() != origBits) return false; cid5 = id; } }
++                        case 6 -> { id = cid6; if (id < 0) { id = newBiomes.idForUnchecked(b6); if (newBiomes.currentStorageBits() != origBits) return false; cid6 = id; } }
++                        default -> { id = cid7; if (id < 0) { id = newBiomes.idForUnchecked(b7); if (newBiomes.currentStorageBits() != origBits) return false; cid7 = id; } }
 +                    }
 +                    ids[(ly << 8) | zxBase] = id;
 +                }
@@ -475,7 +469,7 @@ index 9df6cf8..2a83df2 100644
      private static int getInterpolationCellEnd(int quart) {
          return Math.min(QuartPos.toBlock(quart) + 2, 16) - 1;
      }
-@@ -134,9 +491,107 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -134,9 +485,107 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
      }
  
      private boolean isUniformCell(int quartX, int quartY, int quartZ) {
@@ -585,7 +579,7 @@ index 9df6cf8..2a83df2 100644
      }
  
      private void fillWithQuery(PalettedContainer<Holder<Biome>> newBiomes, int offsetX, int offsetY, int offsetZ, int fromX, int fromY, int fromZ, int toX, int toZ, int toY) {
-@@ -158,6 +613,12 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -158,6 +607,12 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
          int k1 = (l >> 2) - this.minQuartX;
          int l1 = (i1 >> 2) - this.minQuartY;
          int i2 = (j1 >> 2) - this.minQuartZ;
@@ -598,7 +592,7 @@ index 9df6cf8..2a83df2 100644
          double d0 = (double) (l & 3) / 4.0D;
          double d1 = (double) (i1 & 3) / 4.0D;
          double d2 = (double) (j1 & 3) / 4.0D;
-@@ -174,7 +635,10 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -174,7 +629,10 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
              double d4 = flag ? d0 : d0 - 1.0D;
              double d5 = flag1 ? d1 : d1 - 1.0D;
              double d6 = flag2 ? d2 : d2 - 1.0D;
@@ -610,7 +604,7 @@ index 9df6cf8..2a83df2 100644
  
              if (d3 > d7) {
                  j2 = k2;
-@@ -188,10 +652,4 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
+@@ -188,10 +646,4 @@ public class CachedChunkBiomeResolver implements BiomeResolver {
  
          return this.getNoiseBiome(k3, l3, i4);
      }

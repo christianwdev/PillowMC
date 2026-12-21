@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java b/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
-index 27a4375..0ca9217 100644
+index 27a4375..e8ec2f3 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/CarvingMask.java
-@@ -5,18 +5,40 @@ import java.util.Objects;
+@@ -5,18 +5,42 @@ import java.util.Objects;
  
  public class CarvingMask implements CarverOutput {
  
@@ -16,6 +16,7 @@ index 27a4375..0ca9217 100644
      private final BitSet mask;
 +    private final long[] carvedColumns = new long[4]; // PillowMC: 256-bit per-column mask to skip uncarved columns in O(1)
 +    private final int[] carvedSectionBits = new int[256]; // PillowMC: per-column 32-bit section mask to skip uncarved sections in O(1)
++    private int carvedAnySectionBits; // PillowMC: chunk-wide 32-bit OR of carvedSectionBits for O(1) whole-section solid fill checks
 +    private boolean dirty; // PillowMC: skip BitSet.clear() when pooled mask was never carved
  
      public CarvingMask(int minY, int maxY) {
@@ -35,6 +36,7 @@ index 27a4375..0ca9217 100644
 +            this.carvedColumns[2] = 0L;
 +            this.carvedColumns[3] = 0L;
 +            java.util.Arrays.fill(this.carvedSectionBits, 0);
++            this.carvedAnySectionBits = 0;
 +            this.dirty = false;
 +        }
 +        this.minY = minY;
@@ -46,7 +48,7 @@ index 27a4375..0ca9217 100644
      private int getIndex(int x, int y, int z) {
          return y - this.minY + this.getIndexXz(x, z);
      }
-@@ -37,7 +59,16 @@ public class CarvingMask implements CarverOutput {
+@@ -37,31 +61,77 @@ public class CarvingMask implements CarverOutput {
  
      @Override
      public void carve(int x, int y, int z) {
@@ -56,15 +58,20 @@ index 27a4375..0ca9217 100644
 +        this.carvedColumns[col >>> 6] |= (1L << (col & 63));
 +        int relSec = (y >> 4) - this.minSecY;
 +        if (relSec >= 0 && relSec < 32) {
-+            this.carvedSectionBits[col] |= (1 << relSec);
++            int bit = 1 << relSec;
++            this.carvedSectionBits[col] |= bit;
++            this.carvedAnySectionBits |= bit;
 +        } else {
 +            this.carvedSectionBits[col] = -1;
++            this.carvedAnySectionBits = -1;
 +        }
 +        this.mask.set(y - this.minY + col * this.height);
      }
  
      public void applyFilter(CarvingMask.Filter filter) {
-@@ -46,22 +77,53 @@ public class CarvingMask implements CarverOutput {
+         if (!this.mask.isEmpty()) {
+             int i = 0;
++            int anySecBits = 0;
  
              for (int j = 0; j < 16; ++j) {
                  for (int k = 0; k < 16; ++k) {
@@ -92,11 +99,13 @@ index 27a4375..0ca9217 100644
                          ++i;
                      }
 +                    this.carvedSectionBits[col] = secBits;
++                    anySecBits |= secBits;
 +                    if (!anyLeft) {
 +                        this.carvedColumns[col >>> 6] &= ~(1L << (col & 63));
 +                    }
                  }
              }
++            this.carvedAnySectionBits = anySecBits;
  
          }
      }
@@ -121,7 +130,22 @@ index 27a4375..0ca9217 100644
          } else {
              throw new IllegalArgumentException("[" + x + "; " + z + "] is out of bounds");
          }
-@@ -74,11 +136,45 @@ public class CarvingMask implements CarverOutput {
+@@ -71,14 +141,60 @@ public class CarvingMask implements CarverOutput {
+         return this.mask.isEmpty();
+     }
+ 
++    public boolean hasCarvedInSection(int worldSecY) {
++        int bits = this.carvedAnySectionBits;
++        if (bits == 0) {
++            return false;
++        }
++        int relSec = worldSecY - this.minSecY;
++        if (relSec < 0 || relSec >= 32) {
++            return bits == -1;
++        }
++        return (bits & (1 << relSec)) != 0;
++    }
++
      public class Column {
  
          private final int baseIndex;

@@ -375,6 +375,59 @@ PILLOW_API int32_t pillow_fill_mixed_section_aquifer(
         int32_t *postProcessXyz, int32_t postProcessCap,
         int32_t *cursorState);
 
+PILLOW_API int32_t pillow_eval_264_aquifer_chunk(
+        const float *raw,
+        int32_t sizeY,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int32_t airAboveY, int32_t skipSamplingAboveY,
+        int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind,
+        int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStack, double barrierXzScale, double barrierYScale,
+        int32_t minSecY, int32_t secCount,
+        int32_t *outColumnMaxYs,
+        uint8_t *outBlocks,
+        uint8_t *outColHasFluids,
+        int32_t *outSectionSolidCounts,
+        int32_t *cursorState);
+
+PILLOW_API int32_t pillow_ore_stamp_columns_264(
+        double *coords,
+        int32_t oreSize,
+        double maxRadius,
+        double distPerStep,
+        int32_t minWorldY, int32_t maxWorldY,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t *minYCol, int32_t *maxYCol,
+        int32_t *outBounds4);
+
+PILLOW_API int32_t pillow_ore_place_columns_264(
+        const int32_t *minYCol, const int32_t *maxYCol,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t minRelX, int32_t maxRelX, int32_t minRelZ, int32_t maxRelZ,
+        int32_t baseSecX, int32_t baseSecY, int32_t baseSecZ,
+        int32_t secSpanX, int32_t secSpanY, int32_t secSpanZ,
+        uint16_t *sec0, uint16_t *sec1, uint16_t *sec2, uint16_t *sec3,
+        uint16_t *sec4, uint16_t *sec5, uint16_t *sec6, uint16_t *sec7,
+        const int32_t *singleSids,
+        const int8_t *secAirState,
+        const uint16_t *targetSids,
+        const uint16_t *replSids,
+        const uint8_t *matchIndices,
+        int32_t matchCount,
+        float discardChance,
+        int64_t *rngState,
+        const uint8_t *airTable,
+        uint8_t *outUsedOrder,
+        int32_t *outUsedCount,
+        int32_t *outStatus);
+
 /**
  * Hardware AES-128/CFB8 via upstream Mbed TLS 3.6 LTS (Apache-2.0).
  * Activates only when constant-time hardware AES-NI or ARMv8 Crypto CE is present.

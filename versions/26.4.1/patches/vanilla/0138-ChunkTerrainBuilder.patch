@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java b/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
-index acf731a..f75e60b 100644
+index acf731a..55ab40f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
 @@ -1,6 +1,7 @@
@@ -10,7 +10,7 @@ index acf731a..f75e60b 100644
  import java.util.Objects;
  import java.util.Set;
  import net.minecraft.SharedConstants;
-@@ -17,79 +18,322 @@ import net.minecraft.world.level.block.state.BlockState;
+@@ -17,79 +18,346 @@ import net.minecraft.world.level.block.state.BlockState;
  import net.minecraft.world.level.chunk.BlockColumn;
  import net.minecraft.world.level.chunk.CarvingMask;
  import net.minecraft.world.level.chunk.ChunkAccess;
@@ -59,6 +59,7 @@ index acf731a..f75e60b 100644
 +        short @Nullable [] constSubFastSid;
 +        boolean @Nullable [] constSubUncarvable;
 +        short @Nullable [] constSecFastSid;
++        boolean @Nullable [] fullSolidSec;
 +        @SuppressWarnings("unchecked")
 +        final Holder<Biome>[] specBiomes = new Holder[16];
 +        final RuleEvaluator[] specEvals = new RuleEvaluator[16];
@@ -81,8 +82,10 @@ index acf731a..f75e60b 100644
 +            }
 +            if (this.constSecFastSid == null || this.constSecFastSid.length < secCount) {
 +                this.constSecFastSid = new short[secCount];
++                this.fullSolidSec = new boolean[secCount];
 +            }
 +            Arrays.fill(this.constSecFastSid, 0, secCount, (short) -1);
++            Arrays.fill(this.fullSolidSec, 0, secCount, false);
 +        }
 +
 +        void clearSpecialized() {
@@ -255,6 +258,7 @@ index acf731a..f75e60b 100644
 +            short[] constSubFastSid = null;
 +            boolean[] constSubUncarvable = null;
 +            short[] constSecFastSid = null;
++            boolean[] fullSolidSec = null;
 +
 +            if (canUseSubSurfFast) {
 +                preSurfDepth = scratch.preSurfDepth;
@@ -265,6 +269,7 @@ index acf731a..f75e60b 100644
 +                constSubFastSid = scratch.constSubFastSid;
 +                constSubUncarvable = scratch.constSubUncarvable;
 +                constSecFastSid = scratch.constSecFastSid;
++                fullSolidSec = scratch.fullSolidSec;
 +                final boolean[] plainSolidTable = FlatBlockStateIndex.plainSolidTable();
 +                for (int dy = 0; dy < ySpan; ++dy) {
 +                    int wy = minBuildY + dy;
@@ -276,14 +281,33 @@ index acf731a..f75e60b 100644
 +                        constSubUncarvable[dy] = cs.is(BlockTags.UNCARVABLE);
 +                    }
 +                }
++                int minColMinSurfY = Integer.MAX_VALUE;
++                for (int idx = 0; idx < 256; ++idx) {
++                    if (preMinSurf[idx] < minColMinSurfY) {
++                        minColMinSurfY = preMinSurf[idx];
++                    }
++                }
++                final boolean canWholeSecSolid = noiseChunk.hasNativeBlocks() && !hasBadlands;
 +                for (int sIdx = 0; sIdx < secCount; ++sIdx) {
-+                    int secBot = (minSecY + sIdx) << 4;
++                    int secY = minSecY + sIdx;
++                    int secBot = secY << 4;
 +                    int secTop = secBot + 15;
 +                    BlockState cs = subSurfEval.constantStateForYRange(secBot, secTop);
 +                    if (cs != null) {
 +                        int sid = FlatBlockStateIndex.idOf(cs);
 +                        if (sid > 0 && plainSolidTable[sid] && cs.getLightEmission() == 0) {
 +                            constSecFastSid[sIdx] = (short) sid;
++                            // PillowMC Wave 21: whole-section 100%-solid bulk fill skips 4,096 column-strided writes
++                            if (canWholeSecSolid
++                                    && secBot >= minBuildY && secTop <= maxBuildY
++                                    && secTop < minColMinSurfY
++                                    && !cs.is(Blocks.DIRT)
++                                    && noiseChunk.nativeSectionSolidCount(secY) == 4096
++                                    && (carvingMask == null || (!carvingMask.hasCarvedInSection(secY) && !carvingMask.hasCarvedInSection(secY + 1)))
++                                    && sections[sIdx].hasOnlyAir()) {
++                                sections[sIdx].fillAll(cs);
++                                fullSolidSec[sIdx] = true;
++                            }
 +                        }
 +                    }
 +                }
@@ -324,7 +348,7 @@ index acf731a..f75e60b 100644
 +                                noisecolumn, j, l, carvingmask_column, aquifer,
 +                                subSurfEval, surfFloorBase, surfFloorAddSurf,
 +                                preSurfDepth[colIdx], preMinSurf[colIdx],
-+                                constSubState, constSubFastSid, constSubUncarvable, constSecFastSid,
++                                constSubState, constSubFastSid, constSubUncarvable, constSecFastSid, fullSolidSec,
 +                                useBiomeSpec, scratch);
 +                    } else {
 +                        this.fillColumn(chunk, noisecolumn, j, l, carvingmask_column, aquifer);
@@ -359,7 +383,7 @@ index acf731a..f75e60b 100644
          }
  
      }
-@@ -127,6 +371,935 @@ public class ChunkTerrainBuilder {
+@@ -127,6 +395,946 @@ public class ChunkTerrainBuilder {
          };
      }
  
@@ -384,6 +408,7 @@ index acf731a..f75e60b 100644
 +            short[] constSubFastSid,
 +            boolean[] constSubUncarvable,
 +            short[] constSecFastSid,
++            boolean[] fullSolidSec,
 +            boolean useBiomeSpec,
 +            TerrainScratch scratch) {
 +        this.mutablePos.setX(blockX).setZ(blockZ);
@@ -430,12 +455,12 @@ index acf731a..f75e60b 100644
 +                this.fillSubSurfaceUncarved(
 +                        chunk, sections, minSecY, minBuildY, maxBuildY, column,
 +                        blockX, blockZ, subSurfEval,
-+                        constSubState, constSubFastSid, constSecFastSid, subTopIdx);
++                        constSubState, constSubFastSid, constSecFastSid, fullSolidSec, subTopIdx);
 +            } else {
 +                this.fillSubSurfaceCarved(
 +                        chunk, sections, minSecY, minBuildY, maxBuildY, column,
 +                        blockX, blockZ, carvingColumn, aquifer, subSurfEval,
-+                        constSubState, constSubFastSid, constSubUncarvable, constSecFastSid,
++                        constSubState, constSubFastSid, constSubUncarvable, constSecFastSid, fullSolidSec,
 +                        subTopIdx, scratch);
 +            }
 +        }
@@ -455,6 +480,7 @@ index acf731a..f75e60b 100644
 +            BlockState[] constSubState,
 +            short[] constSubFastSid,
 +            short[] constSecFastSid,
++            boolean[] fullSolidSec,
 +            int subTopIdx) {
 +        final int minColY = column.minBlockY();
 +        final int hiWorldY = Math.min(maxBuildY, minColY + subTopIdx);
@@ -471,6 +497,9 @@ index acf731a..f75e60b 100644
 +        final int endSec = Math.max(0, (loWorldY >> 4) - minSecY);
 +
 +        for (int sIdx = startSec; sIdx >= endSec; --sIdx) {
++            if (fullSolidSec[sIdx]) {
++                continue;
++            }
 +            final int secBot = (minSecY + sIdx) << 4;
 +            final int hiY = Math.min(secBot + 15, hiWorldY);
 +            final int loY = Math.max(secBot, loWorldY);
@@ -653,6 +682,7 @@ index acf731a..f75e60b 100644
 +            short[] constSubFastSid,
 +            boolean[] constSubUncarvable,
 +            short[] constSecFastSid,
++            boolean[] fullSolidSec,
 +            int subTopIdx,
 +            TerrainScratch scratch) {
 +        final int minColY = column.minBlockY();
@@ -670,6 +700,11 @@ index acf731a..f75e60b 100644
 +        final int endSec = Math.max(0, (loWorldY >> 4) - minSecY);
 +
 +        for (int sIdx = startSec; sIdx >= endSec; --sIdx) {
++            if (fullSolidSec[sIdx]) {
++                scratch.carryK1 = 1;
++                scratch.carryFlag = false;
++                continue;
++            }
 +            final int secY = minSecY + sIdx;
 +            final int secBot = secY << 4;
 +            final int hiY = Math.min(secBot + 15, hiWorldY);

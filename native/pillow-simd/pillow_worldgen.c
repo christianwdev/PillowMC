@@ -2410,3 +2410,1031 @@ PILLOW_API int32_t pillow_ore_stamp_spheres(
     outStatus[1] = 0;
     return 0;
 }
+
+/*
+ * Wave 21: Native C11 26.4.1 NoiseChunk + Aquifer evaluator (strict IEEE-754 parity).
+ *
+ * Evaluates all 256 columns of an X-outer 16 x sizeY x 16 density volume top-down, producing:
+ *   - outColumnMaxYs[x + z * 16] : highest non-AIR y index (-1 if column is all AIR)
+ *   - outBlocks[y + (z + x * 16) * sizeY] : 0=AIR, 1=SOLID, 2=WATER, 3=LAVA, bit 0x10=fluidUpdate
+ *   - outColHasFluids[(x << 4) | z] : 1 if column has any fluidUpdate bit set
+ *   - outSectionSolidCounts[((minBlockY + y) >> 4) - minSecY] : count of SOLID blocks per section
+ *
+ * Surface-shortcut aquifer cells resolve inline without pausing; cells needing 26.4.1 exclusion /
+ * deep fluid computation pause cleanly (return 1, cursorState[3] = missingCellIdx) so Java can
+ * run exact NoiseBasedAquifer.getAquiferStatus(missingCellIdx) and resume without duplicating work.
+ */
+static inline int32_t aquifer_try_surface_only_264(
+        int32_t cellIdx,
+        int32_t x, int32_t y, int32_t z,
+        int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind) {
+    if (!surfaceLevelGrid) {
+        return 0;
+    }
+    static const int8_t OFFSETS[13][2] = {
+        {0, 0}, {-2, -1}, {-1, -1}, {0, -1}, {1, -1},
+        {-3, 0}, {-2, 0}, {-1, 0}, {1, 0},
+        {-2, 1}, {-1, 1}, {0, 1}, {1, 1}
+    };
+    const int32_t gLevel = (y < lavaBoundary) ? lavaFluidLevel : globalFluidLevel;
+    const int8_t gKind = (y < lavaBoundary) ? 2 : (int8_t) globalFluidKind;
+    const int32_t yPlus12 = y + 12;
+    const int32_t yMinus12 = y - 12;
+
+    for (int32_t oi = 0; oi < 13; ++oi) {
+        int32_t ox = OFFSETS[oi][0];
+        int32_t oz = OFFSETS[oi][1];
+        int32_t k1 = (int32_t) ((uint32_t) x + (uint32_t) mul16_wrap_i32(ox));
+        int32_t l1 = (int32_t) ((uint32_t) z + (uint32_t) mul16_wrap_i32(oz));
+        int32_t rx = ashr_i32(k1, 2) - surfMinQX;
+        int32_t rz = ashr_i32(l1, 2) - surfMinQZ;
+        if ((uint32_t) rx >= (uint32_t) surfSizeX || (uint32_t) rz >= (uint32_t) surfSizeZ) {
+            return 0;
+        }
+        /* 26.4.1 surfaceLevelGrid is X-outer: grid[rz + rx * surfSizeZ] */
+        int32_t i2 = surfaceLevelGrid[rz + rx * surfSizeZ];
+        int32_t j2 = i2 + 8;
+        int32_t isCenter = (oi == 0);
+        if (isCenter && yMinus12 > j2) {
+            aquiferFluidLevel[cellIdx] = gLevel;
+            aquiferFluidKind[cellIdx] = gKind;
+            return 1;
+        }
+        if (yPlus12 > j2) {
+            int32_t sLevel = (j2 < lavaBoundary) ? lavaFluidLevel : globalFluidLevel;
+            int8_t sKind = (j2 < lavaBoundary) ? 2 : (int8_t) globalFluidKind;
+            if (j2 < sLevel && sKind != 0) {
+                aquiferFluidLevel[cellIdx] = sLevel;
+                aquiferFluidKind[cellIdx] = sKind;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+PILLOW_API int32_t pillow_eval_264_aquifer_chunk(
+        const float *raw,
+        int32_t sizeY,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int32_t airAboveY, int32_t skipSamplingAboveY,
+        int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind,
+        int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStackPtr, double barrierXzScale, double barrierYScale,
+        int32_t minSecY, int32_t secCount,
+        int32_t *outColumnMaxYs,
+        uint8_t *outBlocks,
+        uint8_t *outColHasFluids,
+        int32_t *outSectionSolidCounts,
+        int32_t *cursorState) {
+    if (!raw || !aquiferLocX || !aquiferLocY || !aquiferLocZ
+            || !aquiferFluidLevel || !aquiferFluidKind || !barrierStackPtr
+            || !outColumnMaxYs || !outBlocks || !outColHasFluids
+            || !outSectionSolidCounts || !cursorState) {
+        return -1;
+    }
+    const PillowNoiseStackDesc *barrierStack = (const PillowNoiseStackDesc *) barrierStackPtr;
+    if (sizeY <= 0 || sizeY > 512
+            || globalFluidKind < 0 || globalFluidKind > 2
+            || gridSizeX <= 0 || gridSizeY <= 0 || gridSizeZ <= 0
+            || secCount <= 0 || secCount > 64) {
+        return -1;
+    }
+    int64_t gridXY = (int64_t) gridSizeX * (int64_t) gridSizeY;
+    if (gridXY <= 0 || gridXY > (int64_t) INT32_MAX || gridXY > (int64_t) INT32_MAX / (int64_t) gridSizeZ) {
+        return -1;
+    }
+    if (barrierStack->octaveCount <= 0 || barrierStack->octaveCount > PILLOW_AQ_MAX_STACK_OCTAVES
+            || (barrierStack->flags & PILLOW_NOISE_FLAG_PURE_PERLIN) == 0) {
+        return -1;
+    }
+    if (!surfaceLevelGrid || surfSizeX <= 0 || surfSizeZ <= 0) {
+        surfaceLevelGrid = NULL;
+        surfSizeX = 0;
+        surfSizeZ = 0;
+    }
+    int32_t startSecStep = cursorState[0];
+    int32_t startX = cursorState[1];
+    int32_t startZ = cursorState[2];
+    int32_t startY = cursorState[3];
+    const int64_t maxBlockX64 = (int64_t) minBlockX + 15;
+    const int64_t maxBlockY64 = (int64_t) minBlockY + (int64_t) sizeY - 1;
+    const int64_t maxBlockZ64 = (int64_t) minBlockZ + 15;
+    if (minBlockX < INT32_MIN + 64 || maxBlockX64 > INT32_MAX - 64
+            || minBlockY < INT32_MIN + 64 || maxBlockY64 > INT32_MAX - 64
+            || minBlockZ < INT32_MIN + 64 || maxBlockZ64 > INT32_MAX - 64) {
+        return -1;
+    }
+    const int32_t topSecWorld = ashr_i32((int32_t) maxBlockY64, 4);
+    const int32_t botSecWorld = ashr_i32(minBlockY, 4);
+    const int32_t numSlices = topSecWorld - botSecWorld + 1;
+    if (numSlices <= 0 || numSlices > 64
+            || (uint32_t) startSecStep >= (uint32_t) numSlices
+            || (uint32_t) startX >= 16u || (uint32_t) startZ >= 16u
+            || (uint32_t) startY >= (uint32_t) sizeY) {
+        return -1;
+    }
+    {
+        int32_t firstSecWorldY = topSecWorld - startSecStep;
+        int32_t firstSecLo = (firstSecWorldY << 4) - minBlockY;
+        if (firstSecLo < 0) firstSecLo = 0;
+        int32_t firstSecHi = ((firstSecWorldY << 4) + 15) - minBlockY;
+        if (firstSecHi >= sizeY) firstSecHi = sizeY - 1;
+        if (startY < firstSecLo || startY > firstSecHi) {
+            return -1;
+        }
+    }
+
+    const double FLOWING_UPDATE_SIM = aquifer_similarity(100, 144);
+
+    typedef struct {
+        int32_t gridX, gridY, gridZ;
+        int32_t bandMinY, bandMaxY;
+        int8_t uniformKind;
+        int32_t uniformLevel;
+        int8_t nonUniformConfirmed;
+        int32_t idx[12];
+        int32_t locX[12];
+        int32_t locY[12];
+        int32_t locZ[12];
+    } NativeCube264;
+
+    NativeCube264 cubeA, cubeB;
+    cubeA.gridX = INT32_MIN; cubeA.bandMinY = INT32_MAX; cubeA.bandMaxY = INT32_MIN; cubeA.uniformKind = -1; cubeA.nonUniformConfirmed = 0;
+    cubeB.gridX = INT32_MIN; cubeB.bandMinY = INT32_MAX; cubeB.bandMaxY = INT32_MIN; cubeB.uniformKind = -1; cubeB.nonUniformConfirmed = 0;
+    NativeCube264 *activeCube = &cubeA;
+    int32_t cachedColX = INT32_MIN;
+    int32_t cachedColZ = INT32_MIN;
+    int32_t cHoriz[12];
+
+#define PILLOW264_PAUSE(retCode, missIdx) do { \
+    cursorState[0] = secStep; cursorState[1] = x; cursorState[2] = z; cursorState[3] = ry; cursorState[4] = (missIdx); \
+    return (retCode); \
+} while (0)
+
+#define PILLOW264_ENSURE_CELL(cellIdxVar, kindVar) do { \
+    if ((kindVar) < 0) { \
+        if (aquifer_try_surface_only_264((cellIdxVar), \
+                aquiferLocX[(cellIdxVar)], aquiferLocY[(cellIdxVar)], aquiferLocZ[(cellIdxVar)], \
+                lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind, \
+                surfaceLevelGrid, surfMinQX, surfMinQZ, surfSizeX, surfSizeZ, \
+                aquiferFluidLevel, aquiferFluidKind)) { \
+            (kindVar) = aquiferFluidKind[(cellIdxVar)]; \
+        } else { \
+            PILLOW264_PAUSE(1, (cellIdxVar)); \
+        } \
+    } \
+    if ((kindVar) == 3) { \
+        PILLOW264_PAUSE(-1, -1); \
+    } \
+} while (0)
+
+    /* Section-outer loop keeps each 16-block slice in L1 cache and slashes Voronoi cube rebuilds by ~144x */
+    for (int32_t secStep = startSecStep; secStep < numSlices; ++secStep) {
+        const int32_t secWorldY = topSecWorld - secStep;
+        const int32_t secMinW = secWorldY << 4;
+        const int32_t secMaxW = secMinW + 15;
+        int32_t secLo = secMinW - minBlockY;
+        if (secLo < 0) secLo = 0;
+        int32_t secHi = secMaxW - minBlockY;
+        if (secHi >= sizeY) secHi = sizeY - 1;
+        if (secLo > secHi) continue;
+        const int32_t sliceH = secHi - secLo + 1;
+        const int32_t sIdx = secWorldY - minSecY;
+
+        /* Whole-section fast paths when starting a fresh section */
+        if (secStep > startSecStep || (startX == 0 && startZ == 0 && startY == secHi)) {
+            int32_t anyNonPos = 0;
+            int32_t anyPos = 0;
+            for (int32_t col = 0; col < 256; ++col) {
+                const float *colRaw = raw + col * sizeY + secLo;
+                for (int32_t k = 0; k < sliceH; ++k) {
+                    if (colRaw[k] > 0.0f) {
+                        anyPos = 1;
+                    } else {
+                        anyNonPos = 1;
+                    }
+                }
+                if (anyPos && anyNonPos) break;
+            }
+            if (!anyNonPos) {
+                /* 100% SOLID section: fill outBlocks=1 and bump solid count without touching Aquifer */
+                for (int32_t x = 0; x < 16; ++x) {
+                    for (int32_t z = 0; z < 16; ++z) {
+                        const int32_t colXZ = (x << 4) | z;
+                        memset(outBlocks + colXZ * sizeY + secLo, 1, (size_t) sliceH);
+                        const int32_t maxYIdx = x + (z << 4);
+                        if (outColumnMaxYs[maxYIdx] < secHi) {
+                            outColumnMaxYs[maxYIdx] = secHi;
+                        }
+                    }
+                }
+                if ((uint32_t) sIdx < (uint32_t) secCount) {
+                    outSectionSolidCounts[sIdx] += 256 * sliceH;
+                }
+                continue;
+            }
+            if (!anyPos && (minBlockY + secLo) > airAboveY) {
+                /* 100% AIR section above airAboveY */
+                for (int32_t col = 0; col < 256; ++col) {
+                    memset(outBlocks + col * sizeY + secLo, 0, (size_t) sliceH);
+                }
+                continue;
+            }
+        }
+
+        const int32_t x0 = (secStep == startSecStep) ? startX : 0;
+        for (int32_t x = x0; x < 16; ++x) {
+            const int32_t wx = minBlockX + x;
+            const int32_t gx = ashr_i32(wx - 5, 4);
+            const int32_t z0 = (secStep == startSecStep && x == startX) ? startZ : 0;
+            for (int32_t z = z0; z < 16; ++z) {
+                const int32_t wz = minBlockZ + z;
+                const int32_t gz = ashr_i32(wz - 5, 4);
+                const int32_t colXZ = (x << 4) | z;
+                const int32_t colBase = colXZ * sizeY;
+                const int32_t maxYIdx = x + (z << 4);
+                const int32_t ryStart = (secStep == startSecStep && x == startX && z == startZ) ? startY : secHi;
+
+                for (int32_t ry = ryStart; ry >= secLo; --ry) {
+                const int32_t wy = minBlockY + ry;
+                const float f = raw[colBase + ry];
+                if (f > 0.0f) {
+                    outBlocks[colBase + ry] = 1;
+                    if (outColumnMaxYs[maxYIdx] < ry) {
+                        outColumnMaxYs[maxYIdx] = ry;
+                    }
+                    int32_t sIdx = ashr_i32(wy, 4) - minSecY;
+                    if ((uint32_t) sIdx < (uint32_t) secCount) {
+                        ++outSectionSolidCounts[sIdx];
+                    }
+                    continue;
+                }
+                if (wy > airAboveY) {
+                    outBlocks[colBase + ry] = 0;
+                    continue;
+                }
+
+                int8_t outKind = 0; /* 0=AIR, 1=WATER, 2=LAVA, 4=SOLID */
+                int32_t schedFluid = 0;
+                const int32_t gLevel = (wy < lavaBoundary) ? lavaFluidLevel : globalFluidLevel;
+                const int8_t gKind = (wy < lavaBoundary) ? 2 : (int8_t) globalFluidKind;
+                const int8_t gAtY = (wy < gLevel) ? gKind : 0;
+
+                if (wy > skipSamplingAboveY) {
+                    outKind = gAtY;
+                } else if (gAtY == 2) {
+                    outKind = 2;
+                } else {
+                    NativeCube264 *cube = activeCube;
+                    if (wx != cachedColX || wz != cachedColZ || wy < cube->bandMinY || wy > cube->bandMaxY) {
+                        NativeCube264 *other = (cube == &cubeA) ? &cubeB : &cubeA;
+                        int32_t gy;
+                        if (wy >= cube->bandMinY && wy <= cube->bandMaxY) {
+                            gy = cube->gridY;
+                        } else if (wy >= other->bandMinY && wy <= other->bandMaxY) {
+                            cube = other;
+                            activeCube = cube;
+                            gy = cube->gridY;
+                        } else {
+                            gy = floor_div_i32(wy + 1, 12);
+                            cube = other;
+                            activeCube = cube;
+                        }
+                        cachedColX = wx;
+                        cachedColZ = wz;
+
+                        if (gx == cube->gridX && gy == cube->gridY && gz == cube->gridZ) {
+                            if (cube->uniformKind < 0) {
+                                if (cube->nonUniformConfirmed) {
+                                    for (int32_t c = 0; c < 12; ++c) {
+                                        uint32_t udx = (uint32_t) cube->locX[c] - (uint32_t) wx;
+                                        uint32_t udz = (uint32_t) cube->locZ[c] - (uint32_t) wz;
+                                        cHoriz[c] = (int32_t) (udx * udx + udz * udz);
+                                    }
+                                } else {
+                                    int32_t i0 = cube->idx[0];
+                                    int8_t fk = aquiferFluidKind[i0];
+                                    int32_t fl = aquiferFluidLevel[i0];
+                                    int32_t allU = (fk >= 0 && fk != 3) && (fk != 1 || (cube->bandMinY > lavaBoundary && globalFluidKind != 2));
+                                    for (int32_t c = 0; c < 12; ++c) {
+                                        if (allU && c > 0) {
+                                            int32_t ci = cube->idx[c];
+                                            int8_t sk = aquiferFluidKind[ci];
+                                            if (sk < 0 || sk == 3) {
+                                                allU = 0;
+                                            } else if (sk != fk || aquiferFluidLevel[ci] != fl) {
+                                                allU = 0;
+                                                cube->nonUniformConfirmed = 1;
+                                            }
+                                        }
+                                        uint32_t udx = (uint32_t) cube->locX[c] - (uint32_t) wx;
+                                        uint32_t udz = (uint32_t) cube->locZ[c] - (uint32_t) wz;
+                                        cHoriz[c] = (int32_t) (udx * udx + udz * udz);
+                                    }
+                                    if (allU) {
+                                        cube->uniformKind = fk;
+                                        cube->uniformLevel = fl;
+                                    }
+                                }
+                            }
+                        } else {
+                            cube->gridX = gx;
+                            cube->gridY = gy;
+                            cube->gridZ = gz;
+                            cube->bandMinY = gy * 12 - 1;
+                            cube->bandMaxY = gy * 12 + 10;
+                            cube->nonUniformConfirmed = 0;
+                            int8_t firstKind = -1;
+                            int32_t firstLevel = 0;
+                            int32_t allU = 1;
+                            int32_t c = 0;
+                            for (int32_t k3 = 0; k3 <= 1; ++k3) {
+                                int32_t j4 = gx + k3;
+                                int32_t rxG = j4 - minGridX;
+                                if ((uint32_t) rxG >= (uint32_t) gridSizeX) PILLOW264_PAUSE(-1, -1);
+                                for (int32_t l3 = -1; l3 <= 1; ++l3) {
+                                    int32_t k4 = gy + l3;
+                                    int32_t ryG = k4 - minGridY;
+                                    if ((uint32_t) ryG >= (uint32_t) gridSizeY) PILLOW264_PAUSE(-1, -1);
+                                    for (int32_t i4 = 0; i4 <= 1; ++i4) {
+                                        int32_t l4 = gz + i4;
+                                        int32_t rzG = l4 - minGridZ;
+                                        if ((uint32_t) rzG >= (uint32_t) gridSizeZ) PILLOW264_PAUSE(-1, -1);
+                                        int32_t idx5 = (ryG * gridSizeZ + rzG) * gridSizeX + rxG;
+                                        int32_t lx = aquiferLocX[idx5];
+                                        int32_t ly, lz;
+                                        int32_t cellBaseX = mul16_wrap_i32(j4);
+                                        int32_t cellBaseY = (int32_t) ((uint32_t) k4 * 12u);
+                                        int32_t cellBaseZ = mul16_wrap_i32(l4);
+                                        if (lx != INT32_MIN) {
+                                            ly = aquiferLocY[idx5];
+                                            lz = aquiferLocZ[idx5];
+                                            if ((uint32_t) ((uint32_t) lx - (uint32_t) cellBaseX) >= 10u
+                                                    || (uint32_t) ((uint32_t) ly - (uint32_t) cellBaseY) >= 9u
+                                                    || (uint32_t) ((uint32_t) lz - (uint32_t) cellBaseZ) >= 10u) {
+                                                PILLOW264_PAUSE(-1, -1);
+                                            }
+                                        } else {
+                                            uint64_t rLo = (uint64_t) (java_mth_get_seed(j4, k4, l4) ^ rngSeedLo);
+                                            uint64_t rHi = (uint64_t) rngSeedHi;
+                                            if ((rLo | rHi) == 0ULL) {
+                                                rLo = (uint64_t) INT64_C(-7046029254386353131);
+                                                rHi = (uint64_t) INT64_C(7640891576956012809);
+                                            }
+                                            int32_t oxR = xoro_next_int_bound(&rLo, &rHi, 10u);
+                                            int32_t oyR = xoro_next_int_bound(&rLo, &rHi, 9u);
+                                            int32_t ozR = xoro_next_int_bound(&rLo, &rHi, 10u);
+                                            if (oxR < 0 || oyR < 0 || ozR < 0) {
+                                                PILLOW264_PAUSE(-1, -1);
+                                            }
+                                            lx = (int32_t) ((uint32_t) cellBaseX + (uint32_t) oxR);
+                                            ly = (int32_t) ((uint32_t) cellBaseY + (uint32_t) oyR);
+                                            lz = (int32_t) ((uint32_t) cellBaseZ + (uint32_t) ozR);
+                                            aquiferLocX[idx5] = lx;
+                                            aquiferLocY[idx5] = ly;
+                                            aquiferLocZ[idx5] = lz;
+                                        }
+                                        if (allU) {
+                                            int8_t sk = aquiferFluidKind[idx5];
+                                            if (sk < 0 && surfaceLevelGrid != NULL) {
+                                                int32_t qrx = ashr_i32(lx, 2) - surfMinQX;
+                                                int32_t qrz = ashr_i32(lz, 2) - surfMinQZ;
+                                                if ((uint32_t) qrx < (uint32_t) surfSizeX && (uint32_t) qrz < (uint32_t) surfSizeZ) {
+                                                    int32_t adjSurf = surfaceLevelGrid[qrz + qrx * surfSizeZ] + 8;
+                                                    if (ly - 12 > adjSurf) {
+                                                        aquiferFluidLevel[idx5] = (ly < lavaBoundary) ? lavaFluidLevel : globalFluidLevel;
+                                                        sk = (ly < lavaBoundary) ? 2 : (int8_t) globalFluidKind;
+                                                        aquiferFluidKind[idx5] = sk;
+                                                    } else if (ly + 12 > adjSurf) {
+                                                        int32_t sLev = (adjSurf < lavaBoundary) ? lavaFluidLevel : globalFluidLevel;
+                                                        int8_t sK = (adjSurf < lavaBoundary) ? 2 : (int8_t) globalFluidKind;
+                                                        if (adjSurf < sLev && sK != 0) {
+                                                            aquiferFluidLevel[idx5] = sLev;
+                                                            sk = sK;
+                                                            aquiferFluidKind[idx5] = sk;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (sk < 0 || sk == 3) {
+                                                allU = 0;
+                                            } else if (firstKind < 0) {
+                                                firstKind = sk;
+                                                firstLevel = aquiferFluidLevel[idx5];
+                                            } else if (sk != firstKind || aquiferFluidLevel[idx5] != firstLevel) {
+                                                allU = 0;
+                                            }
+                                        }
+                                        uint32_t udx = (uint32_t) lx - (uint32_t) wx;
+                                        uint32_t udz = (uint32_t) lz - (uint32_t) wz;
+                                        cube->idx[c] = idx5;
+                                        cube->locX[c] = lx;
+                                        cube->locY[c] = ly;
+                                        cube->locZ[c] = lz;
+                                        cHoriz[c] = (int32_t) (udx * udx + udz * udz);
+                                        ++c;
+                                    }
+                                }
+                            }
+                            if (allU && firstKind >= 0 && (firstKind != 1 || (cube->bandMinY > lavaBoundary && globalFluidKind != 2))) {
+                                cube->uniformKind = firstKind;
+                                cube->uniformLevel = firstLevel;
+                            } else {
+                                cube->uniformKind = -1;
+                            }
+                        }
+                    }
+
+                    if (cube->uniformKind >= 0) {
+                        outKind = (wy < cube->uniformLevel) ? cube->uniformKind : 0;
+                    } else {
+                        int32_t a = INT32_MAX, b = INT32_MAX;
+                        int32_t xv = INT32_MAX, yv = INT32_MAX;
+                        for (int32_t c = 0; c < 12; c += 2) {
+                            uint32_t udy0 = (uint32_t) cube->locY[c] - (uint32_t) wy;
+                            uint32_t dsq0 = (uint32_t) cHoriz[c] + udy0 * udy0;
+                            int32_t ev = (int32_t) ((dsq0 << 4) | (uint32_t) (15 - c));
+                            int32_t ma = a > ev ? a : ev;
+                            b = b < ma ? b : ma;
+                            a = a < ev ? a : ev;
+                            uint32_t udy1 = (uint32_t) cube->locY[c + 1] - (uint32_t) wy;
+                            uint32_t dsq1 = (uint32_t) cHoriz[c + 1] + udy1 * udy1;
+                            int32_t od = (int32_t) ((dsq1 << 4) | (uint32_t) (14 - c));
+                            int32_t mx = xv > od ? xv : od;
+                            yv = yv < mx ? yv : mx;
+                            xv = xv < od ? xv : od;
+                        }
+                        int32_t first = a < xv ? a : xv;
+                        int32_t maxAX = a > xv ? a : xv;
+                        int32_t minBY = b < yv ? b : yv;
+                        int32_t second = maxAX < minBY ? maxAX : minBY;
+                        int32_t k1 = (int32_t) ((uint32_t) first >> 4);
+                        int32_t l1 = (int32_t) ((uint32_t) second >> 4);
+                        int32_t bestC0 = 15 - (first & 15);
+                        int32_t bestC1 = 15 - (second & 15);
+                        int32_t k2 = cube->idx[bestC0];
+                        int32_t l2 = cube->idx[bestC1];
+
+                        int8_t kind1 = aquiferFluidKind[k2];
+                        PILLOW264_ENSURE_CELL(k2, kind1);
+                        int32_t lvl1 = aquiferFluidLevel[k2];
+                        int8_t blockKind = (wy < lvl1) ? kind1 : 0;
+                        int32_t diff01 = l1 - k1;
+
+                        if (diff01 >= 25) {
+                            if (diff01 <= 44) {
+                                int8_t kind2 = aquiferFluidKind[l2];
+                                PILLOW264_ENSURE_CELL(l2, kind2);
+                                int32_t lvl2 = aquiferFluidLevel[l2];
+                                schedFluid = (lvl1 != lvl2 || kind1 != kind2);
+                            }
+                            outKind = blockKind;
+                        } else {
+                            double d1 = 1.0 - (double) diff01 / 25.0;
+                            int32_t wyM1 = wy - 1;
+                            int32_t lavaBelow = (wyM1 < lavaBoundary) ? (wyM1 < lavaFluidLevel) : (globalFluidKind == 2 && wyM1 < globalFluidLevel);
+                            if (blockKind == 1 && lavaBelow) {
+                                schedFluid = 1;
+                                outKind = blockKind;
+                            } else {
+                                double bnCache = NAN;
+                                int8_t kind2 = aquiferFluidKind[l2];
+                                PILLOW264_ENSURE_CELL(l2, kind2);
+                                int32_t lvl2 = aquiferFluidLevel[l2];
+                                int32_t blockedByBarrier = 0;
+                                if (lvl1 != lvl2 || kind1 != kind2) {
+                                    double d2 = d1 * aquifer_calc_pressure(wx, wy, wz, lvl1, kind1, lvl2, kind2,
+                                            &bnCache, barrierStack, barrierXzScale, barrierYScale);
+                                    if ((double) f + d2 > 0.0) {
+                                        blockedByBarrier = 1;
+                                    }
+                                }
+                                if (blockedByBarrier) {
+                                    outKind = 4;
+                                } else {
+                                    int32_t a3 = INT32_MAX, b3 = INT32_MAX;
+                                    int32_t x3 = INT32_MAX, y3 = INT32_MAX;
+                                    for (int32_t c = 0; c < 12; c += 2) {
+                                        if (c != bestC0 && c != bestC1) {
+                                            uint32_t udy0 = (uint32_t) cube->locY[c] - (uint32_t) wy;
+                                            uint32_t dsq0 = (uint32_t) cHoriz[c] + udy0 * udy0;
+                                            int32_t ev = (int32_t) ((dsq0 << 4) | (uint32_t) (15 - c));
+                                            int32_t ma = a3 > ev ? a3 : ev;
+                                            b3 = b3 < ma ? b3 : ma;
+                                            a3 = a3 < ev ? a3 : ev;
+                                        }
+                                        int32_t c1 = c + 1;
+                                        if (c1 != bestC0 && c1 != bestC1) {
+                                            uint32_t udy1 = (uint32_t) cube->locY[c1] - (uint32_t) wy;
+                                            uint32_t dsq1 = (uint32_t) cHoriz[c1] + udy1 * udy1;
+                                            int32_t od = (int32_t) ((dsq1 << 4) | (uint32_t) (14 - c));
+                                            int32_t mx = x3 > od ? x3 : od;
+                                            y3 = y3 < mx ? y3 : mx;
+                                            x3 = x3 < od ? x3 : od;
+                                        }
+                                    }
+                                    int32_t third = a3 < x3 ? a3 : x3;
+                                    int32_t max3 = a3 > x3 ? a3 : x3;
+                                    int32_t min3 = b3 < y3 ? b3 : y3;
+                                    int32_t fourth = max3 < min3 ? max3 : min3;
+                                    int32_t i2 = (int32_t) ((uint32_t) third >> 4);
+                                    int32_t j2 = (int32_t) ((uint32_t) fourth >> 4);
+                                    int32_t i3 = cube->idx[15 - (third & 15)];
+                                    int32_t j3 = cube->idx[15 - (fourth & 15)];
+
+                                    double d3 = aquifer_similarity(k1, i2);
+                                    double d5 = aquifer_similarity(l1, i2);
+                                    int32_t flag = (lvl1 != lvl2 || kind1 != kind2);
+                                    int32_t needThird = d3 > 0.0 || d5 > 0.0 || (!flag && (d3 >= FLOWING_UPDATE_SIM || d5 >= FLOWING_UPDATE_SIM));
+                                    if (!needThird) {
+                                        schedFluid = flag;
+                                        outKind = blockKind;
+                                    } else {
+                                        int8_t kind3 = aquiferFluidKind[i3];
+                                        PILLOW264_ENSURE_CELL(i3, kind3);
+                                        int32_t lvl3 = aquiferFluidLevel[i3];
+                                        if (d3 > 0.0 && (lvl1 != lvl3 || kind1 != kind3)) {
+                                            double d4 = d1 * d3 * aquifer_calc_pressure(wx, wy, wz, lvl1, kind1, lvl3, kind3,
+                                                    &bnCache, barrierStack, barrierXzScale, barrierYScale);
+                                            if ((double) f + d4 > 0.0) {
+                                                blockedByBarrier = 1;
+                                            }
+                                        }
+                                        if (!blockedByBarrier && d5 > 0.0 && (lvl2 != lvl3 || kind2 != kind3)) {
+                                            double d6 = d1 * d5 * aquifer_calc_pressure(wx, wy, wz, lvl2, kind2, lvl3, kind3,
+                                                    &bnCache, barrierStack, barrierXzScale, barrierYScale);
+                                            if ((double) f + d6 > 0.0) {
+                                                blockedByBarrier = 1;
+                                            }
+                                        }
+                                        if (blockedByBarrier) {
+                                            outKind = 4;
+                                        } else {
+                                            int32_t flag1 = (d5 >= FLOWING_UPDATE_SIM) && (lvl2 != lvl3 || kind2 != kind3);
+                                            int32_t flag2 = (d3 >= FLOWING_UPDATE_SIM) && (lvl1 != lvl3 || kind1 != kind3);
+                                            if (!flag && !flag1 && !flag2) {
+                                                if (d3 >= FLOWING_UPDATE_SIM && aquifer_similarity(k1, j2) >= FLOWING_UPDATE_SIM) {
+                                                    int8_t kind4 = aquiferFluidKind[j3];
+                                                    PILLOW264_ENSURE_CELL(j3, kind4);
+                                                    schedFluid = (lvl1 != aquiferFluidLevel[j3] || kind1 != kind4);
+                                                }
+                                            } else {
+                                                schedFluid = 1;
+                                            }
+                                            outKind = blockKind;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (outKind == 4) {
+                    outBlocks[colBase + ry] = 1;
+                    if (outColumnMaxYs[maxYIdx] < ry) {
+                        outColumnMaxYs[maxYIdx] = ry;
+                    }
+                    int32_t sIdx = ashr_i32(wy, 4) - minSecY;
+                    if ((uint32_t) sIdx < (uint32_t) secCount) {
+                        ++outSectionSolidCounts[sIdx];
+                    }
+                } else if (outKind == 1) {
+                    outBlocks[colBase + ry] = (uint8_t) (schedFluid ? (2 | 0x10) : 2);
+                    if (schedFluid) {
+                        outColHasFluids[colXZ] = 1;
+                    }
+                    if (outColumnMaxYs[maxYIdx] < ry) {
+                        outColumnMaxYs[maxYIdx] = ry;
+                    }
+                } else if (outKind == 2) {
+                    outBlocks[colBase + ry] = (uint8_t) (schedFluid ? (3 | 0x10) : 3);
+                    if (schedFluid) {
+                        outColHasFluids[colXZ] = 1;
+                    }
+                    if (outColumnMaxYs[maxYIdx] < ry) {
+                        outColumnMaxYs[maxYIdx] = ry;
+                    }
+                } else {
+                    outBlocks[colBase + ry] = 0;
+                }
+            }
+        }
+        }
+    }
+
+#undef PILLOW264_ENSURE_CELL
+#undef PILLOW264_PAUSE
+
+    cursorState[0] = numSlices; cursorState[1] = 0; cursorState[2] = 0; cursorState[3] = 0; cursorState[4] = -1;
+    return 0;
+}
+
+static inline int32_t wg_ceil_int(double d) {
+    if (!(d > (double) INT32_MIN)) return INT32_MIN;
+    if (d >= (double) INT32_MAX) return INT32_MAX;
+    int32_t i = (int32_t) d;
+    return d > (double) i ? i + 1 : i;
+}
+
+/*
+ * Wave 21: Native C11 26.4.1 OreFeature sphere pruning + column minY/maxY rasterizer.
+ * Strict IEEE-754 parity with OreFeature.doPlace (#pragma STDC FP_CONTRACT OFF).
+ */
+PILLOW_API int32_t pillow_ore_stamp_columns_264(
+        double *coords,
+        int32_t oreSize,
+        double maxRadius,
+        double distPerStep,
+        int32_t minWorldY, int32_t maxWorldY,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t *minYCol, int32_t *maxYCol,
+        int32_t *outBounds4) {
+    if (!coords || !minYCol || !maxYCol || !outBounds4
+            || oreSize <= 0 || oreSize > 128
+            || sizeXZ <= 0 || sizeXZ > 64
+            || minWorldY > maxWorldY
+            || !isfinite(maxRadius) || !isfinite(distPerStep)) {
+        return -1;
+    }
+    for (int32_t i = 0; i < oreSize * 4; ++i) {
+        if (!isfinite(coords[i])) {
+            return -1;
+        }
+    }
+    const int64_t xEnd64 = (int64_t) xStart + (int64_t) sizeXZ - 1;
+    const int64_t zEnd64 = (int64_t) zStart + (int64_t) sizeXZ - 1;
+    if (xEnd64 >= (int64_t) INT32_MAX || zEnd64 >= (int64_t) INT32_MAX) {
+        return -1;
+    }
+    const int32_t xEnd = (int32_t) xEnd64;
+    const int32_t zEnd = (int32_t) zEnd64;
+
+    /* Exact sphere-subsumption pruning loop */
+    for (int32_t j1 = 0; j1 < oreSize - 1; ++j1) {
+        int32_t b1 = j1 << 2;
+        if (coords[b1 + 3] > 0.0) {
+            double d13 = coords[b1 + 3];
+            for (int32_t k1 = j1 + 1; k1 < oreSize; ++k1) {
+                int32_t b2 = k1 << 2;
+                double d14 = coords[b2 + 3];
+                if (d14 > 0.0) {
+                    double d15 = (double) (k1 - j1) * distPerStep;
+                    double d16 = d13 - d14;
+                    if (d16 * d16 > d15 * d15) {
+                        if (d16 <= 0.0) {
+                            coords[b1 + 3] = -1.0;
+                            break;
+                        }
+                        coords[b2 + 3] = -1.0;
+                    }
+                    if (d15 > maxRadius) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const int32_t colLen = sizeXZ * sizeXZ;
+    for (int32_t i = 0; i < colLen; ++i) {
+        minYCol[i] = INT32_MAX;
+        maxYCol[i] = INT32_MIN;
+    }
+
+    int32_t minRelX = sizeXZ;
+    int32_t maxRelX = -1;
+    int32_t minRelZ = sizeXZ;
+    int32_t maxRelZ = -1;
+
+    for (int32_t l3 = 0; l3 < oreSize; ++l3) {
+        int32_t b = l3 << 2;
+        double d17 = coords[b + 3];
+        if (d17 >= 0.0) {
+            double d18 = d17 * d17;
+            double d19 = coords[b];
+            double d20 = coords[b + 1];
+            double d21 = coords[b + 2];
+            int32_t i4 = wg_floor_int(d19 - d17);
+            if (i4 < xStart) i4 = xStart;
+            int32_t j4 = wg_floor_int(d21 - d17);
+            if (j4 < zStart) j4 = zStart;
+            int32_t k4 = wg_floor_int(d19 + d17);
+            if (k4 < i4) k4 = i4;
+            if (k4 > xEnd) k4 = xEnd;
+            int32_t l4 = wg_floor_int(d21 + d17);
+            if (l4 < j4) l4 = j4;
+            if (l4 > zEnd) l4 = zEnd;
+
+            int32_t rx0 = i4 - xStart;
+            int32_t rx1 = k4 - xStart;
+            int32_t rz0 = j4 - zStart;
+            int32_t rz1 = l4 - zStart;
+            if (rx0 < minRelX) minRelX = rx0;
+            if (rx1 > maxRelX) maxRelX = rx1;
+            if (rz0 < minRelZ) minRelZ = rz0;
+            if (rz1 > maxRelZ) maxRelZ = rz1;
+
+            for (int32_t i5 = i4; i5 <= k4; ++i5) {
+                double d22 = (double) i5 + 0.5 - d19;
+                double d23 = d18 - d22 * d22;
+                if (d23 > 0.0) {
+                    int32_t rowBase = (i5 - xStart) * sizeXZ;
+                    for (int32_t k5 = j4; k5 <= l4; ++k5) {
+                        double d24 = (double) k5 + 0.5 - d21;
+                        double d25 = d23 - d24 * d24;
+                        if (d25 > 0.0) {
+                            double d26 = sqrt(d25);
+                            int64_t l5_64 = (int64_t) wg_floor_int(d20 - 0.5 - d26) + 1;
+                            if (l5_64 < (int64_t) minWorldY) l5_64 = (int64_t) minWorldY;
+                            int64_t i6_64 = (int64_t) wg_ceil_int(d20 - 0.5 + d26) - 1;
+                            if (i6_64 > (int64_t) maxWorldY) i6_64 = (int64_t) maxWorldY;
+                            if (l5_64 <= i6_64) {
+                                int32_t l5 = (int32_t) l5_64;
+                                int32_t i6 = (int32_t) i6_64;
+                                int32_t j6 = rowBase + (k5 - zStart);
+                                if (l5 < minYCol[j6]) minYCol[j6] = l5;
+                                if (i6 > maxYCol[j6]) maxYCol[j6] = i6;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    outBounds4[0] = minRelX;
+    outBounds4[1] = maxRelX;
+    outBounds4[2] = minRelZ;
+    outBounds4[3] = maxRelZ;
+    return 0;
+}
+
+/*
+ * Wave 21B: Native C11 26.4.1 OreFeature column block stamper (exact parity with placeVeinColumns).
+ */
+PILLOW_API int32_t pillow_ore_place_columns_264(
+        const int32_t *minYCol, const int32_t *maxYCol,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t minRelX, int32_t maxRelX, int32_t minRelZ, int32_t maxRelZ,
+        int32_t baseSecX, int32_t baseSecY, int32_t baseSecZ,
+        int32_t secSpanX, int32_t secSpanY, int32_t secSpanZ,
+        uint16_t *sec0, uint16_t *sec1, uint16_t *sec2, uint16_t *sec3,
+        uint16_t *sec4, uint16_t *sec5, uint16_t *sec6, uint16_t *sec7,
+        const int32_t *singleSids,
+        const int8_t *secAirState,
+        const uint16_t *targetSids,
+        const uint16_t *replSids,
+        const uint8_t *matchIndices,
+        int32_t matchCount,
+        float discardChance,
+        int64_t *rngState,
+        const uint8_t *airTable,
+        uint8_t *outUsedOrder,
+        int32_t *outUsedCount,
+        int32_t *outStatus) {
+    if (!outStatus) {
+        return -1;
+    }
+    outStatus[0] = 0;
+    outStatus[1] = 0;
+    const int32_t checkAirExposure = (discardChance > 0.0f) ? 1 : 0;
+    const int32_t probabilisticAir = (discardChance > 0.0f && discardChance < 1.0f) ? 1 : 0;
+    if (!minYCol || !maxYCol || !singleSids || !secAirState
+            || !targetSids || !replSids || !matchIndices
+            || !outUsedOrder || !outUsedCount
+            || sizeXZ <= 0 || sizeXZ > 64
+            || minRelX < 0 || maxRelX >= sizeXZ || minRelZ < 0 || maxRelZ >= sizeXZ
+            || matchCount <= 0 || matchCount > 32
+            || secSpanX <= 0 || secSpanY <= 0 || secSpanZ <= 0
+            || secSpanX > 8 || secSpanY > 8 || secSpanZ > 8) {
+        outStatus[1] = -1;
+        return -1;
+    }
+    if (minRelX > maxRelX || minRelZ > maxRelZ) {
+        return 0;
+    }
+    const int32_t numSecs = secSpanX * secSpanY * secSpanZ;
+    if (numSecs > 8) {
+        outStatus[1] = -1;
+        return -1;
+    }
+    if ((checkAirExposure && !airTable) || (probabilisticAir && !rngState)) {
+        outStatus[1] = -1;
+        return -1;
+    }
+    for (int32_t m = 0; m < matchCount; ++m) {
+        if (matchIndices[m] >= 32u) {
+            outStatus[1] = -1;
+            return -1;
+        }
+    }
+
+    uint16_t * const secs[8] = { sec0, sec1, sec2, sec3, sec4, sec5, sec6, sec7 };
+    uint32_t usedMask[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    int32_t anySingle = 0;
+    for (int32_t s = 0; s < numSecs; ++s) {
+        outUsedCount[s] = 0;
+        if (secs[s] == NULL && singleSids[s] >= 0) {
+            anySingle = 1;
+        }
+    }
+
+    /* Validate column bounds against loaded section box & aggregate work cap */
+    const int64_t pad = checkAirExposure ? 1 : 0;
+    const int64_t secEndX = (int64_t) baseSecX + (int64_t) secSpanX;
+    const int64_t secEndY = (int64_t) baseSecY + (int64_t) secSpanY;
+    const int64_t secEndZ = (int64_t) baseSecZ + (int64_t) secSpanZ;
+    int64_t workEstimate = 0;
+    for (int32_t kx = minRelX; kx <= maxRelX; ++kx) {
+        int64_t wx64 = (int64_t) xStart + (int64_t) kx;
+        if (wx64 < (int64_t) INT32_MIN + 16 || wx64 > (int64_t) INT32_MAX - 16) {
+            outStatus[1] = -1;
+            return -1;
+        }
+        int32_t row = kx * sizeXZ;
+        for (int32_t kz = minRelZ; kz <= maxRelZ; ++kz) {
+            int32_t y0 = minYCol[row + kz];
+            if (y0 == INT32_MAX) continue;
+            int32_t y1 = maxYCol[row + kz];
+            if (y0 > y1) continue;
+            int64_t wz64 = (int64_t) zStart + (int64_t) kz;
+            if (wz64 < (int64_t) INT32_MIN + 16 || wz64 > (int64_t) INT32_MAX - 16
+                    || y0 < INT32_MIN + 16 || y1 > INT32_MAX - 16) {
+                outStatus[1] = -1;
+                return -1;
+            }
+            if (((wx64 - pad) >> 4) < (int64_t) baseSecX || ((wx64 + pad) >> 4) >= secEndX
+                    || (((int64_t) y0 - pad) >> 4) < (int64_t) baseSecY || (((int64_t) y1 + pad) >> 4) >= secEndY
+                    || ((wz64 - pad) >> 4) < (int64_t) baseSecZ || ((wz64 + pad) >> 4) >= secEndZ) {
+                outStatus[1] = -1;
+                return -1;
+            }
+            workEstimate += (int64_t) y1 - (int64_t) y0 + 1;
+            if (workEstimate > PILLOW_MAX_CRITICAL_ORE_WORK) {
+                outStatus[1] = -1;
+                return -1;
+            }
+        }
+    }
+
+    if (anySingle) {
+        int32_t promoteMask = 0;
+        for (int32_t kx = minRelX; kx <= maxRelX; ++kx) {
+            int32_t wx = xStart + kx;
+            int32_t ix = ashr_i32(wx, 4) - baseSecX;
+            int32_t row = kx * sizeXZ;
+            for (int32_t kz = minRelZ; kz <= maxRelZ; ++kz) {
+                int32_t y0 = minYCol[row + kz];
+                if (y0 == INT32_MAX) continue;
+                int32_t y1 = maxYCol[row + kz];
+                if (y0 > y1) continue;
+                int32_t wz = zStart + kz;
+                int32_t iz = ashr_i32(wz, 4) - baseSecZ;
+                for (int32_t y = y0; y <= y1; ++y) {
+                    int32_t iy = ashr_i32(y, 4) - baseSecY;
+                    int32_t slot = (ix * secSpanY + iy) * secSpanZ + iz;
+                    if (secs[slot] == NULL && singleSids[slot] >= 0 && (promoteMask & (1 << slot)) == 0) {
+                        if (checkAirExposure && !probabilisticAir) {
+                            int32_t a0 = ore_is_neighbor_air(wx, y - 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
+                            int32_t a1 = ore_is_neighbor_air(wx, y + 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
+                            int32_t a2 = ore_is_neighbor_air(wx, y, wz - 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
+                            int32_t a3 = ore_is_neighbor_air(wx, y, wz + 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
+                            int32_t a4 = ore_is_neighbor_air(wx - 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
+                            int32_t a5 = ore_is_neighbor_air(wx + 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable);
+                            if (a0 < 0 || a1 < 0 || a2 < 0 || a3 < 0 || a4 < 0 || a5 < 0) {
+                                outStatus[1] = -1;
+                                return -1;
+                            }
+                            if (a0 || a1 || a2 || a3 || a4 || a5) continue;
+                        }
+                        promoteMask |= (1 << slot);
+                    }
+                }
+            }
+        }
+        if (promoteMask != 0) {
+            outStatus[1] = promoteMask;
+            return 1;
+        }
+    }
+
+    int32_t placed = 0;
+    const uint16_t t0 = targetSids[0];
+    const uint16_t r0 = replSids[0];
+    const uint8_t m0idx = matchIndices[0];
+    const uint32_t m0bit = UINT32_C(1) << (uint32_t) m0idx;
+    uint64_t sLo = probabilisticAir ? (uint64_t) rngState[0] : 0ULL;
+    uint64_t sHi = probabilisticAir ? (uint64_t) rngState[1] : 0ULL;
+
+    for (int32_t kx = minRelX; kx <= maxRelX; ++kx) {
+        int32_t wx = xStart + kx;
+        int32_t lx = wx & 15;
+        int32_t ix = ashr_i32(wx, 4) - baseSecX;
+        int32_t row = kx * sizeXZ;
+        for (int32_t kz = minRelZ; kz <= maxRelZ; ++kz) {
+            int32_t y0 = minYCol[row + kz];
+            if (y0 == INT32_MAX) continue;
+            int32_t y1 = maxYCol[row + kz];
+            if (y0 > y1) continue;
+            int32_t wz = zStart + kz;
+            int32_t lz = wz & 15;
+            int32_t iz = ashr_i32(wz, 4) - baseSecZ;
+            int32_t xzOff = (lz << 4) | lx;
+
+            for (int32_t y = y0; y <= y1; ++y) {
+                int32_t iy = ashr_i32(y, 4) - baseSecY;
+                int32_t slot = (ix * secSpanY + iy) * secSpanZ + iz;
+                uint16_t *flat = secs[slot];
+                if (!flat) {
+                    y = ((ashr_i32(y, 4) + 1) << 4) - 1;
+                    continue;
+                }
+                int32_t ly = y & 15;
+                int32_t index = (ly << 8) | xzOff;
+                uint16_t sid = flat[index];
+
+                uint16_t repl;
+                uint8_t midx;
+                uint32_t mbit;
+                if (sid == t0) {
+                    repl = r0;
+                    midx = m0idx;
+                    mbit = m0bit;
+                } else {
+                    int32_t found = -1;
+                    for (int32_t m = 1; m < matchCount; ++m) {
+                        if (sid == targetSids[m]) {
+                            found = m;
+                            break;
+                        }
+                    }
+                    if (found < 0) continue;
+                    repl = replSids[found];
+                    midx = matchIndices[found];
+                    mbit = UINT32_C(1) << (uint32_t) midx;
+                }
+
+                if (checkAirExposure) {
+                    int32_t doCheck = 1;
+                    if (probabilisticAir) {
+                        float rf = (float) (xoro_next_long(&sLo, &sHi) >> 40) * 5.9604645e-8f;
+                        doCheck = (rf < discardChance) ? 1 : 0;
+                    }
+                    if (doCheck) {
+                        if (lx > 0 && lx < 15 && ly > 0 && ly < 15 && lz > 0 && lz < 15) {
+                            if (airTable[flat[index - 256]]
+                                    || airTable[flat[index + 256]]
+                                    || airTable[flat[index - 16]]
+                                    || airTable[flat[index + 16]]
+                                    || airTable[flat[index - 1]]
+                                    || airTable[flat[index + 1]]) {
+                                continue;
+                            }
+                        } else {
+                            if ((ly > 0 ? (airTable[flat[index - 256]] != 0) : (ore_is_neighbor_air(wx, y - 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
+                                    || (ly < 15 ? (airTable[flat[index + 256]] != 0) : (ore_is_neighbor_air(wx, y + 1, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
+                                    || (lz > 0 ? (airTable[flat[index - 16]] != 0) : (ore_is_neighbor_air(wx, y, wz - 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
+                                    || (lz < 15 ? (airTable[flat[index + 16]] != 0) : (ore_is_neighbor_air(wx, y, wz + 1, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
+                                    || (lx > 0 ? (airTable[flat[index - 1]] != 0) : (ore_is_neighbor_air(wx - 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))
+                                    || (lx < 15 ? (airTable[flat[index + 1]] != 0) : (ore_is_neighbor_air(wx + 1, y, wz, baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ, secs, secAirState, airTable) != 0))) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                flat[index] = repl;
+                if ((usedMask[slot] & mbit) == 0u) {
+                    usedMask[slot] |= mbit;
+                    int32_t uc = outUsedCount[slot];
+                    if (uc < 32) {
+                        outUsedOrder[(slot << 5) + uc] = midx;
+                        outUsedCount[slot] = uc + 1;
+                    }
+                }
+                ++placed;
+            }
+        }
+    }
+
+    if (probabilisticAir) {
+        rngState[0] = (int64_t) sLo;
+        rngState[1] = (int64_t) sHi;
+    }
+    outStatus[0] = placed;
+    outStatus[1] = 0;
+    return 0;
+}

@@ -494,6 +494,288 @@ public final class VerifyWorldgenCpuBreakthroughs {
                     }
                 }
             }
+
+            // Wave 21: eval264AquiferChunk, oreStampColumns264, and orePlaceColumns264 bounds + exact parity checks
+            if (net.minecraft.util.PillowNativeSimd.hasEval264AquiferChunk()) {
+                float[] raw = new float[256 * 32];
+                int[] aqInt = new int[27];
+                byte[] aqByte = new byte[27];
+                int[] colMax = new int[256];
+                byte[] outBlk = new byte[256 * 32];
+                byte[] colFl = new byte[256];
+                int[] secSol = new int[2];
+                Runnable[] badAq264 = {
+                    () -> { int[] c = new int[4]; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); },
+                    () -> { int[] c = {2, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); },
+                    () -> { int[] c = {1, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); },
+                    () -> { int[] c = {0, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, smearedDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); }
+                };
+                for (int idx = 0; idx < badAq264.length; idx++) {
+                    boolean rejected = false;
+                    try {
+                        badAq264[idx].run();
+                    } catch (IllegalArgumentException | ArithmeticException expected) {
+                        rejected = true;
+                    }
+                    if (!rejected) {
+                        throw new AssertionError("eval264AquiferChunk failed to reject invalid case #" + idx);
+                    }
+                }
+                // All-solid whole-section fast path verifies exact 4096 solid counts per section and columnMaxYs == 31
+                java.util.Arrays.fill(raw, 1.0F);
+                java.util.Arrays.fill(colMax, -1);
+                java.util.Arrays.fill(secSol, 0);
+                int[] cur = {0, 0, 0, 31, -1};
+                int rc = net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(
+                        raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L,
+                        -1, -1, -1, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte,
+                        null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, cur);
+                if (rc != 0 || secSol[0] != 4096 || secSol[1] != 4096 || colMax[0] != 31 || colMax[255] != 31 || outBlk[0] != 1) {
+                    throw new AssertionError("eval264AquiferChunk all-solid mismatch rc=" + rc + " sol=" + secSol[0] + "," + secSol[1]);
+                }
+            }
+            if (net.minecraft.util.PillowNativeSimd.hasOreStampColumns264()) {
+                double[] coords = {8.5, 24.5, 8.5, 2.25, 10.2, 25.1, 9.8, 1.75};
+                int[] nMin = new int[16 * 16];
+                int[] nMax = new int[16 * 16];
+                int[] bounds = new int[4];
+                int rc = net.minecraft.util.PillowNativeSimd.oreStampColumns264(coords.clone(), 2, 2.25, 1.1, -64, 319, 0, 0, 16, nMin, nMax, bounds);
+                if (rc != 0 || bounds[0] > bounds[1] || bounds[2] > bounds[3]) {
+                    throw new AssertionError("oreStampColumns264 failed rc=" + rc);
+                }
+                double[] nanCoords = {Double.NaN, 24.5, 8.5, 2.25};
+                if (net.minecraft.util.PillowNativeSimd.oreStampColumns264(nanCoords, 1, 2.25, 1.0, -64, 319, 0, 0, 16, nMin, nMax, bounds) != -1) {
+                    throw new AssertionError("oreStampColumns264 failed to reject NaN coords");
+                }
+                if (net.minecraft.util.PillowNativeSimd.hasOrePlaceColumns264()) {
+                    short[] secFlat = new short[4096];
+                    java.util.Arrays.fill(secFlat, (short) 1);
+                    short[][] secFlats = new short[8][];
+                    secFlats[0] = secFlat;
+                    int[] singleSids = {-1, -1, -1, -1, -1, -1, -1, -1};
+                    byte[] airState = {0, 1, 1, 1, 1, 1, 1, 1};
+                    short[] tSids = {1};
+                    short[] rSids = {42};
+                    byte[] mIdx = {0};
+                    byte[] usedOrder = new byte[256];
+                    int[] usedCount = new int[8];
+                    int[] status = new int[2];
+                    int prc = net.minecraft.util.PillowNativeSimd.orePlaceColumns264(
+                            nMin, nMax, 0, 0, 16, bounds[0], bounds[1], bounds[2], bounds[3],
+                            0, 1, 0, 1, 1, 1, secFlats, singleSids, airState,
+                            tSids, rSids, mIdx, 1, 0.0F, null, null, usedOrder, usedCount, status);
+                    if (prc != 0 || status[0] <= 0 || usedCount[0] != 1 || usedOrder[0] != 0) {
+                        throw new AssertionError("orePlaceColumns264 failed prc=" + prc + " placed=" + status[0]);
+                    }
+                    int count42 = 0;
+                    for (short v : secFlat) if (v == 42) count42++;
+                    if (count42 != status[0]) {
+                        throw new AssertionError("orePlaceColumns264 placed count mismatch: " + count42 + " vs " + status[0]);
+                    }
+                }
+            }
+        }
+        // Wave 21 Java parity regressions (always run regardless of nativeSimd availability; gated to 26.4.1+ via UpscaleFunction):
+        boolean is264Plus = false;
+        try {
+            Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction");
+            is264Plus = true;
+        } catch (ClassNotFoundException ignored263) {
+            // 26.3 does not define UpscaleFunction or 26.4.1 native aquifer helpers
+        }
+        if (is264Plus) {
+            try {
+                Class<?> pickerCls = Class.forName("net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator$LayeredFluidPicker");
+                Class<?> aqCls = Class.forName("net.minecraft.world.level.levelgen.Aquifer$NoiseBasedAquifer");
+                java.lang.reflect.Method encodeFluid = aqCls.getDeclaredMethod("encodeFluidKind", BlockState.class);
+                encodeFluid.setAccessible(true);
+                BlockState flowWater = Blocks.WATER.defaultBlockState().setValue(net.minecraft.world.level.block.LiquidBlock.LEVEL, 1);
+                BlockState flowLava = Blocks.LAVA.defaultBlockState().setValue(net.minecraft.world.level.block.LiquidBlock.LEVEL, 1);
+                byte kAir = (byte) encodeFluid.invoke(null, Blocks.AIR.defaultBlockState());
+                byte kWater = (byte) encodeFluid.invoke(null, Blocks.WATER.defaultBlockState());
+                byte kLava = (byte) encodeFluid.invoke(null, Blocks.LAVA.defaultBlockState());
+                byte kCaveAir = (byte) encodeFluid.invoke(null, Blocks.CAVE_AIR.defaultBlockState());
+                byte kVoidAir = (byte) encodeFluid.invoke(null, Blocks.VOID_AIR.defaultBlockState());
+                byte kFlowWater = (byte) encodeFluid.invoke(null, flowWater);
+                byte kFlowLava = (byte) encodeFluid.invoke(null, flowLava);
+                if (kAir != 0 || kWater != 1 || kLava != 2 || kCaveAir != 3 || kVoidAir != 3 || kFlowWater != 3 || kFlowLava != 3) {
+                    throw new AssertionError("encodeFluidKind custom fluid state mismatch: "
+                            + kAir + "," + kWater + "," + kLava + "," + kCaveAir + "," + kVoidAir + "," + kFlowWater + "," + kFlowLava);
+                }
+                // Verify NoiseBasedAquifer.canUseNativeChunkEval() rejects non-default LayeredFluidPicker states
+                Class<?> statusCls = Class.forName("net.minecraft.world.level.levelgen.Aquifer$FluidStatus");
+                java.lang.reflect.Constructor<?> statusCtor = statusCls.getDeclaredConstructor(int.class, BlockState.class);
+                statusCtor.setAccessible(true);
+                java.lang.reflect.Constructor<?> pickerCtor = pickerCls.getDeclaredConstructor(int.class, statusCls, statusCls, statusCls);
+                pickerCtor.setAccessible(true);
+                Object defAirSt = statusCtor.newInstance(-128, Blocks.AIR.defaultBlockState());
+                Object defLavaSt = statusCtor.newInstance(-54, Blocks.LAVA.defaultBlockState());
+                Object defWaterSt = statusCtor.newInstance(63, Blocks.WATER.defaultBlockState());
+                Object flowWaterSt = statusCtor.newInstance(63, flowWater);
+                Object flowLavaSt = statusCtor.newInstance(-54, flowLava);
+                Object caveAirSt = statusCtor.newInstance(63, Blocks.CAVE_AIR.defaultBlockState());
+                Object defPicker = pickerCtor.newInstance(-54, defLavaSt, defWaterSt, defAirSt);
+                Object flowWaterPicker = pickerCtor.newInstance(-54, defLavaSt, flowWaterSt, defAirSt);
+                Object flowLavaPicker = pickerCtor.newInstance(-54, flowLavaSt, defWaterSt, defAirSt);
+                Object cavePicker = pickerCtor.newInstance(-54, defLavaSt, caveAirSt, defAirSt);
+                java.lang.reflect.Method canUse = aqCls.getDeclaredMethod("canUseNativeChunkEval");
+                canUse.setAccessible(true);
+                java.lang.reflect.Field uf = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+                uf.setAccessible(true);
+                sun.misc.Unsafe unsafe = (sun.misc.Unsafe) uf.get(null);
+                Object aqStub = unsafe.allocateInstance(aqCls);
+                java.lang.reflect.Field fPicker = aqCls.getDeclaredField("globalFluidPicker");
+                java.lang.reflect.Field fDesc = aqCls.getDeclaredField("nativeBarrierDesc");
+                java.lang.reflect.Field fXoro = aqCls.getDeclaredField("xoroshiroFactory");
+                fPicker.setAccessible(true);
+                fDesc.setAccessible(true);
+                fXoro.setAccessible(true);
+                NoiseStack pureStack = NoiseStack.builder().add(new PerlinNoise(new LegacyRandomSource(7L)), 1.0, 1.0F).build();
+                fDesc.set(aqStub, pureStack.nativeDesc());
+                fXoro.set(aqStub, new net.minecraft.world.level.levelgen.XoroshiroRandomSource(1L, 2L).forkPositional());
+                fPicker.set(aqStub, flowWaterPicker);
+                if ((boolean) canUse.invoke(aqStub)) {
+                    throw new AssertionError("canUseNativeChunkEval accepted flowing WATER state");
+                }
+                fPicker.set(aqStub, flowLavaPicker);
+                if ((boolean) canUse.invoke(aqStub)) {
+                    throw new AssertionError("canUseNativeChunkEval accepted flowing LAVA state");
+                }
+                fPicker.set(aqStub, cavePicker);
+                if ((boolean) canUse.invoke(aqStub)) {
+                    throw new AssertionError("canUseNativeChunkEval accepted CAVE_AIR state");
+                }
+                fPicker.set(aqStub, defPicker);
+                boolean expectedDefault = net.minecraft.util.PillowNativeSimd.hasEval264AquiferChunk() && pureStack.nativeDesc() != null;
+                if ((boolean) canUse.invoke(aqStub) != expectedDefault) {
+                    throw new AssertionError("canUseNativeChunkEval mismatch for default WATER/LAVA picker: expected=" + expectedDefault);
+                }
+            } catch (Exception e) {
+                throw new AssertionError("Aquifer custom fluid state parity check failed", e);
+            }
+        }
+        if (is264Plus) {
+            try {
+                Class<?> dsCls = net.minecraft.world.level.levelgen.densityfunction.DensitySampler.class;
+            java.lang.reflect.Method h5 = dsCls.getMethod(
+                    "highestOutsideNegRangeY",
+                    net.minecraft.world.level.levelgen.densityfunction.SamplerContext.class,
+                    net.minecraft.world.level.levelgen.densityfunction.DensityVolume.class,
+                    int.class, float.class, float.class);
+            Class<?> modeCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction$Mode");
+            Class<?> axisCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction$Axis");
+            Class<?> samplerCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction$Sampler");
+            Class<?> upscalerCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.Upscaler");
+            Class<?> cacheCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.upscale.Upscaler$Cache");
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object linearMode = Enum.valueOf((Class<Enum>) modeCls, "INTERPOLATE_LINEAR");
+            Object axis3 = axisCls.getDeclaredConstructor(modeCls, int.class).newInstance(linearMode, 3);
+            Object axis8 = axisCls.getDeclaredConstructor(modeCls, int.class).newInstance(linearMode, 8);
+            java.lang.reflect.Constructor<?> sCtor = samplerCls.getDeclaredConstructor(
+                    dsCls, upscalerCls, axisCls, axisCls, axisCls, cacheCls);
+            sCtor.setAccessible(true);
+            net.minecraft.world.level.levelgen.densityfunction.DensityVolume vol =
+                    new net.minecraft.world.level.levelgen.densityfunction.DensityVolume(16, 384, 16, 0, -64, 0, 1, 1, 1);
+            net.minecraft.world.level.levelgen.densityfunction.SamplerContext emptyCtx =
+                    net.minecraft.world.level.levelgen.densityfunction.SamplerContext.EMPTY_UNCACHED;
+
+            // Helper factory: proxy DensitySampler whose 5-arg highestOutsideNegRangeY checks an exact vertex interval [vMin, vMax]
+            java.util.function.BiFunction<Float, Float, net.minecraft.world.level.levelgen.densityfunction.DensitySampler> makeVertexProxy =
+                    (vMin, vMax) -> (net.minecraft.world.level.levelgen.densityfunction.DensitySampler) java.lang.reflect.Proxy.newProxyInstance(
+                            dsCls.getClassLoader(), new Class<?>[]{dsCls}, (proxy, method, mArgs) -> {
+                                String name = method.getName();
+                                if ("highestOutsideNegRangeY".equals(name)) {
+                                    net.minecraft.world.level.levelgen.densityfunction.DensityVolume v =
+                                            (net.minecraft.world.level.levelgen.densityfunction.DensityVolume) mArgs[1];
+                                    float lo = (Float) mArgs[3];
+                                    float hi = mArgs.length == 5 ? (Float) mArgs[4] : 0.0F;
+                                    boolean ok = Float.isFinite(vMin) && Float.isFinite(vMax)
+                                            && !Float.isNaN(lo) && !Float.isNaN(hi)
+                                            && vMin >= lo && vMax <= hi;
+                                    return ok ? v.minBlockY() : v.maxBlockY();
+                                }
+                                if ("sampleVolume".equals(name)) {
+                                    ((net.minecraft.world.level.levelgen.densityfunction.DensityBuffer) mArgs[1]).fill(vMin);
+                                    return null;
+                                }
+                                if ("sampleValue".equals(name)) return vMin;
+                                if ("constantValueForVolume".equals(name)) return Float.NaN;
+                                if ("checkRangeCoarse".equals(name)) return 0;
+                                if ("isYInvariant".equals(name)) return false;
+                                return null;
+                            });
+
+            // Always-pruning child distinguishes UpscaleFunction's own pre-guards (NaN / near-zero / inverted bounds)
+            net.minecraft.world.level.levelgen.densityfunction.DensitySampler alwaysPruneChild =
+                    (net.minecraft.world.level.levelgen.densityfunction.DensitySampler) java.lang.reflect.Proxy.newProxyInstance(
+                            dsCls.getClassLoader(), new Class<?>[]{dsCls}, (proxy, method, mArgs) -> {
+                                if ("highestOutsideNegRangeY".equals(method.getName())) {
+                                    return ((net.minecraft.world.level.levelgen.densityfunction.DensityVolume) mArgs[1]).minBlockY();
+                                }
+                                if ("constantValueForVolume".equals(method.getName())) return Float.NaN;
+                                return 0;
+                            });
+            Object upAlways = sCtor.newInstance(alwaysPruneChild, null, axis3, axis8, axis3, null);
+            if ((int) h5.invoke(upAlways, emptyCtx, vol, 0, Float.NaN, 0.0F) != vol.maxBlockY()) {
+                throw new AssertionError("UpscaleFunction failed to reject NaN minBound against always-pruning child");
+            }
+            if ((int) h5.invoke(upAlways, emptyCtx, vol, 0, -1.0E-35F, 0.0F) != vol.maxBlockY()) {
+                throw new AssertionError("UpscaleFunction failed to reject near-zero minBound against always-pruning child");
+            }
+            if ((int) h5.invoke(upAlways, emptyCtx, vol, 0, -1.0F, 0.5F) != vol.maxBlockY()) {
+                throw new AssertionError("UpscaleFunction failed to reject positive maxBound against always-pruning child");
+            }
+
+            // 1. Subnormal overshoot guard: vertices [-5*MIN_VALUE, 0.0F] overshoot to +2*MIN_VALUE under PolymorphicUpscaler
+            Object upSubnormal = sCtor.newInstance(makeVertexProxy.apply(-5.0F * Float.MIN_VALUE, 0.0F), null, axis3, axis8, axis3, null);
+            if ((int) h5.invoke(upSubnormal, emptyCtx, vol, 0, Float.NEGATIVE_INFINITY, 0.0F) != vol.maxBlockY()) {
+                throw new AssertionError("UpscaleFunction pruned subnormal [-5u, 0] vertices that can overshoot > 0");
+            }
+
+            // 2. Finite threshold rounding guard: vertices at -0.3F must NOT prune for minBound=-0.3F, MUST prune for minBound=-1.0F
+            Object upEdge = sCtor.newInstance(makeVertexProxy.apply(-0.3F, -0.3F), null, axis3, axis8, axis3, null);
+            if ((int) h5.invoke(upEdge, emptyCtx, vol, 0, -0.3F, 0.0F) != vol.maxBlockY()) {
+                throw new AssertionError("UpscaleFunction pruned coarse vertices right at finite minBound -0.3F");
+            }
+            if ((int) h5.invoke(upEdge, emptyCtx, vol, 0, -1.0F, 0.0F) >= vol.maxBlockY()) {
+                throw new AssertionError("UpscaleFunction failed to prune safe coarse vertices -0.3F for minBound -1.0F");
+            }
+
+            // 3. Nested ConstMulSampler infinity-overflow guard & AddSampler -Infinity rejection:
+            Class<?> addCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction$AddSampler");
+            Class<?> mulCls = Class.forName("net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction$ConstMulSampler");
+            java.lang.reflect.Constructor<?> addCtor = addCls.getDeclaredConstructor(dsCls, dsCls, float.class, float.class);
+            java.lang.reflect.Constructor<?> mulCtor = mulCls.getDeclaredConstructor(dsCls, float.class);
+            addCtor.setAccessible(true);
+            mulCtor.setAccessible(true);
+            // ConstMulSampler(alwaysPruneChild, 0.25F) under UpscaleFunction(-Infinity): childMinBound=-MAX_VALUE*0.5F / 0.25F overflows -> must NOT prune!
+            Object mulUnderflow = mulCtor.newInstance(alwaysPruneChild, 0.25F);
+            Object upMulOverflow = sCtor.newInstance(mulUnderflow, null, axis3, axis8, axis3, null);
+            if ((int) h5.invoke(upMulOverflow, emptyCtx, vol, 0, Float.NEGATIVE_INFINITY, 0.0F) != vol.maxBlockY()) {
+                throw new AssertionError("ConstMulSampler failed to guard finite-to-infinity division overflow under UpscaleFunction");
+            }
+            // AddSampler with -Infinity left samples on a <=4096-sample coarse volume must enter the scan loop and reject -Infinity
+            net.minecraft.world.level.levelgen.densityfunction.DensityVolume smallCoarseVol =
+                    new net.minecraft.world.level.levelgen.densityfunction.DensityVolume(5, 49, 5, 0, -64, 0, 4, 8, 4);
+            net.minecraft.world.level.levelgen.densityfunction.DensitySampler negInfLeft = makeVertexProxy.apply(Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY);
+            net.minecraft.world.level.levelgen.densityfunction.DensitySampler nonConstZeroRight = makeVertexProxy.apply(0.0F, 0.0F);
+            Object addNegInf = addCtor.newInstance(negInfLeft, nonConstZeroRight, 0.0F, 0.0F);
+            if ((int) h5.invoke(addNegInf, emptyCtx, smallCoarseVol, 0, Float.NEGATIVE_INFINITY, 0.0F) != smallCoarseVol.maxBlockY()) {
+                throw new AssertionError("AddSampler accepted -Infinity sample during sky pruning");
+            }
+            // Same <=4096-sample volume with finite -0.5F left MUST prune (proving AddSampler's scan loop executed)
+            Object addSafeSky = addCtor.newInstance(makeVertexProxy.apply(-0.5F, -0.5F), nonConstZeroRight, 0.0F, 0.0F);
+            if ((int) h5.invoke(addSafeSky, emptyCtx, smallCoarseVol, 0, Float.NEGATIVE_INFINITY, 0.0F) >= smallCoarseVol.maxBlockY()) {
+                throw new AssertionError("AddSampler failed to prune safe finite volume on smallCoarseVol");
+            }
+            // And normal sky AddSampler (-0.5F left, right in [0, 0]) under UpscaleFunction MUST still prune!
+            Object upSafeSky = sCtor.newInstance(addSafeSky, null, axis3, axis8, axis3, null);
+                if ((int) h5.invoke(upSafeSky, emptyCtx, vol, 0, -1000000.0F, 0.0F) >= vol.maxBlockY()) {
+                    throw new AssertionError("UpscaleFunction + AddSampler failed to prune safe sky volume");
+                }
+            } catch (Exception e) {
+                throw new AssertionError("UpscaleFunction / BinaryFunction sky pruning parity check failed", e);
+            }
         }
     }
 }

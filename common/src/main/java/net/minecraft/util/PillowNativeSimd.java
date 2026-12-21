@@ -82,6 +82,9 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_SHIFTED_Y0;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_FILL_MIXED_AQUIFER;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_STAMP_SPHERES;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_EVAL_264_AQUIFER_CHUNK;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_STAMP_COLS_264;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_PLACE_COLS_264;
 
     static {
         boolean ok = false;
@@ -109,6 +112,9 @@ public final class PillowNativeSimd {
         MethodHandle mhNoiseStackShift = null;
         MethodHandle mhFillMixedAq = null;
         MethodHandle mhOreStamp = null;
+        MethodHandle mhEval264Aq = null;
+        MethodHandle mhOreCols264 = null;
+        MethodHandle mhOrePlaceCols264 = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -474,6 +480,59 @@ public final class PillowNativeSimd {
                             ), criticalHeap);
                         }
 
+                        MemorySegment aq264Sym = lookup.find("pillow_eval_264_aquifer_chunk").orElse(null);
+                        if (aq264Sym != null) {
+                            mhEval264Aq = linker.downcallHandle(aq264Sym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // raw, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBlockX/Y/Z
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // airAboveY, skipSamplingAboveY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // lavaBoundary, lavaFluidLevel
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // globalFluidLevel, globalFluidKind
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, // rngSeedLo, rngSeedHi
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minGridX/Y/Z
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // gridSizeX/Y/Z
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // aquiferLocX/Y/Z
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // aquiferFluidLevel, aquiferFluidKind
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // surfaceLevelGrid + dims
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // barrierStack + scales
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minSecY, secCount
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // outColumnMaxYs, outBlocks, outColHasFluids, outSectionSolidCounts
+                                    ValueLayout.ADDRESS // cursorState
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment ore264Sym = lookup.find("pillow_ore_stamp_columns_264").orElse(null);
+                        if (ore264Sym != null) {
+                            mhOreCols264 = linker.downcallHandle(ore264Sym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // coords, oreSize
+                                    ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // maxRadius, distPerStep
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minWorldY, maxWorldY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // xStart, zStart, sizeXZ
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // minYCol, maxYCol
+                                    ValueLayout.ADDRESS // outBounds4
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment orePlace264Sym = lookup.find("pillow_ore_place_columns_264").orElse(null);
+                        if (orePlace264Sym != null) {
+                            mhOrePlaceCols264 = linker.downcallHandle(orePlace264Sym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // minYCol, maxYCol
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // xStart, zStart, sizeXZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minRelX..maxRelZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // baseSecX/Y/Z
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // secSpanX/Y/Z
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // sec0..3
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // sec4..7
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // singleSids, secAirState
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // targetSids, replSids, matchIndices, matchCount
+                                    ValueLayout.JAVA_FLOAT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // discardChance, rngState, airTable
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS // outUsedOrder, outUsedCount, outStatus
+                            ), criticalHeap);
+                        }
+
                         resolvedLookup = lookup;
                         ok = true;
                         if ((isa & ISA_AVX2) != 0) {
@@ -506,6 +565,9 @@ public final class PillowNativeSimd {
                 mhNoiseStackShift = null;
                 mhFillMixedAq = null;
                 mhOreStamp = null;
+                mhEval264Aq = null;
+                mhOreCols264 = null;
+                mhOrePlaceCols264 = null;
             }
         }
 
@@ -534,6 +596,9 @@ public final class PillowNativeSimd {
         MH_NOISE_STACK_SHIFTED_Y0 = mhNoiseStackShift;
         MH_FILL_MIXED_AQUIFER = mhFillMixedAq;
         MH_ORE_STAMP_SPHERES = mhOreStamp;
+        MH_EVAL_264_AQUIFER_CHUNK = mhEval264Aq;
+        MH_ORE_STAMP_COLS_264 = mhOreCols264;
+        MH_ORE_PLACE_COLS_264 = mhOrePlaceCols264;
     }
 
     static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
@@ -628,6 +693,18 @@ public final class PillowNativeSimd {
 
     public static boolean hasOreStampSpheres() {
         return AVAILABLE && MH_ORE_STAMP_SPHERES != null;
+    }
+
+    public static boolean hasEval264AquiferChunk() {
+        return AVAILABLE && MH_EVAL_264_AQUIFER_CHUNK != null;
+    }
+
+    public static boolean hasOreStampColumns264() {
+        return AVAILABLE && MH_ORE_STAMP_COLS_264 != null;
+    }
+
+    public static boolean hasOrePlaceColumns264() {
+        return AVAILABLE && MH_ORE_PLACE_COLS_264 != null;
     }
 
     private static final long OCTAVE_STRIDE_BYTES = 18496L;
@@ -1091,6 +1168,228 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(postProcessXyz), postProcessCap, MemorySegment.ofArray(cursorState));
         } catch (Throwable t) {
             throw new RuntimeException("Native pillow_fill_mixed_section_aquifer failed", t);
+        }
+    }
+
+    public static int eval264AquiferChunk(
+            float[] raw, int sizeY,
+            int minBlockX, int minBlockY, int minBlockZ,
+            int airAboveY, int skipSamplingAboveY,
+            int lavaBoundary, int lavaFluidLevel, int globalFluidLevel, int globalFluidKind,
+            long rngSeedLo, long rngSeedHi,
+            int minGridX, int minGridY, int minGridZ,
+            int gridSizeX, int gridSizeY, int gridSizeZ,
+            int[] aquiferLocX, int[] aquiferLocY, int[] aquiferLocZ,
+            int[] aquiferFluidLevel, byte[] aquiferFluidKind,
+            int @org.jspecify.annotations.Nullable [] surfaceLevelGrid,
+            int surfMinQX, int surfMinQZ, int surfSizeX, int surfSizeZ,
+            NoiseStackDesc barrierStack, double barrierXzScale, double barrierYScale,
+            int minSecY, int secCount,
+            int[] outColumnMaxYs, byte[] outBlocks, byte[] outColHasFluids,
+            int[] outSectionSolidCounts, int[] cursorState) {
+        if (!AVAILABLE || MH_EVAL_264_AQUIFER_CHUNK == null) {
+            throw new IllegalStateException("PillowNativeSimd eval264AquiferChunk is not available");
+        }
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(aquiferLocX, "aquiferLocX");
+        Objects.requireNonNull(aquiferLocY, "aquiferLocY");
+        Objects.requireNonNull(aquiferLocZ, "aquiferLocZ");
+        Objects.requireNonNull(aquiferFluidLevel, "aquiferFluidLevel");
+        Objects.requireNonNull(aquiferFluidKind, "aquiferFluidKind");
+        Objects.requireNonNull(barrierStack, "barrierStack");
+        Objects.requireNonNull(outColumnMaxYs, "outColumnMaxYs");
+        Objects.requireNonNull(outBlocks, "outBlocks");
+        Objects.requireNonNull(outColHasFluids, "outColHasFluids");
+        Objects.requireNonNull(outSectionSolidCounts, "outSectionSolidCounts");
+        Objects.requireNonNull(cursorState, "cursorState");
+        if (sizeY <= 0 || sizeY > 512
+                || globalFluidKind < 0 || globalFluidKind > 2
+                || secCount <= 0 || secCount > 64
+                || outColumnMaxYs.length < 256
+                || outColHasFluids.length < 256
+                || outSectionSolidCounts.length < secCount
+                || cursorState.length < 5) {
+            throw new IllegalArgumentException("Invalid buffer bounds for eval264AquiferChunk");
+        }
+        int totalBlocks = Math.multiplyExact(256, sizeY);
+        if (totalBlocks > raw.length || totalBlocks > outBlocks.length) {
+            throw new IllegalArgumentException("raw/outBlocks too small for 256*" + sizeY);
+        }
+        if (!barrierStack.purePerlin || barrierStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES) {
+            throw new IllegalArgumentException("barrierStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (gridSizeX <= 0 || gridSizeY <= 0 || gridSizeZ <= 0) {
+            throw new IllegalArgumentException("Invalid non-positive aquifer grid dimensions");
+        }
+        int gridTotal = Math.multiplyExact(Math.multiplyExact(gridSizeX, gridSizeY), gridSizeZ);
+        if (gridTotal > aquiferLocX.length || gridTotal > aquiferLocY.length
+                || gridTotal > aquiferLocZ.length || gridTotal > aquiferFluidLevel.length
+                || gridTotal > aquiferFluidKind.length) {
+            throw new IllegalArgumentException("Invalid aquifer grid bounds");
+        }
+        int maxBlockY = Math.addExact(minBlockY, sizeY - 1);
+        int topSecWorld = maxBlockY >> 4;
+        int botSecWorld = minBlockY >> 4;
+        int numSlices = topSecWorld - botSecWorld + 1;
+        if (numSlices <= 0 || numSlices > 64
+                || cursorState[0] < 0 || cursorState[0] >= numSlices
+                || cursorState[1] < 0 || cursorState[1] >= 16
+                || cursorState[2] < 0 || cursorState[2] >= 16
+                || cursorState[3] < 0 || cursorState[3] >= sizeY) {
+            throw new IllegalArgumentException("Invalid cursorState for eval264AquiferChunk");
+        }
+        int firstSecWorldY = topSecWorld - cursorState[0];
+        int firstSecLo = Math.max(0, (firstSecWorldY << 4) - minBlockY);
+        int firstSecHi = Math.min(sizeY - 1, ((firstSecWorldY << 4) + 15) - minBlockY);
+        if (cursorState[3] < firstSecLo || cursorState[3] > firstSecHi) {
+            throw new IllegalArgumentException("cursorState[3] outside slice range [" + firstSecLo + ".." + firstSecHi + "]: " + cursorState[3]);
+        }
+        MemorySegment surfSeg = MemorySegment.NULL;
+        int effSurfSizeX = 0;
+        int effSurfSizeZ = 0;
+        if (surfaceLevelGrid != null) {
+            if (surfSizeX <= 0 || surfSizeZ <= 0 || Math.multiplyExact(surfSizeX, surfSizeZ) > surfaceLevelGrid.length) {
+                throw new IllegalArgumentException("Invalid surfaceLevelGrid dimensions");
+            }
+            surfSeg = MemorySegment.ofArray(surfaceLevelGrid);
+            effSurfSizeX = surfSizeX;
+            effSurfSizeZ = surfSizeZ;
+        }
+        try {
+            return (int) MH_EVAL_264_AQUIFER_CHUNK.invokeExact(
+                    MemorySegment.ofArray(raw), sizeY,
+                    minBlockX, minBlockY, minBlockZ,
+                    airAboveY, skipSamplingAboveY,
+                    lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind,
+                    rngSeedLo, rngSeedHi,
+                    minGridX, minGridY, minGridZ,
+                    gridSizeX, gridSizeY, gridSizeZ,
+                    MemorySegment.ofArray(aquiferLocX), MemorySegment.ofArray(aquiferLocY), MemorySegment.ofArray(aquiferLocZ),
+                    MemorySegment.ofArray(aquiferFluidLevel), MemorySegment.ofArray(aquiferFluidKind),
+                    surfSeg, surfMinQX, surfMinQZ, effSurfSizeX, effSurfSizeZ,
+                    barrierStack.segment, barrierXzScale, barrierYScale,
+                    minSecY, secCount,
+                    MemorySegment.ofArray(outColumnMaxYs), MemorySegment.ofArray(outBlocks),
+                    MemorySegment.ofArray(outColHasFluids), MemorySegment.ofArray(outSectionSolidCounts),
+                    MemorySegment.ofArray(cursorState));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_eval_264_aquifer_chunk failed", t);
+        }
+    }
+
+    public static int oreStampColumns264(
+            double[] coords, int oreSize, double maxRadius, double distPerStep,
+            int minWorldY, int maxWorldY, int xStart, int zStart, int sizeXZ,
+            int[] minYCol, int[] maxYCol, int[] outBounds4) {
+        if (!AVAILABLE || MH_ORE_STAMP_COLS_264 == null) {
+            throw new IllegalStateException("PillowNativeSimd oreStampColumns264 is not available");
+        }
+        Objects.requireNonNull(coords, "coords");
+        Objects.requireNonNull(minYCol, "minYCol");
+        Objects.requireNonNull(maxYCol, "maxYCol");
+        Objects.requireNonNull(outBounds4, "outBounds4");
+        if (oreSize <= 0 || oreSize > 128 || coords.length < oreSize * 4
+                || sizeXZ <= 0 || sizeXZ > 64
+                || minWorldY > maxWorldY
+                || minYCol.length < sizeXZ * sizeXZ || maxYCol.length < sizeXZ * sizeXZ
+                || outBounds4.length < 4) {
+            throw new IllegalArgumentException("Invalid arguments for oreStampColumns264");
+        }
+        try {
+            return (int) MH_ORE_STAMP_COLS_264.invokeExact(
+                    MemorySegment.ofArray(coords), oreSize, maxRadius, distPerStep,
+                    minWorldY, maxWorldY, xStart, zStart, sizeXZ,
+                    MemorySegment.ofArray(minYCol), MemorySegment.ofArray(maxYCol),
+                    MemorySegment.ofArray(outBounds4));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_ore_stamp_columns_264 failed", t);
+        }
+    }
+
+    public static int orePlaceColumns264(
+            int[] minYCol, int[] maxYCol,
+            int xStart, int zStart, int sizeXZ,
+            int minRelX, int maxRelX, int minRelZ, int maxRelZ,
+            int baseSecX, int baseSecY, int baseSecZ,
+            int secSpanX, int secSpanY, int secSpanZ,
+            short @org.jspecify.annotations.Nullable [][] secFlats,
+            int[] singleSids, byte[] secAirState,
+            short[] targetSids, short[] replSids, byte[] matchIndices, int matchCount,
+            float discardChance, long @org.jspecify.annotations.Nullable [] rngState,
+            byte @org.jspecify.annotations.Nullable [] airTable,
+            byte[] outUsedOrder, int[] outUsedCount, int[] outStatus) {
+        if (!AVAILABLE || MH_ORE_PLACE_COLS_264 == null) {
+            throw new IllegalStateException("PillowNativeSimd orePlaceColumns264 is not available");
+        }
+        Objects.requireNonNull(minYCol, "minYCol");
+        Objects.requireNonNull(maxYCol, "maxYCol");
+        Objects.requireNonNull(secFlats, "secFlats");
+        Objects.requireNonNull(singleSids, "singleSids");
+        Objects.requireNonNull(secAirState, "secAirState");
+        Objects.requireNonNull(targetSids, "targetSids");
+        Objects.requireNonNull(replSids, "replSids");
+        Objects.requireNonNull(matchIndices, "matchIndices");
+        Objects.requireNonNull(outUsedOrder, "outUsedOrder");
+        Objects.requireNonNull(outUsedCount, "outUsedCount");
+        Objects.requireNonNull(outStatus, "outStatus");
+        boolean checkAirExposure = discardChance > 0.0F;
+        boolean probabilisticAir = discardChance > 0.0F && discardChance < 1.0F;
+        if (sizeXZ <= 0 || sizeXZ > 64
+                || minYCol.length < sizeXZ * sizeXZ || maxYCol.length < sizeXZ * sizeXZ
+                || minRelX < 0 || maxRelX >= sizeXZ || minRelZ < 0 || maxRelZ >= sizeXZ
+                || matchCount <= 0 || matchCount > 32
+                || targetSids.length < matchCount || replSids.length < matchCount || matchIndices.length < matchCount
+                || secFlats.length < 8 || singleSids.length < 8 || secAirState.length < 8
+                || outUsedOrder.length < 256 || outUsedCount.length < 8 || outStatus.length < 2
+                || (checkAirExposure && (airTable == null || airTable.length < 65536))
+                || (probabilisticAir && (rngState == null || rngState.length < 2))) {
+            throw new IllegalArgumentException("Invalid arguments for orePlaceColumns264");
+        }
+        for (int m = 0; m < matchCount; ++m) {
+            int mi = matchIndices[m] & 0xFF;
+            if (mi >= 32) {
+                throw new IllegalArgumentException("matchIndices[" + m + "] out of range [0..31]: " + mi);
+            }
+        }
+        if (secSpanX <= 0 || secSpanY <= 0 || secSpanZ <= 0) {
+            throw new IllegalArgumentException("Invalid non-positive section span for orePlaceColumns264");
+        }
+        int numSecs = Math.multiplyExact(Math.multiplyExact(secSpanX, secSpanY), secSpanZ);
+        if (numSecs > 8) {
+            throw new IllegalArgumentException("Invalid section span for orePlaceColumns264: " + numSecs);
+        }
+        for (int s = 0; s < numSecs; ++s) {
+            if (secFlats[s] != null && secFlats[s].length < 4096) {
+                throw new IllegalArgumentException("Flat section array too small: " + secFlats[s].length);
+            }
+            if (singleSids[s] < -1 || singleSids[s] > 65534) {
+                throw new IllegalArgumentException("Invalid singleSids[" + s + "]: " + singleSids[s]);
+            }
+        }
+        MemorySegment s0 = secFlats[0] != null ? MemorySegment.ofArray(secFlats[0]) : MemorySegment.NULL;
+        MemorySegment s1 = secFlats[1] != null ? MemorySegment.ofArray(secFlats[1]) : MemorySegment.NULL;
+        MemorySegment s2 = secFlats[2] != null ? MemorySegment.ofArray(secFlats[2]) : MemorySegment.NULL;
+        MemorySegment s3 = secFlats[3] != null ? MemorySegment.ofArray(secFlats[3]) : MemorySegment.NULL;
+        MemorySegment s4 = secFlats[4] != null ? MemorySegment.ofArray(secFlats[4]) : MemorySegment.NULL;
+        MemorySegment s5 = secFlats[5] != null ? MemorySegment.ofArray(secFlats[5]) : MemorySegment.NULL;
+        MemorySegment s6 = secFlats[6] != null ? MemorySegment.ofArray(secFlats[6]) : MemorySegment.NULL;
+        MemorySegment s7 = secFlats[7] != null ? MemorySegment.ofArray(secFlats[7]) : MemorySegment.NULL;
+        MemorySegment rngSeg = probabilisticAir ? MemorySegment.ofArray(rngState) : MemorySegment.NULL;
+        MemorySegment airSeg = checkAirExposure ? MemorySegment.ofArray(airTable) : MemorySegment.NULL;
+        try {
+            return (int) MH_ORE_PLACE_COLS_264.invokeExact(
+                    MemorySegment.ofArray(minYCol), MemorySegment.ofArray(maxYCol),
+                    xStart, zStart, sizeXZ, minRelX, maxRelX, minRelZ, maxRelZ,
+                    baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ,
+                    s0, s1, s2, s3, s4, s5, s6, s7,
+                    MemorySegment.ofArray(singleSids), MemorySegment.ofArray(secAirState),
+                    MemorySegment.ofArray(targetSids), MemorySegment.ofArray(replSids),
+                    MemorySegment.ofArray(matchIndices), matchCount,
+                    discardChance, rngSeg, airSeg,
+                    MemorySegment.ofArray(outUsedOrder), MemorySegment.ofArray(outUsedCount),
+                    MemorySegment.ofArray(outStatus));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_ore_place_columns_264 failed", t);
         }
     }
 

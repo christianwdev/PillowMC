@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
-index 5edc5b5..a55f295 100644
+index 5edc5b5..1be02b9 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/LerpFunction.java
 @@ -24,39 +24,14 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
@@ -225,29 +225,40 @@ index 5edc5b5..a55f295 100644
          }
  
          @Override
-@@ -155,6 +226,34 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+@@ -155,6 +226,45 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
  
              return f == 0.0F ? this.first : (f == 1.0F ? this.second.sampleValue(context, blockX, blockY, blockZ) : Mth.lerp(f, this.first, this.second.sampleValue(context, blockX, blockY, blockZ)));
          }
 +
 +        @Override
 +        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound) {
++            return this.highestOutsideNegRangeY(context, volume, minCheckY, minBound, 0.0F);
++        }
++
++        @Override
++        public int highestOutsideNegRangeY(SamplerContext context, DensityVolume volume, int minCheckY, float minBound, float maxBound) {
++            if (Float.isNaN(minBound) || Float.isNaN(maxBound) || maxBound > 0.0F || minBound > maxBound) {
++                return volume.maxBlockY();
++            }
 +            final int stepY = volume.stepBlockY();
 +            int k0 = Math.max(0, Mth.floorDiv(minCheckY - volume.minBlockY(), stepY));
 +            if (k0 < volume.sizeY()) {
 +                DensityVolume subVol = new DensityVolume(volume.sizeX(), volume.sizeY() - k0, volume.sizeZ(), volume.minBlockX(), volume.minBlockY() + k0 * stepY, volume.minBlockZ(), volume.stepBlockX(), stepY, volume.stepBlockZ());
 +                float aConst = this.alpha.constantValueForVolume(context, subVol);
 +                if (aConst == 1.0F) {
-+                    return Math.max(subVol.minBlockY(), this.second.highestOutsideNegRangeY(context, subVol, minCheckY, minBound));
++                    return Math.max(subVol.minBlockY(), this.second.highestOutsideNegRangeY(context, subVol, minCheckY, minBound, maxBound));
 +                }
 +                if (aConst == 0.0F) {
-+                    if (this.first <= 0.0F && this.first >= minBound) {
++                    if (Float.isFinite(this.first) && this.first <= maxBound && this.first >= minBound) {
 +                        return subVol.minBlockY();
 +                    }
 +                    return volume.maxBlockY();
 +                }
-+                if (this.alphaInUnitRange && this.first <= 0.0F && minBound == Float.NEGATIVE_INFINITY) {
-+                    return Math.max(subVol.minBlockY(), this.second.highestOutsideNegRangeY(context, subVol, minCheckY, minBound));
++                if (this.alphaInUnitRange && minBound == Float.NEGATIVE_INFINITY && Float.isFinite(this.first)) {
++                    float childMax = Math.min(maxBound * (1.0F + 1.0E-4F), -1.0E-6F);
++                    if (Float.isFinite(childMax) && this.first <= childMax) {
++                        return Math.max(subVol.minBlockY(), this.second.highestOutsideNegRangeY(context, subVol, minCheckY, -Float.MAX_VALUE * 0.5F, childMax));
++                    }
 +                }
 +            }
 +            return volume.maxBlockY();
@@ -260,7 +271,7 @@ index 5edc5b5..a55f295 100644
      }
  
      public static record ConstSecondSampler(DensitySampler alpha, DensitySampler first, float second) implements DensitySampler {
-@@ -162,24 +261,94 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+@@ -162,24 +272,94 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.alpha.sampleVolume(context, outputBuffer, volume);
@@ -362,7 +373,7 @@ index 5edc5b5..a55f295 100644
          }
  
          @Override
-@@ -188,5 +357,10 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
+@@ -188,5 +368,10 @@ public record LerpFunction(DensityFunction alpha, DensityFunction first, Density
  
              return f == 0.0F ? this.first.sampleValue(context, blockX, blockY, blockZ) : (f == 1.0F ? this.second : Mth.lerp(f, this.first.sampleValue(context, blockX, blockY, blockZ), this.second));
          }
