@@ -54,7 +54,7 @@ public final class PillowConfig {
             + "  /pillow doctor  - Automated JVM, hardware, and configuration health check\n"
             + "  /pillow config  - Inspect or update pillow.yml settings live\n"
             + "  /pillow reload  - Reload hot-reloadable settings from pillow.yml\n"
-            + "Documentation: https://christianwdev.github.io/PillowMC/wiki/\n";
+            + "Documentation: https://pillowmc.net/wiki\n";
 
     private static final Map<String, SettingInfo> SETTINGS = new LinkedHashMap<>();
     static {
@@ -74,12 +74,18 @@ public final class PillowConfig {
                 "Serialize feature decoration across chunks for strict ordering (restart required)");
         reg("settings.worldgen.parallel-lighting", "boolean", "true", true, true, "pillowmc.parallelLighting",
                 "Use PillowMC's parallel chunk lighting worker during generation");
+        reg("settings.worldgen.high-core-scaling", "boolean", "false", false, true, "pillowmc.highCoreScaling",
+                "Opt-in high-core worker & pregen tile scaling for dedicated 32+ CPU hosts with >=4 GiB heap (restart required)");
         reg("settings.networking.tick-packet-batching", "boolean", "true", true, true, "pillowmc.tickPacketBatching",
                 "Coalesce per-tick outbound packet writes to reduce Netty event-loop overhead");
         reg("settings.storage.auto-truncate-regions", "boolean", "true", true, true, "pillowmc.autoTruncateRegions",
                 "Automatically trim trailing unused sectors when saving Anvil .mca files");
         reg("settings.storage.auto-compact-slack-percent", "int(0..90)", "25", true, true, "pillowmc.autoCompactSlackPercent",
                 "Minimum internal slack percentage before online region auto-compaction triggers (0=off)");
+        reg("settings.storage.parallel-region-io-threads", "int(1..8)", "1", false, true, "pillowmc.parallelRegionIoThreads",
+                "Opt-in sharded parallel Anvil .mca region write threads per dimension (1=default single-threaded, 2..8=NVMe/high-core, restart required)");
+        reg("settings.storage.region-batch-size", "int(16..1024)", "128", true, true, "pillowmc.regionBatchSize",
+                "Maximum same-region chunks coalesced into one single-header .mca write batch (16..1024, default 128)");
         reg("settings.pregen.max-in-flight-tiles", "int(0..16)", "0", true, true, "pillowmc.pregenMaxInFlightTiles",
                 "Concurrent pregeneration tiles (0=auto based on CPU count, max 16)");
         reg("settings.pregen.progress-interval-seconds", "int(1..300)", "2", true, true, "pillowmc.pregenProgressIntervalSeconds",
@@ -110,9 +116,14 @@ public final class PillowConfig {
     private static volatile boolean cfgSerialFeatures = false;
     private static volatile boolean cfgSerialFeaturesLatched = false;
     private static volatile boolean cfgParallelLighting = true;
+    private static volatile boolean cfgHighCoreScaling = false;
+    private static volatile boolean cfgHighCoreScalingLatched = false;
     private static volatile boolean cfgTickPacketBatching = true;
     private static volatile boolean cfgAutoTruncateRegions = true;
     private static volatile int cfgAutoCompactSlackPercent = 25;
+    private static volatile int cfgParallelRegionIoThreads = 1;
+    private static volatile boolean cfgParallelRegionIoThreadsLatched = false;
+    private static volatile int cfgRegionBatchSize = 128;
     private static volatile int cfgPregenMaxInFlightTiles = 0;
     private static volatile int cfgPregenProgressIntervalSeconds = 2;
     private static volatile int cfgIdleScratchSweepTicks = 20;
@@ -191,6 +202,7 @@ public final class PillowConfig {
 
         boolean serialFeaturesVal = getBoolean(yaml, "settings.worldgen.serial-features", false);
         boolean parallelLightingVal = getBoolean(yaml, "settings.worldgen.parallel-lighting", true);
+        boolean highCoreScalingVal = getBoolean(yaml, "settings.worldgen.high-core-scaling", false);
 
         boolean tickBatchingVal = getBoolean(yaml, "settings.networking.tick-packet-batching", true);
         boolean autoTruncateVal = getBoolean(yaml, "settings.storage.auto-truncate-regions", true);
@@ -198,6 +210,16 @@ public final class PillowConfig {
         int autoCompactSlackVal = clampSlackPercent(rawCompactSlack);
         if (autoCompactSlackVal != rawCompactSlack) {
             warnings.add("settings.storage.auto-compact-slack-percent=" + rawCompactSlack + " out of range 0..90 (using " + autoCompactSlackVal + ")");
+        }
+        int rawParallelIo = getInt(yaml, "settings.storage.parallel-region-io-threads", 1);
+        int parallelIoVal = clampParallelRegionIoThreads(rawParallelIo);
+        if (parallelIoVal != rawParallelIo) {
+            warnings.add("settings.storage.parallel-region-io-threads=" + rawParallelIo + " out of range 1..8 (using " + parallelIoVal + ")");
+        }
+        int rawRegionBatch = getInt(yaml, "settings.storage.region-batch-size", 128);
+        int regionBatchVal = clampRegionBatchSize(rawRegionBatch);
+        if (regionBatchVal != rawRegionBatch) {
+            warnings.add("settings.storage.region-batch-size=" + rawRegionBatch + " out of range 16..1024 (using " + regionBatchVal + ")");
         }
         int rawPregenTiles = getInt(yaml, "settings.pregen.max-in-flight-tiles", 0);
         int pregenTilesVal = clampPregenTiles(rawPregenTiles);
@@ -234,14 +256,23 @@ public final class PillowConfig {
         cfgAdaptiveChunkDeflate = adaptiveDeflateVal;
         cfgNativePackets = nativePacketsVal;
         cfgLibdeflatePath = libdeflateVal;
-        if (startup || !cfgSerialFeaturesLatched) {
+        if (!cfgSerialFeaturesLatched) {
             cfgSerialFeatures = serialFeaturesVal;
             cfgSerialFeaturesLatched = true;
         }
         cfgParallelLighting = parallelLightingVal;
+        if (!cfgHighCoreScalingLatched) {
+            cfgHighCoreScaling = highCoreScalingVal;
+            cfgHighCoreScalingLatched = true;
+        }
         cfgTickPacketBatching = tickBatchingVal;
         cfgAutoTruncateRegions = autoTruncateVal;
         cfgAutoCompactSlackPercent = autoCompactSlackVal;
+        if (!cfgParallelRegionIoThreadsLatched) {
+            cfgParallelRegionIoThreads = parallelIoVal;
+            cfgParallelRegionIoThreadsLatched = true;
+        }
+        cfgRegionBatchSize = regionBatchVal;
         cfgPregenMaxInFlightTiles = pregenTilesVal;
         cfgPregenProgressIntervalSeconds = pregenIntervalVal;
         cfgIdleScratchSweepTicks = sweepTicksVal;
@@ -384,9 +415,12 @@ public final class PillowConfig {
             case "settings.compression.libdeflate-path" -> libdeflatePath() != null ? libdeflatePath() : "";
             case "settings.worldgen.serial-features" -> String.valueOf(serialFeatures());
             case "settings.worldgen.parallel-lighting" -> String.valueOf(parallelLighting());
+            case "settings.worldgen.high-core-scaling" -> String.valueOf(highCoreScaling());
             case "settings.networking.tick-packet-batching" -> String.valueOf(tickPacketBatching());
             case "settings.storage.auto-truncate-regions" -> String.valueOf(autoTruncateRegions());
             case "settings.storage.auto-compact-slack-percent" -> String.valueOf(autoCompactSlackPercent());
+            case "settings.storage.parallel-region-io-threads" -> String.valueOf(parallelRegionIoThreads());
+            case "settings.storage.region-batch-size" -> String.valueOf(regionBatchSize());
             case "settings.pregen.max-in-flight-tiles" -> String.valueOf(pregenMaxInFlightTiles());
             case "settings.pregen.progress-interval-seconds" -> String.valueOf(pregenProgressIntervalSeconds());
             case "settings.memory.idle-scratch-sweep-ticks" -> String.valueOf(idleScratchSweepTicks());
@@ -461,6 +495,8 @@ public final class PillowConfig {
             case "settings.compression.packet-deflate-level" -> val >= -1 && val <= 9;
             case "settings.compression.chunk-deflate-level" -> val >= -1 && val <= 9;
             case "settings.storage.auto-compact-slack-percent" -> val >= 0 && val <= 90;
+            case "settings.storage.parallel-region-io-threads" -> val >= 1 && val <= 8;
+            case "settings.storage.region-batch-size" -> val >= 16 && val <= 1024;
             case "settings.pregen.max-in-flight-tiles" -> val >= 0 && val <= 16;
             case "settings.pregen.progress-interval-seconds" -> val >= 1 && val <= 300;
             case "settings.memory.idle-scratch-sweep-ticks" -> val >= 20 && val <= 6000;
@@ -503,6 +539,16 @@ public final class PillowConfig {
     private static int clampSlackPercent(int pct) {
         if (pct <= 0) return 0;
         return Math.min(pct, 90);
+    }
+
+    private static int clampParallelRegionIoThreads(int threads) {
+        if (threads < 1) return 1;
+        return Math.min(threads, 8);
+    }
+
+    private static int clampRegionBatchSize(int size) {
+        if (size < 16) return 16;
+        return Math.min(size, 1024);
     }
 
     private static int clampPregenProgressInterval(int sec) {
@@ -617,6 +663,48 @@ public final class PillowConfig {
         return cfgParallelLighting;
     }
 
+    public static boolean highCoreScaling() {
+        String prop = System.getProperty("pillowmc.highCoreScaling");
+        if (prop != null) {
+            return Boolean.parseBoolean(prop);
+        }
+        return cfgHighCoreScaling;
+    }
+
+    /**
+     * Early bootstrap probe called from {@code Util} static initialization before {@link #init(File)} runs,
+     * so {@code settings.worldgen.high-core-scaling: true} in {@code pillow.yml} takes effect when building
+     * the background/lighting/save executors and stays latched identically across {@link #init(File)} and reloads.
+     */
+    public static synchronized boolean latchHighCoreScalingEarly() {
+        String prop = System.getProperty("pillowmc.highCoreScaling");
+        if (prop != null) {
+            boolean val = Boolean.parseBoolean(prop);
+            if (!cfgHighCoreScalingLatched) {
+                cfgHighCoreScaling = val;
+                cfgHighCoreScalingLatched = true;
+            }
+            return val;
+        }
+        if (cfgHighCoreScalingLatched) {
+            return cfgHighCoreScaling;
+        }
+        boolean val = false;
+        File candidate = configFile != null ? configFile : new File("pillow.yml");
+        if (candidate.isFile()) {
+            try {
+                YamlConfiguration loaded = new YamlConfiguration();
+                loaded.load(candidate);
+                val = loaded.getBoolean("settings.worldgen.high-core-scaling", false);
+            } catch (IOException | InvalidConfigurationException | RuntimeException ignored) {
+                val = false;
+            }
+        }
+        cfgHighCoreScaling = val;
+        cfgHighCoreScalingLatched = true;
+        return val;
+    }
+
     public static boolean tickPacketBatching() {
         String prop = System.getProperty("pillowmc.tickPacketBatching");
         if (prop != null) {
@@ -641,6 +729,22 @@ public final class PillowConfig {
         return cfgAutoCompactSlackPercent;
     }
 
+    public static int parallelRegionIoThreads() {
+        Integer prop = Integer.getInteger("pillowmc.parallelRegionIoThreads");
+        if (prop != null) {
+            return clampParallelRegionIoThreads(prop);
+        }
+        return cfgParallelRegionIoThreads;
+    }
+
+    public static int regionBatchSize() {
+        Integer prop = Integer.getInteger("pillowmc.regionBatchSize");
+        if (prop != null) {
+            return clampRegionBatchSize(prop);
+        }
+        return cfgRegionBatchSize;
+    }
+
     public static int pregenMaxInFlightTiles() {
         Integer prop = Integer.getInteger("pillowmc.pregenMaxInFlightTiles");
         if (prop != null) {
@@ -654,10 +758,14 @@ public final class PillowConfig {
         if (configured > 0) {
             return configured;
         }
-        return resolvePregenMaxInFlight(Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
+        return resolvePregenMaxInFlight(Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory(), highCoreScaling());
     }
 
     static int resolvePregenMaxInFlight(int cpus, long maxHeap) {
+        return resolvePregenMaxInFlight(cpus, maxHeap, false);
+    }
+
+    static int resolvePregenMaxInFlight(int cpus, long maxHeap, boolean highCore) {
         int safeCpus = Math.max(1, cpus);
         int min;
         int cap;
@@ -673,11 +781,14 @@ public final class PillowConfig {
         } else if (maxHeap < 3840L * 1024L * 1024L) {
             min = 2;
             cap = 8;
+        } else if (highCore && safeCpus > 24) {
+            min = 2;
+            cap = Math.min(32, Math.max(12, safeCpus / 2));
         } else {
             min = 2;
             cap = 12;
         }
-        return Math.clamp((safeCpus + 1) / 2, min, cap);
+        return (int) Math.clamp(((long) safeCpus + 1L) / 2L, min, cap);
     }
 
     public static int pregenProgressIntervalSeconds() {

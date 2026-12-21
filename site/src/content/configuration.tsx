@@ -215,6 +215,25 @@ export default {
                 </tr>
                 <tr>
                   <td data-label="Key (settings.*)">
+                    <code>worldgen.high-core-scaling</code>
+                  </td>
+                  <td data-label="Type &amp; Default">
+                    <code>boolean</code> · <code>false</code>
+                  </td>
+                  <td data-label="Reload">
+                    <span className="pill warn">Restart</span>
+                  </td>
+                  <td data-label="JVM Property">
+                    <code>-Dpillowmc.highCoreScaling</code>
+                  </td>
+                  <td data-label="Description">
+                    Opt-in worker and pregen tile scaling for dedicated 32+ CPU servers with at least 4 GiB heap
+                    (raises default worker cap from 20 up to 64 and auto pregen tiles up to 32). Off by default so
+                    desktop and low-RAM hosts keep lean memory usage.
+                  </td>
+                </tr>
+                <tr>
+                  <td data-label="Key (settings.*)">
                     <code>networking.tick-packet-batching</code>
                   </td>
                   <td data-label="Type &amp; Default">
@@ -264,6 +283,43 @@ export default {
                   <td data-label="Description">
                     Minimum internal fragmentation slack percentage before online region auto-compaction
                     triggers (<code>0</code>=disabled).
+                  </td>
+                </tr>
+                <tr>
+                  <td data-label="Key (settings.*)">
+                    <code>storage.parallel-region-io-threads</code>
+                  </td>
+                  <td data-label="Type &amp; Default">
+                    <code>int(1..8)</code> · <code>1</code>
+                  </td>
+                  <td data-label="Reload">
+                    <span className="pill warn">Restart</span>
+                  </td>
+                  <td data-label="JVM Property">
+                    <code>-Dpillowmc.parallelRegionIoThreads</code>
+                  </td>
+                  <td data-label="Description">
+                    Opt-in sharded parallel Anvil <code>.mca</code> region writer threads per dimension
+                    (<code>1</code>=default single-threaded, <code>2..8</code>=per-region FIFO shards for high-core
+                    NVMe hosts).
+                  </td>
+                </tr>
+                <tr>
+                  <td data-label="Key (settings.*)">
+                    <code>storage.region-batch-size</code>
+                  </td>
+                  <td data-label="Type &amp; Default">
+                    <code>int(16..1024)</code> · <code>128</code>
+                  </td>
+                  <td data-label="Reload">
+                    <span className="pill">Hot</span>
+                  </td>
+                  <td data-label="JVM Property">
+                    <code>-Dpillowmc.regionBatchSize</code>
+                  </td>
+                  <td data-label="Description">
+                    Maximum same-region chunks coalesced into one single-header <code>.mca</code> write batch
+                    (<code>16..1024</code>, default <code>128</code>).
                   </td>
                 </tr>
                 <tr>

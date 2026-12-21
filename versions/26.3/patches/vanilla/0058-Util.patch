@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/util/Util.java b/src/main/java/net/minecraft/util/Util.java
-index c3a05be..57f84fe 100644
+index c3a05be..82777b5 100644
 --- a/src/main/java/net/minecraft/util/Util.java
 +++ b/src/main/java/net/minecraft/util/Util.java
 @@ -107,6 +107,13 @@ public class Util {
@@ -40,7 +40,7 @@ index c3a05be..57f84fe 100644
                          TracyClient.setThreadName(s1, name.hashCode());
                          super.onStart();
                      }
-@@ -254,18 +264,34 @@ public class Util {
+@@ -254,18 +264,38 @@ public class Util {
                  };
  
                  forkjoinworkerthread.setName(s1);
@@ -62,34 +62,39 @@ index c3a05be..57f84fe 100644
 +        if (explicit > 0) {
 +            return Mth.clamp(cpus, 1, explicit);
 +        }
-+        return computeDefaultExecutorThreads(cpus, Runtime.getRuntime().maxMemory());
++        return computeDefaultExecutorThreads(cpus, Runtime.getRuntime().maxMemory(), org.spigotmc.PillowConfig.latchHighCoreScalingEarly());
 +    }
 +
-+    // PillowMC: pure helper for deterministic worker-cap verification across host core/heap tiers
++    // PillowMC: pure helpers for deterministic worker-cap verification across host core/heap tiers
 +    static int computeDefaultExecutorThreads(int cpus, long maxHeap) {
-+        int safeCpus = Math.max(1, cpus);
-+        int limit = Math.max(1, safeCpus - 1);
-+        int maxDefault = getDefaultMaxThreads(safeCpus, maxHeap);
-+        return Math.max(1, Math.min(limit, maxDefault));
++        return computeDefaultExecutorThreads(cpus, maxHeap, false);
      }
  
 -    private static int getMaxThreads() {
++    static int computeDefaultExecutorThreads(int cpus, long maxHeap, boolean highCore) {
++        int safeCpus = Math.max(1, cpus);
++        int limit = Math.max(1, safeCpus - 1);
++        int maxDefault = getDefaultMaxThreads(safeCpus, maxHeap, highCore);
++        return Math.max(1, Math.min(limit, maxDefault));
++    }
++
 +    private static int getExplicitMaxThreads() {
          String s = System.getProperty("max.bg.threads");
  
          if (s != null) {
-@@ -281,7 +307,26 @@ public class Util {
+@@ -281,7 +311,30 @@ public class Util {
                  Util.LOGGER.error("Could not parse {} property value '{}'. Should be an integer value between 1 and {}.", new Object[]{"max.bg.threads", s, 255});
              }
          }
 +        return -1;
 +    }
  
-+    private static int getDefaultMaxThreads(int cpus, long maxHeap) {
++    private static int getDefaultMaxThreads(int cpus, long maxHeap, boolean highCore) {
 +        // PillowMC: on small heaps (<= 768 MiB, e.g. 512 MiB / Raspberry Pi) without an explicit -Dmax.bg.threads,
 +        // cap default background workers so high-core hosts don't spawn dozens of concurrent worldgen arenas into a small heap.
-+        // On high-SMT hosts (> 16 logical CPUs), cap to physical-core scale (12..16) so worldgen runs faster with far less
-+        // per-thread arena/TLAB memory overhead; operators can always override via -Dmax.bg.threads=N.
++        // On high-SMT hosts (> 16 logical CPUs), cap to 20 by default so worldgen runs faster with far less per-thread
++        // arena/TLAB memory overhead. Dedicated 32+ CPU hosts can opt into high-core-scaling (up to 64 workers, leaving
++        // 4 logical CPUs free for main thread, GC, and Region I/O) or pass -Dmax.bg.threads=N.
 +        if (maxHeap <= 576L * 1024L * 1024L) {
 +            return 2;
 +        }
@@ -97,6 +102,9 @@ index c3a05be..57f84fe 100644
 +            return 4;
 +        }
 +        if (cpus > 16) {
++            if (highCore && cpus > 24 && maxHeap >= 3840L * 1024L * 1024L) {
++                return Math.min(64, Math.max(20, cpus - 4));
++            }
 +            if (maxHeap >= 2048L * 1024L * 1024L) {
 +                return Math.min(20, Math.max(12, cpus - 4));
 +            }
@@ -105,7 +113,7 @@ index c3a05be..57f84fe 100644
          return 255;
      }
  
-@@ -289,6 +334,59 @@ public class Util {
+@@ -289,6 +342,59 @@ public class Util {
          return Util.BACKGROUND_EXECUTOR;
      }
  
@@ -165,7 +173,7 @@ index c3a05be..57f84fe 100644
      public static TracingExecutor ioPool() {
          return Util.IO_POOL;
      }
-@@ -298,8 +396,14 @@ public class Util {
+@@ -298,8 +404,14 @@ public class Util {
      }
  
      public static void shutdownExecutors() {
@@ -180,7 +188,7 @@ index c3a05be..57f84fe 100644
      }
  
      private static TracingExecutor makeIoExecutor(String prefix, boolean daemon) {
-@@ -350,7 +454,10 @@ public class Util {
+@@ -350,7 +462,10 @@ public class Util {
      }
  
      public static @Nullable Type<?> fetchChoiceType(TypeReference reference, String name) {
@@ -192,7 +200,7 @@ index c3a05be..57f84fe 100644
      }
  
      private static @Nullable Type<?> doFetchChoiceType(TypeReference reference, String name) {
-@@ -418,8 +525,9 @@ public class Util {
+@@ -418,8 +533,9 @@ public class Util {
          };
      }
  
@@ -203,7 +211,7 @@ index c3a05be..57f84fe 100644
      }
  
      public static <T> Predicate<T> allOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -498,8 +606,9 @@ public class Util {
+@@ -498,8 +614,9 @@ public class Util {
          };
      }
  
@@ -214,7 +222,7 @@ index c3a05be..57f84fe 100644
      }
  
      public static <T> Predicate<T> anyOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -694,7 +803,7 @@ public class Util {
+@@ -694,7 +811,7 @@ public class Util {
      public static <K extends Enum<K>, V> Map<K, V> makeEnumMap(Class<K> keyType, Function<K, V> function) {
          EnumMap<K, V> enummap = new EnumMap(keyType);
  
@@ -223,7 +231,7 @@ index c3a05be..57f84fe 100644
              enummap.put(k0, function.apply(k0));
          }
  
-@@ -756,11 +865,12 @@ public class Util {
+@@ -756,11 +873,12 @@ public class Util {
          CompletableFuture<?>[] acompletablefuture = new CompletableFuture[futures.size()];
  
          for (int i = 0; i < futures.size(); ++i) {
@@ -238,7 +246,7 @@ index c3a05be..57f84fe 100644
                  }
  
              });
-@@ -1265,15 +1375,15 @@ public class Util {
+@@ -1265,15 +1383,15 @@ public class Util {
      }
  
      public static <T> List<T> copyAndAdd(List<T> list, T element) {
@@ -257,7 +265,7 @@ index c3a05be..57f84fe 100644
      }
  
      public static <T> List<T> join(Collection<T> first, Collection<T> second) {
-@@ -1301,7 +1411,7 @@ public class Util {
+@@ -1301,7 +1419,7 @@ public class Util {
      }
  
      public static <K, V> Map<K, V> copyAndPut(Map<K, V> map, K key, V value) {

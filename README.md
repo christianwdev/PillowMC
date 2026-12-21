@@ -70,7 +70,7 @@ Keep `-XX:AOTCache` and `--add-modules=jdk.incubator.vector` as separate launch 
 
 ## Configuration and commands
 
-PillowMC creates `pillow.yml` (v2, 16 documented keys) alongside `spigot.yml` with strict Vanilla/Spigot parity defaults. Explicit `-Dpillowmc.*` JVM properties always take precedence over `pillow.yml`. See the full [Configuration Reference Wiki](https://pillowmc.net/wiki/configuration).
+PillowMC creates `pillow.yml` (v2, 19 documented keys, including opt-in dedicated high-core & parallel Region I/O tuning disabled by default) alongside `spigot.yml` with strict Vanilla/Spigot parity defaults. Explicit `-Dpillowmc.*` JVM properties always take precedence over `pillow.yml`. See the full [Configuration Reference Wiki](https://pillowmc.net/wiki/configuration).
 
 Run `/pillow` (alias `/pillowmc`) from the console or as an operator (full [Commands & Permissions Wiki](https://pillowmc.net/wiki/commands)):
 

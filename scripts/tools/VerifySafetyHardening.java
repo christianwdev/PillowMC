@@ -3158,9 +3158,13 @@ public final class VerifySafetyHardening {
     // 16. Waves 22-29 + Hydrogen Audit Hardening: low-heap pregen tiers, secret redaction, FFM overflow/monotonicity
     //     guards, ChunkDeflater default 1+6 RFC 1950 round-trip, and IOWorker blender-cache invalidation on maybeOld writes.
     private static void testWaves22To29HydrogenHardening() throws Exception {
-        // 16a. PillowConfig.resolvePregenMaxInFlight(cpus, maxHeap) across all heap tiers
+        // 16a. PillowConfig.resolvePregenMaxInFlight(cpus, maxHeap) across all heap tiers + opt-in high-core scaling
         Method resolveM = org.spigotmc.PillowConfig.class.getDeclaredMethod("resolvePregenMaxInFlight", int.class, long.class);
         resolveM.setAccessible(true);
+        Method resolveHighCoreM = org.spigotmc.PillowConfig.class.getDeclaredMethod("resolvePregenMaxInFlight", int.class, long.class, boolean.class);
+        resolveHighCoreM.setAccessible(true);
+        Method utilThreadsM = net.minecraft.util.Util.class.getDeclaredMethod("computeDefaultExecutorThreads", int.class, long.class, boolean.class);
+        utilThreadsM.setAccessible(true);
         long mib = 1024L * 1024L;
         check((Integer) resolveM.invoke(null, 1, 512L * mib) == 1, "512 MiB 1-CPU must be 1 tile");
         check((Integer) resolveM.invoke(null, 24, 512L * mib) == 2, "512 MiB 24-CPU must cap at 2 tiles");
@@ -3169,6 +3173,17 @@ public final class VerifySafetyHardening {
         check((Integer) resolveM.invoke(null, 24, 3072L * mib) == 8, "3 GiB 24-CPU must cap at 8 tiles");
         check((Integer) resolveM.invoke(null, 24, 4096L * mib) == 12, "4 GiB 24-CPU must cap at 12 tiles");
         check((Integer) resolveM.invoke(null, 4, 8192L * mib) == 2, "8 GiB 4-CPU must scale to 2 tiles");
+        check((Integer) resolveHighCoreM.invoke(null, 64, 8192L * mib, false) == 12, "default 64-CPU pregen cap must stay 12");
+        check((Integer) resolveHighCoreM.invoke(null, 64, 8192L * mib, true) == 32, "high-core 64-CPU pregen cap must scale to 32");
+        check((Integer) resolveHighCoreM.invoke(null, Integer.MAX_VALUE, 8192L * mib, true) == 32, "MAX_VALUE CPUs must not overflow");
+        check((Integer) resolveHighCoreM.invoke(null, 64, 512L * mib, true) == 2, "high-core must never bypass 512 MiB cap");
+        check((Integer) utilThreadsM.invoke(null, 64, 8192L * mib, false) == 20, "default 64-CPU workers must stay capped at 20");
+        check((Integer) utilThreadsM.invoke(null, 64, 8192L * mib, true) == 60, "high-core 64-CPU workers must scale to 60 (cpus-4)");
+        check((Integer) utilThreadsM.invoke(null, 96, 8192L * mib, true) == 64, "high-core 96-CPU workers must clamp at 64");
+        check((Integer) utilThreadsM.invoke(null, 64, 512L * mib, true) == 2, "high-core workers must never bypass 512 MiB cap");
+        check(!org.spigotmc.PillowConfig.highCoreScaling(), "high-core-scaling must be false by default");
+        check(org.spigotmc.PillowConfig.parallelRegionIoThreads() == 1, "parallel-region-io-threads must be 1 by default");
+        check(org.spigotmc.PillowConfig.regionBatchSize() == 128, "region-batch-size must be 128 by default");
 
         // 16b. PillowCommand camelCase *Key / Bearer redaction + isPregenActive() idle default
         check(!org.spigotmc.PillowCommand.isPregenActive(), "isPregenActive must be false when idle");

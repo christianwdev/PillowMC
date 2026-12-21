@@ -892,7 +892,7 @@ test('Benchmark console uses the matching generation and startup run for each re
 
 test('Wiki retains all settings, commands, permissions, methodology, computed tables and updated build examples', () => {
   const config=page('dist','/wiki/configuration');
-  assert.equal(config.match(/data-label="Key \(settings\.\*\)"/g)?.length,16);
+  assert.equal(config.match(/data-label="Key \(settings\.\*\)"/g)?.length,19);
   const commands=page('dist','/wiki/commands');
   for (const name of ['status','worlds','plugins','doctor','memory','config','dump','reload','aot','compact','pregen'])
     assert.ok(commands.includes('/pillow '+name),name);
