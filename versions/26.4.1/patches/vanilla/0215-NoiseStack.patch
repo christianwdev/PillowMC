@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java b/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
-index 91eaccc..4bce23f 100644
+index 91eaccc..38cf208 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/NoiseStack.java
 @@ -3,7 +3,9 @@ package net.minecraft.world.level.levelgen.synth;
@@ -42,7 +42,7 @@ index 91eaccc..4bce23f 100644
  
          private Builder() {}
  
-@@ -95,75 +111,486 @@ public class NoiseStack implements Noise {
+@@ -95,75 +111,500 @@ public class NoiseStack implements Noise {
          }
  
          public NoiseStack build() {
@@ -195,12 +195,12 @@ index 91eaccc..4bce23f 100644
 +                    f += amps[i] * sl[i].evalY0(x * d3, z * d3);
 +                }
 +                return f;
-             }
++            }
 +            final PerlinNoise[] ns = this.noises;
 +            for (int i = 0, n = ns.length; i < n; ++i) {
 +                double d3 = freqs[i];
 +                f += amps[i] * ns[i].get(x * d3, y * d3, z * d3);
-+            }
+             }
 +            return f;
 +        }
  
@@ -247,7 +247,8 @@ index 91eaccc..4bce23f 100644
 -                double d2 = noisestack_layer.frequency;
 +            this.evalVolume(buffer, volume, xzScale, yScale, amplitude, false);
 +        }
-+
+ 
+-                noisestack_layer.noise.addToVolume(buffer, volume, xzScale * d2, yScale * d2, amplitude * noisestack_layer.amplitude);
 +        @Override
 +        public void writeToVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude) {
 +            this.evalVolume(buffer, volume, xzScale, yScale, amplitude, true);
@@ -262,8 +263,7 @@ index 91eaccc..4bce23f 100644
 +        public void writeToVolumeMasked(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, float[] mask, float skipValue) {
 +            this.evalVolumeMasked(buffer, volume, xzScale, yScale, amplitude, mask, skipValue, true);
 +        }
- 
--                noisestack_layer.noise.addToVolume(buffer, volume, xzScale * d2, yScale * d2, amplitude * noisestack_layer.amplitude);
++
 +        private void evalVolumeMasked(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, float[] mask, float skipValue, boolean zeroFirst) {
 +            final int sizeX = volume.sizeX();
 +            final int sizeY = volume.sizeY();
@@ -281,9 +281,10 @@ index 91eaccc..4bce23f 100644
 +            if (totalActive == totalCols * sizeY) {
 +                this.evalVolume(buffer, volume, xzScale, yScale, amplitude, zeroFirst);
 +                return;
-             }
++            }
 +            final long volSize = (long) totalCols * (long) sizeY;
 +            if (!net.minecraft.SharedConstants.DEBUG_ENABLE_FARLANDS
++                    && yScale != 0.0D
 +                    && PillowNativeSimd.hasNoiseStackVolumeMasked()
 +                    && sizeX <= 64 && sizeZ <= 64 && sizeY <= 512
 +                    && volSize >= 16L
@@ -299,8 +300,21 @@ index 91eaccc..4bce23f 100644
 +                            xzScale, yScale, amplitude, activeMask, true, zeroFirst);
 +                    return;
 +                }
+             }
++            if (zeroFirst) {
++                this.evalVolume(buffer, volume, xzScale, yScale, amplitude, true);
++            } else {
++                int len = totalCols * sizeY;
++                DensityBuffer tmp = DensityBuffer.createUnpooled(len);
++                this.evalVolume(tmp, volume, xzScale, yScale, amplitude, true);
++                float[] dst = buffer.rawValues();
++                float[] src = tmp.rawValues();
++                for (int idx = 0; idx < len; ++idx) {
++                    if (mask[idx] != skipValue) {
++                        dst[idx] += src[idx];
++                    }
++                }
 +            }
-+            this.evalVolume(buffer, volume, xzScale, yScale, amplitude, zeroFirst);
 +        }
  
 +        private void evalVolume(DensityBuffer buffer, DensityVolume volume, double xzScale, double yScale, float amplitude, boolean zeroFirst) {

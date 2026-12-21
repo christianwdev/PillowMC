@@ -1,8 +1,101 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/NormalNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/NormalNoise.java
-index bf3b384..bf7b46d 100644
+index bf3b384..3233932 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/NormalNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/NormalNoise.java
-@@ -103,7 +103,7 @@ public class NormalNoise {
+@@ -21,8 +21,28 @@ public class NormalNoise {
+     private final PerlinNoise first;
+     private final PerlinNoise second;
+     private final double maxValue;
++    // PillowMC: sound absolute-amplitude max bound and negative/non-finite amplitude flag for interval pruning
++    private final double pillowSoundMaxValue;
++    private final boolean pillowHasNegativeAmplitude;
+     private final NormalNoise.NoiseParameters parameters;
+ 
++    private static final class SliceScratch {
++        double[] yBase = new double[64];
++        double[] yScaled = new double[64];
++        double[] sum2 = new double[64];
++
++        void ensure(int count) {
++            if (this.yBase.length < count) {
++                int cap = Math.max(count, this.yBase.length << 1);
++                this.yBase = new double[cap];
++                this.yScaled = new double[cap];
++                this.sum2 = new double[cap];
++            }
++        }
++    }
++
++    private static final net.minecraft.util.IdleScratch<SliceScratch> SLICE_SCRATCH = new net.minecraft.util.IdleScratch<>(SliceScratch::new);
++
+     /** @deprecated */
+     @Deprecated
+     public static NormalNoise createLegacyNetherBiome(RandomSource random, NormalNoise.NoiseParameters parameters) {
+@@ -66,12 +86,26 @@ public class NormalNoise {
+ 
+         this.valueFactor = 0.16666666666666666D / expectedDeviation(k - j);
+         this.maxValue = (this.first.maxValue() + this.second.maxValue()) * this.valueFactor;
++        this.pillowSoundMaxValue = (this.first.pillowSoundMaxValue() + this.second.pillowSoundMaxValue()) * Math.abs(this.valueFactor);
++        this.pillowHasNegativeAmplitude = this.first.pillowHasNegativeAmplitude()
++                || this.second.pillowHasNegativeAmplitude()
++                || !Double.isFinite(this.valueFactor)
++                || this.valueFactor < 0.0D
++                || !Double.isFinite(this.pillowSoundMaxValue);
+     }
+ 
+     public double maxValue() {
+         return this.maxValue;
+     }
+ 
++    public double pillowSoundMaxValue() {
++        return this.pillowSoundMaxValue;
++    }
++
++    public boolean pillowHasNegativeAmplitude() {
++        return this.pillowHasNegativeAmplitude;
++    }
++
+     private static double expectedDeviation(int octaveSpan) {
+         return 0.1D * (1.0D + 1.0D / (double) (octaveSpan + 1));
+     }
+@@ -84,6 +118,36 @@ public class NormalNoise {
+         return (this.first.getValue(x, y, z) + this.second.getValue(d3, d4, d5)) * this.valueFactor;
+     }
+ 
++    public void fillYSlice(double[] out, double baseX, double baseZ, int y0, int yStep, int count, double yScale) {
++        if (count <= 0) {
++            return;
++        }
++        if (yScale == 0.0D) {
++            double v = this.getValue(baseX, 0.0D, baseZ);
++            java.util.Arrays.fill(out, 0, count, v);
++            return;
++        }
++        SliceScratch sc = SLICE_SCRATCH.get();
++        sc.ensure(count);
++        double[] yBase = sc.yBase;
++        double[] yScaled = sc.yScaled;
++        double[] sum2 = sc.sum2;
++        java.util.Arrays.fill(out, 0, count, 0.0D);
++        java.util.Arrays.fill(sum2, 0, count, 0.0D);
++        for (int i = 0; i < count; ++i) {
++            yBase[i] = (double) ((long) y0 + (long) i * (long) yStep) * yScale;
++        }
++        this.first.addYSliceHoisted(out, baseX, baseZ, yBase, yScaled, count);
++        for (int i = 0; i < count; ++i) {
++            yBase[i] *= 1.0181268882175227D;
++        }
++        this.second.addYSliceHoisted(sum2, baseX * 1.0181268882175227D, baseZ * 1.0181268882175227D, yBase, yScaled, count);
++        double vf = this.valueFactor;
++        for (int i = 0; i < count; ++i) {
++            out[i] = (out[i] + sum2[i]) * vf;
++        }
++    }
++
+     public NormalNoise.NoiseParameters parameters() {
+         return this.parameters;
+     }
+@@ -103,7 +167,7 @@ public class NormalNoise {
          public static final Codec<NormalNoise.NoiseParameters> DIRECT_CODEC = RecordCodecBuilder.create((instance) -> {
              return instance.group(Codec.INT.fieldOf("firstOctave").forGetter(NormalNoise.NoiseParameters::firstOctave), Codec.DOUBLE.listOf().fieldOf("amplitudes").forGetter(NormalNoise.NoiseParameters::amplitudes)).apply(instance, NormalNoise.NoiseParameters::new);
          });

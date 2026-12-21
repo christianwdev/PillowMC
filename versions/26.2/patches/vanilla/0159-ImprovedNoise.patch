@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java
-index 6913df3..288f2ed 100644
+index 6913df3..3c6452b 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/ImprovedNoise.java
 @@ -7,7 +7,14 @@ import net.minecraft.util.RandomSource;
@@ -87,7 +87,7 @@ index 6913df3..288f2ed 100644
      }
  
      /** @deprecated */
-@@ -82,66 +147,89 @@ public final class ImprovedNoise {
+@@ -82,66 +147,165 @@ public final class ImprovedNoise {
      }
  
      private static double gradDot(int hash, double x, double y, double z) {
@@ -99,6 +99,82 @@ index 6913df3..288f2ed 100644
      private int p(int x) {
 -        return this.p[x & 255] & 255;
 +        return this.perm[x & 255];
++    }
++
++    int[] pillowPerm512() {
++        return this.perm;
++    }
++
++    // PillowMC: pure-Java X/Z-hoisted vertical slice helper (bit-exact IEEE-754 parity with noise())
++    void addYSliceHoisted(
++            double[] acc,
++            double xScaled,
++            double zScaled,
++            double[] yScaledArr,
++            int count,
++            double amp,
++            double valFactor,
++            boolean hasAmp) {
++        double dx = PerlinNoise.wrap(xScaled) + this.xo;
++        double dz = PerlinNoise.wrap(zScaled) + this.zo;
++        int ix = Mth.floor(dx);
++        int iz = Mth.floor(dz);
++        double xr = dx - (double) ix;
++        double zr = dz - (double) iz;
++        double xr1 = xr - 1.0D;
++        double zr1 = zr - 1.0D;
++        double u = xr * xr * xr * (xr * (xr * 6.0D - 15.0D) + 10.0D);
++        double w = zr * zr * zr * (zr * (zr * 6.0D - 15.0D) + 10.0D);
++        int[] perm = this.perm;
++        byte[] permMod16 = this.permMod16;
++        int xi = ix & 255;
++        int zi = iz & 255;
++        int p0 = perm[xi];
++        int p1 = perm[xi + 1];
++        double yo = this.yo;
++        double[] gx = GRAD_X;
++        double[] gy = GRAD_Y;
++        double[] gz = GRAD_Z;
++
++        for (int i = 0; i < count; ++i) {
++            double dy = PerlinNoise.wrap(yScaledArr[i]) + yo;
++            int iy = Mth.floor(dy);
++            double yr = dy - (double) iy;
++            double yr1 = yr - 1.0D;
++            int yi = iy & 255;
++            int j1 = perm[p0 + yi] + zi;
++            int k1 = perm[p0 + yi + 1] + zi;
++            int l1 = perm[p1 + yi] + zi;
++            int i2 = perm[p1 + yi + 1] + zi;
++
++            int g0 = permMod16[j1] & 15;
++            int g1 = permMod16[l1] & 15;
++            int g2 = permMod16[k1] & 15;
++            int g3 = permMod16[i2] & 15;
++            int g4 = permMod16[j1 + 1] & 15;
++            int g5 = permMod16[l1 + 1] & 15;
++            int g6 = permMod16[k1 + 1] & 15;
++            int g7 = permMod16[i2 + 1] & 15;
++
++            double d4 = gx[g0] * xr + gy[g0] * yr + gz[g0] * zr;
++            double d5 = gx[g1] * xr1 + gy[g1] * yr + gz[g1] * zr;
++            double d6 = gx[g2] * xr + gy[g2] * yr1 + gz[g2] * zr;
++            double d7 = gx[g3] * xr1 + gy[g3] * yr1 + gz[g3] * zr;
++            double d8 = gx[g4] * xr + gy[g4] * yr + gz[g4] * zr1;
++            double d9 = gx[g5] * xr1 + gy[g5] * yr + gz[g5] * zr1;
++            double d10 = gx[g6] * xr + gy[g6] * yr1 + gz[g6] * zr1;
++            double d11 = gx[g7] * xr1 + gy[g7] * yr1 + gz[g7] * zr1;
++
++            double v = yr * yr * yr * (yr * (yr * 6.0D - 15.0D) + 10.0D);
++            double x00 = d4 + u * (d5 - d4);
++            double x10 = d6 + u * (d7 - d6);
++            double xy0 = x00 + v * (x10 - x00);
++            double x01 = d8 + u * (d9 - d8);
++            double x11 = d10 + u * (d11 - d10);
++            double xy1 = x01 + v * (x11 - x01);
++            double val = xy0 + w * (xy1 - xy0);
++            acc[i] += hasAmp ? (amp * val * valFactor) : (val * valFactor);
++        }
      }
  
      private double sampleAndLerp(int x, int y, int z, double xr, double yr, double zr, double yrOriginal) {

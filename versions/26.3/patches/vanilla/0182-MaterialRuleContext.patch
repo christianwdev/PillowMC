@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
-index 51cf799..68c1c60 100644
+index 51cf799..4935ff0 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
 @@ -1,6 +1,8 @@
@@ -44,7 +44,7 @@ index 51cf799..68c1c60 100644
  
      private static final int HOW_FAR_BELOW_PRELIMINARY_SURFACE_LEVEL_TO_BUILD_SURFACE = 8;
      private final MaterialSystem system;
-@@ -35,12 +52,32 @@ public final class MaterialRuleContext {
+@@ -35,12 +52,33 @@ public final class MaterialRuleContext {
      private final DensityVolume expectedVolume;
      private final DensitySamplerSet densitySamplers;
      private final Function<BlockPos, Holder<Biome>> biomeGetter;
@@ -58,7 +58,8 @@ index 51cf799..68c1c60 100644
      private final WorldGenerationContext context;
      private final @Nullable Set<Holder<Biome>> possibleBiomes;
 +    private final @Nullable Holder<Biome> singleBiome;
-+    private @Nullable Set<Holder<Biome>> compileBiomeOverride;
++    private @Nullable Holder<Biome> compileBiomeOverride;
++    private @Nullable Set<Holder<Biome>> compilePossibleBiomesOverride;
 +    private boolean sawBiomeCondition;
 +    private final @Nullable DensityBufferPool bufferPool;
 +    private @Nullable List<ScopedDensityBuffer> pooledBuffers;
@@ -77,7 +78,7 @@ index 51cf799..68c1c60 100644
      private long lastUpdateXZ = -9223372036854775807L;
      private int blockX;
      private int blockZ;
-@@ -58,8 +95,19 @@ public final class MaterialRuleContext {
+@@ -58,8 +96,19 @@ public final class MaterialRuleContext {
      private int waterHeight;
      private int stoneDepthBelow;
      private int stoneDepthAbove;
@@ -97,7 +98,7 @@ index 51cf799..68c1c60 100644
          this.lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
          this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
          this.lastUpdateY = -9223372036854775807L;
-@@ -69,11 +117,87 @@ public final class MaterialRuleContext {
+@@ -69,11 +118,87 @@ public final class MaterialRuleContext {
          this.expectedVolume = expectedVolume;
          this.densitySamplers = densitySamplers;
          this.biomeGetter = biomeGetter;
@@ -185,7 +186,7 @@ index 51cf799..68c1c60 100644
      void updateXZ(int blockX, int blockZ, int surfaceGradientX, int surfaceGradientZ) {
          ++this.lastUpdateXZ;
          ++this.lastUpdateY;
-@@ -84,6 +208,56 @@ public final class MaterialRuleContext {
+@@ -84,6 +209,56 @@ public final class MaterialRuleContext {
          this.surfaceDepth = this.system.getSurfaceDepth(blockX, blockZ);
      }
  
@@ -242,7 +243,7 @@ index 51cf799..68c1c60 100644
      void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight, int blockY) {
          ++this.lastUpdateY;
          this.biome = null;
-@@ -93,9 +267,99 @@ public final class MaterialRuleContext {
+@@ -93,9 +268,126 @@ public final class MaterialRuleContext {
          this.stoneDepthAbove = stoneDepthAbove;
      }
  
@@ -284,21 +285,48 @@ index 51cf799..68c1c60 100644
 +        final int secCount = this.colSecCount;
 +        final int lx = this.colLx;
 +        final int lz = this.colLz;
++        final int xzOff = (lz << 4) | lx;
++        final boolean[] plainSolid = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
++        final BlockState[] byId = net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable();
 +        final int stopY = Math.max(this.colWorldMinY - 1, y - limit);
++        int curSIdx = Integer.MIN_VALUE;
++        net.minecraft.world.level.chunk.LevelChunkSection curSec = null;
++        short[] curFlat = null;
++        BlockState curSingle = null;
 +        for (int ly = y - 1; ly >= stopY; --ly) {
 +            int sIdx = (ly >> 4) - minSecY;
 +            if (sIdx < 0 || sIdx >= secCount) {
 +                this.stoneDepthBelowBase = ly + 1;
 +                return true;
 +            }
-+            net.minecraft.world.level.chunk.LevelChunkSection sec = secs[sIdx];
-+            if (sec.hasOnlyAir()) {
-+                this.stoneDepthBelowBase = ly + 1;
-+                return true;
++            if (sIdx != curSIdx) {
++                curSIdx = sIdx;
++                curSec = secs[sIdx];
++                if (curSec.hasOnlyAir()) {
++                    this.stoneDepthBelowBase = ly + 1;
++                    return true;
++                }
++                curFlat = curSec.getFlatIdsOrNull();
++                curSingle = curFlat == null ? curSec.getSingleBlockState() : null;
 +            }
-+            BlockState single = sec.getSingleBlockState();
-+            if (single != null) {
-+                if (!single.isAir() && single.getFluidState().isEmpty()) {
++            if (curFlat != null) {
++                int sid = curFlat[((ly & 15) << 8) | xzOff] & 0xFFFF;
++                if (sid == 0) {
++                    this.stoneDepthBelowBase = ly + 1;
++                    return true;
++                }
++                if (plainSolid[sid]) {
++                    continue;
++                }
++                BlockState bs = byId[sid];
++                if (bs.isAir() || !bs.getFluidState().isEmpty()) {
++                    this.stoneDepthBelowBase = ly + 1;
++                    return true;
++                }
++                continue;
++            }
++            if (curSingle != null) {
++                if (!curSingle.isAir() && curSingle.getFluidState().isEmpty()) {
 +                    int secBot = (sIdx + minSecY) << 4;
 +                    if (secBot < ly) {
 +                        ly = Math.max(secBot, stopY);
@@ -308,7 +336,7 @@ index 51cf799..68c1c60 100644
 +                this.stoneDepthBelowBase = ly + 1;
 +                return true;
 +            }
-+            BlockState bs = sec.getBlockState(lx, ly & 15, lz);
++            BlockState bs = curSec.getBlockState(lx, ly & 15, lz);
 +            if (bs.isAir() || !bs.getFluidState().isEmpty()) {
 +                this.stoneDepthBelowBase = ly + 1;
 +                return true;
@@ -342,7 +370,7 @@ index 51cf799..68c1c60 100644
              this.surfaceSecondary = this.system.getSurfaceSecondary(this.blockX, this.blockZ);
          }
  
-@@ -103,8 +367,41 @@ public final class MaterialRuleContext {
+@@ -103,8 +395,43 @@ public final class MaterialRuleContext {
      }
  
      public Holder<Biome> getBiome() {
@@ -357,26 +385,28 @@ index 51cf799..68c1c60 100644
 +                int l1 = (this.blockY - 2) >> 2;
 +                int i2 = (this.blockZ - 2) >> 2;
 +                Holder<Biome> uniform;
-+                VoronoiCache vc = this.voronoiCache;
-+                if (vc != null) {
-+                    int slot = ((k1 & 3) << 6) | ((i2 & 3) << 4) | (l1 & 15);
-+                    long key = (((long) (k1 & 0x3FFFFFF)) << 38) | (((long) (i2 & 0x3FFFFFF)) << 12) | ((long) (l1 & 0xFFF));
-+                    if (vc.stamps[slot] == this.voronoiStamp && vc.keys[slot] == key) {
-+                        uniform = vc.vals[slot];
++                if (k1 == this.cachedVoronoiX && l1 == this.cachedVoronoiY && i2 == this.cachedVoronoiZ) {
++                    uniform = this.cachedVoronoiBiome;
++                } else {
++                    VoronoiCache vc = this.voronoiCache;
++                    if (vc != null) {
++                        int slot = ((k1 & 3) << 6) | ((i2 & 3) << 4) | (l1 & 15);
++                        long key = (((long) (k1 & 0x3FFFFFF)) << 38) | (((long) (i2 & 0x3FFFFFF)) << 12) | ((long) (l1 & 0xFFF));
++                        if (vc.stamps[slot] == this.voronoiStamp && vc.keys[slot] == key) {
++                            uniform = vc.vals[slot];
++                        } else {
++                            uniform = bm.getUniformVoronoiCellBiome(k1, l1, i2);
++                            vc.stamps[slot] = this.voronoiStamp;
++                            vc.keys[slot] = key;
++                            vc.vals[slot] = uniform;
++                        }
 +                    } else {
 +                        uniform = bm.getUniformVoronoiCellBiome(k1, l1, i2);
-+                        vc.stamps[slot] = this.voronoiStamp;
-+                        vc.keys[slot] = key;
-+                        vc.vals[slot] = uniform;
 +                    }
-+                } else {
-+                    if (k1 != this.cachedVoronoiX || l1 != this.cachedVoronoiY || i2 != this.cachedVoronoiZ) {
-+                        this.cachedVoronoiX = k1;
-+                        this.cachedVoronoiY = l1;
-+                        this.cachedVoronoiZ = i2;
-+                        this.cachedVoronoiBiome = bm.getUniformVoronoiCellBiome(k1, l1, i2);
-+                    }
-+                    uniform = this.cachedVoronoiBiome;
++                    this.cachedVoronoiX = k1;
++                    this.cachedVoronoiY = l1;
++                    this.cachedVoronoiZ = i2;
++                    this.cachedVoronoiBiome = uniform;
 +                }
 +                this.biome = uniform != null ? uniform : bm.getBiome(this.blockX, this.blockY, this.blockZ);
 +            } else {
@@ -385,7 +415,7 @@ index 51cf799..68c1c60 100644
          }
  
          return this.biome;
-@@ -122,7 +419,7 @@ public final class MaterialRuleContext {
+@@ -122,7 +449,7 @@ public final class MaterialRuleContext {
  
              if (i != -1) {
                  if (this.preliminarySurfaceBuffer == null) {
@@ -394,7 +424,7 @@ index 51cf799..68c1c60 100644
                      this.densitySamplers.get(this.system.preliminarySurfaceFunction()).sampleVolume(this.preliminarySurfaceBuffer, this.preliminarySurfaceVolume);
                  }
  
-@@ -141,6 +438,21 @@ public final class MaterialRuleContext {
+@@ -141,8 +468,61 @@ public final class MaterialRuleContext {
          return is3d ? (DoubleSupplier) this.noiseSamplers3d.computeIfAbsent(noiseId, this::createNoiseSampler3d) : (DoubleSupplier) this.noiseSamplers2d.computeIfAbsent(noiseId, this::createNoiseSampler2d);
      }
  
@@ -415,8 +445,48 @@ index 51cf799..68c1c60 100644
 +
      private DoubleSupplier createNoiseSampler2d(ResourceKey<NormalNoise> noiseId) {
          final Noise noise = this.randomState.getOrCreateNoise(noiseId);
++        final DensityVolume pv = this.preliminarySurfaceVolume;
++        if (noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack noiseStack
++                && pv.sizeX() == 16 && pv.sizeZ() == 16
++                && pv.stepBlockX() == 1 && pv.stepBlockZ() == 1) {
++            final int minX = pv.minBlockX();
++            final int minZ = pv.minBlockZ();
++            return new DoubleSupplier() {
++                private long lastUpdateXZ = MaterialRuleContext.this.lastUpdateXZ - 1L;
++                private double lastNoise;
++                private int missCount;
++                private float @Nullable [] chunkRaw;
++
++                public double getAsDouble() {
++                    if (this.lastUpdateXZ != MaterialRuleContext.this.lastUpdateXZ) {
++                        final int bx = MaterialRuleContext.this.blockX;
++                        final int bz = MaterialRuleContext.this.blockZ;
++                        final int dx = bx - minX;
++                        final int dz = bz - minZ;
++                        float[] arr = this.chunkRaw;
++                        if (arr != null) {
++                            this.lastNoise = ((dx | dz) >= 0 && dx < 16 && dz < 16)
++                                    ? (double) arr[dx + (dz << 4)]
++                                    : (double) noise.get((double) bx, 0.0D, (double) bz);
++                        } else if ((dx | dz) >= 0 && dx < 16 && dz < 16 && ++this.missCount >= 4) {
++                            DensityBuffer buf = MaterialRuleContext.this.acquireBuffer(256);
++                            noiseStack.writeToVolume(buf, pv, 1.0D, 0.0D, 1.0F);
++                            arr = buf.rawValues();
++                            this.chunkRaw = arr;
++                            this.lastNoise = (double) arr[dx + (dz << 4)];
++                        } else {
++                            this.lastNoise = (double) noise.get((double) bx, 0.0D, (double) bz);
++                        }
++                        this.lastUpdateXZ = MaterialRuleContext.this.lastUpdateXZ;
++                    }
++                    return this.lastNoise;
++                }
++            };
++        }
  
-@@ -166,6 +478,51 @@ public final class MaterialRuleContext {
+         return new DoubleSupplier() {
+             private long lastUpdateXZ;
+@@ -166,6 +546,51 @@ public final class MaterialRuleContext {
  
      private DoubleSupplier createNoiseSampler3d(ResourceKey<NormalNoise> noiseId) {
          final Noise noise = this.randomState.getOrCreateNoise(noiseId);
@@ -468,7 +538,7 @@ index 51cf799..68c1c60 100644
  
          return new DoubleSupplier() {
              private long lastUpdateY;
-@@ -195,9 +552,28 @@ public final class MaterialRuleContext {
+@@ -195,9 +620,28 @@ public final class MaterialRuleContext {
          DensitySampler.Bound densitysampler_bound = this.densitySamplers.get(function);
  
          if (prefill) {
@@ -498,7 +568,7 @@ index 51cf799..68c1c60 100644
              return () -> {
                  int i = this.expectedVolume.indexOfBlock(this.blockX, this.blockY, this.blockZ);
  
-@@ -210,8 +586,24 @@ public final class MaterialRuleContext {
+@@ -210,6 +654,30 @@ public final class MaterialRuleContext {
          }
      }
  
@@ -510,21 +580,26 @@ index 51cf799..68c1c60 100644
 +        return this.sawBiomeCondition;
 +    }
 +
++    public @Nullable Holder<Biome> compileBiomeOverride() {
++        return this.compileBiomeOverride;
++    }
++
 +    void setCompileBiomeOverride(@Nullable Holder<Biome> biome) {
-+        this.compileBiomeOverride = biome == null ? null : Set.of(biome);
++        this.compileBiomeOverride = biome;
++    }
++
++    public @Nullable Set<Holder<Biome>> compilePossibleBiomesOverride() {
++        return this.compilePossibleBiomesOverride;
 +    }
 +
 +    public void setCompilePossibleBiomesOverride(@Nullable Set<Holder<Biome>> biomes) {
-+        this.compileBiomeOverride = biomes;
++        this.compilePossibleBiomesOverride = biomes;
 +    }
 +
      public @Nullable Set<Holder<Biome>> possibleBiomes() {
--        return this.possibleBiomes;
-+        return this.compileBiomeOverride != null ? this.compileBiomeOverride : this.possibleBiomes;
+         return this.possibleBiomes;
      }
- 
-     public int stoneDepthAbove() {
-@@ -219,7 +611,50 @@ public final class MaterialRuleContext {
+@@ -219,13 +687,87 @@ public final class MaterialRuleContext {
      }
  
      public int stoneDepthBelow() {
@@ -540,21 +615,48 @@ index 51cf799..68c1c60 100644
 +            final int secCount = this.colSecCount;
 +            final int lx = this.colLx;
 +            final int lz = this.colLz;
++            final int xzOff = (lz << 4) | lx;
++            final boolean[] plainSolid = net.minecraft.world.level.chunk.FlatBlockStateIndex.plainSolidTable();
++            final BlockState[] byId = net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable();
 +            final int stopY = this.colWorldMinY - 1;
++            int curSIdx = Integer.MIN_VALUE;
++            net.minecraft.world.level.chunk.LevelChunkSection curSec = null;
++            short[] curFlat = null;
++            BlockState curSingle = null;
 +            for (int ly = y - 1; ly >= stopY; --ly) {
 +                int sIdx = (ly >> 4) - minSecY;
 +                if (sIdx < 0 || sIdx >= secCount) {
 +                    found = ly + 1;
 +                    break;
 +                }
-+                net.minecraft.world.level.chunk.LevelChunkSection sec = secs[sIdx];
-+                if (sec.hasOnlyAir()) {
-+                    found = ly + 1;
-+                    break;
++                if (sIdx != curSIdx) {
++                    curSIdx = sIdx;
++                    curSec = secs[sIdx];
++                    if (curSec.hasOnlyAir()) {
++                        found = ly + 1;
++                        break;
++                    }
++                    curFlat = curSec.getFlatIdsOrNull();
++                    curSingle = curFlat == null ? curSec.getSingleBlockState() : null;
 +                }
-+                BlockState single = sec.getSingleBlockState();
-+                if (single != null) {
-+                    if (!single.isAir() && single.getFluidState().isEmpty()) {
++                if (curFlat != null) {
++                    int sid = curFlat[((ly & 15) << 8) | xzOff] & 0xFFFF;
++                    if (sid == 0) {
++                        found = ly + 1;
++                        break;
++                    }
++                    if (plainSolid[sid]) {
++                        continue;
++                    }
++                    BlockState bs = byId[sid];
++                    if (bs.isAir() || !bs.getFluidState().isEmpty()) {
++                        found = ly + 1;
++                        break;
++                    }
++                    continue;
++                }
++                if (curSingle != null) {
++                    if (!curSingle.isAir() && curSingle.getFluidState().isEmpty()) {
 +                        int secBot = (sIdx + minSecY) << 4;
 +                        if (secBot < ly) {
 +                            ly = secBot;
@@ -564,7 +666,7 @@ index 51cf799..68c1c60 100644
 +                    found = ly + 1;
 +                    break;
 +                }
-+                BlockState bs = sec.getBlockState(lx, ly & 15, lz);
++                BlockState bs = curSec.getBlockState(lx, ly & 15, lz);
 +                if (bs.isAir() || !bs.getFluidState().isEmpty()) {
 +                    found = ly + 1;
 +                    break;
@@ -576,7 +678,17 @@ index 51cf799..68c1c60 100644
      }
  
      public int surfaceDepth() {
-@@ -266,7 +701,7 @@ public final class MaterialRuleContext {
+         return this.surfaceDepth;
+     }
+ 
++    public long lastUpdateXZ() {
++        return this.lastUpdateXZ;
++    }
++
+     public int waterHeight() {
+         return this.waterHeight;
+     }
+@@ -266,7 +808,7 @@ public final class MaterialRuleContext {
  
          protected final MaterialRuleContext context;
          private long lastUpdate;
@@ -585,7 +697,7 @@ index 51cf799..68c1c60 100644
  
          protected LazyXZCondition(MaterialRuleContext context) {
              this.context = context;
-@@ -278,11 +713,7 @@ public final class MaterialRuleContext {
+@@ -278,11 +820,7 @@ public final class MaterialRuleContext {
              long i = this.context.lastUpdateXZ;
  
              if (i == this.lastUpdate) {
@@ -598,7 +710,7 @@ index 51cf799..68c1c60 100644
              } else {
                  this.lastUpdate = i;
                  this.result = this.compute();
-@@ -297,7 +728,7 @@ public final class MaterialRuleContext {
+@@ -297,7 +835,7 @@ public final class MaterialRuleContext {
  
          protected final MaterialRuleContext context;
          private long lastUpdate;
@@ -607,7 +719,7 @@ index 51cf799..68c1c60 100644
  
          protected LazyYCondition(MaterialRuleContext context) {
              this.context = context;
-@@ -309,11 +740,7 @@ public final class MaterialRuleContext {
+@@ -309,11 +847,7 @@ public final class MaterialRuleContext {
              long i = this.context.lastUpdateY;
  
              if (i == this.lastUpdate) {

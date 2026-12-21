@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java b/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
-index da7a73e..c7df3c0 100644
+index da7a73e..4537a47 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/condition/BiomeCondition.java
-@@ -22,21 +22,77 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
+@@ -22,21 +22,85 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
          return BiomeCondition.CODEC;
      }
  
@@ -53,8 +53,16 @@ index da7a73e..c7df3c0 100644
 +
      @Override
      public ConditionEvaluator compile(MaterialRuleContext ruleContext) {
-+        ruleContext.markSawBiomeCondition();
-         Set<Holder<Biome>> set = ruleContext.possibleBiomes();
+-        Set<Holder<Biome>> set = ruleContext.possibleBiomes();
++        // PillowMC: per-biome specialization folds BiomeCondition into ALWAYS_TRUE / ALWAYS_FALSE
++        Holder<Biome> override = ruleContext.compileBiomeOverride();
++        if (override != null) {
++            return this.biomes.contains(override) ? ConditionEvaluator.ALWAYS_TRUE : ConditionEvaluator.ALWAYS_FALSE;
++        }
++        Set<Holder<Biome>> set = ruleContext.compilePossibleBiomesOverride();
++        if (set == null) {
++            set = ruleContext.possibleBiomes();
++        }
  
          if (set != null) {
              if (this.canNeverMatch(set)) {
@@ -71,6 +79,7 @@ index da7a73e..c7df3c0 100644
 +                return ConditionEvaluator.ALWAYS_TRUE;
 +            }
 +
++            ruleContext.markSawBiomeCondition();
 +            // Fork optimization: specialize to the exact subset of chunk biomes that match (usually 1 or 2!)
 +            // eliminating ImmutableCollections$SetN.probe() hash lookups per block.
 +            java.util.ArrayList<Holder<Biome>> matched = new java.util.ArrayList<>(4);
@@ -86,7 +95,7 @@ index da7a73e..c7df3c0 100644
              }
          }
  
-@@ -49,6 +105,11 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
+@@ -49,6 +113,11 @@ public record BiomeCondition(HolderSet<Biome> biomes) implements MaterialConditi
              protected boolean compute() {
                  return BiomeCondition.this.biomes.contains(this.context.getBiome());
              }

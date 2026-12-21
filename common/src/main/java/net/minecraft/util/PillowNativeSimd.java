@@ -94,6 +94,8 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_DENSITY_LERP;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_BLEND_SHRUNK;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_SCAN_Y;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_LEGACY_NORMAL_Y_SLICE_D;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_LEGACY_BLENDED_Y_SLICE_D;
 
     static {
         boolean ok = false;
@@ -132,6 +134,8 @@ public final class PillowNativeSimd {
         MethodHandle mhDensityLerp = null;
         MethodHandle mhRangeBlendShrunk = null;
         MethodHandle mhRangeScanY = null;
+        MethodHandle mhLegacyNormalYSliceD = null;
+        MethodHandle mhLegacyBlendedYSliceD = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -652,6 +656,27 @@ public final class PillowNativeSimd {
                             ), criticalHeap);
                         }
 
+                        MemorySegment legacyNormSym = lookup.find("pillow_normal_noise_y_slice_d").orElse(null);
+                        if (legacyNormSym != null) {
+                            mhLegacyNormalYSliceD = linker.downcallHandle(legacyNormSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.ADDRESS, // descPtr
+                                    ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // baseX, baseZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // y0, yStep, count
+                                    ValueLayout.JAVA_DOUBLE // yScale
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment legacyBlendSym = lookup.find("pillow_blended_noise_y_slice_d").orElse(null);
+                        if (legacyBlendSym != null) {
+                            mhLegacyBlendedYSliceD = linker.downcallHandle(legacyBlendSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.ADDRESS, // descPtr
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // blockX, blockZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT // y0, yStep, count
+                            ), criticalHeap);
+                        }
+
                         resolvedLookup = lookup;
                         ok = true;
                         if ((isa & ISA_AVX512) != 0) {
@@ -696,6 +721,8 @@ public final class PillowNativeSimd {
                 mhDensityLerp = null;
                 mhRangeBlendShrunk = null;
                 mhRangeScanY = null;
+                mhLegacyNormalYSliceD = null;
+                mhLegacyBlendedYSliceD = null;
             }
         }
 
@@ -735,6 +762,8 @@ public final class PillowNativeSimd {
         MH_DENSITY_LERP = mhDensityLerp;
         MH_RANGE_BLEND_SHRUNK = mhRangeBlendShrunk;
         MH_RANGE_SCAN_Y = mhRangeScanY;
+        MH_LEGACY_NORMAL_Y_SLICE_D = mhLegacyNormalYSliceD;
+        MH_LEGACY_BLENDED_Y_SLICE_D = mhLegacyBlendedYSliceD;
     }
 
     static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
@@ -2873,6 +2902,206 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(dst));
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_pack_light_nibbles failed", t);
+        }
+    }
+
+    public static final int LEGACY_MAX_Y_COUNT = 512;
+    public static final int LEGACY_MAX_OCTAVES = 32;
+
+    public static boolean hasLegacyNormalYSliceD() {
+        return AVAILABLE && MH_LEGACY_NORMAL_Y_SLICE_D != null;
+    }
+
+    public static boolean hasLegacyBlendedYSliceD() {
+        return AVAILABLE && MH_LEGACY_BLENDED_Y_SLICE_D != null;
+    }
+
+    public static final class LegacyNormalDesc {
+        final MemorySegment segment;
+        final int totalOctaves;
+
+        private LegacyNormalDesc(MemorySegment segment, int totalOctaves) {
+            this.segment = segment;
+            this.totalOctaves = totalOctaves;
+        }
+    }
+
+    public static final class LegacyBlendedDesc {
+        final MemorySegment segment;
+
+        private LegacyBlendedDesc(MemorySegment segment) {
+            this.segment = segment;
+        }
+    }
+
+    public static @org.jspecify.annotations.Nullable LegacyNormalDesc createLegacyNormalDesc(
+            int firstCount,
+            int secondCount,
+            double valueFactor,
+            double secondInputScale,
+            double[] xo,
+            double[] yo,
+            double[] zo,
+            double[] inputFactors,
+            double[] amplitudes,
+            double[] valueFactors,
+            int[][] perms512) {
+        if (!hasLegacyNormalYSliceD()) {
+            return null;
+        }
+        int total = firstCount + secondCount;
+        if (firstCount < 0 || firstCount > LEGACY_MAX_OCTAVES
+                || secondCount < 0 || secondCount > LEGACY_MAX_OCTAVES
+                || total <= 0 || xo == null || yo == null || zo == null
+                || inputFactors == null || amplitudes == null || valueFactors == null || perms512 == null
+                || xo.length < total || yo.length < total || zo.length < total
+                || inputFactors.length < total || amplitudes.length < total
+                || valueFactors.length < total || perms512.length < total) {
+            return null;
+        }
+        final long octaveStride = 560L;
+        final long totalBytes = 24L + (long) total * octaveStride;
+        MemorySegment seg = Arena.ofAuto().allocate(totalBytes, 8L);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 0L, firstCount);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 4L, secondCount);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 8L, valueFactor);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 16L, secondInputScale);
+        for (int o = 0; o < total; ++o) {
+            int[] p = perms512[o];
+            if (p == null || p.length < 512) {
+                return null;
+            }
+            long base = 24L + (long) o * octaveStride;
+            seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base, xo[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 8L, yo[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 16L, zo[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 24L, inputFactors[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 32L, amplitudes[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 40L, valueFactors[o]);
+            for (int i = 0; i < 512; ++i) {
+                seg.set(ValueLayout.JAVA_BYTE, base + 48L + i, (byte) (p[i] & 0xFF));
+            }
+        }
+        return new LegacyNormalDesc(seg, total);
+    }
+
+    public static @org.jspecify.annotations.Nullable LegacyBlendedDesc createLegacyBlendedDesc(
+            double xzMultiplier,
+            double yMultiplier,
+            double xzFactor,
+            double yFactor,
+            double smearYMultiplier,
+            double mainSmearYMultiplier,
+            int mainMask,
+            int minMask,
+            int maxMask,
+            double[] xo40,
+            double[] yo40,
+            double[] zo40,
+            int[][] perms40) {
+        if (!hasLegacyBlendedYSliceD()) {
+            return null;
+        }
+        if (xo40 == null || yo40 == null || zo40 == null || perms40 == null
+                || xo40.length < 40 || yo40.length < 40 || zo40.length < 40 || perms40.length < 40) {
+            return null;
+        }
+        final long octaveStride = 536L;
+        final long totalBytes = 64L + 40L * octaveStride;
+        MemorySegment seg = Arena.ofAuto().allocate(totalBytes, 8L);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 0L, xzMultiplier);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 8L, yMultiplier);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 16L, xzFactor);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 24L, yFactor);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 32L, smearYMultiplier);
+        seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, 40L, mainSmearYMultiplier);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 48L, mainMask);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 52L, minMask);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 56L, maxMask);
+        seg.set(ValueLayout.JAVA_INT_UNALIGNED, 60L, 0);
+        for (int o = 0; o < 40; ++o) {
+            long base = 64L + (long) o * octaveStride;
+            int[] p = perms40[o];
+            boolean enabled = (o < 8)
+                    ? ((mainMask & (1 << o)) != 0)
+                    : (o < 24 ? ((minMask & (1 << (o - 8))) != 0) : ((maxMask & (1 << (o - 24))) != 0));
+            if (enabled && p == null) {
+                return null;
+            }
+            if (p != null) {
+                if (p.length < 512) {
+                    return null;
+                }
+                seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base, xo40[o]);
+                seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 8L, yo40[o]);
+                seg.set(ValueLayout.JAVA_DOUBLE_UNALIGNED, base + 16L, zo40[o]);
+                for (int i = 0; i < 512; ++i) {
+                    seg.set(ValueLayout.JAVA_BYTE, base + 24L + i, (byte) (p[i] & 0xFF));
+                }
+            }
+        }
+        return new LegacyBlendedDesc(seg);
+    }
+
+    public static void legacyNormalYSliceD(
+            double[] out,
+            LegacyNormalDesc desc,
+            double baseX,
+            double baseZ,
+            int y0,
+            int yStep,
+            int count,
+            double yScale) {
+        if (!hasLegacyNormalYSliceD()) {
+            throw new IllegalStateException("pillow_normal_noise_y_slice_d unavailable");
+        }
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(desc, "desc");
+        if (count <= 0 || count > LEGACY_MAX_Y_COUNT || out.length < count) {
+            throw new IllegalArgumentException("Invalid count/out length for legacyNormalYSliceD: " + count);
+        }
+        try {
+            MH_LEGACY_NORMAL_Y_SLICE_D.invokeExact(
+                    MemorySegment.ofArray(out),
+                    desc.segment,
+                    baseX,
+                    baseZ,
+                    y0,
+                    yStep,
+                    count,
+                    yScale);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_normal_noise_y_slice_d failed", t);
+        }
+    }
+
+    public static void legacyBlendedYSliceD(
+            double[] out,
+            LegacyBlendedDesc desc,
+            int blockX,
+            int blockZ,
+            int y0,
+            int yStep,
+            int count) {
+        if (!hasLegacyBlendedYSliceD()) {
+            throw new IllegalStateException("pillow_blended_noise_y_slice_d unavailable");
+        }
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(desc, "desc");
+        if (count <= 0 || count > LEGACY_MAX_Y_COUNT || out.length < count) {
+            throw new IllegalArgumentException("Invalid count/out length for legacyBlendedYSliceD: " + count);
+        }
+        try {
+            MH_LEGACY_BLENDED_Y_SLICE_D.invokeExact(
+                    MemorySegment.ofArray(out),
+                    desc.segment,
+                    blockX,
+                    blockZ,
+                    y0,
+                    yStep,
+                    count);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_blended_noise_y_slice_d failed", t);
         }
     }
 

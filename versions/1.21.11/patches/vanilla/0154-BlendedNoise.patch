@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
-index d67bea5..10daf82 100644
+index d67bea5..0c0c45f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
 @@ -11,6 +11,7 @@ import net.minecraft.util.Mth;
@@ -10,7 +10,7 @@ index d67bea5..10daf82 100644
  
  public class BlendedNoise implements DensityFunction.SimpleFunction {
  
-@@ -29,14 +30,31 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+@@ -29,18 +30,62 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          })).apply(instance, BlendedNoise::createUnseeded);
      });
      public static final KeyDispatchDataCodec<BlendedNoise> CODEC = KeyDispatchDataCodec.<BlendedNoise>of(BlendedNoise.DATA_CODEC);
@@ -42,7 +42,38 @@ index d67bea5..10daf82 100644
      private final double maxValue;
      private final double xzScale;
      private final double yScale;
-@@ -49,6 +67,16 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+ 
++    private static final class SliceScratch {
++        double[] d1 = new double[64];
++        double[] d4 = new double[64];
++        double[] d10 = new double[64];
++        double[] d12 = new double[64];
++        double[] d8 = new double[64];
++        double[] d9 = new double[64];
++        int[] minIndices = new int[64];
++        int[] maxIndices = new int[64];
++
++        void ensure(int len) {
++            if (this.d1.length < len) {
++                int cap = Math.max(len, this.d1.length << 1);
++                this.d1 = new double[cap];
++                this.d4 = new double[cap];
++                this.d10 = new double[cap];
++                this.d12 = new double[cap];
++                this.d8 = new double[cap];
++                this.d9 = new double[cap];
++                this.minIndices = new int[cap];
++                this.maxIndices = new int[cap];
++            }
++        }
++    }
++
++    private static final net.minecraft.util.IdleScratch<SliceScratch> SLICE_SCRATCH = new net.minecraft.util.IdleScratch<>(SliceScratch::new);
++
+     public static BlendedNoise createUnseeded(double xzScale, double yScale, double xzFactor, double yFactor, double smearScaleMultiplier) {
+         return new BlendedNoise(new XoroshiroRandomSource(0L), xzScale, yScale, xzFactor, yFactor, smearScaleMultiplier);
+     }
+@@ -49,6 +94,16 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          this.minLimitNoise = minLimitNoise;
          this.maxLimitNoise = maxLimitNoise;
          this.mainNoise = mainNoise;
@@ -59,7 +90,7 @@ index d67bea5..10daf82 100644
          this.xzScale = xzScale;
          this.yScale = yScale;
          this.xzFactor = xzFactor;
-@@ -56,6 +84,8 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+@@ -56,6 +111,8 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          this.smearScaleMultiplier = smearScaleMultiplier;
          this.xzMultiplier = 684.412D * this.xzScale;
          this.yMultiplier = 684.412D * this.yScale;
@@ -68,7 +99,7 @@ index d67bea5..10daf82 100644
          this.maxValue = minLimitNoise.maxBrokenValue(this.yMultiplier);
      }
  
-@@ -76,56 +106,72 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+@@ -76,56 +133,184 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          double d3 = d0 / this.xzFactor;
          double d4 = d1 / this.yFactor;
          double d5 = d2 / this.xzFactor;
@@ -106,20 +137,7 @@ index d67bea5..10daf82 100644
          boolean flag2 = d12 <= 0.0D;
 +        double d8 = 0.0D;
 +        double d9 = 0.0D;
- 
--        d11 = 1.0D;
--
--        for (int j = 0; j < 16; ++j) {
--            double d13 = PerlinNoise.wrap(d0 * d11);
--            double d14 = PerlinNoise.wrap(d1 * d11);
--            double d15 = PerlinNoise.wrap(d2 * d11);
--            double d16 = d6 * d11;
--
--            if (!flag1) {
--                ImprovedNoise improvednoise1 = this.minLimitNoise.getOctaveNoise(j);
--
--                if (improvednoise1 != null) {
--                    d8 += improvednoise1.noise(d13, d14, d15, d16, d1 * d11) / d11;
++
 +        if (!flag1 && !flag2) {
 +            ImprovedNoise[] minArr = this.minOctaves;
 +            ImprovedNoise[] maxArr = this.maxOctaves;
@@ -138,14 +156,8 @@ index d67bea5..10daf82 100644
 +                ImprovedNoise maxNoise = maxArr[j];
 +                if (maxNoise != null) {
 +                    d9 += maxNoise.noise(d13, d14, d15, d16, scaledY) * invScale;
-                 }
-             }
--
--            if (!flag2) {
--                ImprovedNoise improvednoise2 = this.maxLimitNoise.getOctaveNoise(j);
--
--                if (improvednoise2 != null) {
--                    d9 += improvednoise2.noise(d13, d14, d15, d16, d1 * d11) / d11;
++                }
++            }
 +        } else if (!flag1) {
 +            ImprovedNoise[] minArr = this.minOctaves;
 +            for (int j = 0; j < 16; ++j) {
@@ -164,6 +176,131 @@ index d67bea5..10daf82 100644
 +                    double scale = scales[j];
 +                    double scaledY = d1 * scale;
 +                    d9 += maxNoise.noise(PerlinNoise.wrap(d0 * scale), PerlinNoise.wrap(scaledY), PerlinNoise.wrap(d2 * scale), d6 * scale, scaledY) * invScales[j];
++                }
++            }
++        }
+ 
+-        d11 = 1.0D;
++        return Mth.clampedLerp(d12, d8 * (1.0D / 512.0D), d9 * (1.0D / 512.0D)) * (1.0D / 128.0D);
++    }
+ 
+-        for (int j = 0; j < 16; ++j) {
+-            double d13 = PerlinNoise.wrap(d0 * d11);
+-            double d14 = PerlinNoise.wrap(d1 * d11);
+-            double d15 = PerlinNoise.wrap(d2 * d11);
+-            double d16 = d6 * d11;
++    @Override
++    public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++        if (contextProvider instanceof net.minecraft.world.level.levelgen.NoiseChunk.SliceFillingContext sliceCtx) {
++            int len = output.length;
++            if (len > 0 && len == sliceCtx.sliceLen()) {
++                this.fillYSlicePureJava(output, sliceCtx.blockX(), sliceCtx.blockZ(), sliceCtx.startBlockY(), sliceCtx.stepBlockY(), len);
++                sliceCtx.afterFastFill();
++                return;
++            }
++        }
++        contextProvider.fillAllDirectly(output, this);
++    }
+ 
+-            if (!flag1) {
+-                ImprovedNoise improvednoise1 = this.minLimitNoise.getOctaveNoise(j);
++    // PillowMC: pure-Java X/Z-hoisted Y-slice kernel with masked min/max octaves (zero per-call allocs, bit-exact IEEE-754 parity with compute())
++    private void fillYSlicePureJava(double[] output, int blockX, int blockZ, int startY, int stepY, int len) {
++        SliceScratch sc = SLICE_SCRATCH.get();
++        sc.ensure(len);
++        double[] d1Arr = sc.d1;
++        double[] d4Arr = sc.d4;
++        double[] d10Arr = sc.d10;
++        double[] d12Arr = sc.d12;
++        double[] d8Arr = sc.d8;
++        double[] d9Arr = sc.d9;
++        int[] minIdx = sc.minIndices;
++        int[] maxIdx = sc.maxIndices;
+ 
+-                if (improvednoise1 != null) {
+-                    d8 += improvednoise1.noise(d13, d14, d15, d16, d1 * d11) / d11;
+-                }
++        double d0 = (double) blockX * this.xzMultiplier;
++        double d2 = (double) blockZ * this.xzMultiplier;
++        double d3 = d0 / this.xzFactor;
++        double d5 = d2 / this.xzFactor;
++        double d6 = this.smearYMultiplier;
++        double d7 = this.mainSmearYMultiplier;
++        double yMult = this.yMultiplier;
++        double yFac = this.yFactor;
++
++        for (int i = 0; i < len; ++i) {
++            double d1 = (double) ((long) startY + (long) i * (long) stepY) * yMult;
++            d1Arr[i] = d1;
++            d4Arr[i] = d1 / yFac;
++            d10Arr[i] = 0.0D;
++        }
++
++        double[] scales = OCTAVE_SCALES;
++        double[] invScales = OCTAVE_INV_SCALES;
++        ImprovedNoise[] main = this.mainOctaves;
++        for (int o = 0; o < 8; ++o) {
++            ImprovedNoise oct = main[o];
++            if (oct != null) {
++                double scale = scales[o];
++                oct.addYSliceSmearedHoisted(
++                        d10Arr,
++                        PerlinNoise.wrap(d3 * scale),
++                        PerlinNoise.wrap(d5 * scale),
++                        d4Arr,
++                        scale,
++                        d7 * scale,
++                        invScales[o],
++                        len);
+             }
++        }
+ 
+-            if (!flag2) {
+-                ImprovedNoise improvednoise2 = this.maxLimitNoise.getOctaveNoise(j);
++        int minCount = 0;
++        int maxCount = 0;
++        for (int i = 0; i < len; ++i) {
++            double d12 = (d10Arr[i] / 10.0D + 1.0D) * 0.5D;
++            d12Arr[i] = d12;
++            d8Arr[i] = 0.0D;
++            d9Arr[i] = 0.0D;
++            if (!(d12 >= 1.0D)) {
++                minIdx[minCount++] = i;
++            }
++            if (!(d12 <= 0.0D)) {
++                maxIdx[maxCount++] = i;
++            }
++        }
+ 
+-                if (improvednoise2 != null) {
+-                    d9 += improvednoise2.noise(d13, d14, d15, d16, d1 * d11) / d11;
++        if (minCount > 0 || maxCount > 0) {
++            ImprovedNoise[] minArr = this.minOctaves;
++            ImprovedNoise[] maxArr = this.maxOctaves;
++            for (int o = 0; o < 16; ++o) {
++                ImprovedNoise minOct = minCount > 0 ? minArr[o] : null;
++                ImprovedNoise maxOct = maxCount > 0 ? maxArr[o] : null;
++                if (minOct == null && maxOct == null) {
++                    continue;
++                }
++                double scale = scales[o];
++                double invScale = invScales[o];
++                double xWrapped = PerlinNoise.wrap(d0 * scale);
++                double zWrapped = PerlinNoise.wrap(d2 * scale);
++                double yScaleOct = d6 * scale;
++                if (minOct != null) {
++                    if (minCount == len) {
++                        minOct.addYSliceSmearedHoisted(d8Arr, xWrapped, zWrapped, d1Arr, scale, yScaleOct, invScale, len);
++                    } else {
++                        minOct.addYSliceSmearedHoistedIndexed(d8Arr, xWrapped, zWrapped, d1Arr, scale, yScaleOct, invScale, minIdx, minCount);
++                    }
++                }
++                if (maxOct != null) {
++                    if (maxCount == len) {
++                        maxOct.addYSliceSmearedHoisted(d9Arr, xWrapped, zWrapped, d1Arr, scale, yScaleOct, invScale, len);
++                    } else {
++                        maxOct.addYSliceSmearedHoistedIndexed(d9Arr, xWrapped, zWrapped, d1Arr, scale, yScaleOct, invScale, maxIdx, maxCount);
++                    }
                  }
              }
 -
@@ -171,7 +308,9 @@ index d67bea5..10daf82 100644
          }
  
 -        return Mth.clampedLerp(d12, d8 / 512.0D, d9 / 512.0D) / 128.0D;
-+        return Mth.clampedLerp(d12, d8 * (1.0D / 512.0D), d9 * (1.0D / 512.0D)) * (1.0D / 128.0D);
++        for (int i = 0; i < len; ++i) {
++            output[i] = Mth.clampedLerp(d12Arr[i], d8Arr[i] * (1.0D / 512.0D), d9Arr[i] * (1.0D / 512.0D)) * (1.0D / 128.0D);
++        }
      }
  
      @Override

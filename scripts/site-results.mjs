@@ -492,3 +492,32 @@ export function pi4Series(pi4) {
     }
   };
 }
+
+// Keep a slot for each release. Missing measurements stay null, even when the
+// estimator can use the independently measured 26.3 reference as a proxy.
+export function versionRates(report, versions) {
+  const rows = report?.versions ?? report?.results ?? report ?? {};
+  return versions.map(minecraft => {
+    const row = Array.isArray(rows)
+      ? rows.find(item => (item.minecraft ?? item.version) === minecraft)
+      : rows[minecraft];
+    const measured = row?.pregen ?? row?.generation ?? row;
+    const cps = measured?.cps ?? measured?.chunks_per_second ?? row?.pregen_cps ?? null;
+    if (cps !== null) assert.ok(Number.isFinite(cps) && cps > 0, 'Invalid pregen rate for ' + minecraft);
+    return { minecraft, cps };
+  });
+}
+
+// Public comparison sets use the same sample checks as the original memory
+// study, with only the three engines shared by both heap sizes plus Paper.
+export function publicMemory(results, small = false) {
+  const engines = small ? jvms : [...jvms, 'paper'];
+  const phases = samplePss(results, engines);
+  phases.peak = Object.fromEntries(engines.map(name => {
+    const {runs, median_mib} = results.builds[name];
+    const measured = median(runs.map(run => run.peak_rss_kib)) / 1024;
+    assert.ok(Math.abs(measured - median_mib.peak_rss) <= 0.00501, 'Peak memory mismatch');
+    return [name, median_mib.peak_rss];
+  }));
+  return phases;
+}

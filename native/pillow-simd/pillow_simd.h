@@ -547,6 +547,25 @@ PILLOW_API int32_t pillow_ore_place_columns_264(
         int32_t *outUsedCount,
         int32_t *outStatus);
 
+PILLOW_API void pillow_normal_noise_y_slice_d(
+        double *out,
+        const void *descPtr,
+        double baseX,
+        double baseZ,
+        int32_t y0,
+        int32_t yStep,
+        int32_t count,
+        double yScale);
+
+PILLOW_API void pillow_blended_noise_y_slice_d(
+        double *out,
+        const void *descPtr,
+        int32_t blockX,
+        int32_t blockZ,
+        int32_t y0,
+        int32_t yStep,
+        int32_t count);
+
 /**
  * Hardware AES-128/CFB8 via upstream Mbed TLS 3.6 LTS (Apache-2.0).
  * Activates only when constant-time hardware AES-NI or ARMv8 Crypto CE is present.

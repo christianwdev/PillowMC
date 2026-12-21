@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
-index 361d5f8..eab7965 100644
+index 361d5f8..0dbecc7 100644
 --- a/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
 +++ b/src/main/java/net/minecraft/world/level/biome/MultiNoiseBiomeSource.java
 @@ -13,6 +13,7 @@ import net.minecraft.core.Holder;
@@ -40,8 +40,152 @@ index 361d5f8..eab7965 100644
      }
  
      @Override
-@@ -63,7 +70,15 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+@@ -61,9 +68,159 @@ public class MultiNoiseBiomeSource extends BiomeSource {
+         return optional.isPresent() && ((Holder) optional.get()).is(expected);
+     }
  
++    private static final class ColumnScratch {
++        boolean inUse;
++        final long[] t0 = new long[16];
++        final long[] t1 = new long[16];
++        final long[] t2 = new long[16];
++        final long[] t3 = new long[16];
++        final long[] t5 = new long[16];
++        @SuppressWarnings("unchecked")
++        final Holder<Biome>[] cached2D = new Holder[16];
++        final int[] g0Node = new int[16];
++        final long[] g0D5 = new long[16];
++        final boolean[] g0Tied = new boolean[16];
++        final byte[] g0TiedB = new byte[16];
++        final int[] g1Node = new int[16];
++        final long[] g1D5 = new long[16];
++        final boolean[] g1Tied = new boolean[16];
++        final byte[] g1TiedB = new byte[16];
++        long[] excD5 = new long[128];
++        final int[] prevGroupHints = new int[]{-1, -1};
++        final int[] sharedHint = new int[]{-1};
++
++        void ensure(int excLen) {
++            int needed = 16 * excLen;
++            if (this.excD5.length < needed) {
++                this.excD5 = new long[needed];
++            }
++            java.util.Arrays.fill(this.g0Node, -1);
++            this.prevGroupHints[0] = -1;
++            this.prevGroupHints[1] = -1;
++            this.sharedHint[0] = -1;
++        }
++
++        void release() {
++            java.util.Arrays.fill(this.cached2D, null);
++        }
++    }
++
++    private static final net.minecraft.util.IdleScratch<ColumnScratch> COLUMN_SCRATCH = new net.minecraft.util.IdleScratch<>(ColumnScratch::new);
++
++    // PillowMC: 2D-hoisted + native 5D-batched chunk biome filling (96x fewer climate noise evals, zero RTree traversal per Y!)
++    public boolean fillChunkBiomesFast(net.minecraft.world.level.chunk.ChunkAccess chunk, Climate.Sampler sampler) {
++        DensityFunction tempFn = sampler.temperature();
++        DensityFunction humFn = sampler.humidity();
++        DensityFunction contFn = sampler.continentalness();
++        DensityFunction eroFn = sampler.erosion();
++        DensityFunction depthFn = sampler.depth();
++        DensityFunction weirdFn = sampler.weirdness();
++        if (!net.minecraft.world.level.levelgen.DensityFunctions.isYIndependent(tempFn)
++                || !net.minecraft.world.level.levelgen.DensityFunctions.isYIndependent(humFn)
++                || !net.minecraft.world.level.levelgen.DensityFunctions.isYIndependent(contFn)
++                || !net.minecraft.world.level.levelgen.DensityFunctions.isYIndependent(eroFn)
++                || !net.minecraft.world.level.levelgen.DensityFunctions.isYIndependent(weirdFn)) {
++            return false;
++        }
++        final boolean depth2D = net.minecraft.world.level.levelgen.DensityFunctions.isYIndependent(depthFn);
++        final Climate.ParameterList<Holder<Biome>> params = this.parameters();
++        final net.minecraft.world.level.ChunkPos chunkpos = chunk.getPos();
++        final int minQuartX = QuartPos.fromBlock(chunkpos.getMinBlockX());
++        final int minQuartZ = QuartPos.fromBlock(chunkpos.getMinBlockZ());
++        final ColumnScratch pooled = COLUMN_SCRATCH.get();
++        final ColumnScratch sc;
++        if (!pooled.inUse) {
++            pooled.inUse = true;
++            sc = pooled;
++        } else {
++            sc = new ColumnScratch();
++        }
++        try {
++            final boolean useDepthGroups = !depth2D && params.hasColumnDepthGroups();
++            final int excLen = useDepthGroups ? params.depthGroupExceptionCount() : 0;
++            sc.ensure(excLen);
++            final long[] t0Arr = sc.t0;
++            final long[] t1Arr = sc.t1;
++            final long[] t2Arr = sc.t2;
++            final long[] t3Arr = sc.t3;
++            final long[] t5Arr = sc.t5;
++            final int[] sharedHint = sc.sharedHint;
++            for (int dz = 0; dz < 4; ++dz) {
++                int bz = QuartPos.toBlock(minQuartZ + dz);
++                int row = dz << 2;
++                for (int dx = 0; dx < 4; ++dx) {
++                    int bx = QuartPos.toBlock(minQuartX + dx);
++                    int col = row | dx;
++                    DensityFunction.SinglePointContext ctx = new DensityFunction.SinglePointContext(bx, 0, bz);
++                    long t0 = Climate.quantizeCoord((float) tempFn.compute(ctx));
++                    long t1 = Climate.quantizeCoord((float) humFn.compute(ctx));
++                    long t2 = Climate.quantizeCoord((float) contFn.compute(ctx));
++                    long t3 = Climate.quantizeCoord((float) eroFn.compute(ctx));
++                    long t5 = Climate.quantizeCoord((float) weirdFn.compute(ctx));
++                    if (depth2D) {
++                        long t4 = Climate.quantizeCoord((float) depthFn.compute(ctx));
++                        sc.cached2D[col] = params.findValueRawWithHint(t0, t1, t2, t3, t4, t5, sharedHint);
++                    } else {
++                        t0Arr[col] = t0;
++                        t1Arr[col] = t1;
++                        t2Arr[col] = t2;
++                        t3Arr[col] = t3;
++                        t5Arr[col] = t5;
++                    }
++                }
++            }
++            if (useDepthGroups) {
++                if (!params.prepareColumns5DNative(t0Arr, t1Arr, t2Arr, t3Arr, t5Arr, 16,
++                        sc.g0Node, sc.g0D5, sc.g0Tied, sc.g0TiedB,
++                        sc.g1Node, sc.g1D5, sc.g1Tied, sc.g1TiedB,
++                        sc.excD5, sc.prevGroupHints)) {
++                    for (int col = 0; col < 16; ++col) {
++                        params.prepareColumn5D(col, t0Arr[col], t1Arr[col], t2Arr[col], t3Arr[col], t5Arr[col],
++                                sc.g0Node, sc.g0D5, sc.g0Tied, sc.g1Node, sc.g1D5, sc.g1Tied, sc.excD5, sc.prevGroupHints);
++                    }
++                }
++            }
++            final BiomeResolver fastResolver = (qx, qy, qz, s) -> {
++                int col = (qx - minQuartX) | ((qz - minQuartZ) << 2);
++                if (depth2D) {
++                    return sc.cached2D[col];
++                }
++                long t4 = Climate.quantizeCoord((float) depthFn.compute(
++                        new DensityFunction.SinglePointContext(QuartPos.toBlock(qx), QuartPos.toBlock(qy), QuartPos.toBlock(qz))));
++                if (useDepthGroups) {
++                    Holder<Biome> fast = params.lookupPreparedColumn(col, t4,
++                            sc.g0Node, sc.g0D5, sc.g0Tied, sc.g1Node, sc.g1D5, sc.g1Tied, sc.excD5, sharedHint);
++                    if (fast != null) {
++                        return fast;
++                    }
++                }
++                return params.findValueRawWithHint(t0Arr[col], t1Arr[col], t2Arr[col], t3Arr[col], t4, t5Arr[col], sharedHint);
++            };
++            net.minecraft.world.level.LevelHeightAccessor heightAccessor = chunk.getHeightAccessorForGeneration();
++            for (int secY = heightAccessor.getMinSectionY(); secY <= heightAccessor.getMaxSectionY(); ++secY) {
++                net.minecraft.world.level.chunk.LevelChunkSection sec = chunk.getSection(chunk.getSectionIndexFromSectionY(secY));
++                sec.fillBiomesFromNoise(fastResolver, sampler, minQuartX, QuartPos.fromSection(secY), minQuartZ);
++            }
++            return true;
++        } finally {
++            sc.release();
++            if (sc == pooled) {
++                sc.inUse = false;
++            }
++        }
++    }
++
      @Override
      public Holder<Biome> getNoiseBiome(int quartX, int quartY, int quartZ, Climate.Sampler sampler) {
 -        return this.getNoiseBiome(sampler.sample(quartX, quartY, quartZ));

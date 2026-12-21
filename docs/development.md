@@ -9,14 +9,14 @@ Start with the [source build](../README.md#build-from-source). Keep an unmodifie
 | [Shared API sources](../common-api/src/main/java) | Pure Bukkit/Spigot API classes (Java 17+, zero NMS/CraftBukkit) shared across opt-in versions |
 | [Shared server core](../common/src/main/java) | Pure-Java server helpers shared across all versions |
 | [Shared Mojang NMS](../common-mojang/src/main/java) | Shared Mojang-mapped NMS utilities across unobfuscated versions |
-| [Spigot patches](../versions/26.3/patches/spigot) | Changes to files tracked by Spigot, including the server build |
-| [API patches](../versions/26.3/patches/api) | Surgical patches to upstream Spigot-API files |
-| [Vanilla manifest](../versions/26.3/patches/vanilla/manifest.txt) and [patches](../versions/26.3/patches/vanilla) | Files copied from the local BuildTools decompile tree, then patched |
-| [Version-specific sources](../versions/26.3/src/main/java) | New version-specific classes copied into the server during the build |
+| [Spigot patches](../versions/26.4.1/patches/spigot) | Changes to files tracked by Spigot, including the server build |
+| [API patches](../versions/26.4.1/patches/api) | Surgical patches to upstream Spigot-API files |
+| [Vanilla manifest](../versions/26.4.1/patches/vanilla/manifest.txt) and [patches](../versions/26.4.1/patches/vanilla) | Files copied from the local BuildTools decompile tree, then patched |
+| [Version-specific sources](../versions/26.4.1/src/main/java) | New version-specific classes copied into the server during the build |
 | [ChunkBench](../benchmarks/plugin) | Test plugin for world generation, plugin callbacks and runtime workloads |
 | [Standalone checks](../scripts/tools) | Checks for storage, palettes, noise, lighting, developer APIs and concurrency |
 
-The [pregenerator](../common-mojang/src/main/java/org/spigotmc/PillowCommand.java) processes a bounded set of tiles. Generation uses [spatial locks](../common-mojang/src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) to coordinate neighboring work. The [block state index](../common-mojang/src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) stores frequently used properties by state ID. The [noise kernel](../common/src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) is optional. Across all 5 active versions (`1.21.11`–`26.4`), `PillowMemoryGovernor` (e.g. [versions/26.3/.../PillowMemoryGovernor.java](../versions/26.3/src/main/java/net/minecraft/util/PillowMemoryGovernor.java)) applies zero-config HotSpot GC free-ratio/periodic-uncommit tuning, Netty arena caps, Linux glibc `malloc_trim(0)`, and post-spawn scratch/JAR-index eviction, while `org.bukkit.craftbukkit.bootstrap.Main` handles POSIX `execve()` in-place direct-classpath Auto-AOT on Linux/macOS (with automatic Java 21 guards on `1.21.11`).
+The [pregenerator](../common-mojang/src/main/java/org/spigotmc/PillowCommand.java) processes a bounded set of tiles. Generation uses [spatial locks](../common-mojang/src/main/java/net/minecraft/server/level/ChunkWorldgenLock.java) to coordinate neighboring work. The [block state index](../common-mojang/src/main/java/net/minecraft/world/level/chunk/FlatBlockStateIndex.java) stores frequently used properties by state ID. The [noise kernel](../common/src/main/java/net/minecraft/world/level/levelgen/synth/Avx2NoiseVectorKernel.java) is optional. Across all 5 active versions (`26.4.1`, `26.3`, `26.2`, `26.1.2`, and `1.21.11`), [PillowMemoryGovernor.java](../common-mojang/src/main/java/net/minecraft/util/PillowMemoryGovernor.java) (unified in `common-mojang/` for `26.x`, with a JDK 21 override in `versions/1.21.11/`) applies zero-config HotSpot GC free-ratio/periodic-uncommit tuning, Netty arena caps, Linux glibc `malloc_trim(0)`, and post-spawn scratch/JAR-index eviction, while `org.bukkit.craftbukkit.bootstrap.Main` handles POSIX `execve()` in-place direct-classpath Auto-AOT on Linux/macOS (with automatic Java 21 guards on `1.21.11`).
 
 ### Terrain noise
 
@@ -99,16 +99,16 @@ Separately, on Windows the pinned Lithium pack ran 41 tests three times per serv
 
 1. Reproduce the failure with a fixed seed, event sequence or controlled queue. Check the old JAR fails and the corrected one passes. Include useful coordinates, flags or counts in the assertion.
 2. Put independent Java checks in [scripts/tools](../scripts/tools), and register each case in [the test runner](../scripts/test.mjs) or a suite module. For a live test, require evidence the action occurred and a unique completion marker. For shared behavior run the same fixture against stock.
-3. Update `versions/<ver>/coverage.json` (e.g. [versions/26.3/coverage.json](../versions/26.3/coverage.json)) when adding or moving a patch or Java file. The audit checks every destination, the vanilla manifest, Java verifier names and references to test cases in both directions. The map documents which tests exercise each area. It does not measure line coverage. The experimental parallel lighter has its own direct test and stays off in normal generation.
-4. Run the focused cases, then the full suite and release safety gates (`node scripts/release-validate.mjs --version=26.3 --profile=quick`; see [release-process.md](release-process.md)) before release. Keep uncontrolled decoration-order differences separate from failures in controlled replay.
+3. Update `versions/<ver>/coverage.json` (e.g. [versions/26.4.1/coverage.json](../versions/26.4.1/coverage.json)) when adding or moving a patch or Java file. The audit checks every destination, the vanilla manifest, Java verifier names and references to test cases in both directions. The map documents which tests exercise each area. It does not measure line coverage. The experimental parallel lighter has its own direct test and stays off in normal generation.
+4. Run the focused cases, then the full suite and release safety gates (`node scripts/release-validate.mjs --version=26.4.1 --profile=quick`; see [release-process.md](release-process.md)) before release. Keep uncontrolled decoration-order differences separate from failures in controlled replay.
 
 ## Test against stock Spigot
 
-The PowerShell test drivers expect JDK 25 under `.tools\jdk25\<jdk-directory>\bin`. Use Maven with the stock Spigot 26.3 dependency installed by BuildTools. Build the test plugin before running the checks. Test servers use disposable worlds and write their own EULA files. Run them only if you accept the [Minecraft EULA](https://www.minecraft.net/eula).
+The PowerShell test drivers expect JDK 25 under `.tools\jdk25\<jdk-directory>\bin`. Use Maven with the stock Spigot dependency installed by BuildTools. Build the test plugin before running the checks. Test servers use disposable worlds and write their own EULA files. Run them only if you accept the [Minecraft EULA](https://www.minecraft.net/eula).
 
 ```powershell
-$stock = '.\buildtools\spigot-26.3.jar'
-$pillow = '.\buildtools\Spigot\Spigot-Server\target\spigot-26.3-R0.1-SNAPSHOT-bootstrap.jar'
+$stock = '.\buildtools\spigot-26.4.1.jar'
+$pillow = '.\buildtools\Spigot\Spigot-Server\target\spigot-26.4.1-R0.1-SNAPSHOT-bootstrap.jar'
 mvn -f .\benchmarks\plugin\pom.xml package
 .\scripts\test-worldgen-parity.ps1 -StockJar $stock -ServerJar $pillow
 ```

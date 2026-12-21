@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java b/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
-index d67bea5..10daf82 100644
+index d67bea5..8f3b3fe 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/synth/BlendedNoise.java
 @@ -11,6 +11,7 @@ import net.minecraft.util.Mth;
@@ -10,7 +10,7 @@ index d67bea5..10daf82 100644
  
  public class BlendedNoise implements DensityFunction.SimpleFunction {
  
-@@ -29,14 +30,31 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+@@ -29,17 +30,35 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          })).apply(instance, BlendedNoise::createUnseeded);
      });
      public static final KeyDispatchDataCodec<BlendedNoise> CODEC = KeyDispatchDataCodec.<BlendedNoise>of(BlendedNoise.DATA_CODEC);
@@ -42,7 +42,11 @@ index d67bea5..10daf82 100644
      private final double maxValue;
      private final double xzScale;
      private final double yScale;
-@@ -49,6 +67,16 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
++    private final net.minecraft.util.PillowNativeSimd.@Nullable LegacyBlendedDesc nativeDesc;
+ 
+     public static BlendedNoise createUnseeded(double xzScale, double yScale, double xzFactor, double yFactor, double smearScaleMultiplier) {
+         return new BlendedNoise(new XoroshiroRandomSource(0L), xzScale, yScale, xzFactor, yFactor, smearScaleMultiplier);
+@@ -49,6 +68,16 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          this.minLimitNoise = minLimitNoise;
          this.maxLimitNoise = maxLimitNoise;
          this.mainNoise = mainNoise;
@@ -59,16 +63,72 @@ index d67bea5..10daf82 100644
          this.xzScale = xzScale;
          this.yScale = yScale;
          this.xzFactor = xzFactor;
-@@ -56,6 +84,8 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+@@ -56,7 +85,64 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          this.smearScaleMultiplier = smearScaleMultiplier;
          this.xzMultiplier = 684.412D * this.xzScale;
          this.yMultiplier = 684.412D * this.yScale;
 +        this.smearYMultiplier = this.yMultiplier * this.smearScaleMultiplier;
 +        this.mainSmearYMultiplier = this.smearYMultiplier / this.yFactor;
          this.maxValue = minLimitNoise.maxBrokenValue(this.yMultiplier);
++        this.nativeDesc = buildNativeDesc(
++                this.xzMultiplier, this.yMultiplier, this.xzFactor, this.yFactor,
++                this.smearYMultiplier, this.mainSmearYMultiplier,
++                this.mainOctaves, this.minOctaves, this.maxOctaves);
++    }
++
++    private static net.minecraft.util.PillowNativeSimd.@Nullable LegacyBlendedDesc buildNativeDesc(
++            double xzMult, double yMult, double xzFac, double yFac,
++            double smearYMult, double mainSmearYMult,
++            @Nullable ImprovedNoise[] mainOct, @Nullable ImprovedNoise[] minOct, @Nullable ImprovedNoise[] maxOct) {
++        if (!net.minecraft.util.PillowNativeSimd.hasLegacyBlendedYSliceD()) {
++            return null;
++        }
++        double[] xo = new double[40];
++        double[] yo = new double[40];
++        double[] zo = new double[40];
++        int[][] perms = new int[40][];
++        int mainMask = 0;
++        for (int i = 0; i < 8; ++i) {
++            ImprovedNoise n = mainOct[i];
++            if (n != null) {
++                mainMask |= (1 << i);
++                xo[i] = n.xo;
++                yo[i] = n.yo;
++                zo[i] = n.zo;
++                perms[i] = n.pillowPerm512();
++            }
++        }
++        int minMask = 0;
++        for (int i = 0; i < 16; ++i) {
++            ImprovedNoise n = minOct[i];
++            if (n != null) {
++                minMask |= (1 << i);
++                int idx = 8 + i;
++                xo[idx] = n.xo;
++                yo[idx] = n.yo;
++                zo[idx] = n.zo;
++                perms[idx] = n.pillowPerm512();
++            }
++        }
++        int maxMask = 0;
++        for (int i = 0; i < 16; ++i) {
++            ImprovedNoise n = maxOct[i];
++            if (n != null) {
++                maxMask |= (1 << i);
++                int idx = 24 + i;
++                xo[idx] = n.xo;
++                yo[idx] = n.yo;
++                zo[idx] = n.zo;
++                perms[idx] = n.pillowPerm512();
++            }
++        }
++        return net.minecraft.util.PillowNativeSimd.createLegacyBlendedDesc(
++                xzMult, yMult, xzFac, yFac, smearYMult, mainSmearYMult,
++                mainMask, minMask, maxMask, xo, yo, zo, perms);
      }
  
-@@ -76,56 +106,72 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
+     @VisibleForTesting
+@@ -76,56 +162,89 @@ public class BlendedNoise implements DensityFunction.SimpleFunction {
          double d3 = d0 / this.xzFactor;
          double d4 = d1 / this.yFactor;
          double d5 = d2 / this.xzFactor;
@@ -172,6 +232,23 @@ index d67bea5..10daf82 100644
  
 -        return Mth.clampedLerp(d12, d8 / 512.0D, d9 / 512.0D) / 128.0D;
 +        return Mth.clampedLerp(d12, d8 * (1.0D / 512.0D), d9 * (1.0D / 512.0D)) * (1.0D / 128.0D);
++    }
++
++    @Override
++    public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++        if (contextProvider instanceof net.minecraft.world.level.levelgen.NoiseChunk.SliceFillingContext sliceCtx) {
++            int len = output.length;
++            net.minecraft.util.PillowNativeSimd.LegacyBlendedDesc desc = this.nativeDesc;
++            if (desc != null && len > 0 && len == sliceCtx.sliceLen()
++                    && len <= net.minecraft.util.PillowNativeSimd.LEGACY_MAX_Y_COUNT) {
++                net.minecraft.util.PillowNativeSimd.legacyBlendedYSliceD(
++                        output, desc, sliceCtx.blockX(), sliceCtx.blockZ(),
++                        sliceCtx.startBlockY(), sliceCtx.stepBlockY(), len);
++                sliceCtx.afterFastFill();
++                return;
++            }
++        }
++        contextProvider.fillAllDirectly(output, this);
      }
  
      @Override

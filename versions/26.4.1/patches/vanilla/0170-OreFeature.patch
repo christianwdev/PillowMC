@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
-index a126b75..a7d3592 100644
+index a126b75..b01e09c 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/feature/OreFeature.java
 @@ -3,16 +3,14 @@ package net.minecraft.world.level.levelgen.feature;
@@ -203,7 +203,7 @@ index a126b75..a7d3592 100644
          double d4 = (double) (origin.getY() + random.nextInt(3) - 2);
          double d5 = (double) (origin.getY() + random.nextInt(3) - 2);
          int k = origin.getX() - Mth.ceil(f1) - i;
-@@ -64,109 +227,1021 @@ public class OreFeature extends AbstractOreFeature {
+@@ -64,109 +227,1030 @@ public class OreFeature extends AbstractOreFeature {
      }
  
      protected boolean doPlace(WorldGenLevel level, RandomSource random, double x0, double x1, double z0, double z1, double y0, double y1, int xStart, int zStart, int sizeXZ) {
@@ -494,20 +494,14 @@ index a126b75..a7d3592 100644
                          }
                      }
 +                    if (!canSkipAir) break;
-                 }
-             }
++                }
++            }
 +            // A finishing worker may still write to the previous epoch. Never reuse its array.
 +            matchCache = cache = new MatchCache(epoch, new int[512], canSkipAir);
-         }
++        }
 +        return cache;
 +    }
- 
--        int l1 = level.getMinY();
--        int i2 = level.getMaxY();
--        int j2 = xStart + sizeXZ - 1;
--        int k2 = zStart + sizeXZ - 1;
--        int[] aint = new int[sizeXZ * sizeXZ];
--        int[] aint1 = new int[sizeXZ * sizeXZ];
++
 +    private @org.jspecify.annotations.Nullable ExactTargetTable currentExactTargetTable() {
 +        if (!this.deterministicTargets || this.yBoundCount != 0
 +                || this.targetStates.isEmpty() || this.targetStates.size() > 32) {
@@ -545,13 +539,7 @@ index a126b75..a7d3592 100644
 +        }
 +        return this.rebuildBandExactTargetTable(band, epoch, regCount);
 +    }
- 
--        Arrays.fill(aint, Integer.MAX_VALUE);
--        Arrays.fill(aint1, Integer.MIN_VALUE);
--        int l2 = sizeXZ;
--        int i3 = -1;
--        int j3 = sizeXZ;
--        int k3 = -1;
++
 +    private synchronized ExactTargetTable rebuildBandExactTargetTable(int band, int epoch, int regCount) {
 +        java.util.concurrent.atomic.AtomicReferenceArray<ExactTargetTable> tables = this.bandExactTargetTables;
 +        if (tables == null) {
@@ -570,9 +558,7 @@ index a126b75..a7d3592 100644
 +        }
 +        return built;
 +    }
- 
--        for (int l3 = 0; l3 < this.size; ++l3) {
--            double d17 = adouble[l3 * 4 + 3];
++
 +    private static int countDistinctReplSids(short[] replSids, int count) {
 +        int distinct = 0;
 +        for (int i = 0; i < count; ++i) {
@@ -590,21 +576,7 @@ index a126b75..a7d3592 100644
 +        }
 +        return distinct;
 +    }
- 
--            if (d17 >= 0.0D) {
--                double d18 = Mth.square(d17);
--                double d19 = adouble[l3 * 4 + 0];
--                double d20 = adouble[l3 * 4 + 1];
--                double d21 = adouble[l3 * 4 + 2];
--                int i4 = Math.max(Mth.floor(d19 - d17), xStart);
--                int j4 = Math.max(Mth.floor(d21 - d17), zStart);
--                int k4 = Math.clamp((long) Mth.floor(d19 + d17), i4, j2);
--                int l4 = Math.clamp((long) Mth.floor(d21 + d17), j4, k2);
--
--                l2 = Math.min(l2, i4 - xStart);
--                i3 = Math.max(i3, k4 - xStart);
--                j3 = Math.min(j3, j4 - zStart);
--                k3 = Math.max(k3, l4 - zStart);
++
 +    private static byte[] buildSidToHitLut(short[] targetSids, int count, int maxSid) {
 +        byte[] lut = new byte[maxSid + 1];
 +        Arrays.fill(lut, (byte) -1);
@@ -673,10 +645,16 @@ index a126b75..a7d3592 100644
 +                    for (int hi = 0, hLen = named.size(); hi < hLen; ++hi) {
 +                        candidates.addAll(named.get(hi).value().getStateDefinition().getPossibleStates());
 +                    }
-+                }
-+            }
-+        }
-+
+                 }
+             }
+         }
+ 
+-        int l1 = level.getMinY();
+-        int i2 = level.getMaxY();
+-        int j2 = xStart + sizeXZ - 1;
+-        int k2 = zStart + sizeXZ - 1;
+-        int[] aint = new int[sizeXZ * sizeXZ];
+-        int[] aint1 = new int[sizeXZ * sizeXZ];
 +        short[] tSids = new short[32];
 +        short[] rSids = new short[32];
 +        byte[] mIdx = new byte[32];
@@ -685,7 +663,13 @@ index a126b75..a7d3592 100644
 +        boolean overlap = false;
 +        boolean[] solid = FlatBlockStateIndex.plainSolidTable();
 +        byte[] emission = FlatBlockStateIndex.lightEmissionTable();
-+
+ 
+-        Arrays.fill(aint, Integer.MAX_VALUE);
+-        Arrays.fill(aint1, Integer.MIN_VALUE);
+-        int l2 = sizeXZ;
+-        int i3 = -1;
+-        int j3 = sizeXZ;
+-        int k3 = -1;
 +        for (int ci = 0, cLen = candidates.size(); ci < cLen; ++ci) {
 +            BlockState st = candidates.get(ci);
 +            if (st == null) continue;
@@ -749,7 +733,9 @@ index a126b75..a7d3592 100644
 +        return new ExactTargetTable(epoch, 0, true, EXACT_STATE_PENDING, true, overlap, 0,
 +                new short[0], new short[0], new byte[0], -1, new byte[0]);
 +    }
-+
+ 
+-        for (int l3 = 0; l3 < this.size; ++l3) {
+-            double d17 = adouble[l3 * 4 + 3];
 +    private synchronized ExactTargetTable rebuildExactTargetTable(int epoch, int regCount) {
 +        ExactTargetTable cur = this.exactTargetTable;
 +        if (cur != null && cur.epoch == epoch && (cur.tagEpochOnly || cur.regCount >= regCount)) {
@@ -763,7 +749,21 @@ index a126b75..a7d3592 100644
 +        }
 +        return built;
 +    }
-+
+ 
+-            if (d17 >= 0.0D) {
+-                double d18 = Mth.square(d17);
+-                double d19 = adouble[l3 * 4 + 0];
+-                double d20 = adouble[l3 * 4 + 1];
+-                double d21 = adouble[l3 * 4 + 2];
+-                int i4 = Math.max(Mth.floor(d19 - d17), xStart);
+-                int j4 = Math.max(Mth.floor(d21 - d17), zStart);
+-                int k4 = Math.clamp((long) Mth.floor(d19 + d17), i4, j2);
+-                int l4 = Math.clamp((long) Mth.floor(d21 + d17), j4, k2);
+-
+-                l2 = Math.min(l2, i4 - xStart);
+-                i3 = Math.max(i3, k4 - xStart);
+-                j3 = Math.min(j3, j4 - zStart);
+-                k3 = Math.max(k3, l4 - zStart);
 +    private ExactTargetTable buildExactTargetTableAtPos(
 +            @org.jspecify.annotations.Nullable ExactTargetTable cur, BlockPos testPos, int epoch, int regCount) {
 +        short[] replPlain = this.getOrInitReplPlainSids();
@@ -773,7 +773,7 @@ index a126b75..a7d3592 100644
 +        int[] regIds = FlatBlockStateIndex.registeredIdsTable();
 +        RandomSource dummyRng = RandomSource.create(0L);
 +        final int targetCount = this.targetStates.size();
-+
+ 
 +        if (cur != null && cur.epoch == epoch) {
 +            if (cur.state == EXACT_STATE_DISQUALIFIED) {
 +                return new ExactTargetTable(epoch, regCount, false, EXACT_STATE_DISQUALIFIED, cur.skipAirSections,
@@ -1035,15 +1035,24 @@ index a126b75..a7d3592 100644
 +        final int minSecY = wgr.getMinSectionY();
 +
 +        // PillowMC Wave 22C: bypass BulkSectionAccess Long2ObjectMap AND skip redundant Semaphore acquire/release
-+        // for ProtoChunks (already exclusively locked by ChunkWorldgenLock across the 3x3 WorldGenRegion).
++        // for ProtoChunks strictly inside the writeRadius (exclusively locked by ChunkWorldgenLock across the 3x3 WorldGenRegion).
++        // Padded boundary chunks outside writeRadius still acquire/release section locks and fail safely if outside region bounds.
++        final int minWriteSecX = wgr.pillowMinWriteBlockX() >> 4;
++        final int maxWriteSecX = wgr.pillowMaxWriteBlockX() >> 4;
++        final int minWriteSecZ = wgr.pillowMinWriteBlockZ() >> 4;
++        final int maxWriteSecZ = wgr.pillowMaxWriteBlockZ() >> 4;
 +        int acquiredMask = 0;
 +        try {
 +        for (int ix = 0; ix < spanX; ++ix) {
 +            int sx = baseSecX + ix;
 +            for (int iz = 0; iz < spanZ; ++iz) {
 +                int sz = baseSecZ + iz;
++                if (!wgr.hasChunk(sx, sz)) {
++                    return -1;
++                }
 +                net.minecraft.world.level.chunk.ChunkAccess chunk = wgr.getChunk(sx, sz);
-+                boolean needLock = chunk != null && chunk.getClass() != net.minecraft.world.level.chunk.ProtoChunk.class;
++                boolean inWriteArea = sx >= minWriteSecX && sx <= maxWriteSecX && sz >= minWriteSecZ && sz <= maxWriteSecZ;
++                boolean needLock = chunk != null && (!inWriteArea || chunk.getClass() != net.minecraft.world.level.chunk.ProtoChunk.class);
 +                LevelChunkSection[] chunkSecs = chunk != null ? chunk.getSections() : null;
 +                int chunkSecLen = chunkSecs != null ? chunkSecs.length : 0;
 +                for (int iy = 0; iy < spanY; ++iy) {
@@ -1189,7 +1198,7 @@ index a126b75..a7d3592 100644
 +            }
 +        }
 +    }
- 
++
 +    private static void stampColumnsJavaClipped(
 +            double[] adouble, int oreSize, double d6, double d12,
 +            int l1, int i2, int xStart, int zStart, int sizeXZ,
@@ -1291,7 +1300,7 @@ index a126b75..a7d3592 100644
                                  }
                              }
                          }
-@@ -174,61 +1249,408 @@ public class OreFeature extends AbstractOreFeature {
+@@ -174,61 +1258,408 @@ public class OreFeature extends AbstractOreFeature {
                  }
              }
          }

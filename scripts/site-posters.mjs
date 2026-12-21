@@ -1,10 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 
 // Inline the site's pixel icons. Standalone downloads need no external assets or scripts.
-function poster({id, title, metric, caption, labels, values, digits, note, art = id, host = 'Minecraft 26.3   /   Ryzen 9 9900X   /   Ubuntu 24.04'}) {
+function renderPoster(output, {id, title, metric, caption, labels, values, digits, note, art = id, host = 'Minecraft 26.3   /   Ryzen 9 9900X   /   Ubuntu 24.04'}) {
   const iconMap = { packets: 'packet', 'world-generation': 'block', hoppers: 'hopper', pi4: 'block', 'pi4-memory': 'memory' };
   const iconFile = iconMap[art] || art;
-  const icon = readFileSync('site/' + iconFile + '.svg', 'utf8')
+  const icon = readFileSync('site/public/' + iconFile + '.svg', 'utf8')
     .replace('<svg ', '<svg x="1090" y="40" width="94" height="94" ');
   const keys = Object.keys(labels);
   const max = Math.max(...keys.map(key => values[key]));
@@ -13,7 +13,7 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
     const value = values[key];
     const text = value.toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits});
     const highlight = key === 'pillow' || key === 'scalar' || key.endsWith('-aot');
-    const color = highlight ? '#653de0' : '#32234f';
+    const color = highlight ? '#09775f' : '#32234f';
     return `<g transform="translate(58 ${214 + height * (i + 0.5)})" fill="${color}">
       <text y="9" font-size="25" font-weight="bold">${labels[key]}</text>
       <rect x="306" y="-16" width="646" height="32" rx="5" fill="#f3f0fb"/>
@@ -21,7 +21,7 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
       <text x="1122" y="9" font-family="monospace" font-size="27" font-weight="bold" text-anchor="end">${text}</text>
     </g>`;
   }).join('\n');
-  writeFileSync('_site/pillowmc-' + id + '.svg', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 700" role="img" aria-labelledby="title desc">
+  writeFileSync(output + '/pillowmc-' + id + '.svg', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 700" role="img" aria-labelledby="title desc">
     <title id="title">PillowMC · ${title}</title>
     <desc id="desc">${metric}. ${caption}. ${note}</desc>
     <defs><pattern id="stripe" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -29,7 +29,7 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
     </pattern></defs>
     <rect width="1240" height="700" fill="#faf9ff"/>
     <g font-family="Arial, sans-serif" fill="#281b4b">
-      <text x="58" y="60" font-size="25" font-weight="bold" fill="#653de0">PillowMC</text>
+      <text x="58" y="60" font-size="25" font-weight="bold" fill="#09775f">PillowMC</text>
       <text x="206" y="60" font-size="20" fill="#64597a">${host}</text>
       <text x="56" y="133" font-size="60" font-weight="bold">${title}</text>
       <text x="58" y="183" font-size="26" fill="#5b4d75">${metric}</text>
@@ -38,17 +38,18 @@ function poster({id, title, metric, caption, labels, values, digits, note, art =
       ${rows}
       <text x="58" y="603" font-size="22" font-weight="bold">${caption}</text>
       <text x="58" y="645" font-size="20" fill="#5b4d75">${note}</text>
-      <text x="1182" y="675" text-anchor="end" font-size="17" fill="#653de0">christianwdev.github.io/PillowMC</text>
+      <text x="1182" y="675" text-anchor="end" font-size="17" fill="#09775f">pillowmc.net</text>
     </g>
   </svg>\n`);
 }
 
-export function posters(data) {
+export function posters(data, output) {
+  const poster = options => renderPoster(output, options);
   poster({id:'world-generation', title:'World generation', metric:'Sustained saved chunks per second  ·  Higher is better',
     caption:'24 logical CPUs  ·  64-chunk radius  ·  Two passes  ·  Save flush included',
     note:'Same Minecraft 26.3 seed with no players. All target chunks verified on disk before shutdown.',
     labels:{pillow:'PillowMC', paper:'Paper + Chunky', c2me:'Fabric + C2ME'},
-    values:data.world.many.sustained, digits:1});
+    values:data.world.many.sustained, digits:2});
   poster({id:'hoppers', title:'100,000 active hoppers', metric:'Median milliseconds per tick  ·  Lower is better',
     caption:'100,000 hoppers  ·  5.7M items moved  ·  Mixed cooking blocks and entities',
     note:'Each hopper feeds its own barrel across 49 chunks. PillowMC matches Stock Spigot smelt parity.',
@@ -119,4 +120,13 @@ export function posters(data) {
     note:'Built-in pure-Java FastDeflater: 3.22x faster (21.0 heap B/pkt) with zero native deps; optional libdeflate reaches 3.46x.',
     labels:{pillow:'PillowMC FastDeflate', native:'PillowMC + libdeflate', jdk:'PillowMC JDK', stock:'Stock Spigot'},
     values:data.compression.rate, digits:0});
+  poster({id:'pi4-startup', art:'aot', title:'Raspberry Pi 4 startup', metric:'Seconds to start before generation  ·  Lower is better',
+    host:'Minecraft 26.3   /   Raspberry Pi 4 (ARM64)   /   Java 25',
+    caption:'4x Cortex-A72 ARM64  ·  625-chunk generation test',
+    note:'Elapsed startup time, excluding the time to generate and save the target chunks.',
+    labels:{pillow:'PillowMC', stock:'Stock Spigot'}, values:data.pi4.startup, digits:2});
+  poster({id:'storage', art:'compression', title:'World storage', metric:'Region files in MiB  ·  Lower is better',
+    caption:'75,690 records  ·  Same seed and areas  ·  Two passes per setting',
+    note:'All overworld region files after shutdown, including neighboring chunks and warmup.',
+    labels:{pillow:'PillowMC adaptive', fixed:'PillowMC level 6'}, values:data.storage, digits:2});
 }

@@ -3,12 +3,12 @@
  * PillowMC Multi-Version Scaffolding & Patch-Porting Assistant
  *
  * Scaffolds a new Minecraft version directory under versions/<target>/ (either empty
- * or cloned from an existing version like 26.3), registers it in versions.json as
+ * or cloned from an existing version like 26.4.1), registers it in versions.json as
  * "wip", and optionally runs a non-destructive `git apply --check` dry-run against
  * a Spigot BuildTools checkout to report which patches apply cleanly vs need rebasing.
  *
  * Usage:
- *   node scripts/scaffold-version.mjs <version> [--from=26.3] [--java=25] [--protocol=778] [--root=<dir>]
+ *   node scripts/scaffold-version.mjs <version> [--from=26.4.1] [--java=25] [--protocol=778] [--root=<dir>]
  *   node scripts/scaffold-version.mjs --check-apply <version> --buildtools=<dir>
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -188,7 +188,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.
   } else {
     const version = args.find(a => !a.startsWith('--'));
     if (!version) {
-      console.error('Usage: node scripts/scaffold-version.mjs <version> [--from=26.3] [--java=25] [--protocol=778]');
+      console.error('Usage: node scripts/scaffold-version.mjs <version> [--from=26.4.1] [--java=25] [--protocol=778]');
       process.exit(1);
     }
     const { versionDir, descriptor } = scaffoldVersion({

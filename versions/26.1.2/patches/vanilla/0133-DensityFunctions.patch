@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java b/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java
-index 0bbe1ee..896012c 100644
+index 0bbe1ee..b6373d1 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/DensityFunctions.java
 @@ -17,6 +17,7 @@ import net.minecraft.resources.ResourceKey;
@@ -19,7 +19,7 @@ index 0bbe1ee..896012c 100644
 +    private static final int MAX_SCRATCH_STACK_DEPTH = 64;
 +    private static final IdleScratch<ScratchStack> AP2_SCRATCH = new IdleScratch<>(ScratchStack::new);
 +
-+    private static final class ScratchStack {
++    static final class ScratchStack {
 +        private double[][] buffers = new double[8][];
 +        private int depth;
 +
@@ -48,7 +48,514 @@ index 0bbe1ee..896012c 100644
      private static final Codec<Double> NOISE_VALUE_CODEC = Codec.doubleRange(-1000000.0D, 1000000.0D);
      public static final Codec<DensityFunction> DIRECT_CODEC = Codec.either(DensityFunctions.NOISE_VALUE_CODEC, DensityFunctions.CODEC).xmap((either) -> {
          return (DensityFunction) either.map(DensityFunctions::constant, Function.identity());
-@@ -414,6 +446,12 @@ public final class DensityFunctions {
+@@ -216,6 +248,506 @@ public final class DensityFunctions {
+         return DensityFunctions.Mapped.create(type, function);
+     }
+ 
++    // PillowMC: exact outward-rounded interval arithmetic for NoiseChunk sky/solid cell pruning
++    static void evalCellBounds(DensityFunction fn, NoiseChunk nc, int minX, int maxX, int minY, int maxY, int minZ, int maxZ, double[] out2) {
++        if (fn instanceof NoiseChunk.NoiseInterpolator ni) {
++            ni.evalCellBounds(out2);
++            return;
++        }
++        if (fn instanceof DensityFunctions.Constant c) {
++            out2[0] = c.value;
++            out2[1] = c.value;
++            return;
++        }
++        if (fn instanceof DensityFunctions.BeardifierMarker) {
++            out2[0] = 0.0D;
++            out2[1] = 0.0D;
++            return;
++        }
++        if (fn instanceof Beardifier b) {
++            b.evalCellBounds(minX, maxX, minY, maxY, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof DensityFunctions.YClampedGradient g) {
++            double v0 = Mth.clampedMap((double) minY, (double) g.fromY, (double) g.toY, g.fromValue, g.toValue);
++            double v1 = Mth.clampedMap((double) maxY, (double) g.fromY, (double) g.toY, g.fromValue, g.toValue);
++            out2[0] = Math.min(v0, v1);
++            out2[1] = Math.max(v0, v1);
++            return;
++        }
++        if (fn instanceof DensityFunctions.MulOrAdd m) {
++            evalCellBounds(m.input, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double lo = out2[0], hi = out2[1];
++            double arg = m.argument;
++            if (!Double.isFinite(lo) || !Double.isFinite(hi) || !Double.isFinite(arg)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            double r0, r1;
++            if (m.specificType == DensityFunctions.MulOrAdd.Type.ADD) {
++                r0 = lo + arg;
++                r1 = hi + arg;
++            } else if (arg >= 0.0D) {
++                r0 = lo * arg;
++                r1 = hi * arg;
++            } else {
++                r0 = hi * arg;
++                r1 = lo * arg;
++            }
++            if (!Double.isFinite(r0) || !Double.isFinite(r1)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            double pad = 2.0D * Math.ulp(Math.max(Math.abs(r0), Math.abs(r1)));
++            out2[0] = r0 - pad;
++            out2[1] = r1 + pad;
++            return;
++        }
++        if (fn instanceof DensityFunctions.Ap2 a) {
++            evalCellBounds(a.argument1, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double a0 = out2[0], a1 = out2[1];
++            evalCellBounds(a.argument2, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double b0 = out2[0], b1 = out2[1];
++            if (!Double.isFinite(a0) || !Double.isFinite(a1) || !Double.isFinite(b0) || !Double.isFinite(b1)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            double r0, r1;
++            switch (a.type) {
++                case ADD -> {
++                    r0 = a0 + b0;
++                    r1 = a1 + b1;
++                    double pad = 2.0D * Math.ulp(Math.max(Math.abs(r0), Math.abs(r1)));
++                    r0 -= pad;
++                    r1 += pad;
++                }
++                case MIN -> {
++                    r0 = Math.min(a0, b0);
++                    r1 = Math.min(a1, b1);
++                }
++                case MAX -> {
++                    r0 = Math.max(a0, b0);
++                    r1 = Math.max(a1, b1);
++                }
++                case MUL -> {
++                    double p0 = a0 * b0, p1 = a0 * b1, p2 = a1 * b0, p3 = a1 * b1;
++                    r0 = Math.min(Math.min(p0, p1), Math.min(p2, p3));
++                    r1 = Math.max(Math.max(p0, p1), Math.max(p2, p3));
++                    double pad = 2.0D * Math.ulp(Math.max(Math.abs(r0), Math.abs(r1)));
++                    r0 -= pad;
++                    r1 += pad;
++                }
++                default -> {
++                    r0 = Double.NEGATIVE_INFINITY;
++                    r1 = Double.POSITIVE_INFINITY;
++                }
++            }
++            if (!Double.isFinite(r0) || !Double.isFinite(r1)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            out2[0] = r0;
++            out2[1] = r1;
++            return;
++        }
++        if (fn instanceof DensityFunctions.Clamp cl) {
++            evalCellBounds(cl.input, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double lo = out2[0], hi = out2[1];
++            if (Double.isNaN(lo) || Double.isNaN(hi)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            out2[0] = Mth.clamp(lo, cl.minValue, cl.maxValue);
++            out2[1] = Mth.clamp(hi, cl.minValue, cl.maxValue);
++            return;
++        }
++        if (fn instanceof DensityFunctions.Mapped mp) {
++            evalCellBounds(mp.input, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double lo = out2[0], hi = out2[1];
++            if (!Double.isFinite(lo) || !Double.isFinite(hi)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            double r0, r1;
++            switch (mp.type) {
++                case ABS -> {
++                    if (lo <= 0.0D && hi >= 0.0D) {
++                        r0 = 0.0D;
++                        r1 = Math.max(-lo, hi);
++                    } else {
++                        double al = Math.abs(lo), ah = Math.abs(hi);
++                        r0 = Math.min(al, ah);
++                        r1 = Math.max(al, ah);
++                    }
++                }
++                case SQUARE -> {
++                    double sl = lo * lo, sh = hi * hi;
++                    if (lo <= 0.0D && hi >= 0.0D) {
++                        r0 = 0.0D;
++                        r1 = Math.max(sl, sh);
++                    } else {
++                        r0 = Math.min(sl, sh);
++                        r1 = Math.max(sl, sh);
++                    }
++                }
++                case CUBE, HALF_NEGATIVE, QUARTER_NEGATIVE, SQUEEZE -> {
++                    r0 = DensityFunctions.Mapped.transform(mp.type, lo);
++                    r1 = DensityFunctions.Mapped.transform(mp.type, hi);
++                    if (r0 > r1) {
++                        double t = r0;
++                        r0 = r1;
++                        r1 = t;
++                    }
++                    double pad = 4.0D * Math.ulp(Math.max(Math.abs(r0), Math.abs(r1)));
++                    r0 -= pad;
++                    r1 += pad;
++                }
++                case INVERT -> {
++                    if (lo <= 0.0D && hi >= 0.0D) {
++                        out2[0] = Double.NEGATIVE_INFINITY;
++                        out2[1] = Double.POSITIVE_INFINITY;
++                        return;
++                    }
++                    r0 = 1.0D / hi;
++                    r1 = 1.0D / lo;
++                    double pad = 2.0D * Math.ulp(Math.max(Math.abs(r0), Math.abs(r1)));
++                    r0 -= pad;
++                    r1 += pad;
++                }
++                default -> {
++                    r0 = Double.NEGATIVE_INFINITY;
++                    r1 = Double.POSITIVE_INFINITY;
++                }
++            }
++            if (!Double.isFinite(r0) || !Double.isFinite(r1)) {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++                return;
++            }
++            out2[0] = r0;
++            out2[1] = r1;
++            return;
++        }
++        if (fn instanceof DensityFunctions.RangeChoice rc) {
++            evalCellBounds(rc.input, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double iLo = out2[0], iHi = out2[1];
++            if (Double.isFinite(iLo) && Double.isFinite(iHi)) {
++                if (iLo >= rc.minInclusive && iHi < rc.maxExclusive) {
++                    evalCellBounds(rc.whenInRange, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++                    return;
++                }
++                if (iHi < rc.minInclusive || iLo >= rc.maxExclusive) {
++                    evalCellBounds(rc.whenOutOfRange, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++                    return;
++                }
++            }
++            evalCellBounds(rc.whenInRange, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double r0 = out2[0], r1 = out2[1];
++            evalCellBounds(rc.whenOutOfRange, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            out2[0] = Math.min(r0, out2[0]);
++            out2[1] = Math.max(r1, out2[1]);
++            return;
++        }
++        if (fn instanceof NoiseChunk.FlatCache fc) {
++            fc.evalCellBounds(minX, maxX, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof NoiseChunk.CacheOnce co) {
++            evalCellBounds(co.wrapped(), nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof NoiseChunk.Cache2D c2d) {
++            evalCellBounds(c2d.wrapped(), nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof NoiseChunk.CacheAllInCell caic) {
++            evalCellBounds(caic.wrapped(), nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof DensityFunctions.BlendDensity bd) {
++            if (nc.getBlender().isEmpty()) {
++                evalCellBounds(bd.input, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            } else {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++            }
++            return;
++        }
++        if (fn instanceof DensityFunctions.Marker mk) {
++            evalCellBounds(mk.wrapped(), nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof DensityFunctions.HolderHolder hh && hh.function().isBound()) {
++            evalCellBounds(hh.function().value(), nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            return;
++        }
++        if (fn instanceof DensityFunctions.Noise n) {
++            NormalNoise nn = n.noise().noise();
++            if (nn == null) {
++                out2[0] = 0.0D;
++                out2[1] = 0.0D;
++                return;
++            }
++            double b = nn.pillowSoundMaxValue();
++            if (Double.isFinite(b)) {
++                out2[0] = -b;
++                out2[1] = b;
++            } else {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++            }
++            return;
++        }
++        if (fn instanceof DensityFunctions.ShiftedNoise sn) {
++            NormalNoise nn = sn.noise().noise();
++            if (nn == null) {
++                out2[0] = 0.0D;
++                out2[1] = 0.0D;
++                return;
++            }
++            double b = nn.pillowSoundMaxValue();
++            if (Double.isFinite(b)) {
++                out2[0] = -b;
++                out2[1] = b;
++            } else {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++            }
++            return;
++        }
++        if (fn instanceof DensityFunctions.ShiftNoise shn) {
++            NormalNoise nn = shn.offsetNoise().noise();
++            if (nn == null) {
++                out2[0] = 0.0D;
++                out2[1] = 0.0D;
++                return;
++            }
++            double b = nn.pillowSoundMaxValue() * 4.0D;
++            if (Double.isFinite(b)) {
++                out2[0] = -b;
++                out2[1] = b;
++            } else {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++            }
++            return;
++        }
++        if (fn instanceof DensityFunctions.WeirdScaledSampler wss) {
++            NormalNoise nn = wss.noise().noise();
++            if (nn == null) {
++                out2[0] = 0.0D;
++                out2[1] = 0.0D;
++                return;
++            }
++            double b = wss.rarityValueMapper().maxRarity * nn.pillowSoundMaxValue();
++            if (Double.isFinite(b)) {
++                out2[0] = 0.0D;
++                out2[1] = b;
++            } else {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++            }
++            return;
++        }
++        if (fn instanceof DensityFunctions.FindTopSurface fts) {
++            evalCellBounds(fts.upperBound, nc, minX, maxX, minY, maxY, minZ, maxZ, out2);
++            double uHi = out2[1];
++            if (Double.isFinite(uHi)) {
++                out2[0] = (double) fts.lowerBound;
++                out2[1] = Math.max((double) fts.lowerBound, uHi);
++            } else {
++                out2[0] = Double.NEGATIVE_INFINITY;
++                out2[1] = Double.POSITIVE_INFINITY;
++            }
++            return;
++        }
++        if (fn instanceof DensityFunctions.Spline sp) {
++            boolean safe = nc != null ? nc.isSplineBoundsSafe(sp) : splineHasSoundBounds(sp.spline(), new java.util.IdentityHashMap<>());
++            if (safe) {
++                double mn = sp.minValue();
++                double mx = sp.maxValue();
++                if (Double.isFinite(mn) && Double.isFinite(mx) && mn <= mx) {
++                    double pad = 16.0D * (double) Math.ulp((float) Math.max(Math.abs(mn), Math.abs(mx))) + 1.0E-5D;
++                    double lo = mn - pad;
++                    double hi = mx + pad;
++                    if (Double.isFinite(lo) && Double.isFinite(hi)) {
++                        out2[0] = lo;
++                        out2[1] = hi;
++                        return;
++                    }
++                }
++            }
++            out2[0] = Double.NEGATIVE_INFINITY;
++            out2[1] = Double.POSITIVE_INFINITY;
++            return;
++        }
++        if (NoiseChunk.isStandardDensityFunction(fn) || fn instanceof BlendedNoise) {
++            double mn = fn.minValue();
++            double mx = fn.maxValue();
++            if (Double.isFinite(mn) && Double.isFinite(mx) && mn <= mx) {
++                out2[0] = mn;
++                out2[1] = mx;
++                return;
++            }
++        }
++        out2[0] = Double.NEGATIVE_INFINITY;
++        out2[1] = Double.POSITIVE_INFINITY;
++    }
++
++    static boolean splineHasSoundBounds(CubicSpline<DensityFunctions.Spline.Point, DensityFunctions.Spline.Coordinate> spline, java.util.IdentityHashMap<Object, Boolean> visited) {
++        if (spline instanceof CubicSpline.Constant) {
++            return true;
++        }
++        if (spline instanceof CubicSpline.Multipoint<DensityFunctions.Spline.Point, DensityFunctions.Spline.Coordinate> mp) {
++            Boolean cached = visited.get(mp);
++            if (cached != null) {
++                return cached;
++            }
++            visited.put(mp, Boolean.TRUE);
++            Holder<DensityFunction> coordHolder = mp.coordinate().function();
++            if (!coordHolder.isBound() || !densityHasNoNegativeNoise(coordHolder.value(), visited)) {
++                visited.put(mp, Boolean.FALSE);
++                return false;
++            }
++            for (CubicSpline<DensityFunctions.Spline.Point, DensityFunctions.Spline.Coordinate> child : mp.values()) {
++                if (!splineHasSoundBounds(child, visited)) {
++                    visited.put(mp, Boolean.FALSE);
++                    return false;
++                }
++            }
++            return true;
++        }
++        return false;
++    }
++
++    private static boolean densityHasNoNegativeNoise(DensityFunction fn, java.util.IdentityHashMap<Object, Boolean> visited) {
++        if (fn == null) {
++            return false;
++        }
++        Boolean cached = visited.get(fn);
++        if (cached != null) {
++            return cached;
++        }
++        visited.put(fn, Boolean.TRUE);
++        boolean ok;
++        if (fn instanceof DensityFunctions.Noise n) {
++            NormalNoise nn = n.noise().noise();
++            ok = nn == null || !nn.pillowHasNegativeAmplitude();
++        } else if (fn instanceof DensityFunctions.ShiftedNoise sn) {
++            NormalNoise nn = sn.noise().noise();
++            ok = nn == null || !nn.pillowHasNegativeAmplitude();
++        } else if (fn instanceof DensityFunctions.ShiftNoise shn) {
++            NormalNoise nn = shn.offsetNoise().noise();
++            ok = nn == null || !nn.pillowHasNegativeAmplitude();
++        } else if (fn instanceof DensityFunctions.WeirdScaledSampler wss) {
++            NormalNoise nn = wss.noise().noise();
++            ok = nn == null || !nn.pillowHasNegativeAmplitude();
++        } else if (fn instanceof DensityFunctions.Spline sp) {
++            ok = splineHasSoundBounds(sp.spline(), visited);
++        } else if (fn instanceof DensityFunctions.MulOrAdd m) {
++            ok = densityHasNoNegativeNoise(m.input, visited);
++        } else if (fn instanceof DensityFunctions.Ap2 a) {
++            ok = densityHasNoNegativeNoise(a.argument1, visited) && densityHasNoNegativeNoise(a.argument2, visited);
++        } else if (fn instanceof DensityFunctions.Clamp cl) {
++            ok = densityHasNoNegativeNoise(cl.input, visited);
++        } else if (fn instanceof DensityFunctions.Mapped mp) {
++            ok = densityHasNoNegativeNoise(mp.input, visited);
++        } else if (fn instanceof DensityFunctions.RangeChoice rc) {
++            ok = densityHasNoNegativeNoise(rc.input, visited)
++                    && densityHasNoNegativeNoise(rc.whenInRange, visited)
++                    && densityHasNoNegativeNoise(rc.whenOutOfRange, visited);
++        } else if (fn instanceof DensityFunctions.FindTopSurface fts) {
++            ok = densityHasNoNegativeNoise(fts.upperBound, visited);
++        } else if (fn instanceof DensityFunctions.BlendDensity) {
++            ok = false;
++        } else if (fn instanceof DensityFunctions.MarkerOrMarked mom) {
++            ok = densityHasNoNegativeNoise(mom.wrapped(), visited);
++        } else if (fn instanceof DensityFunctions.HolderHolder hh) {
++            ok = hh.function().isBound() && densityHasNoNegativeNoise(hh.function().value(), visited);
++        } else if (fn instanceof DensityFunctions.Constant
++                || fn instanceof DensityFunctions.BeardifierMarker
++                || fn instanceof Beardifier
++                || fn instanceof DensityFunctions.YClampedGradient
++                || fn instanceof DensityFunctions.EndIslandDensityFunction
++                || fn instanceof DensityFunctions.BlendAlpha
++                || fn instanceof DensityFunctions.BlendOffset
++                || fn instanceof BlendedNoise) {
++            ok = true;
++        } else {
++            ok = false;
++        }
++        if (!ok) {
++            visited.put(fn, Boolean.FALSE);
++        }
++        return ok;
++    }
++
++    private static boolean isZeroConstant(DensityFunction fn) {
++        return fn instanceof DensityFunctions.Constant c && c.value == 0.0D;
++    }
++
++    public static boolean isYIndependent(DensityFunction fn) {
++        if (fn instanceof DensityFunctions.Constant
++                || fn instanceof DensityFunctions.ShiftA
++                || fn instanceof DensityFunctions.ShiftB
++                || fn instanceof NoiseChunk.FlatCache) {
++            return true;
++        }
++        if (fn instanceof DensityFunctions.Noise n) {
++            return n.yScale == 0.0D;
++        }
++        if (fn instanceof DensityFunctions.ShiftedNoise sn) {
++            return sn.yScale == 0.0D
++                    && isZeroConstant(sn.shiftY)
++                    && isYIndependent(sn.shiftX)
++                    && isYIndependent(sn.shiftZ);
++        }
++        if (fn instanceof NoiseChunk.Cache2D c2d) {
++            return isYIndependent(c2d.wrapped());
++        }
++        if (fn instanceof NoiseChunk.CacheOnce co) {
++            return isYIndependent(co.wrapped());
++        }
++        if (fn instanceof DensityFunctions.Marker mk) {
++            return isYIndependent(mk.wrapped());
++        }
++        if (fn instanceof DensityFunctions.MulOrAdd m) {
++            return isYIndependent(m.input);
++        }
++        if (fn instanceof DensityFunctions.Clamp cl) {
++            return isYIndependent(cl.input);
++        }
++        if (fn instanceof DensityFunctions.Mapped mp) {
++            return isYIndependent(mp.input);
++        }
++        if (fn instanceof DensityFunctions.Ap2 ap) {
++            return isYIndependent(ap.argument1) && isYIndependent(ap.argument2);
++        }
++        if (fn instanceof DensityFunctions.HolderHolder hh && hh.function().isBound()) {
++            return isYIndependent(hh.function().value());
++        }
++        return false;
++    }
++
++    private static boolean isYIndependentShift(DensityFunction fn) {
++        if (fn instanceof DensityFunctions.Constant
++                || fn instanceof DensityFunctions.ShiftA
++                || fn instanceof DensityFunctions.ShiftB
++                || fn instanceof NoiseChunk.FlatCache) {
++            return true;
++        }
++        if (fn instanceof NoiseChunk.Cache2D c2d) {
++            return isYIndependentShift(c2d.wrapped());
++        }
++        return false;
++    }
++
+     private static DensityFunction mapFromUnitTo(DensityFunction function, double min, double max) {
+         double d2 = (min + max) * 0.5D;
+         double d3 = (max - min) * 0.5D;
+@@ -414,6 +946,12 @@ public final class DensityFunctions {
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -61,7 +568,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.HolderHolder(Holder.direct(((DensityFunction) this.function.value()).mapAll(visitor))));
          }
  
-@@ -446,6 +484,12 @@ public final class DensityFunctions {
+@@ -446,6 +984,12 @@ public final class DensityFunctions {
  
          @Override
          default DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -74,7 +581,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.Marker(this.type(), this.wrapped().mapAll(visitor)));
          }
      }
-@@ -501,7 +545,11 @@ public final class DensityFunctions {
+@@ -501,16 +1045,47 @@ public final class DensityFunctions {
  
          @Override
          public double compute(DensityFunction.FunctionContext context) {
@@ -87,7 +594,29 @@ index 0bbe1ee..896012c 100644
          }
  
          @Override
-@@ -511,6 +559,13 @@ public final class DensityFunctions {
+         public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx) {
++                int len = output.length;
++                if (len == sliceCtx.sliceLen()) {
++                    NormalNoise normalNoise = this.noise.noise();
++                    if (normalNoise == null) {
++                        Arrays.fill(output, 0.0D);
++                    } else {
++                        normalNoise.fillYSlice(
++                                output,
++                                (double) sliceCtx.blockX() * this.xzScale,
++                                (double) sliceCtx.blockZ() * this.xzScale,
++                                sliceCtx.startBlockY(),
++                                sliceCtx.stepBlockY(),
++                                len,
++                                this.yScale);
++                    }
++                    sliceCtx.afterFastFill();
++                    return;
++                }
++            }
+             contextProvider.fillAllDirectly(output, this);
+         }
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -101,7 +630,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.Noise(visitor.visitNoise(this.noise), this.xzScale, this.yScale));
          }
  
-@@ -615,6 +670,14 @@ public final class DensityFunctions {
+@@ -615,6 +1190,14 @@ public final class DensityFunctions {
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -116,7 +645,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.WeirdScaledSampler(this.input.mapAll(visitor), visitor.visitNoise(this.noise), this.rarityValueMapper));
          }
  
-@@ -664,11 +727,15 @@ public final class DensityFunctions {
+@@ -664,20 +1247,61 @@ public final class DensityFunctions {
  
          @Override
          public double compute(DensityFunction.FunctionContext context) {
@@ -126,7 +655,7 @@ index 0bbe1ee..896012c 100644
 +            }
              double d0 = (double) context.blockX() * this.xzScale + this.shiftX.compute(context);
 -            double d1 = (double) context.blockY() * this.yScale + this.shiftY.compute(context);
-+            double d1 = (this.yScale == 0.0D && this.shiftY == DensityFunctions.Constant.ZERO) ? 0.0D : (double) context.blockY() * this.yScale + this.shiftY.compute(context);
++            double d1 = (this.yScale == 0.0D && DensityFunctions.isZeroConstant(this.shiftY)) ? 0.0D : (double) context.blockY() * this.yScale + this.shiftY.compute(context);
              double d2 = (double) context.blockZ() * this.xzScale + this.shiftZ.compute(context);
  
 -            return this.noise.getValue(d0, d1, d2);
@@ -134,7 +663,35 @@ index 0bbe1ee..896012c 100644
          }
  
          @Override
-@@ -678,6 +745,17 @@ public final class DensityFunctions {
+         public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx) {
++                int len = output.length;
++                if (len == sliceCtx.sliceLen()
++                        && DensityFunctions.isZeroConstant(this.shiftY)
++                        && DensityFunctions.isYIndependentShift(this.shiftX)
++                        && DensityFunctions.isYIndependentShift(this.shiftZ)) {
++                    NormalNoise normalNoise = this.noise.noise();
++                    if (normalNoise == null) {
++                        Arrays.fill(output, 0.0D);
++                    } else {
++                        DensityFunction.FunctionContext ctx0 = sliceCtx.forIndex(0);
++                        double baseX = (double) sliceCtx.blockX() * this.xzScale + this.shiftX.compute(ctx0);
++                        double baseZ = (double) sliceCtx.blockZ() * this.xzScale + this.shiftZ.compute(ctx0);
++                        normalNoise.fillYSlice(
++                                output,
++                                baseX,
++                                baseZ,
++                                sliceCtx.startBlockY(),
++                                sliceCtx.stepBlockY(),
++                                len,
++                                this.yScale);
++                    }
++                    sliceCtx.afterFastFill();
++                    return;
++                }
++            }
+             contextProvider.fillAllDirectly(output, this);
+         }
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -152,7 +709,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.ShiftedNoise(this.shiftX.mapAll(visitor), this.shiftY.mapAll(visitor), this.shiftZ.mapAll(visitor), this.xzScale, this.yScale, visitor.visitNoise(this.noise)));
          }
  
-@@ -714,21 +792,56 @@ public final class DensityFunctions {
+@@ -714,21 +1338,237 @@ public final class DensityFunctions {
          @Override
          public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
              this.input.fillArray(output, contextProvider);
@@ -162,6 +719,8 @@ index 0bbe1ee..896012c 100644
 -
 -                if (d0 >= this.minInclusive && d0 < this.maxExclusive) {
 -                    output[i] = this.whenInRange.compute(contextProvider.forIndex(i));
+-                } else {
+-                    output[i] = this.whenOutOfRange.compute(contextProvider.forIndex(i));
 +            int len = output.length;
 +            double min = this.minInclusive;
 +            double max = this.maxExclusive;
@@ -176,20 +735,200 @@ index 0bbe1ee..896012c 100644
 +                        double d0 = output[i];
 +                        output[i] = d0 >= min && d0 < max ? inVal : outVal;
 +                    }
-                 } else {
--                    output[i] = this.whenOutOfRange.compute(contextProvider.forIndex(i));
++                    return;
++                }
++                if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && len == sliceCtx.sliceLen()) {
++                    int outCount = 0;
++                    int firstOut = len;
++                    int lastOut = -1;
 +                    for (int i = 0; i < len; ++i) {
 +                        double d0 = output[i];
-+                        output[i] = d0 >= min && d0 < max ? inVal : outOfRange.compute(contextProvider.forIndex(i));
++                        if (!(d0 >= min && d0 < max)) {
++                            if (firstOut == len) firstOut = i;
++                            lastOut = i;
++                            ++outCount;
++                        }
 +                    }
++                    if (outCount == 0) {
++                        Arrays.fill(output, inVal);
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                    if (outCount == len) {
++                        outOfRange.fillArray(output, sliceCtx);
++                        return;
++                    }
++                    if (outCount >= 4) {
++                        int subLen = lastOut - firstOut + 1;
++                        ScratchStack stack = sliceCtx.ap2Scratch();
++                        double[] tmpOut = stack.acquire(subLen);
++                        int saved = sliceCtx.pushSubSlice(firstOut, subLen);
++                        try {
++                            outOfRange.fillArray(tmpOut, sliceCtx);
++                            for (int i = 0; i < firstOut; ++i) output[i] = inVal;
++                            for (int i = firstOut; i <= lastOut; ++i) {
++                                double d0 = output[i];
++                                output[i] = d0 >= min && d0 < max ? inVal : tmpOut[i - firstOut];
++                            }
++                            for (int i = lastOut + 1; i < len; ++i) output[i] = inVal;
++                        } finally {
++                            sliceCtx.popSubSlice(saved);
++                            stack.release();
++                        }
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                }
++                for (int i = 0; i < len; ++i) {
++                    double d0 = output[i];
++                    output[i] = d0 >= min && d0 < max ? inVal : outOfRange.compute(contextProvider.forIndex(i));
 +                }
 +            } else if (outOfRange instanceof DensityFunctions.Constant cOut) {
 +                double outVal = cOut.value;
++                if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && len == sliceCtx.sliceLen()) {
++                    int inCount = 0;
++                    int firstIn = len;
++                    int lastIn = -1;
++                    for (int i = 0; i < len; ++i) {
++                        double d0 = output[i];
++                        if (d0 >= min && d0 < max) {
++                            if (firstIn == len) firstIn = i;
++                            lastIn = i;
++                            ++inCount;
++                        }
++                    }
++                    if (inCount == 0) {
++                        Arrays.fill(output, outVal);
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                    if (inCount == len) {
++                        inRange.fillArray(output, sliceCtx);
++                        return;
++                    }
++                    if (inCount >= 4) {
++                        int subLen = lastIn - firstIn + 1;
++                        ScratchStack stack = sliceCtx.ap2Scratch();
++                        double[] tmpIn = stack.acquire(subLen);
++                        int saved = sliceCtx.pushSubSlice(firstIn, subLen);
++                        try {
++                            inRange.fillArray(tmpIn, sliceCtx);
++                            for (int i = 0; i < firstIn; ++i) output[i] = outVal;
++                            for (int i = firstIn; i <= lastIn; ++i) {
++                                double d0 = output[i];
++                                output[i] = d0 >= min && d0 < max ? tmpIn[i - firstIn] : outVal;
++                            }
++                            for (int i = lastIn + 1; i < len; ++i) output[i] = outVal;
++                        } finally {
++                            sliceCtx.popSubSlice(saved);
++                            stack.release();
++                        }
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                }
 +                for (int i = 0; i < len; ++i) {
 +                    double d0 = output[i];
 +                    output[i] = d0 >= min && d0 < max ? inRange.compute(contextProvider.forIndex(i)) : outVal;
 +                }
 +            } else {
++                if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && len == sliceCtx.sliceLen()) {
++                    int inCount = 0;
++                    int firstIn = len, lastIn = -1;
++                    int firstOut = len, lastOut = -1;
++                    for (int i = 0; i < len; ++i) {
++                        double d0 = output[i];
++                        if (d0 >= min && d0 < max) {
++                            if (firstIn == len) firstIn = i;
++                            lastIn = i;
++                            ++inCount;
++                        } else {
++                            if (firstOut == len) firstOut = i;
++                            lastOut = i;
++                        }
++                    }
++                    int outCount = len - inCount;
++                    if (inCount == len) {
++                        inRange.fillArray(output, sliceCtx);
++                        return;
++                    }
++                    if (inCount == 0) {
++                        outOfRange.fillArray(output, sliceCtx);
++                        return;
++                    }
++                    if (inCount >= 4 && outCount >= 4) {
++                        int inSubLen = lastIn - firstIn + 1;
++                        int outSubLen = lastOut - firstOut + 1;
++                        ScratchStack stack = sliceCtx.ap2Scratch();
++                        double[] tmpIn = stack.acquire(inSubLen);
++                        double[] tmpOut = stack.acquire(outSubLen);
++                        try {
++                            int savedIn = sliceCtx.pushSubSlice(firstIn, inSubLen);
++                            try {
++                                inRange.fillArray(tmpIn, sliceCtx);
++                            } finally {
++                                sliceCtx.popSubSlice(savedIn);
++                            }
++                            int savedOut = sliceCtx.pushSubSlice(firstOut, outSubLen);
++                            try {
++                                outOfRange.fillArray(tmpOut, sliceCtx);
++                            } finally {
++                                sliceCtx.popSubSlice(savedOut);
++                            }
++                            for (int i = 0; i < len; ++i) {
++                                double d0 = output[i];
++                                output[i] = d0 >= min && d0 < max ? tmpIn[i - firstIn] : tmpOut[i - firstOut];
++                            }
++                        } finally {
++                            stack.release();
++                            stack.release();
++                        }
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                    if (inCount >= 4) {
++                        int inSubLen = lastIn - firstIn + 1;
++                        ScratchStack stack = sliceCtx.ap2Scratch();
++                        double[] tmpIn = stack.acquire(inSubLen);
++                        try {
++                            int savedIn = sliceCtx.pushSubSlice(firstIn, inSubLen);
++                            try {
++                                inRange.fillArray(tmpIn, sliceCtx);
++                            } finally {
++                                sliceCtx.popSubSlice(savedIn);
++                            }
++                            for (int i = 0; i < len; ++i) {
++                                double d0 = output[i];
++                                output[i] = d0 >= min && d0 < max ? tmpIn[i - firstIn] : outOfRange.compute(sliceCtx.forIndex(i));
++                            }
++                        } finally {
++                            stack.release();
++                        }
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                    if (outCount >= 4) {
++                        int outSubLen = lastOut - firstOut + 1;
++                        ScratchStack stack = sliceCtx.ap2Scratch();
++                        double[] tmpOut = stack.acquire(outSubLen);
++                        try {
++                            int savedOut = sliceCtx.pushSubSlice(firstOut, outSubLen);
++                            try {
++                                outOfRange.fillArray(tmpOut, sliceCtx);
++                            } finally {
++                                sliceCtx.popSubSlice(savedOut);
++                            }
++                            for (int i = 0; i < len; ++i) {
++                                double d0 = output[i];
++                                output[i] = d0 >= min && d0 < max ? inRange.compute(sliceCtx.forIndex(i)) : tmpOut[i - firstOut];
++                            }
++                        } finally {
++                            stack.release();
++                        }
++                        sliceCtx.afterFastFill();
++                        return;
++                    }
++                }
 +                for (int i = 0; i < len; ++i) {
 +                    double d0 = output[i];
 +                    if (d0 >= min && d0 < max) {
@@ -217,13 +956,25 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.RangeChoice(this.input.mapAll(visitor), this.minInclusive, this.maxExclusive, this.whenInRange.mapAll(visitor), this.whenOutOfRange.mapAll(visitor)));
          }
  
-@@ -778,11 +891,19 @@ public final class DensityFunctions {
+@@ -778,11 +1618,31 @@ public final class DensityFunctions {
  
          @Override
          public double compute(DensityFunction.FunctionContext context) {
 -            return this.compute((double) context.blockX(), 0.0D, (double) context.blockZ());
 +            NormalNoise normalNoise = this.offsetNoise.noise();
 +            return normalNoise == null ? 0.0D : normalNoise.getValue((double) context.blockX() * 0.25D, 0.0D, (double) context.blockZ() * 0.25D) * 4.0D;
++        }
++
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && output.length == sliceCtx.sliceLen()) {
++                NormalNoise normalNoise = this.offsetNoise.noise();
++                double v = normalNoise == null ? 0.0D : normalNoise.getValue((double) sliceCtx.blockX() * 0.25D, 0.0D, (double) sliceCtx.blockZ() * 0.25D) * 4.0D;
++                Arrays.fill(output, v);
++                sliceCtx.afterFastFill();
++                return;
++            }
++            contextProvider.fillAllDirectly(output, this);
          }
  
          @Override
@@ -238,13 +989,25 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.ShiftA(visitor.visitNoise(this.offsetNoise)));
          }
  
-@@ -798,11 +919,19 @@ public final class DensityFunctions {
+@@ -798,11 +1658,31 @@ public final class DensityFunctions {
  
          @Override
          public double compute(DensityFunction.FunctionContext context) {
 -            return this.compute((double) context.blockZ(), (double) context.blockX(), 0.0D);
 +            NormalNoise normalNoise = this.offsetNoise.noise();
 +            return normalNoise == null ? 0.0D : normalNoise.getValue((double) context.blockZ() * 0.25D, (double) context.blockX() * 0.25D, 0.0D) * 4.0D;
++        }
++
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && output.length == sliceCtx.sliceLen()) {
++                NormalNoise normalNoise = this.offsetNoise.noise();
++                double v = normalNoise == null ? 0.0D : normalNoise.getValue((double) sliceCtx.blockZ() * 0.25D, (double) sliceCtx.blockX() * 0.25D, 0.0D) * 4.0D;
++                Arrays.fill(output, v);
++                sliceCtx.afterFastFill();
++                return;
++            }
++            contextProvider.fillAllDirectly(output, this);
          }
  
          @Override
@@ -259,13 +1022,32 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.ShiftB(visitor.visitNoise(this.offsetNoise)));
          }
  
-@@ -818,11 +947,19 @@ public final class DensityFunctions {
+@@ -818,11 +1698,38 @@ public final class DensityFunctions {
  
          @Override
          public double compute(DensityFunction.FunctionContext context) {
 -            return this.compute((double) context.blockX(), (double) context.blockY(), (double) context.blockZ());
 +            NormalNoise normalNoise = this.offsetNoise.noise();
 +            return normalNoise == null ? 0.0D : normalNoise.getValue((double) context.blockX() * 0.25D, (double) context.blockY() * 0.25D, (double) context.blockZ() * 0.25D) * 4.0D;
++        }
++
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && output.length == sliceCtx.sliceLen()) {
++                NormalNoise normalNoise = this.offsetNoise.noise();
++                if (normalNoise == null) {
++                    Arrays.fill(output, 0.0D);
++                } else {
++                    int len = output.length;
++                    normalNoise.fillYSlice(output, (double) sliceCtx.blockX() * 0.25D, (double) sliceCtx.blockZ() * 0.25D, sliceCtx.startBlockY(), sliceCtx.stepBlockY(), len, 0.25D);
++                    for (int i = 0; i < len; ++i) {
++                        output[i] *= 4.0D;
++                    }
++                }
++                sliceCtx.afterFastFill();
++                return;
++            }
++            contextProvider.fillAllDirectly(output, this);
          }
  
          @Override
@@ -280,8 +1062,21 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.Shift(visitor.visitNoise(this.offsetNoise)));
          }
  
-@@ -843,6 +980,13 @@ public final class DensityFunctions {
+@@ -841,8 +1748,26 @@ public final class DensityFunctions {
+             return context.getBlender().blendDensity(context, input);
+         }
  
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            this.input.fillArray(output, contextProvider);
++            if (contextProvider instanceof NoiseChunk nc && nc.getBlender().isEmpty()) {
++                return;
++            }
++            for (int i = 0; i < output.length; ++i) {
++                output[i] = this.transform(contextProvider.forIndex(i), output[i]);
++            }
++        }
++
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
 +            if (visitor instanceof NoiseChunk.MemoizingVisitor mv) {
@@ -294,7 +1089,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.BlendDensity(this.input.mapAll(visitor)));
          }
  
-@@ -869,6 +1013,23 @@ public final class DensityFunctions {
+@@ -869,6 +1794,23 @@ public final class DensityFunctions {
          });
          public static final KeyDispatchDataCodec<DensityFunctions.Clamp> CODEC = DensityFunctions.<DensityFunctions.Clamp>makeCodec(DensityFunctions.Clamp.DATA_CODEC);
  
@@ -318,7 +1113,7 @@ index 0bbe1ee..896012c 100644
          @Override
          public double transform(double input) {
              return Mth.clamp(input, this.minValue, this.maxValue);
-@@ -876,6 +1037,13 @@ public final class DensityFunctions {
+@@ -876,6 +1818,13 @@ public final class DensityFunctions {
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -332,7 +1127,7 @@ index 0bbe1ee..896012c 100644
              return new DensityFunctions.Clamp(this.input.mapAll(visitor), this.minValue, this.maxValue);
          }
  
-@@ -897,37 +1065,71 @@ public final class DensityFunctions {
+@@ -897,37 +1846,71 @@ public final class DensityFunctions {
          }
  
          private static double transform(DensityFunctions.Mapped.Type type, double input) {
@@ -432,7 +1227,7 @@ index 0bbe1ee..896012c 100644
          }
  
          @Override
-@@ -937,6 +1139,14 @@ public final class DensityFunctions {
+@@ -937,6 +1920,14 @@ public final class DensityFunctions {
  
          @Override
          public DensityFunctions.Mapped mapAll(DensityFunction.Visitor visitor) {
@@ -447,7 +1242,7 @@ index 0bbe1ee..896012c 100644
              return create(this.type, this.input.mapAll(visitor));
          }
  
-@@ -984,45 +1194,18 @@ public final class DensityFunctions {
+@@ -984,45 +1975,18 @@ public final class DensityFunctions {
                  }
              }
  
@@ -505,13 +1300,17 @@ index 0bbe1ee..896012c 100644
  
              if (type == DensityFunctions.TwoArgumentSimpleFunction.Type.MUL || type == DensityFunctions.TwoArgumentSimpleFunction.Type.ADD) {
                  if (argument1 instanceof DensityFunctions.Constant) {
-@@ -1090,25 +1273,60 @@ public final class DensityFunctions {
+@@ -1090,25 +2054,60 @@ public final class DensityFunctions {
          }
  
          @Override
 -        public double transform(double input) {
 -            double d1;
--
++        public double compute(DensityFunction.FunctionContext context) {
++            double val = this.input.compute(context);
++            return this.specificType == DensityFunctions.MulOrAdd.Type.MUL ? val * this.argument : val + this.argument;
++        }
+ 
 -            switch (this.specificType.ordinal()) {
 -                case 0:
 -                    d1 = input * this.argument;
@@ -521,11 +1320,6 @@ index 0bbe1ee..896012c 100644
 -                    break;
 -                default:
 -                    throw new MatchException((String) null, (Throwable) null);
-+        public double compute(DensityFunction.FunctionContext context) {
-+            double val = this.input.compute(context);
-+            return this.specificType == DensityFunctions.MulOrAdd.Type.MUL ? val * this.argument : val + this.argument;
-+        }
-+
 +        @Override
 +        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
 +            this.input.fillArray(output, contextProvider);
@@ -579,7 +1373,7 @@ index 0bbe1ee..896012c 100644
              DensityFunction densityfunction = this.input.mapAll(visitor);
              double d0 = densityfunction.minValue();
              double d1 = densityfunction.maxValue();
-@@ -1142,71 +1360,84 @@ public final class DensityFunctions {
+@@ -1142,71 +2141,194 @@ public final class DensityFunctions {
          @Override
          public double compute(DensityFunction.FunctionContext context) {
              double d0 = this.argument1.compute(context);
@@ -626,7 +1420,11 @@ index 0bbe1ee..896012c 100644
 +            DensityFunction arg2 = this.argument2;
 +            switch (this.type) {
 +                case ADD -> {
-+                    ScratchStack stack = DensityFunctions.AP2_SCRATCH.get();
++                    ScratchStack stack = contextProvider instanceof NoiseChunk nc
++                            ? nc.ap2Scratch
++                            : (contextProvider instanceof NoiseChunk.SliceFillingContext sc
++                                    ? sc.ap2Scratch()
++                                    : DensityFunctions.AP2_SCRATCH.get());
 +                    double[] adouble1 = stack.acquire(len);
 +                    try {
 +                        arg2.fillArray(adouble1, contextProvider);
@@ -635,12 +1433,48 @@ index 0bbe1ee..896012c 100644
 +                        }
 +                    } finally {
 +                        stack.release();
++                    }
++                }
++                case MUL -> {
++                    if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && len == sliceCtx.sliceLen()
++                            && !(arg2 instanceof DensityFunctions.Constant)) {
++                        int nz = 0;
++                        int firstNz = len, lastNz = -1;
++                        for (int j = 0; j < len; ++j) {
++                            if (output[j] != 0.0D) {
++                                if (firstNz == len) firstNz = j;
++                                lastNz = j;
++                                ++nz;
++                            }
++                        }
++                        if (nz == 0) {
++                            sliceCtx.afterFastFill();
++                            return;
++                        }
++                        if (nz >= 4) {
++                            int subLen = lastNz - firstNz + 1;
++                            ScratchStack stack = sliceCtx.ap2Scratch();
++                            double[] tmp = stack.acquire(subLen);
++                            int saved = sliceCtx.pushSubSlice(firstNz, subLen);
++                            try {
++                                arg2.fillArray(tmp, sliceCtx);
++                                for (int j = firstNz; j <= lastNz; ++j) {
++                                    double d0 = output[j];
++                                    if (d0 != 0.0D) {
++                                        output[j] = d0 * tmp[j - firstNz];
++                                    }
++                                }
++                            } finally {
++                                sliceCtx.popSubSlice(saved);
++                                stack.release();
++                            }
++                            sliceCtx.afterFastFill();
++                            return;
++                        }
                      }
 -                    break;
 -                case 1:
 -                    for (int j = 0; j < output.length; ++j) {
-+                }
-+                case MUL -> {
 +                    for (int j = 0; j < len; ++j) {
                          double d0 = output[j];
 -
@@ -664,6 +1498,41 @@ index 0bbe1ee..896012c 100644
 +                        }
 +                    } else {
 +                        double d1 = arg2.minValue();
++                        if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && len == sliceCtx.sliceLen()) {
++                            int need = 0;
++                            int firstN = len, lastN = -1;
++                            for (int k = 0; k < len; ++k) {
++                                if (!(output[k] < d1)) {
++                                    if (firstN == len) firstN = k;
++                                    lastN = k;
++                                    ++need;
++                                }
++                            }
++                            if (need == 0) {
++                                sliceCtx.afterFastFill();
++                                return;
++                            }
++                            if (need >= 4) {
++                                int subLen = lastN - firstN + 1;
++                                ScratchStack stack = sliceCtx.ap2Scratch();
++                                double[] tmp = stack.acquire(subLen);
++                                int saved = sliceCtx.pushSubSlice(firstN, subLen);
++                                try {
++                                    arg2.fillArray(tmp, sliceCtx);
++                                    for (int k = firstN; k <= lastN; ++k) {
++                                        double d2 = output[k];
++                                        if (!(d2 < d1)) {
++                                            output[k] = Math.min(d2, tmp[k - firstN]);
++                                        }
++                                    }
++                                } finally {
++                                    sliceCtx.popSubSlice(saved);
++                                    stack.release();
++                                }
++                                sliceCtx.afterFastFill();
++                                return;
++                            }
++                        }
 +                        for (int k = 0; k < len; ++k) {
 +                            double d2 = output[k];
 +                            if (!(d2 < d1)) {
@@ -688,6 +1557,41 @@ index 0bbe1ee..896012c 100644
 +                        }
 +                    } else {
 +                        double d3 = arg2.maxValue();
++                        if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && len == sliceCtx.sliceLen()) {
++                            int need = 0;
++                            int firstN = len, lastN = -1;
++                            for (int l = 0; l < len; ++l) {
++                                if (!(output[l] > d3)) {
++                                    if (firstN == len) firstN = l;
++                                    lastN = l;
++                                    ++need;
++                                }
++                            }
++                            if (need == 0) {
++                                sliceCtx.afterFastFill();
++                                return;
++                            }
++                            if (need >= 4) {
++                                int subLen = lastN - firstN + 1;
++                                ScratchStack stack = sliceCtx.ap2Scratch();
++                                double[] tmp = stack.acquire(subLen);
++                                int saved = sliceCtx.pushSubSlice(firstN, subLen);
++                                try {
++                                    arg2.fillArray(tmp, sliceCtx);
++                                    for (int l = firstN; l <= lastN; ++l) {
++                                        double d4 = output[l];
++                                        if (!(d4 > d3)) {
++                                            output[l] = Math.max(d4, tmp[l - firstN]);
++                                        }
++                                    }
++                                } finally {
++                                    sliceCtx.popSubSlice(saved);
++                                    stack.release();
++                                }
++                                sliceCtx.afterFastFill();
++                                return;
++                            }
++                        }
 +                        for (int l = 0; l < len; ++l) {
 +                            double d4 = output[l];
 +                            if (!(d4 > d3)) {
@@ -714,7 +1618,7 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(DensityFunctions.TwoArgumentSimpleFunction.create(this.type, this.argument1.mapAll(visitor), this.argument2.mapAll(visitor)));
          }
      }
-@@ -1239,6 +1470,14 @@ public final class DensityFunctions {
+@@ -1239,6 +2361,14 @@ public final class DensityFunctions {
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {
@@ -729,7 +1633,32 @@ index 0bbe1ee..896012c 100644
              return visitor.apply(new DensityFunctions.Spline(this.spline.mapAll((densityfunctions_spline_coordinate) -> {
                  return densityfunctions_spline_coordinate.mapAll(visitor);
              })));
-@@ -1393,6 +1632,15 @@ public final class DensityFunctions {
+@@ -1346,6 +2476,24 @@ public final class DensityFunctions {
+             return Mth.clampedMap((double) context.blockY(), (double) this.fromY, (double) this.toY, this.fromValue, this.toValue);
+         }
+ 
++        @Override
++        public void fillArray(double[] output, DensityFunction.ContextProvider contextProvider) {
++            if (contextProvider instanceof NoiseChunk.SliceFillingContext sliceCtx && output.length == sliceCtx.sliceLen()) {
++                int y = sliceCtx.startBlockY();
++                int step = sliceCtx.stepBlockY();
++                double fy = (double) this.fromY;
++                double ty = (double) this.toY;
++                double fv = this.fromValue;
++                double tv = this.toValue;
++                for (int i = 0, len = output.length; i < len; ++i, y += step) {
++                    output[i] = Mth.clampedMap((double) y, fy, ty, fv, tv);
++                }
++                sliceCtx.afterFastFill();
++                return;
++            }
++            contextProvider.fillAllDirectly(output, this);
++        }
++
+         @Override
+         public double minValue() {
+             return Math.min(this.fromValue, this.toValue);
+@@ -1393,6 +2541,15 @@ public final class DensityFunctions {
  
          @Override
          public DensityFunction mapAll(DensityFunction.Visitor visitor) {

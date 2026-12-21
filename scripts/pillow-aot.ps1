@@ -11,7 +11,7 @@
     because HotSpot excludes incubator modules from boot-layer archiving.
 
 .EXAMPLE
-    .\scripts\pillow-aot.ps1 -Jar .\pillowmc-26.3.jar -AcceptEula
+    .\scripts\pillow-aot.ps1 -Jar .\pillowmc-26.4.1.jar -AcceptEula
 #>
 [CmdletBinding()]
 param(

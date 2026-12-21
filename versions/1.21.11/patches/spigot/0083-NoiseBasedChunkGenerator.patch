@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 4a52799fe..0382723f5 100644
+index 4a52799fe..78c0fee51 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -41,8 +41,10 @@ import net.minecraft.world.level.block.state.BlockState;
@@ -37,12 +37,12 @@ index 4a52799fe..0382723f5 100644
          if (!SharedConstants.debugVoidTerrain(protoChunk.getPos()) && !SharedConstants.DEBUG_DISABLE_SURFACE) {
              WorldGenerationContext worldgenerationcontext = new WorldGenerationContext(this, region);
 +            Set<Holder<Biome>> possibleBiomes = collectPossibleBiomes(region, protoChunk.getPos(), 1);
-+
+ 
+-            this.buildSurface(protoChunk, worldgenerationcontext, randomState, structureManager, region.getBiomeManager(), region.registryAccess().lookupOrThrow(Registries.BIOME), Blender.of(region));
 +            this.buildSurface(protoChunk, worldgenerationcontext, randomState, structureManager, region.getBiomeManager(), region.registryAccess().lookupOrThrow(Registries.BIOME), Blender.of(region), possibleBiomes);
 +        }
 +    }
- 
--            this.buildSurface(protoChunk, worldgenerationcontext, randomState, structureManager, region.getBiomeManager(), region.registryAccess().lookupOrThrow(Registries.BIOME), Blender.of(region));
++
 +    // PillowMC: collect 3x3 chunk biome palette superset for SurfaceRules dead-branch folding (matches MC 26.2)
 +    private static @Nullable Set<Holder<Biome>> collectPossibleBiomes(WorldGenRegion region, ChunkPos centerPos, int chunkRadius) {
 +        it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<Holder<Biome>> set = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
@@ -134,7 +134,7 @@ index 4a52799fe..0382723f5 100644
          }, Util.backgroundExecutor().forName("wgen_fill_noise"));
      }
  
-@@ -318,72 +360,199 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -318,72 +360,320 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          int k1 = 16 / i1;
          int l1 = 16 / i1;
  
@@ -180,7 +180,6 @@ index 4a52799fe..0382723f5 100644
 -                        if (k2 != l3) {
 -                            k2 = l3;
 -                            levelchunksection = centerChunk.getSection(l3);
--                        }
 +        final short[][] secFlats = new short[sectionCount][];
 +        final boolean[] secCanFastFlat = new boolean[sectionCount];
 +        final int[] secNonEmpty = new int[sectionCount];
@@ -188,12 +187,31 @@ index 4a52799fe..0382723f5 100644
 +        final int[] secTickingBlock = new int[sectionCount];
 +        final int[] secTickingFluid = new int[sectionCount];
 +        final boolean[] secHasEmissive = new boolean[sectionCount];
++        final boolean[] secDefaultIncluded = new boolean[sectionCount];
++        final boolean isRealProto = centerChunk.getClass() == ProtoChunk.class && !centerChunk.isUpgrading();
 +        for (int s = 0; s < sectionCount; ++s) {
 +            LevelChunkSection sec = sections[s];
-+            secCanFastFlat[s] = sec.hasOnlyAir() && sec.getSingleBlockState() == NoiseBasedChunkGenerator.AIR && sec.getFlatIdsOrNull() == null;
++            if (sec.hasOnlyAir() && sec.getSingleBlockState() == NoiseBasedChunkGenerator.AIR && sec.getFlatIdsOrNull() == null) {
++                if (isRealProto) {
++                    sec.enableFlatStaging();
++                }
++                secCanFastFlat[s] = true;
++            }
 +        }
- 
--                        double d0 = (double) i3 / (double) j1;
++        final int[] hmOceanTop = new int[256];
++        final int[] hmWorldTop = new int[256];
++        for (int z = 0; z < 16; ++z) {
++            int row = z << 4;
++            for (int x = 0; x < 16; ++x) {
++                hmOceanTop[row | x] = heightmap.getFirstAvailable(x, z);
++                hmWorldTop[row | x] = heightmap1.getFirstAvailable(x, z);
++            }
++        }
++        final boolean allowAirSkip = !debugVoid && !debugAquifers;
++        final boolean allowSolidSkip = !debugVoid && !debugAquifers && defaultBlockPlain;
++        final boolean defaultOceanOpaque = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque().test(defaultBlock);
++        final boolean defaultWorldOpaque = Heightmap.Types.WORLD_SURFACE_WG.isOpaque().test(defaultBlock);
++
 +        try {
 +            for (int i2 = 0; i2 < k1; ++i2) {
 +                noisechunk.advanceCellX(i2);
@@ -206,54 +224,134 @@ index 4a52799fe..0382723f5 100644
 +                    short[] currentFlat = secFlats[k2];
 +
 +                    for (int l2 = cellCountY - 1; l2 >= 0; --l2) {
-+                        noisechunk.selectCellYZ(l2, j2);
 +                        int cellBaseY = (cellMinY + l2) * j1;
-+
++                        boolean singleSectionCell = (cellBaseY >> 4) == ((cellBaseY + j1 - 1) >> 4);
++                        int cellClass = noisechunk.selectCellYZClassified(l2, j2, allowAirSkip, allowSolidSkip && singleSectionCell);
++                        if (cellClass == NoiseChunk.CELL_ALL_AIR) {
++                            continue;
++                        }
++                        if (cellClass == NoiseChunk.CELL_ALL_SOLID) {
++                            int l3 = (cellBaseY >> 4) - minSectionY;
++                            if (k2 != l3) {
++                                k2 = l3;
++                                levelchunksection = sections[l3];
++                                currentFlat = secFlats[l3];
++                            }
++                            if (currentFlat == null && secCanFastFlat[k2]) {
++                                currentFlat = levelchunksection.beginFastFlatFill(NoiseBasedChunkGenerator.AIR);
++                                if (currentFlat != null) {
++                                    secFlats[k2] = currentFlat;
++                                } else {
++                                    secCanFastFlat[k2] = false;
++                                }
++                            }
++                            if (currentFlat != null) {
++                                final short defShort = (short) defaultBlockId;
++                                if (!secDefaultIncluded[k2]) {
++                                    levelchunksection.includeFlatPaletteId(defShort, currentFlat);
++                                    secDefaultIncluded[k2] = true;
++                                }
++                                int baseLocalY = cellBaseY & 15;
++                                int baseLocalX = cellBaseX & 15;
++                                int baseLocalZ = cellBaseZ & 15;
++                                for (int i3 = 0; i3 < j1; ++i3) {
++                                    int yShift = (baseLocalY + i3) << 8;
++                                    for (int l4 = 0; l4 < i1; ++l4) {
++                                        int yzShift = yShift | ((baseLocalZ + l4) << 4) | baseLocalX;
++                                        for (int i4 = 0; i4 < i1; ++i4) {
++                                            currentFlat[yzShift + i4] = defShort;
++                                        }
++                                    }
++                                }
++                                secNonEmpty[k2] += j1 * i1 * i1;
++                                int topY = cellBaseY + j1 - 1;
++                                for (int l4 = 0; l4 < i1; ++l4) {
++                                    int j5 = baseLocalZ + l4;
++                                    int zRow = j5 << 4;
++                                    for (int i4 = 0; i4 < i1; ++i4) {
++                                        int k4 = baseLocalX + i4;
++                                        int xz = zRow | k4;
++                                        if (topY > hmOceanTop[xz] - 2 && (defaultOceanOpaque || topY >= hmOceanTop[xz])) {
++                                            if (heightmap.update(k4, topY, j5, defaultBlock)) {
++                                                hmOceanTop[xz] = heightmap.getFirstAvailable(k4, j5);
++                                            }
++                                        }
++                                        if (topY > hmWorldTop[xz] - 2 && (defaultWorldOpaque || topY >= hmWorldTop[xz])) {
++                                            if (heightmap1.update(k4, topY, j5, defaultBlock)) {
++                                                hmWorldTop[xz] = heightmap1.getFirstAvailable(k4, j5);
++                                            }
++                                        }
++                                    }
++                                }
++                                continue;
++                            }
++                            // Non-flat fallback for ALL_SOLID cell
++                            int baseLocalX = cellBaseX & 15;
++                            int baseLocalZ = cellBaseZ & 15;
++                            int baseLocalY = cellBaseY & 15;
++                            for (int i3 = j1 - 1; i3 >= 0; --i3) {
++                                int j3 = cellBaseY + i3;
++                                int k3 = baseLocalY + i3;
++                                for (int i4 = 0; i4 < i1; ++i4) {
++                                    int k4 = baseLocalX + i4;
++                                    for (int l4 = 0; l4 < i1; ++l4) {
++                                        int j5 = baseLocalZ + l4;
++                                        levelchunksection.setBlockState(k4, k3, j5, defaultBlock, false);
++                                        int xz = (j5 << 4) | k4;
++                                        if (j3 > hmOceanTop[xz] - 2 && heightmap.update(k4, j3, j5, defaultBlock)) {
++                                            hmOceanTop[xz] = heightmap.getFirstAvailable(k4, j5);
++                                        }
++                                        if (j3 > hmWorldTop[xz] - 2 && heightmap1.update(k4, j3, j5, defaultBlock)) {
++                                            hmWorldTop[xz] = heightmap1.getFirstAvailable(k4, j5);
++                                        }
++                                    }
++                                }
++                            }
++                            continue;
+                         }
+ 
+-                        double d0 = (double) i3 / (double) j1;
 +                        for (int i3 = j1 - 1; i3 >= 0; --i3) {
 +                            int j3 = cellBaseY + i3;
 +                            int k3 = j3 & 15;
 +                            int l3 = (j3 >> 4) - minSectionY;
-+
+ 
+-                        noisechunk.updateForY(j3, d0);
 +                            if (k2 != l3) {
 +                                k2 = l3;
 +                                levelchunksection = sections[l3];
 +                                currentFlat = secFlats[l3];
 +                            }
  
--                        noisechunk.updateForY(j3, d0);
-+                            int yShift = k3 << 8;
-+                            noisechunk.updateForY(j3, yFactors[i3]);
- 
 -                        for (int i4 = 0; i4 < i1; ++i4) {
 -                            int j4 = k + i2 * i1 + i4;
 -                            int k4 = j4 & 15;
 -                            double d1 = (double) i4 / (double) i1;
++                            int yShift = k3 << 8;
++                            noisechunk.updateForY(j3, yFactors[i3]);
+ 
+-                            noisechunk.updateForX(j4, d1);
 +                            for (int i4 = 0; i4 < i1; ++i4) {
 +                                int j4 = cellBaseX + i4;
 +                                int k4 = j4 & 15;
- 
--                            noisechunk.updateForX(j4, d1);
-+                                noisechunk.updateForX(j4, xzFactors[i4]);
  
 -                            for (int l4 = 0; l4 < i1; ++l4) {
 -                                int i5 = l + j2 * i1 + l4;
 -                                int j5 = i5 & 15;
 -                                double d2 = (double) l4 / (double) i1;
++                                noisechunk.updateForX(j4, xzFactors[i4]);
+ 
+-                                noisechunk.updateForZ(i5, d2);
+-                                BlockState blockstate = noisechunk.getInterpolatedState();
 +                                for (int l4 = 0; l4 < i1; ++l4) {
 +                                    int i5 = cellBaseZ + l4;
 +                                    int j5 = i5 & 15;
  
--                                noisechunk.updateForZ(i5, d2);
--                                BlockState blockstate = noisechunk.getInterpolatedState();
-+                                    noisechunk.updateForZ(i5, xzFactors[l4]);
-+                                    BlockState blockstate = noisechunk.getInterpolatedState();
- 
 -                                if (blockstate == null) {
 -                                    blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
 -                                }
-+                                    if (blockstate == null) {
-+                                        blockstate = defaultBlock;
-+                                    }
++                                    noisechunk.updateForZ(i5, xzFactors[l4]);
++                                    BlockState blockstate = noisechunk.getInterpolatedState();
  
 -                                blockstate = this.debugPreliminarySurfaceLevel(noisechunk, j4, j3, i5, blockstate);
 -                                if (blockstate != NoiseBasedChunkGenerator.AIR && !SharedConstants.debugVoidTerrain(centerChunk.getPos())) {
@@ -263,6 +361,10 @@ index 4a52799fe..0382723f5 100644
 -                                    if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
 -                                        blockpos_mutableblockpos.set(j4, j3, i5);
 -                                        centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
++                                    if (blockstate == null) {
++                                        blockstate = defaultBlock;
++                                    }
++
 +                                    if (debugAquifers) {
 +                                        blockstate = this.debugPreliminarySurfaceLevel(noisechunk, j4, j3, i5, blockstate);
 +                                    }
@@ -276,15 +378,24 @@ index 4a52799fe..0382723f5 100644
 +                                            }
 +                                        }
 +                                        if (currentFlat != null) {
++                                            int xz = (j5 << 4) | k4;
 +                                            if (blockstate == defaultBlock && defaultBlockPlain) {
-+                                                levelchunksection.setFlatId(currentFlat, yShift | (j5 << 4) | k4, (short) defaultBlockId);
++                                                if (!secDefaultIncluded[k2]) {
++                                                    levelchunksection.includeFlatPaletteId((short) defaultBlockId, currentFlat);
++                                                    secDefaultIncluded[k2] = true;
++                                                }
++                                                currentFlat[yShift | xz] = (short) defaultBlockId;
 +                                                ++secNonEmpty[k2];
-+                                                heightmap.update(k4, j3, j5, blockstate);
-+                                                heightmap1.update(k4, j3, j5, blockstate);
++                                                if (j3 > hmOceanTop[xz] - 2 && heightmap.update(k4, j3, j5, blockstate)) {
++                                                    hmOceanTop[xz] = heightmap.getFirstAvailable(k4, j5);
++                                                }
++                                                if (j3 > hmWorldTop[xz] - 2 && heightmap1.update(k4, j3, j5, blockstate)) {
++                                                    hmWorldTop[xz] = heightmap1.getFirstAvailable(k4, j5);
++                                                }
 +                                            } else {
 +                                                int sid = FlatBlockStateIndex.idOf(blockstate);
 +                                                if (sid >= 0) {
-+                                                    levelchunksection.setFlatId(currentFlat, yShift | (j5 << 4) | k4, (short) sid);
++                                                    levelchunksection.setFlatId(currentFlat, yShift | xz, (short) sid);
 +                                                    boolean hasFluid = false;
 +                                                    if (plainSolidTable[sid]) {
 +                                                        ++secNonEmpty[k2];
@@ -310,8 +421,12 @@ index 4a52799fe..0382723f5 100644
 +                                                            }
 +                                                        }
 +                                                    }
-+                                                    heightmap.update(k4, j3, j5, blockstate);
-+                                                    heightmap1.update(k4, j3, j5, blockstate);
++                                                    if (j3 > hmOceanTop[xz] - 2 && heightmap.update(k4, j3, j5, blockstate)) {
++                                                        hmOceanTop[xz] = heightmap.getFirstAvailable(k4, j5);
++                                                    }
++                                                    if (j3 > hmWorldTop[xz] - 2 && heightmap1.update(k4, j3, j5, blockstate)) {
++                                                        hmWorldTop[xz] = heightmap1.getFirstAvailable(k4, j5);
++                                                    }
 +                                                    if (hasFluid && aquifer.shouldScheduleFluidUpdate()) {
 +                                                        blockpos_mutableblockpos.set(j4, j3, i5);
 +                                                        centerChunk.markPosForPostprocessing(blockpos_mutableblockpos);
@@ -323,10 +438,15 @@ index 4a52799fe..0382723f5 100644
 +                                                    currentFlat = null;
 +                                                    levelchunksection.packFlatStates(false);
 +                                                    placeFallbackBlock(centerChunk, levelchunksection, aquifer, heightmap, heightmap1, blockpos_mutableblockpos, k4, k3, j5, j4, j3, i5, blockstate);
++                                                    hmOceanTop[xz] = heightmap.getFirstAvailable(k4, j5);
++                                                    hmWorldTop[xz] = heightmap1.getFirstAvailable(k4, j5);
 +                                                }
 +                                            }
 +                                        } else {
++                                            int xz = (j5 << 4) | k4;
 +                                            placeFallbackBlock(centerChunk, levelchunksection, aquifer, heightmap, heightmap1, blockpos_mutableblockpos, k4, k3, j5, j4, j3, i5, blockstate);
++                                            hmOceanTop[xz] = heightmap.getFirstAvailable(k4, j5);
++                                            hmWorldTop[xz] = heightmap1.getFirstAvailable(k4, j5);
 +                                        }
                                      }
                                  }

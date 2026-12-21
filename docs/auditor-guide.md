@@ -1,24 +1,24 @@
 # PillowMC Security, Concurrency & Parity Auditor Guide
 
-This document is the technical entry point for external engineers auditing PillowMC before deploying it as a drop-in Spigot 26.3 replacement.
+This document is the technical entry point for external engineers auditing PillowMC before deploying it as a drop-in Spigot replacement across all active versions (`26.4.1` default, `26.3`, `26.2`, `26.1.2`, and `1.21.11`).
 
 ## 1. Patch Layout & Zero-Drift Verification
 
-PillowMC maintains clean, reproducible diffs against upstream Spigot 26.3 and decompiled Vanilla 26.3:
+PillowMC maintains clean, reproducible diffs against upstream Spigot and decompiled Vanilla for every active version:
 
 | Directory | Contents | Verification |
 | --- | --- | --- |
-| `patches/api/` | Spigot-API additions (Paper Tier 1 async APIs & event dispatch metadata) | `scripts/audit-report.mjs --check` |
-| `patches/spigot/` | Patches on Spigot-modified server classes (diffed against `stock-base`) | `node scripts/test.mjs --audit` |
-| `patches/vanilla/` | Patches on Vanilla 26.3 server classes + ordered `manifest.txt` | `scripts/export-patches.ps1` |
-| `src/main/java/` | Original PillowMC classes (synced byte-for-byte into `Spigot-Server`) | SHA-256 sync check in `audit-report.mjs` |
-| `scripts/tests/coverage.json` | 100% file-to-test-suite mapping across 22 subsystem groups | Enforced in PR CI (`fast-checks`) |
+| `versions/<ver>/patches/api/` | Spigot-API additions (Paper Tier 1 async APIs & DX extensions) | `scripts/audit-report.mjs --all --check` |
+| `versions/<ver>/patches/spigot/` | Patches on Spigot-modified server classes (diffed against `stock-base`) | `node scripts/test.mjs --audit` |
+| `versions/<ver>/patches/vanilla/` | Patches on Vanilla server classes + ordered `manifest.txt` | `scripts/export-patches.ps1` |
+| `common/` & `common-mojang/` & `versions/<ver>/src/` | Original PillowMC classes (synced byte-for-byte into `Spigot-Server`) | SHA-256 sync check in `audit-report.mjs` |
+| `versions/<ver>/coverage.json` | 100% file-to-test-suite mapping across 22 subsystem groups | Enforced in PR CI (`fast-checks`) |
 
 Run the auditor inventory report at any time (no JDK build required):
 
 ```bash
 node scripts/test.mjs --audit
-node scripts/audit-report.mjs --check
+node scripts/audit-report.mjs --all --check
 ```
 
 ## 2. Core Concurrency, Memory & Lifecycle Invariants

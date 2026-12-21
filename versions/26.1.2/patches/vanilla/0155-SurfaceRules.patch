@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java b/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java
-index c14b231..98326e3 100644
+index c14b231..05faf0e 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/SurfaceRules.java
 @@ -1,17 +1,19 @@
@@ -33,29 +33,101 @@ index c14b231..98326e3 100644
  import net.minecraft.world.level.ChunkPos;
  import net.minecraft.world.level.biome.Biome;
  import net.minecraft.world.level.block.state.BlockState;
-@@ -38,6 +39,10 @@ public class SurfaceRules {
+@@ -38,6 +39,80 @@ public class SurfaceRules {
      public static final SurfaceRules.ConditionSource VERY_DEEP_UNDER_FLOOR = stoneDepthCheck(0, true, 30, CaveSurface.FLOOR);
      public static final SurfaceRules.ConditionSource ON_CEILING = stoneDepthCheck(0, false, CaveSurface.CEILING);
      public static final SurfaceRules.ConditionSource UNDER_CEILING = stoneDepthCheck(0, true, CaveSurface.CEILING);
 +    // PillowMC: shared constant conditions & no-op rule enable dead-branch folding across biome-gated rule trees
-+    private static final SurfaceRules.Condition ALWAYS_FALSE = () -> false;
-+    private static final SurfaceRules.Condition ALWAYS_TRUE = () -> true;
-+    private static final SurfaceRules.SurfaceRule NOOP_RULE = (blockX, blockY, blockZ) -> null;
++    private static final SurfaceRules.Condition ALWAYS_FALSE = new SurfaceRules.Condition() {
++        @Override
++        public boolean test() {
++            return false;
++        }
++
++        @Override
++        public int maxActiveY() {
++            return Integer.MIN_VALUE;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
++
++        @Override
++        public boolean isAlwaysFalseAtY(int blockY) {
++            return true;
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return false;
++        }
++    };
++    private static final SurfaceRules.Condition ALWAYS_TRUE = new SurfaceRules.Condition() {
++        @Override
++        public boolean test() {
++            return true;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
++
++        @Override
++        public boolean isAlwaysTrueAtY(int blockY) {
++            return true;
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return false;
++        }
++    };
++    static final SurfaceRules.SurfaceRule NOOP_RULE = new SurfaceRules.SurfaceRule() {
++        @Override
++        public @Nullable BlockState tryApply(int blockX, int blockY, int blockZ) {
++            return null;
++        }
++
++        @Override
++        public int maxActiveY() {
++            return Integer.MIN_VALUE;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
++
++        @Override
++        public boolean isAlwaysNullAtY(int blockY) {
++            return true;
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return false;
++        }
++    };
  
      public SurfaceRules() {}
  
-@@ -146,8 +151,10 @@ public class SurfaceRules {
+@@ -146,8 +221,12 @@ public class SurfaceRules {
          private final NoiseChunk noiseChunk;
          private final Function<BlockPos, Holder<Biome>> biomeGetter;
          private final WorldGenerationContext context;
 +        private final @Nullable Set<Holder<Biome>> possibleBiomes;
++        private final @Nullable Holder<Biome> singleBiome;
++        private boolean forceBelowPreliminarySurface;
          private long lastPreliminarySurfaceCellOrigin = Long.MAX_VALUE;
          private final int[] preliminarySurfaceCache = new int[4];
 +        private final Map<ResourceKey<NormalNoise.NoiseParameters>, DoubleSupplier> noiseSamplers2d = new IdentityHashMap<>();
          private long lastUpdateXZ = -9223372036854775807L;
          private int blockX;
          private int blockZ;
-@@ -158,13 +165,19 @@ public class SurfaceRules {
+@@ -158,13 +237,19 @@ public class SurfaceRules {
          private int minSurfaceLevel;
          private long lastUpdateY;
          private final BlockPos.MutableBlockPos pos;
@@ -76,15 +148,20 @@ index c14b231..98326e3 100644
              this.lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
              this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
              this.lastUpdateY = -9223372036854775807L;
-@@ -175,6 +188,7 @@ public class SurfaceRules {
+@@ -175,6 +260,12 @@ public class SurfaceRules {
              this.noiseChunk = noiseChunk;
              this.biomeGetter = biomeGetter;
              this.context = context;
 +            this.possibleBiomes = possibleBiomes;
++            this.singleBiome = (possibleBiomes != null && possibleBiomes.size() == 1) ? possibleBiomes.iterator().next() : null;
++        }
++
++        protected void setForceBelowPreliminarySurface(boolean value) {
++            this.forceBelowPreliminarySurface = value;
          }
  
          protected void updateXZ(int blockX, int blockZ) {
-@@ -187,15 +201,46 @@ public class SurfaceRules {
+@@ -187,15 +278,49 @@ public class SurfaceRules {
  
          protected void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight, int blockX, int blockY, int blockZ) {
              ++this.lastUpdateY;
@@ -101,6 +178,9 @@ index c14b231..98326e3 100644
          }
  
 +        protected Holder<Biome> getBiome() {
++            if (this.singleBiome != null) {
++                return this.singleBiome;
++            }
 +            if (this.biome == null) {
 +                this.biome = this.biomeGetter.apply(this.pos.set(this.biomeX, this.blockY, this.biomeZ));
 +            }
@@ -134,7 +214,16 @@ index c14b231..98326e3 100644
          protected double getSurfaceSecondary() {
              if (this.lastSurfaceDepth2Update != this.lastUpdateXZ) {
                  this.lastSurfaceDepth2Update = this.lastUpdateXZ;
-@@ -254,10 +299,7 @@ public class SurfaceRules {
+@@ -250,19 +375,26 @@ public class SurfaceRules {
+             protected boolean compute() {
+                 return this.context.surfaceDepth <= 0;
+             }
++
++            @Override
++            public boolean usesDepthOrWater() {
++                return false;
++            }
+         }
  
          private final class AbovePreliminarySurfaceCondition implements SurfaceRules.Condition {
  
@@ -146,16 +235,42 @@ index c14b231..98326e3 100644
  
              @Override
              public boolean test() {
-@@ -273,7 +315,7 @@ public class SurfaceRules {
+                 return Context.this.blockY >= Context.this.getMinSurfaceLevel();
+             }
++
++            @Override
++            public boolean usesDepthOrWater() {
++                return false;
++            }
+         }
+ 
+         private static class TemperatureHelperCondition extends SurfaceRules.LazyYCondition {
+@@ -273,7 +405,12 @@ public class SurfaceRules {
  
              @Override
              protected boolean compute() {
 -                return ((Biome) ((Holder) this.context.biome.get()).value()).coldEnoughToSnow(this.context.pos.set(this.context.blockX, this.context.blockY, this.context.blockZ), this.context.getSeaLevel());
 +                return this.context.getBiome().value().coldEnoughToSnow(this.context.pos.set(this.context.blockX, this.context.blockY, this.context.blockZ), this.context.getSeaLevel());
++            }
++
++            @Override
++            public boolean usesDepthOrWater() {
++                return false;
              }
          }
  
-@@ -310,9 +352,9 @@ public class SurfaceRules {
+@@ -304,15 +441,20 @@ public class SurfaceRules {
+                     return i2 >= j2 + 4;
+                 }
+             }
++
++            @Override
++            public boolean usesDepthOrWater() {
++                return false;
++            }
+         }
+     }
+ 
      private abstract static class LazyCondition implements SurfaceRules.Condition {
  
          protected final SurfaceRules.Context context;
@@ -168,7 +283,7 @@ index c14b231..98326e3 100644
  
          protected LazyCondition(SurfaceRules.Context context) {
              this.context = context;
-@@ -324,15 +366,17 @@ public class SurfaceRules {
+@@ -324,15 +466,17 @@ public class SurfaceRules {
              long i = this.getContextLastUpdate();
  
              if (i == this.lastUpdate) {
@@ -190,7 +305,7 @@ index c14b231..98326e3 100644
              }
          }
  
-@@ -347,6 +391,25 @@ public class SurfaceRules {
+@@ -347,6 +491,25 @@ public class SurfaceRules {
              super(context);
          }
  
@@ -216,7 +331,7 @@ index c14b231..98326e3 100644
          @Override
          protected long getContextLastUpdate() {
              return this.context.lastUpdateXZ;
-@@ -359,6 +422,25 @@ public class SurfaceRules {
+@@ -359,6 +522,25 @@ public class SurfaceRules {
              super(context);
          }
  
@@ -242,8 +357,84 @@ index c14b231..98326e3 100644
          @Override
          protected long getContextLastUpdate() {
              return this.context.lastUpdateY;
-@@ -389,12 +471,20 @@ public class SurfaceRules {
+@@ -371,6 +553,26 @@ public class SurfaceRules {
+         public boolean test() {
+             return !this.target.test();
          }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return this.target.usesDepthOrWater();
++        }
++
++        @Override
++        public boolean isAlwaysTrueAtY(int blockY) {
++            return this.target.isAlwaysFalseAtY(blockY);
++        }
++
++        @Override
++        public boolean isAlwaysFalseAtY(int blockY) {
++            return this.target.isAlwaysTrueAtY(blockY);
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return this.target.usesStoneDepthBelow();
++        }
+     }
+ 
+     private static record StateRule(BlockState state) implements SurfaceRules.SurfaceRule {
+@@ -379,6 +581,21 @@ public class SurfaceRules {
+         public BlockState tryApply(int blockX, int blockY, int blockZ) {
+             return this.state;
+         }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
++
++        @Override
++        public @Nullable BlockState constantStateAtY(int blockY) {
++            return this.state;
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return false;
++        }
+     }
+ 
+     private static record TestRule(SurfaceRules.Condition condition, SurfaceRules.SurfaceRule followup) implements SurfaceRules.SurfaceRule {
+@@ -387,14 +604,62 @@ public class SurfaceRules {
+         public @Nullable BlockState tryApply(int blockX, int blockY, int blockZ) {
+             return !this.condition.test() ? null : this.followup.tryApply(blockX, blockY, blockZ);
+         }
++
++        @Override
++        public int maxActiveY() {
++            return Math.min(this.condition.maxActiveY(), this.followup.maxActiveY());
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return this.condition.usesDepthOrWater() || this.followup.usesDepthOrWater();
++        }
++
++        @Override
++        public boolean isAlwaysNullAtY(int blockY) {
++            return this.condition.isAlwaysFalseAtY(blockY) || this.followup.isAlwaysNullAtY(blockY);
++        }
++
++        @Override
++        public @Nullable BlockState constantStateAtY(int blockY) {
++            return this.condition.isAlwaysTrueAtY(blockY) ? this.followup.constantStateAtY(blockY) : null;
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return this.condition.usesStoneDepthBelow() || this.followup.usesStoneDepthBelow();
++        }
      }
  
 -    private static record SequenceRule(List<SurfaceRules.SurfaceRule> rules) implements SurfaceRules.SurfaceRule {
@@ -251,9 +442,24 @@ index c14b231..98326e3 100644
 +    private static final class SequenceRule implements SurfaceRules.SurfaceRule {
 +
 +        private final SurfaceRules.SurfaceRule[] rules;
++        private final int maxActiveY;
++        private final boolean usesDepthOrWater;
++        private final boolean usesStoneDepthBelow;
 +
 +        private SequenceRule(SurfaceRules.SurfaceRule[] rules) {
 +            this.rules = rules;
++            int maxY = Integer.MIN_VALUE;
++            boolean usesDW = false;
++            boolean usesBelow = false;
++            for (SurfaceRules.SurfaceRule r : rules) {
++                int ry = r.maxActiveY();
++                if (ry > maxY) maxY = ry;
++                if (r.usesDepthOrWater()) usesDW = true;
++                if (r.usesStoneDepthBelow()) usesBelow = true;
++            }
++            this.maxActiveY = maxY;
++            this.usesDepthOrWater = usesDW;
++            this.usesStoneDepthBelow = usesBelow;
 +        }
  
          @Override
@@ -266,7 +472,54 @@ index c14b231..98326e3 100644
  
                  if (blockstate != null) {
                      return blockstate;
-@@ -454,7 +544,13 @@ public class SurfaceRules {
+@@ -403,6 +668,46 @@ public class SurfaceRules {
+ 
+             return null;
+         }
++
++        @Override
++        public int maxActiveY() {
++            return this.maxActiveY;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return this.usesDepthOrWater;
++        }
++
++        @Override
++        public boolean usesStoneDepthBelow() {
++            return this.usesStoneDepthBelow;
++        }
++
++        @Override
++        public boolean isAlwaysNullAtY(int blockY) {
++            for (SurfaceRules.SurfaceRule r : this.rules) {
++                if (!r.isAlwaysNullAtY(blockY)) {
++                    return false;
++                }
++            }
++            return true;
++        }
++
++        @Override
++        public @Nullable BlockState constantStateAtY(int blockY) {
++            for (SurfaceRules.SurfaceRule r : this.rules) {
++                if (r.isAlwaysNullAtY(blockY)) {
++                    continue;
++                }
++                BlockState c = r.constantStateAtY(blockY);
++                if (c != null) {
++                    return c;
++                }
++                return null;
++            }
++            return null;
++        }
+     }
+ 
+     public interface ConditionSource extends Function<SurfaceRules.Context, SurfaceRules.Condition> {
+@@ -454,7 +759,13 @@ public class SurfaceRules {
          }
  
          public SurfaceRules.Condition apply(SurfaceRules.Context context) {
@@ -281,7 +534,7 @@ index c14b231..98326e3 100644
          }
      }
  
-@@ -475,8 +571,7 @@ public class SurfaceRules {
+@@ -475,8 +786,7 @@ public class SurfaceRules {
              class InnerStoneDepthCondition extends SurfaceRules.LazyYCondition {
  
                  private InnerStoneDepthCondition() {
@@ -291,7 +544,28 @@ index c14b231..98326e3 100644
                  }
  
                  @Override
-@@ -541,16 +636,17 @@ public class SurfaceRules {
+@@ -487,6 +797,11 @@ public class SurfaceRules {
+ 
+                     return i <= 1 + StoneDepthCheck.this.offset + j + k;
+                 }
++
++                @Override
++                public boolean usesStoneDepthBelow() {
++                    return flag;
++                }
+             }
+ 
+             return new InnerStoneDepthCondition();
+@@ -507,7 +822,7 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.Condition apply(SurfaceRules.Context context) {
+-            return context.abovePreliminarySurface;
++            return context.forceBelowPreliminarySurface ? SurfaceRules.ALWAYS_FALSE : context.abovePreliminarySurface;
+         }
+     }
+ 
+@@ -541,16 +856,27 @@ public class SurfaceRules {
          }
  
          public SurfaceRules.Condition apply(final SurfaceRules.Context ruleContext) {
@@ -309,10 +583,20 @@ index c14b231..98326e3 100644
                  protected boolean compute() {
 -                    return this.context.blockY + (YConditionSource.this.addStoneDepth ? this.context.stoneDepthAbove : 0) >= YConditionSource.this.anchor.resolveY(this.context.context) + this.context.surfaceDepth * YConditionSource.this.surfaceDepthMultiplier;
 +                    return this.context.blockY + (YConditionSource.this.addStoneDepth ? this.context.stoneDepthAbove : 0) >= resolvedY + this.context.surfaceDepth * YConditionSource.this.surfaceDepthMultiplier;
++                }
++
++                @Override
++                public boolean usesDepthOrWater() {
++                    return YConditionSource.this.addStoneDepth;
++                }
++
++                @Override
++                public boolean usesStoneDepthBelow() {
++                    return false;
                  }
              }
  
-@@ -573,8 +669,7 @@ public class SurfaceRules {
+@@ -573,14 +899,18 @@ public class SurfaceRules {
              class InnerWaterCondition extends SurfaceRules.LazyYCondition {
  
                  private InnerWaterCondition() {
@@ -322,7 +606,18 @@ index c14b231..98326e3 100644
                  }
  
                  @Override
-@@ -609,16 +704,84 @@ public class SurfaceRules {
+                 protected boolean compute() {
+                     return this.context.waterHeight == Integer.MIN_VALUE || this.context.blockY + (WaterConditionSource.this.addStoneDepth ? this.context.stoneDepthAbove : 0) >= this.context.waterHeight + WaterConditionSource.this.offset + this.context.surfaceDepth * WaterConditionSource.this.surfaceDepthMultiplier;
+                 }
++
++                @Override
++                public boolean usesStoneDepthBelow() {
++                    return false;
++                }
+             }
+ 
+             return new InnerWaterCondition();
+@@ -609,16 +939,104 @@ public class SurfaceRules {
          }
  
          public SurfaceRules.Condition apply(final SurfaceRules.Context ruleContext) {
@@ -372,6 +667,11 @@ index c14b231..98326e3 100644
 +                            protected boolean compute() {
 +                                return this.context.getBiome() == target0;
 +                            }
++
++                            @Override
++                            public boolean usesDepthOrWater() {
++                                return false;
++                            }
 +                        };
 +                    }
 +                    if (matchCount == 2) {
@@ -383,6 +683,11 @@ index c14b231..98326e3 100644
 +                                Holder<Biome> b = this.context.getBiome();
 +                                return b == target0 || b == target1;
 +                            }
++
++                            @Override
++                            public boolean usesDepthOrWater() {
++                                return false;
++                            }
 +                        };
 +                    }
 +                    final ReferenceOpenHashSet<Holder<Biome>> targetSet = matchSet;
@@ -390,6 +695,11 @@ index c14b231..98326e3 100644
 +                        @Override
 +                        protected boolean compute() {
 +                            return targetSet.contains(this.context.getBiome());
++                        }
++
++                        @Override
++                        public boolean usesDepthOrWater() {
++                            return false;
 +                        }
 +                    };
 +                }
@@ -407,10 +717,15 @@ index c14b231..98326e3 100644
                  protected boolean compute() {
 -                    return ((Holder) this.context.biome.get()).is(BiomeConditionSource.this.biomeNameTest);
 +                    return this.context.getBiome().is(BiomeConditionSource.this.biomeNameTest);
++                }
++
++                @Override
++                public boolean usesDepthOrWater() {
++                    return false;
                  }
              }
  
-@@ -658,18 +821,15 @@ public class SurfaceRules {
+@@ -658,21 +1076,23 @@ public class SurfaceRules {
          }
  
          public SurfaceRules.Condition apply(final SurfaceRules.Context ruleContext) {
@@ -434,7 +749,20 @@ index c14b231..98326e3 100644
  
                      return d0 >= NoiseThresholdConditionSource.this.minThreshold && d0 <= NoiseThresholdConditionSource.this.maxThreshold;
                  }
-@@ -698,8 +858,7 @@ public class SurfaceRules {
++
++                @Override
++                public boolean usesDepthOrWater() {
++                    return false;
++                }
+             }
+ 
+             return new InnerNoiseThresholdCondition();
+@@ -695,11 +1115,12 @@ public class SurfaceRules {
+             final int j = this.falseAtAndAbove().resolveY(ruleContext.context);
+             final PositionalRandomFactory positionalrandomfactory = ruleContext.randomState.getOrCreateRandomFactory(this.randomName());
+ 
++            final int maxActiveY = j == Integer.MIN_VALUE ? i : Math.max(i, j - 1);
++
              class InnerVerticalGradientCondition extends SurfaceRules.LazyYCondition {
  
                  private InnerVerticalGradientCondition() {
@@ -444,7 +772,7 @@ index c14b231..98326e3 100644
                  }
  
                  @Override
-@@ -712,9 +871,8 @@ public class SurfaceRules {
+@@ -712,11 +1133,30 @@ public class SurfaceRules {
                          return false;
                      } else {
                          double d0 = Mth.map((double) k, (double) i, (double) j, 1.0D, 0.0D);
@@ -454,8 +782,30 @@ index c14b231..98326e3 100644
 +                        return (double) positionalrandomfactory.nextFloatAt(this.context.blockX, k, this.context.blockZ) < d0;
                      }
                  }
++
++                @Override
++                public int maxActiveY() {
++                    return maxActiveY;
++                }
++
++                @Override
++                public boolean usesDepthOrWater() {
++                    return false;
++                }
++
++                @Override
++                public boolean isAlwaysTrueAtY(int blockY) {
++                    return blockY <= i;
++                }
++
++                @Override
++                public boolean isAlwaysFalseAtY(int blockY) {
++                    return blockY > i && blockY >= j;
++                }
              }
-@@ -789,7 +947,15 @@ public class SurfaceRules {
+ 
+             return new InnerVerticalGradientCondition();
+@@ -789,7 +1229,15 @@ public class SurfaceRules {
          }
  
          public SurfaceRules.SurfaceRule apply(SurfaceRules.Context context) {
@@ -472,7 +822,7 @@ index c14b231..98326e3 100644
          }
      }
  
-@@ -803,16 +969,34 @@ public class SurfaceRules {
+@@ -803,16 +1251,34 @@ public class SurfaceRules {
          }
  
          public SurfaceRules.SurfaceRule apply(SurfaceRules.Context context) {
@@ -513,3 +863,81 @@ index c14b231..98326e3 100644
              }
          }
      }
+@@ -831,21 +1297,74 @@ public class SurfaceRules {
+         }
+ 
+         public SurfaceRules.SurfaceRule apply(SurfaceRules.Context context) {
+-            SurfaceSystem surfacesystem = context.system;
++            final SurfaceSystem surfacesystem = context.system;
++            return new SurfaceRules.SurfaceRule() {
++                @Override
++                public BlockState tryApply(int blockX, int blockY, int blockZ) {
++                    return surfacesystem.getBand(blockX, blockY, blockZ);
++                }
+ 
+-            Objects.requireNonNull(context.system);
+-            return surfacesystem::getBand;
++                @Override
++                public boolean usesDepthOrWater() {
++                    return false;
++                }
++
++                @Override
++                public boolean usesStoneDepthBelow() {
++                    return false;
++                }
++            };
+         }
+     }
+ 
+     private interface Condition {
+ 
+         boolean test();
++
++        default int maxActiveY() {
++            return Integer.MAX_VALUE;
++        }
++
++        default boolean usesDepthOrWater() {
++            return true;
++        }
++
++        default boolean isAlwaysTrueAtY(int blockY) {
++            return false;
++        }
++
++        default boolean isAlwaysFalseAtY(int blockY) {
++            return false;
++        }
++
++        default boolean usesStoneDepthBelow() {
++            return this.usesDepthOrWater();
++        }
+     }
+ 
+     protected interface SurfaceRule {
+ 
+         @Nullable
+         BlockState tryApply(int blockX, int blockY, int blockZ);
++
++        default int maxActiveY() {
++            return Integer.MAX_VALUE;
++        }
++
++        default boolean usesDepthOrWater() {
++            return true;
++        }
++
++        default boolean isAlwaysNullAtY(int blockY) {
++            return false;
++        }
++
++        default @Nullable BlockState constantStateAtY(int blockY) {
++            return null;
++        }
++
++        default boolean usesStoneDepthBelow() {
++            return this.usesDepthOrWater();
++        }
+     }
+ }

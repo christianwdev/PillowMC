@@ -10,10 +10,10 @@ import { scaffoldVersion } from '../scaffold-version.mjs';
 test('versions.json registry and active version descriptors are valid and consistent', () => {
   const reg = loadRegistry();
   assert.equal(reg.schemaVersion, 1);
-  assert.equal(reg.defaultVersion, '26.3');
-  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']);
+  assert.equal(reg.defaultVersion, '26.4.1');
+  assert.deepEqual(listVersions(undefined, { activeOnly: true }), ['26.4.1', '26.3', '26.2', '26.1.2', '1.21.11']);
 
-  for (const ver of ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']) {
+  for (const ver of ['26.4.1', '26.3', '26.2', '26.1.2', '1.21.11']) {
     const cfg = getVersionConfig(ver);
     assert.equal(cfg.descriptor.minecraft, ver);
     assert.equal(cfg.descriptor.buildToolsRev, ver);
@@ -33,7 +33,7 @@ test('versions.json registry and active version descriptors are valid and consis
 });
 
 test('common/src/main/java contains only version-independent classes with zero external NMS imports', () => {
-  const cfg = getVersionConfig('26.3');
+  const cfg = getVersionConfig('26.4.1');
   const walk = (dir, prefix = '') => {
     const out = [];
     for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -49,14 +49,14 @@ test('common/src/main/java contains only version-independent classes with zero e
   const commonFqcns = new Set(commonFiles.map(rel => rel.replace(/\.java$/, '').replace(/\//g, '.')));
 
   for (const rel of commonFiles) {
-    assert.ok(!versionFiles.has(rel), `Unexpected duplicate between common/ and versions/26.3/src/: ${rel}`);
+    assert.ok(!versionFiles.has(rel), `Unexpected duplicate between common/ and versions/26.4.1/src/: ${rel}`);
     const src = readFileSync(join(cfg.commonSrcDir, rel), 'utf8');
     for (const m of src.matchAll(/^import\s+(?:static\s+)?(net\.minecraft\.[A-Za-z0-9_.]+);/gm)) {
       assert.ok(commonFqcns.has(m[1]), `common/${rel} must not import version-coupled NMS class ${m[1]}`);
     }
   }
 
-  assert.ok(cfg.sharedApiSrcDirs.length >= 1, 'Expected 26.3 to opt into sharedApiGroups');
+  assert.ok(cfg.sharedApiSrcDirs.length >= 1, 'Expected 26.4.1 to opt into sharedApiGroups');
   let apiFileCount = 0;
   for (const { dir } of cfg.sharedApiSrcDirs) {
     for (const rel of walk(dir)) {
@@ -84,7 +84,7 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
     assert.equal(forward.descriptor.status, 'wip');
     assert.equal(forward.descriptor.bootstrapJar, 'spigot-26.5-R0.1-SNAPSHOT-bootstrap.jar');
     assert.ok(existsSync(join(tmp, 'versions/26.5/patches/vanilla/manifest.txt')));
-    assert.ok(existsSync(join(tmp, 'versions/26.5/src/main/java/net/minecraft/world/level/chunk/storage/FastChunkDeserializer.java')));
+    assert.ok(existsSync(join(tmp, 'versions/26.5/src/main/java/net/minecraft/world/level/chunk/storage/FastChunkFormatBridge.java')));
     assert.deepEqual(forward.descriptor.sharedGroups, ['mojang']);
 
     const backport = scaffoldVersion({ version: '1.21.4', java: 21, protocolVersion: 769, root: tmp });
@@ -94,7 +94,7 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
 
     const updated = loadRegistry(tmp);
     assert.deepEqual(Object.keys(updated.versions).sort(), ['1.21.11', '1.21.4', '26.1.2', '26.2', '26.3', '26.4.1', '26.5']);
-    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']);
+    assert.deepEqual(listVersions(tmp, { activeOnly: true }), ['26.4.1', '26.3', '26.2', '26.1.2', '1.21.11']);
     assert.throws(() => scaffoldVersion({ version: '26.5', root: tmp }), /already exists/);
     assert.throws(() => scaffoldVersion({ version: 'bad-ver', root: tmp }), /Invalid Minecraft version/);
   } finally {
@@ -105,7 +105,7 @@ test('scaffoldVersion creates isolated 26.5 and backport targets cleanly', () =>
 test('audit-report.mjs --all --check passes cleanly across all active versions', () => {
   const out = execFileSync(process.execPath, ['scripts/audit-report.mjs', '--all', '--check', '--json'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   const parsed = JSON.parse(out);
-  assert.deepEqual(parsed.versions.map(v => v.version), ['1.21.11', '26.1.2', '26.2', '26.3', '26.4.1']);
+  assert.deepEqual(parsed.versions.map(v => v.version), ['26.4.1', '26.3', '26.2', '26.1.2', '1.21.11']);
   for (const v of parsed.versions) {
     assert.equal(v.summary.unmappedFiles, 0);
     if (v.version === '1.21.11') {
@@ -115,7 +115,7 @@ test('audit-report.mjs --all --check passes cleanly across all active versions',
       assert.ok(v.summary.byKind.commonApi >= 5);
     } else {
       assert.equal(v.summary.byKind.common, 10);
-      assert.equal(v.summary.byKind.shared, 5);
+      assert.equal(v.summary.byKind.shared, 7);
       assert.ok(v.summary.byKind.version >= 1);
       assert.ok(v.summary.byKind.commonApi >= 5);
     }

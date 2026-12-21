@@ -2649,6 +2649,7 @@ void PILLOW_FN(pillow_noise_stack_shifted_y0)(
 }
 
 #include "pillow_wg264_impl.h"
+#include "pillow_legacy_noise_impl.h"
 
 #undef PILLOW_FN
 #undef PILLOW_CAT

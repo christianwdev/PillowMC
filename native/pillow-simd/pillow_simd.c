@@ -79,7 +79,11 @@ extern int32_t pillow_fill_sub_section_264_##sfx( \
         int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, const double*, \
         int64_t, int64_t, int32_t, int32_t, \
         int32_t, const float*, const uint8_t*, const double*, const double*, const uint16_t*, \
-        int32_t*, int32_t*, int32_t*);
+        int32_t*, int32_t*, int32_t*); \
+extern void pillow_normal_noise_y_slice_d_##sfx( \
+        double*, const void*, double, double, int32_t, int32_t, int32_t, double); \
+extern void pillow_blended_noise_y_slice_d_##sfx( \
+        double*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t);
 
 PILLOW_DECL_ARCH(avx512)
 PILLOW_DECL_ARCH(avx2)
@@ -358,6 +362,18 @@ PILLOW_API int32_t pillow_fill_sub_section_264(
             outLavaIdx, outFluidIdx, outStats);
 }
 
+PILLOW_API void pillow_normal_noise_y_slice_d(
+        double *out, const void *descPtr, double baseX, double baseZ,
+        int32_t y0, int32_t yStep, int32_t count, double yScale) {
+    PILLOW_DISPATCH_VOID(pillow_normal_noise_y_slice_d, out, descPtr, baseX, baseZ, y0, yStep, count, yScale);
+}
+
+PILLOW_API void pillow_blended_noise_y_slice_d(
+        double *out, const void *descPtr, int32_t blockX, int32_t blockZ,
+        int32_t y0, int32_t yStep, int32_t count) {
+    PILLOW_DISPATCH_VOID(pillow_blended_noise_y_slice_d, out, descPtr, blockX, blockZ, y0, yStep, count);
+}
+
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
 #define PILLOW_USE_NEON 1
@@ -577,6 +593,18 @@ PILLOW_API int32_t pillow_fill_sub_section_264(
             rngSeedLo, rngSeedHi, chunkMinX, chunkMinZ,
             bandCount, bandNoise, bandBiomeMask, bandMin, bandMax, bandSid,
             outLavaIdx, outFluidIdx, outStats);
+}
+
+PILLOW_API void pillow_normal_noise_y_slice_d(
+        double *out, const void *descPtr, double baseX, double baseZ,
+        int32_t y0, int32_t yStep, int32_t count, double yScale) {
+    pillow_normal_noise_y_slice_d_neon(out, descPtr, baseX, baseZ, y0, yStep, count, yScale);
+}
+
+PILLOW_API void pillow_blended_noise_y_slice_d(
+        double *out, const void *descPtr, int32_t blockX, int32_t blockZ,
+        int32_t y0, int32_t yStep, int32_t count) {
+    pillow_blended_noise_y_slice_d_neon(out, descPtr, blockX, blockZ, y0, yStep, count);
 }
 
 #else

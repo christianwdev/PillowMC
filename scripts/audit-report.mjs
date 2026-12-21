@@ -58,10 +58,21 @@ function findVerifiersForClass(simpleName) {
   return hits;
 }
 
+function resolveLiveBuildToolsDir(versionId, spigotVersion) {
+  const candidates = [join('.tools', `buildtools-${versionId}`), 'buildtools'];
+  const marker = `<version>${spigotVersion}</version>`;
+  for (const dir of candidates) {
+    const pom = join(dir, 'Spigot/Spigot-Server/pom.xml');
+    if (existsSync(pom) && read(pom).includes(marker)) {
+      return dir;
+    }
+  }
+  return null;
+}
+
 function auditVersion(versionId) {
   const cfg = getVersionConfig(versionId);
-  const registry = loadRegistry();
-  const isDefault = versionId === registry.defaultVersion;
+  const liveBt = resolveLiveBuildToolsDir(versionId, cfg.descriptor.spigotVersion);
   const coverage = JSON.parse(read(cfg.coveragePath));
   const sourceToGroups = new Map();
   for (const [group, def] of Object.entries(coverage)) {
@@ -133,8 +144,8 @@ function auditVersion(versionId) {
       }
       const lines = text.split(/\r?\n/).length;
       let synced = null;
-      if (isDefault) {
-        const liveCopy = join('buildtools/Spigot/Spigot-API/src/main/java', rel);
+      if (liveBt) {
+        const liveCopy = join(liveBt, 'Spigot/Spigot-API/src/main/java', rel);
         if (existsSync(liveCopy)) {
           synced = sha256(srcPath) === sha256(liveCopy);
           if (!synced) {
@@ -187,8 +198,8 @@ function auditVersion(versionId) {
     const { scope, path: srcPath } = effectiveOriginals.get(rel);
     const lines = read(srcPath).split(/\r?\n/).length;
     let synced = null;
-    if (isDefault) {
-      const liveCopy = join('buildtools/Spigot/Spigot-Server/src/main/java', rel);
+    if (liveBt) {
+      const liveCopy = join(liveBt, 'Spigot/Spigot-Server/src/main/java', rel);
       if (existsSync(liveCopy)) {
         synced = sha256(srcPath) === sha256(liveCopy);
         if (!synced) {

@@ -3,9 +3,9 @@
  * PillowMC Multi-Version Release Validation & RC Gate Orchestrator.
  *
  * Usage:
- *   node scripts/release-validate.mjs --version=26.3 --profile=quick
- *   node scripts/release-validate.mjs --version=26.3 --profile=rc --channel=rc --tag=v26.3-rc1 --jobs=4
- *   node scripts/release-validate.mjs --version=26.3 --profile=soak --soak-seconds=3600
+ *   node scripts/release-validate.mjs --version=26.4.1 --profile=quick
+ *   node scripts/release-validate.mjs --version=26.4.1 --profile=rc --channel=rc --tag=v26.4.1-rc1 --jobs=4
+ *   node scripts/release-validate.mjs --version=26.4.1 --profile=soak --soak-seconds=3600
  *   node scripts/release-validate.mjs --version=26.4 --profile=rc --pi-smoke
  */
 import assert from 'node:assert/strict';

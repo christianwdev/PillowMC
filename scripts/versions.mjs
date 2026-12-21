@@ -19,11 +19,24 @@ export function loadRegistry(root = repoRoot) {
   return registry;
 }
 
+export function compareVersionsDesc(a, b) {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const db = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (da !== db) return db - da;
+  }
+  return String(b).localeCompare(String(a));
+}
+
 export function listVersions(root = repoRoot, { activeOnly = false } = {}) {
   const registry = loadRegistry(root);
   return Object.entries(registry.versions)
     .filter(([, meta]) => !activeOnly || meta.status === 'active')
-    .map(([id]) => id);
+    .map(([id]) => id)
+    .sort(compareVersionsDesc);
 }
 
 export function resolveVersionArg(argv = process.argv.slice(2), root = repoRoot) {

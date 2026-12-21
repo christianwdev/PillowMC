@@ -3,39 +3,12 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { runInNewContext } from 'node:vm';
+import * as downloads from '../../site/src/releases.mjs';
+import {launchCommand, estimate} from '../../site/src/tools.mjs';
+import {versionRates} from '../site-results.mjs';
 import { aotSeries, budgetSeries, compilerSeries, compressionSeries, connectedMemory, eventSeries, generationPair, memorySeries, mobSeries, packetSeries, pi4Series, trackingSeries, wireSeries } from '../site-results.mjs';
 
-test('Every homepage section and wiki page is linked cleanly with valid targets', () => {
-  const html = readFileSync('site/index.html', 'utf8');
-  const nav = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
-  const sections = [...html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g)].map(match => match[1]);
-  const links = [...nav.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
-  assert.deepEqual(sections, ['why', 'downloads', 'benchmarks', 'estimate', 'wiki-hub']);
-  assert.ok(html.includes('<title>PillowMC</title>') && html.includes('<h1>PillowMC</h1>'));
-  assert.match(html, /href="#downloads">.*Download 26\.3/);
-  assert.match(html, /href="#benchmarks">See benchmarks/);
-  assert.match(html, /href="wiki\/index\.html".*Read the Wiki/);
-  assert.equal(new Set(sections).size, sections.length);
-  assert.deepEqual(links.sort(), sections.sort());
-  for (const [, id] of html.matchAll(/href="#([^"]+)"/g)) assert.ok(html.includes(' id="' + id + '"'), id);
-  for (const selectId of ['mem-host', 'play-test', 'est-host', 'opt-platform', 'opt-heap', 'opt-profile']) {
-    assert.ok(html.includes('id="' + selectId + '"'), 'Missing dropdown #' + selectId);
-  }
-  assert.ok(!html.includes('id="world-host"'), 'Homepage should not duplicate world generation into a second conflicting card');
-
-  const wikiPages = ['index.html', 'configuration.html', 'commands.html', 'tuning.html', 'storage.html', 'benchmarks.html', 'developers.html'];
-  for (const page of wikiPages) {
-    const content = readFileSync('site/wiki/' + page, 'utf8');
-    assert.ok(content.includes('wiki.css'), page);
-    assert.ok(content.includes('aria-current="page"'), page);
-    for (const other of wikiPages) assert.ok(content.includes('href="' + other + '"'), page + ' -> ' + other);
-  }
-});
-
 const catalog = JSON.parse(readFileSync('site/downloads.json', 'utf8'));
-const downloads = {};
-runInNewContext(readFileSync('site/downloads.js', 'utf8'), downloads);
 
 test('Download catalog identifies a verified source fallback, workflow and both helpers', () => {
   assert.equal(catalog.repo, 'christianwdev/PillowMC');
@@ -44,7 +17,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.equal(catalog.workflow, base + '/blob/main/.github/workflows/release.yml');
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
-  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.3', '26.4.1', '26.2', '26.1.2', '1.21.11']);
+  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.4.1', '26.3', '26.2', '26.1.2', '1.21.11']);
   assert.equal(catalog.versions[0].latest.commit, '530d234');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
@@ -60,7 +33,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
 });
 
 test('Release list accepts matching server assets only and preserves published checksums', () => {
-  const version = catalog.versions[0], tag = 'v26.3-b1', sha = 'f'.repeat(64);
+  const version = catalog.versions[1], tag = 'v26.3-b1', sha = 'f'.repeat(64);
   const name = 'pillowmc-26.3-' + tag + '.jar';
   const url = catalog.releases + '/download/' + tag + '/' + name;
   const jar = {name, browser_download_url:url, digest:'sha256:' + sha, state:'uploaded'};
@@ -99,7 +72,7 @@ test('Baked-in published snapshot resolves latest tags and verified JAR download
     assert.match(build.commit, /^[0-9a-f]{7,40}$/);
     assert.equal(downloads.releaseChannel(build), 'Stable');
   }
-  const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions[0]);
+  const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions[1]);
   assert.ok(v263.length >= 6, 'Expected full 26.3 release history');
   assert.equal(v263[0].tag, 'v26.3.0');
   assert.equal(v263[1].tag, 'v26.3-rc1');
@@ -113,28 +86,57 @@ test('Baked-in published snapshot resolves latest tags and verified JAR download
   assert.equal(downloads.releaseChannel(v263[5]), 'Stable');
 });
 
-test('All 48 launch combinations keep training and native settings aligned and exclude Vector from AOT', () => {
-  const {jar} = catalog.versions[0];
-  for (const platform of ['unix','windows']) for (const heap of ['512M','2G','4G','8G'])
-    for (const profile of ['standard','aot','vector']) for (const native of [true,false]) {
-      const {launch, setup} = downloads.launchCommands({platform, heap, profile, native, jar});
-      assert.ok(launch.includes('-Xmx' + heap + ' ') && launch.endsWith('-jar ' + jar + ' --nogui'));
-      assert.equal(launch.includes('-XX:AOTCache=pillow.aot'), profile === 'aot');
-      assert.equal(launch.includes('--add-modules=jdk.incubator.vector'), profile === 'vector');
-      assert.equal(launch.includes('--enable-native-access=ALL-UNNAMED'), native);
-      assert.equal(launch.includes('-Dpillowmc.libdeflate='), native);
-      if (profile !== 'aot') assert.equal(setup, '');
-      else {
-        const prefix = platform === 'unix' ? './scripts/pillow-aot.sh --jar pillowmc-26.3.jar --accept-eula --heap '
-          : '.\\scripts\\pillow-aot.ps1 -Jar pillowmc-26.3.jar -AcceptEula -Heap ';
-        assert.ok(setup.startsWith(prefix + heap));
-        assert.equal(setup.includes(platform === 'unix' ? '--libdeflate' : '-Libdeflate'), native);
-        if (native) assert.ok(setup.includes(launch.match(/-Dpillowmc\.libdeflate=([^"]+)/)[1]));
+test('Launch builder matches all 100 combinations and uses the downloaded filename', () => {
+  for (const version of catalog.versions) {
+    const [build] = downloads.publishedBuilds(catalog.published, catalog.repo, version);
+    for (const platform of ['unix','windows']) for (const heap of ['512M','1G','2G','4G','8G'])
+      for (const profile of ['auto','standard']) {
+        const cmd = launchCommand({platform,heap,profile,jar:build.jar});
+        const flag = profile === 'auto' ? '' : ' -Dpillowmc.autoAot=false';
+        const path = (platform === 'windows' ? '.\\' : '') + build.download.split('/').at(-1);
+        assert.equal(cmd, 'java -Xmx' + heap + flag + ' -jar ' + path + ' --nogui');
+        assert.doesNotMatch(cmd, /-Xms|-XX:|--accept-eula/);
       }
-    }
-  const j21 = downloads.launchCommands({platform: 'unix', heap: '2G', profile: 'aot', native: false, jar: 'pillowmc-1.21.11.jar', java: '21+'});
-  assert.ok(!j21.launch.includes('-XX:+UseCompactObjectHeaders') && !j21.launch.includes('-XX:AOTCache='), 'Java 21+ launch must omit Java 25-only flags');
-  assert.equal(j21.setup, '');
+  }
+});
+
+test('Release snapshots merge by tag, preserving other versions, ignoring untrusted assets and notes', () => {
+  const {releaseCatalog} = downloads;
+  const local = releaseCatalog(catalog);
+  const release = structuredClone(catalog.published[0]);
+  const original = release.tag_name;
+  const next = original + '-rc2';
+  release.tag_name = next;
+  release.assets = release.assets.map(a => ({...a, name:a.name.replaceAll(original,next),
+    browser_download_url:a.browser_download_url.replaceAll(original,next)}));
+  release.published_at = '2030-01-01T00:00:00Z';
+  release.prerelease = true;
+  release.body = '<script>untrusted()</script>';
+  const fresh = releaseCatalog(catalog,[release,release,null,...catalog.published]);
+  assert.equal(fresh.versions[0].builds[0].tag,next);
+  assert.equal(fresh.versions[0].builds.length,local.versions[0].builds.length+1);
+  assert.deepEqual(fresh.versions.slice(1),local.versions.slice(1));
+  assert.doesNotMatch(JSON.stringify(fresh),/untrusted/);
+  assert.deepEqual(releaseCatalog(catalog,{}),local);
+  assert.deepEqual(releaseCatalog(catalog,[{...release,draft:true}]),local);
+});
+
+test('Estimator counts inclusive edges, rejects invalid radii and uses measured rates', () => {
+  for (const [radius,chunks] of [[0,1],[1,4],[15,4],[16,9],[5000,391876],[100000,156275001]]) {
+    const result = estimate(radius,100);
+    assert.equal(result.chunks,chunks);
+    assert.equal(result.command,'/pillow pregen 0 0 ' + radius + ' world');
+  }
+  for (const radius of [-1,0.1,NaN,100001]) assert.equal(estimate(radius,100),null);
+  assert.equal(estimate(5000,2597.18).time,'2m 31s');
+});
+
+test('Five-version adapter orders measurements, strips unrelated fields and leaves gaps explicit', () => {
+  const versions = catalog.versions.map(v=>v.minecraft);
+  const rows = versions.map((version,i) => ({version,pregen:{cps:i+1},notes:'omit'}));
+  assert.deepEqual(versionRates({versions:[...rows].reverse()},versions), versions.map((minecraft,i)=>({minecraft,cps:i+1})));
+  assert.ok(versionRates(null,versions).every(row=>row.cps===null));
+  assert.throws(()=>versionRates({versions:{'26.3':{cps:-1}}},versions));
 });
 
 test('AOT startup matches both passes, the saved-world medians and published cache measurements', () => {
@@ -776,46 +778,132 @@ test('Wave V i5-12600K and Raspberry Pi 4 benchmark results share verified build
   assert.ok(pi4.memory_1024_chunks_1g_g1gc.pillow_wave_v.peak_rss_mb < 520);
   assert.ok(pi4.memory_1024_chunks_512m_serialgc.pillow_wave_v.peak_rss_mb < 560);
 
-  const html = readFileSync('site/index.html', 'utf8');
-  const visibleHtml = html.replace(/<svg[\s\S]*?<\/svg>/g, '');
-  assert.ok(html.includes('id="benchmarks"'));
-  assert.ok(html.includes('Up to 48× faster'));
-  assert.ok(html.includes('Up to 10× faster'));
-  assert.ok(html.includes('Up to 16× faster</b><span>World generation'));
-  assert.ok(html.includes('Up to 78% less RAM'));
-  assert.ok(html.includes('value="pi4"'));
-  const css = readFileSync('site/style.css', 'utf8');
-  assert.ok(css.includes('appearance: none') && css.includes('appearance: base-select'), 'Custom select dropdown styles missing');
-  assert.doesNotMatch(visibleHtml, /\b(Wave V|M21|Scalar|PSS|G1GC|SerialGC)\b/i);
-  const siteJs = readFileSync('site/site.js', 'utf8');
-  assert.doesNotMatch(siteJs, /\b(Peak RSS|NI=0|old collections|sync-chunk-writes|Cold JVM|6,291,456)\b/i, 'Homepage JS should stay player-friendly and jargon-free');
 });
 
-test('Built website, posters, wiki and README exclude Calcite and render cleanly', () => {
-  execFileSync(process.execPath, ['scripts/build-pages.mjs'], { stdio: 'pipe' });
-  const checkClean = path => {
-    const text = readFileSync(path, 'utf8');
-    assert.doesNotMatch(text, /calcite/i, path + ' must not mention Calcite');
-  };
-  checkClean('README.md');
-  checkClean('_site/index.html');
-  checkClean('_site/site.js');
-  for (const file of readdirSync('_site')) {
-    if (file.endsWith('.svg')) checkClean('_site/' + file);
+const routes = ['/', '/wiki', ...['configuration','commands','tuning','storage','benchmarks','developers'].map(p => '/wiki/' + p)];
+const targets = [['dist', '/'], ['_site', '/PillowMC/']];
+const loadText = file => readFileSync(file, 'utf8');
+const page = (dir, route = '/') => loadText(dir + (route === '/' ? '' : route) + '/index.html');
+
+test('Both static targets build directly from the repository root', () => {
+  for (const args of [['--target=cloudflare'], []]) {
+    execFileSync(process.execPath, ['scripts/build-pages.mjs', ...args], {stdio:'pipe'});
   }
-  assert.ok(existsSync('_site/pillowmc-pi4.svg'));
-  assert.ok(existsSync('_site/pillowmc-pi4-memory.svg'));
-  assert.ok(existsSync('_site/pillowmc-world-generation.svg'));
-  assert.ok(existsSync('_site/pillowmc-hoppers.svg'));
-  assert.ok(!existsSync('_site/pillowmc-world-generation.png'));
-  assert.ok(!existsSync('_site/pillowmc-hoppers.png'));
-  for (const file of readdirSync('_site/wiki')) {
-    if (file.endsWith('.html')) {
-      checkClean('_site/wiki/' + file);
-      const html = readFileSync('_site/wiki/' + file, 'utf8');
-      assert.match(html, /\.\.\/style\.css\?v=[0-9a-f]{12}/, file + ' cache-busted style.css');
-      assert.match(html, /wiki\.css\?v=[0-9a-f]{12}/, file + ' cache-busted wiki.css');
-      assert.ok(!html.includes('COMPILER_TABLES') && !html.includes('CONNECTED_MEASUREMENTS'), file + ' placeholders replaced');
-    }
+  for (const [dir,base] of targets) {
+    for (const file of ['_headers','_redirects','robots.txt','sitemap.xml','pillow.svg','terrain.svg'])
+      assert.ok(existsSync(dir + '/' + file), file);
+    assert.equal(readdirSync(dir + '/fonts').filter(f => f.endsWith('.woff2')).length, 5);
+    assert.equal(readdirSync(dir + '/fonts').filter(f => f.endsWith('-LICENSE.txt')).length, 3);
+    const css = readdirSync(dir+'/assets').find(name => name.endsWith('.css'));
+    assert.ok(loadText(dir+'/assets/'+css).includes(base+'fonts/fredoka-700.woff2'));
+    const headers = loadText(dir+'/_headers');
+    assert.match(headers,/connect-src 'self' https:\/\/api.github.com/);
+    assert.match(headers,/\/assets\/\*[\s\S]*immutable/);
+    const redirects = loadText(dir+'/_redirects');
+    for (const route of routes.slice(1))
+      assert.ok(redirects.includes((route === '/wiki' ? '/wiki/index' : route)+'.html '+route+' 301'));
+    assert.doesNotMatch(redirects,/^\/\* /m);
   }
 });
+
+test('Each route has distinct prerendered content, production canonical, social metadata and valid local links', () => {
+  for (const [dir,base] of targets) {
+    const titles = new Set(), descriptions = new Set();
+    const sitemap = loadText(dir + '/sitemap.xml');
+    for (const route of routes) {
+      const html = page(dir,route);
+      const url = 'https://pillowmc.net'+route;
+      assert.ok(sitemap.includes('<loc>'+url+'</loc>'));
+      assert.match(html,/<h1>.+?<\/h1>/);
+      assert.equal(html.match(/<title>/g)?.length,1);
+      const title = html.match(/<title>(.+?)<\/title>/)[1];
+      const description = html.match(/name="description" content="([^"]+)"/)[1];
+      titles.add(title);
+      descriptions.add(description);
+      assert.ok(html.includes('rel="canonical" href="'+url+'"'));
+      assert.ok(html.includes('property="og:url" content="'+url+'"'));
+      for (const key of ['og','twitter']) {
+        assert.ok(html.includes(key+':title" content="'+title+'"'));
+        assert.ok(html.includes(key+':description" content="'+description+'"'));
+      }
+      assert.ok(html.includes('src="'+base+'assets/'));
+      assert.doesNotMatch(html,/COMPILER_TABLES|CONNECTED_MEASUREMENTS|data-label="undefined"|<!--app-->/);
+      for (const [,href] of html.matchAll(/(?:href|src)="(\/[^"]*|#[^"]*)"/g)) {
+        const [path,id] = href.split('#');
+        if (path) assert.ok(path.startsWith(base),href);
+        const dest = path ? '/'+path.slice(base.length) : route;
+        if (!routes.includes(dest)) assert.ok(existsSync(dir+dest),href);
+        else if (id) assert.ok(page(dir,dest).includes('id="'+id+'"'),route+' → '+href);
+      }
+    }
+    assert.equal(titles.size,8);
+    assert.equal(descriptions.size,8);
+  }
+});
+
+test('Homepage sections, release order, one benchmark explorer and default estimate stay player-friendly', () => {
+  const data = JSON.parse(loadText('site/src/data/benchmarks.json'));
+  assert.deepEqual(data.versions.map(v=>v.minecraft),catalog.versions.map(v=>v.minecraft));
+  assert.equal(data.ryzen.generation.pillow,read('generation_pair').many.pillow.sustained.cps);
+  assert.equal(data.pi4.generation.pillow,pi4Series(JSON.parse(loadText('benchmarks/results/pi4_wave_v_arm64.json'))).genCps.pillow);
+  for (const [dir] of targets) {
+    const html = page(dir);
+    assert.deepEqual([...html.matchAll(/<section[^>]+id="([^"]+)"/g)].map(m=>m[1]),['why','downloads','benchmarks','estimate','wiki-hub']);
+    assert.match(html,/Download 26\.4\.1/);
+    assert.match(html,/pillowmc-26\.4\.1-v26\.4\.1\.jar/);
+    assert.equal(html.match(/role="tablist"/g)?.length,1);
+    assert.equal(html.match(/role="tab"/g)?.length,5);
+    assert.match(html,/\/pillow pregen 0 0 5000 world/);
+    assert.match(html,/391,876/);
+    const visible = html.replace(/<[^>]+>/g,'');
+    assert.doesNotMatch(visible,/\b(Round M|Wave|scalar|vector|FFM|C2|tiered|deflate|libdeflate|PSS|RSS|G1GC|SerialGC|M21)\b/i);
+    assert.ok(visible.includes('26.4.126.326.226.1.21.21.11'));
+  }
+});
+
+test('Wiki retains all settings, commands, permissions, methodology, computed tables and updated build examples', () => {
+  const config=page('dist','/wiki/configuration');
+  assert.equal(config.match(/data-label="Key \(settings\.\*\)"/g)?.length,16);
+  const commands=page('dist','/wiki/commands');
+  for (const name of ['status','worlds','plugins','doctor','memory','config','dump','reload','aot','compact','pregen'])
+    assert.ok(commands.includes('/pillow '+name),name);
+  for (const name of ['admin','status','config','dump','reload','compact','pregen'])
+    assert.ok(commands.includes('pillowmc.'+name),name);
+  assert.ok(page('dist','/wiki/developers').includes('--rev 26.4.1 --compile SPIGOT'));
+  assert.ok(page('dist','/wiki/storage').includes('region-file-compression=lz4'));
+  assert.ok(page('dist','/wiki/tuning').includes('24 logical CPUs'));
+  assert.match(page('dist','/wiki/benchmarks'),/742\.13.*?MiB/);
+  for (const route of routes.slice(1)) {
+    const html=page('dist',route);
+    assert.ok(html.includes('aria-current="page"'));
+    assert.ok(html.includes('type="search"'));
+    for (const dest of routes.slice(1)) assert.ok(html.includes('href="'+dest+'"'));
+    assert.doesNotMatch(html,/<td>/);
+  }
+});
+
+test('SVG posters are standalone, labeled and backed by benchmark data on both targets', () => {
+  for (const [dir] of targets) {
+    for (const id of ['world-generation','hoppers','pi4','pi4-memory','pi4-startup','storage','memory','aot','compression','tracking','small','events','live','elastic','packets','wires','mobs']) {
+      const svg=loadText(dir+'/pillowmc-'+id+'.svg');
+      assert.match(svg,/<title id="title">PillowMC/);
+      assert.match(svg,/<desc id="desc">/);
+      assert.doesNotMatch(svg,/NaN|undefined|<script|href=|<image/);
+    }
+    assert.match(loadText(dir+'/pillowmc-world-generation.svg'),/2,597\.18/);
+  }
+});
+
+test('No prohibited name appears in source, normalized data, releases, bundles or posters', () => {
+  function scan(path) {
+    const entries = readdirSync(path,{withFileTypes:true});
+    for (const entry of entries) {
+      const file=path+'/'+entry.name;
+      assert.doesNotMatch(file,/calcite/i);
+      if (entry.isDirectory()) scan(file);
+      else if (entry.isFile()) assert.ok(!/calcite/i.test(loadText(file)),file);
+    }
+  }
+  for (const dir of ['site','dist','_site']) scan(dir);
+});
+
