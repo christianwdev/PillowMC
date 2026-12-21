@@ -1,0 +1,70 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/Strategy.java b/src/main/java/net/minecraft/world/level/chunk/Strategy.java
+index 45758c6..f812262 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/Strategy.java
++++ b/src/main/java/net/minecraft/world/level/chunk/Strategy.java
+@@ -8,10 +8,26 @@ public abstract class Strategy<T> {
+     private static final Palette.Factory SINGLE_VALUE_PALETTE_FACTORY = SingleValuePalette::create;
+     private static final Palette.Factory LINEAR_PALETTE_FACTORY = LinearPalette::create;
+     private static final Palette.Factory HASHMAP_PALETTE_FACTORY = HashMapPalette::create;
++    // PillowMC: compact 1/2/3-bit in-memory linear block configurations that serialize as standard 4-bit on wire and disk
++    private record CompactLinear(int bitsInMemory, int bitsInStorage) implements Configuration {
++        @Override
++        public boolean alwaysRepack() {
++            return false;
++        }
++
++        @Override
++        public <T> Palette<T> createPalette(Strategy<T> strategy, java.util.List<T> paletteEntries) {
++            return Strategy.LINEAR_PALETTE_FACTORY.create(this.bitsInMemory, paletteEntries);
++        }
++    }
++
+     private static final Configuration ZERO_BITS = new Configuration.Simple(Strategy.SINGLE_VALUE_PALETTE_FACTORY, 0);
+     private static final Configuration ONE_BIT_LINEAR = new Configuration.Simple(Strategy.LINEAR_PALETTE_FACTORY, 1);
+     private static final Configuration TWO_BITS_LINEAR = new Configuration.Simple(Strategy.LINEAR_PALETTE_FACTORY, 2);
+     private static final Configuration THREE_BITS_LINEAR = new Configuration.Simple(Strategy.LINEAR_PALETTE_FACTORY, 3);
++    private static final Configuration ONE_BIT_COMPACT_4 = new CompactLinear(1, 4);
++    private static final Configuration TWO_BITS_COMPACT_4 = new CompactLinear(2, 4);
++    private static final Configuration THREE_BITS_COMPACT_4 = new CompactLinear(3, 4);
+     private static final Configuration FOUR_BITS_LINEAR = new Configuration.Simple(Strategy.LINEAR_PALETTE_FACTORY, 4);
+     private static final Configuration FIVE_BITS_HASHMAP = new Configuration.Simple(Strategy.HASHMAP_PALETTE_FACTORY, 5);
+     private static final Configuration SIX_BITS_HASHMAP = new Configuration.Simple(Strategy.HASHMAP_PALETTE_FACTORY, 6);
+@@ -22,6 +38,9 @@ public abstract class Strategy<T> {
+     protected final int globalPaletteBitsInMemory;
+     private final int bitsPerAxis;
+     private final int entryCount;
++    // Keep uniform block and biome data scoped to this registry and section size.
++    final java.util.concurrent.atomic.AtomicReferenceArray<PalettedContainer.Data<T>> uniform =
++            new java.util.concurrent.atomic.AtomicReferenceArray<>(256);
+ 
+     private Strategy(IdMap<T> globalMap, int bitsPerAxis) {
+         this.globalMap = globalMap;
+@@ -65,6 +84,15 @@ public abstract class Strategy<T> {
+ 
+                 return (Configuration) object;
+             }
++
++            @Override
++            protected Configuration getCompactConfigurationForPaletteSize(int paletteSize) {
++                if (paletteSize <= 1) return Strategy.ZERO_BITS;
++                if (paletteSize == 2) return Strategy.ONE_BIT_COMPACT_4;
++                if (paletteSize <= 4) return Strategy.TWO_BITS_COMPACT_4;
++                if (paletteSize <= 8) return Strategy.THREE_BITS_COMPACT_4;
++                return this.getConfigurationForPaletteSize(paletteSize);
++            }
+         };
+     }
+ 
+@@ -167,6 +195,12 @@ public abstract class Strategy<T> {
+         return this.getConfigurationForBitCount(j);
+     }
+ 
++    // PillowMC: allows finalized/loaded/compacted block sections with 2..8 entries to use 1..3-bit in-memory storage
++    // while preserving Vanilla 4-bit resize and wire/disk semantics.
++    protected Configuration getCompactConfigurationForPaletteSize(int paletteSize) {
++        return this.getConfigurationForPaletteSize(paletteSize);
++    }
++
+     private static int minimumBitsRequiredForDistinctValues(int count) {
+         return Mth.ceillog2(count);
+     }

@@ -114,14 +114,46 @@ const connected = connectedMemory(result('elastic_connected'),
 
 const catalog = JSON.parse(read('site/downloads.json'));
 const all5 = existsSync('benchmarks/results/all5_ryzen_9900x.json') ? result('all5') : null;
-const versions = versionRates(all5, catalog.versions.map(v => v.minecraft));
-if (all5 && versions.some(v => !v.cps)) console.warn('Incomplete five-version pregen data. Using labeled reference rates where needed.');
+const showcase2641 = existsSync('benchmarks/results/showcase_2641_ryzen_9900x.json') ? result('showcase_2641') : null;
+const versions = versionRates(all5, catalog.versions.map(v => v.minecraft)).map(row => {
+  const run = all5?.versions?.[row.minecraft];
+  if (!run?.r2048 || !row.cps) return {...row, run:null};
+  const {chunks, seconds} = run.r2048;
+  if (run.error_lines !== 0 || run.r2048.cps !== row.cps ||
+      Math.abs(positive(chunks) / positive(seconds) - row.cps) > 0.5)
+    throw new Error('Mismatched generation run for ' + row.minecraft);
+  return {...row, run:{chunks, seconds, boot:positive(run.boot_seconds)}};
+});
+if (all5 && versions.some(v => !v.cps)) console.warn('Incomplete multi-version pregen data. Using labeled reference rates where needed.');
+const latestRun = versions[0];
+const ryzenGen2641 = showcase2641 && latestRun?.cps
+  ? {
+      pillow: positive(latestRun.cps),
+      stock: positive(showcase2641.stock_generation.cps)
+    }
+  : data.world.many.sustained;
+const ryzenMem2641 = showcase2641
+  ? {
+      pillow: positive(showcase2641.boot_and_idle_2g.pillow.idle_rss_mib),
+      stock: positive(showcase2641.boot_and_idle_2g.stock.idle_rss_mib)
+    }
+  : data.memory[1024];
+const ryzenBoot2641 = showcase2641
+  ? {
+      pillow: positive(showcase2641.boot_and_idle_2g.pillow.warm_wall_s),
+      stock: positive(showcase2641.boot_and_idle_2g.stock.warm_wall_s)
+    }
+  : {pillow:data.aot.many.ready['bundled-aot'], standard:data.aot.many.ready.standard};
 const benchmarks = {
-  versions, reference:worldPillow.minecraft,
+  versions,
+  reference: showcase2641 ? showcase2641.minecraft : worldPillow.minecraft,
+  legacyReference: worldPillow.minecraft,
   ryzen: {
-    generation:data.world.many.sustained, memory:data.memory[1024],
-    startup:{pillow:data.aot.many.ready['bundled-aot'], standard:data.aot.many.ready.standard},
-    gameplay:data.hopper[100000], storage:data.storage
+    generation: ryzenGen2641,
+    memory: ryzenMem2641,
+    startup: ryzenBoot2641,
+    gameplay: data.hopper[100000],
+    storage: data.storage
   },
   pi4: {
     generation:{pillow:data.pi4.genCps.pillow, stock:data.pi4.genCps.stock},

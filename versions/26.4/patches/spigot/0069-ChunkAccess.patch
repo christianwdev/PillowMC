@@ -1,0 +1,468 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
+index 0965606ee..a67ade086 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -61,6 +61,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public static final int NO_FILLED_SECTION = -1;
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final LongSet EMPTY_REFERENCE_SET = new LongOpenHashSet();
++    private static final ShortList[] EMPTY_POST_PROCESSING = new ShortList[0];
+     protected final @Nullable ShortList[] postProcessing;
+     private volatile boolean unsaved;
+     private volatile boolean isLightCorrect;
+@@ -71,29 +72,52 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     private @Nullable BiomeGenerationSettings carverBiomeSettings;
+     protected final UpgradeData upgradeData;
+     protected final @Nullable BlendingData blendingData;
+-    public final Map<Heightmap.Types, Heightmap> heightmaps = new EnumMap(Heightmap.Types.class);
++    public final Map<Heightmap.Types, Heightmap> heightmaps;
+     protected ChunkSkyLightSources skyLightSources;
+-    private final Map<Structure, StructureStart> structureStarts = new HashMap();
+-    private final Map<Structure, LongSet> structureReferences = new HashMap();
+-    protected final Map<BlockPos, CompoundTag> pendingBlockEntities = new HashMap();
+-    public final Map<BlockPos, BlockEntity> blockEntities = new Object2ObjectOpenHashMap();
++    private boolean precomputedSkyLightSources;
++    private @Nullable Map<Structure, StructureStart> structureStarts;
++    private @Nullable Map<Structure, LongSet> structureReferences;
++    protected final Map<BlockPos, CompoundTag> pendingBlockEntities;
++    public final Map<BlockPos, BlockEntity> blockEntities;
+     protected final LevelHeightAccessor levelHeightAccessor;
+     protected final LevelChunkSection[] sections;
+ 
+     // CraftBukkit start - SPIGOT-6814: move to IChunkAccess to account for 1.17 to 1.18 chunk upgrading.
+     private static final org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry DATA_TYPE_REGISTRY = new org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry();
+-    public org.bukkit.craftbukkit.persistence.DirtyCraftPersistentDataContainer persistentDataContainer = new org.bukkit.craftbukkit.persistence.DirtyCraftPersistentDataContainer(DATA_TYPE_REGISTRY);
++    public org.bukkit.craftbukkit.persistence.DirtyCraftPersistentDataContainer persistentDataContainer;
+     // CraftBukkit end
+ 
+     public ChunkAccess(ChunkPos chunkPos, UpgradeData upgradeData, LevelHeightAccessor levelHeightAccessor, PalettedContainerFactory containerFactory, long inhabitedTime, LevelChunkSection @Nullable [] sections, @Nullable BlendingData blendingData) {
++        this(chunkPos, upgradeData, levelHeightAccessor, containerFactory, inhabitedTime, sections, blendingData, false);
++    }
++
++    protected ChunkAccess(ChunkPos chunkPos, UpgradeData upgradeData, LevelHeightAccessor levelHeightAccessor, PalettedContainerFactory containerFactory, long inhabitedTime, LevelChunkSection @Nullable [] sections, @Nullable BlendingData blendingData, boolean fromProtoChunk) {
++        final boolean isImposter = this.getClass() == ImposterProtoChunk.class;
+         this.chunkPos = chunkPos;
+         this.upgradeData = upgradeData;
+         this.levelHeightAccessor = levelHeightAccessor;
+         this.sections = new LevelChunkSection[levelHeightAccessor.getSectionsCount()];
+         this.inhabitedTime = inhabitedTime;
+-        this.postProcessing = new ShortList[levelHeightAccessor.getSectionsCount()];
++        this.postProcessing = isImposter ? EMPTY_POST_PROCESSING : new ShortList[levelHeightAccessor.getSectionsCount()];
+         this.blendingData = blendingData;
+-        this.skyLightSources = new ChunkSkyLightSources(levelHeightAccessor);
++        if (isImposter) {
++            // PillowMC: ImposterProtoChunk delegates maps, skylight and PDC to its wrapped LevelChunk.
++            this.heightmaps = Collections.emptyMap();
++            this.structureStarts = null;
++            this.structureReferences = null;
++            this.pendingBlockEntities = Collections.emptyMap();
++            this.blockEntities = Collections.emptyMap();
++        } else {
++            this.heightmaps = new EnumMap<>(Heightmap.Types.class);
++            this.structureStarts = null;
++            this.structureReferences = null;
++            this.pendingBlockEntities = new HashMap<>();
++            this.blockEntities = new BlockEntityPosMap();
++            if (!fromProtoChunk) {
++                this.skyLightSources = new ChunkSkyLightSources(levelHeightAccessor);
++                this.persistentDataContainer = new org.bukkit.craftbukkit.persistence.DirtyCraftPersistentDataContainer(DATA_TYPE_REGISTRY);
++            }
++        }
+         if (sections != null) {
+             if (this.sections.length == sections.length) {
+                 System.arraycopy(sections, 0, this.sections, 0, this.sections.length);
+@@ -102,7 +126,51 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             }
+         }
+ 
+-        replaceMissingSections(containerFactory, this.sections);
++        // Imposters delegate getSections() to the wrapped chunk. Their separate
++        // scratch sections are used only by inherited biome operations. Leave
++        // subclasses eager: they may access the protected array directly.
++        if (!isImposter) {
++            replaceMissingSections(containerFactory, this.sections);
++        }
++        // PillowMC: enable unpacked flat BlockState[4096] staging on fresh ProtoChunks (packed once into PalettedContainer in SPAWN/FULL)
++        if (sections == null && this instanceof ProtoChunk && !isImposter) {
++            for (int i = 0; i < this.sections.length; ++i) {
++                this.sections[i].enableFlatStaging();
++            }
++        }
++    }
++
++    private LevelChunkSection localSection(int index) {
++        if (this.getClass() != ImposterProtoChunk.class) return this.sections[index];
++        synchronized (this.sections) {
++            LevelChunkSection section = this.sections[index];
++            if (section == null) {
++                LevelChunk wrapped = ((ImposterProtoChunk) this).getWrapped();
++                this.sections[index] = section = new LevelChunkSection(wrapped.getLevel().palettedContainerFactory());
++            }
++            return section;
++        }
++    }
++
++    public void packFlatSections(boolean recycleToPool) {
++        this.packFlatSections(recycleToPool, false);
++    }
++
++    public void packFlatSections(boolean recycleToPool, boolean keepStagingAllowed) {
++        if (this.getClass() == ImposterProtoChunk.class) return; // Never stages flat data.
++        for (int i = 0; i < this.sections.length; ++i) {
++            this.sections[i].packFlatStates(recycleToPool, keepStagingAllowed);
++        }
++    }
++
++    public boolean hasFlatSections() {
++        if (this.getClass() == ImposterProtoChunk.class) return false;
++        for (int i = 0; i < this.sections.length; ++i) {
++            if (this.sections[i].getFlatIdsOrNull() != null) {
++                return true;
++            }
++        }
++        return false;
+     }
+ 
+     private static void replaceMissingSections(PalettedContainerFactory containerFactory, LevelChunkSection[] sections) {
+@@ -118,6 +186,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return GameEventListenerRegistry.NOOP;
+     }
+ 
++    // PillowMC: non-allocating lookup for GameEventDispatcher (fixes permanent vanilla empty-registry memory leak)
++    public @Nullable GameEventListenerRegistry getListenerRegistryIfPresent(int section) {
++        return null;
++    }
++
++    public boolean hasGameEventListeners() {
++        return false;
++    }
++
+     public @Nullable BlockState setBlockState(BlockPos pos, BlockState state) {
+         return this.setBlockState(pos, state, 3);
+     }
+@@ -210,47 +287,83 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     @Override
+     public @Nullable StructureStart getStartForStructure(Structure structure) {
+-        return (StructureStart) this.structureStarts.get(structure);
++        return this.structureStarts == null ? null : this.structureStarts.get(structure);
+     }
+ 
+     @Override
+     public void setStartForStructure(Structure structure, StructureStart structureStart) {
++        if (this.structureStarts == null) {
++            this.structureStarts = new HashMap<>();
++        }
+         this.structureStarts.put(structure, structureStart);
+         this.markUnsaved();
+     }
+ 
++    public boolean hasStructureStarts() {
++        return this.structureStarts != null && !this.structureStarts.isEmpty();
++    }
++
++    public Map<Structure, StructureStart> getAllStartsReadOnly() {
++        return this.structureStarts == null ? Collections.emptyMap() : Collections.unmodifiableMap(this.structureStarts);
++    }
++
+     public Map<Structure, StructureStart> getAllStarts() {
++        if (this.structureStarts == null) {
++            this.structureStarts = new HashMap<>();
++        }
+         return Collections.unmodifiableMap(this.structureStarts);
+     }
+ 
+     public void setAllStarts(Map<Structure, StructureStart> starts) {
+-        this.structureStarts.clear();
+-        this.structureStarts.putAll(starts);
++        if (this.structureStarts != null) {
++            this.structureStarts.clear();
++            this.structureStarts.putAll(starts);
++        } else if (!starts.isEmpty()) {
++            this.structureStarts = new java.util.HashMap<>(starts);
++        }
+         this.markUnsaved();
+     }
+ 
+     @Override
+     public LongSet getReferencesForStructure(Structure structure) {
+-        return (LongSet) this.structureReferences.getOrDefault(structure, ChunkAccess.EMPTY_REFERENCE_SET);
++        return this.structureReferences == null ? ChunkAccess.EMPTY_REFERENCE_SET : this.structureReferences.getOrDefault(structure, ChunkAccess.EMPTY_REFERENCE_SET);
+     }
+ 
+     @Override
+     public void addReferenceForStructure(Structure structure, long reference) {
++        if (this.structureReferences == null) {
++            this.structureReferences = new HashMap<>();
++        }
+         ((LongSet) this.structureReferences.computeIfAbsent(structure, (structure1) -> {
+             return new LongOpenHashSet();
+         })).add(reference);
+         this.markUnsaved();
+     }
+ 
++    public boolean hasStructureReferences() {
++        return this.structureReferences != null && !this.structureReferences.isEmpty();
++    }
++
++    public Map<Structure, LongSet> getAllReferencesReadOnly() {
++        return this.structureReferences == null ? Collections.emptyMap() : Collections.unmodifiableMap(this.structureReferences);
++    }
++
+     @Override
+     public Map<Structure, LongSet> getAllReferences() {
++        if (this.structureReferences == null) {
++            this.structureReferences = new HashMap<>();
++        }
+         return Collections.unmodifiableMap(this.structureReferences);
+     }
+ 
+     @Override
+     public void setAllReferences(Map<Structure, LongSet> data) {
+-        this.structureReferences.clear();
+-        this.structureReferences.putAll(data);
++        if (this.structureReferences != null) {
++            this.structureReferences.clear();
++            this.structureReferences.putAll(data);
++        } else if (!data.isEmpty()) {
++            this.structureReferences = new java.util.HashMap<>(data);
++        }
+         this.markUnsaved();
+     }
+ 
+@@ -277,7 +390,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public boolean tryMarkSaved() {
+-        if (this.unsaved) {
++        if (this.isUnsaved()) {
+             this.unsaved = false;
+             this.persistentDataContainer.dirty(false); // CraftBukkit - SPIGOT-6814: chunk was saved, pdc is no longer dirty
+             return true;
+@@ -336,9 +449,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     @Override
+     public final void findBlockLightSources(BiConsumer<BlockPos, BlockState> consumer) {
+-        this.findBlocks((blockstate) -> {
+-            return blockstate.getLightEmission() != 0;
+-        }, consumer);
++        this.findBlocks(LevelChunkSection.EMISSIVE_PREDICATE, consumer);
+     }
+ 
+     public void findBlocks(Predicate<BlockState> predicate, BiConsumer<BlockPos, BlockState> consumer) {
+@@ -351,7 +462,21 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         for (int j = this.getMinSectionY(); j <= this.getMaxSectionY(); ++j) {
+             LevelChunkSection levelchunksection = this.getSection(this.getSectionIndexFromSectionY(j));
+ 
+-            if (levelchunksection.maybeHas(predicate)) {
++            short[] cells;
++            if (predicate == LevelChunkSection.EMISSIVE_PREDICATE && (cells = levelchunksection.getFlatIdsOrNull()) != null) {
++                if (!levelchunksection.maybeHasEmissive()) continue;
++                // Same X-fastest order and mutable position as BlockScanUtils.
++                byte[] emission = FlatBlockStateIndex.lightEmissionTable();
++                BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
++                int x = this.chunkPos.getMinBlockX(), z = this.chunkPos.getMinBlockZ();
++                for (int index = 0; index < cells.length; index++) {
++                    int id = cells[index] & 65535;
++                    if (emission[id] != 0) {
++                        consumer.accept(cursor.set(x + (index & 15), (j << 4) + (index >> 8),
++                                z + ((index >> 4) & 15)), FlatBlockStateIndex.byId(id));
++                    }
++                }
++            } else if (levelchunksection.maybeHas(predicate)) {
+                 BlockPos blockpos = SectionPos.of(this.chunkPos, j).origin();
+ 
+                 BlockScanUtils.findBlocksInSection(levelchunksection, blockpos, 0, 0, 0, 15, 15, 15, predicate, blockstateconsumer);
+@@ -365,7 +490,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public abstract TickContainerAccess<Fluid> getFluidTicks();
+ 
+     public Set<Holder<Biome>> collectBiomesInPalette(Set<Holder<Biome>> output) {
+-        for (LevelChunkSection levelchunksection : this.sections) {
++        for (int i = 0; i < this.sections.length; ++i) {
++            LevelChunkSection levelchunksection = this.localSection(i);
+             PalettedContainerRO<Holder<Biome>> palettedcontainerro = levelchunksection.getBiomes(); // CraftBukkit - decompile error
+ 
+             Objects.requireNonNull(output);
+@@ -445,13 +571,25 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return this.carverBiomeSettings;
+     }
+ 
++    @Override
++    public @Nullable Holder<Biome> getUniformSectionBiome(int quartX, int quartY, int quartZ) {
++        if (this.getClass() != LevelChunk.class) {
++            return null;
++        }
++        int l = net.minecraft.core.QuartPos.fromBlock(this.getMinY());
++        int i1 = l + net.minecraft.core.QuartPos.fromBlock(this.getHeight()) - 1;
++        int j1 = Math.clamp((long) quartY, l, i1);
++        int k1 = this.getSectionIndex(net.minecraft.core.QuartPos.toBlock(j1));
++        return this.sections[k1].getSingleBiome();
++    }
++
+     @Override
+     public Holder<Biome> getBiome(int x, int y, int z) {
+         try {
+             int l = Math.clamp((long) y, this.getMinY(), this.getMaxY());
+             int i1 = this.getSectionIndex(l);
+ 
+-            return this.sections[i1].getBiome(SectionPos.sectionRelative(x), SectionPos.sectionRelative(l), SectionPos.sectionRelative(z));
++            return this.localSection(i1).getBiome(SectionPos.sectionRelative(x), SectionPos.sectionRelative(l), SectionPos.sectionRelative(z));
+         } catch (Throwable throwable) {
+             CrashReport crashreport = CrashReport.forThrowable(throwable, "Getting biome");
+             CrashReportCategory crashreportcategory = crashreport.addCategory("Biome being got");
+@@ -469,7 +607,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             int l = Math.clamp((long) y, this.getMinY(), this.getMaxY());
+             int i1 = this.getSectionIndex(l);
+ 
+-            this.sections[i1].setBiome(SectionPos.sectionRelative(x), SectionPos.sectionRelative(l), SectionPos.sectionRelative(z), biome);
++            this.localSection(i1).setBiome(SectionPos.sectionRelative(x), SectionPos.sectionRelative(l), SectionPos.sectionRelative(z), biome);
+         } catch (Throwable throwable) {
+             CrashReport crashreport = CrashReport.forThrowable(throwable, "Setting biome");
+             CrashReportCategory crashreportcategory = crashreport.addCategory("Biome being set");
+@@ -509,7 +647,16 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return this;
+     }
+ 
++    public void setPrecomputedSkyLightSources(ChunkSkyLightSources sources) {
++        this.skyLightSources = sources;
++        this.precomputedSkyLightSources = true;
++    }
++
+     public void initializeLightSources() {
++        if (this.precomputedSkyLightSources) {
++            this.precomputedSkyLightSources = false;
++            return;
++        }
+         this.skyLightSources.fillFrom(this);
+     }
+ 
+@@ -537,4 +684,129 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             return "chunk@" + String.valueOf(this.pos);
+         }
+     }
++
++    // PillowMC: 128-bit (yMask + xzMask) bloom-filtered Object2ObjectOpenHashMap for chunk.blockEntities.
++    // Eliminates BlockPos hashing & table probes on 99.9%+ of non-block-entity getBlockEntity() misses (e.g. WorldEdit 1.5M block scans).
++    static final class BlockEntityPosMap extends Object2ObjectOpenHashMap<BlockPos, BlockEntity> {
++        private long yMask;
++        private long xzMask;
++
++        BlockEntityPosMap() {
++            super(0);
++        }
++
++        private void ensureStockTableBeforeSecondInsert() {
++            if (this.n < 32 && this.size >= 1) {
++                super.rehash(32);
++            }
++        }
++
++        @Override
++        protected void rehash(int newN) {
++            // Keep empty & single-BE chunks at tiny arrays, promote straight to stock Object2ObjectOpenHashMap's
++            // initial 32-slot table before a 2nd insert, and clamp shrink requests to 32 (no-op if already 32)
++            // so removals never thrash or reverse stock iteration order.
++            int target = newN < 32 ? 32 : newN;
++            if (target == this.n) {
++                return;
++            }
++            super.rehash(target);
++        }
++
++        private void noteKey(@Nullable BlockPos k) {
++            this.ensureStockTableBeforeSecondInsert();
++            if (k != null) {
++                if (k.getClass() != BlockPos.class) {
++                    // Conservative fallback: a mutable/custom BlockPos key could mutate coordinates later with a colliding hashCode.
++                    this.yMask = -1L;
++                    this.xzMask = -1L;
++                    return;
++                }
++                this.yMask |= 1L << (k.getY() & 63);
++                this.xzMask |= 1L << (((k.getX() & 7) << 3) | (k.getZ() & 7));
++            }
++        }
++
++        private boolean maybeContains(Object k) {
++            if (this.size == 0) {
++                return false;
++            }
++            if (k instanceof net.minecraft.core.Vec3i pos) {
++                return (this.yMask & (1L << (pos.getY() & 63))) != 0L
++                        && (this.xzMask & (1L << (((pos.getX() & 7) << 3) | (pos.getZ() & 7)))) != 0L;
++            }
++            return true;
++        }
++
++        @Override
++        public BlockEntity get(Object k) {
++            return this.maybeContains(k) ? super.get(k) : this.defRetValue;
++        }
++
++        @Override
++        public boolean containsKey(Object k) {
++            return this.maybeContains(k) && super.containsKey(k);
++        }
++
++        @Override
++        public BlockEntity getOrDefault(Object k, BlockEntity defaultValue) {
++            return this.maybeContains(k) ? super.getOrDefault(k, defaultValue) : defaultValue;
++        }
++
++        @Override
++        public BlockEntity put(BlockPos k, BlockEntity v) {
++            this.noteKey(k);
++            return super.put(k, v);
++        }
++
++        @Override
++        public void putAll(Map<? extends BlockPos, ? extends BlockEntity> m) {
++            if (m != null && !m.isEmpty()) {
++                if (this.n < 32 && this.size + m.size() >= 2) {
++                    super.rehash(32);
++                }
++                for (BlockPos k : m.keySet()) {
++                    this.noteKey(k);
++                }
++            }
++            super.putAll(m);
++        }
++
++        @Override
++        public BlockEntity putIfAbsent(BlockPos k, BlockEntity v) {
++            this.noteKey(k);
++            return super.putIfAbsent(k, v);
++        }
++
++        @Override
++        public BlockEntity computeIfAbsent(BlockPos k, java.util.function.Function<? super BlockPos, ? extends BlockEntity> mappingFunction) {
++            this.noteKey(k);
++            return super.computeIfAbsent(k, mappingFunction);
++        }
++
++        @Override
++        public BlockEntity computeIfAbsent(BlockPos k, it.unimi.dsi.fastutil.objects.Object2ObjectFunction<? super BlockPos, ? extends BlockEntity> mappingFunction) {
++            this.noteKey(k);
++            return super.computeIfAbsent(k, mappingFunction);
++        }
++
++        @Override
++        public BlockEntity compute(BlockPos k, java.util.function.BiFunction<? super BlockPos, ? super BlockEntity, ? extends BlockEntity> remappingFunction) {
++            this.noteKey(k);
++            return super.compute(k, remappingFunction);
++        }
++
++        @Override
++        public BlockEntity merge(BlockPos k, BlockEntity v, java.util.function.BiFunction<? super BlockEntity, ? super BlockEntity, ? extends BlockEntity> remappingFunction) {
++            this.noteKey(k);
++            return super.merge(k, v, remappingFunction);
++        }
++
++        @Override
++        public void clear() {
++            this.yMask = 0L;
++            this.xzMask = 0L;
++            super.clear();
++        }
++    }
+ }

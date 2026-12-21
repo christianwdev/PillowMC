@@ -1,0 +1,46 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java b/src/main/java/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java
+index 573b985..0a54bfb 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java
++++ b/src/main/java/net/minecraft/world/entity/ai/sensing/NearestItemSensor.java
+@@ -28,20 +28,29 @@ public class NearestItemSensor extends Sensor<Mob> {
+ 
+     protected void doTick(ServerLevel level, Mob body) {
+         Brain<?> brain = body.getBrain();
+-        List<ItemEntity> list = level.<ItemEntity>getEntitiesOfClass(ItemEntity.class, body.getBoundingBox().inflate(32.0D, 16.0D, 32.0D), (itementity) -> {
+-            return true;
++        List<ItemEntity> list = level.<ItemEntity>getEntitiesOfClassOrEmpty(ItemEntity.class, body.getBoundingBox().inflate(32.0D, 16.0D, 32.0D), (itementity) -> {
++            return itementity.closerThan(body, 32.0D) && body.wantsToPickUp(level, itementity.getItem());
+         });
+ 
+-        Objects.requireNonNull(body);
+-        list.sort(Comparator.comparingDouble(body::distanceToSqr));
+-        Stream stream = list.stream().filter((itementity) -> {
+-            return body.wantsToPickUp(level, itementity.getItem());
+-        }).filter((itementity) -> {
+-            return itementity.closerThan(body, 32.0D);
+-        });
+-
+-        Objects.requireNonNull(body);
+-        Optional<ItemEntity> optional = stream.filter(body::hasLineOfSight).findFirst();
++        if (list.isEmpty()) {
++            brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM, Optional.empty());
++            return;
++        }
++
++        if (list.size() > 1) {
++            Objects.requireNonNull(body);
++            list.sort(Comparator.comparingDouble(body::distanceToSqr));
++        }
++
++        Optional<ItemEntity> optional = Optional.empty();
++
++        for (int i = 0, n = list.size(); i < n; ++i) {
++            ItemEntity item = list.get(i);
++            if (body.hasLineOfSight(item)) {
++                optional = Optional.of(item);
++                break;
++            }
++        }
+ 
+         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM, optional);
+     }

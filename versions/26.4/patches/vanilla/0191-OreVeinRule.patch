@@ -1,0 +1,452 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java b/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java
+index eab603b..bd7a945 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java
+@@ -29,28 +29,438 @@ public record OreVeinRule(BlockState oreBlock, BlockState rawOreBlock, BlockStat
+ 
+     @Override
+     public RuleEvaluator compile(MaterialRuleContext context) {
+-        MaterialRules.DensityGetter materialrules_densitygetter = context.getDensitiesInChunk(this.density, true);
+-        MaterialRules.DensityGetter materialrules_densitygetter1 = context.getDensitiesInChunk(this.richness, true);
+-        MaterialRules.DensityGetter materialrules_densitygetter2 = context.getDensitiesInChunk(this.fillerGap, false);
++        RuleEvaluator cached = context.getCachedOreVeinEvaluator(this);
++        if (cached != null) {
++            return cached;
++        }
++        net.minecraft.world.level.levelgen.densityfunction.DensityVolume vol = context.expectedVolume();
++        net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound densitySampler = context.getSampler(this.density);
++        float constDensity = densitySampler.constantValueForVolume(vol);
++        if (!Float.isNaN(constDensity) && constDensity <= 0.0F) {
++            context.cacheOreVeinEvaluator(this, RuleEvaluator.NEVER);
++            return RuleEvaluator.NEVER;
++        }
++        if (densitySampler.checkRangeCoarse(vol, Float.NEGATIVE_INFINITY, 0.0F) == 1) {
++            context.cacheOreVeinEvaluator(this, RuleEvaluator.NEVER);
++            return RuleEvaluator.NEVER;
++        }
++
++        // PillowMC Wave 22B: if outer density is a Y-only RangeChoice whose out-of-range branch is <= 0.0F
++        // (e.g., Overworld copper [0..50) and iron [-60..-8) veins), shrink the sampled volume from 384 Y levels
++        // to only the active Y band (~50 Y levels = 7.5x smaller buffer, 7.5x faster scan!).
++        net.minecraft.world.level.levelgen.densityfunction.DensityVolume sampleVol = vol;
++        net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound activeSampler = densitySampler;
++        if (vol.stepBlockX() == 1 && vol.stepBlockY() == 1 && vol.stepBlockZ() == 1) {
++            DensityFunction unwrapped = this.density;
++            int unwrapGuard = 0;
++            while (unwrapped instanceof net.minecraft.world.level.levelgen.densityfunction.DensityFunctions.HolderHolder hh
++                    && hh.function() != null && hh.function().isBound() && unwrapGuard++ < 8) {
++                unwrapped = hh.function().value();
++            }
++            if (unwrapped instanceof net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction rc
++                    && rc.input().domainAxes() == DensityFunction.AXIS_Y
++                    && rc.whenOutOfRange().range().max() <= 0.0F) {
++                net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound inSampler = context.getSampler(rc.input());
++                final int vMinX = vol.minBlockX();
++                final int vMinY = vol.minBlockY();
++                final int vMinZ = vol.minBlockZ();
++                final int vSizeY = vol.sizeY();
++                final float rMin = rc.minInclusive();
++                final float rMax = rc.maxExclusive();
++                int loLy = vSizeY;
++                int hiLy = -1;
++                boolean contiguous = true;
++                for (int ly = 0; ly < vSizeY; ++ly) {
++                    float v = inSampler.sampleValue(vMinX, vMinY + ly, vMinZ);
++                    if (v >= rMin && v < rMax) {
++                        if (ly < loLy) {
++                            loLy = ly;
++                        } else if (ly != hiLy + 1) {
++                            contiguous = false;
++                        }
++                        hiLy = ly;
++                    }
++                }
++                if (hiLy < 0) {
++                    context.cacheOreVeinEvaluator(this, RuleEvaluator.NEVER);
++                    return RuleEvaluator.NEVER;
++                }
++                int subSizeY = hiLy - loLy + 1;
++                if (subSizeY < vSizeY) {
++                    sampleVol = new net.minecraft.world.level.levelgen.densityfunction.DensityVolume(
++                            vol.sizeX(), subSizeY, vol.sizeZ(),
++                            vMinX, vMinY + loLy, vMinZ, 1, 1, 1);
++                    if (contiguous) {
++                        activeSampler = context.getSampler(rc.whenInRange());
++                    }
++                }
++            }
++        }
++
++        net.minecraft.world.level.levelgen.densityfunction.DensityBuffer densityBuf = context.acquireBuffer(sampleVol.size());
++        activeSampler.sampleVolume(densityBuf, sampleVol);
++        final float[] densityRaw = densityBuf.rawValues();
++        final int totalLen = sampleVol.size();
++
++        // Fork optimization: ~85% of chunks have zero ore veins (all density <= 0.0F).
++        // Scan the buffer once to prune empty chunks AND compute exact active [minY..maxY] bounds!
++        final int minX = sampleVol.minBlockX();
++        final int minY = sampleVol.minBlockY();
++        final int minZ = sampleVol.minBlockZ();
++        final int sizeX = sampleVol.sizeX();
++        final int sizeY = sampleVol.sizeY();
++        final int sizeZ = sampleVol.sizeZ();
++        final boolean unitStep = sampleVol.stepBlockX() == 1 && sampleVol.stepBlockY() == 1 && sampleVol.stepBlockZ() == 1;
++
++        int activeMinY = Integer.MAX_VALUE;
++        int activeMaxY = Integer.MIN_VALUE;
++        final int baseSecY = minY >> 4;
++        long activeSecMaskVal = 0L;
++        if (unitStep) {
++            for (int col = 0, cols = sizeX * sizeZ; col < cols; ++col) {
++                int base = col * sizeY;
++                for (int ly = 0; ly < sizeY; ++ly) {
++                    if (densityRaw[base + ly] > 0.0F) {
++                        int wy = minY + ly;
++                        if (wy < activeMinY) activeMinY = wy;
++                        if (wy > activeMaxY) activeMaxY = wy;
++                        int bit = (wy >> 4) - baseSecY;
++                        if ((bit & ~63) == 0) {
++                            activeSecMaskVal |= (1L << bit);
++                        } else {
++                            activeSecMaskVal = -1L;
++                        }
++                    }
++                }
++            }
++        } else {
++            for (int idx = 0; idx < totalLen; ++idx) {
++                if (densityRaw[idx] > 0.0F) {
++                    activeMinY = Integer.MIN_VALUE;
++                    activeMaxY = Integer.MAX_VALUE;
++                    activeSecMaskVal = -1L;
++                    break;
++                }
++            }
++        }
++        if (activeMinY > activeMaxY) {
++            context.cacheOreVeinEvaluator(this, RuleEvaluator.NEVER);
++            return RuleEvaluator.NEVER;
++        }
++
++        // PillowMC Wave 25D: lazy shrunk-Y volume sampling for richness & fillerGap!
++        // Instead of sampling a full 16x384x16 (98,304-block) volume when an ore vein hits, lazily sample ONLY
++        // [activeMinY..activeMaxY] (~15-30 Y levels = 15x smaller volume, 100% bit-exact!).
++        final int finalMinY = activeMinY;
++        final int finalMaxY = activeMaxY;
++        final long finalSecMask = activeSecMaskVal;
++        final int finalBaseSecY = baseSecY;
++        final net.minecraft.world.level.levelgen.densityfunction.DensityVolume finalSampleVol = sampleVol;
++        final boolean canShrinkLazy = unitStep && finalMinY >= minY && finalMaxY < minY + sizeY && (finalMaxY - finalMinY + 1) < vol.sizeY();
++        final net.minecraft.world.level.levelgen.densityfunction.DensityVolume lazyVol = canShrinkLazy
++                ? new net.minecraft.world.level.levelgen.densityfunction.DensityVolume(
++                        sizeX, finalMaxY - finalMinY + 1, sizeZ, minX, finalMinY, minZ, 1, 1, 1)
++                : null;
++        final net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound richnessSampler =
++                canShrinkLazy ? context.getSampler(this.richness) : null;
++        final net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound gapSampler =
++                canShrinkLazy ? context.getSampler(this.fillerGap) : null;
++        final MaterialRules.DensityGetter fallbackRichness = canShrinkLazy ? null : context.getDensitiesInChunk(this.richness, false);
++        final MaterialRules.DensityGetter fallbackGap = canShrinkLazy ? null : context.getDensitiesInChunk(this.fillerGap, false);
+         PositionalRandomFactory positionalrandomfactory = context.getOrCreateRandomFactory(Identifier.withDefaultNamespace("ore"));
+ 
+-        return (i, j, k) -> {
+-            float f = materialrules_densitygetter.get();
++        final net.minecraft.world.level.levelgen.XoroshiroRandomSource.XoroshiroPositionalRandomFactory xprf =
++                positionalrandomfactory instanceof net.minecraft.world.level.levelgen.XoroshiroRandomSource.XoroshiroPositionalRandomFactory xf ? xf : null;
++        final net.minecraft.world.level.levelgen.XoroshiroRandomSource reuseRng =
++                xprf != null ? new net.minecraft.world.level.levelgen.XoroshiroRandomSource(1L, 1L) : null;
++        final int lazySizeY = canShrinkLazy ? (finalMaxY - finalMinY + 1) : 0;
++        RuleEvaluator result = new OreVeinEvaluator(
++                this, context, densitySampler, densityBuf, densityRaw, finalSampleVol,
++                minX, minY, minZ, sizeX, sizeY, sizeZ, unitStep,
++                finalMinY, finalMaxY, finalSecMask, finalBaseSecY,
++                canShrinkLazy, lazyVol, lazySizeY,
++                richnessSampler, gapSampler, fallbackRichness, fallbackGap,
++                positionalrandomfactory, xprf, reuseRng);
++        context.cacheOreVeinEvaluator(this, result);
++        return result;
++    }
++
++    // PillowMC Wave 26B: named OreVeinEvaluator supports sparse section overlay after native subsurface bulk fill
++    public static final class OreVeinEvaluator implements RuleEvaluator {
++        private final OreVeinRule rule;
++        private final MaterialRuleContext context;
++        private final net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound densitySampler;
++        private final net.minecraft.world.level.levelgen.densityfunction.DensityBuffer densityBuf;
++        private final float[] densityRaw;
++        private final net.minecraft.world.level.levelgen.densityfunction.DensityVolume sampleVol;
++        private final int minX, minY, minZ, sizeX, sizeY, sizeZ;
++        private final boolean unitStep;
++        private final int finalMinY, finalMaxY, finalBaseSecY;
++        private final long finalSecMask;
++        private final boolean canShrinkLazy;
++        private final net.minecraft.world.level.levelgen.densityfunction.DensityVolume lazyVol;
++        private final int lazySizeY;
++        private final net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound richnessSampler;
++        private final net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound gapSampler;
++        private final MaterialRules.DensityGetter fallbackRichness;
++        private final MaterialRules.DensityGetter fallbackGap;
++        private final PositionalRandomFactory positionalrandomfactory;
++        private final net.minecraft.world.level.levelgen.XoroshiroRandomSource.XoroshiroPositionalRandomFactory xprf;
++        private final net.minecraft.world.level.levelgen.XoroshiroRandomSource reuseRng;
++        private float[] lazyRichnessRaw;
++        private float[] lazyGapRaw;
++
++        OreVeinEvaluator(
++                OreVeinRule rule, MaterialRuleContext context,
++                net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound densitySampler,
++                net.minecraft.world.level.levelgen.densityfunction.DensityBuffer densityBuf,
++                float[] densityRaw,
++                net.minecraft.world.level.levelgen.densityfunction.DensityVolume sampleVol,
++                int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ, boolean unitStep,
++                int finalMinY, int finalMaxY, long finalSecMask, int finalBaseSecY,
++                boolean canShrinkLazy,
++                net.minecraft.world.level.levelgen.densityfunction.DensityVolume lazyVol,
++                int lazySizeY,
++                net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound richnessSampler,
++                net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound gapSampler,
++                MaterialRules.DensityGetter fallbackRichness,
++                MaterialRules.DensityGetter fallbackGap,
++                PositionalRandomFactory positionalrandomfactory,
++                net.minecraft.world.level.levelgen.XoroshiroRandomSource.XoroshiroPositionalRandomFactory xprf,
++                net.minecraft.world.level.levelgen.XoroshiroRandomSource reuseRng) {
++            this.rule = rule;
++            this.context = context;
++            this.densitySampler = densitySampler;
++            this.densityBuf = densityBuf;
++            this.densityRaw = densityRaw;
++            this.sampleVol = sampleVol;
++            this.minX = minX;
++            this.minY = minY;
++            this.minZ = minZ;
++            this.sizeX = sizeX;
++            this.sizeY = sizeY;
++            this.sizeZ = sizeZ;
++            this.unitStep = unitStep;
++            this.finalMinY = finalMinY;
++            this.finalMaxY = finalMaxY;
++            this.finalSecMask = finalSecMask;
++            this.finalBaseSecY = finalBaseSecY;
++            this.canShrinkLazy = canShrinkLazy;
++            this.lazyVol = lazyVol;
++            this.lazySizeY = lazySizeY;
++            this.richnessSampler = richnessSampler;
++            this.gapSampler = gapSampler;
++            this.fallbackRichness = fallbackRichness;
++            this.fallbackGap = fallbackGap;
++            this.positionalrandomfactory = positionalrandomfactory;
++            this.xprf = xprf;
++            this.reuseRng = reuseRng;
++        }
++
++        public boolean canSparseOverlay(int chunkMinX, int chunkMinZ) {
++            return this.unitStep && this.sizeX == 16 && this.sizeZ == 16
++                    && this.minX == chunkMinX && this.minZ == chunkMinZ
++                    && !this.rule.oreBlock.is(Blocks.DIRT)
++                    && !this.rule.rawOreBlock.is(Blocks.DIRT)
++                    && !this.rule.fillerBlock.is(Blocks.DIRT);
++        }
++
++        public boolean hasUncarvableState() {
++            return this.rule.oreBlock.is(net.minecraft.tags.BlockTags.UNCARVABLE)
++                    || this.rule.rawOreBlock.is(net.minecraft.tags.BlockTags.UNCARVABLE)
++                    || this.rule.fillerBlock.is(net.minecraft.tags.BlockTags.UNCARVABLE);
++        }
++
++        public boolean applySparseOverlayToSection(
++                net.minecraft.world.level.chunk.ChunkAccess chunk,
++                net.minecraft.world.level.chunk.LevelChunkSection sec,
++                byte[] nativeBlocks, int nativeSizeY, int volMinY,
++                int secBot, int chunkMinX, int chunkMinZ,
++                short skipIfSid, boolean[] plainSolidTable,
++                net.minecraft.core.BlockPos.MutableBlockPos mpos) {
++            int loWy = Math.max(secBot, Math.max(this.finalMinY, this.minY));
++            int hiWy = Math.min(secBot + 15, Math.min(this.finalMaxY, this.minY + this.sizeY - 1));
++            if (loWy > hiWy) {
++                return false;
++            }
++            final int loLy = loWy - secBot;
++            final int hiLy = hiWy - secBot;
++            final int dOffY = secBot - this.minY;
++            final int nbOffY = secBot - volMinY;
++            final float[] dRaw = this.densityRaw;
++            final int sy = this.sizeY;
++            short[] flat = sec.getFlatIdsOrNull();
++            short lastIncludedSid = -1;
++            boolean placedAny = false;
++
++            for (int lx = 0; lx < 16; ++lx) {
++                int wx = chunkMinX + lx;
++                int xCol = lx << 4;
++                for (int lz = 0; lz < 16; ++lz) {
++                    int colXZ = xCol | lz;
++                    int dColBase = colXZ * sy + dOffY;
++                    int nbColBase = colXZ * nativeSizeY + nbOffY;
++                    int wz = chunkMinZ + lz;
++                    int xzOff = (lz << 4) | lx;
++                    for (int ly = hiLy; ly >= loLy; --ly) {
++                        if (dRaw[dColBase + ly] <= 0.0F) {
++                            continue;
++                        }
++                        if ((nativeBlocks[nbColBase + ly] & 3) != 1) {
++                            continue;
++                        }
++                        int fIdx = (ly << 8) | xzOff;
++                        if (skipIfSid > 0) {
++                            if (flat != null) {
++                                if (flat[fIdx] == skipIfSid) {
++                                    continue;
++                                }
++                            } else {
++                                BlockState cur = sec.getBlockState(lx, ly, lz);
++                                if (net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(cur) == (skipIfSid & 0xFFFF)) {
++                                    continue;
++                                }
++                            }
++                        }
++                        int wy = secBot + ly;
++                        BlockState placed = this.tryApply(wx, wy, wz);
++                        if (placed == null) {
++                            continue;
++                        }
++                        placedAny = true;
++                        if (flat != null) {
++                            int id = net.minecraft.world.level.chunk.FlatBlockStateIndex.idOf(placed);
++                            short sid = (id > 0 && plainSolidTable[id] && placed.getLightEmission() == 0) ? (short) id : (short) -1;
++                            if (sid > 0 && flat[fIdx] != 0) {
++                                if (sid != lastIncludedSid) {
++                                    sec.includeFlatPaletteId(sid, flat);
++                                    lastIncludedSid = sid;
++                                }
++                                flat[fIdx] = sid;
++                                continue;
++                            }
++                        }
++                        sec.setBlockState(lx, ly, lz, placed, false);
++                        if (!placed.getFluidState().isEmpty()) {
++                            chunk.markPosForPostProcessing(mpos.set(wx, wy, wz));
++                        }
++                        flat = sec.getFlatIdsOrNull();
++                        lastIncludedSid = -1;
++                    }
++                }
++            }
++            return placedAny;
++        }
++
++        @Override
++        public BlockState tryApply(int i, int j, int k) {
++            if (j < this.finalMinY || j > this.finalMaxY) {
++                return null;
++            }
++            float f;
++            int lx = 0, lz = 0;
++            boolean inVol = false;
++            if (this.unitStep) {
++                lx = i - this.minX;
++                int ly = j - this.minY;
++                lz = k - this.minZ;
++                if (lx >= 0 && ly >= 0 && lz >= 0 && lx < this.sizeX && ly < this.sizeY && lz < this.sizeZ) {
++                    inVol = true;
++                    f = this.densityRaw[ly + (lz + lx * this.sizeZ) * this.sizeY];
++                } else {
++                    f = this.densitySampler.sampleValue(i, j, k);
++                }
++            } else {
++                int idx = this.sampleVol.indexOfBlock(i, j, k);
++                f = idx == -1 ? this.densitySampler.sampleValue(i, j, k) : this.densityBuf.get(idx);
++            }
+ 
+             if (f <= 0.0F) {
+                 return null;
+             } else {
+-                RandomSource randomsource = positionalrandomfactory.at(i, j, k);
++                RandomSource randomsource = this.xprf != null
++                        ? this.xprf.atInto(i, j, k, this.reuseRng)
++                        : this.positionalrandomfactory.at(i, j, k);
+ 
+                 if (randomsource.nextFloat() > f) {
+                     return null;
+                 } else {
+-                    float f1 = materialrules_densitygetter1.get();
++                    float f1;
++                    if (this.canShrinkLazy) {
++                        if (inVol) {
++                            float[] rRaw = this.lazyRichnessRaw;
++                            if (rRaw == null) {
++                                net.minecraft.world.level.levelgen.densityfunction.DensityBuffer rBuf = this.context.acquireBuffer(this.lazyVol.size());
++                                this.richnessSampler.sampleVolume(rBuf, this.lazyVol);
++                                rRaw = rBuf.rawValues();
++                                this.lazyRichnessRaw = rRaw;
++                            }
++                            f1 = rRaw[(j - this.finalMinY) + (lz + lx * this.sizeZ) * this.lazySizeY];
++                        } else {
++                            f1 = this.richnessSampler.sampleValue(i, j, k);
++                        }
++                    } else {
++                        f1 = this.fallbackRichness.get();
++                    }
+ 
+-                    return randomsource.nextFloat() < f1 && materialrules_densitygetter2.get() < 0.0F ? (randomsource.nextFloat() < this.rawOreChance ? this.rawOreBlock : this.oreBlock) : this.fillerBlock;
++                    if (randomsource.nextFloat() < f1) {
++                        float f2;
++                        if (this.canShrinkLazy) {
++                            if (inVol) {
++                                float[] gRaw = this.lazyGapRaw;
++                                if (gRaw == null) {
++                                    net.minecraft.world.level.levelgen.densityfunction.DensityBuffer gBuf = this.context.acquireBuffer(this.lazyVol.size());
++                                    this.gapSampler.sampleVolume(gBuf, this.lazyVol);
++                                    gRaw = gBuf.rawValues();
++                                    this.lazyGapRaw = gRaw;
++                                }
++                                f2 = gRaw[(j - this.finalMinY) + (lz + lx * this.sizeZ) * this.lazySizeY];
++                            } else {
++                                f2 = this.gapSampler.sampleValue(i, j, k);
++                            }
++                        } else {
++                            f2 = this.fallbackGap.get();
++                        }
++                        if (f2 < 0.0F) {
++                            return randomsource.nextFloat() < this.rule.rawOreChance ? this.rule.rawOreBlock : this.rule.oreBlock;
++                        }
++                    }
++                    return this.rule.fillerBlock;
+                 }
+             }
+-        };
++        }
++
++        @Override
++        public int minActiveY() {
++            return this.finalMinY;
++        }
++
++        @Override
++        public int maxActiveY() {
++            return this.finalMaxY;
++        }
++
++        @Override
++        public boolean hasActiveInYRange(int qMinY, int qMaxY) {
++            if (qMaxY < this.finalMinY || qMinY > this.finalMaxY) {
++                return false;
++            }
++            if (this.finalSecMask == -1L) {
++                return true;
++            }
++            int loBit = (qMinY >> 4) - this.finalBaseSecY;
++            int hiBit = (qMaxY >> 4) - this.finalBaseSecY;
++            if (loBit < 0 || hiBit >= 64) {
++                return true;
++            }
++            long rangeMask = (hiBit - loBit == 63) ? -1L : (((1L << (hiBit - loBit + 1)) - 1L) << loBit);
++            return (this.finalSecMask & rangeMask) != 0L;
++        }
++
++        @Override
++        public boolean usesDepthOrWater() {
++            return false;
++        }
+     }
+ 
+     @Override

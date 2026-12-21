@@ -57,7 +57,7 @@ export default {
       body: (
         <>
           <div className="table-wrap">
-            <table>
+            <table className="settings">
               <thead>
                 <tr>
                   <th>

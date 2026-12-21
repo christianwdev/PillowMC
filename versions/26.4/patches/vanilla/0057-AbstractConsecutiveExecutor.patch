@@ -1,0 +1,185 @@
+diff --git a/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java b/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java
+index 83eff0e..ac44b5e 100644
+--- a/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java
++++ b/src/main/java/net/minecraft/util/thread/AbstractConsecutiveExecutor.java
+@@ -1,26 +1,34 @@
+ package net.minecraft.util.thread;
+ 
+ import com.google.common.collect.ImmutableList;
+-import com.mojang.logging.LogUtils;
+ import java.util.List;
++import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.Executor;
+ import java.util.concurrent.RejectedExecutionException;
+ import java.util.concurrent.atomic.AtomicReference;
++import java.util.function.Consumer;
+ import net.minecraft.util.Util;
+ import net.minecraft.util.profiling.metrics.MetricCategory;
+ import net.minecraft.util.profiling.metrics.MetricSampler;
+ import net.minecraft.util.profiling.metrics.MetricsRegistry;
+ import net.minecraft.util.profiling.metrics.ProfilerMeasured;
+-import org.slf4j.Logger;
+ 
+ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements Runnable, TaskScheduler<T>, ProfilerMeasured {
+ 
+-    private static final Logger LOGGER = LogUtils.getLogger();
+     private final AtomicReference<AbstractConsecutiveExecutor.Status> status;
+     private final StrictQueue<T> queue;
+     private final Executor executor;
+     private final String name;
+ 
++    private volatile boolean closed;
++    private final ThreadLocal<Trampoline> activeTrampoline = ThreadLocal.withInitial(Trampoline::new);
++
++    private static final class Trampoline {
++        long entries;
++        boolean running;
++        boolean again;
++    }
++
+     public AbstractConsecutiveExecutor(StrictQueue<T> queue, Executor executor, String name) {
+         this.status = new AtomicReference(AbstractConsecutiveExecutor.Status.SLEEPING);
+         this.executor = executor;
+@@ -29,13 +37,10 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+         MetricsRegistry.INSTANCE.add(this);
+     }
+ 
+-    private boolean canBeScheduled() {
+-        return !this.isClosed() && !this.queue.isEmpty();
+-    }
+-
+     @Override
+     public void close() {
+-        this.status.set(AbstractConsecutiveExecutor.Status.CLOSED);
++        // Stop admission, but let already accepted tasks finish their futures.
++        this.closed = true;
+     }
+ 
+     private boolean pollTask() {
+@@ -54,46 +59,100 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+     }
+ 
+     public void run() {
++        Trampoline state = this.activeTrampoline.get();
++        ++state.entries;
++        if (state.running) {
++            // Re-entered synchronously by BlockableEventLoop.execute(this); signal outer loop to continue without deepening stack
++            state.again = true;
++            return;
++        }
++        state.running = true;
++        Throwable failure = null;
+         try {
+-            this.pollTask();
++            do {
++                state.again = false;
++                try {
++                    this.pollTask();
++                } catch (RuntimeException | Error ex) {
++                    // A direct executor returns from registerForExecution with the
++                    // wakeup in state.again. Consume it before propagating the failure.
++                    if (failure == null) failure = ex;
++                    else if (failure != ex) failure.addSuppressed(ex);
++                } finally {
++                    this.reschedule(failure);
++                }
++            } while (state.again);
++            if (failure instanceof RuntimeException ex) throw ex;
++            if (failure instanceof Error error) throw error;
+         } finally {
+-            this.setSleeping();
+-            this.registerForExecution();
++            state.running = false;
++            state.again = false;
+         }
+-
+     }
+ 
+     public void runAll() {
++        Throwable failure = null;
+         try {
+             while (this.pollTask()) {
+                 ;
+             }
++        } catch (RuntimeException | Error ex) {
++            failure = ex;
++            throw ex;
+         } finally {
+-            this.setSleeping();
+-            this.registerForExecution();
++            this.reschedule(failure);
+         }
++    }
+ 
++    private void reschedule(Throwable failure) {
++        this.setSleeping();
++        try {
++            this.registerForExecution();
++        } catch (RejectedExecutionException rejected) {
++            if (failure == null) throw rejected;
++            if (failure != rejected) failure.addSuppressed(rejected);
++        }
+     }
+ 
+     @Override
+     public void schedule(T task) {
++        this.trySchedule(task);
++    }
++
++    public boolean trySchedule(T task) {
++        if (this.closed) return false;
+         this.queue.push(task);
+         this.registerForExecution();
++        return true;
++    }
++
++    @Override
++    public <S> CompletableFuture<S> scheduleWithResult(Consumer<CompletableFuture<S>> action) {
++        // ChunkTaskDispatcher can finish dispatching after its worker closes.
++        CompletableFuture<S> result = new CompletableFuture<>();
++        if (!this.trySchedule(this.wrapRunnable(() -> action.accept(result)))) {
++            result.completeExceptionally(new RejectedExecutionException(this.name + " is closed"));
++        }
++        return result;
+     }
+ 
+     private void registerForExecution() {
+-        if (this.canBeScheduled() && this.setRunning()) {
++        if (!this.queue.isEmpty() && this.setRunning()) {
++            Trampoline state = this.activeTrampoline.get();
++            long entries = state.entries;
+             try {
+                 this.executor.execute(this);
+-            } catch (RejectedExecutionException rejectedexecutionexception) {
++            } catch (RejectedExecutionException rejected) {
++                // A synchronous run may already have transferred RUNNING to another thread.
++                if (state.entries != entries) throw rejected;
+                 try {
+                     this.executor.execute(this);
+-                } catch (RejectedExecutionException rejectedexecutionexception1) {
+-                    AbstractConsecutiveExecutor.LOGGER.error("Could not schedule ConsecutiveExecutor", rejectedexecutionexception1);
++                } catch (RejectedExecutionException retry) {
++                    if (state.entries == entries) this.setSleeping();
++                    throw retry;
+                 }
+             }
+         }
+-
+     }
+ 
+     public int size() {
+@@ -130,13 +189,9 @@ public abstract class AbstractConsecutiveExecutor<T extends Runnable> implements
+         return this.status.get() == AbstractConsecutiveExecutor.Status.RUNNING;
+     }
+ 
+-    private boolean isClosed() {
+-        return this.status.get() == AbstractConsecutiveExecutor.Status.CLOSED;
+-    }
+-
+     private static enum Status {
+ 
+-        SLEEPING, RUNNING, CLOSED;
++        SLEEPING, RUNNING;
+ 
+         private Status() {}
+     }

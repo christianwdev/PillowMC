@@ -1,0 +1,88 @@
+diff --git a/src/main/java/org/spigotmc/ActivationRange.java b/src/main/java/org/spigotmc/ActivationRange.java
+index 7ae0ca6a5..29542784b 100644
+--- a/src/main/java/org/spigotmc/ActivationRange.java
++++ b/src/main/java/org/spigotmc/ActivationRange.java
+@@ -41,6 +41,28 @@ public class ActivationRange
+         MISC;
+ 
+         AABB boundingBox = new AABB( 0, 0, 0, 0, 0, 0 );
++        // PillowMC: primitive activation bounds avoid 4 AABB allocations per player per tick
++        double minX, minY, minZ, maxX, maxY, maxZ;
++
++        void setBounds(AABB playerBB, int range)
++        {
++            double x0 = playerBB.minX - range;
++            double x1 = playerBB.maxX + range;
++            if ( x0 <= x1 ) { this.minX = x0; this.maxX = x1; } else { this.minX = x1; this.maxX = x0; }
++            double y0 = playerBB.minY - 256;
++            double y1 = playerBB.maxY + 256;
++            if ( y0 <= y1 ) { this.minY = y0; this.maxY = y1; } else { this.minY = y1; this.maxY = y0; }
++            double z0 = playerBB.minZ - range;
++            double z1 = playerBB.maxZ + range;
++            if ( z0 <= z1 ) { this.minZ = z0; this.maxZ = z1; } else { this.minZ = z1; this.maxZ = z0; }
++        }
++
++        boolean intersects(AABB bb)
++        {
++            return this.minX < bb.maxX && this.maxX > bb.minX
++                    && this.minY < bb.maxY && this.maxY > bb.minY
++                    && this.minZ < bb.maxZ && this.maxZ > bb.minZ;
++        }
+     }
+ 
+     static AABB maxBB = new AABB( 0, 0, 0, 0, 0, 0 );
+@@ -124,21 +146,38 @@ public class ActivationRange
+         maxRange = Math.max( maxRange, miscActivationRange );
+         maxRange = Math.min( ( level.spigotConfig.simulationDistance << 4 ) - 8, maxRange );
+ 
+-        for ( Player player : level.players() )
++        java.util.List<? extends Player> players = level.players();
++        if ( players.isEmpty() )
++        {
++            SpigotTimings.entityActivationCheckTimer.stopTiming();
++            return;
++        }
++
++        for ( int i = 0, len = players.size(); i < len; i++ )
+         {
++            Player player = players.get( i );
+             player.activatedTick = MinecraftServer.currentTick;
+             if ( level.spigotConfig.ignoreSpectatorActivation && player.isSpectator() )
+             {
+                 continue;
+             }
+ 
+-            maxBB = player.getBoundingBox().inflate( maxRange, 256, maxRange );
+-            ActivationType.MISC.boundingBox = player.getBoundingBox().inflate( miscActivationRange, 256, miscActivationRange );
+-            ActivationType.RAIDER.boundingBox = player.getBoundingBox().inflate( raiderActivationRange, 256, raiderActivationRange );
+-            ActivationType.ANIMAL.boundingBox = player.getBoundingBox().inflate( animalActivationRange, 256, animalActivationRange );
+-            ActivationType.MONSTER.boundingBox = player.getBoundingBox().inflate( monsterActivationRange, 256, monsterActivationRange );
++            AABB playerBB = player.getBoundingBox();
++            double minX = playerBB.minX - maxRange;
++            double maxX = playerBB.maxX + maxRange;
++            if ( minX > maxX ) { double t = minX; minX = maxX; maxX = t; }
++            double minY = playerBB.minY - 256;
++            double maxY = playerBB.maxY + 256;
++            if ( minY > maxY ) { double t = minY; minY = maxY; maxY = t; }
++            double minZ = playerBB.minZ - maxRange;
++            double maxZ = playerBB.maxZ + maxRange;
++            if ( minZ > maxZ ) { double t = minZ; minZ = maxZ; maxZ = t; }
++            ActivationType.MISC.setBounds( playerBB, miscActivationRange );
++            ActivationType.RAIDER.setBounds( playerBB, raiderActivationRange );
++            ActivationType.ANIMAL.setBounds( playerBB, animalActivationRange );
++            ActivationType.MONSTER.setBounds( playerBB, monsterActivationRange );
+ 
+-            level.getEntities().get(maxBB, ActivationRange::activateEntity);
++            level.getEntities().getActivationEntities( minX, minY, minZ, maxX, maxY, maxZ, MinecraftServer.currentTick, ActivationRange::activateEntity );
+         }
+         SpigotTimings.entityActivationCheckTimer.stopTiming();
+     }
+@@ -157,7 +196,7 @@ public class ActivationRange
+                 entity.activatedTick = MinecraftServer.currentTick;
+                 return;
+             }
+-            if ( entity.activationType.boundingBox.intersects( entity.getBoundingBox() ) )
++            if ( entity.activationType.intersects( entity.getBoundingBox() ) )
+             {
+                 entity.activatedTick = MinecraftServer.currentTick;
+             }

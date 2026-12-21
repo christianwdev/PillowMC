@@ -1,0 +1,236 @@
+diff --git a/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java b/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java
+index 39d8f80..b5de357 100644
+--- a/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java
++++ b/src/main/java/net/minecraft/world/level/chunk/HashMapPalette.java
+@@ -12,15 +12,80 @@ import net.minecraft.util.CrudeIncrementalIntIdentityHashBiMap;
+ 
+ public class HashMapPalette<T> implements Palette<T> {
+ 
+-    private final CrudeIncrementalIntIdentityHashBiMap<T> values;
++    private CrudeIncrementalIntIdentityHashBiMap<T> values;
++    // Saved sections need only ID -> value until their first edit. Copies may
++    // share this immutable array; each builds its own identity map on demand.
++    private volatile T[] saved;
++    // PillowMC: volatile direct ID -> value Object[] safely published after materialization, growth, and inserts
++    private volatile Object[] fastById;
+     private final int bits;
++    private T lastValue;
++    private int lastId = -1;
+ 
+     public HashMapPalette(int bits, List<T> values) {
+-        this(bits);
+-        CrudeIncrementalIntIdentityHashBiMap crudeincrementalintidentityhashbimap = this.values;
++        this.bits = bits;
++        if (values.isEmpty()) {
++            this.values = CrudeIncrementalIntIdentityHashBiMap.create(1 << bits);
++            this.fastById = new Object[1 << bits];
++        } else {
++            T[] arr = (T[]) values.toArray();
++            this.saved = arr;
++            this.fastById = arr;
++        }
++    }
++
++    private HashMapPalette(int bits, T[] saved) {
++        this.bits = bits;
++        this.saved = saved;
++        this.fastById = saved;
++    }
++
++    static <A> HashMapPalette<A> createSaved(int bits, A[] saved) {
++        return new HashMapPalette<>(bits, saved);
++    }
++
++    boolean isMaterialized() {
++        return this.saved == null;
++    }
++
++    @SuppressWarnings("unchecked")
++    T[] getEntriesArray() {
++        T[] entries = this.saved;
++        if (entries != null) {
++            return entries;
++        }
++        int sz = this.values.size();
++        Object[] out = new Object[sz];
++        for (int i = 0; i < sz; ++i) {
++            out[i] = this.values.byId(i);
++        }
++        return (T[]) out;
++    }
++
++    private static Object[] snapshotById(CrudeIncrementalIntIdentityHashBiMap<?> map, int minLen) {
++        int size = map.size();
++        Object[] out = new Object[Math.max(size, minLen)];
++        for (int idx = 0; idx < size; ++idx) {
++            out[idx] = map.byId(idx);
++        }
++        return out;
++    }
+ 
+-        Objects.requireNonNull(this.values);
+-        values.forEach(crudeincrementalintidentityhashbimap::add);
++    private void materialize(T[] entries) {
++        var index = CrudeIncrementalIntIdentityHashBiMap.<T>create(1 << this.bits);
++        for (T entry : entries) index.add(entry);
++        Object[] next = new Object[Math.max(entries.length, 1 << this.bits)];
++        System.arraycopy(entries, 0, next, 0, entries.length);
++        java.lang.invoke.VarHandle.storeStoreFence();
++        this.values = index;
++        this.fastById = next;
++        this.saved = null;
++    }
++
++    @SuppressWarnings("unchecked")
++    private T byId(int id) {
++        Object[] entries = this.fastById;
++        return id >= 0 && id < entries.length ? (T) entries[id] : null;
+     }
+ 
+     public HashMapPalette(int bits) {
+@@ -30,6 +95,7 @@ public class HashMapPalette<T> implements Palette<T> {
+     private HashMapPalette(int bits, CrudeIncrementalIntIdentityHashBiMap<T> values) {
+         this.bits = bits;
+         this.values = values;
++        this.fastById = snapshotById(values, 1 << bits);
+     }
+ 
+     public static <A> Palette<A> create(int bits, List<A> paletteEntries) {
+@@ -38,22 +104,40 @@ public class HashMapPalette<T> implements Palette<T> {
+ 
+     @Override
+     public int idFor(T value, PaletteResize<T> resizeHandler) {
++        if (value == this.lastValue && this.lastId >= 0) {
++            return this.lastId;
++        }
++        T[] entries = this.saved;
++        if (entries != null) this.materialize(entries);
+         int i = this.values.getId(value);
+ 
+         if (i == -1) {
+             i = this.values.add(value);
++            Object[] cur = this.fastById;
++            if (i >= cur.length) {
++                Object[] grown = java.util.Arrays.copyOf(cur, Math.max(cur.length << 1, i + 1));
++                grown[i] = value;
++                java.lang.invoke.VarHandle.storeStoreFence();
++                this.fastById = grown;
++            } else {
++                cur[i] = value;
++                java.lang.invoke.VarHandle.storeStoreFence();
++                this.fastById = cur;
++            }
+             if (i >= 1 << this.bits) {
+-                i = resizeHandler.onResize(this.bits + 1, value);
++                return resizeHandler.onResize(this.bits + 1, value);
+             }
+         }
+ 
++        this.lastValue = value;
++        this.lastId = i;
+         return i;
+     }
+ 
+     @Override
+     public boolean maybeHas(Predicate<T> predicate) {
+         for (int i = 0; i < this.getSize(); ++i) {
+-            if (predicate.test(this.values.byId(i))) {
++            if (predicate.test(this.byId(i))) {
+                 return true;
+             }
+         }
+@@ -63,7 +147,7 @@ public class HashMapPalette<T> implements Palette<T> {
+ 
+     @Override
+     public T valueFor(int index) {
+-        T t0 = (T) this.values.byId(index);
++        T t0 = (T) this.byId(index);
+ 
+         if (t0 == null) {
+             throw new MissingPaletteEntryException(index);
+@@ -72,14 +156,37 @@ public class HashMapPalette<T> implements Palette<T> {
+         }
+     }
+ 
++    public T valueForFast(int index) {
++        T t0 = (T) this.byId(index);
++        return t0 != null ? t0 : this.throwMissing(index);
++    }
++
++    // Package-private volatile array accessor for PalettedContainer inlined 5/6-bit reads
++    Object[] fastByIdArray() {
++        return this.fastById;
++    }
++
++    T throwMissing(int index) {
++        throw new MissingPaletteEntryException(index);
++    }
++
+     @Override
+     public void read(FriendlyByteBuf buffer, IdMap<T> globalMap) {
+-        this.values.clear();
++        this.lastValue = null;
++        this.lastId = -1;
++        CrudeIncrementalIntIdentityHashBiMap<T> nextValues = CrudeIncrementalIntIdentityHashBiMap.create(1 << this.bits);
+         int i = buffer.readVarInt();
++        Object[] nextArr = new Object[Math.max(i, 1 << this.bits)];
+ 
+         for (int j = 0; j < i; ++j) {
+-            this.values.add(globalMap.byIdOrThrow(buffer.readVarInt()));
++            T entry = globalMap.byIdOrThrow(buffer.readVarInt());
++            nextValues.add(entry);
++            nextArr[j] = entry;
+         }
++        java.lang.invoke.VarHandle.storeStoreFence();
++        this.values = nextValues;
++        this.fastById = nextArr;
++        this.saved = null;
+ 
+     }
+ 
+@@ -90,7 +197,7 @@ public class HashMapPalette<T> implements Palette<T> {
+         buffer.writeVarInt(i);
+ 
+         for (int j = 0; j < i; ++j) {
+-            buffer.writeVarInt(globalMap.getId(this.values.byId(j)));
++            buffer.writeVarInt(globalMap.getId(this.byId(j)));
+         }
+ 
+     }
+@@ -100,15 +207,17 @@ public class HashMapPalette<T> implements Palette<T> {
+         int i = VarInt.getByteSize(this.getSize());
+ 
+         for (int j = 0; j < this.getSize(); ++j) {
+-            i += VarInt.getByteSize(globalMap.getId(this.values.byId(j)));
++            i += VarInt.getByteSize(globalMap.getId(this.byId(j)));
+         }
+ 
+         return i;
+     }
+ 
+     public List<T> getEntries() {
+-        ArrayList<T> arraylist = new ArrayList();
+-        Iterator iterator = this.values.iterator();
++        T[] entries = this.saved;
++        if (entries != null) return new ArrayList<>(java.util.Arrays.asList(entries));
++        ArrayList<T> arraylist = new ArrayList<>();
++        Iterator<T> iterator = this.values.iterator();
+ 
+         Objects.requireNonNull(arraylist);
+         iterator.forEachRemaining(arraylist::add);
+@@ -117,11 +226,13 @@ public class HashMapPalette<T> implements Palette<T> {
+ 
+     @Override
+     public int getSize() {
+-        return this.values.size();
++        T[] entries = this.saved;
++        return entries == null ? this.values.size() : entries.length;
+     }
+ 
+     @Override
+     public Palette<T> copy() {
+-        return new HashMapPalette<T>(this.bits, this.values.copy());
++        T[] entries = this.saved;
++        return entries == null ? new HashMapPalette<>(this.bits, this.values.copy()) : new HashMapPalette<>(this.bits, entries);
+     }
+ }

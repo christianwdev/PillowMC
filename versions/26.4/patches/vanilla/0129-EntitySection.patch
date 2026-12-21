@@ -1,0 +1,682 @@
+diff --git a/src/main/java/net/minecraft/world/level/entity/EntitySection.java b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
+index b28825e..56ddee4 100644
+--- a/src/main/java/net/minecraft/world/level/entity/EntitySection.java
++++ b/src/main/java/net/minecraft/world/level/entity/EntitySection.java
+@@ -15,41 +15,665 @@ public class EntitySection<T extends EntityAccess> {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final ClassInstanceMultiMap<T> storage;
+     private Visibility chunkStatus;
++    // PillowMC: per-section index of hard-collidable entities (Boat/Shulker/HappyGhast/custom overrides of canBeCollidedWith)
++    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> hardCollidables;
++    // PillowMC: per-section list of Container entities (MinecartChest/MinecartHopper/ChestBoat) for O(1) hopper skip
++    private java.util.@org.jspecify.annotations.Nullable ArrayList<T> containerEntities;
++    // PillowMC: per-section copy-on-write array of potentially pushable entities (skips items/XP/holograms/ArmorStands/displays; immutable during active scans)
++    private net.minecraft.world.entity.Entity @org.jspecify.annotations.Nullable [] pushables;
++    private int pushablesSize;
++    private int pushablesScanDepth;
++    // PillowMC: tick stamp when all entities in this section are already activated (skips redundant overlapping player scans)
++    private int pillowAllActivatedTick = Integer.MIN_VALUE;
++    private @org.jspecify.annotations.Nullable EntitySectionStorage<T> owner;
++    // PillowMC: lazy copy-on-mutate active-iteration tracking (zero allocation on normal scans, exact bounded snapshot on callback mutation)
++    private static final class ActiveIter {
++        final java.util.List<?> list;
++        Object @org.jspecify.annotations.Nullable [] snapshot;
++
++        ActiveIter(java.util.List<?> list) {
++            this.list = list;
++        }
++    }
++    private java.util.@org.jspecify.annotations.Nullable List<?> activeList0;
++    private Object @org.jspecify.annotations.Nullable [] activeSnapshot0;
++    private int activeDepth;
++    private java.util.@org.jspecify.annotations.Nullable ArrayList<ActiveIter> nestedIters;
++
++    private void snapshotActiveIterators() {
++        if (this.activeDepth == 0) {
++            return;
++        }
++        if (this.activeList0 != null && this.activeSnapshot0 == null) {
++            this.activeSnapshot0 = this.activeList0.toArray();
++        }
++        if (this.nestedIters != null) {
++            for (int i = 0, s = this.nestedIters.size(); i < s; ++i) {
++                ActiveIter iter = this.nestedIters.get(i);
++                if (iter.snapshot == null) {
++                    iter.snapshot = iter.list.toArray();
++                }
++            }
++        }
++    }
++
++    private ActiveIter pushNestedIter(java.util.List<?> list) {
++        if (this.nestedIters == null) {
++            this.nestedIters = new java.util.ArrayList<>(2);
++        }
++        ActiveIter iter = new ActiveIter(list);
++        this.nestedIters.add(iter);
++        return iter;
++    }
++
++    private void popNestedIter(ActiveIter iter) {
++        java.util.ArrayList<ActiveIter> stack = this.nestedIters;
++        if (stack != null && !stack.isEmpty()) {
++            int last = stack.size() - 1;
++            if (stack.get(last) == iter) {
++                stack.remove(last);
++            } else {
++                stack.remove(iter);
++            }
++        }
++    }
+ 
+     public EntitySection(Class<T> entityClass, Visibility chunkStatus) {
+         this.chunkStatus = chunkStatus;
+         this.storage = new ClassInstanceMultiMap<T>(entityClass);
+     }
+ 
++    void setOwner(EntitySectionStorage<T> owner) {
++        this.owner = owner;
++    }
++
++    void clearOwner() {
++        this.owner = null;
++    }
++
++    private static boolean isHardCollidable(EntityAccess entity) {
++        return entity instanceof net.minecraft.world.entity.Entity e && net.minecraft.world.entity.Entity.overridesCanBeCollidedWith(e);
++    }
++
++    public boolean hasHardCollidable() {
++        return this.hardCollidables != null && !this.hardCollidables.isEmpty();
++    }
++
++    public int hardCollidableCount() {
++        return this.hardCollidables == null ? 0 : this.hardCollidables.size();
++    }
++
++    public boolean hasContainerEntity() {
++        return this.containerEntities != null && !this.containerEntities.isEmpty();
++    }
++
++    public int containerEntityCount() {
++        return this.containerEntities == null ? 0 : this.containerEntities.size();
++    }
++
++    public boolean hasOtherPushable(net.minecraft.world.entity.Entity pusher) {
++        int sz = this.pushablesSize;
++        if (sz == 0) {
++            return false;
++        }
++        return sz > 1 || this.pushables[0] != pusher;
++    }
++
++    private void addPushable(net.minecraft.world.entity.Entity e) {
++        net.minecraft.world.entity.Entity[] arr = this.pushables;
++        int sz = this.pushablesSize;
++        if (arr == null) {
++            arr = new net.minecraft.world.entity.Entity[4];
++            arr[0] = e;
++            this.pushables = arr;
++            this.pushablesSize = 1;
++            return;
++        }
++        if (this.pushablesScanDepth > 0) {
++            int newCap = sz == arr.length ? Math.max(4, arr.length << 1) : arr.length;
++            net.minecraft.world.entity.Entity[] copy = java.util.Arrays.copyOf(arr, newCap);
++            copy[sz] = e;
++            this.pushables = copy;
++            this.pushablesSize = sz + 1;
++            return;
++        }
++        if (sz == arr.length) {
++            arr = java.util.Arrays.copyOf(arr, Math.max(4, arr.length << 1));
++            this.pushables = arr;
++        }
++        arr[sz] = e;
++        this.pushablesSize = sz + 1;
++    }
++
++    private void removePushable(net.minecraft.world.entity.Entity e) {
++        net.minecraft.world.entity.Entity[] arr = this.pushables;
++        int sz = this.pushablesSize;
++        if (arr == null || sz == 0) {
++            return;
++        }
++        int idx = -1;
++        for (int i = 0; i < sz; ++i) {
++            if (arr[i] == e || arr[i].equals(e)) {
++                idx = i;
++                break;
++            }
++        }
++        if (idx < 0) {
++            return;
++        }
++        int newSize = sz - 1;
++        if (newSize == 0) {
++            this.pushables = null;
++            this.pushablesSize = 0;
++            return;
++        }
++        if (this.pushablesScanDepth > 0) {
++            net.minecraft.world.entity.Entity[] copy = new net.minecraft.world.entity.Entity[Math.max(4, newSize)];
++            if (idx > 0) {
++                System.arraycopy(arr, 0, copy, 0, idx);
++            }
++            if (idx < newSize) {
++                System.arraycopy(arr, idx + 1, copy, idx, newSize - idx);
++            }
++            this.pushables = copy;
++            this.pushablesSize = newSize;
++            return;
++        }
++        if (idx < newSize) {
++            System.arraycopy(arr, idx + 1, arr, idx, newSize - idx);
++        }
++        arr[newSize] = null;
++        this.pushablesSize = newSize;
++    }
++
+     public void add(T entity) {
+-        this.storage.add(entity);
++        this.snapshotActiveIterators();
++        boolean hard = isHardCollidable(entity);
++        boolean container = entity instanceof net.minecraft.world.Container;
++        net.minecraft.world.entity.Entity pushable = (entity instanceof net.minecraft.world.entity.Entity e
++                && (e.pillowPushableFlags & net.minecraft.world.entity.Entity.PILLOW_MAY_BE_PUSHABLE) != 0) ? e : null;
++        if (this.storage.add(entity)) {
++            this.pillowAllActivatedTick = Integer.MIN_VALUE;
++            if (hard) {
++                if (this.hardCollidables == null) {
++                    this.hardCollidables = new java.util.ArrayList<>(2);
++                }
++                this.hardCollidables.add(entity);
++                if (this.owner != null) {
++                    this.owner.onHardCollidableDelta(1);
++                }
++            }
++            if (container) {
++                if (this.containerEntities == null) {
++                    this.containerEntities = new java.util.ArrayList<>(2);
++                }
++                this.containerEntities.add(entity);
++                if (this.owner != null) {
++                    this.owner.onContainerEntityDelta(1);
++                }
++            }
++            if (pushable != null) {
++                this.addPushable(pushable);
++            }
++        }
+     }
+ 
+     public boolean remove(T entity) {
+-        return this.storage.remove(entity);
++        this.snapshotActiveIterators();
++        boolean removed = this.storage.remove(entity);
++        if (removed) {
++            if (this.hardCollidables != null && isHardCollidable(entity)) {
++                if (this.hardCollidables.remove(entity)) {
++                    if (this.hardCollidables.isEmpty()) {
++                        this.hardCollidables = null;
++                    }
++                    if (this.owner != null) {
++                        this.owner.onHardCollidableDelta(-1);
++                    }
++                }
++            }
++            if (this.containerEntities != null && entity instanceof net.minecraft.world.Container) {
++                if (this.containerEntities.remove(entity)) {
++                    if (this.containerEntities.isEmpty()) {
++                        this.containerEntities = null;
++                    }
++                    if (this.owner != null) {
++                        this.owner.onContainerEntityDelta(-1);
++                    }
++                }
++            }
++            if (this.pushablesSize > 0 && entity instanceof net.minecraft.world.entity.Entity e
++                    && (e.pillowPushableFlags & net.minecraft.world.entity.Entity.PILLOW_MAY_BE_PUSHABLE) != 0) {
++                this.removePushable(e);
++            }
++        }
++        return removed;
+     }
+ 
++    @SuppressWarnings("unchecked")
++    public void forEachEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        int n = list.size();
++        if (n == 0) {
++            return;
++        }
++        boolean fastSlot = this.activeDepth == 0;
++        ActiveIter nested = null;
++        if (fastSlot) {
++            this.activeList0 = list;
++            this.activeSnapshot0 = null;
++        } else {
++            nested = this.pushNestedIter(list);
++        }
++        ++this.activeDepth;
++        try {
++            Object[] snap = null;
++            for (int i = 0; i < n; ++i) {
++                T t0 = snap != null ? (T) snap[i] : list.get(i);
++                if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                    output.accept(t0);
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
++                }
++            }
++        } finally {
++            --this.activeDepth;
++            if (fastSlot) {
++                this.activeList0 = null;
++                this.activeSnapshot0 = null;
++            } else {
++                this.popNestedIter(nested);
++            }
++        }
++    }
++
++    // PillowMC: monomorphic pushable-entity collection (copy-on-write array during active scan; zero allocation on normal ticks)
++    public java.util.ArrayList<net.minecraft.world.entity.Entity> collectPushableEntities(
++            net.minecraft.world.entity.Entity pusher, boolean pusherVerified,
++            boolean chunkEntityTicking, long sectionChunkKey,
++            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
++            java.util.@org.jspecify.annotations.Nullable ArrayList<net.minecraft.world.entity.Entity> out) {
++        net.minecraft.world.entity.Entity[] elems = this.pushables;
++        int n = this.pushablesSize;
++        if (elems == null || n == 0 || (n == 1 && elems[0] == pusher)) {
++            return out;
++        }
++        ++this.pushablesScanDepth;
++        try {
++            for (int i = 0; i < n; ++i) {
++                net.minecraft.world.entity.Entity entity = elems[i];
++                if (entity == pusher) {
++                    continue;
++                }
++                AABB box = entity.getBoundingBox();
++                if (entity.pillowBbRef == box) {
++                    if (!(entity.pillowBbMinX < maxX && entity.pillowBbMaxX > minX
++                            && entity.pillowBbMinZ < maxZ && entity.pillowBbMaxZ > minZ
++                            && entity.pillowBbMinY < maxY && entity.pillowBbMaxY > minY)) {
++                        continue;
++                    }
++                } else if (!(box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY)) {
++                    continue;
++                }
++                byte flags = entity.pillowPushableFlags;
++                if ((flags & net.minecraft.world.entity.Entity.PILLOW_NEVER_SPECTATOR) == 0 && entity.isSpectator()) {
++                    continue;
++                }
++                if (chunkEntityTicking && (flags & net.minecraft.world.entity.Entity.PILLOW_STANDARD_LIVING_PUSHABLE) != 0) {
++                    net.minecraft.world.entity.LivingEntity le = (net.minecraft.world.entity.LivingEntity) entity;
++                    if (le.pillowChunkPosPacked == sectionChunkKey && le.collidableExemptions.isEmpty()) {
++                        if (!le.collides || le.isRemoved()
++                                || !(le.pillowSyncedHealthValid ? le.pillowSyncedHealth > 0.0F : le.getHealth() > 0.0F)) {
++                            continue;
++                        }
++                        net.minecraft.world.level.block.state.BlockState inState = le.pillowPeekInBlockState();
++                        if ((inState == null || !inState.pillowIsNotClimbable()) && le.onClimbable()) {
++                            continue;
++                        }
++                    } else if (!entity.canCollideWithBukkit(pusher)) {
++                        continue;
++                    }
++                } else if (!entity.canCollideWithBukkit(pusher)) {
++                    continue;
++                }
++                if (!pusherVerified && !pusher.canCollideWithBukkit(entity)) {
++                    continue;
++                }
++                if (out == null) {
++                    out = new java.util.ArrayList<>(4);
++                }
++                out.add(entity);
++            }
++        } finally {
++            --this.pushablesScanDepth;
++        }
++        return out;
++    }
++
++    // PillowMC: monomorphic entity-predicate collection (eliminates Consumer lambda & megamorphic isSpectator in Level.collectEntities)
++    @SuppressWarnings("unchecked")
++    public void collectMatchingEntities(
++            @org.jspecify.annotations.Nullable T except,
++            double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
++            java.util.function.Predicate<? super T> selector,
++            java.util.List<T> out) {
++        java.util.ArrayList<T> list = this.storage.getAllInstancesArrayList();
++        int n = list.size();
++        if (n == 0) {
++            return;
++        }
++        boolean fastSlot = this.activeDepth == 0;
++        ActiveIter nested = null;
++        if (fastSlot) {
++            this.activeList0 = list;
++            this.activeSnapshot0 = null;
++        } else {
++            nested = this.pushNestedIter(list);
++        }
++        ++this.activeDepth;
++        try {
++            Object[] snap = null;
++            if (selector == com.google.common.base.Predicates.alwaysTrue()) {
++                if (except == null) {
++                    for (int i = 0; i < n; ++i) {
++                        T t0 = snap != null ? (T) snap[i] : list.get(i);
++                        AABB box = t0.getBoundingBox();
++                        if (box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY) {
++                            out.add(t0);
++                            if (snap == null) {
++                                snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                            }
++                        }
++                    }
++                } else {
++                    for (int i = 0; i < n; ++i) {
++                        T t0 = snap != null ? (T) snap[i] : list.get(i);
++                        if (t0 != except) {
++                            AABB box = t0.getBoundingBox();
++                            if (box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY) {
++                                out.add(t0);
++                                if (snap == null) {
++                                    snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                                }
++                            }
++                        }
++                    }
++                }
++                return;
++            }
++            if (selector == net.minecraft.world.entity.EntitySelector.NO_SPECTATORS) {
++                for (int i = 0; i < n; ++i) {
++                    T t0 = snap != null ? (T) snap[i] : list.get(i);
++                    if (t0 != except) {
++                        AABB box = t0.getBoundingBox();
++                        if (!(box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY)) {
++                            continue;
++                        }
++                        if (!(t0 instanceof net.minecraft.world.entity.Entity e)
++                                || (e.pillowPushableFlags & net.minecraft.world.entity.Entity.PILLOW_NEVER_SPECTATOR) != 0
++                                || !e.isSpectator()) {
++                            out.add(t0);
++                        }
++                        if (snap == null) {
++                            snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                        }
++                    }
++                }
++                return;
++            }
++            for (int i = 0; i < n; ++i) {
++                T t0 = snap != null ? (T) snap[i] : list.get(i);
++                if (t0 != except) {
++                    AABB box = t0.getBoundingBox();
++                    if (!(box.minX < maxX && box.maxX > minX && box.minZ < maxZ && box.maxZ > minZ && box.minY < maxY && box.maxY > minY)) {
++                        continue;
++                    }
++                    if (selector.test(t0)) {
++                        out.add(t0);
++                    }
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
++                }
++            }
++        } finally {
++            --this.activeDepth;
++            if (fastSlot) {
++                this.activeList0 = null;
++                this.activeSnapshot0 = null;
++            } else {
++                this.popNestedIter(nested);
++            }
++        }
++    }
++
++    // PillowMC: dedicated monomorphic activation scan with per-section tick stamp skip for overlapping players
++    @SuppressWarnings("unchecked")
++    public void forEachActivationEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, int currentTick, java.util.function.Consumer<T> output) {
++        if (this.pillowAllActivatedTick == currentTick) {
++            return;
++        }
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        int n = list.size();
++        if (n == 0) {
++            this.pillowAllActivatedTick = currentTick;
++            return;
++        }
++        boolean fastSlot = this.activeDepth == 0;
++        ActiveIter nested = null;
++        if (fastSlot) {
++            this.activeList0 = list;
++            this.activeSnapshot0 = null;
++        } else {
++            nested = this.pushNestedIter(list);
++        }
++        ++this.activeDepth;
++        boolean allActive = true;
++        Object[] snap = null;
++        try {
++            for (int i = 0; i < n; ++i) {
++                T t0 = snap != null ? (T) snap[i] : list.get(i);
++                if (t0 instanceof net.minecraft.world.entity.Entity e) {
++                    if (e.activatedTick < currentTick) {
++                        AABB eb = e.getBoundingBox();
++                        boolean hits = (e.pillowBbRef == eb)
++                                ? (e.pillowBbMinX < maxX && e.pillowBbMaxX > minX
++                                        && e.pillowBbMinZ < maxZ && e.pillowBbMaxZ > minZ
++                                        && e.pillowBbMinY < maxY && e.pillowBbMaxY > minY)
++                                : eb.intersects(minX, minY, minZ, maxX, maxY, maxZ);
++                        if (hits) {
++                            output.accept(t0);
++                            if (snap == null) {
++                                snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                            }
++                        }
++                        if (e.activatedTick < currentTick) {
++                            allActive = false;
++                        }
++                    }
++                } else if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                    output.accept(t0);
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
++                    allActive = false;
++                }
++            }
++        } finally {
++            --this.activeDepth;
++            if (fastSlot) {
++                this.activeList0 = null;
++                this.activeSnapshot0 = null;
++            } else {
++                this.popNestedIter(nested);
++            }
++        }
++        if (allActive && snap == null) {
++            this.pillowAllActivatedTick = currentTick;
++        }
++    }
++
++    @SuppressWarnings("unchecked")
++    public void forEachContainerEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.ArrayList<T> list = this.containerEntities;
++        if (list == null || list.isEmpty()) {
++            return;
++        }
++        int n = list.size();
++        boolean fastSlot = this.activeDepth == 0;
++        ActiveIter nested = null;
++        if (fastSlot) {
++            this.activeList0 = list;
++            this.activeSnapshot0 = null;
++        } else {
++            nested = this.pushNestedIter(list);
++        }
++        ++this.activeDepth;
++        try {
++            Object[] snap = null;
++            for (int i = 0; i < n; ++i) {
++                T t0 = snap != null ? (T) snap[i] : list.get(i);
++                if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                    output.accept(t0);
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
++                }
++            }
++        } finally {
++            --this.activeDepth;
++            if (fastSlot) {
++                this.activeList0 = null;
++                this.activeSnapshot0 = null;
++            } else {
++                this.popNestedIter(nested);
++            }
++        }
++    }
++
++    @SuppressWarnings("unchecked")
++    public void forEachHardCollidableEntity(double minX, double minY, double minZ, double maxX, double maxY, double maxZ, java.util.function.Consumer<T> output) {
++        java.util.ArrayList<T> list = this.hardCollidables;
++        if (list == null || list.isEmpty()) {
++            return;
++        }
++        int n = list.size();
++        boolean fastSlot = this.activeDepth == 0;
++        ActiveIter nested = null;
++        if (fastSlot) {
++            this.activeList0 = list;
++            this.activeSnapshot0 = null;
++        } else {
++            nested = this.pushNestedIter(list);
++        }
++        ++this.activeDepth;
++        try {
++            Object[] snap = null;
++            for (int i = 0; i < n; ++i) {
++                T t0 = snap != null ? (T) snap[i] : list.get(i);
++                if (t0.getBoundingBox().intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
++                    output.accept(t0);
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
++                }
++            }
++        } finally {
++            --this.activeDepth;
++            if (fastSlot) {
++                this.activeList0 = null;
++                this.activeSnapshot0 = null;
++            } else {
++                this.popNestedIter(nested);
++            }
++        }
++    }
++
++    @SuppressWarnings("unchecked")
+     public Continuation getEntities(AABB bb, AbortableIterationConsumer<T> entities) {
+-        for (T t0 : this.storage) {
+-            if (t0.getBoundingBox().intersects(bb) && entities.accept(t0).shouldAbort()) {
+-                return Continuation.ABORT;
++        // PillowMC: direct indexed loop avoids unmodifiableIterator + ArrayList$Itr allocation on every section
++        java.util.List<T> list = this.storage.getAllInstancesRaw();
++        int n = list.size();
++        if (n == 0) {
++            return Continuation.CONTINUE;
++        }
++        boolean fastSlot = this.activeDepth == 0;
++        ActiveIter nested = null;
++        if (fastSlot) {
++            this.activeList0 = list;
++            this.activeSnapshot0 = null;
++        } else {
++            nested = this.pushNestedIter(list);
++        }
++        ++this.activeDepth;
++        try {
++            Object[] snap = null;
++            for (int i = 0; i < n; ++i) {
++                T t0 = snap != null ? (T) snap[i] : list.get(i);
++                if (t0.getBoundingBox().intersects(bb)) {
++                    if (entities.accept(t0).shouldAbort()) {
++                        return Continuation.ABORT;
++                    }
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
++                }
++            }
++        } finally {
++            --this.activeDepth;
++            if (fastSlot) {
++                this.activeList0 = null;
++                this.activeSnapshot0 = null;
++            } else {
++                this.popNestedIter(nested);
+             }
+         }
+ 
+         return Continuation.CONTINUE;
+     }
+ 
++    @SuppressWarnings("unchecked")
+     public <U extends T> Continuation getEntities(EntityTypeTest<T, U> type, AABB bb, AbortableIterationConsumer<? super U> consumer) {
+-        Collection<? extends T> collection = this.storage.<T>find(type.getBaseClass());
+-
+-        if (collection.isEmpty()) {
++        java.util.List<? extends T> list = this.storage.findRaw(type.getBaseClass());
++        int n = list.size();
++        if (n == 0) {
+             return Continuation.CONTINUE;
+         } else {
+-            for (T t0 : collection) {
+-                U u0 = (U) ((EntityAccess) type.tryCast(t0));
++            boolean fastSlot = this.activeDepth == 0;
++            ActiveIter nested = null;
++            if (fastSlot) {
++                this.activeList0 = list;
++                this.activeSnapshot0 = null;
++            } else {
++                nested = this.pushNestedIter(list);
++            }
++            ++this.activeDepth;
++            try {
++                Object[] snap = null;
++                for (int i = 0; i < n; ++i) {
++                    T t0 = snap != null ? (T) snap[i] : list.get(i);
++                    U u0 = (U) ((EntityAccess) type.tryCast(t0));
++                    if (snap == null) {
++                        snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                    }
+ 
+-                if (u0 != null && t0.getBoundingBox().intersects(bb) && consumer.accept(u0).shouldAbort()) {
+-                    return Continuation.ABORT;
++                    if (u0 != null && t0.getBoundingBox().intersects(bb)) {
++                        if (consumer.accept(u0).shouldAbort()) {
++                            return Continuation.ABORT;
++                        }
++                        if (snap == null) {
++                            snap = fastSlot ? this.activeSnapshot0 : nested.snapshot;
++                        }
++                    }
++                }
++            } finally {
++                --this.activeDepth;
++                if (fastSlot) {
++                    this.activeList0 = null;
++                    this.activeSnapshot0 = null;
++                } else {
++                    this.popNestedIter(nested);
+                 }
+             }
+ 

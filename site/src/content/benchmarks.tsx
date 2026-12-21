@@ -10,14 +10,14 @@ export default {
     'Complete PillowMC 26.4.1–1.21.11 benchmark tables, hardware specifications, Raspberry Pi 4 ARM64 measurements, Wave 15–18 results, and raw JSON data links.',
   intro: (
     <p className="lead">
-      Compare server startup, terrain generation, and sustained flight across five Minecraft versions. Check
-      each workload before comparing results across machines.
+      Compare server startup, terrain generation, and sustained flight across all six active Minecraft versions.
+      Check each workload before comparing results across machines.
     </p>
   ),
   sections: [
     {
       id: 'versions',
-      title: 'All 5 Active Versions',
+      title: 'All 6 Active Versions',
       body: (
         <>
           <div className="table-wrap">
@@ -35,22 +35,27 @@ export default {
                     26.4.1 <span className="pill">Default</span>
                   </td>
                   <td data-label="Runtime">JDK 25+</td>
-                  <td data-label="Audited files">407/407</td>
+                  <td data-label="Audited files">408/408</td>
+                </tr>
+                <tr>
+                  <td data-label="Minecraft">26.4</td>
+                  <td data-label="Runtime">JDK 25+</td>
+                  <td data-label="Audited files">408/408</td>
                 </tr>
                 <tr>
                   <td data-label="Minecraft">26.3</td>
                   <td data-label="Runtime">JDK 25+</td>
-                  <td data-label="Audited files">401/401</td>
+                  <td data-label="Audited files">402/402</td>
                 </tr>
                 <tr>
                   <td data-label="Minecraft">26.2</td>
                   <td data-label="Runtime">JDK 25+</td>
-                  <td data-label="Audited files">352/352</td>
+                  <td data-label="Audited files">353/353</td>
                 </tr>
                 <tr>
                   <td data-label="Minecraft">26.1.2</td>
                   <td data-label="Runtime">JDK 25+</td>
-                  <td data-label="Audited files">352/352</td>
+                  <td data-label="Audited files">353/353</td>
                 </tr>
                 <tr>
                   <td data-label="Minecraft">1.21.11</td>
@@ -61,9 +66,8 @@ export default {
             </table>
           </div>
           <p>
-            The <Link to="/wiki/developers#audit">release audit</Link> covers 1,860/1,860 files, with 58 Java
-            verifiers (including 16 Safety Hardening suites) and 87+ JS tests. All five active versions share
-            cross-version optimization parity and multi-version deep soak verification.
+            The <Link to="/wiki/developers#audit">release audit</Link> covers 2,272/2,272 files across all six
+            active versions, with 58 Java verifiers (including 16 Safety Hardening suites) and 96 JS tests.
           </p>
         </>
       ),
@@ -104,7 +108,14 @@ export default {
       body: (
         <>
           <p>
-            The homepage uses Minecraft 26.3 comparisons. World generation counts saved chunks divided by
+            The console’s Worldgen &amp; Boot view and the desktop estimator use the{' '}
+            <a href="https://github.com/christianwdev/PillowMC/blob/main/benchmarks/results/all5_ryzen_9900x.json">
+              five-version Ryzen tests
+            </a>. Each run generated 66,049 chunks after a warmup. The console shows the generation rate,
+            time to generate that area, and startup time from the same run.
+          </p>
+          <p>
+            The server comparison charts use separate Minecraft 26.3 tests. World generation counts saved chunks divided by
             elapsed time, including the save flush. The Ryzen test combines the last three areas of each pass.
             The Pi test generates 625 chunks. Estimates count both edge chunks of the square, then divide by a
             measured rate.

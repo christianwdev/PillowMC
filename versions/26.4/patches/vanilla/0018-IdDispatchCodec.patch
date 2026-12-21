@@ -1,0 +1,67 @@
+diff --git a/src/main/java/net/minecraft/network/codec/IdDispatchCodec.java b/src/main/java/net/minecraft/network/codec/IdDispatchCodec.java
+index b868600..83a3188 100644
+--- a/src/main/java/net/minecraft/network/codec/IdDispatchCodec.java
++++ b/src/main/java/net/minecraft/network/codec/IdDispatchCodec.java
+@@ -5,6 +5,7 @@ import io.netty.handler.codec.DecoderException;
+ import io.netty.handler.codec.EncoderException;
+ import it.unimi.dsi.fastutil.objects.Object2IntMap;
+ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
++import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.function.Function;
+@@ -15,19 +16,29 @@ public class IdDispatchCodec<B extends ByteBuf, V, T> implements StreamCodec<B,
+     private static final int UNKNOWN_TYPE = -1;
+     private final Function<V, ? extends T> typeGetter;
+     private final List<IdDispatchCodec.Entry<B, V, T>> byId;
++    private final IdDispatchCodec.Entry<B, V, T>[] byIdArray;
+     private final Object2IntMap<T> toId;
++    private final Reference2IntOpenHashMap<T> identityToId;
+ 
++    @SuppressWarnings("unchecked")
+     private IdDispatchCodec(Function<V, ? extends T> typeGetter, List<IdDispatchCodec.Entry<B, V, T>> byId, Object2IntMap<T> toId) {
+         this.typeGetter = typeGetter;
+         this.byId = byId;
++        this.byIdArray = byId.toArray(new IdDispatchCodec.Entry[0]);
+         this.toId = toId;
++        Reference2IntOpenHashMap<T> refMap = new Reference2IntOpenHashMap<>(byId.size());
++        refMap.defaultReturnValue(-1);
++        for (int i = 0; i < this.byIdArray.length; ++i) {
++            refMap.put(this.byIdArray[i].type, i);
++        }
++        this.identityToId = refMap;
+     }
+ 
+     public V decode(B input) {
+         int i = VarInt.read(input);
+ 
+-        if (i >= 0 && i < this.byId.size()) {
+-            IdDispatchCodec.Entry<B, V, T> iddispatchcodec_entry = (IdDispatchCodec.Entry) this.byId.get(i);
++        if (i >= 0 && i < this.byIdArray.length) {
++            IdDispatchCodec.Entry<B, V, T> iddispatchcodec_entry = this.byIdArray[i];
+ 
+             try {
+                 return (V) iddispatchcodec_entry.serializer.decode(input);
+@@ -45,16 +56,19 @@ public class IdDispatchCodec<B extends ByteBuf, V, T> implements StreamCodec<B,
+ 
+     public void encode(B output, V value) {
+         T t0 = (T) this.typeGetter.apply(value);
+-        int i = this.toId.getOrDefault(t0, -1);
++        int i = this.identityToId.getInt(t0);
++        if (i == -1) {
++            i = this.toId.getOrDefault(t0, -1);
++        }
+ 
+         if (i == -1) {
+             throw new EncoderException("Sending unknown packet '" + String.valueOf(t0) + "'");
+         } else {
+             VarInt.write(output, i);
+-            IdDispatchCodec.Entry<B, V, T> iddispatchcodec_entry = (IdDispatchCodec.Entry) this.byId.get(i);
++            IdDispatchCodec.Entry<B, V, T> iddispatchcodec_entry = this.byIdArray[i];
+ 
+             try {
+-                StreamCodec<? super B, V> streamcodec = iddispatchcodec_entry.serializer;
++                StreamCodec<? super B, V> streamcodec = (StreamCodec<? super B, V>) iddispatchcodec_entry.serializer;
+ 
+                 streamcodec.encode(output, value);
+             } catch (Exception exception) {

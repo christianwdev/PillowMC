@@ -1,0 +1,64 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java
+index 19dc6a7..5f164b6 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/upscale/Upscaler.java
+@@ -174,11 +174,36 @@ public interface Upscaler {
+ 
+         private static final Logger LOGGER = LogUtils.getLogger();
+         private static final int WARN_THRESHOLD = 64;
++        private static final int FAST_LIMIT = 32;
++        private record FastEntry(long key, Upscaler upscaler) {}
++        private static final FastEntry[] EMPTY_FAST = new FastEntry[0];
+         private final ConcurrentMap<Upscaler.Parameters, Upscaler> cache = new ConcurrentHashMap();
++        // PillowMC: lock-free, allocation-free snapshot cache for all active upscale geometries
++        private volatile FastEntry[] fastEntries = EMPTY_FAST;
+ 
+         public Cache() {}
+ 
+         public Upscaler getOrCreate(UpscaleFunction.Mode modeX, UpscaleFunction.Mode modeY, UpscaleFunction.Mode modeZ, int cellSizeX, int cellSizeY, int cellSizeZ) {
++            if (((cellSizeX | cellSizeY | cellSizeZ) & ~0xFFF) == 0) {
++                long key = ((long) modeX.ordinal())
++                        | ((long) modeY.ordinal() << 4)
++                        | ((long) modeZ.ordinal() << 8)
++                        | ((long) cellSizeX << 12)
++                        | ((long) cellSizeY << 24)
++                        | ((long) cellSizeZ << 36);
++                final FastEntry[] entries = this.fastEntries;
++                for (int i = 0, len = entries.length; i < len; ++i) {
++                    FastEntry e = entries[i];
++                    if (e.key == key) {
++                        return e.upscaler;
++                    }
++                }
++                return this.getOrCreateSlow(modeX, modeY, modeZ, cellSizeX, cellSizeY, cellSizeZ, key);
++            }
++            return this.getOrCreateSlow(modeX, modeY, modeZ, cellSizeX, cellSizeY, cellSizeZ, -1L);
++        }
++
++        private Upscaler getOrCreateSlow(UpscaleFunction.Mode modeX, UpscaleFunction.Mode modeY, UpscaleFunction.Mode modeZ, int cellSizeX, int cellSizeY, int cellSizeZ, long fastKey) {
+             Upscaler.Parameters upscaler_parameters = new Upscaler.Parameters(modeX, modeY, modeZ, cellSizeX, cellSizeY, cellSizeZ);
+             Upscaler upscaler = (Upscaler) this.cache.get(upscaler_parameters);
+ 
+@@ -191,6 +216,22 @@ public interface Upscaler {
+                         return (new PolymorphicUpscaler(upscaler_parameters1)).makeMonomorphicDelegate();
+                     });
+ 
++                    if (fastKey != -1L) {
++                        FastEntry[] cur = this.fastEntries;
++                        boolean found = false;
++                        for (int i = 0; i < cur.length; ++i) {
++                            if (cur[i].key == fastKey) {
++                                found = true;
++                                break;
++                            }
++                        }
++                        if (!found && cur.length < FAST_LIMIT) {
++                            FastEntry[] next = Arrays.copyOf(cur, cur.length + 1);
++                            next[cur.length] = new FastEntry(fastKey, upscaler1);
++                            this.fastEntries = next;
++                        }
++                    }
++
+                     if (l < 64 && this.cache.size() >= 64) {
+                         Upscaler.Cache.LOGGER.warn("Exceeded {} upscalers in cache - this is probably bad!", 64);
+                     }

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link } from 'react-router'
 import { CopyBlock } from './CopyBlock'
+import { Select } from './Select'
 import { asset } from './content'
 import data from './data/benchmarks.json'
 import { estimate } from './tools.mjs'
@@ -11,18 +12,18 @@ function HostPicker({ value, change }: { value: Host; change: (host: Host) => vo
   return (
     <label>
       Host
-      <select value={value} onChange={(e) => change(e.target.value as Host)}>
+      <Select value={value} onChange={(e) => change(e.target.value as Host)}>
         <option value="ryzen">Ryzen 9 9900X</option>
         <option value="pi4">Raspberry Pi 4 (4 GiB)</option>
-      </select>
+      </Select>
     </label>
   )
 }
 
 const metrics = {
-  generation: ['World Generation', 'Chunks saved per second', 'chunks/s', 'world-generation', 'pi4'],
-  memory: ['Memory', 'RAM with 1,024 chunks loaded', 'MiB', 'memory', 'pi4-memory'],
-  startup: ['Startup', 'Time until the server is ready', 's', 'aot', 'pi4-startup'],
+  generation: ['World Generation', 'Chunks generated per second', 'chunks/s', 'world-generation', 'pi4'],
+  memory: ['Memory', 'Settled idle RAM (-Xmx2G)', 'MiB', 'memory', 'pi4-memory'],
+  startup: ['Startup', 'Warm saved-world boot time (-Xmx2G)', 's', 'aot', 'pi4-startup'],
   gameplay: ['Gameplay', 'Time per tick with 100,000 hoppers', 'ms', 'hoppers'],
   storage: ['Storage', 'World size on disk after saving', 'MiB', 'storage'],
 }
@@ -47,10 +48,15 @@ export function Benchmarks() {
   const rows = Object.entries(values[metric] ?? {})
   const max = Math.max(...rows.map(([, n]) => n))
   const isPi = host === 'pi4'
-  const caption = isPi && metric === 'memory' ? 'Peak RAM while loading and releasing 1,024 chunks' : title
+  const caption = isPi && metric === 'memory'
+    ? 'Peak RAM while loading and releasing 1,024 chunks'
+    : isPi && metric === 'startup'
+      ? 'Time until the server is ready'
+      : title
+  const chartVersion = isPi || metric === 'gameplay' || metric === 'storage' ? data.legacyReference : data.reference
   const names = { ...labels }
   if (metric === 'generation') names.paper = 'Paper + Chunky'
-  if (metric === 'startup' && !isPi) names.pillow = 'PillowMC with AOT'
+  if (metric === 'startup' && !isPi) names.pillow = 'PillowMC (Auto-AOT)'
   if (metric === 'storage') names.pillow = 'PillowMC adaptive'
   function move(index: number, key: string) {
     const keys = Object.keys(metrics) as Metric[]
@@ -67,6 +73,16 @@ export function Benchmarks() {
       <div className="panel">
         <div className="row chart-controls">
           <HostPicker value={host} change={setHost} />
+          <label className="metric-picker">
+            Metric
+            <Select value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>
+              {Object.entries(metrics).map(([key, [title]]) => (
+                <option key={key} value={key}>
+                  {title}
+                </option>
+              ))}
+            </Select>
+          </label>
           <div role="tablist" aria-label="Metric">
             {(Object.keys(metrics) as Metric[]).map((key, i) => (
               <button
@@ -92,7 +108,7 @@ export function Benchmarks() {
                 <span className="pill">{metric === 'generation' ? '↑ Higher' : '↓ Lower'} is better</span>
               </div>
               <small>
-                Minecraft {data.reference} · {isPi ? 'Raspberry Pi 4' : 'Ryzen 9 9900X'}
+                Minecraft {chartVersion} · {isPi ? 'Raspberry Pi 4' : 'Ryzen 9 9900X'}
               </small>
               <ul className="bars" aria-label={caption}>
                 {rows.map(([label, n]) => (
@@ -115,7 +131,8 @@ export function Benchmarks() {
                   <ul>
                     {measuredVersions.map(({ minecraft, cps }) => (
                       <li key={minecraft}>
-                        <strong>{minecraft}</strong> · {cps?.toLocaleString('en-US') ?? 'No measurement'}
+                        <strong>{minecraft}</strong> ·{' '}
+                        {cps?.toLocaleString('en-US', { minimumFractionDigits: 1 }) ?? 'No measurement'}
                       </li>
                     ))}
                   </ul>
@@ -162,11 +179,11 @@ export function Estimator() {
           <HostPicker value={host} change={setHost} />
           <label>
             Minecraft version
-            <select value={version} onChange={(e) => select(e.target.value)}>
+            <Select value={version} onChange={(e) => select(e.target.value)}>
               {data.versions.map((v) => (
                 <option key={v.minecraft}>{v.minecraft}</option>
               ))}
-            </select>
+            </Select>
           </label>
           <label>
             Radius in blocks
@@ -192,10 +209,14 @@ export function Estimator() {
                 <small>Estimated time</small>
                 <h3>{result.time}</h3>
               </div>
+              <div>
+                <small>Chunks per second</small>
+                <h3>{rate.toLocaleString('en-US', { minimumFractionDigits: 1 })}</h3>
+              </div>
             </div>
             <small>
-              Based on {rate.toLocaleString('en-US')} chunks/s measured on Minecraft{' '}
-              {measured ? version : data.reference}.
+              Measured on Minecraft {measured ? version : data.reference} with{' '}
+              {host === 'ryzen' ? 'a Ryzen 9 9900X' : 'a Raspberry Pi 4'}.
               {!measured &&
                 version !== data.reference &&
                 ' Used as a guide because this version has no matching test yet.'}{' '}

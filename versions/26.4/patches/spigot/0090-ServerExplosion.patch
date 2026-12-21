@@ -1,0 +1,309 @@
+diff --git a/src/main/java/net/minecraft/world/level/ServerExplosion.java b/src/main/java/net/minecraft/world/level/ServerExplosion.java
+index 523d4accd..93cc2e630 100644
+--- a/src/main/java/net/minecraft/world/level/ServerExplosion.java
++++ b/src/main/java/net/minecraft/world/level/ServerExplosion.java
+@@ -1,11 +1,17 @@
+ package net.minecraft.world.level;
+ 
++import it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap;
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+ import java.util.ArrayList;
++import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Optional;
+ import java.util.Set;
++import net.minecraft.world.item.Item;
++import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Holder;
+ import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
+@@ -122,10 +128,11 @@ public class ServerExplosion implements Explosion {
+         return this.center;
+     }
+ 
+-    private List<BlockPos> calculateExplodedPositions() {
+-        Set<BlockPos> set = new HashSet();
+-        int i = 16;
++    private static final double[] RAY_STEPS = buildRaySteps();
+ 
++    private static double[] buildRaySteps() {
++        double[] steps = new double[1352 * 3];
++        int idx = 0;
+         for (int j = 0; j < 16; ++j) {
+             for (int k = 0; k < 16; ++k) {
+                 for (int l = 0; l < 16; ++l) {
+@@ -135,43 +142,144 @@ public class ServerExplosion implements Explosion {
+                         double d2 = (double) ((float) l / 15.0F * 2.0F - 1.0F);
+                         double d3 = Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+ 
+-                        d0 /= d3;
+-                        d1 /= d3;
+-                        d2 /= d3;
+-                        float f = this.radius * (0.7F + this.level.random.nextFloat() * 0.6F);
+-                        double d4 = this.center.x;
+-                        double d5 = this.center.y;
+-                        double d6 = this.center.z;
+-
+-                        for (float f1 = 0.3F; f > 0.0F; f -= 0.22500001F) {
+-                            BlockPos blockpos = BlockPos.containing(d4, d5, d6);
+-                            BlockState blockstate = this.level.getBlockState(blockpos);
+-                            FluidState fluidstate = this.level.getFluidState(blockpos);
+-
+-                            if (!this.level.isInWorldBounds(blockpos)) {
+-                                break;
+-                            }
++                        steps[idx++] = (d0 / d3) * (double) 0.3F;
++                        steps[idx++] = (d1 / d3) * (double) 0.3F;
++                        steps[idx++] = (d2 / d3) * (double) 0.3F;
++                    }
++                }
++            }
++        }
++        return steps;
++    }
+ 
+-                            Optional<Float> optional = this.damageCalculator.getBlockExplosionResistance(this, this.level, blockpos, blockstate, fluidstate);
++    private List<BlockPos> calculateExplodedPositions() {
++        int minY = this.level.getMinY();
++        int maxY = this.level.getMaxY();
++        boolean packSafe = minY >= -2048 && maxY <= 2047;
++        LongOpenHashSet seen = packSafe ? new LongOpenHashSet(256) : null;
++        Set<BlockPos> set = new HashSet<>();
++        boolean defaultCalc = this.damageCalculator.getClass() == ExplosionDamageCalculator.class && packSafe;
++        Long2FloatOpenHashMap resistanceCache = defaultCalc ? new Long2FloatOpenHashMap(256) : null;
++        if (resistanceCache != null) {
++            resistanceCache.defaultReturnValue(Float.NaN);
++        }
++        double cx = this.center.x;
++        double cy = this.center.y;
++        double cz = this.center.z;
++        int lastChunkX = Integer.MIN_VALUE;
++        int lastChunkZ = Integer.MIN_VALUE;
++        LevelChunk lastChunk = null;
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        double[] rays = RAY_STEPS;
++
++        for (int r = 0; r < rays.length; r += 3) {
++            double sx = rays[r];
++            double sy = rays[r + 1];
++            double sz = rays[r + 2];
++            float f = this.radius * (0.7F + this.level.random.nextFloat() * 0.6F);
++            double d4 = cx;
++            double d5 = cy;
++            double d6 = cz;
++            int prevX = Integer.MIN_VALUE, prevY = Integer.MIN_VALUE, prevZ = Integer.MIN_VALUE;
++            long prevPacked = 0L;
++            float prevRes = Float.NaN;
++            BlockState prevState = null;
++            FluidState prevFluid = null;
++
++            for (; f > 0.0F; f -= 0.22500001F) {
++                int bx = Mth.floor(d4);
++                int by = Mth.floor(d5);
++                int bz = Mth.floor(d6);
++
++                if (by < minY || by > maxY || bx < -30000000 || bx >= 30000000 || bz < -30000000 || bz >= 30000000) {
++                    break;
++                }
+ 
+-                            if (optional.isPresent()) {
+-                                f -= ((Float) optional.get() + 0.3F) * 0.3F;
++                if (defaultCalc) {
++                    float res;
++                    if (bx == prevX && by == prevY && bz == prevZ) {
++                        res = prevRes;
++                    } else {
++                        prevX = bx;
++                        prevY = by;
++                        prevZ = bz;
++                        prevPacked = BlockPos.asLong(bx, by, bz);
++                        res = resistanceCache.get(prevPacked);
++                        if (Float.isNaN(res)) {
++                            mpos.set(bx, by, bz);
++                            BlockState bs;
++                            if (this.level.getClass() == ServerLevel.class && !this.level.captureBlockStates && !this.level.captureTreeGeneration) {
++                                int chX = bx >> 4;
++                                int chZ = bz >> 4;
++                                if (chX != lastChunkX || chZ != lastChunkZ) {
++                                    lastChunkX = chX;
++                                    lastChunkZ = chZ;
++                                    lastChunk = this.level.getChunkSource().getChunkNow(chX, chZ);
++                                }
++                                bs = lastChunk != null ? lastChunk.getBlockState(mpos) : this.level.getBlockState(mpos);
++                            } else {
++                                bs = this.level.getBlockState(mpos);
+                             }
+-
+-                            if (f > 0.0F && this.damageCalculator.shouldBlockExplode(this, this.level, blockpos, blockstate, f)) {
+-                                set.add(blockpos);
++                            FluidState fs = bs.getFluidState();
++                            if (bs.isAir() && fs.isEmpty()) {
++                                res = -1.0F;
++                            } else {
++                                res = Math.max(bs.getBlock().getExplosionResistance(), fs.getExplosionResistance());
+                             }
++                            resistanceCache.put(prevPacked, res);
++                        }
++                        prevRes = res;
++                    }
++                    if (res >= 0.0F) {
++                        f -= (res + 0.3F) * 0.3F;
++                    }
++                    if (f > 0.0F && seen.add(prevPacked)) {
++                        set.add(new BlockPos(bx, by, bz));
++                    }
++                } else {
++                    BlockPos blockpos = new BlockPos(bx, by, bz);
++                    BlockState blockstate;
++                    FluidState fluidstate;
++                    if (bx == prevX && by == prevY && bz == prevZ && prevState != null) {
++                        blockstate = prevState;
++                        fluidstate = prevFluid;
++                    } else {
++                        prevX = bx;
++                        prevY = by;
++                        prevZ = bz;
++                        int chX = bx >> 4;
++                        int chZ = bz >> 4;
++                        if (chX != lastChunkX || chZ != lastChunkZ) {
++                            lastChunkX = chX;
++                            lastChunkZ = chZ;
++                            lastChunk = this.level.getChunkSource().getChunkNow(chX, chZ);
++                        }
++                        blockstate = lastChunk != null ? lastChunk.getBlockState(blockpos) : this.level.getBlockState(blockpos);
++                        fluidstate = blockstate.getFluidState();
++                        prevState = blockstate;
++                        prevFluid = fluidstate;
++                    }
+ 
+-                            d4 += d0 * (double) 0.3F;
+-                            d5 += d1 * (double) 0.3F;
+-                            d6 += d2 * (double) 0.3F;
++                    Optional<Float> optional = this.damageCalculator.getBlockExplosionResistance(this, this.level, blockpos, blockstate, fluidstate);
++
++                    if (optional.isPresent()) {
++                        f -= ((Float) optional.get() + 0.3F) * 0.3F;
++                    }
++
++                    if (f > 0.0F && this.damageCalculator.shouldBlockExplode(this, this.level, blockpos, blockstate, f)) {
++                        if (seen == null || seen.add(BlockPos.asLong(bx, by, bz))) {
++                            set.add(blockpos);
+                         }
+                     }
+                 }
++
++                d4 += sx;
++                d5 += sy;
++                d6 += sz;
+             }
+         }
+ 
+-        return new ObjectArrayList(set);
++        return new ObjectArrayList<>(set);
+     }
+ 
+     private void hurtEntities() {
+@@ -284,21 +392,28 @@ public class ServerExplosion implements Explosion {
+     }
+ 
+     private void interactWithBlocks(List<BlockPos> targetBlocks) {
+-        List<ServerExplosion.StackCollector> list1 = new ArrayList();
++        List<ServerExplosion.StackCollector> list1 = new ArrayList<>();
++        Map<Item, List<ServerExplosion.StackCollector>> byItem = new HashMap<>();
+ 
+         Util.shuffle(targetBlocks, this.level.random);
+         // CraftBukkit start
+-        List<org.bukkit.block.Block> bukkitBlocks = CraftEventFactory.handleExplodeEvent(this, targetBlocks);
++        if (!CraftEventFactory.handleExplodeEventInPlace(this, targetBlocks)) {
++            List<org.bukkit.block.Block> bukkitBlocks = CraftEventFactory.handleExplodeEvent(this, targetBlocks);
+ 
+-        targetBlocks.clear();
+-        targetBlocks.addAll(bukkitBlocks.stream().map(bblock -> new BlockPos(bblock.getX(), bblock.getY(), bblock.getZ())).toList());
++            targetBlocks.clear();
++            for (int bi = 0, bn = bukkitBlocks.size(); bi < bn; ++bi) {
++                org.bukkit.block.Block bblock = bukkitBlocks.get(bi);
++                targetBlocks.add(new BlockPos(bblock.getX(), bblock.getY(), bblock.getZ()));
++            }
++        }
+ 
+         if (this.wasCanceled) {
+             return;
+         }
+         // CraftBukkit end
+ 
+-        for (BlockPos blockpos : targetBlocks) {
++        for (int ti = 0, tn = targetBlocks.size(); ti < tn; ++ti) {
++            BlockPos blockpos = targetBlocks.get(ti);
+             // CraftBukkit start - TNTPrimeEvent
+             BlockState blockstate = this.level.getBlockState(blockpos);
+             Block block = blockstate.getBlock();
+@@ -308,11 +423,12 @@ public class ServerExplosion implements Explosion {
+                     this.level.sendBlockUpdated(blockpos, Blocks.AIR.defaultBlockState(), blockstate, 3); // Update the block on the client
+                     continue;
+                 }
++                blockstate = this.level.getBlockState(blockpos);
+             }
+             // CraftBukkit end
+ 
+-            this.level.getBlockState(blockpos).onExplosionHit(this.level, blockpos, this, (itemstack, blockpos1) -> {
+-                addOrAppendStack(list1, itemstack, blockpos1);
++            blockstate.onExplosionHit(this.level, blockpos, this, (itemstack, blockpos1) -> {
++                addOrAppendStack(list1, byItem, itemstack, blockpos1);
+             });
+         }
+ 
+@@ -354,10 +470,15 @@ public class ServerExplosion implements Explosion {
+             // CraftBukkit start - handle KEEP effect
+         } else {
+             Util.shuffle(list, this.level.random); // CraftBukkit - Copy from calculateExplodedPositions
+-            List<org.bukkit.block.Block> bukkitBlocks = CraftEventFactory.handleExplodeEvent(this, list);
++            if (!CraftEventFactory.handleExplodeEventInPlace(this, list)) {
++                List<org.bukkit.block.Block> bukkitBlocks = CraftEventFactory.handleExplodeEvent(this, list);
+ 
+-            list.clear();
+-            list.addAll(bukkitBlocks.stream().map(bblock -> new BlockPos(bblock.getX(), bblock.getY(), bblock.getZ())).toList());
++                list.clear();
++                for (int bi = 0, bn = bukkitBlocks.size(); bi < bn; ++bi) {
++                    org.bukkit.block.Block bblock = bukkitBlocks.get(bi);
++                    list.add(new BlockPos(bblock.getX(), bblock.getY(), bblock.getZ()));
++                }
++            }
+         }
+         // CraftBukkit end
+ 
+@@ -368,16 +489,25 @@ public class ServerExplosion implements Explosion {
+         return list.size();
+     }
+ 
+-    private static void addOrAppendStack(List<ServerExplosion.StackCollector> stacks, ItemStack stack, BlockPos pos) {
++    private static void addOrAppendStack(List<ServerExplosion.StackCollector> stacks, Map<Item, List<ServerExplosion.StackCollector>> byItem, ItemStack stack, BlockPos pos) {
+         if (stack.isEmpty()) return; // CraftBukkit - SPIGOT-5425
+-        for (ServerExplosion.StackCollector serverexplosion_stackcollector : stacks) {
+-            serverexplosion_stackcollector.tryMerge(stack);
+-            if (stack.isEmpty()) {
+-                return;
++        Item item = stack.getItem();
++        List<ServerExplosion.StackCollector> bucket = byItem.get(item);
++        if (bucket != null) {
++            for (int i = 0, n = bucket.size(); i < n; ++i) {
++                bucket.get(i).tryMerge(stack);
++                if (stack.isEmpty()) {
++                    return;
++                }
+             }
+         }
+-
+-        stacks.add(new ServerExplosion.StackCollector(pos, stack));
++        ServerExplosion.StackCollector collector = new ServerExplosion.StackCollector(pos, stack);
++        stacks.add(collector);
++        if (bucket == null) {
++            bucket = new ArrayList<>(2);
++            byItem.put(item, bucket);
++        }
++        bucket.add(collector);
+     }
+ 
+     private boolean interactsWithBlocks() {

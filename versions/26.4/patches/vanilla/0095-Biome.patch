@@ -1,0 +1,143 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/Biome.java b/src/main/java/net/minecraft/world/level/biome/Biome.java
+index f315821..467b0d5 100644
+--- a/src/main/java/net/minecraft/world/level/biome/Biome.java
++++ b/src/main/java/net/minecraft/world/level/biome/Biome.java
+@@ -4,12 +4,10 @@ import com.google.common.annotations.VisibleForTesting;
+ import com.mojang.serialization.Codec;
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+-import it.unimi.dsi.fastutil.longs.Long2FloatLinkedOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Map;
+-import java.util.Objects;
+ import java.util.Optional;
+ import java.util.Set;
+ import java.util.stream.Collectors;
+@@ -84,27 +82,28 @@ public final class Biome {
+     @Deprecated(forRemoval = true)
+     public static final Noise BIOME_INFO_NOISE = new SimplexNoise(new WorldgenRandom(new LegacyRandomSource(2345L)), true);
+     private static final int TEMPERATURE_CACHE_SIZE = 1024;
++    // PillowMC start - single IdleScratch direct-mapped temperature cache shared across all biomes
++    private static final int TEMPERATURE_CACHE_MASK = TEMPERATURE_CACHE_SIZE - 1;
++    private static final net.minecraft.util.IdleScratch<SharedTempCache> SHARED_TEMP_CACHE = new net.minecraft.util.IdleScratch<>(SharedTempCache::new);
++
++    private static final class SharedTempCache {
++        final Biome[] biomes = new Biome[TEMPERATURE_CACHE_SIZE];
++        final long[] keys = new long[TEMPERATURE_CACHE_SIZE];
++        final int[] seaLevels = new int[TEMPERATURE_CACHE_SIZE];
++        final float[] values = new float[TEMPERATURE_CACHE_SIZE];
++    }
++    // PillowMC end
++
+     public final Biome.ClimateSettings climateSettings;
+     private final BiomeGenerationSettings generationSettings;
+     private static final InclusiveRange<Integer> ALLOWED_FEATURE_DOMAIN_XZ = new InclusiveRange<Integer>(-16, 31);
+     private final EnvironmentAttributeMap attributes;
+     private final BiomeSpecialEffects specialEffects;
+-    private final ThreadLocal<Long2FloatLinkedOpenHashMap> temperatureCache = ThreadLocal.withInitial(() -> {
+-        Long2FloatLinkedOpenHashMap long2floatlinkedopenhashmap = new Long2FloatLinkedOpenHashMap(1024, 0.25F) {
+-            {
+-                Objects.requireNonNull(Biome.this);
+-            }
+-
+-            protected void rehash(int newN) {}
+-        };
+-
+-        long2floatlinkedopenhashmap.defaultReturnValue(Float.NaN);
+-        return long2floatlinkedopenhashmap;
+-    });
+ 
+     public static void validateRegistry(Registry<Biome> registry, Map<ResourceKey<?>, Exception> loadingErrors) {
+-        List<InnerPlacementError> list = new ArrayList();
+-        Set<Holder<PlacedFeature>> set = new ObjectOpenHashSet();
++        record InnerPlacementError(Holder<PlacedFeature> feature, int stepIndex, int featureIndex, InclusiveRange<Integer> domain) {}
++        List<InnerPlacementError> list = new ArrayList<>();
++        Set<Holder<PlacedFeature>> set = new ObjectOpenHashSet<>();
+ 
+         registry.listElements().forEach((holder_reference) -> {
+             List<HolderSet<PlacedFeature>> list1 = ((Biome) holder_reference.value()).generationSettings.features();
+@@ -112,17 +111,13 @@ public final class Biome {
+             for (int i = 0; i < list1.size(); ++i) {
+                 int j = 0;
+ 
+-                for (Holder<PlacedFeature> holder : (HolderSet) list1.get(i)) {
++                for (Holder<PlacedFeature> holder : list1.get(i)) {
+                     if (!set.add(holder)) {
+                         ++j;
+                     } else {
+                         InclusiveRange<Integer> inclusiverange = getFeaturePlacementDomainInChunk(holder);
+ 
+                         if (!Biome.ALLOWED_FEATURE_DOMAIN_XZ.contains(inclusiverange)) {
+-                            record InnerPlacementError(Holder<PlacedFeature> feature, int stepIndex, int featureIndex, InclusiveRange<Integer> domain) {
+-
+-                            }
+-
+                             list.add(new InnerPlacementError(holder, i, j, inclusiverange));
+                         }
+ 
+@@ -132,7 +127,7 @@ public final class Biome {
+             }
+ 
+             if (!list.isEmpty()) {
+-                String s = (String) list.stream().map((innerplacementerror) -> {
++                String s = list.stream().map((innerplacementerror) -> {
+                     String s1 = innerplacementerror.feature.getRegisteredName();
+ 
+                     return s1 + " (features[" + innerplacementerror.stepIndex + "][" + innerplacementerror.featureIndex + "]) has " + String.valueOf(innerplacementerror.domain);
+@@ -188,22 +183,25 @@ public final class Biome {
+     /** @deprecated */
+     @Deprecated
+     public float getTemperature(BlockPos pos, int seaLevel) {
+-        long j = pos.asLong();
+-        Long2FloatLinkedOpenHashMap long2floatlinkedopenhashmap = (Long2FloatLinkedOpenHashMap) this.temperatureCache.get();
+-        float f = long2floatlinkedopenhashmap.get(j);
+-
+-        if (!Float.isNaN(f)) {
+-            return f;
+-        } else {
+-            float f1 = this.getHeightAdjustedTemperature(pos, seaLevel);
+-
+-            if (long2floatlinkedopenhashmap.size() == 1024) {
+-                long2floatlinkedopenhashmap.removeFirstFloat();
+-            }
+-
+-            long2floatlinkedopenhashmap.put(j, f1);
+-            return f1;
++        // PillowMC start - shared direct-mapped cache + fast path for unmodified temperature below snowline
++        if (this.climateSettings.temperatureModifier == Biome.TemperatureModifier.NONE && pos.getY() <= seaLevel + 17) {
++            return this.climateSettings.temperature;
+         }
++        long key = pos.asLong();
++        SharedTempCache cache = SHARED_TEMP_CACHE.get();
++        int hash = System.identityHashCode(this) ^ (int) (key ^ (key >>> 32)) ^ (seaLevel * 0x9E3779B9);
++        hash ^= (hash >>> 16);
++        int slot = hash & TEMPERATURE_CACHE_MASK;
++        if (cache.biomes[slot] == this && cache.keys[slot] == key && cache.seaLevels[slot] == seaLevel) {
++            return cache.values[slot];
++        }
++        float temp = this.getHeightAdjustedTemperature(pos, seaLevel);
++        cache.biomes[slot] = this;
++        cache.keys[slot] = key;
++        cache.seaLevels[slot] = seaLevel;
++        cache.values[slot] = temp;
++        return temp;
++        // PillowMC end
+     }
+ 
+     public boolean shouldFreeze(LevelReader level, BlockPos pos) {
+@@ -214,11 +212,10 @@ public final class Biome {
+         if (this.warmEnoughToRain(pos, level.getSeaLevel())) {
+             return false;
+         } else {
+-            if (level.isInsideBuildHeight(pos.getY()) && level.getBrightness(LightLayer.BLOCK, pos) < 10) {
++            if (level.isInsideBuildHeight(pos.getY())) {
+                 BlockState blockstate = level.getBlockState(pos);
+-                FluidState fluidstate = level.getFluidState(pos);
+ 
+-                if (fluidstate.isSourceOfType(Fluids.WATER) && blockstate.getBlock() instanceof LiquidBlock) {
++                if (blockstate.getBlock() instanceof LiquidBlock && blockstate.getFluidState().isSourceOfType(Fluids.WATER) && level.getBrightness(LightLayer.BLOCK, pos) < 10) {
+                     if (!checkNeighbors) {
+                         return true;
+                     }

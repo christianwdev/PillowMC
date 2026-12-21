@@ -1,0 +1,78 @@
+diff --git a/src/main/java/net/minecraft/network/FriendlyByteBuf.java b/src/main/java/net/minecraft/network/FriendlyByteBuf.java
+index ae09ccf3d..b5c913a27 100644
+--- a/src/main/java/net/minecraft/network/FriendlyByteBuf.java
++++ b/src/main/java/net/minecraft/network/FriendlyByteBuf.java
+@@ -60,11 +60,16 @@ public class FriendlyByteBuf extends ByteBuf {
+     public static final short MAX_STRING_LENGTH = Short.MAX_VALUE;
+     public static final int MAX_COMPONENT_STRING_LENGTH = 262144;
+     private static final Gson GSON = new Gson();
++    private static final java.lang.invoke.VarHandle BE_LONG_ARRAY = java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+ 
+     public FriendlyByteBuf(ByteBuf source) {
+         this.source = source;
+     }
+ 
++    ByteBuf pillowSource() {
++        return this.source;
++    }
++
+     /** @deprecated */
+     @Deprecated
+     public <T> T readWithCodecTrusted(DynamicOps<Tag> ops, Codec<T> codec) {
+@@ -278,10 +283,27 @@ public class FriendlyByteBuf extends ByteBuf {
+     }
+ 
+     public static void writeFixedSizeLongArray(ByteBuf output, long[] longs) {
+-        for (long i : longs) {
+-            output.writeLong(i);
++        int len = longs.length;
++        if (len == 0) {
++            return;
++        }
++        if (len <= (Integer.MAX_VALUE >>> 3) && output.hasArray() && output.order() == ByteOrder.BIG_ENDIAN) {
++            int byteLen = len << 3;
++            if (output.maxWritableBytes() >= byteLen) {
++                output.ensureWritable(byteLen);
++                int wi = output.writerIndex();
++                byte[] arr = output.array();
++                int off = output.arrayOffset() + wi;
++                for (int i = 0; i < len; ++i) {
++                    BE_LONG_ARRAY.set(arr, off + (i << 3), longs[i]);
++                }
++                output.writerIndex(wi + byteLen);
++                return;
++            }
++        }
++        for (int i = 0; i < len; ++i) {
++            output.writeLong(longs[i]);
+         }
+-
+     }
+ 
+     public long[] readLongArray() {
+@@ -304,7 +326,24 @@ public class FriendlyByteBuf extends ByteBuf {
+     }
+ 
+     public static long[] readFixedSizeLongArray(ByteBuf input, long[] output) {
+-        for (int i = 0; i < output.length; ++i) {
++        int len = output.length;
++        if (len == 0) {
++            return output;
++        }
++        if (len <= (Integer.MAX_VALUE >>> 3) && input.hasArray() && input.order() == ByteOrder.BIG_ENDIAN) {
++            int byteLen = len << 3;
++            if (input.readableBytes() >= byteLen) {
++                int ri = input.readerIndex();
++                byte[] arr = input.array();
++                int off = input.arrayOffset() + ri;
++                for (int i = 0; i < len; ++i) {
++                    output[i] = (long) BE_LONG_ARRAY.get(arr, off + (i << 3));
++                }
++                input.readerIndex(ri + byteLen);
++                return output;
++            }
++        }
++        for (int i = 0; i < len; ++i) {
+             output[i] = input.readLong();
+         }
+ 

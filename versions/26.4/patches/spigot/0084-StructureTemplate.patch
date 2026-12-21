@@ -1,0 +1,676 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
+index 973d5042c..373674150 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate.java
+@@ -186,7 +186,8 @@ public class StructureTemplate {
+         fullBlockList.sort(comparator);
+         otherBlocksList.sort(comparator);
+         blockEntitiesList.sort(comparator);
+-        List<StructureTemplate.StructureBlockInfo> list3 = new ArrayList();
++        List<StructureTemplate.StructureBlockInfo> list3 = new java.util.ArrayList<>(
++                fullBlockList.size() + otherBlocksList.size() + blockEntitiesList.size());
+ 
+         list3.addAll(fullBlockList);
+         list3.addAll(otherBlocksList);
+@@ -290,16 +291,16 @@ public class StructureTemplate {
+ 
+             if ((!list.isEmpty() || !settings.isIgnoreEntities() && !this.entityInfoList.isEmpty()) && this.size.getX() >= 1 && this.size.getY() >= 1 && this.size.getZ() >= 1) {
+                 BoundingBox boundingbox = settings.getBoundingBox();
+-                List<BlockPos> list1 = new ArrayList(settings.shouldApplyWaterlogging() ? list.size() : 0);
+-                List<BlockPos> list2 = new ArrayList(settings.shouldApplyWaterlogging() ? list.size() : 0);
+-                List<Pair<BlockPos, CompoundTag>> list3 = new ArrayList(list.size());
++                List<StructureTemplate.StructureBlockInfo> list4 = processBlockInfos(level, position, referencePos, settings, list);
++                List<BlockPos> list1 = new ArrayList<>();
++                List<BlockPos> list2 = new ArrayList<>();
++                List<Pair<BlockPos, CompoundTag>> list3 = new ArrayList<>(list4.size());
+                 int j = Integer.MAX_VALUE;
+                 int k = Integer.MAX_VALUE;
+                 int l = Integer.MAX_VALUE;
+                 int i1 = Integer.MIN_VALUE;
+                 int j1 = Integer.MIN_VALUE;
+                 int k1 = Integer.MIN_VALUE;
+-                List<StructureTemplate.StructureBlockInfo> list4 = processBlockInfos(level, position, referencePos, settings, list);
+ 
+                 try (ProblemReporter.ScopedCollector problemreporter_scopedcollector = new ProblemReporter.ScopedCollector(StructureTemplate.LOGGER)) {
+                     for (StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo : list4) {
+@@ -452,63 +453,234 @@ public class StructureTemplate {
+         updateShapeAtEdge(level, updateMode, shape, pos.getX(), pos.getY(), pos.getZ());
+     }
+ 
++    // PillowMC: section-cached WorldGenRegion block reader & no-op AirBlock updateShape skip for tree/structure edge updates
++    private static final class EdgeSectionReader {
++        final net.minecraft.server.level.WorldGenRegion wgr;
++        final int minWriteChunkX;
++        final int maxWriteChunkX;
++        final int minWriteChunkZ;
++        final int maxWriteChunkZ;
++        final BlockState[] byId;
++        int secX = Integer.MIN_VALUE;
++        int secY = Integer.MIN_VALUE;
++        int secZ = Integer.MIN_VALUE;
++        net.minecraft.world.level.chunk.LevelChunkSection sec;
++        short[] flat;
++        BlockState single;
++
++        EdgeSectionReader(net.minecraft.server.level.WorldGenRegion wgr) {
++            this.wgr = wgr;
++            this.minWriteChunkX = wgr.pillowMinWriteBlockX() >> 4;
++            this.maxWriteChunkX = wgr.pillowMaxWriteBlockX() >> 4;
++            this.minWriteChunkZ = wgr.pillowMinWriteBlockZ() >> 4;
++            this.maxWriteChunkZ = wgr.pillowMaxWriteBlockZ() >> 4;
++            this.byId = net.minecraft.world.level.chunk.FlatBlockStateIndex.byIdTable();
++        }
++
++        BlockState get(BlockPos pos, int x, int y, int z) {
++            int sx = x >> 4;
++            int sy = y >> 4;
++            int sz = z >> 4;
++            if (sx != this.secX || sy != this.secY || sz != this.secZ) {
++                if (sx < this.minWriteChunkX || sx > this.maxWriteChunkX || sz < this.minWriteChunkZ || sz > this.maxWriteChunkZ) {
++                    this.secX = Integer.MIN_VALUE;
++                    this.sec = null;
++                    this.flat = null;
++                    this.single = null;
++                    return this.wgr.getBlockState(pos);
++                }
++                net.minecraft.world.level.chunk.ChunkAccess chunk = this.wgr.getChunk(sx, sz);
++                if (chunk.getClass() != net.minecraft.world.level.chunk.ProtoChunk.class || chunk.isOutsideBuildHeight(y)) {
++                    this.secX = Integer.MIN_VALUE;
++                    this.sec = null;
++                    this.flat = null;
++                    this.single = null;
++                    return this.wgr.getBlockState(pos);
++                }
++                net.minecraft.world.level.chunk.LevelChunkSection s = chunk.getSection(chunk.getSectionIndex(y));
++                this.secX = sx;
++                this.secY = sy;
++                this.secZ = sz;
++                this.sec = s;
++                if (s.hasOnlyAir()) {
++                    this.flat = null;
++                    this.single = Blocks.AIR.defaultBlockState();
++                } else {
++                    this.flat = s.getFlatIdsOrNull();
++                    this.single = this.flat == null ? s.getSingleBlockState() : null;
++                }
++            }
++            if (this.flat != null) {
++                return this.byId[this.flat[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] & 0xFFFF];
++            }
++            if (this.single != null) {
++                return this.single;
++            }
++            return this.sec.getBlockState(x & 15, y & 15, z & 15);
++        }
++
++        void invalidate() {
++            this.secX = Integer.MIN_VALUE;
++            this.sec = null;
++        }
++    }
++
++    private static boolean isVanillaAirState(BlockState state) {
++        return state == Blocks.AIR.defaultBlockState()
++                || state == Blocks.CAVE_AIR.defaultBlockState()
++                || state == Blocks.VOID_AIR.defaultBlockState();
++    }
++
+     public static void updateShapeAtEdge(LevelAccessor level, @Block.UpdateFlags int updateMode, DiscreteVoxelShape shape, int startX, int startY, int startZ) {
+         BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
+         BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
++        final EdgeSectionReader reader = level.getClass() == net.minecraft.server.level.WorldGenRegion.class
++                ? new EdgeSectionReader((net.minecraft.server.level.WorldGenRegion) level)
++                : null;
++        final int setFlags = updateMode & -2;
+ 
+         shape.forAllFaces((direction, i1, j1, k1) -> {
+-            blockpos_mutableblockpos.set(startX + i1, startY + j1, startZ + k1);
+-            blockpos_mutableblockpos1.setWithOffset(blockpos_mutableblockpos, direction);
+-            BlockState blockstate = level.getBlockState(blockpos_mutableblockpos);
+-            BlockState blockstate1 = level.getBlockState(blockpos_mutableblockpos1);
+-            BlockState blockstate2 = blockstate.updateShape(level, level, blockpos_mutableblockpos, direction, blockpos_mutableblockpos1, blockstate1, level.getRandom());
++            int x0 = startX + i1;
++            int y0 = startY + j1;
++            int z0 = startZ + k1;
++            int x1 = x0 + direction.getStepX();
++            int y1 = y0 + direction.getStepY();
++            int z1 = z0 + direction.getStepZ();
++            blockpos_mutableblockpos.set(x0, y0, z0);
++            blockpos_mutableblockpos1.set(x1, y1, z1);
++            BlockState blockstate = reader != null ? reader.get(blockpos_mutableblockpos, x0, y0, z0) : level.getBlockState(blockpos_mutableblockpos);
++            BlockState blockstate1 = reader != null ? reader.get(blockpos_mutableblockpos1, x1, y1, z1) : level.getBlockState(blockpos_mutableblockpos1);
++            BlockState blockstate2 = (reader != null && isVanillaAirState(blockstate))
++                    ? blockstate
++                    : blockstate.updateShape(level, level, blockpos_mutableblockpos, direction, blockpos_mutableblockpos1, blockstate1, level.getRandom());
+ 
+             if (blockstate != blockstate2) {
+-                level.setBlock(blockpos_mutableblockpos, blockstate2, updateMode & -2);
++                level.setBlock(blockpos_mutableblockpos, blockstate2, setFlags);
++                if (reader != null) {
++                    reader.invalidate();
++                }
+             }
+ 
+-            BlockState blockstate3 = blockstate1.updateShape(level, level, blockpos_mutableblockpos1, direction.getOpposite(), blockpos_mutableblockpos, blockstate2, level.getRandom());
++            if (reader == null || !isVanillaAirState(blockstate1)) {
++                BlockState blockstate3 = blockstate1.updateShape(level, level, blockpos_mutableblockpos1, direction.getOpposite(), blockpos_mutableblockpos, blockstate2, level.getRandom());
+ 
+-            if (blockstate1 != blockstate3) {
+-                level.setBlock(blockpos_mutableblockpos1, blockstate3, updateMode & -2);
++                if (blockstate1 != blockstate3) {
++                    level.setBlock(blockpos_mutableblockpos1, blockstate3, setFlags);
++                    if (reader != null) {
++                        reader.invalidate();
++                    }
++                }
+             }
+ 
+         });
+     }
+ 
+     public static List<StructureTemplate.StructureBlockInfo> processBlockInfos(ServerLevelAccessor level, BlockPos position, BlockPos referencePos, StructurePlaceSettings settings, List<StructureTemplate.StructureBlockInfo> blockInfoList) {
+-        List<StructureTemplate.StructureBlockInfo> list1 = new ArrayList();
+-        List<StructureTemplate.StructureBlockInfo> list2 = new ArrayList();
++        List<StructureTemplate.StructureBlockInfo> list1 = new ArrayList<>();
++        List<StructureTemplate.StructureBlockInfo> list2 = new ArrayList<>();
++        List<StructureProcessor> processors = settings.getProcessors();
+         boolean flag = true;
+ 
+-        for (StructureProcessor structureprocessor : settings.getProcessors()) {
+-            if (structureprocessor.evaluatesEntirePieceState()) {
++        for (int p = 0, pLen = processors.size(); p < pLen; ++p) {
++            if (processors.get(p).evaluatesEntirePieceState()) {
+                 flag = false;
+                 break;
+             }
+         }
+ 
+         BoundingBox boundingbox = settings.getBoundingBox();
++        if (blockInfoList instanceof StructureTemplate.Palette.BlocksView view) {
++            // PillowMC: primitive coordinate transform + boundingBox pre-check avoids BlockPos & StructureBlockInfo allocations for clipped blocks
++            StructureTemplate.Palette palette = view.owner();
++            Mirror mirror = settings.getMirror();
++            Rotation rotation = settings.getRotation();
++            BlockPos pivot = settings.getRotationPivot();
++            int pivotX = pivot.getX();
++            int pivotZ = pivot.getZ();
++            int posX = position.getX();
++            int posY = position.getY();
++            int posZ = position.getZ();
++            boolean clip = flag && boundingbox != null;
++            int minX = clip ? boundingbox.minX() : 0;
++            int minY = clip ? boundingbox.minY() : 0;
++            int minZ = clip ? boundingbox.minZ() : 0;
++            int maxX = clip ? boundingbox.maxX() : 0;
++            int maxY = clip ? boundingbox.maxY() : 0;
++            int maxZ = clip ? boundingbox.maxZ() : 0;
++            int procCount = processors.size();
++
++            for (int idx = 0, len = palette.count; idx < len; ++idx) {
++                int bx = palette.posX(idx);
++                int by = palette.posY(idx);
++                int bz = palette.posZ(idx);
++                int i = bx;
++                int k = bz;
++                if (mirror == Mirror.LEFT_RIGHT) {
++                    k = -k;
++                } else if (mirror == Mirror.FRONT_BACK) {
++                    i = -i;
++                }
++                int rx;
++                int rz;
++                switch (rotation) {
++                    case COUNTERCLOCKWISE_90:
++                        rx = pivotX - pivotZ + k;
++                        rz = pivotX + pivotZ - i;
++                        break;
++                    case CLOCKWISE_90:
++                        rx = pivotX + pivotZ - k;
++                        rz = pivotZ - pivotX + i;
++                        break;
++                    case CLOCKWISE_180:
++                        rx = pivotX + pivotX - i;
++                        rz = pivotZ + pivotZ - k;
++                        break;
++                    default:
++                        rx = i;
++                        rz = k;
++                        break;
++                }
++                int wx = rx + posX;
++                int wy = by + posY;
++                int wz = rz + posZ;
++                if (clip && (wx < minX || wx > maxX || wy < minY || wy > maxY || wz < minZ || wz > maxZ)) {
++                    continue;
++                }
++                BlockPos origPos = palette.posAtCoords(bx, by, bz);
++                BlockState state = palette.stateAt(idx);
++                CompoundTag nbt = palette.nbtAt(idx);
++                BlockPos worldPos = new BlockPos(wx, wy, wz);
++                StructureTemplate.StructureBlockInfo origInfo = new StructureTemplate.StructureBlockInfo(origPos, state, nbt);
++                StructureTemplate.StructureBlockInfo processed = new StructureTemplate.StructureBlockInfo(worldPos, state, nbt != null ? nbt.copy() : null);
++                for (int p = 0; processed != null && p < procCount; ++p) {
++                    processed = processors.get(p).processBlock(level, position, referencePos, origPos, processed, settings);
++                }
++                if (processed != null) {
++                    list2.add(processed);
++                    list1.add(origInfo);
++                }
++            }
++        } else {
++            for (StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo : blockInfoList) {
++                BlockPos blockpos2 = calculateRelativePosition(settings, structuretemplate_structureblockinfo.pos).offset(position);
+ 
+-        for (StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo : blockInfoList) {
+-            BlockPos blockpos2 = calculateRelativePosition(settings, structuretemplate_structureblockinfo.pos).offset(position);
+-
+-            if (!flag || boundingbox == null || boundingbox.isInside(blockpos2)) {
+-                StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo1 = new StructureTemplate.StructureBlockInfo(blockpos2, structuretemplate_structureblockinfo.state, structuretemplate_structureblockinfo.nbt != null ? structuretemplate_structureblockinfo.nbt.copy() : null);
++                if (!flag || boundingbox == null || boundingbox.isInside(blockpos2)) {
++                    StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo1 = new StructureTemplate.StructureBlockInfo(blockpos2, structuretemplate_structureblockinfo.state, structuretemplate_structureblockinfo.nbt != null ? structuretemplate_structureblockinfo.nbt.copy() : null);
+ 
+-                for (Iterator<StructureProcessor> iterator = settings.getProcessors().iterator(); structuretemplate_structureblockinfo1 != null && iterator.hasNext(); structuretemplate_structureblockinfo1 = ((StructureProcessor) iterator.next()).processBlock(level, position, referencePos, structuretemplate_structureblockinfo.pos, structuretemplate_structureblockinfo1, settings)) {
+-                    ;
+-                }
++                    for (Iterator<StructureProcessor> iterator = processors.iterator(); structuretemplate_structureblockinfo1 != null && iterator.hasNext(); structuretemplate_structureblockinfo1 = ((StructureProcessor) iterator.next()).processBlock(level, position, referencePos, structuretemplate_structureblockinfo.pos, structuretemplate_structureblockinfo1, settings)) {
++                        ;
++                    }
+ 
+-                if (structuretemplate_structureblockinfo1 != null) {
+-                    list2.add(structuretemplate_structureblockinfo1);
+-                    list1.add(structuretemplate_structureblockinfo);
++                    if (structuretemplate_structureblockinfo1 != null) {
++                        list2.add(structuretemplate_structureblockinfo1);
++                        list1.add(structuretemplate_structureblockinfo);
++                    }
+                 }
+             }
+         }
+ 
+-        for (StructureProcessor structureprocessor1 : settings.getProcessors()) {
+-            list2 = structureprocessor1.finalizeProcessing(level, position, referencePos, list1, list2, settings);
++        for (int p = 0, pLen = processors.size(); p < pLen; ++p) {
++            list2 = processors.get(p).finalizeProcessing(level, position, referencePos, list1, list2, settings);
+         }
+ 
+         return list2;
+@@ -717,26 +889,27 @@ public class StructureTemplate {
+             }
+ 
+             ListTag listtag = new ListTag();
+-            List<StructureTemplate.StructureBlockInfo> list1 = ((StructureTemplate.Palette) this.palettes.get(0)).blocks();
++            StructureTemplate.Palette primaryPalette = this.palettes.get(0);
++            int paletteCount = this.palettes.size();
+ 
+-            for (int j = 0; j < list1.size(); ++j) {
+-                StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo = (StructureTemplate.StructureBlockInfo) list1.get(j);
++            for (int j = 0, len = primaryPalette.count; j < len; ++j) {
+                 CompoundTag compoundtag1 = new CompoundTag();
+ 
+-                compoundtag1.put("pos", this.newIntegerList(structuretemplate_structureblockinfo.pos.getX(), structuretemplate_structureblockinfo.pos.getY(), structuretemplate_structureblockinfo.pos.getZ()));
+-                int k = structuretemplate_simplepalette.idFor(structuretemplate_structureblockinfo.state);
++                compoundtag1.put("pos", this.newIntegerList(primaryPalette.posX(j), primaryPalette.posY(j), primaryPalette.posZ(j)));
++                int k = structuretemplate_simplepalette.idFor(primaryPalette.stateAt(j));
+ 
+                 compoundtag1.putInt("state", k);
+-                if (structuretemplate_structureblockinfo.nbt != null) {
+-                    compoundtag1.put("nbt", structuretemplate_structureblockinfo.nbt);
++                CompoundTag nbt = primaryPalette.nbtAt(j);
++                if (nbt != null) {
++                    compoundtag1.put("nbt", nbt);
+                 }
+ 
+                 listtag.add(compoundtag1);
+ 
+-                for (int l = 1; l < this.palettes.size(); ++l) {
++                for (int l = 1; l < paletteCount; ++l) {
+                     StructureTemplate.SimplePalette structuretemplate_simplepalette1 = (StructureTemplate.SimplePalette) list.get(l);
+ 
+-                    structuretemplate_simplepalette1.addMapping(((StructureTemplate.StructureBlockInfo) ((StructureTemplate.Palette) this.palettes.get(l)).blocks().get(j)).state, k);
++                    structuretemplate_simplepalette1.addMapping(this.palettes.get(l).stateAt(j), k);
+                 }
+             }
+ 
+@@ -832,6 +1005,23 @@ public class StructureTemplate {
+         // CraftBukkit end
+     }
+ 
++    // Only ordinary immutable coordinates from decoded templates can be shared.
++    // Keep the table bounded even when loading arbitrary plugin structures.
++    private static final class LocalPositions {
++        private static final java.util.concurrent.atomic.AtomicReferenceArray<BlockPos> POSITIONS =
++                new java.util.concurrent.atomic.AtomicReferenceArray<>(4096);
++
++        static BlockPos at(int x, int y, int z) {
++            if (((x | y | z) & ~15) != 0) return new BlockPos(x, y, z);
++            int index = x | z << 4 | y << 8;
++            BlockPos cached = POSITIONS.get(index);
++            if (cached != null) return cached;
++            BlockPos created = new BlockPos(x, y, z);
++            BlockPos existing = POSITIONS.compareAndExchange(index, null, created);
++            return existing == null ? created : existing;
++        }
++    }
++
+     private void loadPalette(HolderGetter<Block> blockLookup, ListTag paletteList, ListTag blockList) {
+         StructureTemplate.SimplePalette structuretemplate_simplepalette = new StructureTemplate.SimplePalette();
+ 
+@@ -845,7 +1035,7 @@ public class StructureTemplate {
+ 
+         blockList.compoundStream().forEach((compoundtag) -> {
+             ListTag listtag2 = compoundtag.getListOrEmpty("pos");
+-            BlockPos blockpos = new BlockPos(listtag2.getIntOr(0, 0), listtag2.getIntOr(1, 0), listtag2.getIntOr(2, 0));
++            BlockPos blockpos = LocalPositions.at(listtag2.getIntOr(0, 0), listtag2.getIntOr(1, 0), listtag2.getIntOr(2, 0));
+             BlockState blockstate = structuretemplate_simplepalette.stateFor(compoundtag.getIntOr("state", 0));
+             CompoundTag compoundtag1 = (CompoundTag) compoundtag.getCompound("nbt").orElse(null); // CraftBukkit - decompile error
+             StructureTemplate.StructureBlockInfo structuretemplate_structureblockinfo = new StructureTemplate.StructureBlockInfo(blockpos, blockstate, compoundtag1);
+@@ -962,29 +1152,297 @@ public class StructureTemplate {
+ 
+     public static final class Palette {
+ 
+-        private final List<StructureTemplate.StructureBlockInfo> blocks;
+-        private final Map<Block, List<StructureTemplate.StructureBlockInfo>> cache = new ConcurrentHashMap();
+-        private final Supplier<List<StructureTemplate.JigsawBlockInfo>> jigsaws = Suppliers.memoize(() -> {
+-            return this.blocks(Blocks.JIGSAW).stream().map(StructureTemplate.JigsawBlockInfo::parse).toList();
+-        });
++        // PillowMC: compact parallel primitive arrays eliminate per-block StructureBlockInfo & BlockPos retention (~5 bytes/block vs ~36 bytes/block)
++        private static final int PACKED_INT_BIAS = 512;
++        private static final int PACKED_INT_MASK = 0x3FF;
++        final int count;
++        private final BlockState[] stateTable;
++        private final byte @Nullable [] stateIdxByte;
++        private final short @Nullable [] stateIdxShort;
++        private final int @Nullable [] stateIdxInt;
++        private final int @Nullable [] packedPosInt;
++        private final long @Nullable [] packedPosLong;
++        private final BlockPos @Nullable [] posFallback;
++        private final int nbtStart; // >= 0: contiguous tail [nbtStart..count), -1: sparse array of length count
++        private final CompoundTag @Nullable [] nbtData;
++        private final BlocksView blocksView;
++        private volatile java.util.concurrent.@Nullable ConcurrentHashMap<Block, List<StructureTemplate.StructureBlockInfo>> cache;
++        private volatile @Nullable List<StructureTemplate.JigsawBlockInfo> cachedJigsaws;
+ 
+         private Palette(List<StructureTemplate.StructureBlockInfo> blocks) {
+-            this.blocks = blocks;
++            int n = blocks.size();
++            this.count = n;
++            if (n == 0) {
++                this.stateTable = new BlockState[0];
++                this.stateIdxByte = null;
++                this.stateIdxShort = null;
++                this.stateIdxInt = null;
++                this.packedPosInt = null;
++                this.packedPosLong = null;
++                this.posFallback = null;
++                this.nbtStart = 0;
++                this.nbtData = null;
++                this.blocksView = new BlocksView();
++                return;
++            }
++
++            boolean fitsIntPos = true;
++            boolean fitsLongPos = true;
++            int firstNbt = n;
++            boolean nbtContiguousTail = true;
++            boolean seenNullAfterNbt = false;
++            it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<BlockState> stateToIdx = new it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<>(16);
++            stateToIdx.defaultReturnValue(-1);
++            BlockState[] table = new BlockState[16];
++            int uniqueStates = 0;
++            int[] tempStateIds = new int[n];
++
++            for (int i = 0; i < n; ++i) {
++                StructureTemplate.StructureBlockInfo info = blocks.get(i);
++                BlockPos pos = info.pos;
++                int x = pos.getX();
++                int y = pos.getY();
++                int z = pos.getZ();
++                if (fitsIntPos && (x < -512 || x > 511 || y < -512 || y > 511 || z < -512 || z > 511)) {
++                    fitsIntPos = false;
++                }
++                if (fitsLongPos && (x < -33554432 || x > 33554431 || y < -2048 || y > 2047 || z < -33554432 || z > 33554431)) {
++                    fitsLongPos = false;
++                }
++                int sid = stateToIdx.getInt(info.state);
++                if (sid < 0) {
++                    sid = uniqueStates++;
++                    if (sid == table.length) {
++                        table = java.util.Arrays.copyOf(table, table.length * 2);
++                    }
++                    table[sid] = info.state;
++                    stateToIdx.put(info.state, sid);
++                }
++                tempStateIds[i] = sid;
++                if (info.nbt != null) {
++                    if (firstNbt == n) {
++                        firstNbt = i;
++                    } else if (seenNullAfterNbt) {
++                        nbtContiguousTail = false;
++                    }
++                } else if (firstNbt != n) {
++                    seenNullAfterNbt = true;
++                    nbtContiguousTail = false;
++                }
++            }
++
++            this.stateTable = java.util.Arrays.copyOf(table, uniqueStates);
++            if (uniqueStates <= 256) {
++                byte[] idx = new byte[n];
++                for (int i = 0; i < n; ++i) idx[i] = (byte) tempStateIds[i];
++                this.stateIdxByte = idx;
++                this.stateIdxShort = null;
++                this.stateIdxInt = null;
++            } else if (uniqueStates <= 65536) {
++                short[] idx = new short[n];
++                for (int i = 0; i < n; ++i) idx[i] = (short) tempStateIds[i];
++                this.stateIdxByte = null;
++                this.stateIdxShort = idx;
++                this.stateIdxInt = null;
++            } else {
++                this.stateIdxByte = null;
++                this.stateIdxShort = null;
++                this.stateIdxInt = tempStateIds;
++            }
++
++            if (fitsIntPos) {
++                int[] posArr = new int[n];
++                for (int i = 0; i < n; ++i) {
++                    BlockPos p = blocks.get(i).pos;
++                    posArr[i] = ((p.getX() + PACKED_INT_BIAS) & PACKED_INT_MASK)
++                            | (((p.getY() + PACKED_INT_BIAS) & PACKED_INT_MASK) << 10)
++                            | (((p.getZ() + PACKED_INT_BIAS) & PACKED_INT_MASK) << 20);
++                }
++                this.packedPosInt = posArr;
++                this.packedPosLong = null;
++                this.posFallback = null;
++            } else if (fitsLongPos) {
++                long[] posArr = new long[n];
++                for (int i = 0; i < n; ++i) {
++                    posArr[i] = blocks.get(i).pos.asLong();
++                }
++                this.packedPosInt = null;
++                this.packedPosLong = posArr;
++                this.posFallback = null;
++            } else {
++                BlockPos[] posArr = new BlockPos[n];
++                for (int i = 0; i < n; ++i) {
++                    posArr[i] = blocks.get(i).pos;
++                }
++                this.packedPosInt = null;
++                this.packedPosLong = null;
++                this.posFallback = posArr;
++            }
++
++            if (firstNbt == n) {
++                this.nbtStart = n;
++                this.nbtData = null;
++            } else if (nbtContiguousTail) {
++                this.nbtStart = firstNbt;
++                CompoundTag[] nbts = new CompoundTag[n - firstNbt];
++                for (int i = firstNbt; i < n; ++i) {
++                    nbts[i - firstNbt] = blocks.get(i).nbt;
++                }
++                this.nbtData = nbts;
++            } else {
++                this.nbtStart = -1;
++                CompoundTag[] nbts = new CompoundTag[n];
++                for (int i = 0; i < n; ++i) {
++                    nbts[i] = blocks.get(i).nbt;
++                }
++                this.nbtData = nbts;
++            }
++
++            this.blocksView = new BlocksView();
++        }
++
++        int posX(int index) {
++            if (this.packedPosInt != null) {
++                return (this.packedPosInt[index] & PACKED_INT_MASK) - PACKED_INT_BIAS;
++            } else if (this.packedPosLong != null) {
++                return BlockPos.getX(this.packedPosLong[index]);
++            }
++            return this.posFallback[index].getX();
++        }
++
++        int posY(int index) {
++            if (this.packedPosInt != null) {
++                return ((this.packedPosInt[index] >>> 10) & PACKED_INT_MASK) - PACKED_INT_BIAS;
++            } else if (this.packedPosLong != null) {
++                return BlockPos.getY(this.packedPosLong[index]);
++            }
++            return this.posFallback[index].getY();
++        }
++
++        int posZ(int index) {
++            if (this.packedPosInt != null) {
++                return ((this.packedPosInt[index] >>> 20) & PACKED_INT_MASK) - PACKED_INT_BIAS;
++            } else if (this.packedPosLong != null) {
++                return BlockPos.getZ(this.packedPosLong[index]);
++            }
++            return this.posFallback[index].getZ();
++        }
++
++        BlockPos posAtCoords(int x, int y, int z) {
++            return LocalPositions.at(x, y, z);
++        }
++
++        BlockPos posAt(int index) {
++            if (this.packedPosInt != null) {
++                int p = this.packedPosInt[index];
++                return LocalPositions.at(
++                        (p & PACKED_INT_MASK) - PACKED_INT_BIAS,
++                        ((p >>> 10) & PACKED_INT_MASK) - PACKED_INT_BIAS,
++                        ((p >>> 20) & PACKED_INT_MASK) - PACKED_INT_BIAS);
++            } else if (this.packedPosLong != null) {
++                long p = this.packedPosLong[index];
++                return LocalPositions.at(BlockPos.getX(p), BlockPos.getY(p), BlockPos.getZ(p));
++            }
++            return this.posFallback[index];
++        }
++
++        BlockState stateAt(int index) {
++            if (this.stateIdxByte != null) {
++                return this.stateTable[this.stateIdxByte[index] & 0xFF];
++            } else if (this.stateIdxShort != null) {
++                return this.stateTable[this.stateIdxShort[index] & 0xFFFF];
++            }
++            return this.stateTable[this.stateIdxInt[index]];
++        }
++
++        @Nullable CompoundTag nbtAt(int index) {
++            if (this.nbtData == null) {
++                return null;
++            }
++            if (this.nbtStart >= 0) {
++                int off = index - this.nbtStart;
++                return off >= 0 ? this.nbtData[off] : null;
++            }
++            return this.nbtData[index];
++        }
++
++        StructureTemplate.StructureBlockInfo infoAt(int index) {
++            return new StructureTemplate.StructureBlockInfo(this.posAt(index), this.stateAt(index), this.nbtAt(index));
++        }
++
++        final class BlocksView extends java.util.AbstractList<StructureTemplate.StructureBlockInfo> implements java.util.RandomAccess {
++            StructureTemplate.Palette owner() {
++                return Palette.this;
++            }
++
++            @Override
++            public StructureTemplate.StructureBlockInfo get(int index) {
++                if (index < 0 || index >= Palette.this.count) {
++                    throw new IndexOutOfBoundsException(index);
++                }
++                return Palette.this.infoAt(index);
++            }
++
++            @Override
++            public int size() {
++                return Palette.this.count;
++            }
+         }
+ 
+         public List<StructureTemplate.JigsawBlockInfo> jigsaws() {
+-            return (List) this.jigsaws.get();
++            List<StructureTemplate.JigsawBlockInfo> cached = this.cachedJigsaws;
++            if (cached == null) {
++                List<StructureTemplate.StructureBlockInfo> jigsawBlocks = this.blocks(Blocks.JIGSAW);
++                if (jigsawBlocks.isEmpty()) {
++                    cached = List.of();
++                } else {
++                    List<StructureTemplate.JigsawBlockInfo> parsed = new ArrayList<>(jigsawBlocks.size());
++                    for (int i = 0, len = jigsawBlocks.size(); i < len; ++i) {
++                        parsed.add(StructureTemplate.JigsawBlockInfo.parse(jigsawBlocks.get(i)));
++                    }
++                    cached = List.copyOf(parsed);
++                }
++                this.cachedJigsaws = cached;
++            }
++
++            return cached;
+         }
+ 
+         public List<StructureTemplate.StructureBlockInfo> blocks() {
+-            return this.blocks;
++            return this.blocksView;
+         }
+ 
+         public List<StructureTemplate.StructureBlockInfo> blocks(Block filter) {
+-            return (List) this.cache.computeIfAbsent(filter, (block1) -> {
+-                return (List) this.blocks.stream().filter((structuretemplate_structureblockinfo) -> {
+-                    return structuretemplate_structureblockinfo.state.is(block1);
+-                }).collect(Collectors.toList());
++            java.util.concurrent.ConcurrentHashMap<Block, List<StructureTemplate.StructureBlockInfo>> map = this.cache;
++            if (map == null) {
++                synchronized (this) {
++                    map = this.cache;
++                    if (map == null) {
++                        map = new java.util.concurrent.ConcurrentHashMap<>(4);
++                        this.cache = map;
++                    }
++                }
++            }
++            return map.computeIfAbsent(filter, (block1) -> {
++                // Fast-reject if no entry in this palette's stateTable matches the block
++                boolean hasAny = false;
++                for (int i = 0; i < this.stateTable.length; ++i) {
++                    if (this.stateTable[i].is(block1)) {
++                        hasAny = true;
++                        break;
++                    }
++                }
++                if (!hasAny) {
++                    return List.of();
++                }
++                List<StructureTemplate.StructureBlockInfo> out = new ArrayList<>();
++                for (int i = 0; i < this.count; ++i) {
++                    BlockState st = this.stateAt(i);
++                    if (st.is(block1)) {
++                        out.add(new StructureTemplate.StructureBlockInfo(this.posAt(i), st, this.nbtAt(i)));
++                    }
++                }
++                return out;
+             });
+         }
+     }

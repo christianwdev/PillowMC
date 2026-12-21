@@ -2,6 +2,18 @@ import { Link } from 'react-router'
 import { articles, asset } from './content'
 import { Benchmarks, Estimator } from './Benchmarks'
 import { Downloads } from './Downloads'
+import { BenchmarkConsole } from './BenchmarkConsole'
+import { CopyBlock } from './CopyBlock'
+import data from './data/benchmarks.json'
+import { launchCommand } from './tools.mjs'
+
+const latest = data.versions[0].minecraft
+const quickStart = launchCommand({
+  platform: 'unix',
+  heap: '4G',
+  profile: 'auto',
+  jar: `pillowmc-${latest}.jar`,
+})
 
 const features = [
   [
@@ -34,43 +46,46 @@ export function Home() {
   return (
     <div className="wrap home">
       <div className="hero">
-        <div>
-          <span className="eyebrow">
-            <i /> Minecraft Java Edition
-          </span>
+        <div className="intro">
+          <div className="compat">
+            <span>MC {data.versions.map((v) => v.minecraft).join(' · ')}</span>
+            <span>Zero-Flag Drop-In</span>
+          </div>
           <h1>
-            A faster home
-            <br />
-            for <em>your world.</em>
+            Pillow<span>MC</span>
           </h1>
+          <p className="pitch">A faster, lighter Minecraft server.</p>
           <p>
-            PillowMC is a drop-in replacement for Spigot. Run your Minecraft server with less memory and keep
-            the worlds and plugins you love.
+            Swap your Spigot JAR and keep your worlds, plugins, and redstone builds. Start faster, explore new
+            terrain sooner, and use less memory.
           </p>
-          <div className="row">
+          <div className="actions">
             <a className="button primary" href="#downloads">
-              ↓ Download 26.4.1
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" />
+              </svg>
+              {`Download ${latest}`}
             </a>
-            <Link className="button" to="/wiki">
-              Read the wiki →
+            <a className="button" href="#benchmarks">
+              See benchmarks
+            </a>
+            <Link className="inline" to="/wiki">
+              Read the Wiki →
             </Link>
           </div>
+          <CopyBlock>{quickStart}</CopyBlock>
         </div>
-        <div className="land" aria-hidden="true">
-          <svg viewBox="0 0 460 290" fill="currentColor">
-            <defs>
-              <path id="cloud" d="M0 12h8V6h10V0h14v5h7v7h13v6H0z" />
-            </defs>
-            <use href="#cloud" x="27" y="64" />
-            <use href="#cloud" x="350" y="20" />
-            <use href="#cloud" x="383" y="99" />
-            <path
-              className="stars"
-              d="M128 38h4v5h5v4h-5v5h-4v-5h-5v-4h5zM323 62h3v4h4v3h-4v4h-3v-4h-4v-3h4zM68 100h4v4h-4zM286 23h4v4h-4zM413 163h4v4h-4z"
-            />
-          </svg>
-          <img src={asset('terrain.svg')} width="462" height="278" alt="" />
-        </div>
+        <BenchmarkConsole />
       </div>
       <section id="why">
         <h2>Why PillowMC?</h2>

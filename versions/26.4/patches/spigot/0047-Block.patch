@@ -1,0 +1,84 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/Block.java b/src/main/java/net/minecraft/world/level/block/Block.java
+index d5c75fb42..6965b6104 100644
+--- a/src/main/java/net/minecraft/world/level/block/Block.java
++++ b/src/main/java/net/minecraft/world/level/block/Block.java
+@@ -83,7 +83,27 @@ public class Block extends BlockBehaviour implements ItemLike {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final Holder.Reference<Block> builtInRegistryHolder;
+-    public static final IdMapper<BlockState> BLOCK_STATE_REGISTRY = new IdMapper<BlockState>();
++    // PillowMC start - enforce deferred BlockStateBase.initCache() publication on direct BLOCK_STATE_REGISTRY access
++    public static final IdMapper<BlockState> BLOCK_STATE_REGISTRY = new IdMapper<BlockState>() {
++        @Override
++        public @Nullable BlockState byId(int id) {
++            Blocks.PillowDeferredCache.ensureReady();
++            return super.byId(id);
++        }
++
++        @Override
++        public java.util.Iterator<BlockState> iterator() {
++            Blocks.PillowDeferredCache.ensureReady();
++            return super.iterator();
++        }
++
++        @Override
++        public int size() {
++            Blocks.PillowDeferredCache.ensureReady();
++            return super.size();
++        }
++    };
++    // PillowMC end
+     public static final StreamCodec<RegistryFriendlyByteBuf, BlockState> BLOCK_STATE_REGISTRY_STREAM_CODEC;
+     private static final LoadingCache<VoxelShape, Boolean> SHAPE_FULL_BLOCK_CACHE;
+     public static final int UPDATE_NEIGHBORS = 1;
+@@ -106,6 +126,9 @@ public class Block extends BlockBehaviour implements ItemLike {
+     protected final StateDefinition<Block, BlockState> stateDefinition;
+     private BlockState defaultBlockState;
+     private @Nullable Item item;
++    // PillowMC: O(1) direct Bukkit Material and CraftBlockData factory caches on Block
++    public org.bukkit.@Nullable Material pillowBukkitMaterial;
++    public com.google.common.base.@Nullable Function<BlockState, org.bukkit.craftbukkit.block.data.CraftBlockData> pillowBlockDataFactory;
+     private static final int CACHE_SIZE = 256;
+     private static final ThreadLocal<Object2ByteLinkedOpenHashMap<Block.ShapePairKey>> OCCLUSION_CACHE;
+ 
+@@ -120,6 +143,9 @@ public class Block extends BlockBehaviour implements ItemLike {
+     }
+ 
+     public static BlockState stateById(int idWithData) {
++        // PillowMC start - block external consumers until deferred BlockStateBase.initCache() finishes
++        Blocks.PillowDeferredCache.ensureReady();
++        // PillowMC end
+         BlockState blockstate = (BlockState) Block.BLOCK_STATE_REGISTRY.byId(idWithData);
+ 
+         return blockstate == null ? Blocks.AIR.defaultBlockState() : blockstate;
+@@ -320,6 +346,10 @@ public class Block extends BlockBehaviour implements ItemLike {
+     }
+ 
+     public static boolean isShapeFullBlock(VoxelShape shape) {
++        // Sculk spreading checks the same two faces from many generation workers.
++        // Even a cache hit enqueues an access in the shared eviction queue.
++        if (shape == Shapes.block()) return true;
++        if (shape == Shapes.empty()) return false;
+         return (Boolean) Block.SHAPE_FULL_BLOCK_CACHE.getUnchecked(shape);
+     }
+ 
+@@ -494,6 +524,9 @@ public class Block extends BlockBehaviour implements ItemLike {
+     protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {}
+ 
+     public StateDefinition<Block, BlockState> getStateDefinition() {
++        // PillowMC start - block external consumers until deferred BlockStateBase.initCache() finishes
++        Blocks.PillowDeferredCache.ensureReady();
++        // PillowMC end
+         return this.stateDefinition;
+     }
+ 
+@@ -502,6 +535,9 @@ public class Block extends BlockBehaviour implements ItemLike {
+     }
+ 
+     public final BlockState defaultBlockState() {
++        // PillowMC start - block external consumers until deferred BlockStateBase.initCache() finishes
++        Blocks.PillowDeferredCache.ensureReady();
++        // PillowMC end
+         return this.defaultBlockState;
+     }
+ 

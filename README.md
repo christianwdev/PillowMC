@@ -1,16 +1,17 @@
 # PillowMC
 
-PillowMC is a performance-focused fork of **Spigot** supporting **Minecraft `26.4.1` (default), `26.3`, `26.2`, `26.1.2`, and `1.21.11`**. It cuts boot time, tick time, and RAM usage while preserving Minecraft world generation, Spigot behavior, and Bukkit plugin compatibility—from multi-core Ryzen servers down to a Raspberry Pi 4.
+PillowMC is a performance-focused fork of **Spigot** supporting **Minecraft `26.4.1` (default), `26.4`, `26.3`, `26.2`, `26.1.2`, and `1.21.11`**. It cuts boot time, tick time, and RAM usage while preserving Minecraft world generation, Spigot behavior, and Bukkit plugin compatibility—from multi-core Ryzen servers down to a Raspberry Pi 4.
 
 [Homepage & Downloads](https://pillowmc.net/) · [PillowMC Wiki](https://pillowmc.net/wiki) · [Supported versions](#supported-versions) · [Build from source](#build-from-source) · [Configuration & commands](#configuration-and-commands) · [Release process](docs/release-process.md) · [Multi-version guide](docs/multi-version.md) · [Auditor guide](docs/auditor-guide.md) · [Development guide](docs/development.md)
 
 ## Supported versions
 
-All five active versions share PillowMC’s full optimization stack (AutoRAM, zero-flag Auto-AOT on Linux/macOS/Windows for JDK 25+, bundled native AVX2/AVX-512/NEON SIMD + MIT `libdeflate v1.27` + Mbed TLS 3.6 LTS hardware AES-128/CFB8, double-precision Y-slice SIMD & interval cell pruning on pre-26.3, split-band terrain/surface builders, pooled bulk-packed biomes, batch-parallel `/forceload`, `Beardifier` LUTs, cross-player chunk packet sharing, and cross-version parity checks), Developer Experience APIs (`common-api`, 13 Spigot-API extensions, zero-overhead DX events, `/pillow plugins`), and automated release safety gates (`worldRoundTrip`, `crashRecovery`, `killSwitches`, `productionBootstrap`):
+All six active versions share PillowMC’s full optimization stack (AutoRAM, zero-flag Auto-AOT on Linux/macOS/Windows for JDK 25+, bundled native AVX2/AVX-512/NEON SIMD + MIT `libdeflate v1.27` + Mbed TLS 3.6 LTS hardware AES-128/CFB8, double-precision Y-slice SIMD & interval cell pruning on pre-26.3, split-band terrain/surface builders, pooled bulk-packed biomes, batch-parallel `/forceload`, `Beardifier` LUTs, cross-player chunk packet sharing, and cross-version parity checks), Developer Experience APIs (`common-api`, 13 Spigot-API extensions, zero-overhead DX events, `/pillow plugins`), and automated release safety gates (`worldRoundTrip`, `crashRecovery`, `killSwitches`, `productionBootstrap`):
 
 | Minecraft | Java | Audited Files | Status |
 | --- | --- | ---: | --- |
 | **`26.4.1`** *(default)* | JDK 25+ | 408 / 408 | Active (Stable) |
+| **`26.4`** | JDK 25+ | 408 / 408 | Active (Stable) |
 | **`26.3`** | JDK 25+ | 402 / 402 | Active (Stable) |
 | **`26.2`** | JDK 25+ | 353 / 353 | Active (Stable) |
 | **`26.1.2`** | JDK 25+ | 353 / 353 | Active (Stable) |
@@ -93,30 +94,32 @@ Grant `pillowmc.admin` to authorize all `/pillow` subcommands. [Estimate chunk c
 
 Explore interactive charts and standalone posters on the [PillowMC homepage](https://pillowmc.net/) and full methodology in the [Benchmarks Wiki](https://pillowmc.net/wiki/benchmarks).
 
-### All 5 Active Versions — World Generation Shootout (Ryzen 9 9900X)
+### All 6 Active Versions — World Generation Shootout (Ryzen 9 9900X)
 
 Measured apples-to-apples on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, `-Xms6G -Xmx6G`, seed `114862964781274189`, `sync-chunk-writes=false`, zero user tuning flags; raw report in [all5_ryzen_9900x.json](benchmarks/results/all5_ryzen_9900x.json)) generating **99,331 chunks per version** (`r=1024` warm-up + `r=2048` 66,049-chunk sustained run + `r=1024` 16,641-chunk follow-up) with 100% Vanilla & Spigot parity verified and **0 server errors**:
 
 | Minecraft | Java | Boot (`Done`) | `r=2048` (66,049 chunks) | `r=1024` (16,641 chunks) | World Disk (99,331 ch) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | **`26.4.1`** *(default)* | JDK 25 | **1.06 s** | **15.52 s (4,255.8 ch/s)** | **3.93 s (4,234.5 ch/s)** | 1,145.5 MiB |
+| **`26.4`** | JDK 25 | **1.09 s** | **15.27 s (4,326.5 ch/s)** | **3.80 s (4,384.0 ch/s)** | 1,145.5 MiB |
 | **`26.3`** | JDK 25 | **1.19 s** | **18.52 s (3,567.1 ch/s)** | **4.46 s (3,730.9 ch/s)** | 1,045.1 MiB |
 | **`26.2`** | JDK 25 | **1.49 s** | **36.79 s (1,795.5 ch/s)** | **9.11 s (1,826.4 ch/s)** | 1,050.9 MiB |
 | **`26.1.2`** | JDK 25 | **1.43 s** | **35.69 s (1,850.5 ch/s)** | **9.00 s (1,849.3 ch/s)** | 1,049.7 MiB |
 | **`1.21.11`** | JDK 21 | **1.52 s** | **36.57 s (1,806.0 ch/s)** | **9.28 s (1,793.8 ch/s)** | 1,052.6 MiB |
 
-*(Minecraft `26.3+` uses Mojang’s 32-bit `float` `DensityVolume` pipeline while `26.2`/`26.1.2`/`1.21.11` use Mojang’s 64-bit `double` `NoiseChunk` pipeline. Stock Spigot generates ~262 ch/s on the same host — PillowMC runs **16.2× faster** on `26.4.1`, **13.6× faster** on `26.3`, and **~7× faster** on `26.2`/`26.1.2`/`1.21.11` with bit-exact parity.)*
+*(Minecraft `26.3+` uses Mojang’s 32-bit `float` `DensityVolume` pipeline while `26.2`/`26.1.2`/`1.21.11` use Mojang’s 64-bit `double` `NoiseChunk` pipeline. Stock Spigot `26.4.1` measured **250.7 ch/s** on the same host and seed — PillowMC runs **17.0× faster** on `26.4.1`, **17.3× faster** on `26.4`, **14.2× faster** on `26.3`, and **~7.2× faster** on `26.2`/`26.1.2`/`1.21.11` with bit-exact parity.)*
 
-### Boot & Memory vs Stock Spigot (Ryzen 9 9900X)
+### Minecraft 26.4.1 vs Stock Spigot 26.4.1 (Ryzen 9 9900X)
 
-Measured on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 25, zero user flags — default Auto-AOT, AutoRAM, and bundled native AVX2 SIMD + `libdeflate v1.27` + Mbed TLS AES):
+Measured head-to-head on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 25, zero user flags — default Auto-AOT, AutoRAM, and bundled native AVX2 SIMD + `libdeflate v1.27` + Mbed TLS AES; raw data in [showcase_2641_ryzen_9900x.json](benchmarks/results/showcase_2641_ryzen_9900x.json)):
 
-| Workload (Ryzen 9 9900X) | PillowMC 26.4.1 | Stock Spigot | Improvement |
+| Workload (Minecraft 26.4.1 · Ryzen 9 9900X) | PillowMC 26.4.1 | Stock Spigot 26.4.1 | Improvement |
 | --- | ---: | ---: | ---: |
-| Warm saved-world boot (Auto-AOT · `-Xmx2G`) | **1.36 s** (`Done 0.06 s`) | 3.64 s (`Done 0.17 s`) | **2.7× faster warm boot** |
-| Fresh-world warm boot (Auto-AOT · `-Xmx2G`) | **1.85 s** | 5.24 s | **2.8× faster fresh-world boot** |
-| Settled idle memory (`-Xmx2G`) | **350.7 MiB RSS** | 778.6 MiB RSS | **−55.0% idle RAM** |
-| Low-heap idle memory (`-Xmx512M`) | **366.1 MiB RSS** | 730.4 MiB RSS | **−49.9% low-heap RAM** |
+| World generation (`r=2048` vs 4,096-chunk tiled) | **4,255.8 ch/s** | 250.7 ch/s | **17.0× faster** |
+| Warm saved-world boot (Auto-AOT · `-Xmx2G`) | **1.50 s** (`Done 0.08 s`) | 3.69 s (`Done 0.26 s`) | **2.47× faster warm boot** |
+| Settled idle memory (`-Xmx2G`) | **366.3 MiB RSS** | 853.7 MiB RSS | **−57.1% idle RAM** |
+| Low-heap warm boot (`-Xmx512M`) | **1.46 s** (`Done 0.07 s`) | 3.78 s (`Done 0.36 s`) | **2.59× faster low-heap boot** |
+| Low-heap idle memory (`-Xmx512M`) | **368.9 MiB RSS** | 695.9 MiB RSS | **−47.0% low-heap RAM** |
 
 ### Zero-Config AutoRAM, Boot & Swarm Verification (26.3 · Waves 4.1–6)
 
@@ -170,7 +173,7 @@ Rates are **saved chunks per second** on Minecraft 26.3 with the same Ryzen 9 99
 
 ## Development
 
-PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/](versions/), registered in [versions.json](versions.json), **1,864/1,864** audited files across all 5 active versions with automated cross-version optimization parity checks). After building, run `node scripts/audit-report.mjs --all --check`, `node scripts/test.mjs` (**58 Java verifiers**, **95 JS tests**), and `node scripts/release-validate.mjs --version=26.4.1 --profile=quick` (world round-trip & rollback, `SIGKILL` crash recovery, kill-switches, and production bootstrap) with Node.js 22 and JDK 25 (JDK 21+ for `1.21.11`). See the [Release Validation & RC Process](docs/release-process.md), [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://pillowmc.net/wiki/developers), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
+PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/](versions/), registered in [versions.json](versions.json), **2,272/2,272** audited files across all 6 active versions with automated cross-version optimization parity checks). After building, run `node scripts/audit-report.mjs --all --check`, `node scripts/test.mjs` (**58 Java verifiers**, **96 JS tests**), and `node scripts/release-validate.mjs --version=26.4.1 --profile=quick` (world round-trip & rollback, `SIGKILL` crash recovery, kill-switches, and production bootstrap) with Node.js 22 and JDK 25 (JDK 21+ for `1.21.11`). See the [Release Validation & RC Process](docs/release-process.md), [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://pillowmc.net/wiki/developers), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
 
 ## License
 

@@ -1,0 +1,115 @@
+diff --git a/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java b/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
+index 272491f4a..73121ec57 100644
+--- a/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
++++ b/src/main/java/net/minecraft/world/entity/ai/goal/TemptGoal.java
+@@ -36,6 +36,8 @@ public class TemptGoal extends Goal {
+     private int calmDown;
+     private boolean isRunning;
+     private final Predicate<ItemStack> items;
++    private final Predicate<LivingEntity> cachedShouldFollow = this::shouldFollow;
++    private final boolean pillowPureItemPredicate;
+     private final boolean canScare;
+     private final double stopDistance;
+ 
+@@ -47,10 +49,18 @@ public class TemptGoal extends Goal {
+         this((Mob) mob, speedModifier, items, canScare, stopDistance);
+     }
+ 
++    private static boolean isTrustedVanillaEntityClass(Class<?> cls) {
++        return cls.getClassLoader() == TemptGoal.class.getClassLoader()
++                && cls.getName().startsWith("net.minecraft.world.entity.");
++    }
++
+     private TemptGoal(Mob mob, double speedModifier, Predicate<ItemStack> items, boolean canScare, double stopDistance) {
+         this.mob = mob;
+         this.speedModifier = speedModifier;
+         this.items = items;
++        this.pillowPureItemPredicate = isTrustedVanillaEntityClass(this.getClass())
++                && isTrustedVanillaEntityClass(items.getClass())
++                && isTrustedVanillaEntityClass(mob.getClass());
+         this.canScare = canScare;
+         this.stopDistance = stopDistance;
+         this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+@@ -65,7 +75,13 @@ public class TemptGoal extends Goal {
+             --this.calmDown;
+             return false;
+         } else {
+-            this.player = getServerLevel((Entity) this.mob).getNearestPlayer(this.targetingConditions.range(this.mob.getAttributeValue(Attributes.TEMPT_RANGE)), this.mob);
++            // PillowMC: check distance before shouldFollow() item-tag tests for pure vanilla item predicates (exact Vanilla fallback for arbitrary/plugin predicates)
++            net.minecraft.server.level.ServerLevel serverLevel = getServerLevel((Entity) this.mob);
++            double range = this.mob.getAttributeValue(Attributes.TEMPT_RANGE);
++            this.targetingConditions.range(range);
++            this.player = this.pillowPureItemPredicate
++                    ? findNearestTemptingPlayer(serverLevel, range)
++                    : serverLevel.getNearestPlayer(this.targetingConditions, this.mob);
+             // CraftBukkit start
+             if (this.player != null) {
+                 EntityTargetLivingEntityEvent event = CraftEventFactory.callEntityTargetLivingEvent(this.mob, this.player, EntityTargetEvent.TargetReason.TEMPT);
+@@ -79,6 +95,67 @@ public class TemptGoal extends Goal {
+         }
+     }
+ 
++    private @Nullable Player findNearestTemptingPlayer(net.minecraft.server.level.ServerLevel serverLevel, double range) {
++        java.util.List<net.minecraft.server.level.ServerPlayer> players = serverLevel.players();
++        int n = players.size();
++        if (n == 0) {
++            return null;
++        }
++        double mx = this.mob.getX();
++        double my = this.mob.getY();
++        double mz = this.mob.getZ();
++        double unitMax = range > 0.0D ? Math.max(range, 2.0D) : Double.POSITIVE_INFINITY;
++        double unitMaxSqr = unitMax * unitMax;
++        if (n > 8
++                && serverLevel.getClass() == net.minecraft.server.level.ServerLevel.class
++                && serverLevel.canUseStandardPlayerGridForDespawn()
++                && !net.minecraft.world.item.component.MobVisibility.ANY_OUTSIDE_UNIT_RANGE
++                && !net.minecraft.world.item.component.MobVisibility.ANY_NON_FINITE
++                && range > 0.0D && range <= 64.0D
++                && Double.isFinite(mx) && Double.isFinite(my) && Double.isFinite(mz)
++                && Math.abs(mx) < 3.0E7D && Math.abs(mz) < 3.0E7D) {
++            return serverLevel.findNearestTemptingPlayerInGrid(this.mob, mx, my, mz, range, unitMax, unitMaxSqr, this.cachedShouldFollow);
++        }
++        double wideMax = range > 0.0D ? Math.max(range * 10.0D, 2.0D) : Double.POSITIVE_INFINITY;
++        double wideMaxSqr = wideMax * wideMax;
++        double bestDist = -1.0D;
++        Player best = null;
++        for (int i = 0; i < n; ++i) {
++            net.minecraft.server.level.ServerPlayer candidate = players.get(i);
++            if (!candidate.canBeSeenByAnyone()) {
++                continue;
++            }
++            double dx = candidate.getX() - mx;
++            double dy = candidate.getY() - my;
++            double dz = candidate.getZ() - mz;
++            double d2 = dx * dx + dy * dy + dz * dz;
++            if (bestDist != -1.0D && d2 >= bestDist) {
++                continue;
++            }
++            if (range > 0.0D && d2 > unitMaxSqr && candidate.getClass() == net.minecraft.server.level.ServerPlayer.class) {
++                // Only equipment can extend the unit bound. Non-finite visibility can bypass the usual 10x cap.
++                if (!net.minecraft.world.item.component.MobVisibility.ANY_OUTSIDE_UNIT_RANGE
++                        || (!net.minecraft.world.item.component.MobVisibility.ANY_NON_FINITE && d2 > wideMaxSqr)
++                        || candidate.getNonEmptyEquipmentMask() == 0) {
++                    continue;
++                }
++            }
++            if (!this.shouldFollow(candidate)) {
++                continue;
++            }
++            if (range > 0.0D) {
++                double vis = candidate.getVisibilityPercent(serverLevel, this.mob);
++                double eff = Math.max(range * vis, 2.0D);
++                if (d2 > eff * eff) {
++                    continue;
++                }
++            }
++            bestDist = d2;
++            best = candidate;
++        }
++        return best;
++    }
++
+     private boolean shouldFollow(LivingEntity player) {
+         return this.items.test(player.getMainHandItem()) || this.items.test(player.getOffhandItem());
+     }

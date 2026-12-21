@@ -1,0 +1,65 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
+index e618d662e..22a02bffc 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/BrewingStandBlockEntity.java
+@@ -70,7 +70,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+     private NonNullList<ItemStack> items;
+     public int brewTime;
+     private int totalBrewTime;
+-    private boolean[] lastPotionCount;
++    private int lastPotionMask = -1; // PillowMC: 3-bit mask replacing per-tick boolean[3] allocation
+     private Item ingredient;
+     public int fuel;
+     private int totalFuel;
+@@ -233,7 +233,6 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+             setChanged(level, pos, selfState);
+         }
+ 
+-        boolean flag = isBrewable(level, entity);
+         boolean flag1 = entity.brewTime > 0;
+         ItemStack itemstack2 = entity.items.get(3);
+ 
+@@ -242,6 +241,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+         entity.lastTick = MinecraftServer.currentTick;
+ 
+         if (flag1) {
++            boolean flag = isBrewable(level, entity);
+             entity.brewTime -= elapsedTicks;
+             boolean flag2 = entity.brewTime <= 0; // == -> <=
+             // CraftBukkit end
+@@ -253,7 +253,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+             }
+ 
+             setChanged(level, pos, selfState);
+-        } else if (flag && entity.fuel > 0) {
++        } else if (entity.fuel > 0 && isBrewable(level, entity)) {
+             float f = entity.speedMultiplier > 0.0F ? entity.speedMultiplier : 1.0F;
+ 
+             --entity.fuel;
+@@ -267,10 +267,14 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+             setChanged(level, pos, selfState);
+         }
+ 
+-        boolean[] aboolean = entity.getPotionBits();
++        // PillowMC: 3-bit potion mask avoids allocating boolean[3] every tick; re-read live entity.items after callbacks
++        NonNullList<ItemStack> liveItems = entity.items;
++        int potionMask = (liveItems.get(0).isEmpty() ? 0 : 1)
++            | (liveItems.get(1).isEmpty() ? 0 : 2)
++            | (liveItems.get(2).isEmpty() ? 0 : 4);
+ 
+-        if (!Arrays.equals(aboolean, entity.lastPotionCount)) {
+-            entity.lastPotionCount = aboolean;
++        if (potionMask != entity.lastPotionMask) {
++            entity.lastPotionMask = potionMask;
+             BlockState blockstate1 = selfState;
+ 
+             if (!(selfState.getBlock() instanceof BrewingStandBlock)) {
+@@ -278,7 +282,7 @@ public class BrewingStandBlockEntity extends BaseContainerBlockEntity implements
+             }
+ 
+             for (int i = 0; i < BrewingStandBlock.HAS_BOTTLE.length; ++i) {
+-                blockstate1 = (BlockState) blockstate1.setValue(BrewingStandBlock.HAS_BOTTLE[i], aboolean[i]);
++                blockstate1 = (BlockState) blockstate1.setValue(BrewingStandBlock.HAS_BOTTLE[i], (potionMask & (1 << i)) != 0);
+             }
+ 
+             level.setBlock(pos, blockstate1, 2);

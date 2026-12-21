@@ -1,0 +1,180 @@
+diff --git a/src/main/java/net/minecraft/world/entity/Mob.java b/src/main/java/net/minecraft/world/entity/Mob.java
+index c4ba2d677..11620e638 100644
+--- a/src/main/java/net/minecraft/world/entity/Mob.java
++++ b/src/main/java/net/minecraft/world/entity/Mob.java
+@@ -157,7 +157,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     private DropChances dropChances;
+     private boolean canPickUpLoot;
+     public boolean persistenceRequired;
+-    private final Map<PathType, Float> pathfindingMalus;
++    private static final int PATH_TYPE_COUNT = PathType.values().length;
++    private float @Nullable [] pathfindingMalus;
++    private long pathfindingMalusMask;
+     public Optional<ResourceKey<LootTable>> lootTable;
+     public long lootTableSeed;
+     private Leashable.@Nullable LeashData leashData;
+@@ -165,13 +167,34 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     private int homeRadius;
+ 
+     public boolean aware = true; // CraftBukkit
++    // PillowMC: O(1) tracked-in-ServerLevel state + owned PathNavigation reference for sendBlockUpdated()
++    public boolean pillowNavigatingTracked;
++    public @Nullable PathNavigation pillowRegisteredNav;
++
++    private static final ClassValue<Boolean> PILLOW_STANDARD_GET_NAV = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            try {
++                return type.getMethod("getNavigation").getDeclaringClass() == Mob.class;
++            } catch (NoSuchMethodException | LinkageError | SecurityException ex) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
++    public boolean pillowUsesStandardGetNavigation() {
++        return PILLOW_STANDARD_GET_NAV.get(this.getClass());
++    }
++
++    public PathNavigation pillowOwnNavigation() {
++        return this.navigation;
++    }
+ 
+     protected Mob(EntityType<? extends Mob> type, Level level) {
+         super(type, level);
+         this.dropChances = DropChances.DEFAULT;
+         this.canPickUpLoot = false;
+         this.persistenceRequired = false;
+-        this.pathfindingMalus = new EnumMap(PathType.class);
+         this.lootTable = Optional.empty();
+         this.homePosition = BlockPos.ZERO;
+         this.homeRadius = -1;
+@@ -219,13 +242,20 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             mob = this;
+         }
+ 
+-        Float ofloat = (Float) mob.pathfindingMalus.get(pathType);
+-
+-        return ofloat == null ? pathType.getMalus() : ofloat;
++        int ord = pathType.ordinal();
++        if (mob.pathfindingMalus != null && (mob.pathfindingMalusMask & (1L << ord)) != 0L) {
++            return mob.pathfindingMalus[ord];
++        }
++        return pathType.getMalus();
+     }
+ 
+     public void setPathfindingMalus(PathType pathType, float cost) {
+-        this.pathfindingMalus.put(pathType, cost);
++        if (this.pathfindingMalus == null) {
++            this.pathfindingMalus = new float[PATH_TYPE_COUNT];
++        }
++        int ord = pathType.ordinal();
++        this.pathfindingMalus[ord] = cost;
++        this.pathfindingMalusMask |= 1L << ord;
+     }
+ 
+     public void onPathfindingStart() {}
+@@ -605,7 +635,7 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             if (this.canPickUpLoot() && this.isAlive() && !this.dead && (Boolean) serverlevel.getGameRules().get(GameRules.MOB_GRIEFING)) {
+                 Vec3i vec3i = this.getPickupReach();
+ 
+-                for (ItemEntity itementity : this.level().getEntitiesOfClass(ItemEntity.class, this.getBoundingBox().inflate((double) vec3i.getX(), (double) vec3i.getY(), (double) vec3i.getZ()))) {
++                for (ItemEntity itementity : serverlevel.getEntitiesOfClassOrEmpty(ItemEntity.class, this.getBoundingBox().inflate((double) vec3i.getX(), (double) vec3i.getY(), (double) vec3i.getZ()), (item) -> !item.isRemoved() && !item.getItem().isEmpty() && !item.hasPickUpDelay())) {
+                     if (!itementity.isRemoved() && !itementity.getItem().isEmpty() && !itementity.hasPickUpDelay() && this.wantsToPickUp(serverlevel, itementity.getItem())) {
+                         this.pickUpItem(serverlevel, itementity);
+                     }
+@@ -639,11 +669,13 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     private boolean isSunBurnTick() {
+         if (!this.level().isClientSide() && (Boolean) this.level().environmentAttributes().getValue(EnvironmentAttributes.MONSTERS_BURN, this.position())) {
+             float f = this.getLightLevelDependentMagicValue();
+-            BlockPos blockpos = BlockPos.containing(this.getX(), this.getEyeY(), this.getZ());
+-            boolean flag = this.isInWaterOrRain() || this.isInPowderSnow || this.wasInPowderSnow;
+ 
+-            if (f > 0.5F && this.random.nextFloat() * 30.0F < (f - 0.4F) * 2.0F && !flag && this.level().canSeeSky(blockpos)) {
+-                return true;
++            if (f > 0.5F && this.random.nextFloat() * 30.0F < (f - 0.4F) * 2.0F) {
++                boolean flag = this.isInWaterOrRain() || this.isInPowderSnow || this.wasInPowderSnow;
++
++                if (!flag && this.level().canSeeSky(BlockPos.containing(this.getX(), this.getEyeY(), this.getZ()))) {
++                    return true;
++                }
+             }
+         }
+ 
+@@ -839,12 +871,66 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         return this.isPassenger() || this.isLeashed();
+     }
+ 
++    private static final ClassValue<Boolean> PILLOW_NEVER_DESPAWN_FAR = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            try {
++                return type.getMethod("removeWhenFarAway", double.class).getDeclaringClass() == net.minecraft.world.entity.animal.Animal.class;
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
++    private static final ClassValue<Boolean> PILLOW_STANDARD_DESPAWN_ENTITY = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            try {
++                return type.getMethod("position").getDeclaringClass() == Entity.class
++                        && type.getMethod("distanceToSqr", Entity.class).getDeclaringClass() == Entity.class
++                        && type.getMethod("distanceToSqr", double.class, double.class, double.class).getDeclaringClass() == Entity.class
++                        && type.getMethod("distanceToSqr", Vec3.class).getDeclaringClass() == Entity.class
++                        && type.getMethod("getType").getDeclaringClass() == Entity.class;
++            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
+     @Override
+     public void checkDespawn() {
+         if (this.level().getDifficulty() == Difficulty.PEACEFUL && !this.getType().isAllowedInPeaceful()) {
+             this.discard(EntityRemoveEvent.Cause.DESPAWN); // CraftBukkit - add Bukkit remove cause
+         } else {
+             boolean flag = this.isPersistenceRequired() || this.requiresCustomPersistence();
++            if (this.level().getClass() == ServerLevel.class
++                    && (flag || this.noActionTime <= 600)
++                    && PILLOW_STANDARD_DESPAWN_ENTITY.get(this.getClass())) {
++                ServerLevel sl = (ServerLevel) this.level();
++                if (sl.players().isEmpty()) {
++                    return;
++                }
++                double mx = this.getX();
++                double my = this.getY();
++                double mz = this.getZ();
++                EntityType<?> entityType = this.getType();
++                if (sl.canUseStandardPlayerGridForDespawn()
++                        && entityType.getClass() == EntityType.class
++                        && Double.isFinite(mx) && Double.isFinite(my) && Double.isFinite(mz)) {
++                    MobCategory cat = entityType.getCategory();
++                    int k = cat.getNoDespawnDistance();
++                    if (k >= 0 && k <= cat.getDespawnDistance()) {
++                        int l = k * k;
++                        if (sl.hasNearbyNonSpectatorPlayer(mx, my, mz, (double) k, (double) l)) {
++                            this.noActionTime = 0;
++                            return;
++                        }
++                        if (flag || PILLOW_NEVER_DESPAWN_FAR.get(this.getClass())) {
++                            return;
++                        }
++                    }
++                }
++            }
+             Entity entity = this.level().getNearestPlayer(this, -1.0D);
+ 
+             if (entity != null) {
+@@ -872,6 +958,9 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+     @Override
+     protected final void serverAiStep() {
+         ++this.noActionTime;
++        if (this.pillowNavigatingTracked && this.navigation != this.pillowRegisteredNav && this.level() instanceof ServerLevel sl) {
++            sl.pillowReconcileMobNavigation(this);
++        }
+         if (!this.aware) return; // CraftBukkit
+         ProfilerFiller profilerfiller = Profiler.get();
+ 

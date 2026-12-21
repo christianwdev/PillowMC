@@ -17,7 +17,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.equal(catalog.workflow, base + '/blob/main/.github/workflows/release.yml');
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
-  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.4.1', '26.3', '26.2', '26.1.2', '1.21.11']);
+  assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.4.1', '26.4', '26.3', '26.2', '26.1.2', '1.21.11']);
   assert.equal(catalog.versions[0].latest.commit, '530d234');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
@@ -33,7 +33,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
 });
 
 test('Release list accepts matching server assets only and preserves published checksums', () => {
-  const version = catalog.versions[1], tag = 'v26.3-b1', sha = 'f'.repeat(64);
+  const version = catalog.versions.find(v => v.minecraft === '26.3'), tag = 'v26.3-b1', sha = 'f'.repeat(64);
   const name = 'pillowmc-26.3-' + tag + '.jar';
   const url = catalog.releases + '/download/' + tag + '/' + name;
   const jar = {name, browser_download_url:url, digest:'sha256:' + sha, state:'uploaded'};
@@ -60,19 +60,20 @@ test('Release list accepts matching server assets only and preserves published c
   assert.equal(partial.checksum, url + '.sha256');
 });
 
-test('Baked-in published snapshot resolves latest tags and verified JAR downloads for all 5 versions', () => {
-  assert.ok(Array.isArray(catalog.published) && catalog.published.length >= 5);
+test('Baked-in published snapshot resolves latest tags and verified JAR downloads for all 6 versions', () => {
+  assert.ok(Array.isArray(catalog.published) && catalog.published.length >= 6);
   const latest = downloads.latestBuildsByVersion(catalog.published, catalog.repo, catalog.versions);
   for (const v of catalog.versions) {
     const build = latest[v.minecraft];
     assert.ok(build, 'Missing published build for MC ' + v.minecraft);
-    assert.match(build.tag, new RegExp('^v' + v.minecraft.replaceAll('.', '\\.') + '(?:\\.\\d+)?$'));
+    assert.match(build.tag, new RegExp('^v' + v.minecraft.replaceAll('.', '\\.') + '(?:\\.\\d+|-rc\\d+)?$'));
     assert.match(build.sha, /^[0-9a-f]{64}$/);
     assert.ok(build.download.startsWith(catalog.releases + '/download/' + build.tag + '/'));
     assert.match(build.commit, /^[0-9a-f]{7,40}$/);
-    assert.equal(downloads.releaseChannel(build), 'Stable');
+    const expectedChannel = v.minecraft === '26.4' ? 'RC' : 'Stable';
+    assert.equal(downloads.releaseChannel(build), expectedChannel);
   }
-  const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions[1]);
+  const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions.find(v => v.minecraft === '26.3'));
   assert.ok(v263.length >= 6, 'Expected full 26.3 release history');
   assert.equal(v263[0].tag, 'v26.3.0');
   assert.equal(v263[1].tag, 'v26.3-rc1');
@@ -795,7 +796,14 @@ test('Both static targets build directly from the repository root', () => {
     assert.equal(readdirSync(dir + '/fonts').filter(f => f.endsWith('.woff2')).length, 5);
     assert.equal(readdirSync(dir + '/fonts').filter(f => f.endsWith('-LICENSE.txt')).length, 3);
     const css = readdirSync(dir+'/assets').find(name => name.endsWith('.css'));
-    assert.ok(loadText(dir+'/assets/'+css).includes(base+'fonts/fredoka-700.woff2'));
+    const styles = loadText(dir+'/assets/'+css);
+    assert.doesNotMatch(styles, /font-display:\s*swap/);
+    assert.match(styles, /font-synthesis:\s*none/);
+    for (const font of ['outfit-400','outfit-600','fredoka-700','jetbrains-mono-600']) {
+      const url = base + 'fonts/' + font + '.woff2';
+      assert.ok(styles.includes(url), url);
+      assert.ok(page(dir).includes(`rel="preload" href="${url}" as="font" type="font/woff2" crossorigin`), url);
+    }
     const headers = loadText(dir+'/_headers');
     assert.match(headers,/connect-src 'self' https:\/\/api.github.com/);
     assert.match(headers,/\/assets\/\*[\s\S]*immutable/);
@@ -844,7 +852,9 @@ test('Each route has distinct prerendered content, production canonical, social 
 test('Homepage sections, release order, one benchmark explorer and default estimate stay player-friendly', () => {
   const data = JSON.parse(loadText('site/src/data/benchmarks.json'));
   assert.deepEqual(data.versions.map(v=>v.minecraft),catalog.versions.map(v=>v.minecraft));
-  assert.equal(data.ryzen.generation.pillow,read('generation_pair').many.pillow.sustained.cps);
+  assert.equal(data.reference, '26.4.1');
+  assert.equal(data.ryzen.generation.pillow, read('all5').versions['26.4.1'].cps);
+  assert.equal(data.ryzen.generation.stock, read('showcase_2641').stock_generation.cps);
   assert.equal(data.pi4.generation.pillow,pi4Series(JSON.parse(loadText('benchmarks/results/pi4_wave_v_arm64.json'))).genCps.pillow);
   for (const [dir] of targets) {
     const html = page(dir);
@@ -857,7 +867,28 @@ test('Homepage sections, release order, one benchmark explorer and default estim
     assert.match(html,/391,876/);
     const visible = html.replace(/<[^>]+>/g,'');
     assert.doesNotMatch(visible,/\b(Round M|Wave|scalar|vector|FFM|C2|tiered|deflate|libdeflate|PSS|RSS|G1GC|SerialGC|M21)\b/i);
-    assert.ok(visible.includes('26.4.126.326.226.1.21.21.11'));
+    assert.ok(visible.includes('26.4.126.426.326.226.1.21.21.11'));
+  }
+});
+
+test('Benchmark console uses the matching generation and startup run for each release', () => {
+  const {versions} = JSON.parse(loadText('site/src/data/benchmarks.json'));
+  const report = read('all5').versions;
+  for (const {minecraft,cps,run} of versions) {
+    const {r2048,boot_seconds} = report[minecraft];
+    assert.equal(cps, r2048.cps);
+    assert.deepEqual(run, {chunks:r2048.chunks, seconds:r2048.seconds, boot:boot_seconds});
+  }
+  for (const [dir] of targets) {
+    const html = page(dir);
+    assert.match(html, /java -Xmx4G -jar pillowmc-26\.4\.1\.jar --nogui/);
+    assert.match(html, /aria-label="Benchmark console"/);
+    assert.match(html, /Worldgen &amp; Boot.*Memory &amp; Startup.*Raspberry Pi 4/);
+    const plot = html.match(/class="speed".*?<\/div>/)[0];
+    assert.deepEqual([...plot.matchAll(/title="([\d,.]+) chunks per second".*?>([\d.]+)<\/button>/g)]
+      .map(([,rate,version]) => [version,rate]), versions.map(({minecraft,cps}) =>
+        [minecraft,cps.toLocaleString('en-US',{minimumFractionDigits:1})]));
+    assert.match(html, /4,255\.8.*66,049 chunks.*15\.52.*1\.062/);
   }
 });
 

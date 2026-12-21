@@ -1,0 +1,189 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java b/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java
+index daa10c88f..8fc6d4fff 100644
+--- a/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java
++++ b/src/main/java/org/bukkit/craftbukkit/inventory/CraftInventory.java
+@@ -71,6 +71,21 @@ public class CraftInventory implements Inventory {
+         return getContents();
+     }
+ 
++    // PillowMC: direct NMS storage view for built-in CraftInventory subclasses (avoids full ItemStack[] + CraftItemStack mirror allocations)
++    protected List<net.minecraft.world.item.ItemStack> getStorageContentsRaw() {
++        return getInventory().getContents();
++    }
++
++    private boolean canUseRawStorage() {
++        Class<?> cls = this.getClass();
++        return cls == CraftInventory.class
++                || cls == CraftInventoryPlayer.class
++                || cls == CraftInventoryCustom.class
++                || cls == CraftInventoryDoubleChest.class
++                || cls == CraftInventoryFurnace.class
++                || cls == CraftInventoryBrewer.class;
++    }
++
+     @Override
+     public void setStorageContents(ItemStack[] items) throws IllegalArgumentException {
+         setContents(items);
+@@ -105,6 +120,20 @@ public class CraftInventory implements Inventory {
+     public boolean contains(Material material) {
+         Preconditions.checkArgument(material != null, "Material cannot be null");
+         material = CraftLegacy.fromLegacy(material);
++        if (canUseRawStorage()) {
++            net.minecraft.world.item.Item target = CraftItemType.bukkitToMinecraft(material);
++            if (target == null || target == net.minecraft.world.item.Items.AIR) {
++                return false;
++            }
++            List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++            for (int i = 0, n = raw.size(); i < n; i++) {
++                net.minecraft.world.item.ItemStack mcItem = raw.get(i);
++                if (!mcItem.isEmpty() && mcItem.getItem() == target) {
++                    return true;
++                }
++            }
++            return false;
++        }
+         for (ItemStack item : getStorageContents()) {
+             if (item != null && item.getType() == material) {
+                 return true;
+@@ -133,6 +162,22 @@ public class CraftInventory implements Inventory {
+         if (amount <= 0) {
+             return true;
+         }
++        if (canUseRawStorage()) {
++            net.minecraft.world.item.Item target = CraftItemType.bukkitToMinecraft(material);
++            if (target == null || target == net.minecraft.world.item.Items.AIR) {
++                return false;
++            }
++            List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++            for (int i = 0, n = raw.size(); i < n; i++) {
++                net.minecraft.world.item.ItemStack mcItem = raw.get(i);
++                if (!mcItem.isEmpty() && mcItem.getItem() == target) {
++                    if ((amount -= mcItem.getCount()) <= 0) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        }
+         for (ItemStack item : getStorageContents()) {
+             if (item != null && item.getType() == material) {
+                 if ((amount -= item.getAmount()) <= 0) {
+@@ -209,6 +254,20 @@ public class CraftInventory implements Inventory {
+     public int first(Material material) {
+         Preconditions.checkArgument(material != null, "Material cannot be null");
+         material = CraftLegacy.fromLegacy(material);
++        if (canUseRawStorage()) {
++            net.minecraft.world.item.Item target = CraftItemType.bukkitToMinecraft(material);
++            if (target == null || target == net.minecraft.world.item.Items.AIR) {
++                return -1;
++            }
++            List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++            for (int i = 0, n = raw.size(); i < n; i++) {
++                net.minecraft.world.item.ItemStack mcItem = raw.get(i);
++                if (!mcItem.isEmpty() && mcItem.getItem() == target) {
++                    return i;
++                }
++            }
++            return -1;
++        }
+         ItemStack[] inventory = getStorageContents();
+         for (int i = 0; i < inventory.length; i++) {
+             ItemStack item = inventory[i];
+@@ -228,6 +287,28 @@ public class CraftInventory implements Inventory {
+         if (item == null) {
+             return -1;
+         }
++        if (canUseRawStorage() && (item.getClass() == CraftItemStack.class || item.getClass() == ItemStack.class) && !item.getType().isLegacy()) {
++            Material mat = item.getType();
++            net.minecraft.world.item.Item target = CraftItemType.bukkitToMinecraft(mat);
++            if (target != null) {
++                int targetAmount = item.getAmount();
++                List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++                for (int i = 0, n = raw.size(); i < n; i++) {
++                    net.minecraft.world.item.ItemStack mcItem = raw.get(i);
++                    if (mcItem.isEmpty() || mcItem.getItem() != target) {
++                        continue;
++                    }
++                    if (withAmount && mcItem.getCount() != targetAmount) {
++                        continue;
++                    }
++                    CraftItemStack mirror = CraftItemStack.asCraftMirror(mcItem);
++                    if (withAmount ? item.equals(mirror) : item.isSimilar(mirror)) {
++                        return i;
++                    }
++                }
++                return -1;
++            }
++        }
+         ItemStack[] inventory = getStorageContents();
+         for (int i = 0; i < inventory.length; i++) {
+             if (inventory[i] == null) continue;
+@@ -241,6 +322,15 @@ public class CraftInventory implements Inventory {
+ 
+     @Override
+     public int firstEmpty() {
++        if (canUseRawStorage()) {
++            List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++            for (int i = 0, n = raw.size(); i < n; i++) {
++                if (raw.get(i).isEmpty()) {
++                    return i;
++                }
++            }
++            return -1;
++        }
+         ItemStack[] inventory = getStorageContents();
+         for (int i = 0; i < inventory.length; i++) {
+             if (inventory[i] == null) {
+@@ -256,11 +346,29 @@ public class CraftInventory implements Inventory {
+     }
+ 
+     private int firstPartial(ItemStack item) {
+-        ItemStack[] inventory = getStorageContents();
+-        ItemStack filteredItem = CraftItemStack.asCraftCopy(item);
+         if (item == null) {
+             return -1;
+         }
++        CraftItemStack filteredItem = CraftItemStack.asCraftCopy(item);
++        if (canUseRawStorage() && filteredItem.handle != null) {
++            net.minecraft.world.item.Item target = filteredItem.handle.getItem();
++            int invMaxStack = getInventory().getMaxStackSize();
++            List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++            for (int i = 0, n = raw.size(); i < n; i++) {
++                net.minecraft.world.item.ItemStack mcItem = raw.get(i);
++                if (mcItem.isEmpty() || mcItem.getItem() != target) {
++                    continue;
++                }
++                if (mcItem.getCount() < Math.min(mcItem.getMaxStackSize(), invMaxStack)) {
++                    CraftItemStack cItem = CraftItemStack.asCraftMirror(mcItem);
++                    if (cItem.isSimilar(filteredItem)) {
++                        return i;
++                    }
++                }
++            }
++            return -1;
++        }
++        ItemStack[] inventory = getStorageContents();
+         for (int i = 0; i < inventory.length; i++) {
+             ItemStack cItem = inventory[i];
+             if (cItem != null && cItem.getAmount() < getMaxItemStack(cItem) && cItem.isSimilar(filteredItem)) {
+@@ -399,6 +507,20 @@ public class CraftInventory implements Inventory {
+     public void remove(Material material) {
+         Preconditions.checkArgument(material != null, "Material cannot be null");
+         material = CraftLegacy.fromLegacy(material);
++        if (canUseRawStorage()) {
++            net.minecraft.world.item.Item target = CraftItemType.bukkitToMinecraft(material);
++            if (target == null || target == net.minecraft.world.item.Items.AIR) {
++                return;
++            }
++            List<net.minecraft.world.item.ItemStack> raw = getStorageContentsRaw();
++            for (int i = 0, n = raw.size(); i < n; i++) {
++                net.minecraft.world.item.ItemStack mcItem = raw.get(i);
++                if (!mcItem.isEmpty() && mcItem.getItem() == target) {
++                    clear(i);
++                }
++            }
++            return;
++        }
+         ItemStack[] items = getStorageContents();
+         for (int i = 0; i < items.length; i++) {
+             if (items[i] != null && items[i].getType() == material) {

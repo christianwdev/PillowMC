@@ -1,0 +1,427 @@
+diff --git a/src/main/java/net/minecraft/world/entity/LivingEntity.java b/src/main/java/net/minecraft/world/entity/LivingEntity.java
+index 76a02544d..98fad22c7 100644
+--- a/src/main/java/net/minecraft/world/entity/LivingEntity.java
++++ b/src/main/java/net/minecraft/world/entity/LivingEntity.java
+@@ -249,6 +249,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private final Map<EquipmentSlot, ItemStack> lastEquipmentItems = Util.<EquipmentSlot, ItemStack>makeEnumMap(EquipmentSlot.class, (equipmentslot) -> {
+         return ItemStack.EMPTY;
+     });
++    private int lastEquipmentNonEmptyMask;
+     private final LivingEntity.SwingState swingState = new LivingEntity.SwingState();
+     private boolean discardFriction = false;
+     public int removeArrowTime;
+@@ -310,6 +311,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     public final org.bukkit.craftbukkit.attribute.CraftAttributeMap craftAttributes;
+     public boolean collides = true;
+     public Set<UUID> collidableExemptions = new HashSet<>();
++    // PillowMC: direct primitive mirror of DATA_HEALTH_ID synced by SynchedEntityData (skips array lookup + Float unboxing on mob isAlive()/getHealth())
++    // Intentionally uninitialized here so LivingEntity.<init> does not overwrite values defined during super() -> defineSynchedData()
++    public float pillowSyncedHealth;
++    public boolean pillowSyncedHealthValid;
+     public boolean bukkitPickUpLoot;
+     public int invulnerableDuration = 20;
+ 
+@@ -557,7 +562,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     @Override
+     protected float getBlockSpeedFactor() {
+-        return Mth.lerp((float) this.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY), super.getBlockSpeedFactor(), 1.0F);
++        float base = super.getBlockSpeedFactor();
++        if (base == 1.0F) {
++            return 1.0F;
++        }
++        return Mth.lerp((float) this.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY), base, 1.0F);
+     }
+ 
+     private static float computeModifiedFriction(float friction, float modifier) {
+@@ -569,17 +578,23 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     private void updateFrozenEffectMovementSpeedPenalty() {
++        int ticksFrozen = this.getTicksFrozen();
++        if (ticksFrozen <= 0) {
++            if (!this.attributes.hasModifier(Attributes.MOVEMENT_SPEED, LivingEntity.SPEED_MODIFIER_POWDER_SNOW_ID)) {
++                return;
++            }
++            AttributeInstance attributeinstance = this.getAttribute(Attributes.MOVEMENT_SPEED);
++            if (attributeinstance != null) {
++                attributeinstance.removeModifier(LivingEntity.SPEED_MODIFIER_POWDER_SNOW_ID);
++            }
++            return;
++        }
+         AttributeInstance attributeinstance = this.getAttribute(Attributes.MOVEMENT_SPEED);
+ 
+         if (attributeinstance != null) {
+-            if (this.getTicksFrozen() > 0) {
+-                float f = -0.05F * this.getPercentFrozen();
+-
+-                attributeinstance.addOrUpdateTransientModifier(new AttributeModifier(LivingEntity.SPEED_MODIFIER_POWDER_SNOW_ID, (double) f, AttributeModifier.Operation.ADD_VALUE));
+-            } else {
+-                attributeinstance.removeModifier(LivingEntity.SPEED_MODIFIER_POWDER_SNOW_ID);
+-            }
++            float f = -0.05F * this.getPercentFrozen();
+ 
++            attributeinstance.addOrUpdateTransientModifier(new AttributeModifier(LivingEntity.SPEED_MODIFIER_POWDER_SNOW_ID, (double) f, AttributeModifier.Operation.ADD_VALUE));
+         }
+     }
+ 
+@@ -981,6 +996,19 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         Level level = this.level();
+ 
+         if (level instanceof ServerLevel serverlevel) {
++            if (this.activeEffects.isEmpty()) {
++                if (!effectsToProcess.isEmpty()) {
++                    for (ProcessableEffect e : effectsToProcess) {
++                        if (e.effect != null) {
++                            addEffect(e.effect, e.cause);
++                        } else {
++                            removeEffect(e.type, e.cause);
++                        }
++                    }
++                    effectsToProcess.clear();
++                }
++                return;
++            }
+             Iterator<Holder<MobEffect>> iterator = this.activeEffects.keySet().iterator();
+ 
+             isTickingEffects = true; // CraftBukkit
+@@ -1093,6 +1121,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         if (targetingEntity != null) {
+             for (EquipmentSlot equipmentslot : EquipmentSlot.VALUES) {
+                 ItemStack itemstack = this.getItemBySlot(equipmentslot);
++                if (itemstack.isEmpty()) {
++                    continue;
++                }
+                 MobVisibility mobvisibility = (MobVisibility) itemstack.get(DataComponents.MOB_VISIBILITY);
+ 
+                 if (mobvisibility != null) {
+@@ -1176,11 +1207,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public boolean hasEffect(Holder<MobEffect> effect) {
+-        return this.activeEffects.containsKey(effect);
++        return !this.activeEffects.isEmpty() && this.activeEffects.containsKey(effect);
+     }
+ 
+     public @Nullable MobEffectInstance getEffect(Holder<MobEffect> effect) {
+-        return (MobEffectInstance) this.activeEffects.get(effect);
++        return this.activeEffects.isEmpty() ? null : (MobEffectInstance) this.activeEffects.get(effect);
+     }
+ 
+     public float getEffectBlendFactor(Holder<MobEffect> effect, float partialTicks) {
+@@ -1453,11 +1484,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     public float getHealth() {
+         // CraftBukkit start - Use unscaled health
+-        if (this instanceof ServerPlayer) {
+-            return (float) ((ServerPlayer) this).getBukkitEntity().getHealth();
++        if (this instanceof ServerPlayer sp) {
++            if (sp.pillowHasStandardCraftPlayer()) {
++                return (float) sp.pillowBukkitHealth;
++            }
++            return (float) sp.getBukkitEntity().getHealth();
+         }
+         // CraftBukkit end
+-        return (Float) this.entityData.get(LivingEntity.DATA_HEALTH_ID);
++        return this.pillowSyncedHealthValid ? this.pillowSyncedHealth : (Float) this.entityData.get(LivingEntity.DATA_HEALTH_ID);
+     }
+ 
+     public void setHealth(float health) {
+@@ -2216,6 +2250,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         } else {
+             BlockPos blockpos = this.blockPosition();
+             BlockState blockstate = this.getInBlockState();
++            if (blockstate.pillowIsNotClimbable()) {
++                return false;
++            }
+ 
+             if (this.isFallFlying() && blockstate.is(BlockTags.CAN_GLIDE_THROUGH)) {
+                 return false;
+@@ -3112,8 +3149,12 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         return flag && this.hasEffect(MobEffects.SLOW_FALLING) ? Math.min(this.getGravity(), 0.01D) : this.getGravity();
+     }
+ 
++    public int getNonEmptyEquipmentMask() {
++        return this.equipment.getNonEmptyMask();
++    }
++
+     public void travel(Vec3 input) {
+-        if (this.shouldTravelInFluid(this.level().getFluidState(this.blockPosition()))) {
++        if (this.isInLiquid() && this.isAffectedByFluids() && this.shouldTravelInFluid(this.level().getFluidState(this.blockPosition()))) {
+             this.travelInFluid(input);
+         } else if (this.isFallFlying()) {
+             this.travelFallFlying(input);
+@@ -3144,15 +3185,22 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     private void travelInAir(Vec3 input) {
+-        BlockPos blockpos = this.getBlockPosBelowThatAffectsMyMovement();
+-        float f = this.onGround() ? computeModifiedFriction(this.level().getBlockState(blockpos).getBlock().getFriction(), (float) this.getAttributeValue(Attributes.FRICTION_MODIFIER)) : 1.0F;
++        BlockPos blockpos = null;
++        float f;
++
++        if (this.onGround()) {
++            blockpos = this.getBlockPosBelowThatAffectsMyMovement();
++            f = computeModifiedFriction(this.level().getBlockState(blockpos).getBlock().getFriction(), (float) this.getAttributeValue(Attributes.FRICTION_MODIFIER));
++        } else {
++            f = 1.0F;
++        }
+         Vec3 vec31 = this.handleRelativeFrictionAndCalculateMovement(input, f);
+         double d0 = vec31.y;
+         MobEffectInstance mobeffectinstance = this.getEffect(MobEffects.LEVITATION);
+ 
+         if (mobeffectinstance != null) {
+             d0 += (0.05D * (double) (mobeffectinstance.getAmplifier() + 1) - vec31.y) * 0.2D;
+-        } else if (this.level().isClientSide() && !this.level().hasChunkAt(blockpos)) {
++        } else if (this.level().isClientSide() && !this.level().hasChunkAt(blockpos != null ? blockpos : this.getBlockPosBelowThatAffectsMyMovement())) {
+             if (this.getY() > (double) this.level().getMinY()) {
+                 d0 = -0.1D;
+             } else {
+@@ -3652,7 +3700,58 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     }
+ 
++    private static final EquipmentSlot[] EQUIPMENT_SLOT_VALUES = EquipmentSlot.values();
++    private static final ClassValue<Boolean> STANDARD_GET_ITEM_BY_SLOT = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            try {
++                return type.getMethod("getItemBySlot", EquipmentSlot.class).getDeclaringClass() == LivingEntity.class;
++            } catch (NoSuchMethodException | LinkageError | SecurityException e) {
++                return Boolean.FALSE;
++            }
++        }
++    };
++
+     protected @Nullable Map<EquipmentSlot, ItemStack> collectEquipmentChanges(Map<EquipmentSlot, ItemStack> lastEquipmentItems) {
++        if (lastEquipmentItems == this.lastEquipmentItems
++                && STANDARD_GET_ITEM_BY_SLOT.get(this.getClass())
++                && (this.equipment.getClass() == EntityEquipment.class || this.equipment.getClass() == net.minecraft.world.entity.player.PlayerEquipment.class)) {
++            int mask = this.lastEquipmentNonEmptyMask | this.equipment.getNonEmptyMask();
++
++            if (mask == 0) {
++                return null;
++            }
++
++            Map<EquipmentSlot, ItemStack> map1 = null;
++
++            while (mask != 0) {
++                int ord = Integer.numberOfTrailingZeros(mask);
++                mask &= mask - 1;
++                EquipmentSlot equipmentslot = EQUIPMENT_SLOT_VALUES[ord];
++                ItemStack itemstack = (ItemStack) lastEquipmentItems.get(equipmentslot);
++                ItemStack itemstack1 = this.getItemBySlot(equipmentslot);
++
++                if (this.equipmentHasChanged(itemstack, itemstack1)) {
++                    if (map1 == null) {
++                        map1 = new EnumMap<>(EquipmentSlot.class);
++                    }
++
++                    map1.put(equipmentslot, itemstack1);
++                    AttributeMap attributemap = this.getAttributes();
++
++                    if (!itemstack.isEmpty()) {
++                        this.stopLocationBasedEffects(itemstack, equipmentslot, attributemap);
++                    }
++                }
++            }
++
++            if (map1 != null) {
++                this.applyEquipmentChangeEffects(map1);
++            }
++
++            return map1;
++        }
++
+         Map<EquipmentSlot, ItemStack> map1 = null;
+ 
+         for (EquipmentSlot equipmentslot : EquipmentSlot.VALUES) {
+@@ -3674,32 +3773,36 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+ 
+         if (map1 != null) {
+-            for (Map.Entry<EquipmentSlot, ItemStack> map_entry : map1.entrySet()) {
+-                EquipmentSlot equipmentslot1 = (EquipmentSlot) map_entry.getKey();
+-                ItemStack itemstack2 = (ItemStack) map_entry.getValue();
+-
+-                if (!itemstack2.isEmpty() && !itemstack2.isBroken()) {
+-                    itemstack2.forEachModifier(equipmentslot1, (holder, attributemodifier) -> {
+-                        AttributeInstance attributeinstance = this.attributes.getInstance(holder);
++            this.applyEquipmentChangeEffects(map1);
++        }
+ 
+-                        if (attributeinstance != null) {
+-                            attributeinstance.removeModifier(attributemodifier.id());
+-                            attributeinstance.addTransientModifier(attributemodifier);
+-                        }
++        return map1;
++    }
+ 
+-                    });
+-                    Level level = this.level();
++    private void applyEquipmentChangeEffects(Map<EquipmentSlot, ItemStack> map1) {
++        for (Map.Entry<EquipmentSlot, ItemStack> map_entry : map1.entrySet()) {
++            EquipmentSlot equipmentslot1 = (EquipmentSlot) map_entry.getKey();
++            ItemStack itemstack2 = (ItemStack) map_entry.getValue();
+ 
+-                    if (level instanceof ServerLevel) {
+-                        ServerLevel serverlevel = (ServerLevel) level;
++            if (!itemstack2.isEmpty() && !itemstack2.isBroken()) {
++                itemstack2.forEachModifier(equipmentslot1, (holder, attributemodifier) -> {
++                    AttributeInstance attributeinstance = this.attributes.getInstance(holder);
+ 
+-                        EnchantmentHelper.runLocationChangedEffects(serverlevel, itemstack2, this, equipmentslot1);
++                    if (attributeinstance != null) {
++                        attributeinstance.removeModifier(attributemodifier.id());
++                        attributeinstance.addTransientModifier(attributemodifier);
+                     }
++
++                });
++                Level level = this.level();
++
++                if (level instanceof ServerLevel) {
++                    ServerLevel serverlevel = (ServerLevel) level;
++
++                    EnchantmentHelper.runLocationChangedEffects(serverlevel, itemstack2, this, equipmentslot1);
+                 }
+             }
+         }
+-
+-        return map1;
+     }
+ 
+     public boolean equipmentHasChanged(ItemStack previous, ItemStack current) {
+@@ -3714,12 +3817,25 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             ((ServerLevel) this.level()).getChunkSource().sendToTrackingPlayers(this, new ClientboundEntityEventPacket(this, (byte) 55));
+             changedItems.remove(EquipmentSlot.MAINHAND);
+             changedItems.remove(EquipmentSlot.OFFHAND);
+-            this.lastEquipmentItems.put(EquipmentSlot.MAINHAND, itemstack.copy());
+-            this.lastEquipmentItems.put(EquipmentSlot.OFFHAND, itemstack1.copy());
++            ItemStack mainCopy = itemstack.copy();
++            ItemStack offCopy = itemstack1.copy();
++            this.lastEquipmentItems.put(EquipmentSlot.MAINHAND, mainCopy);
++            this.lastEquipmentItems.put(EquipmentSlot.OFFHAND, offCopy);
++            this.updateLastEquipmentMask(EquipmentSlot.MAINHAND, mainCopy);
++            this.updateLastEquipmentMask(EquipmentSlot.OFFHAND, offCopy);
+         }
+ 
+     }
+ 
++    private void updateLastEquipmentMask(EquipmentSlot slot, ItemStack stack) {
++        int bit = 1 << slot.ordinal();
++        if (stack.isEmpty()) {
++            this.lastEquipmentNonEmptyMask &= ~bit;
++        } else {
++            this.lastEquipmentNonEmptyMask |= bit;
++        }
++    }
++
+     private void handleEquipmentChanges(Map<EquipmentSlot, ItemStack> changedItems) {
+         List<Pair<EquipmentSlot, ItemStack>> list = new ArrayList(changedItems.size());
+ 
+@@ -3728,6 +3844,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+             list.add(Pair.of(equipmentslot, itemstack1));
+             this.lastEquipmentItems.put(equipmentslot, itemstack1);
++            this.updateLastEquipmentMask(equipmentslot, itemstack1);
+         });
+         this.updatePlayersWithNewEquipment((ServerLevel) this.level(), list);
+     }
+@@ -3792,7 +3909,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             d1 = 0.0D;
+         }
+ 
+-        this.setDeltaMovement(d0, d1, d2);
++        if (d0 != vec3.x || d1 != vec3.y || d2 != vec3.z) {
++            this.setDeltaMovement(d0, d1, d2);
++        }
+         ProfilerFiller profilerfiller = Profiler.get();
+ 
+         profilerfiller.push("ai");
+@@ -3831,7 +3950,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+ 
+         AABB aabb = this.getBoundingBox();
+-        Vec3 vec31 = new Vec3((double) this.xxa, (double) this.yya, (double) this.zza);
++        Vec3 vec31 = this.xxa == 0.0F && this.yya == 0.0F && this.zza == 0.0F ? Vec3.ZERO : new Vec3((double) this.xxa, (double) this.yya, (double) this.zza);
+ 
+         if (this.hasEffect(MobEffects.SLOW_FALLING) || this.hasEffect(MobEffects.LEVITATION)) {
+             this.resetFallDistance();
+@@ -3868,8 +3987,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+         if (level instanceof ServerLevel serverlevel) {
+             profilerfiller.push("freezing");
+-            if (!this.canFreeze() || !this.isInPowderSnow && !this.hasEffect(MobEffects.FREEZING)) {
+-                this.setTicksFrozen(Math.max(0, this.getTicksFrozen() - 2));
++            int frozen = this.getTicksFrozen();
++            if (frozen > 0 && (!this.canFreeze() || !this.isInPowderSnow && !this.hasEffect(MobEffects.FREEZING))) {
++                this.setTicksFrozen(Math.max(0, frozen - 2));
+             }
+ 
+             this.updateFrozenEffectMovementSpeedPenalty();
+@@ -4115,6 +4235,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     @Override
+     public boolean isPushable() {
++        if (!this.collides || !this.isAlive() || this.isSpectator()) {
++            return false;
++        }
+         if (!this.isAlwaysTicking()) {
+             Level level = this.level();
+ 
+@@ -4127,13 +4250,53 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+         }
+ 
+-        return this.isAlive() && !this.isSpectator() && !this.onClimbable() && this.collides; // CraftBukkit
++        return !this.onClimbable(); // CraftBukkit
++    }
++
++    private static final ClassValue<Boolean> PILLOW_STANDARD_IS_PUSHABLE = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != LivingEntity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("isPushable");
++                    return Boolean.FALSE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.FALSE;
++                }
++            }
++            return Boolean.TRUE;
++        }
++    };
++
++    public static boolean pillowHasStandardIsPushable(Class<?> type) {
++        return PILLOW_STANDARD_IS_PUSHABLE.get(type);
++    }
++
++    private static final ClassValue<Boolean> PILLOW_OVERRIDES_CAN_COLLIDE_BUKKIT = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(Class<?> type) {
++            for (Class<?> c = type; c != null && c != LivingEntity.class; c = c.getSuperclass()) {
++                try {
++                    c.getDeclaredMethod("canCollideWithBukkit", Entity.class);
++                    return Boolean.TRUE;
++                } catch (NoSuchMethodException ignored) {
++                } catch (LinkageError | SecurityException ignored) {
++                    return Boolean.TRUE;
++                }
++            }
++            return Boolean.FALSE;
++        }
++    };
++
++    public static boolean pillowOverridesCanCollideWithBukkit(Class<?> type) {
++        return PILLOW_OVERRIDES_CAN_COLLIDE_BUKKIT.get(type);
+     }
+ 
+     // CraftBukkit start - collidable API
+     @Override
+     public boolean canCollideWithBukkit(Entity entity) {
+-        return isPushable() && this.collides != this.collidableExemptions.contains(entity.getUUID());
++        return isPushable() && (this.collidableExemptions.isEmpty() ? this.collides : this.collides != this.collidableExemptions.contains(entity.getUUID()));
+     }
+     // CraftBukkit end
+ 

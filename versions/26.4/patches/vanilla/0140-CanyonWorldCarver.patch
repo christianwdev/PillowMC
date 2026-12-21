@@ -1,0 +1,194 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.java b/src/main/java/net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.java
+index 5e160a7..d8812f4 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/carver/CanyonWorldCarver.java
+@@ -15,6 +15,8 @@ import net.minecraft.world.level.levelgen.heightproviders.HeightProvider;
+ 
+ public record CanyonWorldCarver(float probability, HeightProvider y, FloatProvider verticalRotation, CanyonWorldCarver.Shape shape) implements WorldCarver {
+ 
++    private static final net.minecraft.util.IdleScratch<float[]> WIDTH_SCRATCH = new net.minecraft.util.IdleScratch<>(() -> new float[512]);
++
+     public static final MapCodec<CanyonWorldCarver> MAP_CODEC = RecordCodecBuilder.mapCodec((instance) -> {
+         return instance.group(Codec.floatRange(0.0F, 1.0F).fieldOf("probability").forGetter((canyonworldcarver) -> {
+             return canyonworldcarver.probability;
+@@ -51,7 +53,7 @@ public record CanyonWorldCarver(float probability, HeightProvider y, FloatProvid
+ 
+     private void doCarve(VerticalAnchor.Context context, ChunkPos chunkPos, long tunnelSeed, double x, double y, double z, float thickness, float horizontalRotation, float verticalRotation, int step, int distance, double yScale, CarverOutput output) {
+         RandomSource randomsource = RandomSource.createThreadLocalInstance(tunnelSeed);
+-        float[] afloat = this.initWidthFactors(context, randomsource);
++        float[] afloat = this.initWidthFactors(context, randomsource, output instanceof net.minecraft.world.level.chunk.CarvingMask);
+         float f3 = 0.0F;
+         float f4 = 0.0F;
+ 
+@@ -79,7 +81,7 @@ public record CanyonWorldCarver(float probability, HeightProvider y, FloatProvid
+                     return;
+                 }
+ 
+-                WorldCarver.carveEllipsoid(chunkPos, x, y, z, d4, d5, output, (d6, d7, d8, i1) -> {
++                WorldCarver.carveCanyonEllipsoid(chunkPos, x, y, z, d4, d5, context.minY(), afloat, output, (d6, d7, d8, i1) -> {
+                     return this.shouldSkip(context, afloat, d6, d7, d8, i1);
+                 });
+             }
+@@ -87,9 +89,12 @@ public record CanyonWorldCarver(float probability, HeightProvider y, FloatProvid
+ 
+     }
+ 
+-    private float[] initWidthFactors(VerticalAnchor.Context context, RandomSource random) {
++    private float[] initWidthFactors(VerticalAnchor.Context context, RandomSource random, boolean allowScratch) {
+         int i = context.height();
+-        float[] afloat = new float[i];
++        float[] afloat = allowScratch ? WIDTH_SCRATCH.get() : new float[i];
++        if (afloat.length < i) {
++            afloat = new float[i];
++        }
+         float f = 1.0F;
+ 
+         for (int j = 0; j < i; ++j) {
+@@ -121,6 +126,147 @@ public record CanyonWorldCarver(float probability, HeightProvider y, FloatProvid
+         return CanyonWorldCarver.MAP_CODEC;
+     }
+ 
++    // PillowMC Wave 26A: immutable per-source-chunk recorded canyon plan for 289x->1x reuse across the 17x17 carver neighborhood
++    public static final class RecordedCanyon {
++        public final int minCX;
++        public final int maxCX;
++        public final int minCZ;
++        public final int maxCZ;
++        private final float[] widthFactors;
++        private final int ctxMinY;
++        private final double[] coords; // 5 doubles per step: x, y, z, hRad, vRad
++        private final int[] stepIndices;
++        private final int count;
++        private final int distance;
++        private final float thickness;
++
++        RecordedCanyon(int minCX, int maxCX, int minCZ, int maxCZ, float[] widthFactors, int ctxMinY,
++                       double[] coords, int[] stepIndices, int count, int distance, float thickness) {
++            this.minCX = minCX;
++            this.maxCX = maxCX;
++            this.minCZ = minCZ;
++            this.maxCZ = maxCZ;
++            this.widthFactors = widthFactors;
++            this.ctxMinY = ctxMinY;
++            this.coords = coords;
++            this.stepIndices = stepIndices;
++            this.count = count;
++            this.distance = distance;
++            this.thickness = thickness;
++        }
++
++        public void replay(ChunkPos chunkPos, CarverOutput output) {
++            int cx = chunkPos.x();
++            int cz = chunkPos.z();
++            if (cx < this.minCX || cx > this.maxCX || cz < this.minCZ || cz > this.maxCZ) {
++                return;
++            }
++            final double[] c = this.coords;
++            final int[] si = this.stepIndices;
++            final int n = this.count;
++            final int d = this.distance;
++            final float t = this.thickness;
++            final int cMinY = this.ctxMinY;
++            final float[] wf = this.widthFactors;
++            for (int i = 0; i < n; ++i) {
++                int base = i * 5;
++                double x = c[base];
++                double z = c[base + 2];
++                if (!WorldCarver.canReach(chunkPos, x, z, si[i], d, t)) {
++                    return;
++                }
++                WorldCarver.carveCanyonEllipsoid(chunkPos, x, c[base + 1], z, c[base + 3], c[base + 4], cMinY, wf, output,
++                        (xd, yd, zd, y) -> (xd * xd + zd * zd) * (double) wf[(y - cMinY) - 1] + yd * yd / 6.0D >= 1.0D);
++            }
++        }
++    }
++
++    public @org.jspecify.annotations.Nullable RecordedCanyon recordSourceChunk(VerticalAnchor.Context verticalAnchorContext, RandomSource random, int sourceChunkX, int sourceChunkZ) {
++        int i = (this.getRange() * 2 - 1) * 16;
++        double x = (double) (net.minecraft.core.SectionPos.sectionToBlockCoord(sourceChunkX) + random.nextInt(16));
++        double y = (double) this.y.sample(random, verticalAnchorContext);
++        double z = (double) (net.minecraft.core.SectionPos.sectionToBlockCoord(sourceChunkZ) + random.nextInt(16));
++        float horizontalRotation = random.nextFloat() * ((float) Math.PI * 2F);
++        float verticalRotation = this.verticalRotation.sample(random);
++        double yScale = (double) this.shape.yScale().sample(random);
++        float thickness = this.shape.thickness().sample(random);
++        int distance = (int) ((float) i * this.shape.distanceFactor().sample(random));
++        long tunnelSeed = random.nextLong();
++        if (distance <= 0) {
++            return null;
++        }
++        RandomSource randomsource = RandomSource.createThreadLocalInstance(tunnelSeed);
++        float[] afloat = this.initWidthFactors(verticalAnchorContext, randomsource, false);
++        float f3 = 0.0F;
++        float f4 = 0.0F;
++        double[] coords = new double[Math.min(distance, 128) * 5];
++        int[] stepIdx = new int[Math.min(distance, 128)];
++        int count = 0;
++        int minCX = Integer.MAX_VALUE;
++        int maxCX = Integer.MIN_VALUE;
++        int minCZ = Integer.MAX_VALUE;
++        int maxCZ = Integer.MIN_VALUE;
++
++        for (int l = 0; l < distance; ++l) {
++            double d4 = 1.5D + (double) (Mth.sin((double) ((float) l * (float) Math.PI / (float) distance)) * thickness);
++            double d5 = d4 * yScale;
++
++            d4 *= (double) this.shape.horizontalRadiusFactor().sample(randomsource);
++            d5 = this.updateVerticalRadius(randomsource, d5, (float) distance, (float) l);
++            float f5 = Mth.cos((double) verticalRotation);
++            float f6 = Mth.sin((double) verticalRotation);
++
++            x += (double) (Mth.cos((double) horizontalRotation) * f5);
++            y += (double) f6;
++            z += (double) (Mth.sin((double) horizontalRotation) * f5);
++            verticalRotation *= 0.7F;
++            verticalRotation += f4 * 0.05F;
++            horizontalRotation += f3 * 0.05F;
++            f4 *= 0.8F;
++            f3 *= 0.5F;
++            f4 += (randomsource.nextFloat() - randomsource.nextFloat()) * randomsource.nextFloat() * 2.0F;
++            f3 += (randomsource.nextFloat() - randomsource.nextFloat()) * randomsource.nextFloat() * 4.0F;
++            if (randomsource.nextInt(4) != 0) {
++                if (count == stepIdx.length) {
++                    int newLen = stepIdx.length * 2;
++                    stepIdx = java.util.Arrays.copyOf(stepIdx, newLen);
++                    coords = java.util.Arrays.copyOf(coords, newLen * 5);
++                }
++                int base = count * 5;
++                coords[base] = x;
++                coords[base + 1] = y;
++                coords[base + 2] = z;
++                coords[base + 3] = d4;
++                coords[base + 4] = d5;
++                stepIdx[count++] = l;
++
++                double reach = 16.0D + d4 * 2.0D;
++                if (!Double.isFinite(x) || !Double.isFinite(z) || !Double.isFinite(reach)) {
++                    minCX = Integer.MIN_VALUE; maxCX = Integer.MAX_VALUE;
++                    minCZ = Integer.MIN_VALUE; maxCZ = Integer.MAX_VALUE;
++                } else if (reach >= 0.0D) {
++                    int rMinCX = Mth.floor((x - 8.0D - reach) / 16.0D) - 1;
++                    int rMaxCX = Mth.floor((x - 8.0D + reach) / 16.0D) + 1;
++                    int rMinCZ = Mth.floor((z - 8.0D - reach) / 16.0D) - 1;
++                    int rMaxCZ = Mth.floor((z - 8.0D + reach) / 16.0D) + 1;
++                    if (rMinCX < minCX) minCX = rMinCX;
++                    if (rMaxCX > maxCX) maxCX = rMaxCX;
++                    if (rMinCZ < minCZ) minCZ = rMinCZ;
++                    if (rMaxCZ > maxCZ) maxCZ = rMaxCZ;
++                }
++            }
++        }
++
++        if (minCX > maxCX || minCZ > maxCZ) {
++            return null;
++        }
++        return new RecordedCanyon(
++                minCX, maxCX, minCZ, maxCZ, afloat, verticalAnchorContext.minY(),
++                count == stepIdx.length ? coords : java.util.Arrays.copyOf(coords, count * 5),
++                count == stepIdx.length ? stepIdx : java.util.Arrays.copyOf(stepIdx, count),
++                count, distance, thickness);
++    }
++
+     public static record Shape(FloatProvider distanceFactor, FloatProvider thickness, int widthSmoothness, FloatProvider horizontalRadiusFactor, float verticalRadiusDefaultFactor, float verticalRadiusCenterFactor, FloatProvider yScale) {
+ 
+         public static final Codec<CanyonWorldCarver.Shape> CODEC = RecordCodecBuilder.create((instance) -> {

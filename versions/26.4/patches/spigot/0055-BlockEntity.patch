@@ -1,0 +1,70 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java b/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java
+index 05f0b6fdb..4a8417700 100644
+--- a/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java
++++ b/src/main/java/net/minecraft/world/level/block/entity/BlockEntity.java
+@@ -405,10 +405,65 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
+     // CraftBukkit start - add method
+     public InventoryHolder getOwner() {
+         if (level == null) return null;
++        // PillowMC: single chunk lookup avoiding CraftBlock + BlockPos allocation when chunk is loaded
++        if (!level.captureBlockStates && !level.captureTreeGeneration && level.isInValidBounds(worldPosition)) {
++            net.minecraft.world.level.chunk.LevelChunk chunk = level.getChunkSource().getChunkNow(worldPosition.getX() >> 4, worldPosition.getZ() >> 4);
++            if (chunk != null) {
++                BlockState blockData = chunk.getBlockState(worldPosition);
++                BlockEntity tileEntity = chunk.getBlockEntity(worldPosition, net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.IMMEDIATE);
++                org.bukkit.block.BlockState state = org.bukkit.craftbukkit.block.CraftBlockStates.getBlockState(level.getWorld(), worldPosition, blockData, tileEntity);
++                if (state instanceof InventoryHolder) return (InventoryHolder) state;
++                return null;
++            }
++        }
+         org.bukkit.block.BlockState state = level.getWorld().getBlockAt(worldPosition.getX(), worldPosition.getY(), worldPosition.getZ()).getState();
+         if (state instanceof InventoryHolder) return (InventoryHolder) state;
+         return null;
+     }
++
++    // PillowMC: fast direct snapshot cloning for standard container block entities (avoids Codec/NBT serialization round-trip)
++    public static @Nullable BlockEntity pillowCreateFastSnapshot(BlockEntity from, BlockPos pos, BlockState state) {
++        Class<?> cls = from.getClass();
++        if (cls != HopperBlockEntity.class
++                && cls != BarrelBlockEntity.class
++                && cls != ChestBlockEntity.class
++                && cls != TrappedChestBlockEntity.class
++                && cls != DispenserBlockEntity.class
++                && cls != DropperBlockEntity.class) {
++            return null;
++        }
++        if (!from.isValidBlockState(state) || !from.components().isEmpty()) {
++            return null;
++        }
++        RandomizableContainerBlockEntity src = (RandomizableContainerBlockEntity) from;
++        if (!net.minecraft.world.LockCode.NO_LOCK.equals(src.lockKey) || src.name != null || src.lootTable != null) {
++            return null;
++        }
++        RandomizableContainerBlockEntity dst;
++        if (cls == HopperBlockEntity.class) {
++            HopperBlockEntity dstHopper = new HopperBlockEntity(pos, state);
++            dstHopper.cooldownTime = ((HopperBlockEntity) src).currentCooldown();
++            dst = dstHopper;
++        } else if (cls == BarrelBlockEntity.class) {
++            dst = new BarrelBlockEntity(pos, state);
++        } else if (cls == ChestBlockEntity.class) {
++            dst = new ChestBlockEntity(pos, state);
++        } else if (cls == TrappedChestBlockEntity.class) {
++            dst = new TrappedChestBlockEntity(pos, state);
++        } else if (cls == DispenserBlockEntity.class) {
++            dst = new DispenserBlockEntity(pos, state);
++        } else {
++            dst = new DropperBlockEntity(pos, state);
++        }
++        if (!HopperBatch.Slots.copyFastForSnapshot(src.getItems(), dst.getItems())) {
++            return null;
++        }
++        dst.persistentDataContainer = new CraftPersistentDataContainer(DATA_TYPE_REGISTRY);
++        if (from.persistentDataContainer != null && !from.persistentDataContainer.isEmpty()) {
++            dst.persistentDataContainer.putAll(from.persistentDataContainer.toTagCompound().copy());
++        }
++        return dst;
++    }
+     // CraftBukkit end
+ 
+     private static record BlockEntityPathElement(BlockEntity blockEntity) implements ProblemReporter.PathElement {

@@ -1,0 +1,200 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/RedstoneWireBlock.java b/src/main/java/net/minecraft/world/level/block/RedstoneWireBlock.java
+index f4a1c8c..beb6d71 100644
+--- a/src/main/java/net/minecraft/world/level/block/RedstoneWireBlock.java
++++ b/src/main/java/net/minecraft/world/level/block/RedstoneWireBlock.java
+@@ -336,6 +336,14 @@ public class RedstoneWireBlock extends Block {
+         return level.enabledFeatures().contains(FeatureFlags.REDSTONE_EXPERIMENTS);
+     }
+ 
++    public boolean pillowShouldSignal() {
++        return this.shouldSignal;
++    }
++
++    public void pillowSetShouldSignal(boolean shouldSignal) {
++        this.shouldSignal = shouldSignal;
++    }
++
+     @Override
+     protected int getDirectSignal(BlockState state, BlockGetter level, BlockPos pos, Direction direction) {
+         return !this.shouldSignal ? 0 : state.getSignal(level, pos, direction);
+@@ -346,15 +354,178 @@ public class RedstoneWireBlock extends Block {
+         if (this.shouldSignal && direction != Direction.DOWN) {
+             int i = this.ownSignal(state, level, pos);
+ 
+-            return i == 0 ? 0 : (direction != Direction.UP && !((RedstoneSide) this.getConnectionState(level, state, pos).getValue((Property) RedstoneWireBlock.PROPERTY_BY_DIRECTION.get(direction.getOpposite()))).isConnected() ? 0 : i);
++            if (i == 0) {
++                return 0;
++            }
++            if (direction == Direction.UP) {
++                return i;
++            }
++            if (this.getClass() == RedstoneWireBlock.class
++                    && level.getClass() == net.minecraft.server.level.ServerLevel.class
++                    && (pos.getClass() == BlockPos.class || pos.getClass() == BlockPos.MutableBlockPos.class)) {
++                int fast = this.pillowIsConnectedOnSide((net.minecraft.server.level.ServerLevel) level, state, pos, direction.getOpposite());
++                if (fast >= 0) {
++                    return fast != 0 ? i : 0;
++                }
++            }
++            return !((RedstoneSide) this.getConnectionState(level, state, pos).getValue((Property) RedstoneWireBlock.PROPERTY_BY_DIRECTION.get(direction.getOpposite()))).isConnected() ? 0 : i;
+         } else {
+             return 0;
+         }
+     }
+ 
++    private static boolean isTrustedVanillaBlock(Block block) {
++        Class<?> c = block.getClass();
++        return c.getClassLoader() == Block.class.getClassLoader()
++                && c.getName().startsWith("net.minecraft.world.level.block.");
++    }
++
++    // PillowMC: exact single-side short-circuit equivalent of getConnectionState(level, state, pos).getValue(PROPERTY_BY_DIRECTION.get(side)).isConnected()
++    // Returns 1 (connected), 0 (not connected), or -1 (fall back to Vanilla getConnectionState for chunk borders / custom non-vanilla blocks).
++    private int pillowIsConnectedOnSide(net.minecraft.server.level.ServerLevel sl, BlockState state, BlockPos pos, Direction side) {
++        if (sl.captureTreeGeneration || sl.captureBlockStates || !sl.isInValidBounds(pos)) {
++            return -1;
++        }
++        int px = pos.getX();
++        int py = pos.getY();
++        int pz = pos.getZ();
++        int lx = px & 15;
++        int lz = pz & 15;
++        if (lx < 1 || lx > 14 || lz < 1 || lz > 14) {
++            return -1;
++        }
++        boolean wasDot = isDot(state);
++        int ly = py & 15;
++        net.minecraft.world.level.chunk.LevelChunk chunk = sl.getChunk(px >> 4, pz >> 4);
++        net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        int secIdx = sl.getSectionIndex(py);
++        net.minecraft.world.level.chunk.LevelChunkSection sec = sections[secIdx];
++        net.minecraft.world.level.chunk.LevelChunkSection secAbove = ly == 15 ? (secIdx + 1 < sections.length ? sections[secIdx + 1] : null) : sec;
++        net.minecraft.world.level.chunk.LevelChunkSection secBelow = ly == 0 ? (secIdx > 0 ? sections[secIdx - 1] : null) : sec;
++        BlockState aboveState = ly == 15
++                ? (secAbove != null ? secAbove.getBlockStateByIndex((lz << 4) | lx) : Blocks.VOID_AIR.defaultBlockState())
++                : sec.getBlockStateByIndex(((ly + 1) << 8) | (lz << 4) | lx);
++        if (!isTrustedVanillaBlock(aboveState.getBlock())) {
++            return -1;
++        }
++        boolean canConnectUp = !aboveState.isRedstoneConductor(sl, pos);
++        int r = this.pillowIsSideConnectedInChunk(sl, pos, sec, secAbove, secBelow, px, py, pz, lx, ly, lz, side, canConnectUp);
++        if (r != 0) {
++            return r;
++        }
++        r = this.pillowIsSideConnectedInChunk(sl, pos, sec, secAbove, secBelow, px, py, pz, lx, ly, lz, side.getClockWise(), canConnectUp);
++        if (r < 0) {
++            return -1;
++        }
++        if (r > 0) {
++            return 0;
++        }
++        r = this.pillowIsSideConnectedInChunk(sl, pos, sec, secAbove, secBelow, px, py, pz, lx, ly, lz, side.getCounterClockWise(), canConnectUp);
++        if (r < 0) {
++            return -1;
++        }
++        if (r > 0) {
++            return 0;
++        }
++        if (!wasDot) {
++            return 1;
++        }
++        return this.pillowIsSideConnectedInChunk(sl, pos, sec, secAbove, secBelow, px, py, pz, lx, ly, lz, side.getOpposite(), canConnectUp);
++    }
++
++    // Returns 1 (connected), 0 (not connected), or -1 (non-vanilla neighbor block -> fall back to Vanilla getConnectionState)
++    private int pillowIsSideConnectedInChunk(
++            BlockGetter level,
++            BlockPos origin,
++            net.minecraft.world.level.chunk.LevelChunkSection sec,
++            net.minecraft.world.level.chunk.@Nullable LevelChunkSection secAbove,
++            net.minecraft.world.level.chunk.@Nullable LevelChunkSection secBelow,
++            int px, int py, int pz,
++            int lx, int ly, int lz,
++            Direction direction,
++            boolean canConnectUp) {
++        int dx = direction.getStepX();
++        int dz = direction.getStepZ();
++        int nlx = lx + dx;
++        int nlz = lz + dz;
++        BlockState sideState = sec.getBlockStateByIndex((ly << 8) | (nlz << 4) | nlx);
++        Block sideBlk = sideState.getBlock();
++        if (sideBlk != this && sideBlk.getClass() != AirBlock.class && !isTrustedVanillaBlock(sideBlk)) {
++            return -1;
++        }
++        BlockPos sidePos = null;
++        if (canConnectUp) {
++            boolean flag1;
++            if (sideBlk instanceof TrapDoorBlock || sideBlk == Blocks.HOPPER) {
++                flag1 = true;
++            } else if (sideState.pillowHasDefaultRedstoneConductor()) {
++                // pillowHasDefaultRedstoneConductor() guarantees state.cache != null, so isFaceSturdy does not use pos
++                flag1 = sideState.isFaceSturdy(level, origin, Direction.UP);
++            } else {
++                sidePos = new BlockPos(px + dx, py, pz + dz);
++                flag1 = sideState.isFaceSturdy(level, sidePos, Direction.UP);
++            }
++            if (flag1) {
++                BlockState diagUp = ly == 15
++                        ? (secAbove != null ? secAbove.getBlockStateByIndex((nlz << 4) | nlx) : Blocks.VOID_AIR.defaultBlockState())
++                        : sec.getBlockStateByIndex(((ly + 1) << 8) | (nlz << 4) | nlx);
++                Block diagUpBlk = diagUp.getBlock();
++                if (diagUpBlk == this) {
++                    return 1;
++                }
++                if (diagUpBlk.getClass() != AirBlock.class) {
++                    if (!isTrustedVanillaBlock(diagUpBlk)) {
++                        return -1;
++                    }
++                    if (shouldConnectTo(diagUp, level, new BlockPos(px + dx, py + 1, pz + dz), (Direction) null)) {
++                        return 1;
++                    }
++                }
++            }
++        }
++        if (sideBlk == this) {
++            return 1;
++        }
++        if (sideBlk.getClass() != AirBlock.class) {
++            if (sidePos == null) {
++                sidePos = new BlockPos(px + dx, py, pz + dz);
++            }
++            if (shouldConnectTo(sideState, level, sidePos, direction)) {
++                return 1;
++            }
++        }
++        boolean conductor;
++        if (sideState.pillowHasDefaultRedstoneConductor()) {
++            conductor = sideState.isRedstoneConductor(level, origin);
++        } else {
++            if (sidePos == null) {
++                sidePos = new BlockPos(px + dx, py, pz + dz);
++            }
++            conductor = sideState.isRedstoneConductor(level, sidePos);
++        }
++        if (conductor) {
++            return 0;
++        }
++        BlockState diagDown = ly == 0
++                ? (secBelow != null ? secBelow.getBlockStateByIndex((15 << 8) | (nlz << 4) | nlx) : Blocks.VOID_AIR.defaultBlockState())
++                : sec.getBlockStateByIndex(((ly - 1) << 8) | (nlz << 4) | nlx);
++        Block diagDownBlk = diagDown.getBlock();
++        if (diagDownBlk == this) {
++            return 1;
++        }
++        if (diagDownBlk.getClass() == AirBlock.class) {
++            return 0;
++        }
++        if (!isTrustedVanillaBlock(diagDownBlk)) {
++            return -1;
++        }
++        return shouldConnectTo(diagDown, level, new BlockPos(px + dx, py - 1, pz + dz), (Direction) null) ? 1 : 0;
++    }
++
+     @Override
+     protected int ownSignal(BlockState state, BlockGetter level, BlockPos pos) {
+-        return (Integer) state.getValue(RedstoneWireBlock.POWER);
++        byte p = state.pillowRedstonePower;
++        return p >= 0 ? p : (Integer) state.getValue(RedstoneWireBlock.POWER);
+     }
+ 
+     @Override

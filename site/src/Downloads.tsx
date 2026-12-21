@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { CopyBlock } from './CopyBlock'
+import { Select } from './Select'
 import { mergeBuilds, publishedBuilds, releaseChannel } from './releases.mjs'
 import { launchCommand } from './tools.mjs'
 
@@ -93,17 +94,23 @@ export function Downloads() {
         </div>
         <label>
           Minecraft version
-          <select value={selected} onChange={(e) => select(e.target.value)}>
+          <Select value={selected} onChange={(e) => select(e.target.value)}>
             {versions.map((v) => (
               <option key={v.minecraft}>{v.minecraft}</option>
             ))}
-          </select>
+          </Select>
         </label>
       </div>
       <div className="pair">
         <div className="panel release" key={selected}>
-          <small>Latest release · {source}</small>
+          <small>Latest · {source}</small>
           {latest ? <Release build={latest} /> : <a href={version.source}>Build from source</a>}
+          {latest && latest.jar !== version.jar && (
+            <small className="filename">
+              The launch builder uses the downloaded filename. For the quick start, rename the file to{' '}
+              <code>{version.jar}</code>.
+            </small>
+          )}
           {older.length > 0 && (
             <details>
               <summary>Release history ({older.length})</summary>
@@ -123,26 +130,26 @@ export function Downloads() {
           </p>
           <label>
             Operating system
-            <select value={platform} onChange={(e) => setPlatform(e.target.value)}>
-              <option value="unix">Linux / macOS / Raspberry Pi</option>
+            <Select value={platform} onChange={(e) => setPlatform(e.target.value)}>
+              <option value="unix">Linux / macOS / Pi</option>
               <option value="windows">Windows PowerShell</option>
-            </select>
+            </Select>
           </label>
           <div className="fields">
             <label>
               RAM
-              <select value={heap} onChange={(e) => setHeap(e.target.value)}>
+              <Select value={heap} onChange={(e) => setHeap(e.target.value)}>
                 {['512M', '1G', '2G', '4G', '8G'].map((v) => (
                   <option key={v}>{v}</option>
                 ))}
-              </select>
+              </Select>
             </label>
             <label>
               Profile
-              <select value={profile} onChange={(e) => setProfile(e.target.value)}>
-                <option value="auto">Auto-AOT (Recommended)</option>
+              <Select value={profile} onChange={(e) => setProfile(e.target.value)}>
+                <option value="auto">Auto (default)</option>
                 <option value="standard">Standard</option>
-              </select>
+              </Select>
             </label>
           </div>
           <CopyBlock key={command} label="Copy command">

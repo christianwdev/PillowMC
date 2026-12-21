@@ -1,0 +1,208 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/BiomeManager.java b/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
+index 82e8e16..62553c6 100644
+--- a/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
++++ b/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
+@@ -10,16 +10,60 @@ public class BiomeManager implements BiomeResolver, NoiseBiomeResolver {
+     public static final int HALF_QUART = 2;
+     private final NoiseBiomeResolver noiseBiomeSource;
+     private final long biomeZoomSeed;
++    private final long seedBase;
+ 
+     public BiomeManager(NoiseBiomeResolver noiseBiomeSource, long seed) {
+         this.noiseBiomeSource = noiseBiomeSource;
+         this.biomeZoomSeed = seed;
++        this.seedBase = seed * (seed * 6364136223846793005L + 1442695040888963407L);
+     }
+ 
+     public static long obfuscateSeed(long seed) {
+         return Hashing.sha256().hashLong(seed).asLong();
+     }
+ 
++    public BiomeManager withDifferentSource(NoiseBiomeResolver biomeSource) {
++        return new BiomeManager(biomeSource, this.biomeZoomSeed);
++    }
++
++    private static @org.jspecify.annotations.Nullable Holder<Biome> getUniformCubeBySections(NoiseBiomeResolver src, int k1, int l1, int i2) {
++        if (!(src instanceof BiomeResolver br)) {
++            return null;
++        }
++        int bx = (k1 & 3) == 3 ? 1 : 0;
++        int by = (l1 & 3) == 3 ? 1 : 0;
++        int bz = (i2 & 3) == 3 ? 1 : 0;
++        int boundaries = bx + by + bz;
++        if (boundaries == 0) {
++            return br.getUniformSectionBiome(k1, l1, i2);
++        }
++        if (boundaries == 1) {
++            Holder<Biome> b0 = br.getUniformSectionBiome(k1, l1, i2);
++            if (b0 != null && br.getUniformSectionBiome(k1 + bx, l1 + by, i2 + bz) == b0) {
++                return b0;
++            }
++        }
++        return null;
++    }
++
++    // PillowMC: fast 4x4x4 Voronoi cube uniformity check (if all 8 quart corners share one biome, all 64 blocks skip 8x LCG hashes)
++    public @org.jspecify.annotations.Nullable Holder<Biome> getUniformVoronoiCellBiome(int k1, int l1, int i2) {
++        NoiseBiomeResolver src = this.noiseBiomeSource;
++        Holder<Biome> uniform = getUniformCubeBySections(src, k1, l1, i2);
++        if (uniform != null) {
++            return uniform;
++        }
++        Holder<Biome> b0 = src.getNoiseBiome(k1, l1, i2);
++        if (src.getNoiseBiome(k1, l1, i2 + 1) != b0) return null;
++        if (src.getNoiseBiome(k1, l1 + 1, i2) != b0) return null;
++        if (src.getNoiseBiome(k1, l1 + 1, i2 + 1) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1, i2) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1, i2 + 1) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1 + 1, i2) != b0) return null;
++        if (src.getNoiseBiome(k1 + 1, l1 + 1, i2 + 1) != b0) return null;
++        return b0;
++    }
++
+     @Override
+     public Holder<Biome> getBiome(int x, int y, int z) {
+         int l = x - 2;
+@@ -28,33 +72,65 @@ public class BiomeManager implements BiomeResolver, NoiseBiomeResolver {
+         int k1 = l >> 2;
+         int l1 = i1 >> 2;
+         int i2 = j1 >> 2;
+-        double d0 = (double) (l & 3) / 4.0D;
+-        double d1 = (double) (i1 & 3) / 4.0D;
+-        double d2 = (double) (j1 & 3) / 4.0D;
+-        int j2 = 0;
+-        double d3 = Double.POSITIVE_INFINITY;
+-
+-        for (int k2 = 0; k2 < 8; ++k2) {
+-            boolean flag = (k2 & 4) == 0;
+-            boolean flag1 = (k2 & 2) == 0;
+-            boolean flag2 = (k2 & 1) == 0;
+-            int l2 = flag ? k1 : k1 + 1;
+-            int i3 = flag1 ? l1 : l1 + 1;
+-            int j3 = flag2 ? i2 : i2 + 1;
+-            double d4 = flag ? d0 : d0 - 1.0D;
+-            double d5 = flag1 ? d1 : d1 - 1.0D;
+-            double d6 = flag2 ? d2 : d2 - 1.0D;
+-            double d7 = getFiddledDistance(this.biomeZoomSeed, l2, i3, j3, d4, d5, d6);
+-
+-            if (d3 > d7) {
+-                j2 = k2;
+-                d3 = d7;
+-            }
++        // PillowMC: if all 8 Voronoi corners lie in uniform section(s) with one biome, skip all 8 LCG distance hashes!
++        Holder<Biome> uniform = getUniformCubeBySections(this.noiseBiomeSource, k1, l1, i2);
++        if (uniform != null) {
++            return uniform;
+         }
+-
+-        int k3 = (j2 & 4) == 0 ? k1 : k1 + 1;
+-        int l3 = (j2 & 2) == 0 ? l1 : l1 + 1;
+-        int i4 = (j2 & 1) == 0 ? i2 : i2 + 1;
++        double d0 = (double) (l & 3) * 0.25D;
++        double d1 = (double) (i1 & 3) * 0.25D;
++        double d2 = (double) (j1 & 3) * 0.25D;
++        double d0m1 = d0 - 1.0D;
++        double d1m1 = d1 - 1.0D;
++        double d2m1 = d2 - 1.0D;
++        long seed = this.biomeZoomSeed;
++        long sb = this.seedBase;
++
++        // PillowMC: share X (2) and XY (4) LCG prefixes across the 8 Voronoi corners (cuts 24 of 72 64-bit LCG steps).
++        int k1p = k1 + 1;
++        int l1p = l1 + 1;
++        int i2p = i2 + 1;
++        long sx0 = sb + (long) k1;
++        long sx1 = sb + (long) k1p;
++        long sx0Step = sx0 * (sx0 * 6364136223846793005L + 1442695040888963407L);
++        long sx1Step = sx1 * (sx1 * 6364136223846793005L + 1442695040888963407L);
++        long s00 = sx0Step + (long) l1;
++        long s01 = sx0Step + (long) l1p;
++        long s10 = sx1Step + (long) l1;
++        long s11 = sx1Step + (long) l1p;
++        long s00Step = s00 * (s00 * 6364136223846793005L + 1442695040888963407L);
++        long s01Step = s01 * (s01 * 6364136223846793005L + 1442695040888963407L);
++        long s10Step = s10 * (s10 * 6364136223846793005L + 1442695040888963407L);
++        long s11Step = s11 * (s11 * 6364136223846793005L + 1442695040888963407L);
++
++        int bestIdx = 0;
++        double bestDist = getFiddledDistanceFromXY(seed, s00Step, k1, l1, i2, d0, d1, d2);
++        double dist;
++
++        dist = getFiddledDistanceFromXY(seed, s00Step, k1, l1, i2p, d0, d1, d2m1);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 1; }
++
++        dist = getFiddledDistanceFromXY(seed, s01Step, k1, l1p, i2, d0, d1m1, d2);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 2; }
++
++        dist = getFiddledDistanceFromXY(seed, s01Step, k1, l1p, i2p, d0, d1m1, d2m1);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 3; }
++
++        dist = getFiddledDistanceFromXY(seed, s10Step, k1p, l1, i2, d0m1, d1, d2);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 4; }
++
++        dist = getFiddledDistanceFromXY(seed, s10Step, k1p, l1, i2p, d0m1, d1, d2m1);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 5; }
++
++        dist = getFiddledDistanceFromXY(seed, s11Step, k1p, l1p, i2, d0m1, d1m1, d2);
++        if (dist < bestDist) { bestDist = dist; bestIdx = 6; }
++
++        dist = getFiddledDistanceFromXY(seed, s11Step, k1p, l1p, i2p, d0m1, d1m1, d2m1);
++        if (dist < bestDist) { bestIdx = 7; }
++
++        int k3 = (bestIdx & 4) == 0 ? k1 : k1p;
++        int l3 = (bestIdx & 2) == 0 ? l1 : l1p;
++        int i4 = (bestIdx & 1) == 0 ? i2 : i2p;
+ 
+         return this.noiseBiomeSource.getNoiseBiome(k3, l3, i4);
+     }
+@@ -77,23 +153,42 @@ public class BiomeManager implements BiomeResolver, NoiseBiomeResolver {
+         return Mth.square(distanceZ + d5) + Mth.square(distanceY + d4) + Mth.square(distanceX + d3);
+     }
+ 
++    private static double getFiddledDistanceFromXY(long seed, long xyStep, int xRandom, int yRandom, int zRandom, double distanceX, double distanceY, double distanceZ) {
++        long i1 = xyStep + (long) zRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;
++        double d3 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
++
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + seed;
++        double d4 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
++
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + seed;
++        double d5 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
++
++        double dz = distanceZ + d5;
++        double dy = distanceY + d4;
++        double dx = distanceX + d3;
++        return dz * dz + dy * dy + dx * dx;
++    }
++
+     protected static long prepareFiddleSeed(long seed, int xRandom, int yRandom, int zRandom) {
+-        long i1 = LinearCongruentialGenerator.next(seed, (long) xRandom);
++        long i1 = seed * (seed * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
+ 
+-        i1 = LinearCongruentialGenerator.next(i1, (long) yRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) zRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) xRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) yRandom);
+-        i1 = LinearCongruentialGenerator.next(i1, (long) zRandom);
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;
+         return i1;
+     }
+ 
+     protected static long nextFiddleSeed(long seed, long fiddleSeed) {
+-        return LinearCongruentialGenerator.next(fiddleSeed, seed);
++        return fiddleSeed * (fiddleSeed * 6364136223846793005L + 1442695040888963407L) + seed;
+     }
+ 
+     protected static double getFiddle(long rval) {
+-        double d0 = (double) Math.floorMod(rval >> 24, 1024) / 1024.0D;
++        double d0 = (double) (((int) (rval >> 24)) & 1023) * (1.0D / 1024.0D);
+ 
+         return (d0 - 0.5D) * 0.9D;
+     }

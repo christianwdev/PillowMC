@@ -1,0 +1,370 @@
+diff --git a/src/main/java/org/bukkit/craftbukkit/util/CraftMagicNumbers.java b/src/main/java/org/bukkit/craftbukkit/util/CraftMagicNumbers.java
+index 63c63c2eb..94c63e7f9 100644
+--- a/src/main/java/org/bukkit/craftbukkit/util/CraftMagicNumbers.java
++++ b/src/main/java/org/bukkit/craftbukkit/util/CraftMagicNumbers.java
+@@ -11,19 +11,32 @@ import com.mojang.brigadier.StringReader;
+ import com.mojang.brigadier.exceptions.CommandSyntaxException;
+ import com.mojang.serialization.Dynamic;
+ import com.mojang.serialization.JsonOps;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
+ import java.io.File;
+ import java.io.IOException;
++import java.io.OutputStream;
+ import java.util.HashMap;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.Optional;
+ import java.util.logging.Level;
+ import java.util.logging.Logger;
++import java.util.zip.CRC32;
++import java.util.zip.DataFormatException;
++import java.util.zip.GZIPOutputStream;
++import java.util.zip.Inflater;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.advancements.AdvancementHolder;
+ import net.minecraft.commands.arguments.item.ItemParser;
+ import net.minecraft.core.registries.BuiltInRegistries;
+ import net.minecraft.core.registries.Registries;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.IntTag;
++import net.minecraft.nbt.NbtAccounter;
++import net.minecraft.nbt.NbtIo;
+ import net.minecraft.nbt.NbtOps;
+ import net.minecraft.nbt.StringTag;
+ import net.minecraft.nbt.Tag;
+@@ -113,10 +126,15 @@ public final class CraftMagicNumbers implements UnsafeValues {
+     private static final Map<Item, Material> ITEM_MATERIAL = new HashMap<>();
+     private static final Map<Material, Item> MATERIAL_ITEM = new HashMap<>();
+     private static final Map<Material, Block> MATERIAL_BLOCK = new HashMap<>();
++    // PillowMC: O(1) ordinal-indexed Material -> Item/Block lookup arrays
++    private static final Item[] MATERIAL_ITEM_BY_ORDINAL = new Item[Material.values().length];
++    private static final Block[] MATERIAL_BLOCK_BY_ORDINAL = new Block[Material.values().length];
+ 
+     static {
+         for (Block block : BuiltInRegistries.BLOCK) {
+-            BLOCK_MATERIAL.put(block, Material.getMaterial(BuiltInRegistries.BLOCK.getKey(block).getPath().toUpperCase(Locale.ROOT)));
++            Material mat = Material.getMaterial(BuiltInRegistries.BLOCK.getKey(block).getPath().toUpperCase(Locale.ROOT));
++            BLOCK_MATERIAL.put(block, mat);
++            block.pillowBukkitMaterial = mat;
+         }
+ 
+         for (Item item : BuiltInRegistries.ITEM) {
+@@ -131,15 +149,17 @@ public final class CraftMagicNumbers implements UnsafeValues {
+             Identifier key = key(material);
+             BuiltInRegistries.ITEM.getOptional(key).ifPresent((item) -> {
+                 MATERIAL_ITEM.put(material, item);
++                MATERIAL_ITEM_BY_ORDINAL[material.ordinal()] = item;
+             });
+             BuiltInRegistries.BLOCK.getOptional(key).ifPresent((block) -> {
+                 MATERIAL_BLOCK.put(material, block);
++                MATERIAL_BLOCK_BY_ORDINAL[material.ordinal()] = block;
+             });
+         }
+     }
+ 
+     public static Material getMaterial(Block block) {
+-        return BLOCK_MATERIAL.get(block);
++        return block != null ? block.pillowBukkitMaterial : null;
+     }
+ 
+     public static Material getMaterial(Item item) {
+@@ -147,19 +167,31 @@ public final class CraftMagicNumbers implements UnsafeValues {
+     }
+ 
+     public static Item getItem(Material material) {
+-        if (material != null && material.isLegacy()) {
++        if (material == null) {
++            return null;
++        }
++        if (material.isLegacy()) {
+             material = CraftLegacy.fromLegacy(material);
++            if (material == null) {
++                return null;
++            }
+         }
+ 
+-        return MATERIAL_ITEM.get(material);
++        return MATERIAL_ITEM_BY_ORDINAL[material.ordinal()];
+     }
+ 
+     public static Block getBlock(Material material) {
+-        if (material != null && material.isLegacy()) {
++        if (material == null) {
++            return null;
++        }
++        if (material.isLegacy()) {
+             material = CraftLegacy.fromLegacy(material);
++            if (material == null) {
++                return null;
++            }
+         }
+ 
+-        return MATERIAL_BLOCK.get(material);
++        return MATERIAL_BLOCK_BY_ORDINAL[material.ordinal()];
+     }
+ 
+     public static Identifier key(Material mat) {
+@@ -331,6 +363,9 @@ public final class CraftMagicNumbers implements UnsafeValues {
+     public byte[] processClass(PluginDescriptionFile pdf, String path, byte[] clazz) {
+         try {
+             clazz = commodore.convert(clazz, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), ((CraftServer) Bukkit.getServer()).activeCompatibilities);
++        } catch (Commodore.RerouteInitializationException ex) {
++            // PillowMC: never silently load unconverted plugin bytecode if lazy Commodore initialization fails
++            throw ex;
+         } catch (Exception ex) {
+             Bukkit.getLogger().log(Level.SEVERE, "Fatal error trying to convert " + pdf.getFullName() + ":" + path, ex);
+         }
+@@ -436,6 +471,250 @@ public final class CraftMagicNumbers implements UnsafeValues {
+                 .orElseThrow(() -> new IllegalArgumentException("Invalid ReputationEvent key: " + key));
+     }
+ 
++    // PillowMC start - Bounded binary ItemStack serialization (Paper wire-format compatible)
++    private static final int PILLOW_MAX_SERIALIZED_ITEM_BYTES = 2 * 1024 * 1024;
++    private static final int PILLOW_MAX_ITEM_NBT_BYTES = 2 * 1024 * 1024;
++    private static final int PILLOW_MAX_ITEM_NBT_DEPTH = 512;
++
++    @Override
++    public byte[] serializeItem(ItemStack item) {
++        Preconditions.checkArgument(item != null && !item.isEmpty(), "Cannot serialize null or empty ItemStack");
++        net.minecraft.world.item.ItemStack nms = CraftItemStack.asNMSCopy(item);
++        Preconditions.checkArgument(!nms.isEmpty(), "Cannot serialize empty ItemStack");
++        MinecraftServer server = MinecraftServer.getServer();
++        Preconditions.checkState(server != null, "Server is not initialized");
++
++        Tag encoded = net.minecraft.world.item.ItemStack.CODEC
++                .encodeStart(server.registryAccess().createSerializationContext(NbtOps.INSTANCE), nms)
++                .getOrThrow(msg -> new IllegalArgumentException("Failed to encode ItemStack: " + msg));
++        if (!(encoded instanceof CompoundTag compound)) {
++            throw new IllegalArgumentException("Encoded ItemStack must be a CompoundTag");
++        }
++        compound.putInt("DataVersion", this.getDataVersion());
++
++        // Enforce identical uncompressed byte, NBT memory accounting, and depth limits symmetrically during encoding.
++        byte[] rawNbt;
++        try {
++            ByteArrayOutputStream rawBaos = new ByteArrayOutputStream();
++            try (DataOutputStream dos = new DataOutputStream(new BoundedOutputStream(rawBaos, PILLOW_MAX_ITEM_NBT_BYTES))) {
++                NbtIo.writeUnnamedTag(compound, dos);
++            }
++            rawNbt = rawBaos.toByteArray();
++            try (DataInputStream verifyIn = new DataInputStream(new ByteArrayInputStream(rawNbt))) {
++                NbtIo.read(verifyIn, new NbtAccounter(PILLOW_MAX_ITEM_NBT_BYTES, PILLOW_MAX_ITEM_NBT_DEPTH));
++            }
++        } catch (IOException | RuntimeException ex) {
++            throw new IllegalArgumentException("Failed to serialize ItemStack within safety limits", ex);
++        }
++
++        ByteArrayOutputStream gzBaos = new ByteArrayOutputStream();
++        try (BoundedOutputStream boundedOut = new BoundedOutputStream(gzBaos, PILLOW_MAX_SERIALIZED_ITEM_BYTES);
++             GZIPOutputStream gzip = new GZIPOutputStream(boundedOut)) {
++            gzip.write(rawNbt);
++        } catch (IOException | RuntimeException ex) {
++            throw new IllegalArgumentException("Failed to compress ItemStack within safety limits", ex);
++        }
++        return gzBaos.toByteArray();
++    }
++
++    @Override
++    public ItemStack deserializeItem(byte[] data) {
++        Preconditions.checkArgument(data != null && data.length > 0, "data cannot be null or empty");
++        Preconditions.checkArgument(data.length <= PILLOW_MAX_SERIALIZED_ITEM_BYTES,
++                "Serialized ItemStack exceeds maximum size (" + data.length + " bytes)");
++        MinecraftServer server = MinecraftServer.getServer();
++        Preconditions.checkState(server != null, "Server is not initialized");
++
++        CompoundTag compound;
++        try {
++            byte[] rawNbt = pillowGunzipSingleMember(data, PILLOW_MAX_ITEM_NBT_BYTES);
++            try (ByteArrayInputStream bais = new ByteArrayInputStream(rawNbt);
++                 DataInputStream dis = new DataInputStream(bais)) {
++                compound = NbtIo.read(dis, new NbtAccounter(PILLOW_MAX_ITEM_NBT_BYTES, PILLOW_MAX_ITEM_NBT_DEPTH));
++                if (bais.available() != 0) {
++                    throw new IllegalArgumentException("Trailing bytes found in serialized ItemStack");
++                }
++            }
++        } catch (IllegalArgumentException ex) {
++            throw ex;
++        } catch (IOException | RuntimeException ex) {
++            throw new IllegalArgumentException("Failed to deserialize ItemStack from bytes", ex);
++        }
++
++        int currentVersion = this.getDataVersion();
++        Tag dataVersionTag = compound.get("DataVersion");
++        if (!(dataVersionTag instanceof IntTag intTag)) {
++            throw new IllegalArgumentException("Serialized ItemStack is missing IntTag DataVersion");
++        }
++        int dataVersion = intTag.value();
++        if (dataVersion <= 0 || dataVersion > currentVersion) {
++            throw new IllegalArgumentException("Unsupported ItemStack DataVersion: " + dataVersion + " (server: " + currentVersion + ")");
++        }
++
++        CompoundTag working = compound;
++        if (dataVersion < currentVersion) {
++            Tag upgraded = DataFixers.getDataFixer()
++                    .update(References.ITEM_STACK, new Dynamic<>(NbtOps.INSTANCE, working), dataVersion, currentVersion)
++                    .getValue();
++            if (!(upgraded instanceof CompoundTag upgradedCompound)) {
++                throw new IllegalArgumentException("DataFixer returned non-compound tag for ItemStack");
++            }
++            working = upgradedCompound;
++        }
++        working.remove("DataVersion");
++
++        net.minecraft.world.item.ItemStack decoded = net.minecraft.world.item.ItemStack.CODEC
++                .parse(server.registryAccess().createSerializationContext(NbtOps.INSTANCE), working)
++                .getOrThrow(msg -> new IllegalArgumentException("Failed to decode ItemStack: " + msg));
++        if (decoded.isEmpty()) {
++            throw new IllegalArgumentException("Deserialized ItemStack is empty");
++        }
++        return CraftItemStack.asCraftMirror(decoded);
++    }
++
++    /**
++     * Strictly decodes a single RFC 1952 GZIP member without recursive multi-member parsing,
++     * bounding decompressed size, verifying CRC32 and ISIZE, and rejecting trailing bytes.
++     */
++    private static byte[] pillowGunzipSingleMember(byte[] data, int maxUncompressed) throws IOException {
++        final int len = data.length;
++        if (len < 18) {
++            throw new IOException("Truncated GZIP stream");
++        }
++        if ((data[0] & 0xFF) != 0x1F || (data[1] & 0xFF) != 0x8B) {
++            throw new IOException("Invalid GZIP magic header");
++        }
++        if ((data[2] & 0xFF) != 8) {
++            throw new IOException("Unsupported GZIP compression method");
++        }
++        int flg = data[3] & 0xFF;
++        if ((flg & 0xE0) != 0) {
++            throw new IOException("Reserved GZIP header flags set");
++        }
++        int pos = 10;
++        final int trailerLimit = len - 8;
++        if ((flg & 0x04) != 0) { // FEXTRA
++            if (pos + 2 > trailerLimit) {
++                throw new IOException("Truncated GZIP FEXTRA length");
++            }
++            int xlen = (data[pos] & 0xFF) | ((data[pos + 1] & 0xFF) << 8);
++            pos += 2;
++            if (pos + xlen > trailerLimit) {
++                throw new IOException("Truncated GZIP FEXTRA payload");
++            }
++            pos += xlen;
++        }
++        if ((flg & 0x08) != 0) { // FNAME
++            while (pos < trailerLimit && data[pos] != 0) {
++                pos++;
++            }
++            if (pos >= trailerLimit) {
++                throw new IOException("Unterminated GZIP FNAME");
++            }
++            pos++;
++        }
++        if ((flg & 0x10) != 0) { // FCOMMENT
++            while (pos < trailerLimit && data[pos] != 0) {
++                pos++;
++            }
++            if (pos >= trailerLimit) {
++                throw new IOException("Unterminated GZIP FCOMMENT");
++            }
++            pos++;
++        }
++        if ((flg & 0x02) != 0) { // FHCRC
++            if (pos + 2 > trailerLimit) {
++                throw new IOException("Truncated GZIP FHCRC");
++            }
++            CRC32 hcrc = new CRC32();
++            hcrc.update(data, 0, pos);
++            int expectedHcrc = (int) (hcrc.getValue() & 0xFFFFL);
++            int actualHcrc = (data[pos] & 0xFF) | ((data[pos + 1] & 0xFF) << 8);
++            if (expectedHcrc != actualHcrc) {
++                throw new IOException("Corrupt GZIP header CRC16");
++            }
++            pos += 2;
++        }
++
++        Inflater inflater = new Inflater(true);
++        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(4096, maxUncompressed));
++        CRC32 crc = new CRC32();
++        long totalOut = 0L;
++        try {
++            inflater.setInput(data, pos, len - pos);
++            byte[] buf = new byte[4096];
++            while (!inflater.finished()) {
++                int n;
++                try {
++                    n = inflater.inflate(buf);
++                } catch (DataFormatException ex) {
++                    throw new IOException("Corrupt GZIP deflate stream", ex);
++                }
++                if (n > 0) {
++                    totalOut += n;
++                    if (totalOut > maxUncompressed) {
++                        throw new IOException("Decompressed ItemStack exceeds safety limit");
++                    }
++                    crc.update(buf, 0, n);
++                    out.write(buf, 0, n);
++                } else if (inflater.needsDictionary() || inflater.needsInput()) {
++                    throw new IOException("Truncated or invalid GZIP deflate stream");
++                }
++            }
++            if (inflater.getRemaining() != 8) {
++                throw new IOException("Trailing bytes or concatenated GZIP member rejected (remaining=" + inflater.getRemaining() + ")");
++            }
++        } finally {
++            inflater.end();
++        }
++
++        int tPos = len - 8;
++        long expectedCrc = ((long) (data[tPos] & 0xFF))
++                | (((long) (data[tPos + 1] & 0xFF)) << 8)
++                | (((long) (data[tPos + 2] & 0xFF)) << 16)
++                | (((long) (data[tPos + 3] & 0xFF)) << 24);
++        long expectedSize = ((long) (data[tPos + 4] & 0xFF))
++                | (((long) (data[tPos + 5] & 0xFF)) << 8)
++                | (((long) (data[tPos + 6] & 0xFF)) << 16)
++                | (((long) (data[tPos + 7] & 0xFF)) << 24);
++        if (crc.getValue() != expectedCrc) {
++            throw new IOException("Corrupt GZIP CRC32 checksum");
++        }
++        if ((totalOut & 0xFFFFFFFFL) != expectedSize) {
++            throw new IOException("Corrupt GZIP ISIZE trailer");
++        }
++        return out.toByteArray();
++    }
++
++    private static final class BoundedOutputStream extends OutputStream {
++        private final OutputStream delegate;
++        private int remaining;
++
++        BoundedOutputStream(OutputStream delegate, int maxBytes) {
++            this.delegate = delegate;
++            this.remaining = maxBytes;
++        }
++
++        @Override
++        public void write(int b) throws IOException {
++            if (this.remaining <= 0) {
++                throw new IOException("Serialized payload exceeds safety limit");
++            }
++            this.remaining--;
++            this.delegate.write(b);
++        }
++
++        @Override
++        public void write(byte[] b, int off, int len) throws IOException {
++            if (len > this.remaining) {
++                throw new IOException("Serialized payload exceeds safety limit");
++            }
++            this.remaining -= len;
++            this.delegate.write(b, off, len);
++        }
++    }
++    // PillowMC end
++
+     /**
+      * This helper class represents the different NBT Tags.
+      * <p>
