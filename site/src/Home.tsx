@@ -47,10 +47,14 @@ export function Home() {
     <div className="wrap home">
       <div className="hero">
         <div className="intro">
-          <div className="compat">
-            <span>MC {data.versions.map((v) => v.minecraft).join(' · ')}</span>
-            <span>Zero-Flag Drop-In</span>
-          </div>
+          <a className="compat" href="#downloads">
+            <span className="compat-dot" aria-hidden="true" />
+            <span>
+              Minecraft {data.versions.at(-1)?.minecraft} – {latest}
+            </span>
+            <span className="compat-sep" aria-hidden="true" />
+            <span className="compat-note">Drop-in Spigot fork</span>
+          </a>
           <h1>
             Pillow<span>MC</span>
           </h1>
