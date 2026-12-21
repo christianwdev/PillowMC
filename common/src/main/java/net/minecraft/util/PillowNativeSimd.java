@@ -35,6 +35,7 @@ public final class PillowNativeSimd {
     private static final String DISABLE_PROP = "pillowmc.nativeSimd";
     private static final int ISA_AVX2 = 2;
     private static final int ISA_NEON = 4;
+    private static final int ISA_AVX512 = 8;
 
     /**
      * Strict upper bounds on work per {@code Linker.Option.critical(true)} downcall
@@ -76,6 +77,7 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_PACK_FLAT_CELLS;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_CLIMATE_COLS_5D;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_BFS_DRAIN;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_BFS_DRAIN_V2;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_PACK_LIGHT_NIBBLES;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_VOL;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_VOL_MASKED;
@@ -84,7 +86,14 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_STAMP_SPHERES;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_EVAL_264_AQUIFER_CHUNK;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_STAMP_COLS_264;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_STAMP_COLS_264_CLIPPED;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_PLACE_COLS_264;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_FILL_264_BIOMES;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_FILL_SUB_SEC_264;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_DENSITY_MINMAX;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_DENSITY_LERP;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_BLEND_SHRUNK;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_SCAN_Y;
 
     static {
         boolean ok = false;
@@ -106,6 +115,7 @@ public final class PillowNativeSimd {
         MethodHandle mhPackFlat = null;
         MethodHandle mhClimate5d = null;
         MethodHandle mhLightBfs = null;
+        MethodHandle mhLightBfsV2 = null;
         MethodHandle mhPackLight = null;
         MethodHandle mhNoiseStackVol = null;
         MethodHandle mhNoiseStackVolMasked = null;
@@ -114,7 +124,14 @@ public final class PillowNativeSimd {
         MethodHandle mhOreStamp = null;
         MethodHandle mhEval264Aq = null;
         MethodHandle mhOreCols264 = null;
+        MethodHandle mhOreCols264Clipped = null;
         MethodHandle mhOrePlaceCols264 = null;
+        MethodHandle mhFill264Biomes = null;
+        MethodHandle mhFillSubSec264 = null;
+        MethodHandle mhDensityMinMax = null;
+        MethodHandle mhDensityLerp = null;
+        MethodHandle mhRangeBlendShrunk = null;
+        MethodHandle mhRangeScanY = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -379,6 +396,22 @@ public final class PillowNativeSimd {
                             ), criticalHeap);
                         }
 
+                        MemorySegment bfsV2Sym = lookup.find("pillow_light_bfs_drain_v2").orElse(null);
+                        if (bfsV2Sym != null) {
+                            mhLightBfsV2 = linker.downcallHandle(bfsV2Sym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // queue, queueCap
+                                    ValueLayout.ADDRESS, // state
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // lightSlab, lightSlabCap
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // slotToSlab, secFill, dirtySlots
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // colTopSec, secKind
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // wIdxToFlatSlab, flatSlab, flatSlabCap
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // tables, tableLen
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // counts, maxSteps
+                                    ValueLayout.ADDRESS // neighborSkyMinY (nullable)
+                            ), criticalHeap);
+                        }
+
                         MemorySegment packLightSym = lookup.find("pillow_pack_light_nibbles").orElse(null);
                         if (packLightSym != null) {
                             mhPackLight = linker.downcallHandle(packLightSym, FunctionDescriptor.of(
@@ -496,6 +529,9 @@ public final class PillowNativeSimd {
                                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, // aquiferFluidLevel, aquiferFluidKind
                                     ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // surfaceLevelGrid + dims
                                     ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // barrierStack + scales
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // floodedStack, spreadStack, lavaStack
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // shiftStack, erosionStack
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // fluidScales8, wayBelowMinY, exclMode
                                     ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minSecY, secCount
                                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // outColumnMaxYs, outBlocks, outColHasFluids, outSectionSolidCounts
                                     ValueLayout.ADDRESS // cursorState
@@ -533,9 +569,94 @@ public final class PillowNativeSimd {
                             ), criticalHeap);
                         }
 
+                        MemorySegment ore264ClipSym = lookup.find("pillow_ore_stamp_columns_264_clipped").orElse(null);
+                        if (ore264ClipSym != null) {
+                            mhOreCols264Clipped = linker.downcallHandle(ore264ClipSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // coords, oreSize
+                                    ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // maxRadius, distPerStep
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minWorldY, maxWorldY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // xStart, zStart, sizeXZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // clipMinX, clipMaxX
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // clipMinZ, clipMaxZ
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // minYCol, maxYCol
+                                    ValueLayout.ADDRESS // outBounds11
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment biomes264Sym = lookup.find("pillow_fill_264_biomes").orElse(null);
+                        if (biomes264Sym != null) {
+                            mhFill264Biomes = linker.downcallHandle(biomes264Sym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // cellBiomeIdx
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minQuartX, secMinQuartY, minQuartZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBlockX, minBlockY, minBlockZ
+                                    ValueLayout.JAVA_LONG, // fiddleSeed
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // origBits, initialBiomeIdx
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS // outPaletteOrder, outPaletteSize, outRawLongs
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment fillSub264Sym = lookup.find("pillow_fill_sub_section_264").orElse(null);
+                        if (fillSub264Sym != null) {
+                            mhFillSubSec264 = linker.downcallHandle(fillSub264Sym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // flat, nativeBlocks
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // nativeSizeY, secRelY, fbSid, waterSid
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // hasGrad, gradSid, gradBeforeBands
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, // secBot, trueY, falseY, gradProbs16
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // rngSeedLo, rngSeedHi, chunkMinX, chunkMinZ
+                                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // bandCount, bandNoise, bandBiomeMask
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // bandMin, bandMax, bandSid
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS // outLavaIdx, outFluidIdx, outStats
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment minmaxSym = lookup.find("pillow_density_minmax").orElse(null);
+                        if (minmaxSym != null) {
+                            mhDensityMinMax = linker.downcallHandle(minmaxSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // out, rhs
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // columns, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // y0, subSizeY
+                                    ValueLayout.JAVA_INT // isMax
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment lerpSym = lookup.find("pillow_density_lerp").orElse(null);
+                        if (lerpSym != null) {
+                            mhDensityLerp = linker.downcallHandle(lerpSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // out, b1, b2
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // columns, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // y0, subSizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT // mode, constVal
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment rangeShrunkSym = lookup.find("pillow_range_choice_blend_shrunk").orElse(null);
+                        if (rangeShrunkSym != null) {
+                            mhRangeBlendShrunk = linker.downcallHandle(rangeShrunkSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // in, subVals, out
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // columns, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // y0, subSizeY
+                                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT // minInc, maxExc, writeWhenInRange
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment rangeScanSym = lookup.find("pillow_range_scan_y").orElse(null);
+                        if (rangeScanSym != null) {
+                            mhRangeScanY = linker.downcallHandle(rangeScanSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // in
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // columns, sizeY
+                                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, // minInc, maxExc
+                                    ValueLayout.ADDRESS // out4
+                            ), criticalHeap);
+                        }
+
                         resolvedLookup = lookup;
                         ok = true;
-                        if ((isa & ISA_AVX2) != 0) {
+                        if ((isa & ISA_AVX512) != 0) {
+                            backend = "native-avx512";
+                        } else if ((isa & ISA_AVX2) != 0) {
                             backend = "native-avx2";
                         } else if ((isa & ISA_NEON) != 0) {
                             backend = "native-neon";
@@ -567,7 +688,14 @@ public final class PillowNativeSimd {
                 mhOreStamp = null;
                 mhEval264Aq = null;
                 mhOreCols264 = null;
+                mhOreCols264Clipped = null;
                 mhOrePlaceCols264 = null;
+                mhFill264Biomes = null;
+                mhFillSubSec264 = null;
+                mhDensityMinMax = null;
+                mhDensityLerp = null;
+                mhRangeBlendShrunk = null;
+                mhRangeScanY = null;
             }
         }
 
@@ -590,6 +718,7 @@ public final class PillowNativeSimd {
         MH_PACK_FLAT_CELLS = mhPackFlat;
         MH_CLIMATE_COLS_5D = mhClimate5d;
         MH_LIGHT_BFS_DRAIN = mhLightBfs;
+        MH_LIGHT_BFS_DRAIN_V2 = mhLightBfsV2;
         MH_PACK_LIGHT_NIBBLES = mhPackLight;
         MH_NOISE_STACK_VOL = mhNoiseStackVol;
         MH_NOISE_STACK_VOL_MASKED = mhNoiseStackVolMasked;
@@ -598,7 +727,14 @@ public final class PillowNativeSimd {
         MH_ORE_STAMP_SPHERES = mhOreStamp;
         MH_EVAL_264_AQUIFER_CHUNK = mhEval264Aq;
         MH_ORE_STAMP_COLS_264 = mhOreCols264;
+        MH_ORE_STAMP_COLS_264_CLIPPED = mhOreCols264Clipped;
         MH_ORE_PLACE_COLS_264 = mhOrePlaceCols264;
+        MH_FILL_264_BIOMES = mhFill264Biomes;
+        MH_FILL_SUB_SEC_264 = mhFillSubSec264;
+        MH_DENSITY_MINMAX = mhDensityMinMax;
+        MH_DENSITY_LERP = mhDensityLerp;
+        MH_RANGE_BLEND_SHRUNK = mhRangeBlendShrunk;
+        MH_RANGE_SCAN_Y = mhRangeScanY;
     }
 
     static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
@@ -705,6 +841,34 @@ public final class PillowNativeSimd {
 
     public static boolean hasOrePlaceColumns264() {
         return AVAILABLE && MH_ORE_PLACE_COLS_264 != null;
+    }
+
+    public static boolean hasOreStampColumns264Clipped() {
+        return AVAILABLE && MH_ORE_STAMP_COLS_264_CLIPPED != null;
+    }
+
+    public static boolean hasFill264Biomes() {
+        return AVAILABLE && MH_FILL_264_BIOMES != null;
+    }
+
+    public static boolean hasFillSubSection264() {
+        return AVAILABLE && MH_FILL_SUB_SEC_264 != null;
+    }
+
+    public static boolean hasDensityMinMax() {
+        return AVAILABLE && MH_DENSITY_MINMAX != null;
+    }
+
+    public static boolean hasDensityLerp() {
+        return AVAILABLE && MH_DENSITY_LERP != null;
+    }
+
+    public static boolean hasRangeChoiceBlendShrunk() {
+        return AVAILABLE && MH_RANGE_BLEND_SHRUNK != null;
+    }
+
+    public static boolean hasRangeScanY() {
+        return AVAILABLE && MH_RANGE_SCAN_Y != null;
     }
 
     private static final long OCTAVE_STRIDE_BYTES = 18496L;
@@ -945,7 +1109,7 @@ public final class PillowNativeSimd {
         boolean checkAirExposure = discardChance > 0.0F;
         boolean probabilisticAir = discardChance > 0.0F && discardChance < 1.0F;
         if (oreSize <= 0 || oreSize > 128 || spheres.length < oreSize * 4
-                || sizeXZ < 0 || sizeY < 0
+                || sizeXZ < 0 || sizeXZ > 64 || sizeY < 0 || sizeY > 512
                 || matchCount <= 0 || matchCount > 32
                 || targetSids.length < matchCount || replSids.length < matchCount || matchIndices.length < matchCount
                 || secFlats.length < 8 || singleSids.length < 8 || secAirState.length < 8
@@ -1184,6 +1348,13 @@ public final class PillowNativeSimd {
             int @org.jspecify.annotations.Nullable [] surfaceLevelGrid,
             int surfMinQX, int surfMinQZ, int surfSizeX, int surfSizeZ,
             NoiseStackDesc barrierStack, double barrierXzScale, double barrierYScale,
+            @org.jspecify.annotations.Nullable NoiseStackDesc floodedStack,
+            @org.jspecify.annotations.Nullable NoiseStackDesc spreadStack,
+            @org.jspecify.annotations.Nullable NoiseStackDesc lavaStack,
+            @org.jspecify.annotations.Nullable NoiseStackDesc shiftStack,
+            @org.jspecify.annotations.Nullable NoiseStackDesc erosionStack,
+            double @org.jspecify.annotations.Nullable [] fluidScales8,
+            int wayBelowMinY, int exclMode,
             int minSecY, int secCount,
             int[] outColumnMaxYs, byte[] outBlocks, byte[] outColHasFluids,
             int[] outSectionSolidCounts, int[] cursorState) {
@@ -1217,6 +1388,24 @@ public final class PillowNativeSimd {
         }
         if (!barrierStack.purePerlin || barrierStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES) {
             throw new IllegalArgumentException("barrierStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (floodedStack != null && (!floodedStack.purePerlin || floodedStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("floodedStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (spreadStack != null && (!spreadStack.purePerlin || spreadStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("spreadStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (lavaStack != null && (!lavaStack.purePerlin || lavaStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("lavaStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (shiftStack != null && (!shiftStack.purePerlin || shiftStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("shiftStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (erosionStack != null && (!erosionStack.purePerlin || erosionStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("erosionStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (fluidScales8 != null && fluidScales8.length < 8) {
+            throw new IllegalArgumentException("fluidScales8 too small: " + fluidScales8.length);
         }
         if (gridSizeX <= 0 || gridSizeY <= 0 || gridSizeZ <= 0) {
             throw new IllegalArgumentException("Invalid non-positive aquifer grid dimensions");
@@ -1255,6 +1444,12 @@ public final class PillowNativeSimd {
             effSurfSizeX = surfSizeX;
             effSurfSizeZ = surfSizeZ;
         }
+        MemorySegment fSeg = floodedStack != null ? floodedStack.segment : MemorySegment.NULL;
+        MemorySegment sSeg = spreadStack != null ? spreadStack.segment : MemorySegment.NULL;
+        MemorySegment lSeg = lavaStack != null ? lavaStack.segment : MemorySegment.NULL;
+        MemorySegment shSeg = shiftStack != null ? shiftStack.segment : MemorySegment.NULL;
+        MemorySegment erSeg = erosionStack != null ? erosionStack.segment : MemorySegment.NULL;
+        MemorySegment scSeg = fluidScales8 != null ? MemorySegment.ofArray(fluidScales8) : MemorySegment.NULL;
         try {
             return (int) MH_EVAL_264_AQUIFER_CHUNK.invokeExact(
                     MemorySegment.ofArray(raw), sizeY,
@@ -1268,6 +1463,7 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(aquiferFluidLevel), MemorySegment.ofArray(aquiferFluidKind),
                     surfSeg, surfMinQX, surfMinQZ, effSurfSizeX, effSurfSizeZ,
                     barrierStack.segment, barrierXzScale, barrierYScale,
+                    fSeg, sSeg, lSeg, shSeg, erSeg, scSeg, wayBelowMinY, exclMode,
                     minSecY, secCount,
                     MemorySegment.ofArray(outColumnMaxYs), MemorySegment.ofArray(outBlocks),
                     MemorySegment.ofArray(outColHasFluids), MemorySegment.ofArray(outSectionSolidCounts),
@@ -1390,6 +1586,249 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(outStatus));
         } catch (Throwable t) {
             throw new RuntimeException("Native pillow_ore_place_columns_264 failed", t);
+        }
+    }
+
+    public static int oreStampColumns264Clipped(
+            double[] coords, int oreSize, double maxRadius, double distPerStep,
+            int minWorldY, int maxWorldY, int xStart, int zStart, int sizeXZ,
+            int clipMinX, int clipMaxX, int clipMinZ, int clipMaxZ,
+            int[] minYCol, int[] maxYCol, int[] outBounds11) {
+        if (!AVAILABLE || MH_ORE_STAMP_COLS_264_CLIPPED == null) {
+            throw new IllegalStateException("PillowNativeSimd oreStampColumns264Clipped is not available");
+        }
+        Objects.requireNonNull(coords, "coords");
+        Objects.requireNonNull(minYCol, "minYCol");
+        Objects.requireNonNull(maxYCol, "maxYCol");
+        Objects.requireNonNull(outBounds11, "outBounds11");
+        if (oreSize <= 0 || oreSize > 128 || coords.length < oreSize * 4
+                || sizeXZ <= 0 || sizeXZ > 64
+                || minWorldY > maxWorldY
+                || minYCol.length < sizeXZ * sizeXZ || maxYCol.length < sizeXZ * sizeXZ
+                || outBounds11.length < 11) {
+            throw new IllegalArgumentException("Invalid arguments for oreStampColumns264Clipped");
+        }
+        try {
+            return (int) MH_ORE_STAMP_COLS_264_CLIPPED.invokeExact(
+                    MemorySegment.ofArray(coords), oreSize, maxRadius, distPerStep,
+                    minWorldY, maxWorldY, xStart, zStart, sizeXZ,
+                    clipMinX, clipMaxX, clipMinZ, clipMaxZ,
+                    MemorySegment.ofArray(minYCol), MemorySegment.ofArray(maxYCol),
+                    MemorySegment.ofArray(outBounds11));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_ore_stamp_columns_264_clipped failed", t);
+        }
+    }
+
+    public static int fill264Biomes(
+            int[] cellBiomeIdx,
+            int minQuartX, int secMinQuartY, int minQuartZ,
+            int minBlockX, int minBlockY, int minBlockZ,
+            long fiddleSeed, int origBits, int initialBiomeIdx,
+            int[] outPaletteOrder, int[] outPaletteSize, long[] outRawLongs) {
+        if (!AVAILABLE || MH_FILL_264_BIOMES == null) {
+            throw new IllegalStateException("PillowNativeSimd fill264Biomes is not available");
+        }
+        Objects.requireNonNull(cellBiomeIdx, "cellBiomeIdx");
+        Objects.requireNonNull(outPaletteOrder, "outPaletteOrder");
+        Objects.requireNonNull(outPaletteSize, "outPaletteSize");
+        Objects.requireNonNull(outRawLongs, "outRawLongs");
+        if (cellBiomeIdx.length < 216
+                || origBits < 1 || origBits > 6
+                || initialBiomeIdx < 0 || initialBiomeIdx >= 64
+                || outPaletteOrder.length < 64
+                || outPaletteSize.length < 1
+                || outRawLongs.length < 410) {
+            throw new IllegalArgumentException("Invalid arguments for fill264Biomes");
+        }
+        try {
+            return (int) MH_FILL_264_BIOMES.invokeExact(
+                    MemorySegment.ofArray(cellBiomeIdx),
+                    minQuartX, secMinQuartY, minQuartZ,
+                    minBlockX, minBlockY, minBlockZ,
+                    fiddleSeed, origBits, initialBiomeIdx,
+                    MemorySegment.ofArray(outPaletteOrder),
+                    MemorySegment.ofArray(outPaletteSize),
+                    MemorySegment.ofArray(outRawLongs));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_fill_264_biomes failed", t);
+        }
+    }
+
+    public static int fillSubSection264(
+            short[] flat, byte[] nativeBlocks,
+            int nativeSizeY, int secRelY, int fbSid, int waterSid,
+            boolean hasGrad, int gradSid, boolean gradBeforeBands,
+            int secBot, int trueY, int falseY, double @org.jspecify.annotations.Nullable [] gradProbs16,
+            long rngSeedLo, long rngSeedHi, int chunkMinX, int chunkMinZ,
+            int bandCount, float @org.jspecify.annotations.Nullable [] bandNoise,
+            byte @org.jspecify.annotations.Nullable [] bandBiomeMask,
+            double @org.jspecify.annotations.Nullable [] bandMin,
+            double @org.jspecify.annotations.Nullable [] bandMax,
+            short @org.jspecify.annotations.Nullable [] bandSid,
+            int[] outLavaIdx, int[] outFluidIdx, int[] outStats) {
+        if (!AVAILABLE || MH_FILL_SUB_SEC_264 == null) {
+            throw new IllegalStateException("PillowNativeSimd fillSubSection264 is not available");
+        }
+        Objects.requireNonNull(flat, "flat");
+        Objects.requireNonNull(nativeBlocks, "nativeBlocks");
+        Objects.requireNonNull(outLavaIdx, "outLavaIdx");
+        Objects.requireNonNull(outFluidIdx, "outFluidIdx");
+        Objects.requireNonNull(outStats, "outStats");
+        if (flat.length < 4096 || nativeSizeY <= 0 || nativeSizeY > 512 || secRelY < 0 || secRelY > nativeSizeY - 16
+                || nativeBlocks.length < Math.multiplyExact(256, nativeSizeY)
+                || fbSid <= 0 || fbSid > 65535
+                || outLavaIdx.length < 4096 || outFluidIdx.length < 4096 || outStats.length < 24
+                || bandCount < 0 || bandCount > 8) {
+            throw new IllegalArgumentException("Invalid arguments for fillSubSection264");
+        }
+        if (hasGrad && (gradSid <= 0 || gradSid > 65535 || gradProbs16 == null || gradProbs16.length < 16)) {
+            throw new IllegalArgumentException("Invalid gradient arguments for fillSubSection264");
+        }
+        if (bandCount > 0) {
+            if (bandNoise == null || bandNoise.length < 4096
+                    || bandMin == null || bandMin.length < bandCount
+                    || bandMax == null || bandMax.length < bandCount
+                    || bandSid == null || bandSid.length < bandCount
+                    || (bandBiomeMask != null && bandBiomeMask.length < 4096)) {
+                throw new IllegalArgumentException("Invalid band3d arguments for fillSubSection264");
+            }
+        }
+        try {
+            MemorySegment gradProbsSeg = hasGrad ? MemorySegment.ofArray(gradProbs16) : MemorySegment.NULL;
+            MemorySegment bandNoiseSeg = bandCount > 0 ? MemorySegment.ofArray(bandNoise) : MemorySegment.NULL;
+            MemorySegment bandBiomeSeg = (bandCount > 0 && bandBiomeMask != null) ? MemorySegment.ofArray(bandBiomeMask) : MemorySegment.NULL;
+            MemorySegment bandMinSeg = bandCount > 0 ? MemorySegment.ofArray(bandMin) : MemorySegment.NULL;
+            MemorySegment bandMaxSeg = bandCount > 0 ? MemorySegment.ofArray(bandMax) : MemorySegment.NULL;
+            MemorySegment bandSidSeg = bandCount > 0 ? MemorySegment.ofArray(bandSid) : MemorySegment.NULL;
+            return (int) MH_FILL_SUB_SEC_264.invokeExact(
+                    MemorySegment.ofArray(flat),
+                    MemorySegment.ofArray(nativeBlocks),
+                    nativeSizeY, secRelY, fbSid, waterSid,
+                    hasGrad ? 1 : 0, gradSid, gradBeforeBands ? 1 : 0,
+                    secBot, trueY, falseY,
+                    gradProbsSeg,
+                    rngSeedLo, rngSeedHi, chunkMinX, chunkMinZ,
+                    bandCount,
+                    bandNoiseSeg,
+                    bandBiomeSeg,
+                    bandMinSeg,
+                    bandMaxSeg,
+                    bandSidSeg,
+                    MemorySegment.ofArray(outLavaIdx),
+                    MemorySegment.ofArray(outFluidIdx),
+                    MemorySegment.ofArray(outStats));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_fill_sub_section_264 failed", t);
+        }
+    }
+
+    public static void densityMinMax(
+            float[] out, float[] rhs, int columns, int sizeY, int y0, int subSizeY, boolean isMax) {
+        if (!AVAILABLE || MH_DENSITY_MINMAX == null) {
+            throw new IllegalStateException("PillowNativeSimd densityMinMax is not available");
+        }
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(rhs, "rhs");
+        if (columns <= 0 || sizeY <= 0 || subSizeY <= 0 || y0 < 0 || Math.addExact(y0, subSizeY) > sizeY) {
+            throw new IllegalArgumentException("Invalid bounds for densityMinMax");
+        }
+        int totalOut = Math.multiplyExact(columns, sizeY);
+        int totalSub = Math.multiplyExact(columns, subSizeY);
+        if (totalOut > out.length || totalOut > MAX_CRITICAL_VOLUME || totalSub > rhs.length) {
+            throw new IllegalArgumentException("Array length or critical bound exceeded for densityMinMax");
+        }
+        try {
+            MH_DENSITY_MINMAX.invokeExact(
+                    MemorySegment.ofArray(out), MemorySegment.ofArray(rhs),
+                    columns, sizeY, y0, subSizeY, isMax ? 1 : 0);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_density_minmax failed", t);
+        }
+    }
+
+    public static void densityLerp(
+            float[] out, float @org.jspecify.annotations.Nullable [] b1, float @org.jspecify.annotations.Nullable [] b2,
+            int columns, int sizeY, int y0, int subSizeY, int mode, float constVal) {
+        if (!AVAILABLE || MH_DENSITY_LERP == null) {
+            throw new IllegalStateException("PillowNativeSimd densityLerp is not available");
+        }
+        Objects.requireNonNull(out, "out");
+        if (mode < 0 || mode > 2 || columns <= 0 || sizeY <= 0 || subSizeY <= 0
+                || y0 < 0 || Math.addExact(y0, subSizeY) > sizeY) {
+            throw new IllegalArgumentException("Invalid bounds for densityLerp");
+        }
+        int totalOut = Math.multiplyExact(columns, sizeY);
+        int totalSub = Math.multiplyExact(columns, subSizeY);
+        if (totalOut > out.length || totalOut > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("out length or critical bound exceeded for densityLerp");
+        }
+        if (mode == 0 && (b1 == null || b2 == null || b1.length < totalSub || b2.length < totalSub || y0 != 0 || subSizeY != sizeY)) {
+            throw new IllegalArgumentException("Invalid buffers for general densityLerp");
+        }
+        if (mode == 1 && (b2 == null || b2.length < totalSub)) {
+            throw new IllegalArgumentException("Invalid b2 buffer for ConstFirst densityLerp");
+        }
+        if (mode == 2 && (b1 == null || b1.length < totalSub)) {
+            throw new IllegalArgumentException("Invalid b1 buffer for ConstSecond densityLerp");
+        }
+        MemorySegment s1 = (mode == 1 || b1 == null) ? MemorySegment.NULL : MemorySegment.ofArray(b1);
+        MemorySegment s2 = (mode == 2 || b2 == null) ? MemorySegment.NULL : MemorySegment.ofArray(b2);
+        try {
+            MH_DENSITY_LERP.invokeExact(
+                    MemorySegment.ofArray(out), s1, s2,
+                    columns, sizeY, y0, subSizeY, mode, constVal);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_density_lerp failed", t);
+        }
+    }
+
+    public static void rangeChoiceBlendShrunk(
+            float[] in, float[] subVals, float[] out,
+            int columns, int sizeY, int y0, int subSizeY,
+            float minInc, float maxExc, boolean writeWhenInRange) {
+        if (!AVAILABLE || MH_RANGE_BLEND_SHRUNK == null) {
+            throw new IllegalStateException("PillowNativeSimd rangeChoiceBlendShrunk is not available");
+        }
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(subVals, "subVals");
+        Objects.requireNonNull(out, "out");
+        if (columns <= 0 || sizeY <= 0 || subSizeY <= 0 || y0 < 0 || Math.addExact(y0, subSizeY) > sizeY) {
+            throw new IllegalArgumentException("Invalid bounds for rangeChoiceBlendShrunk");
+        }
+        int totalOut = Math.multiplyExact(columns, sizeY);
+        int totalSub = Math.multiplyExact(columns, subSizeY);
+        if (totalOut > in.length || totalOut > out.length || totalOut > MAX_CRITICAL_VOLUME || totalSub > subVals.length) {
+            throw new IllegalArgumentException("Array length or critical bound exceeded for rangeChoiceBlendShrunk");
+        }
+        try {
+            MH_RANGE_BLEND_SHRUNK.invokeExact(
+                    MemorySegment.ofArray(in), MemorySegment.ofArray(subVals), MemorySegment.ofArray(out),
+                    columns, sizeY, y0, subSizeY, minInc, maxExc, writeWhenInRange ? 1 : 0);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_range_choice_blend_shrunk failed", t);
+        }
+    }
+
+    public static void rangeScanY(
+            float[] in, int columns, int sizeY, float minInc, float maxExc, int[] out4) {
+        if (!AVAILABLE || MH_RANGE_SCAN_Y == null) {
+            throw new IllegalStateException("PillowNativeSimd rangeScanY is not available");
+        }
+        Objects.requireNonNull(in, "in");
+        Objects.requireNonNull(out4, "out4");
+        if (columns <= 0 || sizeY <= 0 || out4.length < 4) {
+            throw new IllegalArgumentException("Invalid bounds for rangeScanY");
+        }
+        int total = Math.multiplyExact(columns, sizeY);
+        if (total > in.length || total > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("Array length or critical bound exceeded for rangeScanY");
+        }
+        try {
+            MH_RANGE_SCAN_Y.invokeExact(
+                    MemorySegment.ofArray(in), columns, sizeY, minInc, maxExc, MemorySegment.ofArray(out4));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_range_scan_y failed", t);
         }
     }
 
@@ -1746,11 +2185,13 @@ public final class PillowNativeSimd {
                 throw new IllegalArgumentException("Invalid colActiveCount[" + c + "]: " + cnt);
             }
             int base = c * sizeY;
+            int prevY = -1;
             for (int a = 0; a < cnt; ++a) {
                 int y = colActiveY[base + a];
-                if (y < 0 || y >= sizeY) {
-                    throw new IllegalArgumentException("Invalid colActiveY[" + (base + a) + "]: " + y);
+                if (y < 0 || y >= sizeY || y <= prevY) {
+                    throw new IllegalArgumentException("Invalid or non-monotonic colActiveY[" + (base + a) + "]: " + y);
                 }
+                prevY = y;
             }
         }
         try {
@@ -2039,6 +2480,11 @@ public final class PillowNativeSimd {
         if (cxCount == 0 || cyCount == 0 || czCount == 0 || outSizeY == 0) {
             return;
         }
+        long maxCellOutY = (long) minCellOutY + ((long) (cyCount - 1) << 3);
+        if (maxCellOutY < (long) Integer.MIN_VALUE + 64L || maxCellOutY > (long) Integer.MAX_VALUE - 64L
+                || minCellOutY < Integer.MIN_VALUE + 64 || minCellOutY > Integer.MAX_VALUE - 64) {
+            throw new IllegalArgumentException("minCellOutY out of safe range for upscaleTrilinear4x8x4UnalignedY: " + minCellOutY);
+        }
         long outElems = (long) cxCount * 4L * (long) outSizeY * (long) czCount * 4L;
         if (outElems > MAX_CRITICAL_VOLUME) {
             throw new IllegalArgumentException("upscaleTrilinear4x8x4UnalignedY exceeds critical downcall bound: " + outElems);
@@ -2293,7 +2739,22 @@ public final class PillowNativeSimd {
             int[] wIdxToFlatSlab, short[] flatSlab, int flatSlabCap,
             byte[] dampTable, byte[] emptyShapeTable, short[] faceMaskTable,
             int worldSecCount, int lightSecCount, int maxLightHeight, int maxSteps) {
-        if (!AVAILABLE || MH_LIGHT_BFS_DRAIN == null) {
+        return lightBfsDrain(queue, state, lightSlab, lightSlabCap, slotToSlab, secFill, dirtySlots,
+                colTopSec, secKind, wIdxToFlatSlab, flatSlab, flatSlabCap,
+                dampTable, emptyShapeTable, faceMaskTable,
+                worldSecCount, lightSecCount, maxLightHeight, maxSteps, null);
+    }
+
+    public static int lightBfsDrain(
+            int[] queue, int[] state,
+            byte[] lightSlab, int lightSlabCap,
+            int[] slotToSlab, byte[] secFill, int[] dirtySlots,
+            int[] colTopSec, byte[] secKind,
+            int[] wIdxToFlatSlab, short[] flatSlab, int flatSlabCap,
+            byte[] dampTable, byte[] emptyShapeTable, short[] faceMaskTable,
+            int worldSecCount, int lightSecCount, int maxLightHeight, int maxSteps,
+            int @org.jspecify.annotations.Nullable [] neighborSkyMinY) {
+        if (!AVAILABLE || (MH_LIGHT_BFS_DRAIN == null && MH_LIGHT_BFS_DRAIN_V2 == null)) {
             throw new IllegalStateException("PillowNativeSimd lightBfsDrain is not available");
         }
         Objects.requireNonNull(queue, "queue");
@@ -2325,11 +2786,49 @@ public final class PillowNativeSimd {
                 || flatSlab.length < Math.multiplyExact(flatSlabCap, 4096)
                 || dirtySlots.length < lightSlabCap
                 || slotToSlab.length < lTotal || secFill.length < lTotal
-                || colTopSec.length < 9 || secKind.length < wTotal || wIdxToFlatSlab.length < wTotal) {
+                || colTopSec.length < 9 || secKind.length < wTotal || wIdxToFlatSlab.length < wTotal
+                || (neighborSkyMinY != null && neighborSkyMinY.length < 9 * 256)) {
             throw new IllegalArgumentException("Array length too small for lightBfsDrain");
         }
         try {
-            return (int) MH_LIGHT_BFS_DRAIN.invokeExact(
+            if (neighborSkyMinY != null && MH_LIGHT_BFS_DRAIN_V2 != null) {
+                return (int) MH_LIGHT_BFS_DRAIN_V2.invokeExact(
+                        MemorySegment.ofArray(queue), queue.length,
+                        MemorySegment.ofArray(state),
+                        MemorySegment.ofArray(lightSlab), lightSlabCap,
+                        MemorySegment.ofArray(slotToSlab),
+                        MemorySegment.ofArray(secFill),
+                        MemorySegment.ofArray(dirtySlots),
+                        MemorySegment.ofArray(colTopSec),
+                        MemorySegment.ofArray(secKind),
+                        MemorySegment.ofArray(wIdxToFlatSlab),
+                        MemorySegment.ofArray(flatSlab), flatSlabCap,
+                        MemorySegment.ofArray(dampTable),
+                        MemorySegment.ofArray(emptyShapeTable),
+                        MemorySegment.ofArray(faceMaskTable),
+                        tableLen,
+                        worldSecCount, lightSecCount, maxLightHeight, maxSteps,
+                        MemorySegment.ofArray(neighborSkyMinY));
+            }
+            if (MH_LIGHT_BFS_DRAIN != null) {
+                return (int) MH_LIGHT_BFS_DRAIN.invokeExact(
+                        MemorySegment.ofArray(queue), queue.length,
+                        MemorySegment.ofArray(state),
+                        MemorySegment.ofArray(lightSlab), lightSlabCap,
+                        MemorySegment.ofArray(slotToSlab),
+                        MemorySegment.ofArray(secFill),
+                        MemorySegment.ofArray(dirtySlots),
+                        MemorySegment.ofArray(colTopSec),
+                        MemorySegment.ofArray(secKind),
+                        MemorySegment.ofArray(wIdxToFlatSlab),
+                        MemorySegment.ofArray(flatSlab), flatSlabCap,
+                        MemorySegment.ofArray(dampTable),
+                        MemorySegment.ofArray(emptyShapeTable),
+                        MemorySegment.ofArray(faceMaskTable),
+                        tableLen,
+                        worldSecCount, lightSecCount, maxLightHeight, maxSteps);
+            }
+            return (int) MH_LIGHT_BFS_DRAIN_V2.invokeExact(
                     MemorySegment.ofArray(queue), queue.length,
                     MemorySegment.ofArray(state),
                     MemorySegment.ofArray(lightSlab), lightSlabCap,
@@ -2344,7 +2843,8 @@ public final class PillowNativeSimd {
                     MemorySegment.ofArray(emptyShapeTable),
                     MemorySegment.ofArray(faceMaskTable),
                     tableLen,
-                    worldSecCount, lightSecCount, maxLightHeight, maxSteps);
+                    worldSecCount, lightSecCount, maxLightHeight, maxSteps,
+                    MemorySegment.NULL);
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_light_bfs_drain failed", t);
         }

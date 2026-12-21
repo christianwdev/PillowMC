@@ -3055,8 +3055,10 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 check((Integer) execLimitM.invoke(null, 4, 2048L * mib) == 3, "4-CPU Pi 4 (2 GiB) must reserve 1 core -> 3 workers");
                 check((Integer) execLimitM.invoke(null, 4, 512L * mib) == 2, "4-CPU small heap (512 MiB) must cap to 2 workers");
                 check((Integer) execLimitM.invoke(null, 8, 4096L * mib) == 7, "8-CPU host must get 7 workers");
-                check((Integer) execLimitM.invoke(null, 24, 8192L * mib) == 12, "24-CPU host must cap to 12 workers");
-                check((Integer) execLimitM.invoke(null, 48, 8192L * mib) == 16, "48-CPU host must cap to 16 workers");
+                check((Integer) execLimitM.invoke(null, 24, 1536L * mib) == 12, "24-CPU <2 GiB host must cap to 12 workers");
+                check((Integer) execLimitM.invoke(null, 48, 1536L * mib) == 16, "48-CPU <2 GiB host must cap to 16 workers");
+                check((Integer) execLimitM.invoke(null, 24, 8192L * mib) == 20, "24-CPU >=2 GiB host must scale to 20 workers");
+                check((Integer) execLimitM.invoke(null, 48, 8192L * mib) == 20, "48-CPU >=2 GiB host must cap to 20 workers");
                 launcherCount++;
             } finally {
                 if (prevBgProp == null) {

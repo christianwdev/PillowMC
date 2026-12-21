@@ -26,6 +26,7 @@ import zipfile
 from pathlib import Path
 
 PROTOCOL_BY_VERSION = {
+    "26.4.1": 779,
     "26.4": 778,
     "26.3": 777,
     "26.2": 776,

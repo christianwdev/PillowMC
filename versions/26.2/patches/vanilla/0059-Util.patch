@@ -1,21 +1,22 @@
 diff --git a/src/main/java/net/minecraft/util/Util.java b/src/main/java/net/minecraft/util/Util.java
-index 6d5a8d7..f9d1deb 100644
+index 6d5a8d7..fec693e 100644
 --- a/src/main/java/net/minecraft/util/Util.java
 +++ b/src/main/java/net/minecraft/util/Util.java
-@@ -107,6 +107,12 @@ public class Util {
+@@ -107,6 +107,13 @@ public class Util {
      private static final int DEFAULT_SAFE_FILE_OPERATION_RETRIES = 10;
      private static final String MAX_THREADS_SYSTEM_PROPERTY = "max.bg.threads";
      private static final TracingExecutor BACKGROUND_EXECUTOR = makeExecutor("Main");
 +    // Terrain jobs can fill the entire work-stealing pool. Give lighting
 +    // bounded capacity across worlds. A light job can join a block job, so
 +    // the two stages must never compete for the same fixed pool.
-+    private static final int LIGHT_THREADS = Math.min(4, maxAllowedExecutorThreads() / 8);
++    private static final int LIGHT_THREADS = Math.min(4, maxAllowedExecutorThreads() / 6);
 +    private static final TracingExecutor LIGHT_EXECUTOR = makeLightExecutor("Light-");
 +    private static final TracingExecutor BLOCK_LIGHT_EXECUTOR = makeLightExecutor("BlockLight-");
++    private static final TracingExecutor CHUNK_SAVE_EXECUTOR = makeChunkSaveExecutor("ChunkSave-");
      private static final TracingExecutor IO_POOL = makeIoExecutor("IO-Worker-", false);
      private static final TracingExecutor DOWNLOAD_POOL = makeIoExecutor("Download-", true);
      private static final DateTimeFormatter FILENAME_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss", Locale.ROOT);
-@@ -182,8 +188,9 @@ public class Util {
+@@ -182,8 +189,9 @@ public class Util {
          return Collectors.toCollection(Lists::newArrayList);
      }
  
@@ -26,7 +27,7 @@ index 6d5a8d7..f9d1deb 100644
      }
  
      public static String makeDescriptionId(String prefix, @Nullable Identifier location) {
-@@ -229,10 +236,12 @@ public class Util {
+@@ -229,10 +237,12 @@ public class Util {
          } else {
              AtomicInteger atomicinteger = new AtomicInteger(1);
  
@@ -39,7 +40,7 @@ index 6d5a8d7..f9d1deb 100644
                          TracyClient.setThreadName(s1, name.hashCode());
                          super.onStart();
                      }
-@@ -249,18 +258,34 @@ public class Util {
+@@ -249,18 +259,34 @@ public class Util {
                  };
  
                  forkjoinworkerthread.setName(s1);
@@ -77,7 +78,7 @@ index 6d5a8d7..f9d1deb 100644
          String s = System.getProperty("max.bg.threads");
  
          if (s != null) {
-@@ -276,7 +301,23 @@ public class Util {
+@@ -276,7 +302,26 @@ public class Util {
                  Util.LOGGER.error("Could not parse {} property value '{}'. Should be an integer value between 1 and {}.", new Object[]{"max.bg.threads", s, 255});
              }
          }
@@ -96,12 +97,15 @@ index 6d5a8d7..f9d1deb 100644
 +            return 4;
 +        }
 +        if (cpus > 16) {
++            if (maxHeap >= 2048L * 1024L * 1024L) {
++                return Math.min(20, Math.max(12, cpus - 4));
++            }
 +            return Math.min(16, Math.max(12, cpus / 2));
 +        }
          return 255;
      }
  
-@@ -284,6 +325,31 @@ public class Util {
+@@ -284,6 +329,59 @@ public class Util {
          return Util.BACKGROUND_EXECUTOR;
      }
  
@@ -130,10 +134,38 @@ index 6d5a8d7..f9d1deb 100644
 +        return BLOCK_LIGHT_EXECUTOR;
 +    }
 +
++    // PillowMC: dedicated bounded leaf pool for async chunk NBT serialization + compression.
++    // Never shares threads with Worker-Main (which can join IOWorker.isOldChunkAround), eliminating A->B->A pool starvation deadlocks.
++    private static TracingExecutor makeChunkSaveExecutor(String prefix) {
++        int threads = Math.max(1, Math.min(6, (maxAllowedExecutorThreads() + 2) / 3));
++        java.util.concurrent.ThreadFactory baseFactory = Thread.ofPlatform()
++                .daemon()
++                .name(prefix, 1)
++                .uncaughtExceptionHandler(Util::onThreadException)
++                .factory();
++        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
++                threads, threads, 60L, TimeUnit.SECONDS,
++                new java.util.concurrent.LinkedBlockingQueue<>(),
++                (runnable) -> {
++                    Thread thread = baseFactory.newThread(() -> {
++                        net.minecraft.util.PillowMemoryGovernor.lowerCurrentThreadOsPriority();
++                        runnable.run();
++                    });
++                    thread.setPriority(Thread.NORM_PRIORITY - 1);
++                    return thread;
++                });
++        pool.allowCoreThreadTimeOut(true);
++        return new TracingExecutor(pool);
++    }
++
++    public static TracingExecutor chunkSaveExecutor() {
++        return CHUNK_SAVE_EXECUTOR;
++    }
++
      public static TracingExecutor ioPool() {
          return Util.IO_POOL;
      }
-@@ -293,6 +359,10 @@ public class Util {
+@@ -293,8 +391,14 @@ public class Util {
      }
  
      public static void shutdownExecutors() {
@@ -143,8 +175,12 @@ index 6d5a8d7..f9d1deb 100644
 +        }
          Util.BACKGROUND_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
          Util.IO_POOL.shutdownAndAwait(3L, TimeUnit.SECONDS);
++        Util.CHUNK_SAVE_EXECUTOR.shutdownAndAwait(3L, TimeUnit.SECONDS);
++        org.spigotmc.PillowCommand.shutdownConfigIo();
      }
-@@ -345,7 +415,10 @@ public class Util {
+ 
+     private static TracingExecutor makeIoExecutor(String prefix, boolean daemon) {
+@@ -345,7 +449,10 @@ public class Util {
      }
  
      public static @Nullable Type<?> fetchChoiceType(TypeReference reference, String name) {
@@ -156,7 +192,7 @@ index 6d5a8d7..f9d1deb 100644
      }
  
      private static @Nullable Type<?> doFetchChoiceType(TypeReference reference, String name) {
-@@ -413,8 +486,9 @@ public class Util {
+@@ -413,8 +520,9 @@ public class Util {
          };
      }
  
@@ -167,7 +203,7 @@ index 6d5a8d7..f9d1deb 100644
      }
  
      public static <T> Predicate<T> allOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -493,8 +567,9 @@ public class Util {
+@@ -493,8 +601,9 @@ public class Util {
          };
      }
  
@@ -178,7 +214,7 @@ index 6d5a8d7..f9d1deb 100644
      }
  
      public static <T> Predicate<T> anyOf(Predicate<? super T> condition1, Predicate<? super T> condition2) {
-@@ -685,7 +760,7 @@ public class Util {
+@@ -685,7 +794,7 @@ public class Util {
      public static <K extends Enum<K>, V> Map<K, V> makeEnumMap(Class<K> keyType, Function<K, V> function) {
          EnumMap<K, V> enummap = new EnumMap(keyType);
  
@@ -187,7 +223,7 @@ index 6d5a8d7..f9d1deb 100644
              enummap.put(k0, function.apply(k0));
          }
  
-@@ -747,11 +822,12 @@ public class Util {
+@@ -747,11 +856,12 @@ public class Util {
          CompletableFuture<?>[] acompletablefuture = new CompletableFuture[futures.size()];
  
          for (int i = 0; i < futures.size(); ++i) {
@@ -202,7 +238,7 @@ index 6d5a8d7..f9d1deb 100644
                  }
  
              });
-@@ -1256,15 +1332,15 @@ public class Util {
+@@ -1256,15 +1366,15 @@ public class Util {
      }
  
      public static <T> List<T> copyAndAdd(List<T> list, T element) {
@@ -221,7 +257,7 @@ index 6d5a8d7..f9d1deb 100644
      }
  
      public static <T> List<T> join(List<T> first, List<T> second) {
-@@ -1292,7 +1368,7 @@ public class Util {
+@@ -1292,7 +1402,7 @@ public class Util {
      }
  
      public static <K, V> Map<K, V> copyAndPut(Map<K, V> map, K key, V value) {

@@ -1,0 +1,138 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/RandomState.java b/src/main/java/net/minecraft/world/level/levelgen/RandomState.java
+index 4ece137..5bff867 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/RandomState.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/RandomState.java
+@@ -1,5 +1,7 @@
+ package net.minecraft.world.level.levelgen;
+ 
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Map;
+@@ -24,11 +26,81 @@ import net.minecraft.world.level.levelgen.material.MaterialSystem;
+ import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+ import net.minecraft.world.level.levelgen.synth.Noise;
+ import net.minecraft.world.level.levelgen.synth.NormalNoise;
++import org.jspecify.annotations.Nullable;
+ 
+ public final class RandomState {
+ 
+     private static final int MAX_BUFFER_POOLS = 16;
+     private static final int MAX_BUFFER_AGE_TICKS = 20;
++    // PillowMC Wave 22D: striped-lock 16x16-quart tile cache for pure preliminarySurfaceLevel(qx, qz).
++    // Direct-mapped by (tx & sideMask, tz & sideMask): 64x64 tiles = 256x256 chunks (2.2 MiB max; 32x32 = 560 KiB on <=1 GiB heaps)
++    // with ZERO hash collisions across any 4096x4096-block region and ZERO thundering herd across worker threads.
++    // Note: in 26.3 DensityVolume is Z-outer (lz << 4 | lx), so vals[(qz - tMinQZ) << 4 | (qx - tMinQX)] matches buf.rawValues().
++    public static final class SurfaceTile {
++        public final int tx;
++        public final int tz;
++        public final short[] vals;
++
++        public SurfaceTile(int tx, int tz, short[] vals) {
++            this.tx = tx;
++            this.tz = tz;
++            this.vals = vals;
++        }
++    }
++
++    public static final class SurfaceTileCache {
++        private static final VarHandle TILE_VH = MethodHandles.arrayElementVarHandle(SurfaceTile[].class);
++        private final int sideShift;
++        private final int sideMask;
++        private final SurfaceTile[] tiles;
++        private final Object[] locks;
++
++        public SurfaceTileCache() {
++            boolean smallHeap = Runtime.getRuntime().maxMemory() <= 1024L * 1024L * 1024L;
++            this.sideShift = smallHeap ? 5 : 6;
++            this.sideMask = (1 << this.sideShift) - 1;
++            this.tiles = new SurfaceTile[1 << (this.sideShift * 2)];
++            this.locks = new Object[64];
++            for (int i = 0; i < 64; ++i) {
++                this.locks[i] = new Object();
++            }
++        }
++
++        public @Nullable SurfaceTile getOrComputeTile(int tx, int tz, DensitySampler.Bound surfaceLevel) {
++            int s = ((tx & this.sideMask) << this.sideShift) | (tz & this.sideMask);
++            SurfaceTile t = (SurfaceTile) TILE_VH.getAcquire(this.tiles, s);
++            if (t != null && t.tx == tx && t.tz == tz) {
++                return t;
++            }
++            synchronized (this.locks[s & 63]) {
++                t = (SurfaceTile) TILE_VH.getAcquire(this.tiles, s);
++                if (t != null && t.tx == tx && t.tz == tz) {
++                    return t;
++                }
++                int tMinQX = tx << 4;
++                int tMinQZ = tz << 4;
++                net.minecraft.world.level.levelgen.densityfunction.DensityVolume tileVol =
++                        new net.minecraft.world.level.levelgen.densityfunction.DensityVolume(
++                                16, 1, 16,
++                                net.minecraft.core.QuartPos.toBlock(tMinQX), 0, net.minecraft.core.QuartPos.toBlock(tMinQZ),
++                                4, 1, 4);
++                short[] vals = new short[256];
++                try (net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer buf = surfaceLevel.sampleVolume(tileVol)) {
++                    final float[] raw = buf.rawValues();
++                    for (int i = 0; i < 256; ++i) {
++                        int v = net.minecraft.util.Mth.floor(raw[i]);
++                        if (v < Short.MIN_VALUE || v > Short.MAX_VALUE) {
++                            return null;
++                        }
++                        vals[i] = (short) v;
++                    }
++                }
++                SurfaceTile created = new SurfaceTile(tx, tz, vals);
++                TILE_VH.setRelease(this.tiles, s, created);
++                return created;
++            }
++        }
++    }
+     private final long seed;
+     private final PositionalRandomFactory random;
+     private final HolderGetter<NormalNoise> noises;
+@@ -39,6 +111,8 @@ public final class RandomState {
+     private final DensityFunctionCompiler densityFunctionCompiler;
+     private final ReentrantLock densityBufferPoolLock = new ReentrantLock();
+     private final List<DensityBufferPool> densityBufferPools = new ArrayList(16);
++    private volatile @Nullable DensityFunction cachedSurfaceLevelFn;
++    private volatile @Nullable SurfaceTileCache surfaceLevelCache;
+ 
+     public static RandomState create(HolderGetter<NormalNoise> noises, long seed, NoiseGeneratorSettings settings) {
+         return create(noises, seed, settings.useLegacyRandomSource(), settings.defaultBlock(), settings.seaLevel(), settings.noiseRouter());
+@@ -84,6 +158,34 @@ public final class RandomState {
+         });
+     }
+ 
++    public @Nullable SurfaceTileCache getOrInitSurfaceLevelCache(DensityFunction fn) {
++        if (fn == null) {
++            return null;
++        }
++        DensityFunction cur = this.cachedSurfaceLevelFn;
++        if (cur == fn) {
++            return this.surfaceLevelCache;
++        }
++        if (cur != null) {
++            return null;
++        }
++        return this.initSurfaceLevelCacheSync(fn);
++    }
++
++    private synchronized @Nullable SurfaceTileCache initSurfaceLevelCacheSync(DensityFunction fn) {
++        DensityFunction cur = this.cachedSurfaceLevelFn;
++        if (cur == fn) {
++            return this.surfaceLevelCache;
++        }
++        if (cur != null) {
++            return null;
++        }
++        SurfaceTileCache cache = new SurfaceTileCache();
++        this.surfaceLevelCache = cache;
++        this.cachedSurfaceLevelFn = fn;
++        return cache;
++    }
++
+     public DensitySamplerSet samplersWithContext(final SamplerContext context) {
+         return new DensitySamplerSet() {
+             {

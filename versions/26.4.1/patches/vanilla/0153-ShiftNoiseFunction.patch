@@ -1,0 +1,92 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/ShiftNoiseFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/ShiftNoiseFunction.java
+index 0ffb8e9..f50a3f9 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/ShiftNoiseFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/generator/ShiftNoiseFunction.java
+@@ -2,7 +2,6 @@ package net.minecraft.world.level.levelgen.densityfunction.generator;
+ 
+ import com.mojang.serialization.MapCodec;
+ import com.mojang.serialization.codecs.RecordCodecBuilder;
+-import java.util.Objects;
+ import net.minecraft.core.Holder;
+ import net.minecraft.util.Interval;
+ import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+@@ -97,37 +96,7 @@ public interface ShiftNoiseFunction extends DensityFunction {
+ 
+         @Override
+         public DensitySampler compileSampler(DensityFunction.CompileContext context) {
+-            final Noise noise = context.createNoiseSampler(this.offsetNoise);
+-
+-            return new DensitySampler() {
+-                {
+-                    Objects.requireNonNull(ShiftB.this);
+-                }
+-
+-                @Override
+-                public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
+-                    DensityVolume densityvolume1 = new DensityVolume(volume.sizeZ(), volume.sizeX(), 1, volume.minBlockZ(), volume.minBlockX(), 0, volume.stepBlockZ(), volume.stepBlockX(), 1);
+-
+-                    try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
+-                        scopeddensitybuffer.fill(0.0F);
+-                        noise.addToVolume(scopeddensitybuffer, densityvolume1, 0.25D, 0.25D, 4.0F);
+-
+-                        for (int i = 0; i < volume.sizeX(); ++i) {
+-                            for (int j = 0; j < volume.sizeZ(); ++j) {
+-                                float f = scopeddensitybuffer.get(densityvolume1.indexUnchecked(j, i, 0));
+-
+-                                outputBuffer.setRange(volume.indexUnchecked(i, 0, j), volume.sizeY(), f);
+-                            }
+-                        }
+-                    }
+-
+-                }
+-
+-                @Override
+-                public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
+-                    return noise.get((double) blockZ * 0.25D, (double) blockX * 0.25D, 0.0D) * 4.0F;
+-                }
+-            };
++            return new ShiftBSampler(context.createNoiseSampler(this.offsetNoise));
+         }
+ 
+         @Override
+@@ -145,4 +114,40 @@ public interface ShiftNoiseFunction extends DensityFunction {
+             return ShiftNoiseFunction.ShiftB.CODEC;
+         }
+     }
++
++    // PillowMC Wave 22C: named record replaces anonymous inner class for clean C2 inlining & native aquifer introspection
++    public static record ShiftBSampler(Noise noise) implements DensitySampler {
++
++        @Override
++        public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
++            DensityVolume densityvolume1 = new DensityVolume(volume.sizeZ(), volume.sizeX(), 1, volume.minBlockZ(), volume.minBlockX(), 0, volume.stepBlockZ(), volume.stepBlockX(), 1);
++
++            try (ScopedDensityBuffer scopeddensitybuffer = context.acquireBuffer(densityvolume1)) {
++                if (this.noise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns) {
++                    ns.writeToVolume(scopeddensitybuffer, densityvolume1, 0.25D, 0.25D, 4.0F);
++                } else {
++                    scopeddensitybuffer.fill(0.0F);
++                    this.noise.addToVolume(scopeddensitybuffer, densityvolume1, 0.25D, 0.25D, 4.0F);
++                }
++
++                for (int i = 0; i < volume.sizeX(); ++i) {
++                    for (int j = 0; j < volume.sizeZ(); ++j) {
++                        float f = scopeddensitybuffer.get(densityvolume1.indexUnchecked(j, i, 0));
++
++                        outputBuffer.setRange(volume.indexUnchecked(i, 0, j), volume.sizeY(), f);
++                    }
++                }
++            }
++        }
++
++        @Override
++        public float sampleValue(SamplerContext context, int blockX, int blockY, int blockZ) {
++            return this.noise.get((double) blockZ * 0.25D, (double) blockX * 0.25D, 0.0D) * 4.0F;
++        }
++
++        @Override
++        public boolean isYInvariant() {
++            return true;
++        }
++    }
+ }

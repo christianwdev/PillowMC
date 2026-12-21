@@ -1,0 +1,349 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java b/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+index 522348c..9632547 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/placement/FeaturePlacer.java
+@@ -4,7 +4,6 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
+ import it.unimi.dsi.fastutil.ints.IntList;
+ import java.util.ArrayList;
+ import java.util.List;
+-import java.util.Objects;
+ import java.util.Optional;
+ import net.minecraft.SharedConstants;
+ import net.minecraft.core.BlockPos;
+@@ -20,7 +19,10 @@ public class FeaturePlacer {
+     private final ChunkGenerator generator;
+     private final List<BlockPos> positions = new ArrayList();
+     private final IntList modifierIndices = new IntArrayList();
++    private final IntList repeatCounts = new IntArrayList();
+     private final List<BlockPos> modifiedPositions = new ArrayList();
++    private final java.util.function.Consumer<BlockPos> modifiedAdder = this.modifiedPositions::add;
++    private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
+ 
+     public FeaturePlacer(WorldGenLevel level, ChunkGenerator generator) {
+         this.level = level;
+@@ -28,57 +30,294 @@ public class FeaturePlacer {
+     }
+ 
+     public boolean place(PlacedFeature placedFeature, RandomSource random, BlockPos origin) {
+-        return this.place(placedFeature, random, origin, false);
++        return this.place(placedFeature, random, origin, false, false, 0, 0);
+     }
+ 
+     public boolean placeWithBiomeCheck(PlacedFeature placedFeature, RandomSource random, BlockPos origin) {
+-        return this.place(placedFeature, random, origin, true);
++        return this.place(placedFeature, random, origin, true, false, 0, 0);
+     }
+ 
+-    private boolean place(PlacedFeature placedFeature, RandomSource random, BlockPos origin, boolean biomeCheck) {
+-        Optional<PlacedFeature> optional = biomeCheck ? Optional.of(placedFeature) : Optional.empty();
+-        PlacementContext placementcontext = new PlacementContext(this.level, this.generator, optional);
+-        Feature feature = (Feature) placedFeature.feature().value();
++    public boolean placeWithBiomeCheck(PlacedFeature placedFeature, RandomSource random, BlockPos origin, boolean allCenterBiomesHaveFeature, int chunkX, int chunkZ) {
++        return this.place(placedFeature, random, origin, true, allCenterBiomesHaveFeature, chunkX, chunkZ);
++    }
++
++    private boolean place(PlacedFeature placedFeature, RandomSource random, BlockPos origin, boolean biomeCheck, boolean allCenterBiomesHaveFeature, int chunkX, int chunkZ) {
++        Optional<PlacedFeature> topFeature = biomeCheck ? Optional.of(placedFeature) : Optional.empty();
++        PlacementContext context = new PlacementContext(this.level, this.generator, topFeature, biomeCheck && allCenterBiomesHaveFeature, chunkX, chunkZ);
++        Feature feature = placedFeature.feature().value();
+         List<PlacementModifier> list = placedFeature.placement();
+ 
+         if (list.isEmpty()) {
+             if (SharedConstants.DEBUG_FEATURE_COUNT) {
+-                FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, optional);
++                FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
+             }
+ 
+             return feature.place(this.level, this.generator, random, origin);
+-        } else {
+-            boolean flag1 = false;
+-
+-            this.positions.add(origin);
+-            this.modifierIndices.add(0);
+-
+-            for (; !this.positions.isEmpty(); this.modifiedPositions.clear()) {
+-                BlockPos blockpos1 = (BlockPos) this.positions.removeLast();
+-                int i = this.modifierIndices.removeInt(this.modifierIndices.size() - 1);
+-                PlacementModifier placementmodifier = (PlacementModifier) list.get(i);
+-                List list1 = this.modifiedPositions;
++        }
+ 
+-                Objects.requireNonNull(this.modifiedPositions);
+-                placementmodifier.modify(placementcontext, random, blockpos1, list1::add);
+-                int j = i + 1;
++        try {
++            return this.placeModified(list, random, origin, context, feature, topFeature);
++        } finally {
++            this.positions.clear();
++            this.modifierIndices.clear();
++            this.repeatCounts.clear();
++            this.modifiedPositions.clear();
++        }
++    }
+ 
+-                if (j < list.size()) {
+-                    for (int k = this.modifiedPositions.size() - 1; k >= 0; --k) {
+-                        this.positions.add((BlockPos) this.modifiedPositions.get(k));
+-                        this.modifierIndices.add(j);
++    private boolean placeModified(List<PlacementModifier> list, RandomSource random, BlockPos origin,
++                                  PlacementContext context, Feature feature, Optional<PlacedFeature> topFeature) {
++        final int modCount = list.size();
++        boolean placed = false;
++        BlockPos pos = origin;
++        int next = 0;
++        while (true) {
++            PlacementModifier modifier = list.get(next++);
++            // PillowMC Wave 24D: direct zero-churn dispatch for standard modifiers (eliminates ArrayList grow/clear & repeated BlockPos copies)
++            if (modifier == InSquarePlacement.spread()) {
++                int x = random.nextInt(16) + pos.getX();
++                int z = random.nextInt(16) + pos.getZ();
++                int y = pos.getY();
++                if (next < modCount && list.get(next) instanceof HeightRangePlacement height) {
++                    y = height.height().sample(random, context);
++                    ++next;
++                    if (next < modCount && list.get(next) == BiomeFilter.biome()) {
++                        ++next;
++                        if (!BiomeFilter.biome().shouldPlace(context, random, this.scratchPos.set(x, y, z))) {
++                            if (this.positions.isEmpty()) return placed;
++                            int top = this.positions.size() - 1;
++                            int rem = this.repeatCounts.getInt(top);
++                            if (rem > 1) {
++                                this.repeatCounts.set(top, rem - 1);
++                                pos = this.positions.get(top);
++                                next = this.modifierIndices.getInt(top);
++                            } else {
++                                pos = this.positions.remove(top);
++                                next = this.modifierIndices.removeInt(top);
++                                this.repeatCounts.removeInt(top);
++                            }
++                            continue;
++                        }
+                     }
+-                } else {
+-                    for (BlockPos blockpos2 : this.modifiedPositions) {
+-                        flag1 |= feature.place(this.level, this.generator, random, blockpos2);
+-                        if (SharedConstants.DEBUG_FEATURE_COUNT) {
+-                            FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, optional);
++                } else if (next < modCount && list.get(next) instanceof HeightmapPlacement hm) {
++                    y = context.getHeight(hm.heightmap(), x, z);
++                    ++next;
++                    if (y <= context.getMinY()) {
++                        if (this.positions.isEmpty()) return placed;
++                        int top = this.positions.size() - 1;
++                        int rem = this.repeatCounts.getInt(top);
++                        if (rem > 1) {
++                            this.repeatCounts.set(top, rem - 1);
++                            pos = this.positions.get(top);
++                            next = this.modifierIndices.getInt(top);
++                        } else {
++                            pos = this.positions.remove(top);
++                            next = this.modifierIndices.removeInt(top);
++                            this.repeatCounts.removeInt(top);
+                         }
++                        continue;
++                    }
++                }
++                pos = new BlockPos(x, y, z);
++                if (next < modCount) continue;
++                placed |= feature.place(this.level, this.generator, random, pos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                if (this.positions.isEmpty()) return placed;
++                int top = this.positions.size() - 1;
++                int rem = this.repeatCounts.getInt(top);
++                if (rem > 1) {
++                    this.repeatCounts.set(top, rem - 1);
++                    pos = this.positions.get(top);
++                    next = this.modifierIndices.getInt(top);
++                } else {
++                    pos = this.positions.remove(top);
++                    next = this.modifierIndices.removeInt(top);
++                    this.repeatCounts.removeInt(top);
++                }
++                continue;
++            }
++            if (modifier instanceof CountPlacement cp) {
++                int count = cp.count().sample(random);
++                if (count <= 0) {
++                    if (this.positions.isEmpty()) return placed;
++                    int top = this.positions.size() - 1;
++                    int rem = this.repeatCounts.getInt(top);
++                    if (rem > 1) {
++                        this.repeatCounts.set(top, rem - 1);
++                        pos = this.positions.get(top);
++                        next = this.modifierIndices.getInt(top);
++                    } else {
++                        pos = this.positions.remove(top);
++                        next = this.modifierIndices.removeInt(top);
++                        this.repeatCounts.removeInt(top);
++                    }
++                    continue;
++                }
++                if (next < modCount) {
++                    if (count > 1) {
++                        this.positions.add(pos);
++                        this.modifierIndices.add(next);
++                        this.repeatCounts.add(count - 1);
++                    }
++                    continue;
++                }
++                for (int c = 0; c < count; ++c) {
++                    placed |= feature.place(this.level, this.generator, random, pos);
++                    if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                        FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                    }
++                }
++                if (this.positions.isEmpty()) return placed;
++                int top = this.positions.size() - 1;
++                int rem = this.repeatCounts.getInt(top);
++                if (rem > 1) {
++                    this.repeatCounts.set(top, rem - 1);
++                    pos = this.positions.get(top);
++                    next = this.modifierIndices.getInt(top);
++                } else {
++                    pos = this.positions.remove(top);
++                    next = this.modifierIndices.removeInt(top);
++                    this.repeatCounts.removeInt(top);
++                }
++                continue;
++            }
++            final Class<?> modCls = modifier.getClass();
++            if (modCls == BiomeFilter.class || modCls == BlockPredicateFilter.class
++                    || modCls == RarityFilter.class || modCls == SurfaceWaterDepthFilter.class
++                    || modCls == SurfaceRelativeThresholdFilter.class) {
++                if (!((PlacementFilter) modifier).shouldPlace(context, random, pos)) {
++                    if (this.positions.isEmpty()) return placed;
++                    int top = this.positions.size() - 1;
++                    int rem = this.repeatCounts.getInt(top);
++                    if (rem > 1) {
++                        this.repeatCounts.set(top, rem - 1);
++                        pos = this.positions.get(top);
++                        next = this.modifierIndices.getInt(top);
++                    } else {
++                        pos = this.positions.remove(top);
++                        next = this.modifierIndices.removeInt(top);
++                        this.repeatCounts.removeInt(top);
++                    }
++                    continue;
++                }
++                if (next < modCount) continue;
++                placed |= feature.place(this.level, this.generator, random, pos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                if (this.positions.isEmpty()) return placed;
++                int top = this.positions.size() - 1;
++                int rem = this.repeatCounts.getInt(top);
++                if (rem > 1) {
++                    this.repeatCounts.set(top, rem - 1);
++                    pos = this.positions.get(top);
++                    next = this.modifierIndices.getInt(top);
++                } else {
++                    pos = this.positions.remove(top);
++                    next = this.modifierIndices.removeInt(top);
++                    this.repeatCounts.removeInt(top);
++                }
++                continue;
++            }
++            if (modCls == HeightRangePlacement.class) {
++                int y = ((HeightRangePlacement) modifier).height().sample(random, context);
++                pos = new BlockPos(pos.getX(), y, pos.getZ());
++                if (next < modCount) continue;
++                placed |= feature.place(this.level, this.generator, random, pos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                if (this.positions.isEmpty()) return placed;
++                int top = this.positions.size() - 1;
++                int rem = this.repeatCounts.getInt(top);
++                if (rem > 1) {
++                    this.repeatCounts.set(top, rem - 1);
++                    pos = this.positions.get(top);
++                    next = this.modifierIndices.getInt(top);
++                } else {
++                    pos = this.positions.remove(top);
++                    next = this.modifierIndices.removeInt(top);
++                    this.repeatCounts.removeInt(top);
++                }
++                continue;
++            }
++            if (modCls == HeightmapPlacement.class) {
++                int x = pos.getX();
++                int z = pos.getZ();
++                int y = context.getHeight(((HeightmapPlacement) modifier).heightmap(), x, z);
++                if (y <= context.getMinY()) {
++                    if (this.positions.isEmpty()) return placed;
++                    int top = this.positions.size() - 1;
++                    int rem = this.repeatCounts.getInt(top);
++                    if (rem > 1) {
++                        this.repeatCounts.set(top, rem - 1);
++                        pos = this.positions.get(top);
++                        next = this.modifierIndices.getInt(top);
++                    } else {
++                        pos = this.positions.remove(top);
++                        next = this.modifierIndices.removeInt(top);
++                        this.repeatCounts.removeInt(top);
+                     }
++                    continue;
++                }
++                pos = new BlockPos(x, y, z);
++                if (next < modCount) continue;
++                placed |= feature.place(this.level, this.generator, random, pos);
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++                if (this.positions.isEmpty()) return placed;
++                int top = this.positions.size() - 1;
++                int rem = this.repeatCounts.getInt(top);
++                if (rem > 1) {
++                    this.repeatCounts.set(top, rem - 1);
++                    pos = this.positions.get(top);
++                    next = this.modifierIndices.getInt(top);
++                } else {
++                    pos = this.positions.remove(top);
++                    next = this.modifierIndices.removeInt(top);
++                    this.repeatCounts.removeInt(top);
+                 }
++                continue;
+             }
+ 
+-            return flag1;
++            modifier.modify(context, random, pos, this.modifiedAdder);
++
++            int outputs = this.modifiedPositions.size();
++            if (next < modCount && outputs > 0) {
++                // Continue depth-first with the first result. Only siblings need
++                // stack entries, pushed in reverse to preserve placement and RNG order.
++                for (int k = outputs - 1; k > 0; --k) {
++                    this.positions.add(this.modifiedPositions.get(k));
++                    this.modifierIndices.add(next);
++                    this.repeatCounts.add(1);
++                }
++                pos = this.modifiedPositions.get(0);
++                this.modifiedPositions.clear();
++                continue;
++            }
++
++            for (int k = 0; k < outputs; ++k) {
++                placed |= feature.place(this.level, this.generator, random, this.modifiedPositions.get(k));
++                if (SharedConstants.DEBUG_FEATURE_COUNT) {
++                    FeatureCountTracker.featurePlaced(this.level.getLevel(), feature, topFeature);
++                }
++            }
++            this.modifiedPositions.clear();
++            if (this.positions.isEmpty()) return placed;
++            int top = this.positions.size() - 1;
++            int rem = this.repeatCounts.getInt(top);
++            if (rem > 1) {
++                this.repeatCounts.set(top, rem - 1);
++                pos = this.positions.get(top);
++                next = this.modifierIndices.getInt(top);
++            } else {
++                pos = this.positions.remove(top);
++                next = this.modifierIndices.removeInt(top);
++                this.repeatCounts.removeInt(top);
++            }
+         }
+     }
+ }

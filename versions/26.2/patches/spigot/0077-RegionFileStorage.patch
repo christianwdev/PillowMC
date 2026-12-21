@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
-index 2fb3d2889..1bb28f3e6 100644
+index 2fb3d2889..b8ec7d419 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 @@ -1,13 +1,22 @@
@@ -26,7 +26,7 @@ index 2fb3d2889..1bb28f3e6 100644
  import net.minecraft.SharedConstants;
  import net.minecraft.nbt.CompoundTag;
  import net.minecraft.nbt.NbtAccounter;
-@@ -15,17 +24,26 @@ import net.minecraft.nbt.NbtIo;
+@@ -15,17 +24,27 @@ import net.minecraft.nbt.NbtIo;
  import net.minecraft.nbt.StreamTagVisitor;
  import net.minecraft.util.ExceptionCollector;
  import net.minecraft.util.FileUtil;
@@ -44,6 +44,7 @@ index 2fb3d2889..1bb28f3e6 100644
 +    private final ReentrantReadWriteLock cacheLock = new ReentrantReadWriteLock();
 +    private final Condition compactingDone = this.cacheLock.writeLock().newCondition();
 +    private final LongOpenHashSet compactingKeys = new LongOpenHashSet();
++    private final LongOpenHashSet sessionCreatedRegions = new LongOpenHashSet();
 +    private volatile boolean anyCompacting;
 +    private final java.util.concurrent.ConcurrentLinkedQueue<Long> autoCompactQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
 +    private volatile @Nullable Runnable autoCompactNotifier;
@@ -55,7 +56,7 @@ index 2fb3d2889..1bb28f3e6 100644
  
      public RegionFileStorage(RegionStorageInfo info, Path folder, boolean sync) {
          this.folder = folder;
-@@ -33,103 +51,451 @@ public final class RegionFileStorage implements AutoCloseable {
+@@ -33,103 +52,477 @@ public final class RegionFileStorage implements AutoCloseable {
          this.info = info;
      }
  
@@ -92,30 +93,22 @@ index 2fb3d2889..1bb28f3e6 100644
 +                        return null;
 +                    }
 +                }
-             }
++            }
 +        } finally {
 +            this.cacheLock.readLock().unlock();
 +        }
- 
--            FileUtil.createDirectoriesSafe(this.folder);
--            Path path = this.folder;
--            int j = pos.getRegionX();
--            Path path1 = path.resolve("r." + j + "." + pos.getRegionZ() + ".mca");
--            if (existingOnly && !java.nio.file.Files.exists(path1)) return null; // CraftBukkit
--            RegionFile regionfile1 = new RegionFile(this.info, path1, this.folder, this.sync);
++
 +        boolean queuedAutoCompact = false;
 +        this.cacheLock.writeLock().lock();
 +        try {
 +            while (!this.closed && this.compactingKeys.contains(i)) {
 +                this.compactingDone.awaitUninterruptibly();
-+            }
+             }
 +            if (this.closed) {
 +                throw new IOException("RegionFileStorage closed");
 +            }
 +            Optional<RegionFile> optional = this.regionCache.getAndMoveToFirst(i);
- 
--            this.regionCache.putAndMoveToFirst(i, regionfile1);
--            return regionfile1;
++
 +            if (optional != null) {
 +                if (optional.isPresent()) {
 +                    return optional.get();
@@ -127,14 +120,30 @@ index 2fb3d2889..1bb28f3e6 100644
 +            }
 +
 +            Path path = this.regionPath(pos);
-+
+ 
+-            FileUtil.createDirectoriesSafe(this.folder);
+-            Path path = this.folder;
+-            int j = pos.getRegionX();
+-            Path path1 = path.resolve("r." + j + "." + pos.getRegionZ() + ".mca");
+-            if (existingOnly && !java.nio.file.Files.exists(path1)) return null; // CraftBukkit
+-            RegionFile regionfile1 = new RegionFile(this.info, path1, this.folder, this.sync);
 +            if (!create && !Files.isRegularFile(path, new LinkOption[0])) {
 +                queuedAutoCompact = this.cache(i, Optional.empty());
 +                return null;
 +            } else {
 +                FileUtil.createDirectoriesSafe(this.folder);
++                boolean createdNew = !Files.exists(path, new LinkOption[0]);
 +                RegionFile regionfile = new RegionFile(this.info, path, this.folder, this.sync);
-+
++                if (createdNew) {
++                    if (this.sessionCreatedRegions.size() < 16_384) {
++                        this.sessionCreatedRegions.add(i);
++                    }
++                } else {
++                    this.sessionCreatedRegions.remove(i);
++                }
+ 
+-            this.regionCache.putAndMoveToFirst(i, regionfile1);
+-            return regionfile1;
 +                queuedAutoCompact = this.cache(i, Optional.of(regionfile));
 +                return regionfile;
 +            }
@@ -193,6 +202,23 @@ index 2fb3d2889..1bb28f3e6 100644
 +            }
 +        }
 +        return Files.isRegularFile(this.folder.resolve("r." + regionX + "." + regionZ + ".mca"));
++    }
++
++    // PillowMC: returns true if no pre-existing region file existed before this session (either absent on disk or created fresh by this storage).
++    boolean isDefinitelyAbsentOrSessionCreated(int regionX, int regionZ) throws IOException {
++        if (this.closed) {
++            return true;
++        }
++        long key = ChunkPos.pack(regionX, regionZ);
++        this.cacheLock.readLock().lock();
++        try {
++            if (this.closed || this.sessionCreatedRegions.contains(key)) {
++                return true;
++            }
++        } finally {
++            this.cacheLock.readLock().unlock();
++        }
++        return !this.hasRegionFile(regionX, regionZ);
 +    }
 +
 +    // PillowMC: truly non-blocking O(1) check whether a chunk is already known absent in cache/header (zero disk I/O or lock waits).
@@ -431,6 +457,7 @@ index 2fb3d2889..1bb28f3e6 100644
  
 -        exceptioncollector.throwIfPresent();
 +            this.regionCache.clear();
++            this.sessionCreatedRegions.clear();
 +            exceptioncollector.throwIfPresent();
 +        } finally {
 +            this.cacheLock.writeLock().unlock();
@@ -494,7 +521,7 @@ index 2fb3d2889..1bb28f3e6 100644
 +    List<long[]> listRegionCoords() throws IOException {
 +        if (this.closed || !Files.isDirectory(this.folder)) {
 +            return List.of();
-         }
++        }
 +        List<long[]> coords = new ArrayList<>();
 +        try (var stream = Files.list(this.folder)) {
 +            stream.forEach(p -> {
@@ -517,7 +544,7 @@ index 2fb3d2889..1bb28f3e6 100644
 +                } catch (NumberFormatException ignored) {
 +                }
 +            });
-+        }
+         }
 +        return coords;
 +    }
  

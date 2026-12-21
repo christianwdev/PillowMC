@@ -107,7 +107,7 @@ async function pregen(cwd, adaptive = false) {
   requireLine(output, /Cancelled pregen job/);
   assert.match(output, /Cancelled pregen job\.[\s\S]*No active pregen job\.[\s\S]*Pregen world started: 49 chunks/);
   requireLine(output, /Pregen world done: 49 chunks/);
-  if (adaptive) requireLine(output, /Loaded libdeflate for Anvil chunk (?:I\/O|saves)/);
+  if (adaptive) requireLine(output, /Loaded (?:bundled MIT libdeflate|external libdeflate for chunk and packet I\/O|libdeflate for Anvil chunk (?:I\/O|saves))/);
   await verify(cwd, 'Pregen', /Verified 49 FULL chunks/, bounds());
   return bounds();
 }

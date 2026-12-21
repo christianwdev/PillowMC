@@ -367,7 +367,7 @@ function estimate() {
   const chunks = (Math.floor(r / 16) - Math.floor(-r / 16) + 1) ** 2;
   byId('chunks').textContent = valid ? number(chunks) : '—';
   const host = estHost.value;
-  const pregen264 = { many: 2483, one: 188.6 };
+  const pregen264 = { many: 4258, one: 188.6 };
   const rate = host === 'pi4' ? results.pi4.genCps.pillow : pregen264[host];
   byId('est-time').textContent = valid ? duration(chunks / rate) : '—';
   command.textContent = valid ? '/pillow pregen 0 0 ' + r + ' world' : '';
@@ -471,7 +471,7 @@ function drawTerrain() {
 drawTerrain();
 
 const summaries = [
-  ['MC 26.3 / 26.4', 'Sustained world gen', ['World gen', '2,619', 'ch/s'], ['Startup', '0.73', 's'], ['vs Spigot', '10.0', '×']],
+  ['MC 26.4.1', 'World generation', ['World gen', '4,258', 'ch/s'], ['Peak burst', '4,601', 'ch/s'], ['vs Spigot', '16.3', '×']],
   ['Fast flight', 'Riptide 100 stress', ['Server speed', '20.0', 'TPS'], ['Peak RAM', '1,069', 'MB'], ['Max stutter', '8', 'ms']],
   ['Raspberry Pi 4', 'Saved survival world', ['Startup', '0.90', 's'], ['Playtest', '20.0', 'TPS'], ['Less RAM', '56', '%']]
 ];
@@ -495,16 +495,16 @@ switches('console-switch', index => {
     `<div><span>${label}</span><strong>${value}<small>${unit}</small></strong></div>`).join('');
 });
 
-// Plain-English headline benchmarks (latest MC 26.4 measurements on Ryzen 9 9900X & Raspberry Pi 4).
+// Plain-English headline benchmarks (latest MC 26.4.1 & 26.3 measurements on Ryzen 9 9900X & Raspberry Pi 4).
 const comparisons = [
   {
     title: 'World generation', detail: 'Desktop (Ryzen 9 9900X) · Sustained pregen & 4,096-chunk peak RAM',
-    labels: ['PillowMC 26.3', 'PillowMC 26.4', 'Paper + Chunky', 'Fabric + C2ME', 'Stock Spigot'],
+    labels: ['PillowMC 26.4.1', 'PillowMC 26.3', 'Paper + Chunky', 'Fabric + C2ME', 'Stock Spigot'],
     charts: [
-      ['Chunks per second ↑', 'ch/s', [2619, 2483, 925, 812, 262]],
+      ['Chunks per second ↑', 'ch/s', [4258, 3473, 925, 812, 262]],
       ['Peak RAM (4,096 chunks) ↓', 'MB', [1149, 3020, 4043], null, ['PillowMC 26.4', 'Vanilla 26.4', 'Stock Spigot 26.4']]
     ],
-    note: 'Peaks up to 2,744 ch/s on MC 26.3 (2,619 ch/s sustained) and 2,647 ch/s on MC 26.4 (2,483 ch/s sustained; 2,340 / 2,254 ch/s with zero flags and 1,692 ch/s on short bursts) — up to 10× faster than Stock Spigot with 72% less RAM and 100% vanilla terrain and biomes.',
+    note: 'Sustains 4,258 ch/s across 66,049 chunks on MC 26.4.1 (4,601 ch/s across 16,641 chunks; 4,066 ch/s right out of the box) and 3,473 ch/s on MC 26.3 (3,814 ch/s burst) — over 16× faster than Stock Spigot with smaller world files and 100% vanilla terrain and biomes.',
     anchor: 'wave15-264'
   },
   {

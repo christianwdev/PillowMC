@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java b/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java
-index 03feed7..0468ce3 100644
+index 03feed7..0276156 100644
 --- a/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java
 +++ b/src/main/java/net/minecraft/world/level/biome/BiomeGenerationSettings.java
-@@ -29,25 +29,17 @@ public class BiomeGenerationSettings {
+@@ -29,25 +29,31 @@ public class BiomeGenerationSettings {
      private static final Logger LOGGER = LogUtils.getLogger();
      public static final BiomeGenerationSettings EMPTY = new BiomeGenerationSettings(HolderSet.empty(), List.of());
      public static final MapCodec<BiomeGenerationSettings> CODEC = RecordCodecBuilder.mapCodec((instance) -> {
@@ -31,10 +31,24 @@ index 03feed7..0468ce3 100644
      private final Supplier<Set<PlacedFeature>> featureSet;
 +    // PillowMC: O(1) identity lookup avoids recursive record.hashCode()/equals() on PlacedFeature trees
 +    private volatile it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<PlacedFeature> identityFeatureSet;
++    // PillowMC Wave 29: lock-free direct-mapped negative identity cache avoids recursive PlacedFeature.hashCode() on misses
++    private static final int MISS_CACHE_MASK = 511;
++    private static final java.lang.invoke.VarHandle MISS_CACHE_FIELD_VH;
++    private static final java.lang.invoke.VarHandle MISS_CACHE_ELEM_VH = java.lang.invoke.MethodHandles.arrayElementVarHandle(PlacedFeature[].class);
++
++    static {
++        try {
++            MISS_CACHE_FIELD_VH = java.lang.invoke.MethodHandles.lookup().findVarHandle(BiomeGenerationSettings.class, "identityMissCache", PlacedFeature[].class);
++        } catch (ReflectiveOperationException e) {
++            throw new ExceptionInInitializerError(e);
++        }
++    }
++
++    private volatile PlacedFeature[] identityMissCache;
  
      private BiomeGenerationSettings(HolderSet<WorldCarver> carvers, List<HolderSet<PlacedFeature>> features) {
          this.carvers = carvers;
-@@ -77,7 +69,13 @@ public class BiomeGenerationSettings {
+@@ -77,7 +83,39 @@ public class BiomeGenerationSettings {
      }
  
      public boolean hasFeature(PlacedFeature feature) {
@@ -45,7 +59,33 @@ index 03feed7..0468ce3 100644
 +            idSet = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>(base);
 +            this.identityFeatureSet = idSet;
 +        }
-+        return idSet.contains(feature) || this.featureSet.get().contains(feature);
++        if (idSet.contains(feature)) {
++            return true;
++        }
++        if (feature == null) {
++            return false;
++        }
++        PlacedFeature[] misses = this.identityMissCache;
++        int slot = System.identityHashCode(feature) & MISS_CACHE_MASK;
++        if (misses != null && MISS_CACHE_ELEM_VH.getOpaque(misses, slot) == feature) {
++            return false;
++        }
++        if (this.featureSet.get().contains(feature)) {
++            return true;
++        }
++        List<?> pl = feature.placement();
++        if (pl instanceof ImmutableList || pl.getClass().getName().startsWith("java.util.ImmutableCollections")) {
++            if (misses == null) {
++                PlacedFeature[] allocated = new PlacedFeature[MISS_CACHE_MASK + 1];
++                if (MISS_CACHE_FIELD_VH.compareAndSet(this, null, allocated)) {
++                    misses = allocated;
++                } else {
++                    misses = this.identityMissCache;
++                }
++            }
++            MISS_CACHE_ELEM_VH.setOpaque(misses, slot, feature);
++        }
++        return false;
      }
  
      public static class PlainBuilder {

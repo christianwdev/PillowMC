@@ -1,0 +1,174 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java b/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java
+index d6eac66..3f69aea 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/carver/WorldCarver.java
+@@ -40,14 +40,13 @@ public interface WorldCarver {
+             int l1 = Math.min(Mth.floor(z + horizontalRadius) - j, 15);
+ 
+             for (int i2 = k; i2 <= l; ++i2) {
+-                int j2 = chunkPos.getBlockX(i2);
+-                double d8 = ((double) j2 + 0.5D - x) / horizontalRadius;
++                double d8 = ((double) (i + i2) + 0.5D - x) / horizontalRadius;
++                double d8Sq = d8 * d8;
+ 
+                 for (int k2 = k1; k2 <= l1; ++k2) {
+-                    int l2 = chunkPos.getBlockZ(k2);
+-                    double d9 = ((double) l2 + 0.5D - z) / horizontalRadius;
++                    double d9 = ((double) (j + k2) + 0.5D - z) / horizontalRadius;
+ 
+-                    if (d8 * d8 + d9 * d9 < 1.0D) {
++                    if (d8Sq + d9 * d9 < 1.0D) {
+                         for (int i3 = j1; i3 > i1; --i3) {
+                             double d10 = ((double) i3 - 0.5D - y) / verticalRadius;
+ 
+@@ -62,6 +61,150 @@ public interface WorldCarver {
+         }
+     }
+ 
++    // PillowMC Wave 25C: O(1) analytic cave ellipsoid Y-range with exact IEEE-754 endpoint verification & batch CarvingMask word-OR
++    static void carveCaveEllipsoid(ChunkPos chunkPos, double x, double y, double z, double horizontalRadius, double verticalRadius, double floorLevel, CarverOutput output, WorldCarver.CarveSkipChecker fallbackChecker) {
++        if (!(output instanceof net.minecraft.world.level.chunk.CarvingMask mask) || !(verticalRadius > 0.0D)) {
++            carveEllipsoid(chunkPos, x, y, z, horizontalRadius, verticalRadius, output, fallbackChecker);
++            return;
++        }
++        double d5 = (double) chunkPos.getMiddleBlockX();
++        double d6 = (double) chunkPos.getMiddleBlockZ();
++        double d7 = 16.0D + horizontalRadius * 2.0D;
++        if (Math.abs(x - d5) > d7 || Math.abs(z - d6) > d7) {
++            return;
++        }
++        int i = chunkPos.getMinBlockX();
++        int j = chunkPos.getMinBlockZ();
++        int k = Math.max(Mth.floor(x - horizontalRadius) - i - 1, 0);
++        int l = Math.min(Mth.floor(x + horizontalRadius) - i, 15);
++        int i1 = Math.max(Mth.floor(y - verticalRadius) - 1, mask.minY());
++        int j1 = Math.min(Mth.floor(y + verticalRadius) + 1, mask.maxY());
++        if (j1 <= i1) {
++            return;
++        }
++        int k1 = Math.max(Mth.floor(z - horizontalRadius) - j - 1, 0);
++        int l1 = Math.min(Mth.floor(z + horizontalRadius) - j, 15);
++
++        for (int i2 = k; i2 <= l; ++i2) {
++            double d8 = ((double) (i + i2) + 0.5D - x) / horizontalRadius;
++            double d8Sq = d8 * d8;
++            if (!(d8Sq < 1.0D)) {
++                continue;
++            }
++            for (int k2 = k1; k2 <= l1; ++k2) {
++                double d9 = ((double) (j + k2) + 0.5D - z) / horizontalRadius;
++                double d9Sq = d9 * d9;
++                if (d8Sq + d9Sq < 1.0D) {
++                    double rem = 1.0D - (d8Sq + d9Sq);
++                    double r = rem > 0.0D ? Math.sqrt(rem) : 0.0D;
++                    double minD10 = Math.max(-r, floorLevel);
++                    if (minD10 >= r) {
++                        continue;
++                    }
++                    int hiY = Math.min(j1, Mth.floor(y + 0.5D + r * verticalRadius) + 1);
++                    int loY = Math.max(i1 + 1, Mth.ceil(y + 0.5D + minD10 * verticalRadius) - 1);
++                    while (hiY < j1) {
++                        double d10 = ((double) (hiY + 1) - 0.5D - y) / verticalRadius;
++                        if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                            break;
++                        }
++                        ++hiY;
++                    }
++                    while (hiY > i1) {
++                        double d10 = ((double) hiY - 0.5D - y) / verticalRadius;
++                        if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                            --hiY;
++                        } else {
++                            break;
++                        }
++                    }
++                    if (hiY <= i1) {
++                        continue;
++                    }
++                    if (loY > hiY) {
++                        loY = hiY;
++                    }
++                    while (loY > i1 + 1) {
++                        double d10 = ((double) (loY - 1) - 0.5D - y) / verticalRadius;
++                        if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                            break;
++                        }
++                        --loY;
++                    }
++                    while (loY <= hiY) {
++                        double d10 = ((double) loY - 0.5D - y) / verticalRadius;
++                        if (d10 <= floorLevel || d8Sq + d10 * d10 + d9Sq >= 1.0D) {
++                            ++loY;
++                        } else {
++                            break;
++                        }
++                    }
++                    if (loY <= hiY) {
++                        mask.carveYRange(i2, k2, loY, hiY);
++                    }
++                }
++            }
++        }
++    }
++
++    // PillowMC Wave 25C: zero-lambda canyon ellipsoid with hoisted horizSq & batched CarvingMask word-OR
++    static void carveCanyonEllipsoid(ChunkPos chunkPos, double x, double y, double z, double horizontalRadius, double verticalRadius, int ctxMinY, float[] widthFactorPerHeight, CarverOutput output, WorldCarver.CarveSkipChecker fallbackChecker) {
++        if (!(output instanceof net.minecraft.world.level.chunk.CarvingMask mask)) {
++            carveEllipsoid(chunkPos, x, y, z, horizontalRadius, verticalRadius, output, fallbackChecker);
++            return;
++        }
++        double d5 = (double) chunkPos.getMiddleBlockX();
++        double d6 = (double) chunkPos.getMiddleBlockZ();
++        double d7 = 16.0D + horizontalRadius * 2.0D;
++        if (Math.abs(x - d5) > d7 || Math.abs(z - d6) > d7) {
++            return;
++        }
++        int i = chunkPos.getMinBlockX();
++        int j = chunkPos.getMinBlockZ();
++        int k = Math.max(Mth.floor(x - horizontalRadius) - i - 1, 0);
++        int l = Math.min(Mth.floor(x + horizontalRadius) - i, 15);
++        int i1 = Math.max(Mth.floor(y - verticalRadius) - 1, mask.minY());
++        int j1 = Math.min(Mth.floor(y + verticalRadius) + 1, mask.maxY());
++        if (j1 <= i1) {
++            return;
++        }
++        int k1 = Math.max(Mth.floor(z - horizontalRadius) - j - 1, 0);
++        int l1 = Math.min(Mth.floor(z + horizontalRadius) - j, 15);
++
++        for (int i2 = k; i2 <= l; ++i2) {
++            double d8 = ((double) (i + i2) + 0.5D - x) / horizontalRadius;
++            double d8Sq = d8 * d8;
++            if (!(d8Sq < 1.0D)) {
++                continue;
++            }
++            for (int k2 = k1; k2 <= l1; ++k2) {
++                double d9 = ((double) (j + k2) + 0.5D - z) / horizontalRadius;
++                double horizSq = d8Sq + d9 * d9;
++                if (horizSq < 1.0D) {
++                    int runHi = Integer.MIN_VALUE;
++                    int runLo = 0;
++                    for (int i3 = j1; i3 > i1; --i3) {
++                        double d10 = ((double) i3 - 0.5D - y) / verticalRadius;
++                        if (!(horizSq * (double) widthFactorPerHeight[i3 - ctxMinY - 1] + d10 * d10 / 6.0D >= 1.0D)) {
++                            if (runHi == Integer.MIN_VALUE) {
++                                runHi = i3;
++                                runLo = i3;
++                            } else {
++                                runLo = i3;
++                            }
++                        } else if (runHi != Integer.MIN_VALUE) {
++                            mask.carveYRange(i2, k2, runLo, runHi);
++                            runHi = Integer.MIN_VALUE;
++                        }
++                    }
++                    if (runHi != Integer.MIN_VALUE) {
++                        mask.carveYRange(i2, k2, runLo, runHi);
++                    }
++                }
++            }
++        }
++    }
++
+     boolean carve(VerticalAnchor.Context verticalAnchorContext, RandomSource random, ChunkPos chunkPos, ChunkPos sourceChunkPos, CarverOutput output);
+ 
+     boolean isStartChunk(RandomSource random);

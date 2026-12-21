@@ -1,0 +1,90 @@
+diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/FindTopSurfaceFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/FindTopSurfaceFunction.java
+index 94ace9c..4c2a07a 100644
+--- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/FindTopSurfaceFunction.java
++++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/FindTopSurfaceFunction.java
+@@ -58,12 +58,83 @@ public record FindTopSurfaceFunction(DensityFunction density, DensityFunction up
+                 throw new IllegalArgumentException("Cannot sample with sizeY=" + volume.sizeY());
+             } else {
+                 this.upperBound.sampleVolume(context, outputBuffer, volume);
++                final int sizeX = volume.sizeX();
++                final int sizeZ = volume.sizeZ();
++                final int cols = sizeX * sizeZ;
++                final float[] outRaw = outputBuffer.rawValues();
++                final int step = this.cellHeight;
++                final int lo = this.lowerBound;
++
++                // PillowMC Wave 22B: evaluate density across the full 2D column grid in a single aligned 3D volume
++                // so 2D Y-invariant noises (continents/erosion/ridges/offset/factor) run via SIMD sampleVolume once!
++                if (cols >= 4 && step > 0) {
++                    int maxK = Integer.MIN_VALUE;
++                    boolean validBatch = true;
++                    for (int i = 0; i < cols; ++i) {
++                        float ub = outRaw[i];
++                        if (!Float.isFinite(ub)) {
++                            validBatch = false;
++                            break;
++                        }
++                        double scaled = (double) (ub / (float) step);
++                        if (scaled > (double) (Integer.MAX_VALUE / step - 2) || scaled < (double) (Integer.MIN_VALUE / step + 2)) {
++                            validBatch = false;
++                            break;
++                        }
++                        int k = Mth.floor(ub / (float) step) * step;
++                        if (k > lo && k > maxK) {
++                            maxK = k;
++                        }
++                    }
++                    if (validBatch) {
++                        if (maxK <= lo) {
++                            outputBuffer.fill((float) lo);
++                            return;
++                        }
++                        long spanSteps = ((long) maxK - (long) lo) / (long) step;
++                        long minL64 = (long) maxK - spanSteps * (long) step;
++                        long sizeY64 = spanSteps + 1L;
++                        if (minL64 >= Integer.MIN_VALUE && minL64 <= Integer.MAX_VALUE
++                                && sizeY64 >= 1L && sizeY64 <= 256L
++                                && (long) cols * sizeY64 <= 65536L) {
++                            final int minL = (int) minL64;
++                            final int sizeY = (int) sizeY64;
++                            DensityVolume vol3d = new DensityVolume(
++                                    sizeX, sizeY, sizeZ,
++                                    volume.minBlockX(), minL, volume.minBlockZ(),
++                                    volume.stepBlockX(), step, volume.stepBlockZ());
++                            try (net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer buf3d = context.acquireBuffer(vol3d)) {
++                                this.density.sampleVolume(context, buf3d, vol3d);
++                                final float[] dRaw = buf3d.rawValues();
++                                for (int c = 0; c < cols; ++c) {
++                                    int k = Mth.floor(outRaw[c] / (float) step) * step;
++                                    if (k <= lo) {
++                                        outRaw[c] = (float) lo;
++                                        continue;
++                                    }
++                                    int topIdx = (k - minL) / step;
++                                    int base = c * sizeY;
++                                    int found = lo;
++                                    for (int yi = topIdx; yi >= 0; --yi) {
++                                        if (dRaw[base + yi] > 0.0F) {
++                                            found = minL + yi * step;
++                                            break;
++                                        }
++                                    }
++                                    outRaw[c] = (float) found;
++                                }
++                            }
++                            return;
++                        }
++                    }
++                }
++
+                 int i = 0;
+ 
+-                for (int j = 0; j < volume.sizeZ(); ++j) {
++                for (int j = 0; j < sizeZ; ++j) {
+                     int k = volume.blockZ(j);
+ 
+-                    for (int l = 0; l < volume.sizeX(); ++l) {
++                    for (int l = 0; l < sizeX; ++l) {
+                         int i1 = volume.blockX(l);
+                         float f = outputBuffer.get(i);
+ 

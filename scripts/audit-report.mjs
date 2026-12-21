@@ -281,15 +281,24 @@ const ERA_SPECIFIC_TARGETS = new Set([
   // 26.4 introduced 16x16x16 per-block biome upscaling via CachedChunkBiomeResolver (4x4x4 in <= 26.3)
   'net/minecraft/world/level/biome/CachedChunkBiomeResolver.java',
 ]);
+const ERA_SPECIFIC_GROUPS = new Set([
+  // 26.4 split terrain generation into NoiseColumn + native column-buffered NoiseChunk (in 26.3 that code lives in NoiseBasedChunkGenerator)
+  'noise-chunk',
+]);
 
 const REQUIRED_ALL_VERSION_TARGETS = [
   'net/minecraft/server/commands/ForceLoadCommand.java',
   'net/minecraft/server/level/ServerLevel.java',
   'net/minecraft/server/level/ServerChunkCache.java',
   'net/minecraft/world/level/lighting/ParallelChunkLighter.java',
+  'net/minecraft/world/level/lighting/LayerLightSectionStorage.java',
   'net/minecraft/world/level/chunk/PalettedContainer.java',
   'net/minecraft/world/level/chunk/DataLayer.java',
+  'net/minecraft/world/level/chunk/storage/ChunkDeflater.java',
+  'net/minecraft/world/level/chunk/storage/IOWorker.java',
   'net/minecraft/world/level/chunk/storage/RegionFile.java',
+  'net/minecraft/world/level/chunk/storage/RegionFileStorage.java',
+  'net/minecraft/world/level/chunk/storage/SimpleRegionStorage.java',
   'net/minecraft/world/level/chunk/storage/FastChunkDeserializer.java',
   'net/minecraft/server/level/ChunkMap.java',
   'net/minecraft/world/level/biome/BiomeManager.java',
@@ -400,7 +409,14 @@ function auditCrossVersionParity(reports) {
       for (const k of info.targetAdded.keys()) {
         if (!targetToGroup.has(k) && !ERA_SPECIFIC_TARGETS.has(k)) allKeys.add(`file:${k}`);
       }
-      for (const g of info.groupAdded.keys()) allKeys.add(`group:${g}`);
+      for (const g of info.groupAdded.keys()) {
+        // Only exempt 'noise-chunk' when comparing modern 26.3 against 26.4+ (never exempt legacy or 26.4+-vs-26.4+)
+        if (era === 'modern' && ERA_SPECIFIC_GROUPS.has(g)) {
+          const all264 = siblings.every(([, sInfo]) => sInfo.is264Plus);
+          if (!all264) continue;
+        }
+        allKeys.add(`group:${g}`);
+      }
     }
     for (const key of [...allKeys].sort()) {
       const isGroup = key.startsWith('group:');

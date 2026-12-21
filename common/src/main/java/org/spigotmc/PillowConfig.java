@@ -654,8 +654,30 @@ public final class PillowConfig {
         if (configured > 0) {
             return configured;
         }
-        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
-        return Math.clamp((cpus + 1) / 2, 2, 8);
+        return resolvePregenMaxInFlight(Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
+    }
+
+    static int resolvePregenMaxInFlight(int cpus, long maxHeap) {
+        int safeCpus = Math.max(1, cpus);
+        int min;
+        int cap;
+        if (maxHeap <= 640L * 1024L * 1024L) {
+            min = 1;
+            cap = 2;
+        } else if (maxHeap <= 1024L * 1024L * 1024L) {
+            min = 2;
+            cap = 3;
+        } else if (maxHeap <= 2304L * 1024L * 1024L) {
+            min = 2;
+            cap = 4;
+        } else if (maxHeap < 3840L * 1024L * 1024L) {
+            min = 2;
+            cap = 8;
+        } else {
+            min = 2;
+            cap = 12;
+        }
+        return Math.clamp((safeCpus + 1) / 2, min, cap);
     }
 
     public static int pregenProgressIntervalSeconds() {

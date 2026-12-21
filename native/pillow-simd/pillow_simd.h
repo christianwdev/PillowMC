@@ -14,6 +14,7 @@
 #define PILLOW_ISA_SSE2   1
 #define PILLOW_ISA_AVX2   2
 #define PILLOW_ISA_NEON   4
+#define PILLOW_ISA_AVX512 8
 
 #ifdef __cplusplus
 extern "C" {
@@ -251,6 +252,30 @@ PILLOW_API int32_t pillow_light_bfs_drain(
         int32_t maxLightHeight,
         int32_t maxSteps);
 
+PILLOW_API int32_t pillow_light_bfs_drain_v2(
+        int32_t *queue,
+        int32_t queueCap,
+        int32_t *state,
+        uint8_t *lightSlab,
+        int32_t lightSlabCap,
+        int32_t *slotToSlab,
+        uint8_t *secFill,
+        int32_t *dirtySlots,
+        const int32_t *colTopSec,
+        const uint8_t *secKind,
+        const int32_t *wIdxToFlatSlab,
+        const uint16_t *flatSlab,
+        int32_t flatSlabCap,
+        const uint8_t *dampTable,
+        const uint8_t *emptyShapeTable,
+        const uint16_t *faceMaskTable,
+        int32_t tableLen,
+        int32_t worldSecCount,
+        int32_t lightSecCount,
+        int32_t maxLightHeight,
+        int32_t maxSteps,
+        const int32_t *neighborSkyMinY);
+
 PILLOW_API int32_t pillow_pack_light_nibbles(
         const uint8_t *src,
         int32_t srcOff,
@@ -390,6 +415,9 @@ PILLOW_API int32_t pillow_eval_264_aquifer_chunk(
         const int32_t *surfaceLevelGrid,
         int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
         const void *barrierStack, double barrierXzScale, double barrierYScale,
+        const void *floodedStack, const void *spreadStack, const void *lavaStack,
+        const void *shiftStack, const void *erosionStack,
+        const double *fluidScales8, int32_t wayBelowMinY, int32_t exclMode,
         int32_t minSecY, int32_t secCount,
         int32_t *outColumnMaxYs,
         uint8_t *outBlocks,
@@ -406,6 +434,97 @@ PILLOW_API int32_t pillow_ore_stamp_columns_264(
         int32_t xStart, int32_t zStart, int32_t sizeXZ,
         int32_t *minYCol, int32_t *maxYCol,
         int32_t *outBounds4);
+
+PILLOW_API int32_t pillow_ore_stamp_columns_264_clipped(
+        double *coords,
+        int32_t oreSize,
+        double maxRadius,
+        double distPerStep,
+        int32_t minWorldY, int32_t maxWorldY,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t clipMinX, int32_t clipMaxX,
+        int32_t clipMinZ, int32_t clipMaxZ,
+        int32_t *minYCol, int32_t *maxYCol,
+        int32_t *outBounds11);
+
+PILLOW_API int32_t pillow_fill_264_biomes(
+        const int32_t *cellBiomeIdx,
+        int32_t minQuartX, int32_t secMinQuartY, int32_t minQuartZ,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int64_t fiddleSeed,
+        int32_t origBits,
+        int32_t initialBiomeIdx,
+        int32_t *outPaletteOrder,
+        int32_t *outPaletteSize,
+        uint64_t *outRawLongs);
+
+PILLOW_API int32_t pillow_fill_sub_section_264(
+        uint16_t *flat,
+        const uint8_t *nativeBlocks,
+        int32_t nativeSizeY,
+        int32_t secRelY,
+        int32_t fbSid,
+        int32_t waterSid,
+        int32_t hasGrad,
+        int32_t gradSid,
+        int32_t gradBeforeBands,
+        int32_t secBot,
+        int32_t trueY,
+        int32_t falseY,
+        const double *gradProbs16,
+        int64_t rngSeedLo,
+        int64_t rngSeedHi,
+        int32_t chunkMinX,
+        int32_t chunkMinZ,
+        int32_t bandCount,
+        const float *bandNoise,
+        const uint8_t *bandBiomeMask,
+        const double *bandMin,
+        const double *bandMax,
+        const uint16_t *bandSid,
+        int32_t *outLavaIdx,
+        int32_t *outFluidIdx,
+        int32_t *outStats);
+
+PILLOW_API void pillow_density_minmax(
+        float *out,
+        const float *rhs,
+        int32_t columns,
+        int32_t sizeY,
+        int32_t y0,
+        int32_t subSizeY,
+        int32_t isMax);
+
+PILLOW_API void pillow_density_lerp(
+        float *out,
+        const float *b1,
+        const float *b2,
+        int32_t columns,
+        int32_t sizeY,
+        int32_t y0,
+        int32_t subSizeY,
+        int32_t mode,
+        float constVal);
+
+PILLOW_API void pillow_range_choice_blend_shrunk(
+        const float *in,
+        const float *subVals,
+        float *out,
+        int32_t columns,
+        int32_t sizeY,
+        int32_t y0,
+        int32_t subSizeY,
+        float minInc,
+        float maxExc,
+        int32_t writeWhenInRange);
+
+PILLOW_API void pillow_range_scan_y(
+        const float *in,
+        int32_t columns,
+        int32_t sizeY,
+        float minInc,
+        float maxExc,
+        int32_t *out4);
 
 PILLOW_API int32_t pillow_ore_place_columns_264(
         const int32_t *minYCol, const int32_t *maxYCol,

@@ -10,15 +10,15 @@ All five active versions share PillowMC’s full optimization stack (Waves 4–1
 
 | Minecraft | Java | Audited Files | Status |
 | --- | --- | ---: | --- |
-| **`26.4.1`** | JDK 25+ | 397 / 397 | Active (RC) |
-| **`26.3`** *(default)* | JDK 25+ | 394 / 394 | Active (Beta) |
-| **`26.2`** | JDK 25+ | 350 / 350 | Active (Beta) |
-| **`26.1.2`** | JDK 25+ | 350 / 350 | Active (Beta) |
-| **`1.21.11`** | JDK 21+ | 346 / 346 | Active (Beta) |
+| **`26.4.1`** | JDK 25+ | 407 / 407 | Active (Stable) |
+| **`26.3`** *(default)* | JDK 25+ | 401 / 401 | Active (Stable) |
+| **`26.2`** | JDK 25+ | 352 / 352 | Active (Stable) |
+| **`26.1.2`** | JDK 25+ | 352 / 352 | Active (Stable) |
+| **`1.21.11`** | JDK 21+ | 348 / 348 | Active (Stable) |
 
 ## Compatibility
 
-PillowMC is a development build. Back up your world and test a copy with your plugins before migrating.
+Always back up your world and test a copy with your plugins before upgrading any server JAR.
 
 - **Plugins.** WorldEdit, WorldGuard, LuckPerms, PlaceholderAPI, CoreProtect, GriefPrevention and Multiverse-Core passed [operation, restart and cross-server read tests](benchmarks/plugins/README.md). We also tested all seven together with 12 and 48 connected clients.
 - **Paper Async & Developer Experience APIs.** Includes strict main-thread-safe `World.getChunkAtAsync`, `getChunkAtAsyncUrgently`, `Entity.teleportAsync`, `Server.getTPS` / `getAverageTickTime`, zero-boilerplate `ItemStack` / `PersistentDataContainer` / `World` / `Player` / `Server` extensions, bounded transactional binary NBT serialization, and zero-overhead `dev.pillowmc.api.*` events across all 5 active versions without spoofing `PaperConfig`.
@@ -93,6 +93,20 @@ Grant `pillowmc.admin` to authorize all `/pillow` subcommands. [Estimate chunk c
 
 Explore interactive charts and standalone posters on the [PillowMC homepage](https://christianwdev.github.io/PillowMC/) and full methodology in the [Benchmarks Wiki](https://christianwdev.github.io/PillowMC/wiki/benchmarks.html).
 
+### Minecraft 26.4.1 & 26.3 World Generation, Boot & Memory (Ryzen 9 9900X)
+
+Measured on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 25, zero user flags — default Auto-AOT, AutoRAM, and bundled native AVX2 SIMD + `libdeflate v1.27` + Mbed TLS AES) with bit-for-bit Vanilla & Spigot parity verified (`BLOCKS`, `BIOMES`, `HEIGHTMAPS`, `LIGHT`, `BE`, `STRUCT`, `PKT`, `MASTER_SHA256`):
+
+| Workload (Ryzen 9 9900X) | PillowMC 26.4.1 | PillowMC 26.3 | Stock Spigot | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Large-area pregen (`r=2048` · 66,049 chunks) | **15.51 s (4,258.4 ch/s)** · 721.2 MiB disk | **19.02 s (3,473.0 ch/s)** · 646.6 MiB disk | 262 ch/s | **16.3× faster (26.4.1) · 13.3× (26.3)** |
+| Medium-area pregen (`r=1024` · 16,641 chunks) | **3.62 s (4,600.6 ch/s)** | **4.36 s (3,814.4 ch/s)** | 262 ch/s | **17.6× faster (26.4.1) · 14.6× (26.3)** |
+| Out-of-the-box cold-JIT pregen (`r=2048`) | **16.25 s (4,065.9 ch/s)** | — | 262 ch/s | **15.5× faster with zero warmup** |
+| Warm saved-world boot (Auto-AOT · `-Xmx2G`) | **1.36 s** (`Done 0.06 s`) | **0.56 s** | 3.64 s (`Done 0.17 s`) | **2.7× faster warm boot** |
+| Fresh-world warm boot (Auto-AOT · `-Xmx2G`) | **1.85 s** | — | 5.24 s | **2.8× faster fresh-world boot** |
+| Settled idle memory (`-Xmx2G`) | **350.7 MiB RSS** | — | 778.6 MiB RSS | **−55.0% idle RAM** |
+| Low-heap idle memory (`-Xmx512M`) | **366.1 MiB RSS** | — | 730.4 MiB RSS | **−49.9% low-heap RAM** |
+
 ### Minecraft 26.4 World Generation & Boot Shootout (Wave 15 · Ryzen 9 9900X)
 
 Measured on AMD Ryzen 9 9900X (12C/24T, Ubuntu 24.04, Temurin JDK 25, `-Xmx8G`, zero user flags) generating a full **64×64 = 4,096-chunk** Overworld region (seed `12345`, structures enabled, view/simulation distance `10`, `forceload add` + `execute if loaded` verification, and block/biome parity checked against Vanilla 26.4):
@@ -159,7 +173,7 @@ Rates are **saved chunks per second** on Minecraft 26.3 with the same Ryzen 9 99
 
 ## Development
 
-PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/](versions/), registered in [versions.json](versions.json), **1,837/1,837** audited files across all 5 active versions with automated cross-version optimization parity checks). After building, run `node scripts/audit-report.mjs --all --check`, `node scripts/test.mjs` (**58 Java verifiers**, **87 JS tests**), and `node scripts/release-validate.mjs --version=26.3 --profile=quick` (world round-trip & rollback, `SIGKILL` crash recovery, kill-switches, and production bootstrap) with Node.js 22 and JDK 25 (JDK 21+ for `1.21.11`). See the [Release Validation & RC Process](docs/release-process.md), [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
+PillowMC uses a multi-version repository layout separating version-independent shared classes ([common-api/src/main/java](common-api/src/main/java), [common/src/main/java](common/src/main/java), [common-mojang/src/main/java](common-mojang/src/main/java)) from per-version patches and NMS adapters ([versions/](versions/), registered in [versions.json](versions.json), **1,860/1,860** audited files across all 5 active versions with automated cross-version optimization parity checks). After building, run `node scripts/audit-report.mjs --all --check`, `node scripts/test.mjs` (**58 Java verifiers**, **87+ JS tests**), and `node scripts/release-validate.mjs --version=26.3 --profile=quick` (world round-trip & rollback, `SIGKILL` crash recovery, kill-switches, and production bootstrap) with Node.js 22 and JDK 25 (JDK 21+ for `1.21.11`). See the [Release Validation & RC Process](docs/release-process.md), [Developer Experience Guide](docs/developer-experience.md), [Contributing Guide](CONTRIBUTING.md), [Multi-Version & Porting Guide](docs/multi-version.md), [Developers & Safety Wiki](https://christianwdev.github.io/PillowMC/wiki/developers.html), [auditor guide](docs/auditor-guide.md), and [development guide](docs/development.md#run-the-regression-suite).
 
 ## License
 

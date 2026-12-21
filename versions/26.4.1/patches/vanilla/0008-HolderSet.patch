@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/core/HolderSet.java b/src/main/java/net/minecraft/core/HolderSet.java
-index 4b03903..7b5693b 100644
+index 4b03903..b38236f 100644
 --- a/src/main/java/net/minecraft/core/HolderSet.java
 +++ b/src/main/java/net/minecraft/core/HolderSet.java
 @@ -47,8 +47,9 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
@@ -13,17 +13,58 @@ index 4b03903..7b5693b 100644
      }
  
      @SafeVarargs
-@@ -113,7 +114,8 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+@@ -112,13 +113,49 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+     public static final class Direct<T> extends HolderSet.ListBacked<T> {
  
          private static final HolderSet.Direct<?> EMPTY = new HolderSet.Direct(List.of());
++        private static final Object[] NOT_REF_ONLY = new Object[0];
          private final List<Holder<T>> contents;
 -        private @Nullable Set<Holder<T>> contentsSet;
-+        // PillowMC: volatile safe publication + small-list linear scan without Set allocation
++        // PillowMC: volatile safe publication + small-list linear scan + O(1) Holder.Reference identity hash table
 +        private volatile @Nullable Set<Holder<T>> contentsSet;
++        private volatile Object @Nullable [] refTable;
  
          private Direct(List<Holder<T>> contents) {
              this.contents = contents;
-@@ -141,11 +143,24 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+         }
+ 
++        private Object[] getOrBuildRefTable(List<Holder<T>> list, int size) {
++            Object[] tbl = this.refTable;
++            if (tbl != null) {
++                return tbl;
++            }
++            for (int i = 0; i < size; ++i) {
++                if (!(list.get(i) instanceof Holder.Reference<?>)) {
++                    this.refTable = NOT_REF_ONLY;
++                    return NOT_REF_ONLY;
++                }
++            }
++            int cap = Integer.highestOneBit(Math.max(8, size * 2 - 1)) << 1;
++            int mask = cap - 1;
++            Object[] built = new Object[cap];
++            for (int i = 0; i < size; ++i) {
++                Holder<T> h = list.get(i);
++                int slot = (System.identityHashCode(h) * 0x9E3779B9) & mask;
++                while (true) {
++                    Object cur = built[slot];
++                    if (cur == null) {
++                        built[slot] = h;
++                        break;
++                    }
++                    if (cur == h) {
++                        break;
++                    }
++                    slot = (slot + 1) & mask;
++                }
++            }
++            this.refTable = built;
++            return built;
++        }
++
+         @Override
+         protected List<Holder<T>> contents() {
+             return this.contents;
+@@ -141,11 +178,44 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
  
          @Override
          public boolean contains(Holder<T> value) {
@@ -40,6 +81,26 @@ index 4b03903..7b5693b 100644
 +                }
 +                return false;
 +            }
++            if (value instanceof Holder.Reference<?>) {
++                Object[] tbl = this.refTable;
++                if (tbl == null) {
++                    tbl = this.getOrBuildRefTable(list, size);
++                }
++                if (tbl != NOT_REF_ONLY) {
++                    int mask = tbl.length - 1;
++                    int slot = (System.identityHashCode(value) * 0x9E3779B9) & mask;
++                    while (true) {
++                        Object cur = tbl[slot];
++                        if (cur == value) {
++                            return true;
++                        }
++                        if (cur == null) {
++                            return false;
++                        }
++                        slot = (slot + 1) & mask;
++                    }
++                }
++            }
 +            Set<Holder<T>> set = this.contentsSet;
 +            if (set == null) {
 +                set = Set.copyOf(list);
@@ -51,3 +112,36 @@ index 4b03903..7b5693b 100644
          }
  
          public String toString() {
+@@ -181,7 +251,7 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+ 
+         private final HolderOwner<T> owner;
+         private final TagKey<T> key;
+-        private @Nullable List<Holder<T>> contents;
++        private volatile @Nullable List<Holder<T>> contents;
+ 
+         protected Named(HolderOwner<T> owner, TagKey<T> key) {
+             this.owner = owner;
+@@ -190,6 +260,7 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+ 
+         void bind(List<Holder<T>> contents) {
+             this.contents = List.copyOf(contents);
++            net.minecraft.world.level.chunk.FlatBlockStateIndex.bumpTagEpoch();
+         }
+ 
+         public TagKey<T> key() {
+@@ -198,12 +269,13 @@ public interface HolderSet<T> extends Iterable<Holder<T>> {
+ 
+         @Override
+         protected List<Holder<T>> contents() {
+-            if (this.contents == null) {
++            List<Holder<T>> list = this.contents;
++            if (list == null) {
+                 String s = String.valueOf(this.key);
+ 
+                 throw new IllegalStateException("Trying to access unbound tag '" + s + "' from registry " + String.valueOf(this.owner));
+             } else {
+-                return this.contents;
++                return list;
+             }
+         }
+ 

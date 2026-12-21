@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6971ac60d..8f679aeaa 100644
+index 6971ac60d..96954639d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -12,14 +12,467 @@ import net.minecraft.world.level.material.FluidState;
+@@ -12,14 +12,500 @@ import net.minecraft.world.level.material.FluidState;
  public class LevelChunkSection {
  
      public static final int BIOME_CONTAINER_BITS = 2;
@@ -144,6 +144,29 @@ index 6971ac60d..8f679aeaa 100644
 +            this.cachedEmissiveOffsets = null;
 +        }
 +        this.flatPalette.include(stateId, cells);
++    }
++
++    // PillowMC Wave 28.2: rebuild FlatPalette in exact 26.3 Vanilla (lz outer, lx middle, ly top-down) order
++    // after sparse ore-vein or carving overlays on a bulk-filled section so PKT wire hashes match 100%.
++    public void rebuildFlatPaletteTopDown(short[] cells) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        PalettedContainer.FlatPalette fp = new PalettedContainer.FlatPalette((short) 0);
++        short prevSid = 0;
++        for (int lz = 0; lz < 16; ++lz) {
++            for (int lx = 0; lx < 16; ++lx) {
++                int xzOff = (lz << 4) | lx;
++                for (int ly = 15; ly >= 0; --ly) {
++                    short sid = cells[(ly << 8) | xzOff];
++                    if (sid != 0 && sid != prevSid) {
++                        fp.include(sid, cells);
++                        prevSid = sid;
++                    }
++                }
++            }
++        }
++        this.flatPalette = fp;
 +    }
 +
 +    public boolean flatPaletteCanInclude(int additionalDistinct) {
@@ -420,17 +443,25 @@ index 6971ac60d..8f679aeaa 100644
 +    }
 +
 +    public void packFlatStates(boolean recycleToPool) {
-+        if (this.flatIds == null) {
-+            this.allowFlatStaging = false;
-+            return;
-+        }
-+        this.packFlatStatesSync(recycleToPool);
++        this.packFlatStates(recycleToPool, false);
 +    }
 +
-+    private synchronized void packFlatStatesSync(boolean recycleToPool) {
++    public void packFlatStates(boolean recycleToPool, boolean keepStagingAllowed) {
++        if (this.flatIds == null) {
++            if (!keepStagingAllowed) {
++                this.allowFlatStaging = false;
++            }
++            return;
++        }
++        this.packFlatStatesSync(recycleToPool, keepStagingAllowed);
++    }
++
++    private synchronized void packFlatStatesSync(boolean recycleToPool, boolean keepStagingAllowed) {
 +        short[] flat = this.flatIds;
 +        if (flat == null) {
-+            this.allowFlatStaging = false;
++            if (!keepStagingAllowed) {
++                this.allowFlatStaging = false;
++            }
 +            return;
 +        }
 +        this.states.packFromFlatIds(flat, FlatBlockStateIndex.byIdTable(), this.flatPalette);
@@ -438,7 +469,9 @@ index 6971ac60d..8f679aeaa 100644
 +        this.flatPalette = null;
 +        this.flatIds = null;
 +        this.cachedEmissiveOffsets = null;
-+        this.allowFlatStaging = false;
++        if (!keepStagingAllowed) {
++            this.allowFlatStaging = false;
++        }
 +        if (recycleToPool) {
 +            returnFlat(flat);
 +        }
@@ -470,7 +503,7 @@ index 6971ac60d..8f679aeaa 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -37,14 +490,88 @@ public class LevelChunkSection {
+@@ -37,14 +523,88 @@ public class LevelChunkSection {
      public LevelChunkSection(PalettedContainerFactory containerFactory) {
          this.states = containerFactory.createForBlockStates();
          this.biomes = containerFactory.createForBiomes();
@@ -561,7 +594,7 @@ index 6971ac60d..8f679aeaa 100644
      }
  
      public void acquire() {
-@@ -60,12 +587,56 @@ public class LevelChunkSection {
+@@ -60,12 +620,56 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
@@ -622,7 +655,7 @@ index 6971ac60d..8f679aeaa 100644
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +674,216 @@ public class LevelChunkSection {
+@@ -103,6 +707,216 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -644,7 +677,7 @@ index 6971ac60d..8f679aeaa 100644
 +    private boolean updateCapabilityCacheOnSet(BlockState oldState, BlockState newState, long prevVer, long newVer) {
 +        int epoch = FlatBlockStateIndex.tagEpoch();
 +        if (oldState == newState) {
-+            if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1L) {
++            if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 2L) {
 +                int prevBits = this.readCacheBits(prevVer, epoch);
 +                if (prevBits != 0) {
 +                    this.cachedStateMeta = (makeKey(newVer, epoch) << VER_SHIFT) | (prevBits & (long) MASK_ALL_BITS);
@@ -652,7 +685,7 @@ index 6971ac60d..8f679aeaa 100644
 +            }
 +            return true;
 +        }
-+        if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 1L) {
++        if (this.states.getClass() == PalettedContainer.class && newVer == prevVer + 2L) {
 +            int bits = this.readCacheBits(prevVer, epoch);
 +            if ((bits & BIT_SPECIAL_VALID) != 0) {
 +                if (!oldState.isAir()) {
@@ -839,7 +872,7 @@ index 6971ac60d..8f679aeaa 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,12 +905,20 @@ public class LevelChunkSection {
+@@ -124,12 +938,20 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
@@ -860,7 +893,7 @@ index 6971ac60d..8f679aeaa 100644
  
              InnerBlockCounter() {
                  Objects.requireNonNull(LevelChunkSection.this);
-@@ -142,6 +931,18 @@ public class LevelChunkSection {
+@@ -142,6 +964,18 @@ public class LevelChunkSection {
                      if (state.isRandomlyTicking()) {
                          this.tickingBlockCount += count;
                      }
@@ -879,7 +912,7 @@ index 6971ac60d..8f679aeaa 100644
  
                      FluidState fluidstate = state.getFluidState();
  
-@@ -158,14 +959,27 @@ public class LevelChunkSection {
+@@ -158,14 +992,27 @@ public class LevelChunkSection {
  
          InnerBlockCounter innerblockcounter = new InnerBlockCounter();
  
@@ -907,7 +940,7 @@ index 6971ac60d..8f679aeaa 100644
          return this.states;
      }
  
-@@ -174,6 +988,15 @@ public class LevelChunkSection {
+@@ -174,6 +1021,15 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
@@ -923,7 +956,7 @@ index 6971ac60d..8f679aeaa 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -191,6 +1014,9 @@ public class LevelChunkSection {
+@@ -191,6 +1047,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -933,7 +966,7 @@ index 6971ac60d..8f679aeaa 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -198,10 +1024,28 @@ public class LevelChunkSection {
+@@ -198,10 +1057,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {
@@ -962,7 +995,7 @@ index 6971ac60d..8f679aeaa 100644
          return this.states.maybeHas(predicate);
      }
  
-@@ -217,7 +1061,6 @@ public class LevelChunkSection {
+@@ -217,7 +1094,6 @@ public class LevelChunkSection {
  
      public void fillBiomesFromNoise(BiomeResolver biomeResolver, int quartMinX, int quartMinY, int quartMinZ) {
          PalettedContainer<Holder<Biome>> palettedcontainer = this.biomes.recreate();

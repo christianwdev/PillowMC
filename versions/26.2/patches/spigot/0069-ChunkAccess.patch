@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
-index 5a0ca2f27..ec0a064a6 100644
+index 5a0ca2f27..65c85ad43 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkAccess.java
 @@ -62,6 +62,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
@@ -71,7 +71,7 @@ index 5a0ca2f27..ec0a064a6 100644
          if (sections != null) {
              if (this.sections.length == sections.length) {
                  System.arraycopy(sections, 0, this.sections, 0, this.sections.length);
-@@ -104,7 +128,47 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -104,7 +128,51 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
              }
          }
  
@@ -103,9 +103,13 @@ index 5a0ca2f27..ec0a064a6 100644
 +    }
 +
 +    public void packFlatSections(boolean recycleToPool) {
++        this.packFlatSections(recycleToPool, false);
++    }
++
++    public void packFlatSections(boolean recycleToPool, boolean keepStagingAllowed) {
 +        if (this.getClass() == ImposterProtoChunk.class) return; // Never stages flat data.
 +        for (int i = 0; i < this.sections.length; ++i) {
-+            this.sections[i].packFlatStates(recycleToPool);
++            this.sections[i].packFlatStates(recycleToPool, keepStagingAllowed);
 +        }
 +    }
 +
@@ -120,7 +124,7 @@ index 5a0ca2f27..ec0a064a6 100644
      }
  
      private static void replaceMissingSections(PalettedContainerFactory containerFactory, LevelChunkSection[] sections) {
-@@ -120,6 +184,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -120,6 +188,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
          return GameEventListenerRegistry.NOOP;
      }
  
@@ -136,7 +140,7 @@ index 5a0ca2f27..ec0a064a6 100644
      public @Nullable BlockState setBlockState(BlockPos pos, BlockState state) {
          return this.setBlockState(pos, state, 3);
      }
-@@ -206,47 +279,83 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -206,47 +283,83 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
  
      @Override
      public @Nullable StructureStart getStartForStructure(Structure structure) {
@@ -228,7 +232,7 @@ index 5a0ca2f27..ec0a064a6 100644
          this.markUnsaved();
      }
  
-@@ -273,7 +382,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -273,7 +386,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
      }
  
      public boolean tryMarkSaved() {
@@ -237,7 +241,7 @@ index 5a0ca2f27..ec0a064a6 100644
              this.unsaved = false;
              this.persistentDataContainer.dirty(false); // CraftBukkit - SPIGOT-6814: chunk was saved, pdc is no longer dirty
              return true;
-@@ -332,9 +441,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -332,9 +445,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
  
      @Override
      public final void findBlockLightSources(BiConsumer<BlockPos, BlockState> consumer) {
@@ -248,7 +252,7 @@ index 5a0ca2f27..ec0a064a6 100644
      }
  
      public void findBlocks(Predicate<BlockState> predicate, BiConsumer<BlockPos, BlockState> consumer) {
-@@ -343,7 +450,20 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -343,7 +454,20 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
          for (int i = this.getMinSectionY(); i <= this.getMaxSectionY(); ++i) {
              LevelChunkSection levelchunksection = this.getSection(this.getSectionIndexFromSectionY(i));
  
@@ -270,7 +274,7 @@ index 5a0ca2f27..ec0a064a6 100644
                  BlockPos blockpos = SectionPos.of(this.chunkPos, i).origin();
  
                  for (int j = 0; j < 16; ++j) {
-@@ -367,7 +487,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -367,7 +491,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
      public abstract TickContainerAccess<Fluid> getFluidTicks();
  
      public void collectBiomesInPalette(Set<Holder<Biome>> output) {
@@ -280,7 +284,7 @@ index 5a0ca2f27..ec0a064a6 100644
              PalettedContainerRO<Holder<Biome>> palettedcontainerro = levelchunksection.getBiomes(); // CraftBukkit - decompile error
  
              Objects.requireNonNull(output);
-@@ -444,6 +565,11 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -444,6 +569,11 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
          return this.noiseChunk;
      }
  
@@ -292,7 +296,7 @@ index 5a0ca2f27..ec0a064a6 100644
      /** @deprecated */
      @Deprecated
      public BiomeGenerationSettings carverBiome(Supplier<BiomeGenerationSettings> source) {
-@@ -462,7 +588,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -462,7 +592,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
              int j1 = Mth.clamp(quartY, l, i1);
              int k1 = this.getSectionIndex(QuartPos.toBlock(j1));
  
@@ -301,7 +305,7 @@ index 5a0ca2f27..ec0a064a6 100644
          } catch (Throwable throwable) {
              CrashReport crashreport = CrashReport.forThrowable(throwable, "Getting biome");
              CrashReportCategory crashreportcategory = crashreport.addCategory("Biome being got");
-@@ -482,7 +608,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -482,7 +612,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
              int j1 = Mth.clamp(j, l, i1);
              int k1 = this.getSectionIndex(QuartPos.toBlock(j1));
  
@@ -310,7 +314,7 @@ index 5a0ca2f27..ec0a064a6 100644
          } catch (Throwable throwable) {
              CrashReport crashreport = CrashReport.forThrowable(throwable, "Setting biome");
              CrashReportCategory crashreportcategory = crashreport.addCategory("Biome being set");
-@@ -526,7 +652,16 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -526,7 +656,16 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
          return this;
      }
  
@@ -327,7 +331,7 @@ index 5a0ca2f27..ec0a064a6 100644
          this.skyLightSources.fillFrom(this);
      }
  
-@@ -554,4 +689,129 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
+@@ -554,4 +693,129 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeM
              return "chunk@" + String.valueOf(this.pos);
          }
      }

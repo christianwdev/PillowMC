@@ -1,8 +1,8 @@
 /*
- * PillowMC Native SIMD Dispatcher (x86-64 runtime AVX2/SSE2 CPUID + ARM64 NEON).
+ * PillowMC Native SIMD Dispatcher (x86-64 runtime AVX-512/AVX2/SSE2 CPUID + ARM64 NEON).
  *
- * Separate translation units compile AVX2 vs SSE2 on x86-64 so the SSE2 baseline
- * never executes an AVX2 instruction on pre-2013 CPUs.
+ * Separate translation units compile AVX-512 vs AVX2 vs SSE2 on x86-64 so baseline CPUs
+ * never execute unsupported vector instructions.
  */
 #include "pillow_simd.h"
 
@@ -10,112 +10,138 @@
 
 #include <cpuid.h>
 
-extern void pillow_perlin_volume_3d_avx2(
-        float*, const int32_t*, const float*, const float*, const float*,
-        const int32_t*, const int32_t*, const float*, const float*,
-        const int32_t*, const float*, const float*, const float*, const float*,
-        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, int32_t, float, int32_t);
-extern void pillow_smeared_masked_avx2(
-        float*, const int32_t*, const float*, const float*, const float*,
-        const int32_t*, const int32_t*, const float*, const float*,
-        const int32_t*, const float*, const float*, const int32_t*, const float*, const float*,
-        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, float, int32_t);
-extern void pillow_perlin_shifted_y0_avx2(
-        const double*, const double*, float*, int32_t, double, float, double, double, float,
-        const int32_t*, const int32_t*, const float*);
-extern void pillow_range_choice_blend_const_avx2(
-        const float*, float*, int32_t, float, float, float);
-extern void pillow_trilinear_interp_4x8x4_avx2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_trilinear_interp_4x8x4_clipped_y_avx2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_bitstorage_unpack_4_avx2(
-        const int64_t*, int32_t*, int32_t);
-extern void pillow_upscale_trilinear_4x8x4_avx2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_upscale_trilinear_4x8x4_unaligned_y_avx2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_upscale_bilinear_2d_4x4_avx2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_unary_squeeze_avx2(
-        float*, int32_t, int32_t, float);
-extern void pillow_noise_stack_volume_avx2(
-        float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, double, double, float, int32_t, int32_t);
-extern void pillow_noise_stack_volume_masked_avx2(
-        float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, double, double, float, const int32_t*, const int32_t*, int32_t, int32_t);
-extern void pillow_noise_stack_shifted_y0_avx2(
-        const double*, const double*, float*, int32_t, const void*);
+#define PILLOW_DECL_ARCH(sfx) \
+extern void pillow_perlin_volume_3d_##sfx( \
+        float*, const int32_t*, const float*, const float*, const float*, \
+        const int32_t*, const int32_t*, const float*, const float*, \
+        const int32_t*, const float*, const float*, const float*, const float*, \
+        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, int32_t, float, int32_t); \
+extern void pillow_smeared_masked_##sfx( \
+        float*, const int32_t*, const float*, const float*, const float*, \
+        const int32_t*, const int32_t*, const float*, const float*, \
+        const int32_t*, const float*, const float*, const int32_t*, const float*, const float*, \
+        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, float, int32_t); \
+extern void pillow_perlin_shifted_y0_##sfx( \
+        const double*, const double*, float*, int32_t, double, float, double, double, float, \
+        const int32_t*, const int32_t*, const float*); \
+extern void pillow_range_choice_blend_const_##sfx( \
+        const float*, float*, int32_t, float, float, float); \
+extern void pillow_trilinear_interp_4x8x4_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_trilinear_interp_4x8x4_clipped_y_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_bitstorage_unpack_4_##sfx( \
+        const int64_t*, int32_t*, int32_t); \
+extern void pillow_upscale_trilinear_4x8x4_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_upscale_trilinear_4x8x4_unaligned_y_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_upscale_bilinear_2d_4x4_##sfx( \
+        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_unary_squeeze_##sfx( \
+        float*, int32_t, int32_t, float); \
+extern void pillow_noise_stack_volume_##sfx( \
+        float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, double, double, float, int32_t, int32_t); \
+extern void pillow_noise_stack_volume_masked_##sfx( \
+        float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, double, double, float, const int32_t*, const int32_t*, int32_t, int32_t); \
+extern void pillow_noise_stack_shifted_y0_##sfx( \
+        const double*, const double*, float*, int32_t, const void*); \
+extern int32_t pillow_eval_264_aquifer_chunk_##sfx( \
+        const float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int64_t, int64_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t*, int32_t*, int32_t*, int32_t*, int8_t*, \
+        const int32_t*, int32_t, int32_t, int32_t, int32_t, \
+        const void*, double, double, \
+        const void*, const void*, const void*, const void*, const void*, \
+        const double*, int32_t, int32_t, int32_t, int32_t, \
+        int32_t*, uint8_t*, uint8_t*, int32_t*, int32_t*); \
+extern int32_t pillow_fill_264_biomes_##sfx( \
+        const int32_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int64_t, int32_t, int32_t, int32_t*, int32_t*, uint64_t*); \
+extern void pillow_density_minmax_##sfx( \
+        float*, const float*, int32_t, int32_t, int32_t, int32_t, int32_t); \
+extern void pillow_density_lerp_##sfx( \
+        float*, const float*, const float*, int32_t, int32_t, int32_t, int32_t, int32_t, float); \
+extern void pillow_range_choice_blend_shrunk_##sfx( \
+        const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, float, float, int32_t); \
+extern void pillow_range_scan_y_##sfx( \
+        const float*, int32_t, int32_t, float, float, int32_t*); \
+extern int32_t pillow_ore_stamp_columns_264_clipped_##sfx( \
+        double*, int32_t, double, double, int32_t, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t*, int32_t*, int32_t*); \
+extern int32_t pillow_fill_sub_section_264_##sfx( \
+        uint16_t*, const uint8_t*, int32_t, int32_t, int32_t, int32_t, \
+        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, const double*, \
+        int64_t, int64_t, int32_t, int32_t, \
+        int32_t, const float*, const uint8_t*, const double*, const double*, const uint16_t*, \
+        int32_t*, int32_t*, int32_t*);
 
-extern void pillow_perlin_volume_3d_sse2(
-        float*, const int32_t*, const float*, const float*, const float*,
-        const int32_t*, const int32_t*, const float*, const float*,
-        const int32_t*, const float*, const float*, const float*, const float*,
-        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, int32_t, float, int32_t);
-extern void pillow_smeared_masked_sse2(
-        float*, const int32_t*, const float*, const float*, const float*,
-        const int32_t*, const int32_t*, const float*, const float*,
-        const int32_t*, const float*, const float*, const int32_t*, const float*, const float*,
-        const int32_t*, const int32_t*, int32_t, int32_t, int32_t, float, int32_t);
-extern void pillow_perlin_shifted_y0_sse2(
-        const double*, const double*, float*, int32_t, double, float, double, double, float,
-        const int32_t*, const int32_t*, const float*);
-extern void pillow_range_choice_blend_const_sse2(
-        const float*, float*, int32_t, float, float, float);
-extern void pillow_trilinear_interp_4x8x4_sse2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_trilinear_interp_4x8x4_clipped_y_sse2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_bitstorage_unpack_4_sse2(
-        const int64_t*, int32_t*, int32_t);
-extern void pillow_upscale_trilinear_4x8x4_sse2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_upscale_trilinear_4x8x4_unaligned_y_sse2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_upscale_bilinear_2d_4x4_sse2(
-        const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
-extern void pillow_unary_squeeze_sse2(
-        float*, int32_t, int32_t, float);
-extern void pillow_noise_stack_volume_sse2(
-        float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, double, double, float, int32_t, int32_t);
-extern void pillow_noise_stack_volume_masked_sse2(
-        float*, const void*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-        int32_t, int32_t, int32_t, double, double, float, const int32_t*, const int32_t*, int32_t, int32_t);
-extern void pillow_noise_stack_shifted_y0_sse2(
-        const double*, const double*, float*, int32_t, const void*);
+PILLOW_DECL_ARCH(avx512)
+PILLOW_DECL_ARCH(avx2)
+PILLOW_DECL_ARCH(sse2)
+#undef PILLOW_DECL_ARCH
 
-static int32_t detect_x86_avx2(void) {
+static int32_t detect_x86_isa(void) {
+    int32_t mask = PILLOW_ISA_SSE2;
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return mask;
     /* OSXSAVE (bit 27) and AVX (bit 28) */
-    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return 0;
+    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return mask;
     unsigned int xcr0_lo = 0, xcr0_hi = 0;
     __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    if ((xcr0_lo & 6u) != 6u) return 0;
-    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
-    /* AVX2 (bit 5) */
-    return (ebx & (1u << 5)) != 0 ? 1 : 0;
+    if ((xcr0_lo & 6u) != 6u) return mask;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return mask;
+    if ((ebx & (1u << 5)) != 0u) {
+        mask |= PILLOW_ISA_AVX2;
+        /* AVX-512F (16), DQ (17), BW (30), VL (31) + XCR0 OPMASK/ZMM_Hi256/Hi16_ZMM (0xE6) */
+        const unsigned int req512 = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+        if ((xcr0_lo & 0xE6u) == 0xE6u && (ebx & req512) == req512) {
+            mask |= PILLOW_ISA_AVX512;
+        }
+    }
+    return mask;
 }
 
-static int32_t g_has_avx2 = -1;
+static int32_t g_isa_mask = 0;
 
-static inline int32_t has_avx2(void) {
-    int32_t v = g_has_avx2;
-    if (v < 0) {
-        v = detect_x86_avx2();
-        g_has_avx2 = v;
+static inline int32_t x86_isa_mask(void) {
+    int32_t v = __atomic_load_n(&g_isa_mask, __ATOMIC_RELAXED);
+    if (v == 0) {
+        v = detect_x86_isa();
+        __atomic_store_n(&g_isa_mask, v, __ATOMIC_RELAXED);
     }
     return v;
 }
 
+#define PILLOW_DISPATCH_VOID(fn, ...) do { \
+    int32_t _isa = x86_isa_mask(); \
+    if ((_isa & PILLOW_ISA_AVX512) != 0) { \
+        fn##_avx512(__VA_ARGS__); \
+    } else if ((_isa & PILLOW_ISA_AVX2) != 0) { \
+        fn##_avx2(__VA_ARGS__); \
+    } else { \
+        fn##_sse2(__VA_ARGS__); \
+    } \
+} while (0)
+
+#define PILLOW_DISPATCH_RET(fn, ...) do { \
+    int32_t _isa = x86_isa_mask(); \
+    if ((_isa & PILLOW_ISA_AVX512) != 0) { \
+        return fn##_avx512(__VA_ARGS__); \
+    } else if ((_isa & PILLOW_ISA_AVX2) != 0) { \
+        return fn##_avx2(__VA_ARGS__); \
+    } else { \
+        return fn##_sse2(__VA_ARGS__); \
+    } \
+} while (0)
+
 PILLOW_API int32_t pillow_simd_info(void) {
-    return has_avx2() ? (PILLOW_ISA_AVX2 | PILLOW_ISA_SSE2) : PILLOW_ISA_SSE2;
+    return x86_isa_mask();
 }
 
 PILLOW_API void pillow_perlin_volume_3d(
@@ -123,13 +149,9 @@ PILLOW_API void pillow_perlin_volume_3d(
         const int32_t *xPerm0, const int32_t *xPerm1, const float *xFrac, const float *xSmooth,
         const int32_t *zFloor, const float *zFrac, const float *zSmooth, const float *yFrac, const float *ySmooth,
         const int32_t *runYFloor, const int32_t *runEnd, int32_t sizeX, int32_t sizeY, int32_t sizeZ, int32_t runCount, float amplitude, int32_t xOuter) {
-    if (has_avx2()) {
-        pillow_perlin_volume_3d_avx2(raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
-                zFloor, zFrac, zSmooth, yFrac, ySmooth, runYFloor, runEnd, sizeX, sizeY, sizeZ, runCount, amplitude, xOuter);
-    } else {
-        pillow_perlin_volume_3d_sse2(raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
-                zFloor, zFrac, zSmooth, yFrac, ySmooth, runYFloor, runEnd, sizeX, sizeY, sizeZ, runCount, amplitude, xOuter);
-    }
+    PILLOW_DISPATCH_VOID(pillow_perlin_volume_3d,
+            raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
+            zFloor, zFrac, zSmooth, yFrac, ySmooth, runYFloor, runEnd, sizeX, sizeY, sizeZ, runCount, amplitude, xOuter);
 }
 
 PILLOW_API void pillow_smeared_masked(
@@ -137,32 +159,21 @@ PILLOW_API void pillow_smeared_masked(
         const int32_t *xPerm0, const int32_t *xPerm1, const float *xFrac, const float *xSmooth,
         const int32_t *zFloor, const float *zFrac, const float *zSmooth, const int32_t *yFloorArr, const float *yFudged, const float *ySmooth,
         const int32_t *colActiveCount, const int32_t *colActiveY, int32_t sizeX, int32_t sizeY, int32_t sizeZ, float amplitude, int32_t xOuter) {
-    if (has_avx2()) {
-        pillow_smeared_masked_avx2(raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
-                zFloor, zFrac, zSmooth, yFloorArr, yFudged, ySmooth, colActiveCount, colActiveY, sizeX, sizeY, sizeZ, amplitude, xOuter);
-    } else {
-        pillow_smeared_masked_sse2(raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
-                zFloor, zFrac, zSmooth, yFloorArr, yFudged, ySmooth, colActiveCount, colActiveY, sizeX, sizeY, sizeZ, amplitude, xOuter);
-    }
+    PILLOW_DISPATCH_VOID(pillow_smeared_masked,
+            raw, perm512, permGx, permGy, permGz, xPerm0, xPerm1, xFrac, xSmooth,
+            zFloor, zFrac, zSmooth, yFloorArr, yFudged, ySmooth, colActiveCount, colActiveY, sizeX, sizeY, sizeZ, amplitude, xOuter);
 }
 
 PILLOW_API void pillow_perlin_shifted_y0(
         const double *xs, const double *zs, float *out, int32_t count, double freq, float amp,
         double offsetX, double offsetZ, float y0Smooth, const int32_t *p0, const int32_t *p1, const float *g4) {
-    if (has_avx2()) {
-        pillow_perlin_shifted_y0_avx2(xs, zs, out, count, freq, amp, offsetX, offsetZ, y0Smooth, p0, p1, g4);
-    } else {
-        pillow_perlin_shifted_y0_sse2(xs, zs, out, count, freq, amp, offsetX, offsetZ, y0Smooth, p0, p1, g4);
-    }
+    PILLOW_DISPATCH_VOID(pillow_perlin_shifted_y0,
+            xs, zs, out, count, freq, amp, offsetX, offsetZ, y0Smooth, p0, p1, g4);
 }
 
 PILLOW_API void pillow_range_choice_blend_const(
         const float *in, float *out, int32_t count, float minInc, float maxExc, float inConst) {
-    if (has_avx2()) {
-        pillow_range_choice_blend_const_avx2(in, out, count, minInc, maxExc, inConst);
-    } else {
-        pillow_range_choice_blend_const_sse2(in, out, count, minInc, maxExc, inConst);
-    }
+    PILLOW_DISPATCH_VOID(pillow_range_choice_blend_const, in, out, count, minInc, maxExc, inConst);
 }
 
 PILLOW_API void pillow_trilinear_interp_4x8x4(
@@ -171,13 +182,8 @@ PILLOW_API void pillow_trilinear_interp_4x8x4(
         int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
         int32_t k1, int32_t l1, int32_t i2,
         int32_t offX, int32_t offY, int32_t offZ) {
-    if (has_avx2()) {
-        pillow_trilinear_interp_4x8x4_avx2(cells, out, outSizeX, outSizeY, outSizeZ,
-                cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
-    } else {
-        pillow_trilinear_interp_4x8x4_sse2(cells, out, outSizeX, outSizeY, outSizeZ,
-                cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
-    }
+    PILLOW_DISPATCH_VOID(pillow_trilinear_interp_4x8x4, cells, out, outSizeX, outSizeY, outSizeZ,
+            cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
 }
 
 PILLOW_API void pillow_trilinear_interp_4x8x4_clipped_y(
@@ -186,21 +192,12 @@ PILLOW_API void pillow_trilinear_interp_4x8x4_clipped_y(
         int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
         int32_t k1, int32_t l1, int32_t i2,
         int32_t offX, int32_t offY, int32_t offZ) {
-    if (has_avx2()) {
-        pillow_trilinear_interp_4x8x4_clipped_y_avx2(cells, out, outSizeX, outSizeY, outSizeZ,
-                cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
-    } else {
-        pillow_trilinear_interp_4x8x4_clipped_y_sse2(cells, out, outSizeX, outSizeY, outSizeZ,
-                cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
-    }
+    PILLOW_DISPATCH_VOID(pillow_trilinear_interp_4x8x4_clipped_y, cells, out, outSizeX, outSizeY, outSizeZ,
+            cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ);
 }
 
 PILLOW_API void pillow_bitstorage_unpack_4(const int64_t *raw, int32_t *out, int32_t wordCount) {
-    if (has_avx2()) {
-        pillow_bitstorage_unpack_4_avx2(raw, out, wordCount);
-    } else {
-        pillow_bitstorage_unpack_4_sse2(raw, out, wordCount);
-    }
+    PILLOW_DISPATCH_VOID(pillow_bitstorage_unpack_4, raw, out, wordCount);
 }
 
 PILLOW_API void pillow_upscale_trilinear_4x8x4(
@@ -208,13 +205,8 @@ PILLOW_API void pillow_upscale_trilinear_4x8x4(
         int32_t cxCount, int32_t cyCount, int32_t czCount,
         int32_t inStrideX, int32_t inStrideZ,
         int32_t outStrideX, int32_t outStrideZ) {
-    if (has_avx2()) {
-        pillow_upscale_trilinear_4x8x4_avx2(in, out, cxCount, cyCount, czCount,
-                inStrideX, inStrideZ, outStrideX, outStrideZ);
-    } else {
-        pillow_upscale_trilinear_4x8x4_sse2(in, out, cxCount, cyCount, czCount,
-                inStrideX, inStrideZ, outStrideX, outStrideZ);
-    }
+    PILLOW_DISPATCH_VOID(pillow_upscale_trilinear_4x8x4, in, out, cxCount, cyCount, czCount,
+            inStrideX, inStrideZ, outStrideX, outStrideZ);
 }
 
 PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
@@ -223,13 +215,8 @@ PILLOW_API void pillow_upscale_trilinear_4x8x4_unaligned_y(
         int32_t minCellOutY, int32_t outSizeY,
         int32_t inStrideX, int32_t inStrideZ,
         int32_t outStrideX, int32_t outStrideZ) {
-    if (has_avx2()) {
-        pillow_upscale_trilinear_4x8x4_unaligned_y_avx2(in, out, cxCount, cyCount, czCount,
-                minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
-    } else {
-        pillow_upscale_trilinear_4x8x4_unaligned_y_sse2(in, out, cxCount, cyCount, czCount,
-                minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
-    }
+    PILLOW_DISPATCH_VOID(pillow_upscale_trilinear_4x8x4_unaligned_y, in, out, cxCount, cyCount, czCount,
+            minCellOutY, outSizeY, inStrideX, inStrideZ, outStrideX, outStrideZ);
 }
 
 PILLOW_API void pillow_upscale_bilinear_2d_4x4(
@@ -237,21 +224,12 @@ PILLOW_API void pillow_upscale_bilinear_2d_4x4(
         int32_t cxCount, int32_t czCount,
         int32_t inStrideX, int32_t inStrideZ,
         int32_t outStrideX, int32_t outStrideZ) {
-    if (has_avx2()) {
-        pillow_upscale_bilinear_2d_4x4_avx2(in, out, cxCount, czCount,
-                inStrideX, inStrideZ, outStrideX, outStrideZ);
-    } else {
-        pillow_upscale_bilinear_2d_4x4_sse2(in, out, cxCount, czCount,
-                inStrideX, inStrideZ, outStrideX, outStrideZ);
-    }
+    PILLOW_DISPATCH_VOID(pillow_upscale_bilinear_2d_4x4, in, out, cxCount, czCount,
+            inStrideX, inStrideZ, outStrideX, outStrideZ);
 }
 
 PILLOW_API void pillow_unary_squeeze(float *buf, int32_t count, int32_t hasMul, float mul) {
-    if (has_avx2()) {
-        pillow_unary_squeeze_avx2(buf, count, hasMul, mul);
-    } else {
-        pillow_unary_squeeze_sse2(buf, count, hasMul, mul);
-    }
+    PILLOW_DISPATCH_VOID(pillow_unary_squeeze, buf, count, hasMul, mul);
 }
 
 PILLOW_API void pillow_noise_stack_volume(
@@ -260,13 +238,8 @@ PILLOW_API void pillow_noise_stack_volume(
         int32_t minBY, int32_t stepBY, int32_t sizeY,
         int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
         double xzScale, double yScale, float amplitude, int32_t xOuter, int32_t zeroFirst) {
-    if (has_avx2()) {
-        pillow_noise_stack_volume_avx2(raw, stackDesc, minBX, stepBX, sizeX,
-                minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude, xOuter, zeroFirst);
-    } else {
-        pillow_noise_stack_volume_sse2(raw, stackDesc, minBX, stepBX, sizeX,
-                minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude, xOuter, zeroFirst);
-    }
+    PILLOW_DISPATCH_VOID(pillow_noise_stack_volume, raw, stackDesc, minBX, stepBX, sizeX,
+            minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude, xOuter, zeroFirst);
 }
 
 PILLOW_API void pillow_noise_stack_volume_masked(
@@ -277,24 +250,112 @@ PILLOW_API void pillow_noise_stack_volume_masked(
         double xzScale, double yScale, float amplitude,
         const int32_t *colActiveCount, const int32_t *colActiveY,
         int32_t xOuter, int32_t zeroFirst) {
-    if (has_avx2()) {
-        pillow_noise_stack_volume_masked_avx2(raw, stackDesc, minBX, stepBX, sizeX,
-                minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude,
-                colActiveCount, colActiveY, xOuter, zeroFirst);
-    } else {
-        pillow_noise_stack_volume_masked_sse2(raw, stackDesc, minBX, stepBX, sizeX,
-                minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude,
-                colActiveCount, colActiveY, xOuter, zeroFirst);
-    }
+    PILLOW_DISPATCH_VOID(pillow_noise_stack_volume_masked, raw, stackDesc, minBX, stepBX, sizeX,
+            minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ, xzScale, yScale, amplitude,
+            colActiveCount, colActiveY, xOuter, zeroFirst);
 }
 
 PILLOW_API void pillow_noise_stack_shifted_y0(
         const double *xs, const double *zs, float *out, int32_t count, const void *stackDesc) {
-    if (has_avx2()) {
-        pillow_noise_stack_shifted_y0_avx2(xs, zs, out, count, stackDesc);
-    } else {
-        pillow_noise_stack_shifted_y0_sse2(xs, zs, out, count, stackDesc);
-    }
+    PILLOW_DISPATCH_VOID(pillow_noise_stack_shifted_y0, xs, zs, out, count, stackDesc);
+}
+
+PILLOW_API int32_t pillow_eval_264_aquifer_chunk(
+        const float *raw, int32_t sizeY,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int32_t airAboveY, int32_t skipSamplingAboveY,
+        int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind,
+        int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStack, double barrierXzScale, double barrierYScale,
+        const void *floodedStack, const void *spreadStack, const void *lavaStack,
+        const void *shiftStack, const void *erosionStack,
+        const double *fluidScales8, int32_t wayBelowMinY, int32_t exclMode,
+        int32_t minSecY, int32_t secCount,
+        int32_t *outColumnMaxYs, uint8_t *outBlocks, uint8_t *outColHasFluids,
+        int32_t *outSectionSolidCounts, int32_t *cursorState) {
+    PILLOW_DISPATCH_RET(pillow_eval_264_aquifer_chunk,
+            raw, sizeY, minBlockX, minBlockY, minBlockZ, airAboveY, skipSamplingAboveY,
+            lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind,
+            rngSeedLo, rngSeedHi, minGridX, minGridY, minGridZ,
+            gridSizeX, gridSizeY, gridSizeZ,
+            aquiferLocX, aquiferLocY, aquiferLocZ, aquiferFluidLevel, aquiferFluidKind,
+            surfaceLevelGrid, surfMinQX, surfMinQZ, surfSizeX, surfSizeZ,
+            barrierStack, barrierXzScale, barrierYScale,
+            floodedStack, spreadStack, lavaStack, shiftStack, erosionStack,
+            fluidScales8, wayBelowMinY, exclMode, minSecY, secCount,
+            outColumnMaxYs, outBlocks, outColHasFluids, outSectionSolidCounts, cursorState);
+}
+
+PILLOW_API int32_t pillow_fill_264_biomes(
+        const int32_t *cellBiomeIdx,
+        int32_t minQuartX, int32_t secMinQuartY, int32_t minQuartZ,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int64_t fiddleSeed, int32_t origBits, int32_t initialBiomeIdx,
+        int32_t *outPaletteOrder, int32_t *outPaletteSize, uint64_t *outRawLongs) {
+    PILLOW_DISPATCH_RET(pillow_fill_264_biomes,
+            cellBiomeIdx, minQuartX, secMinQuartY, minQuartZ,
+            minBlockX, minBlockY, minBlockZ, fiddleSeed, origBits, initialBiomeIdx,
+            outPaletteOrder, outPaletteSize, outRawLongs);
+}
+
+PILLOW_API void pillow_density_minmax(
+        float *out, const float *rhs, int32_t columns, int32_t sizeY, int32_t y0, int32_t subSizeY, int32_t isMax) {
+    PILLOW_DISPATCH_VOID(pillow_density_minmax, out, rhs, columns, sizeY, y0, subSizeY, isMax);
+}
+
+PILLOW_API void pillow_density_lerp(
+        float *out, const float *b1, const float *b2,
+        int32_t columns, int32_t sizeY, int32_t y0, int32_t subSizeY, int32_t mode, float constVal) {
+    PILLOW_DISPATCH_VOID(pillow_density_lerp, out, b1, b2, columns, sizeY, y0, subSizeY, mode, constVal);
+}
+
+PILLOW_API void pillow_range_choice_blend_shrunk(
+        const float *in, const float *subVals, float *out,
+        int32_t columns, int32_t sizeY, int32_t y0, int32_t subSizeY,
+        float minInc, float maxExc, int32_t writeWhenInRange) {
+    PILLOW_DISPATCH_VOID(pillow_range_choice_blend_shrunk,
+            in, subVals, out, columns, sizeY, y0, subSizeY, minInc, maxExc, writeWhenInRange);
+}
+
+PILLOW_API void pillow_range_scan_y(
+        const float *in, int32_t columns, int32_t sizeY, float minInc, float maxExc, int32_t *out4) {
+    PILLOW_DISPATCH_VOID(pillow_range_scan_y, in, columns, sizeY, minInc, maxExc, out4);
+}
+
+PILLOW_API int32_t pillow_ore_stamp_columns_264_clipped(
+        double *coords, int32_t oreSize, double maxRadius, double distPerStep,
+        int32_t minWorldY, int32_t maxWorldY,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t clipMinX, int32_t clipMaxX, int32_t clipMinZ, int32_t clipMaxZ,
+        int32_t *minYCol, int32_t *maxYCol, int32_t *outBounds11) {
+    PILLOW_DISPATCH_RET(pillow_ore_stamp_columns_264_clipped,
+            coords, oreSize, maxRadius, distPerStep, minWorldY, maxWorldY,
+            xStart, zStart, sizeXZ, clipMinX, clipMaxX, clipMinZ, clipMaxZ,
+            minYCol, maxYCol, outBounds11);
+}
+
+PILLOW_API int32_t pillow_fill_sub_section_264(
+        uint16_t *flat, const uint8_t *nativeBlocks,
+        int32_t nativeSizeY, int32_t secRelY, int32_t fbSid, int32_t waterSid,
+        int32_t hasGrad, int32_t gradSid, int32_t gradBeforeBands,
+        int32_t secBot, int32_t trueY, int32_t falseY, const double *gradProbs16,
+        int64_t rngSeedLo, int64_t rngSeedHi, int32_t chunkMinX, int32_t chunkMinZ,
+        int32_t bandCount, const float *bandNoise, const uint8_t *bandBiomeMask,
+        const double *bandMin, const double *bandMax, const uint16_t *bandSid,
+        int32_t *outLavaIdx, int32_t *outFluidIdx, int32_t *outStats) {
+    PILLOW_DISPATCH_RET(pillow_fill_sub_section_264,
+            flat, nativeBlocks, nativeSizeY, secRelY, fbSid, waterSid,
+            hasGrad, gradSid, gradBeforeBands, secBot, trueY, falseY, gradProbs16,
+            rngSeedLo, rngSeedHi, chunkMinX, chunkMinZ,
+            bandCount, bandNoise, bandBiomeMask, bandMin, bandMax, bandSid,
+            outLavaIdx, outFluidIdx, outStats);
 }
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -418,6 +479,104 @@ PILLOW_API void pillow_noise_stack_volume_masked(
 PILLOW_API void pillow_noise_stack_shifted_y0(
         const double *xs, const double *zs, float *out, int32_t count, const void *stackDesc) {
     pillow_noise_stack_shifted_y0_neon(xs, zs, out, count, stackDesc);
+}
+
+PILLOW_API int32_t pillow_eval_264_aquifer_chunk(
+        const float *raw, int32_t sizeY,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int32_t airAboveY, int32_t skipSamplingAboveY,
+        int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind,
+        int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStack, double barrierXzScale, double barrierYScale,
+        const void *floodedStack, const void *spreadStack, const void *lavaStack,
+        const void *shiftStack, const void *erosionStack,
+        const double *fluidScales8, int32_t wayBelowMinY, int32_t exclMode,
+        int32_t minSecY, int32_t secCount,
+        int32_t *outColumnMaxYs, uint8_t *outBlocks, uint8_t *outColHasFluids,
+        int32_t *outSectionSolidCounts, int32_t *cursorState) {
+    return pillow_eval_264_aquifer_chunk_neon(
+            raw, sizeY, minBlockX, minBlockY, minBlockZ, airAboveY, skipSamplingAboveY,
+            lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind,
+            rngSeedLo, rngSeedHi, minGridX, minGridY, minGridZ,
+            gridSizeX, gridSizeY, gridSizeZ,
+            aquiferLocX, aquiferLocY, aquiferLocZ, aquiferFluidLevel, aquiferFluidKind,
+            surfaceLevelGrid, surfMinQX, surfMinQZ, surfSizeX, surfSizeZ,
+            barrierStack, barrierXzScale, barrierYScale,
+            floodedStack, spreadStack, lavaStack, shiftStack, erosionStack,
+            fluidScales8, wayBelowMinY, exclMode, minSecY, secCount,
+            outColumnMaxYs, outBlocks, outColHasFluids, outSectionSolidCounts, cursorState);
+}
+
+PILLOW_API int32_t pillow_fill_264_biomes(
+        const int32_t *cellBiomeIdx,
+        int32_t minQuartX, int32_t secMinQuartY, int32_t minQuartZ,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int64_t fiddleSeed, int32_t origBits, int32_t initialBiomeIdx,
+        int32_t *outPaletteOrder, int32_t *outPaletteSize, uint64_t *outRawLongs) {
+    return pillow_fill_264_biomes_neon(
+            cellBiomeIdx, minQuartX, secMinQuartY, minQuartZ,
+            minBlockX, minBlockY, minBlockZ, fiddleSeed, origBits, initialBiomeIdx,
+            outPaletteOrder, outPaletteSize, outRawLongs);
+}
+
+PILLOW_API void pillow_density_minmax(
+        float *out, const float *rhs, int32_t columns, int32_t sizeY, int32_t y0, int32_t subSizeY, int32_t isMax) {
+    pillow_density_minmax_neon(out, rhs, columns, sizeY, y0, subSizeY, isMax);
+}
+
+PILLOW_API void pillow_density_lerp(
+        float *out, const float *b1, const float *b2,
+        int32_t columns, int32_t sizeY, int32_t y0, int32_t subSizeY, int32_t mode, float constVal) {
+    pillow_density_lerp_neon(out, b1, b2, columns, sizeY, y0, subSizeY, mode, constVal);
+}
+
+PILLOW_API void pillow_range_choice_blend_shrunk(
+        const float *in, const float *subVals, float *out,
+        int32_t columns, int32_t sizeY, int32_t y0, int32_t subSizeY,
+        float minInc, float maxExc, int32_t writeWhenInRange) {
+    pillow_range_choice_blend_shrunk_neon(
+            in, subVals, out, columns, sizeY, y0, subSizeY, minInc, maxExc, writeWhenInRange);
+}
+
+PILLOW_API void pillow_range_scan_y(
+        const float *in, int32_t columns, int32_t sizeY, float minInc, float maxExc, int32_t *out4) {
+    pillow_range_scan_y_neon(in, columns, sizeY, minInc, maxExc, out4);
+}
+
+PILLOW_API int32_t pillow_ore_stamp_columns_264_clipped(
+        double *coords, int32_t oreSize, double maxRadius, double distPerStep,
+        int32_t minWorldY, int32_t maxWorldY,
+        int32_t xStart, int32_t zStart, int32_t sizeXZ,
+        int32_t clipMinX, int32_t clipMaxX, int32_t clipMinZ, int32_t clipMaxZ,
+        int32_t *minYCol, int32_t *maxYCol, int32_t *outBounds11) {
+    return pillow_ore_stamp_columns_264_clipped_neon(
+            coords, oreSize, maxRadius, distPerStep, minWorldY, maxWorldY,
+            xStart, zStart, sizeXZ, clipMinX, clipMaxX, clipMinZ, clipMaxZ,
+            minYCol, maxYCol, outBounds11);
+}
+
+PILLOW_API int32_t pillow_fill_sub_section_264(
+        uint16_t *flat, const uint8_t *nativeBlocks,
+        int32_t nativeSizeY, int32_t secRelY, int32_t fbSid, int32_t waterSid,
+        int32_t hasGrad, int32_t gradSid, int32_t gradBeforeBands,
+        int32_t secBot, int32_t trueY, int32_t falseY, const double *gradProbs16,
+        int64_t rngSeedLo, int64_t rngSeedHi, int32_t chunkMinX, int32_t chunkMinZ,
+        int32_t bandCount, const float *bandNoise, const uint8_t *bandBiomeMask,
+        const double *bandMin, const double *bandMax, const uint16_t *bandSid,
+        int32_t *outLavaIdx, int32_t *outFluidIdx, int32_t *outStats) {
+    return pillow_fill_sub_section_264_neon(
+            flat, nativeBlocks, nativeSizeY, secRelY, fbSid, waterSid,
+            hasGrad, gradSid, gradBeforeBands, secBot, trueY, falseY, gradProbs16,
+            rngSeedLo, rngSeedHi, chunkMinX, chunkMinZ,
+            bandCount, bandNoise, bandBiomeMask, bandMin, bandMax, bandSid,
+            outLavaIdx, outFluidIdx, outStats);
 }
 
 #else

@@ -505,10 +505,10 @@ public final class VerifyWorldgenCpuBreakthroughs {
                 byte[] colFl = new byte[256];
                 int[] secSol = new int[2];
                 Runnable[] badAq264 = {
-                    () -> { int[] c = new int[4]; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); },
-                    () -> { int[] c = {2, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); },
-                    () -> { int[] c = {1, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); },
-                    () -> { int[] c = {0, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, smearedDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, c); }
+                    () -> { int[] c = new int[4]; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, null, null, null, null, null, -1024, 0, 0, 2, colMax, outBlk, colFl, secSol, c); },
+                    () -> { int[] c = {2, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, null, null, null, null, null, -1024, 0, 0, 2, colMax, outBlk, colFl, secSol, c); },
+                    () -> { int[] c = {1, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, null, null, null, null, null, -1024, 0, 0, 2, colMax, outBlk, colFl, secSol, c); },
+                    () -> { int[] c = {0, 0, 0, 31, -1}; net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, smearedDesc, 1.0, 1.0, null, null, null, null, null, null, -1024, 0, 0, 2, colMax, outBlk, colFl, secSol, c); }
                 };
                 for (int idx = 0; idx < badAq264.length; idx++) {
                     boolean rejected = false;
@@ -529,7 +529,8 @@ public final class VerifyWorldgenCpuBreakthroughs {
                 int rc = net.minecraft.util.PillowNativeSimd.eval264AquiferChunk(
                         raw, 32, 0, 0, 0, 32, 32, -54, -54, 63, 1, 1L, 1L,
                         -1, -1, -1, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte,
-                        null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, 0, 2, colMax, outBlk, colFl, secSol, cur);
+                        null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, null, null, null, null, null, -1024, 0,
+                        0, 2, colMax, outBlk, colFl, secSol, cur);
                 if (rc != 0 || secSol[0] != 4096 || secSol[1] != 4096 || colMax[0] != 31 || colMax[255] != 31 || outBlk[0] != 1) {
                     throw new AssertionError("eval264AquiferChunk all-solid mismatch rc=" + rc + " sol=" + secSol[0] + "," + secSol[1]);
                 }

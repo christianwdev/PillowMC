@@ -1,0 +1,177 @@
+diff --git a/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java b/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
+index 46ca942..01471ff 100644
+--- a/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
++++ b/src/main/java/net/minecraft/world/level/block/state/StateDefinition.java
+@@ -12,8 +12,8 @@ import com.mojang.serialization.Decoder;
+ import com.mojang.serialization.Encoder;
+ import com.mojang.serialization.MapCodec;
+ import it.unimi.dsi.fastutil.objects.Reference2ObjectArrayMap;
++import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.Collections;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Map.Entry;
+@@ -28,67 +28,117 @@ import org.jspecify.annotations.Nullable;
+ public class StateDefinition<O, S extends StateHolder<O, S>> {
+ 
+     private static final Pattern NAME_PATTERN = Pattern.compile("^[a-z0-9_]+$");
++    private static final Comparable<?>[] EMPTY_VALUES = new Comparable[0];
++    private static final Property<?>[] EMPTY_KEYS = new Property[0];
+     private final O owner;
+     private final ImmutableSortedMap<String, Property<?>> propertiesByName;
+     private final ImmutableList<S> states;
+ 
+     protected StateDefinition(Function<O, S> defaultState, O owner, StateDefinition.Factory<O, S> factory, Map<String, Property<?>> properties) {
+         this.owner = owner;
+-        this.propertiesByName = ImmutableSortedMap.copyOf(properties);
++        int i = properties.size();
++
++        if (i == 0) {
++            this.propertiesByName = ImmutableSortedMap.of();
++            MapCodec<S> mapcodec = createCodec(owner, defaultState, this.propertiesByName);
++            this.states = createSingletonState(owner, factory, mapcodec);
++        } else {
++            this.propertiesByName = ImmutableSortedMap.copyOf(properties);
++            MapCodec<S> mapcodec = createCodec(owner, defaultState, this.propertiesByName);
++            this.states = createStates(owner, factory, this.propertiesByName, mapcodec);
++        }
++    }
++
++    private static <O, S extends StateHolder<O, S>> MapCodec<S> createCodec(O owner, Function<O, S> defaultState, ImmutableSortedMap<String, Property<?>> propertiesByName) {
+         Supplier<S> supplier = () -> {
+-            return (StateHolder) defaultState.apply(owner);
++            return defaultState.apply(owner);
+         };
+         MapCodec<S> mapcodec = MapCodec.of(Encoder.empty(), Decoder.unit(supplier));
+ 
+         Map.Entry<String, Property<?>> map_entry;
+ 
+-        for (UnmodifiableIterator unmodifiableiterator = this.propertiesByName.entrySet().iterator(); unmodifiableiterator.hasNext(); mapcodec = appendPropertyCodec(mapcodec, supplier, (String) map_entry.getKey(), (Property) map_entry.getValue())) {
++        for (UnmodifiableIterator unmodifiableiterator = propertiesByName.entrySet().iterator(); unmodifiableiterator.hasNext(); mapcodec = appendPropertyCodec(mapcodec, supplier, (String) map_entry.getKey(), (Property) map_entry.getValue())) {
+             map_entry = (Entry) unmodifiableiterator.next();
+         }
+ 
+-        Map<Map<Property<?>, Comparable<?>>, S> map1 = Maps.newLinkedHashMap();
+-        List<S> list = Lists.newArrayList();
+-        Stream<List<Pair<Property<?>, Comparable<?>>>> stream = Stream.of(Collections.emptyList());
+-
+-        Property<?> property;
++        return mapcodec;
++    }
+ 
+-        for (UnmodifiableIterator unmodifiableiterator1 = this.propertiesByName.values().iterator(); unmodifiableiterator1.hasNext();stream = stream.flatMap((list1) -> {
+-            return property.getPossibleValues().stream().map((comparable) -> {
+-                List<Pair<Property<?>, Comparable<?>>> list2 = Lists.newArrayList(list1);
++    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createSingletonState(O owner, StateDefinition.Factory<O, S> factory, MapCodec<S> mapcodec) {
++        S s0 = factory.create(owner, new Reference2ObjectArrayMap<>(0), mapcodec);
++        s0.initializeSingleton();
++        return ImmutableList.of(s0);
++    }
+ 
+-                list2.add(Pair.of(property, comparable));
+-                return list2;
+-            });
+-        })) {
+-            property = (Property) unmodifiableiterator1.next();
++    @SuppressWarnings({"unchecked", "rawtypes"})
++    private static <O, S extends StateHolder<O, S>> ImmutableList<S> createStates(O owner, Factory<O, S> factory, Map<String, Property<?>> properties, MapCodec<S> mapcodec) {
++        Property<?>[] keys = properties.values().toArray(EMPTY_KEYS);
++        List<List<? extends Comparable<?>>> values = new ArrayList<>(keys.length);
++        for (Property<?> key : keys) values.add(key.getPossibleValues());
++
++        List<List<Comparable<?>>> combinations = Lists.cartesianProduct(values);
++        int[] strides = new int[keys.length];
++        int[] counts = new int[keys.length];
++        int stride = 1;
++        for (int i = keys.length - 1; i >= 0; --i) {
++            strides[i] = stride;
++            int count = values.get(i).size();
++            counts[i] = count;
++            stride *= count;
+         }
+ 
+-        stream.forEach((list1) -> {
+-            Reference2ObjectArrayMap<Property<?>, Comparable<?>> reference2objectarraymap = new Reference2ObjectArrayMap(list1.size());
+-
+-            for (Pair<Property<?>, Comparable<?>> pair : list1) {
+-                reference2objectarraymap.put((Property) pair.getFirst(), (Comparable) pair.getSecond());
++        S[] states = (S[]) new StateHolder[combinations.size()];
++        int minPropId = 0;
++        byte[] propLut = null;
++        if (keys.length >= 2 && keys.length <= 127) {
++            int minId = Integer.MAX_VALUE;
++            int maxId = Integer.MIN_VALUE;
++            for (int p = 0; p < keys.length; ++p) {
++                int pid = keys[p].pillowPropertyId;
++                if (pid < minId) minId = pid;
++                if (pid > maxId) maxId = pid;
++            }
++            long span = (long) maxId - (long) minId + 1L;
++            if (span >= 1L && span <= 256L) {
++                byte[] lut = new byte[(int) span];
++                java.util.Arrays.fill(lut, (byte) -1);
++                boolean uniqueIds = true;
++                for (int p = 0; p < keys.length; ++p) {
++                    int off = keys[p].pillowPropertyId - minId;
++                    if (lut[off] != -1) {
++                        uniqueIds = false;
++                        break;
++                    }
++                    lut[off] = (byte) p;
++                }
++                if (uniqueIds) {
++                    minPropId = minId;
++                    propLut = lut;
++                }
+             }
+-
+-            S s0 = factory.create(owner, reference2objectarraymap, mapcodec);
+-
+-            map1.put(reference2objectarraymap, s0);
+-            list.add(s0);
+-        });
+-
+-        for (S s0 : list) {
+-            ((StateHolder) s0).populateNeighbours(map1);
+         }
+-
+-        this.states = ImmutableList.copyOf(list);
++        StateHolder.Transitions<S> transitions = new StateHolder.Transitions<>(states, strides, counts, minPropId, propLut);
++        for (int i = 0; i < states.length; ++i) {
++            Comparable<?>[] combo = combinations.get(i).toArray(EMPTY_VALUES);
++            Reference2ObjectArrayMap<Property<?>, Comparable<?>> map = new Reference2ObjectArrayMap<>(keys.length);
++            int[] valueIndices = new int[keys.length];
++            for (int p = 0; p < keys.length; ++p) {
++                map.put(keys[p], combo[p]);
++                valueIndices[p] = ((Property) keys[p]).getInternalIndex(combo[p]);
++            }
++            S state = factory.create(owner, map, mapcodec);
++            states[i] = state;
++            state.initializeTransitions(transitions, i, keys, combo, valueIndices);
++        }
++        return ImmutableList.copyOf(states);
+     }
+ 
+     private static <S extends StateHolder<?, S>, T extends Comparable<T>> MapCodec<S> appendPropertyCodec(MapCodec<S> codec, Supplier<S> defaultSupplier, String name, Property<T> property) {
+         return Codec.mapPair(codec, property.valueCodec().fieldOf(name).orElseGet((s1) -> {
+         }, () -> {
+-            return property.value((StateHolder) defaultSupplier.get());
++            return property.value(defaultSupplier.get());
+         })).xmap((pair) -> {
+-            return (StateHolder) ((StateHolder) pair.getFirst()).setValue(property, ((Property.Value) pair.getSecond()).value());
++            return pair.getFirst().setValue(property, pair.getSecond().value());
+         }, (stateholder) -> {
+             return Pair.of(stateholder, property.value(stateholder));
+         });
+@@ -118,6 +168,10 @@ public class StateDefinition<O, S extends StateHolder<O, S>> {
+         return (Property) this.propertiesByName.get(name);
+     }
+ 
++    public boolean isSingletonState() {
++        return this.propertiesByName.isEmpty();
++    }
++
+     public static class Builder<O, S extends StateHolder<O, S>> {
+ 
+         private final O owner;

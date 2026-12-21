@@ -1,0 +1,342 @@
+diff --git a/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java b/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java
+index b5609d5..90c333e 100644
+--- a/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java
++++ b/src/main/java/net/minecraft/world/level/lighting/ChunkSkyLightSources.java
+@@ -21,8 +21,6 @@ public class ChunkSkyLightSources {
+     public static final int NEGATIVE_INFINITY = Integer.MIN_VALUE;
+     private final int minY;
+     private final BitStorage heightmap;
+-    private final BlockPos.MutableBlockPos mutablePos1 = new BlockPos.MutableBlockPos();
+-    private final BlockPos.MutableBlockPos mutablePos2 = new BlockPos.MutableBlockPos();
+ 
+     public ChunkSkyLightSources(LevelHeightAccessor level) {
+         this.minY = level.getMinY() - 1;
+@@ -32,6 +30,100 @@ public class ChunkSkyLightSources {
+         this.heightmap = new SimpleBitStorage(j, 256);
+     }
+ 
++    /**
++     * Fork optimization: pre-compute ChunkSkyLightSources off-thread directly from parsed LevelChunkSection[]
++     * across parallel ChunkIO-Reader threads, avoiding single-threaded worldgen bottleneck!
++     */
++    public void fillFromSections(LevelChunkSection[] sections, LevelHeightAccessor level) {
++        int topSectionIndex = -1;
++        for (int i = sections.length - 1; i >= 0; --i) {
++            LevelChunkSection s = sections[i];
++            if (s != null && !s.hasOnlyAir()) {
++                topSectionIndex = i;
++                break;
++            }
++        }
++        if (topSectionIndex == -1) {
++            this.fill(this.minY);
++        } else {
++            for (int z = 0; z < 16; ++z) {
++                for (int x = 0; x < 16; ++x) {
++                    int lowest = Math.max(this.findLowestSourceYFromSections(sections, level, topSectionIndex, x, z), this.minY);
++                    this.set(index(x, z), lowest);
++                }
++            }
++        }
++    }
++
++    private int findLowestSourceYFromSections(LevelChunkSection[] sections, LevelHeightAccessor level, int topSectionIndex, int x, int z) {
++        int curY = SectionPos.sectionToBlockCoord(level.getSectionYFromSectionIndex(topSectionIndex) + 1);
++        final BlockState air = Blocks.AIR.defaultBlockState();
++        BlockState prevState = air;
++        boolean prevEmptyShape = true;
++        final byte[] dampTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.lightDampTable();
++        final boolean[] emptyShapeTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.emptyShapeTable();
++        final int xzOff = (z << 4) | x;
++
++        for (int secIdx = topSectionIndex; secIdx >= 0; --secIdx) {
++            LevelChunkSection section = sections[secIdx];
++            if (section == null || section.hasOnlyAir()) {
++                prevState = air;
++                prevEmptyShape = true;
++                curY = SectionPos.sectionToBlockCoord(level.getSectionYFromSectionIndex(secIdx));
++            } else {
++                short[] flat = section.getFlatIdsOrNull();
++                if (flat != null) {
++                    for (int ly = 15; ly >= 0; --ly) {
++                        int sid = flat[(ly << 8) | xzOff] & 0xFFFF;
++                        if (sid == 0) {
++                            if (prevEmptyShape) {
++                                prevState = null;
++                                --curY;
++                                continue;
++                            }
++                            if (prevState == null) prevState = air;
++                            if (isEdgeOccluded(prevState, air)) {
++                                return curY;
++                            }
++                            prevState = air;
++                            prevEmptyShape = true;
++                            --curY;
++                            continue;
++                        }
++                        if ((dampTable[sid] & 0xFF) > 1) {
++                            return curY;
++                        }
++                        BlockState curState = net.minecraft.world.level.chunk.FlatBlockStateIndex.byId(sid);
++                        if (curState == null) curState = air;
++                        if (prevState == null) {
++                            prevState = air;
++                        }
++                        if (isEdgeOccluded(prevState, curState)) {
++                            return curY;
++                        }
++                        prevState = curState;
++                        prevEmptyShape = emptyShapeTable[sid];
++                        --curY;
++                    }
++                } else {
++                    if (prevState == null) {
++                        prevState = air;
++                    }
++                    for (int ly = 15; ly >= 0; --ly) {
++                        BlockState state = section.getBlockState(x, ly, z);
++                        if (isEdgeOccluded(prevState, state)) {
++                            return curY;
++                        }
++                        prevState = state;
++                        prevEmptyShape = !state.useShapeForLightOcclusion();
++                        --curY;
++                    }
++                }
++            }
++        }
++        return this.minY;
++    }
++
+     public void fillFrom(ChunkAccess chunk) {
+         int i = chunk.getHighestFilledSectionIndex();
+ 
+@@ -45,36 +137,75 @@ public class ChunkSkyLightSources {
+                     this.set(index(k, j), l);
+                 }
+             }
+-
+         }
+     }
+ 
+     private int findLowestSourceY(ChunkAccess chunk, int topSectionIndex, int x, int z) {
+-        int l = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(topSectionIndex) + 1);
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = this.mutablePos1.set(x, l, z);
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos1 = this.mutablePos2.setWithOffset(blockpos_mutableblockpos, Direction.DOWN);
+-        BlockState blockstate = Blocks.AIR.defaultBlockState();
++        int curY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(topSectionIndex) + 1);
++        final BlockState air = Blocks.AIR.defaultBlockState();
++        BlockState prevState = air;
++        boolean prevEmptyShape = true;
++        final byte[] dampTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.lightDampTable();
++        final boolean[] emptyShapeTable = net.minecraft.world.level.chunk.FlatBlockStateIndex.emptyShapeTable();
++        final int xzOff = (z << 4) | x;
+ 
+         for (int i1 = topSectionIndex; i1 >= 0; --i1) {
+             LevelChunkSection levelchunksection = chunk.getSection(i1);
+ 
+             if (levelchunksection.hasOnlyAir()) {
+-                blockstate = Blocks.AIR.defaultBlockState();
+-                int j1 = chunk.getSectionYFromSectionIndex(i1);
+-
+-                blockpos_mutableblockpos.setY(SectionPos.sectionToBlockCoord(j1));
+-                blockpos_mutableblockpos1.setY(blockpos_mutableblockpos.getY() - 1);
++                prevState = air;
++                prevEmptyShape = true;
++                curY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(i1));
+             } else {
+-                for (int k1 = 15; k1 >= 0; --k1) {
+-                    BlockState blockstate1 = levelchunksection.getBlockState(x, k1, z);
+-
+-                    if (isEdgeOccluded(blockstate, blockstate1)) {
+-                        return blockpos_mutableblockpos.getY();
++                short[] flat = levelchunksection.getFlatIdsOrNull();
++                if (flat != null) {
++                    for (int k1 = 15; k1 >= 0; --k1) {
++                        int sid = flat[(k1 << 8) | xzOff] & 0xFFFF;
++                        if (sid == 0) {
++                            if (prevEmptyShape) {
++                                prevState = null;
++                                --curY;
++                                continue;
++                            }
++                            if (prevState == null) prevState = air;
++                            if (isEdgeOccluded(prevState, air)) {
++                                return curY;
++                            }
++                            prevState = air;
++                            prevEmptyShape = true;
++                            --curY;
++                            continue;
++                        }
++                        if ((dampTable[sid] & 0xFF) > 1) {
++                            return curY;
++                        }
++                        BlockState curState = net.minecraft.world.level.chunk.FlatBlockStateIndex.byId(sid);
++                        if (curState == null) curState = air;
++                        if (prevState == null) {
++                            prevState = air;
++                        }
++                        if (isEdgeOccluded(prevState, curState)) {
++                            return curY;
++                        }
++                        prevState = curState;
++                        prevEmptyShape = emptyShapeTable[sid];
++                        --curY;
+                     }
++                } else {
++                    if (prevState == null) {
++                        prevState = air;
++                    }
++                    for (int k1 = 15; k1 >= 0; --k1) {
++                        BlockState blockstate1 = levelchunksection.getBlockState(x, k1, z);
++
++                        if (isEdgeOccluded(prevState, blockstate1)) {
++                            return curY;
++                        }
+ 
+-                    blockstate = blockstate1;
+-                    blockpos_mutableblockpos.set(blockpos_mutableblockpos1);
+-                    blockpos_mutableblockpos1.move(Direction.DOWN);
++                        prevState = blockstate1;
++                        prevEmptyShape = !blockstate1.useShapeForLightOcclusion();
++                        --curY;
++                    }
+                 }
+             }
+         }
+@@ -90,18 +221,18 @@ public class ChunkSkyLightSources {
+         if (l < j1) {
+             return false;
+         } else {
+-            BlockPos blockpos = this.mutablePos1.set(x, y + 1, z);
+-            BlockState blockstate = level.getBlockState(blockpos);
+-            BlockPos blockpos1 = this.mutablePos2.set(x, y, z);
+-            BlockState blockstate1 = level.getBlockState(blockpos1);
++            BlockPos.MutableBlockPos pos1 = new BlockPos.MutableBlockPos(x, y + 1, z);
++            BlockState blockstate = level.getBlockState(pos1);
++            BlockPos.MutableBlockPos pos2 = new BlockPos.MutableBlockPos(x, y, z);
++            BlockState blockstate1 = level.getBlockState(pos2);
+ 
+-            if (this.updateEdge(level, i1, j1, blockpos, blockstate, blockpos1, blockstate1)) {
++            if (this.updateEdge(level, i1, j1, pos1, blockstate, pos2, blockstate1)) {
+                 return true;
+             } else {
+-                BlockPos blockpos2 = this.mutablePos1.set(x, y - 1, z);
+-                BlockState blockstate2 = level.getBlockState(blockpos2);
++                pos1.set(x, y - 1, z);
++                BlockState blockstate2 = level.getBlockState(pos1);
+ 
+-                return this.updateEdge(level, i1, j1, blockpos1, blockstate1, blockpos2, blockstate2);
++                return this.updateEdge(level, i1, j1, pos2, blockstate1, pos1, blockstate2);
+             }
+         }
+     }
+@@ -123,8 +254,8 @@ public class ChunkSkyLightSources {
+     }
+ 
+     private int findLowestSourceBelow(BlockGetter level, BlockPos startPos, BlockState startState) {
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos = this.mutablePos1.set(startPos);
+-        BlockPos.MutableBlockPos blockpos_mutableblockpos1 = this.mutablePos2.setWithOffset(startPos, Direction.DOWN);
++        BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos(startPos.getX(), startPos.getY(), startPos.getZ());
++        BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos(startPos.getX(), startPos.getY() - 1, startPos.getZ());
+         BlockState blockstate1 = startState;
+ 
+         while (blockpos_mutableblockpos1.getY() >= this.minY) {
+@@ -145,12 +276,16 @@ public class ChunkSkyLightSources {
+     private static boolean isEdgeOccluded(BlockState topState, BlockState bottomState) {
+         if (bottomState.getLightDampening() != 0) {
+             return true;
+-        } else {
+-            VoxelShape voxelshape = LightEngine.getOcclusionShape(topState, Direction.DOWN);
+-            VoxelShape voxelshape1 = LightEngine.getOcclusionShape(bottomState, Direction.UP);
+-
+-            return Shapes.faceShapeOccludes(voxelshape, voxelshape1);
+         }
++        // Fork optimization: LightEngine.getOcclusionShape returns Shapes.empty() whenever !useShapeForLightOcclusion(),
++        // and Shapes.faceShapeOccludes(empty, empty) is always false! Skips VoxelShape/IndirectMerger for 99% of blocks.
++        if (!topState.useShapeForLightOcclusion() && !bottomState.useShapeForLightOcclusion()) {
++            return false;
++        }
++        VoxelShape voxelshape = LightEngine.getOcclusionShape(topState, Direction.DOWN);
++        VoxelShape voxelshape1 = LightEngine.getOcclusionShape(bottomState, Direction.UP);
++
++        return Shapes.faceShapeOccludes(voxelshape, voxelshape1);
+     }
+ 
+     public int getLowestSourceY(int x, int z) {
+@@ -159,6 +294,65 @@ public class ChunkSkyLightSources {
+         return this.extendSourcesBelowWorld(k);
+     }
+ 
++    // PillowMC Wave 28: bulk-unpack all 256 lowest sky source Y values directly from SimpleBitStorage
++    public int copyLowestSources(int[] dst, int dstOff) {
++        final int minYVal = this.minY;
++        int maxH = Integer.MIN_VALUE;
++        if (this.heightmap instanceof SimpleBitStorage sbs) {
++            final long[] raw = sbs.getRaw();
++            final int bits = sbs.getBits();
++            final long mask = (1L << bits) - 1L;
++            final int perLong = 64 / bits;
++            int idx = 0;
++            for (int w = 0, wLen = raw.length; w < wLen && idx < 256; ++w) {
++                long word = raw[w];
++                int lim = Math.min(256 - idx, perLong);
++                for (int k = 0; k < lim; ++k) {
++                    int rawV = (int) (word & mask);
++                    int h = rawV == 0 ? Integer.MIN_VALUE : (rawV + minYVal);
++                    dst[dstOff + idx] = h;
++                    if (h > maxH) maxH = h;
++                    word >>>= bits;
++                    ++idx;
++                }
++            }
++            return maxH;
++        }
++        for (int i = 0; i < 256; ++i) {
++            int h = this.extendSourcesBelowWorld(this.get(i));
++            dst[dstOff + i] = h;
++            if (h > maxH) maxH = h;
++        }
++        return maxH;
++    }
++
++    public void copyLowestSourcesSubtracted(int[] dst, int dstOff, int subtractY) {
++        final int minYVal = this.minY;
++        final int offset = minYVal - subtractY;
++        if (this.heightmap instanceof SimpleBitStorage sbs) {
++            final long[] raw = sbs.getRaw();
++            final int bits = sbs.getBits();
++            final long mask = (1L << bits) - 1L;
++            final int perLong = 64 / bits;
++            int idx = 0;
++            for (int w = 0, wLen = raw.length; w < wLen && idx < 256; ++w) {
++                long word = raw[w];
++                int lim = Math.min(256 - idx, perLong);
++                for (int k = 0; k < lim; ++k) {
++                    int rawV = (int) (word & mask);
++                    dst[dstOff + idx] = rawV == 0 ? Integer.MIN_VALUE : (rawV + offset);
++                    word >>>= bits;
++                    ++idx;
++                }
++            }
++            return;
++        }
++        for (int i = 0; i < 256; ++i) {
++            int v = this.extendSourcesBelowWorld(this.get(i));
++            dst[dstOff + i] = v == Integer.MIN_VALUE ? Integer.MIN_VALUE : (v - subtractY);
++        }
++    }
++
+     public int getHighestLowestSourceY() {
+         int i = Integer.MIN_VALUE;
+ 
+@@ -179,7 +373,6 @@ public class ChunkSkyLightSources {
+         for (int k = 0; k < this.heightmap.getSize(); ++k) {
+             this.heightmap.set(k, j);
+         }
+-
+     }
+ 
+     private void set(int index, int value) {

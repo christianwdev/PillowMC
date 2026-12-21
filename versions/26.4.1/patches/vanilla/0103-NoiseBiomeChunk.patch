@@ -1,0 +1,63 @@
+diff --git a/src/main/java/net/minecraft/world/level/biome/NoiseBiomeChunk.java b/src/main/java/net/minecraft/world/level/biome/NoiseBiomeChunk.java
+index 5404c9a..28c8ef0 100644
+--- a/src/main/java/net/minecraft/world/level/biome/NoiseBiomeChunk.java
++++ b/src/main/java/net/minecraft/world/level/biome/NoiseBiomeChunk.java
+@@ -54,12 +54,58 @@ public class NoiseBiomeChunk implements NoiseBiomeResolver {
+ 
+     @Override
+     public Holder<Biome> getNoiseBiome(int quartX, int quartY, int quartZ) {
++        if (this.ySize <= 0 || this.noiseBiomeSections.length == 0) {
++            throw new IllegalStateException("NoiseBiomeChunk has no sections");
++        }
+         int l = Math.clamp((long) (quartY - this.minQuartY), 0, this.ySize - 1);
+         int i1 = QuartPos.toSection(l);
+ 
+         return (Holder) this.noiseBiomeSections[i1].get(quartX & 3, l & 3, quartZ & 3);
+     }
+ 
++    @Override
++    public void fillColumn(int quartX, int minQuartY, int quartZ, int ySize, Holder<Biome>[] out, int outBase) {
++        if (ySize <= 0 || this.ySize <= 0 || this.noiseBiomeSections.length == 0) {
++            return;
++        }
++        final int lx = quartX & 3;
++        final int lz = quartZ & 3;
++        final int maxRelY = this.ySize - 1;
++        final PalettedContainerRO<Holder<Biome>>[] secs = this.noiseBiomeSections;
++        final int my = this.minQuartY;
++        int l = 0;
++        while (l < ySize) {
++            int rawRel = (minQuartY + l) - my;
++            if (rawRel < 0) {
++                Holder<Biome> clamped = secs[0].get(lx, 0, lz);
++                int runEnd = Math.min(ySize, l + (-rawRel));
++                while (l < runEnd) {
++                    out[outBase + l++] = clamped;
++                }
++                continue;
++            }
++            if (rawRel >= maxRelY) {
++                Holder<Biome> clamped = secs[maxRelY >> 2].get(lx, maxRelY & 3, lz);
++                while (l < ySize) {
++                    out[outBase + l++] = clamped;
++                }
++                break;
++            }
++            int sIdx = rawRel >> 2;
++            int yStart = rawRel & 3;
++            int count = Math.min(4 - yStart, Math.min(ySize - l, maxRelY - rawRel + 1));
++            PalettedContainerRO<Holder<Biome>> sec = secs[sIdx];
++            if (sec instanceof PalettedContainer<Holder<Biome>> pc) {
++                pc.fillQuartColumn4(lx, lz, yStart, count, out, outBase + l);
++            } else {
++                for (int i = 0; i < count; ++i) {
++                    out[outBase + l + i] = sec.get(lx, yStart + i, lz);
++                }
++            }
++            l += count;
++        }
++    }
++
+     public @Nullable PalettedContainerRO<Holder<Biome>> getSection(int y) {
+         int j = y - QuartPos.toSection(this.minQuartY);
+ 

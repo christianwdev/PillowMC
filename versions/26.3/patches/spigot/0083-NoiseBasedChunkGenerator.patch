@@ -1,8 +1,19 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..e99628a47 100644
+index 29f5faf05..697f25260 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-@@ -87,9 +87,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -79,6 +79,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         this.globalFluidPicker = Suppliers.memoize(() -> {
+             return createFluidPicker(settings.value());
+         });
++        synchronized (LIVE_GENERATORS) {
++            LIVE_GENERATORS.removeIf(ref -> ref.get() == null);
++            LIVE_GENERATORS.add(new java.lang.ref.WeakReference<>(this));
++        }
+     }
+ 
+     private static Aquifer.FluidPicker createFluidPicker(NoiseGeneratorSettings settings) {
+@@ -87,9 +91,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer.FluidStatus aquifer_fluidstatus1 = new Aquifer.FluidStatus(i, settings.defaultFluid());
          Aquifer.FluidStatus aquifer_fluidstatus2 = new Aquifer.FluidStatus(DimensionType.MIN_Y * 2, Blocks.AIR.defaultBlockState());
  
@@ -21,7 +32,7 @@ index 29f5faf05..e99628a47 100644
      }
  
      @Override
-@@ -187,13 +193,41 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -187,13 +197,41 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
  
              try (NoiseChunk noisechunk = new NoiseChunk(randomState, (Beardifier) null, this.settings.value(), (Aquifer.FluidPicker) this.globalFluidPicker.get(), Blender.empty(), densityvolume)) {
                  Aquifer aquifer = noisechunk.aquifer();
@@ -37,7 +48,7 @@ index 29f5faf05..e99628a47 100644
 +                DensityVolume sampleVol = densityvolume;
 +                int topSkippedStart = densityvolume.sizeY();
 +                if (densityvolume.sizeY() > 64) {
-+                    int prunedY = densitysampler_bound.highestOutsideNegRangeY(densityvolume, airAboveY + 1, Float.NEGATIVE_INFINITY);
++                    int prunedY = densitysampler_bound.highestOutsideNegRangeY(densityvolume, airAboveY + 1, Float.NEGATIVE_INFINITY, 0.0F);
 +                    int topNeededY = Math.max(airAboveY, prunedY);
 +                    int alignedMaxY = Math.min(densityvolume.maxBlockY(), topNeededY | 15);
 +                    if (alignedMaxY >= densityvolume.minBlockY() && alignedMaxY <= densityvolume.maxBlockY() - 16) {
@@ -69,7 +80,7 @@ index 29f5faf05..e99628a47 100644
                          BlockState blockstate1 = aquifer.computeSubstance(blockX, l, blockZ, (double) f);
                          BlockState blockstate2 = blockstate1 == null ? blockstate : blockstate1;
  
-@@ -222,55 +256,99 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -222,54 +260,288 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          }
      }
  
@@ -80,9 +91,92 @@ index 29f5faf05..e99628a47 100644
 +    }
 +    private static final net.minecraft.util.IdleScratch<HmDoneScratch> HM_DONE_SCRATCH = new net.minecraft.util.IdleScratch<>(HmDoneScratch::new);
 +
-+    // PillowMC: IdleScratch-pooled CarvingMask & atomically published reload-safe UNCARVABLE block-tag LUT
-+    private static final net.minecraft.util.IdleScratch<CarvingMask> CARVING_MASK_SCRATCH =
-+            new net.minecraft.util.IdleScratch<>(() -> new CarvingMask(-63, 319));
++    // PillowMC: reentrancy-guarded IdleScratch-pooled CarvingMask & atomically published reload-safe UNCARVABLE block-tag LUT
++    private static final class GuardedCarvingMask {
++        final CarvingMask mask = new CarvingMask(-63, 319);
++        boolean inUse;
++    }
++    private static final net.minecraft.util.IdleScratch<GuardedCarvingMask> CARVING_MASK_SCRATCH =
++            new net.minecraft.util.IdleScratch<>(GuardedCarvingMask::new);
++
++    // PillowMC Wave 26A/26.2: zero-conflict 2D toroidal cache of per-source-chunk carver plans (128x128 chunks = 0% conflict misses across 8 tiles!)
++    private static final int SOURCE_CARVER_GRID_SHIFT =
++            Runtime.getRuntime().maxMemory() <= 2L * 1024L * 1024L * 1024L ? 6 : 7;
++    private static final int SOURCE_CARVER_GRID_MASK = (1 << SOURCE_CARVER_GRID_SHIFT) - 1;
++    private static final int SOURCE_CARVER_CACHE_SIZE = 1 << (SOURCE_CARVER_GRID_SHIFT * 2);
++
++    private static final class SourceCarverPlan {
++        final long worldSeed;
++        final int sourceX;
++        final int sourceZ;
++        final int minGenY;
++        final int genDepth;
++        final BiomeGenerationSettings settings;
++        final int minCX;
++        final int maxCX;
++        final int minCZ;
++        final int maxCZ;
++        final Object @Nullable [] entries; // RecordedCave | RecordedCanyon; null = no active carvers
++
++        SourceCarverPlan(long worldSeed, int sourceX, int sourceZ, int minGenY, int genDepth,
++                         BiomeGenerationSettings settings, int minCX, int maxCX, int minCZ, int maxCZ,
++                         Object @Nullable [] entries) {
++            this.worldSeed = worldSeed;
++            this.sourceX = sourceX;
++            this.sourceZ = sourceZ;
++            this.minGenY = minGenY;
++            this.genDepth = genDepth;
++            this.settings = settings;
++            this.minCX = minCX;
++            this.maxCX = maxCX;
++            this.minCZ = minCZ;
++            this.maxCZ = maxCZ;
++            this.entries = entries;
++        }
++
++        boolean matches(long worldSeed, int sx, int sz, int minGenY, int genDepth, BiomeGenerationSettings settings) {
++            return this.sourceX == sx && this.sourceZ == sz && this.worldSeed == worldSeed
++                    && this.minGenY == minGenY && this.genDepth == genDepth && this.settings == settings;
++        }
++    }
++
++    private static final java.util.List<java.lang.ref.WeakReference<NoiseBasedChunkGenerator>> LIVE_GENERATORS =
++            new java.util.ArrayList<>();
++
++    private final java.util.concurrent.atomic.AtomicReferenceArray<SourceCarverPlan> sourceCarverCache =
++            new java.util.concurrent.atomic.AtomicReferenceArray<>(SOURCE_CARVER_CACHE_SIZE);
++
++    public void clearSourceCarverCache() {
++        java.util.concurrent.atomic.AtomicReferenceArray<SourceCarverPlan> cache = this.sourceCarverCache;
++        for (int i = 0, len = cache.length(); i < len; ++i) {
++            if (cache.get(i) != null) {
++                cache.lazySet(i, null);
++            }
++        }
++    }
++
++    public static void clearAllSourceCarverCaches() {
++        java.util.List<NoiseBasedChunkGenerator> live = new java.util.ArrayList<>();
++        synchronized (LIVE_GENERATORS) {
++            java.util.Iterator<java.lang.ref.WeakReference<NoiseBasedChunkGenerator>> it = LIVE_GENERATORS.iterator();
++            while (it.hasNext()) {
++                NoiseBasedChunkGenerator gen = it.next().get();
++                if (gen == null) {
++                    it.remove();
++                } else {
++                    live.add(gen);
++                }
++            }
++        }
++        for (int i = 0, n = live.size(); i < n; ++i) {
++            live.get(i).clearSourceCarverCache();
++        }
++    }
++
++    private static int sourceCarverSlot(int sx, int sz) {
++        return ((sx & SOURCE_CARVER_GRID_MASK) << SOURCE_CARVER_GRID_SHIFT) | (sz & SOURCE_CARVER_GRID_MASK);
++    }
++
 +    private record UncarvableCache(int epoch, byte[] table) {}
 +    private static volatile UncarvableCache uncarvableCache = new UncarvableCache(-1, new byte[65536]);
 +
@@ -106,36 +200,51 @@ index 29f5faf05..e99628a47 100644
 +            long[] multipliers = new long[8];
 +            int prepared = 0;
              ChunkPos chunkpos = chunk.getPos();
++            final int targetCX = chunkpos.x();
++            final int targetCZ = chunkpos.z();
++            final long worldSeed = randomState.seed();
              WorldGenerationContext worldgenerationcontext = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration());
++            final int ctxMinGenY = worldgenerationcontext.getMinGenY();
++            final int ctxGenDepth = worldgenerationcontext.getGenDepth();
              int j = chunk.isUpgrading() ? 0 : 7;
-+            int minMaskY = worldgenerationcontext.getMinGenY() + 1;
-             int k = worldgenerationcontext.getMinGenY() + worldgenerationcontext.getGenDepth() - 1 - j;
+-            int k = worldgenerationcontext.getMinGenY() + worldgenerationcontext.getGenDepth() - 1 - j;
 -            CarvingMask carvingmask = new CarvingMask(worldgenerationcontext.getMinGenY() + 1, k);
 -
 -            for (int l = -8; l <= 8; ++l) {
 -                for (int i1 = -8; i1 <= 8; ++i1) {
 -                    ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
 -                    BiomeGenerationSettings biomegenerationsettings;
--
++            int minMaskY = ctxMinGenY + 1;
++            int k = ctxMinGenY + ctxGenDepth - 1 - j;
++            final GuardedCarvingMask pooled = CARVING_MASK_SCRATCH.get();
++            final boolean ownsMask = !pooled.inUse;
++            final CarvingMask carvingmask;
++            if (ownsMask) {
++                pooled.inUse = true;
++                carvingmask = pooled.mask;
++                carvingmask.reset(minMaskY, k);
++            } else {
++                carvingmask = new CarvingMask(minMaskY, k);
++            }
+ 
 -                    if (carverBiomeRegion != null) {
 -                        ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
-+            CarvingMask carvingmask = CARVING_MASK_SCRATCH.get();
-+            carvingmask.reset(minMaskY, k);
-+
 +            try {
++                final java.util.concurrent.atomic.AtomicReferenceArray<SourceCarverPlan> cache = this.sourceCarverCache;
 +                for (int l = -8; l <= 8; ++l) {
++                    int sx = targetCX + l;
 +                    for (int i1 = -8; i1 <= 8; ++i1) {
-+                        ChunkPos chunkpos1 = new ChunkPos(chunkpos.x() + l, chunkpos.z() + i1);
++                        int sz = targetCZ + i1;
 +                        BiomeGenerationSettings biomegenerationsettings;
 +
 +                        if (carverBiomeRegion != null) {
-+                            ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(chunkpos1.x(), chunkpos1.z());
++                            ChunkAccess chunkaccess1 = carverBiomeRegion.getChunk(sx, sz);
 +
 +                            biomegenerationsettings = chunkaccess1.carverBiome(() -> {
-+                                return this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
++                                return this.getBiomeGenerationSettingsForCarver(biomeresolver, sx, sz);
 +                            });
 +                        } else {
-+                            biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
++                            biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, sx, sz);
 +                        }
  
 -                        biomegenerationsettings = chunkaccess1.carverBiome(() -> {
@@ -144,38 +253,127 @@ index 29f5faf05..e99628a47 100644
 -                    } else {
 -                        biomegenerationsettings = this.getBiomeGenerationSettingsForCarver(biomeresolver, chunkpos1);
 -                    }
-+                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
-+                        int j1 = 0;
++                        int slot = sourceCarverSlot(sx, sz);
++                        SourceCarverPlan plan = cache.get(slot);
++                        if (plan != null && plan.matches(worldSeed, sx, sz, ctxMinGenY, ctxGenDepth, biomegenerationsettings)) {
++                            Object[] entries = plan.entries;
++                            if (entries != null && targetCX >= plan.minCX && targetCX <= plan.maxCX && targetCZ >= plan.minCZ && targetCZ <= plan.maxCZ) {
++                                for (int e = 0; e < entries.length; ++e) {
++                                    Object entry = entries[e];
++                                    if (entry instanceof net.minecraft.world.level.levelgen.carver.CaveWorldCarver.RecordedCave rc) {
++                                        rc.replay(chunkpos, carvingmask);
++                                    } else if (entry instanceof net.minecraft.world.level.levelgen.carver.CanyonWorldCarver.RecordedCanyon rcn) {
++                                        rcn.replay(chunkpos, carvingmask);
++                                    }
++                                }
++                            }
++                            continue;
++                        }
  
 -                    Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
 -                    int j1 = 0;
++                        Iterable<Holder<WorldCarver>> iterable = biomegenerationsettings.getCarvers();
++                        boolean allRecordable = true;
 +                        for (Holder<WorldCarver> holder : iterable) {
-+                            WorldCarver worldcarver = holder.value();
++                            WorldCarver wc = holder.value();
++                            if (!(wc instanceof net.minecraft.world.level.levelgen.carver.CaveWorldCarver)
++                                    && !(wc instanceof net.minecraft.world.level.levelgen.carver.CanyonWorldCarver)) {
++                                allRecordable = false;
++                                break;
++                            }
++                        }
  
 -                    for (Holder<WorldCarver> holder : iterable) {
 -                        WorldCarver worldcarver = holder.value();
-+                            // WorldgenRandom.setLargeFeatureSeed draws the same two multipliers
-+                            // for this carver index in all 17 x 17 source chunks.
-+                            long seed = randomState.seed() + j1;
-+                            int index = j1 * 2;
-+                            if (j1 == prepared) {
-+                                if (index == multipliers.length) {
-+                                    multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
++                        int j1 = 0;
++                        if (allRecordable) {
++                            Object[] recorded = null;
++                            int recCount = 0;
++                            int pMinCX = Integer.MAX_VALUE;
++                            int pMaxCX = Integer.MIN_VALUE;
++                            int pMinCZ = Integer.MAX_VALUE;
++                            int pMaxCZ = Integer.MIN_VALUE;
++
++                            for (Holder<WorldCarver> holder : iterable) {
++                                WorldCarver worldcarver = holder.value();
++                                long seed = worldSeed + (long) j1;
++                                int index = j1 * 2;
++                                if (j1 == prepared) {
++                                    if (index == multipliers.length) {
++                                        multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
++                                    }
++                                    carverRandom.setSeed(seed);
++                                    multipliers[index] = carverRandom.nextLong();
++                                    multipliers[index + 1] = carverRandom.nextLong();
++                                    ++prepared;
 +                                }
-+                                carverRandom.setSeed(seed);
-+                                multipliers[index] = carverRandom.nextLong();
-+                                multipliers[index + 1] = carverRandom.nextLong();
-+                                ++prepared;
++                                carverRandom.setSeed((long) sx * multipliers[index] ^ (long) sz * multipliers[index + 1] ^ seed);
++                                if (worldcarver.isStartChunk(carverRandom)) {
++                                    if (worldcarver instanceof net.minecraft.world.level.levelgen.carver.CaveWorldCarver cave) {
++                                        net.minecraft.world.level.levelgen.carver.CaveWorldCarver.RecordedCave rc = cave.recordSourceChunk(worldgenerationcontext, carverRandom, sx, sz);
++                                        if (rc != null) {
++                                            if (recorded == null) recorded = new Object[4];
++                                            else if (recCount == recorded.length) recorded = java.util.Arrays.copyOf(recorded, recCount * 2);
++                                            recorded[recCount++] = rc;
++                                            if (rc.minCX < pMinCX) pMinCX = rc.minCX;
++                                            if (rc.maxCX > pMaxCX) pMaxCX = rc.maxCX;
++                                            if (rc.minCZ < pMinCZ) pMinCZ = rc.minCZ;
++                                            if (rc.maxCZ > pMaxCZ) pMaxCZ = rc.maxCZ;
++                                        }
++                                    } else if (worldcarver instanceof net.minecraft.world.level.levelgen.carver.CanyonWorldCarver canyon) {
++                                        net.minecraft.world.level.levelgen.carver.CanyonWorldCarver.RecordedCanyon rcn = canyon.recordSourceChunk(worldgenerationcontext, carverRandom, sx, sz);
++                                        if (rcn != null) {
++                                            if (recorded == null) recorded = new Object[4];
++                                            else if (recCount == recorded.length) recorded = java.util.Arrays.copyOf(recorded, recCount * 2);
++                                            recorded[recCount++] = rcn;
++                                            if (rcn.minCX < pMinCX) pMinCX = rcn.minCX;
++                                            if (rcn.maxCX > pMaxCX) pMaxCX = rcn.maxCX;
++                                            if (rcn.minCZ < pMinCZ) pMinCZ = rcn.minCZ;
++                                            if (rcn.maxCZ > pMaxCZ) pMaxCZ = rcn.maxCZ;
++                                        }
++                                    }
++                                }
++                                ++j1;
 +                            }
-+                            carverRandom.setSeed(chunkpos1.x() * multipliers[index] ^ chunkpos1.z() * multipliers[index + 1] ^ seed);
-+                            if (worldcarver.isStartChunk(carverRandom)) {
-+                                worldcarver.carve(worldgenerationcontext, carverRandom, chunk.getPos(), chunkpos1, carvingmask);
++                            Object[] finalEntries = recCount > 0 ? java.util.Arrays.copyOf(recorded, recCount) : null;
++                            SourceCarverPlan built = new SourceCarverPlan(worldSeed, sx, sz, ctxMinGenY, ctxGenDepth, biomegenerationsettings, pMinCX, pMaxCX, pMinCZ, pMaxCZ, finalEntries);
++                            cache.lazySet(slot, built);
++                            if (finalEntries != null && targetCX >= pMinCX && targetCX <= pMaxCX && targetCZ >= pMinCZ && targetCZ <= pMaxCZ) {
++                                for (int e = 0; e < finalEntries.length; ++e) {
++                                    Object entry = finalEntries[e];
++                                    if (entry instanceof net.minecraft.world.level.levelgen.carver.CaveWorldCarver.RecordedCave rc) {
++                                        rc.replay(chunkpos, carvingmask);
++                                    } else if (entry instanceof net.minecraft.world.level.levelgen.carver.CanyonWorldCarver.RecordedCanyon rcn) {
++                                        rcn.replay(chunkpos, carvingmask);
++                                    }
++                                }
 +                            }
++                        } else {
++                            ChunkPos chunkpos1 = new ChunkPos(sx, sz);
++                            for (Holder<WorldCarver> holder : iterable) {
++                                WorldCarver worldcarver = holder.value();
++
++                                long seed = worldSeed + (long) j1;
++                                int index = j1 * 2;
++                                if (j1 == prepared) {
++                                    if (index == multipliers.length) {
++                                        multipliers = java.util.Arrays.copyOf(multipliers, index * 2);
++                                    }
++                                    carverRandom.setSeed(seed);
++                                    multipliers[index] = carverRandom.nextLong();
++                                    multipliers[index + 1] = carverRandom.nextLong();
++                                    ++prepared;
++                                }
++                                carverRandom.setSeed((long) sx * multipliers[index] ^ (long) sz * multipliers[index + 1] ^ seed);
++                                if (worldcarver.isStartChunk(carverRandom)) {
++                                    worldcarver.carve(worldgenerationcontext, carverRandom, chunk.getPos(), chunkpos1, carvingmask);
++                                }
  
 -                        worldgenrandom.setLargeFeatureSeed(randomState.seed() + (long) j1, chunkpos1.x(), chunkpos1.z());
 -                        if (worldcarver.isStartChunk(worldgenrandom)) {
 -                            worldcarver.carve(worldgenerationcontext, worldgenrandom, chunk.getPos(), chunkpos1, carvingmask);
-+                            ++j1;
++                                ++j1;
++                            }
                          }
 -
 -                        ++j1;
@@ -195,13 +393,15 @@ index 29f5faf05..e99628a47 100644
 +                        Objects.requireNonNull(biomemanager1);
 +                        this.applyCarvingMask(chunk, carvingmask, randomState, materialRule, worldgenerationcontext, noiseChunk, biomemanager1::getBiome, blender.getCarvingFilter());
 +                    }
-                 }
++                }
 +            } finally {
-+                carvingmask.reset(minMaskY, k);
++                if (ownsMask) {
++                    carvingmask.reset(minMaskY, k);
++                    pooled.inUse = false;
+                 }
              }
  
-         }
-@@ -281,18 +359,59 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -281,18 +553,59 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          BlockPos.MutableBlockPos blockpos_mutableblockpos1 = new BlockPos.MutableBlockPos();
          Aquifer aquifer = noiseChunk.aquifer();
@@ -264,7 +464,7 @@ index 29f5faf05..e99628a47 100644
                          if (blockstate.is(Blocks.GRASS_BLOCK) || blockstate.is(Blocks.MYCELIUM)) {
                              flag = true;
                          }
-@@ -300,13 +419,14 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -300,13 +613,14 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                          BlockState blockstate1 = aquifer.computeSubstance(i1, k1, j1, 0.0D);
  
                          if (blockstate1 != null) {
@@ -280,7 +480,20 @@ index 29f5faf05..e99628a47 100644
                                  if (chunk.getBlockState(blockpos_mutableblockpos1).is(Blocks.DIRT)) {
                                      randomState.surfaceSystem().topMaterial(materialRule, randomState, context, biomeGetter, chunk, noiseChunk.cachingSamplers(), blockpos_mutableblockpos1, !blockstate1.getFluidState().isEmpty()).ifPresent((blockstate2) -> {
                                          chunk.setBlockState(blockpos_mutableblockpos1, blockstate2);
-@@ -338,6 +458,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -325,9 +639,9 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         });
+     }
+ 
+-    private BiomeGenerationSettings getBiomeGenerationSettingsForCarver(BiomeResolver biomeResolver, ChunkPos sourcePos) {
+-        int i = QuartPos.fromBlock(sourcePos.getMinBlockX());
+-        int j = QuartPos.fromBlock(sourcePos.getMinBlockZ());
++    private BiomeGenerationSettings getBiomeGenerationSettingsForCarver(BiomeResolver biomeResolver, int sourceChunkX, int sourceChunkZ) {
++        int i = QuartPos.fromBlock(SectionPos.sectionToBlockCoord(sourceChunkX));
++        int j = QuartPos.fromBlock(SectionPos.sectionToBlockCoord(sourceChunkZ));
+ 
+         return this.getBiomeGenerationSettings(biomeResolver.getNoiseBiome(i, 0, j));
+     }
+@@ -338,6 +652,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
  
          return noisesettings.height() > 0 && !SharedConstants.debugVoidTerrain(chunk.getPos()) ? CompletableFuture.supplyAsync(() -> {
              ProfilerFiller profilerfiller = Profiler.get();
@@ -288,7 +501,7 @@ index 29f5faf05..e99628a47 100644
  
              ChunkAccess chunkaccess1;
  
-@@ -392,6 +513,8 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -392,6 +707,8 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                  }
  
                  chunkaccess1 = chunk;
@@ -297,7 +510,7 @@ index 29f5faf05..e99628a47 100644
              }
  
              return chunkaccess1;
-@@ -404,30 +527,217 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -404,30 +721,217 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          Aquifer aquifer = noiseChunk.aquifer();
          BlockPos.MutableBlockPos blockpos_mutableblockpos = new BlockPos.MutableBlockPos();
          DensityVolume densityvolume = noiseChunk.volume();
@@ -315,17 +528,14 @@ index 29f5faf05..e99628a47 100644
 +        final int airAboveY = (aquifer instanceof Aquifer.NoiseBasedAquifer nba) ? Math.max(nba.skipSamplingAboveY(), seaLevel - 1) : (seaLevel - 1);
 +        DensityVolume sampleVol = densityvolume;
 +        if (useFastPath && densityvolume.sizeY() > 64) {
-+            int prunedY = densitysampler_bound.highestOutsideNegRangeY(densityvolume, airAboveY + 1, Float.NEGATIVE_INFINITY);
++            int prunedY = densitysampler_bound.highestOutsideNegRangeY(densityvolume, airAboveY + 1, Float.NEGATIVE_INFINITY, 0.0F);
 +            int topNeededY = Math.max(airAboveY, prunedY);
 +            int alignedMaxY = Math.min(densityvolume.maxBlockY(), topNeededY | 15);
 +            if (alignedMaxY >= densityvolume.minBlockY() && alignedMaxY <= densityvolume.maxBlockY() - 16) {
 +                sampleVol = new DensityVolume(16, alignedMaxY - densityvolume.minBlockY() + 1, 16, densityvolume.minBlockX(), densityvolume.minBlockY(), densityvolume.minBlockZ(), 1, 1, 1);
 +            }
 +        }
- 
--        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
--                int j = densityvolume.blockZ(i);
++
 +        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(sampleVol)) {
 +            final float[] raw = scopeddensitybuffer.rawValues();
 +            final int sizeX = sampleVol.sizeX();
@@ -356,8 +566,9 @@ index 29f5faf05..e99628a47 100644
 +                int hmRemaining = 512;
 +                try {
  
--                for (int k = 0; k < densityvolume.sizeX(); ++k) {
--                    int l = densityvolume.blockX(k);
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
+-                int j = densityvolume.blockZ(i);
 +                for (int secIdx = maxSecIdx; secIdx >= minSecIdx; --secIdx) {
 +                    final int secWorldMinY = (minSecY + secIdx) << 4;
 +                    final int yStart = Math.max(minBlockY, secWorldMinY);
@@ -383,18 +594,18 @@ index 29f5faf05..e99628a47 100644
 +                        if (anyPos && anyNonPos) break;
 +                    }
  
--                    for (int i1 = densityvolume.sizeY() - 1; i1 >= 0; --i1) {
--                        int j1 = densityvolume.blockY(i1);
--                        LevelChunkSection levelchunksection = chunk.getSection(chunk.getSectionIndex(j1));
--                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(k, i1, i));
--                        BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
+-                for (int k = 0; k < densityvolume.sizeX(); ++k) {
+-                    int l = densityvolume.blockX(k);
 +                    // Case 1: entire section is <= 0.0F and guaranteed AIR above aquifer/sea level -> skip all 4096 blocks!
 +                    if (!anyPos && yStart > airAboveY) {
 +                        continue;
 +                    }
  
--                        if (blockstate == null) {
--                            blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
+-                    for (int i1 = densityvolume.sizeY() - 1; i1 >= 0; --i1) {
+-                        int j1 = densityvolume.blockY(i1);
+-                        LevelChunkSection levelchunksection = chunk.getSection(chunk.getSectionIndex(j1));
+-                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(k, i1, i));
+-                        BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
 +                    // Case 2: entire 16x16x16 section is > 0.0F -> bulk fill
 +                    if (!anyNonPos && sliceH == 16 && sectionWasEmpty) {
 +                        section.fillAll(defaultBlock);
@@ -403,7 +614,9 @@ index 29f5faf05..e99628a47 100644
 +                        }
 +                        continue;
 +                    }
-+
+ 
+-                        if (blockstate == null) {
+-                            blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
 +                    // Case 3: mixed section (or partial/aquifer section)
 +                    if (sectionWasEmpty && defaultPlainSolid) {
 +                        if (doFillMixedSectionFast(chunk, section, aquifer, defaultBlock, heightmap, heightmap1, raw, sizeY,
@@ -411,7 +624,8 @@ index 29f5faf05..e99628a47 100644
 +                            continue;
                          }
 +                    }
-+
+ 
+-                        blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
 +                    hmRemaining = doFillMixedSectionSlow(chunk, section, sectionWasEmpty, defaultPlainSolid, aquifer, defaultBlock,
 +                            heightmap, heightmap1, raw, sizeY, minBlockX, minBlockY, minBlockZ, relYStart, relYEnd, airAboveY,
 +                            hmDone, hmRemaining, blockpos_mutableblockpos);
@@ -451,8 +665,7 @@ index 29f5faf05..e99628a47 100644
 +        }
 +        return hmRemaining;
 +    }
- 
--                        blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
++
 +    private static int doFillMixedSectionSlow(
 +            ChunkAccess chunk,
 +            LevelChunkSection section,
@@ -532,16 +745,16 @@ index 29f5faf05..e99628a47 100644
                              if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
                                  blockpos_mutableblockpos.set(l, j1, j);
                                  chunk.markPosForPostProcessing(blockpos_mutableblockpos);
-@@ -435,9 +745,366 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -435,9 +939,366 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                          }
                      }
                  }
 +                hmDone[col] = mask;
-+            }
-+        }
+             }
+         }
 +        return hmRemaining;
 +    }
-+
+ 
 +    private void doFillVolumeFallback(
 +            NoiseChunk noiseChunk,
 +            ChunkAccess chunk,
@@ -850,8 +1063,8 @@ index 29f5faf05..e99628a47 100644
 +                    }
 +                }
 +                hmDone[col] = mask;
-             }
-         }
++            }
++        }
 +        section.finishFastFlatFill(nonEmpty, fluid, tickBlock, tickFluid, hasEmissive);
 +        return true;
 +    }
@@ -865,7 +1078,7 @@ index 29f5faf05..e99628a47 100644
 +        }
 +        return mask;
 +    }
- 
++
 +    static boolean finishMixedSectionFallback(
 +            ChunkAccess chunk, LevelChunkSection section, Aquifer aquifer, BlockState defaultBlock,
 +            Heightmap oceanFloor, Heightmap worldSurface, float[] raw, int sizeY,

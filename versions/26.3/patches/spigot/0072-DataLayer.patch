@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
-index af78b8849..c68286eed 100644
+index af78b8849..8875ae1d9 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/DataLayer.java
 @@ -1,4 +1,3 @@
@@ -7,7 +7,7 @@ index af78b8849..c68286eed 100644
  package net.minecraft.world.level.chunk;
  
  import java.util.Arrays;
-@@ -12,8 +11,143 @@ public class DataLayer {
+@@ -12,8 +11,163 @@ public class DataLayer {
      public static final int LAYER_SIZE = 128;
      public static final int SIZE = 2048;
      private static final int NIBBLE_SIZE = 4;
@@ -91,18 +91,38 @@ index af78b8849..c68286eed 100644
 +     * Collapses all-15 (0xFF) to uniform DataLayer(15); preserves explicit-all-zero semantics for packet masks
 +     * while applying row-indexing or prefix/suffix trimming whenever it saves >= 256 bytes.
 +     */
++    /** Fast O(1)-exit uniform-15 collapse using 64-bit word reads (zero allocation on non-uniform layers). */
++    public DataLayer collapseUniformFifteenIfExpanded() {
++        byte[] bytes = this.data;
++        if (bytes == null || bytes.length != SIZE) {
++            return this;
++        }
++        for (int i = 0; i < SIZE; i += 8) {
++            if ((long) WORD.get(bytes, i) != -1L) {
++                return this;
++            }
++        }
++        return new DataLayer(15);
++    }
++
 +    public DataLayer compactIfExpanded() {
 +        byte[] bytes = this.data;
 +        if (bytes == null || bytes.length != SIZE) {
 +            return this;
 +        }
-+        int lo = 1, hi = SIZE;
 +        byte b0 = bytes[0];
++        long b0Word = (b0 & 0xFFL) * 0x0101010101010101L;
++        int lo = 0;
++        while (lo + 8 <= SIZE && (long) WORD.get(bytes, lo) == b0Word) lo += 8;
 +        while (lo < SIZE && bytes[lo] == b0) ++lo;
 +        if (lo == SIZE && b0 == (byte) 0xFF) {
 +            return new DataLayer(15);
 +        }
-+        while (hi > lo && bytes[hi - 1] == bytes[SIZE - 1]) --hi;
++        byte bLast = bytes[SIZE - 1];
++        long bLastWord = (bLast & 0xFFL) * 0x0101010101010101L;
++        int hi = SIZE;
++        while (hi - 8 >= lo && (long) WORD.get(bytes, hi - 8) == bLastWord) hi -= 8;
++        while (hi > lo && bytes[hi - 1] == bLast) --hi;
 +        int trimmedSize = hi - lo <= SIZE - 256 ? hi - lo : SIZE;
 +        int limit = (trimmedSize - ROWS - 256) / 8;
 +        if (limit > 0) {
@@ -152,7 +172,7 @@ index af78b8849..c68286eed 100644
  
      public DataLayer() {
          this(0);
-@@ -44,14 +178,19 @@ public class DataLayer {
+@@ -44,14 +198,19 @@ public class DataLayer {
      }
  
      private int get(int index) {
@@ -178,7 +198,7 @@ index af78b8849..c68286eed 100644
      }
  
      private void set(int index, int val) {
-@@ -77,6 +216,215 @@ public class DataLayer {
+@@ -77,6 +236,215 @@ public class DataLayer {
          this.data = null;
      }
  
@@ -394,7 +414,7 @@ index af78b8849..c68286eed 100644
      private static byte packFilled(int value) {
          byte b0 = (byte) value;
  
-@@ -87,19 +435,55 @@ public class DataLayer {
+@@ -87,19 +455,55 @@ public class DataLayer {
          return b0;
      }
  

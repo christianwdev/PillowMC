@@ -58,6 +58,10 @@ import org.bukkit.scheduler.BukkitWorker;
 public class PillowCommand extends Command {
 
     private static final AtomicReference<PregenJob> ACTIVE_JOB = new AtomicReference<>();
+
+    public static boolean isPregenActive() {
+        return ACTIVE_JOB.get() != null;
+    }
     private static final AtomicBoolean COMPACTING = new AtomicBoolean(false);
     private static final AtomicBoolean DUMPING = new AtomicBoolean(false);
     private static final DateTimeFormatter DUMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT);
@@ -67,6 +71,16 @@ public class PillowCommand extends Command {
         t.setDaemon(true);
         return t;
     });
+
+    /** Gracefully drains any in-flight /pillow config set or reload I/O during server shutdown. */
+    public static void shutdownConfigIo() {
+        CONFIG_IO_EXECUTOR.shutdown();
+        try {
+            CONFIG_IO_EXECUTOR.awaitTermination(3L, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
 
     /** Snapshot of tick-ring MSPT statistics computed from {@link MinecraftServer#getTickTimesNanos()}. */
     public record TickStats(int samples, double meanMs, double p50Ms, double p95Ms, double p99Ms, double maxMs) {}
@@ -169,6 +183,10 @@ public class PillowCommand extends Command {
             return true;
         }
         if (!sub.equals("pregen")) {
+            if (!hasAnyPermission(sender)) {
+                sender.sendMessage(ChatColor.RED + "I'm sorry, but you do not have permission to perform this command.");
+                return true;
+            }
             sender.sendMessage(ChatColor.YELLOW + "Usage: " + this.usageMessage);
             return true;
         }
@@ -359,10 +377,14 @@ public class PillowCommand extends Command {
     }
 
     private static final java.util.regex.Pattern SENSITIVE_KEY_PATTERN = java.util.regex.Pattern.compile(
-            "(?:pass|pwd|secret|token|auth|cred|cookie|session|bearer|jwt|oauth|webhook|private|dsn|apikey|(?:^|[._:-])key(?:$|[._:-]))",
+            "(?:pass|pwd|secret|token|auth|cred|cookie|session|bearer|jwt|oauth|webhook|private|dsn|apikey|(?:access|signing|master|encryption|hmac|license|client)[._:-]?key(?:id)?|(?:^|[._:-])key(?:$|[._:-]))",
             java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern SENSITIVE_CAMEL_KEY_PATTERN = java.util.regex.Pattern.compile(
+            "[a-z]Key(?:Id)?(?:$|[._:-])");
     private static final java.util.regex.Pattern URL_CREDS_PATTERN = java.util.regex.Pattern.compile(
             "(://)([^/@?#;\\s]+)@");
+    private static final java.util.regex.Pattern BEARER_VALUE_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)\\b(Bearer\\s+)\\S+");
     private static final java.util.regex.Pattern SENSITIVE_PARAM_KEY_PATTERN = java.util.regex.Pattern.compile(
             "(^|[?&;,#\\s])((?:[A-Za-z0-9_.:-]*(?:pass|pwd|secret|token|auth|cred|cookie|session|bearer|jwt|oauth|webhook|private|dsn|apikey)[A-Za-z0-9_.:-]*|(?:[A-Za-z0-9_.:-]*[._:-])?key(?:[._:-][A-Za-z0-9_.:-]*)?)=)",
             java.util.regex.Pattern.CASE_INSENSITIVE);
@@ -374,7 +396,7 @@ public class PillowCommand extends Command {
         if (eq > 0) {
             String key = arg.substring(0, eq);
             String keyNorm = key.startsWith("-D") ? key.substring(2) : key;
-            if (SENSITIVE_KEY_PATTERN.matcher(keyNorm).find()) {
+            if (SENSITIVE_KEY_PATTERN.matcher(keyNorm).find() || SENSITIVE_CAMEL_KEY_PATTERN.matcher(keyNorm).find()) {
                 return key + "=<redacted>";
             }
             String val = arg.substring(eq + 1);
@@ -386,6 +408,7 @@ public class PillowCommand extends Command {
 
     private static String scrubInlineSecrets(String value) {
         String s = URL_CREDS_PATTERN.matcher(value).replaceAll("$1<redacted>@");
+        s = BEARER_VALUE_PATTERN.matcher(s).replaceAll("$1<redacted>");
         java.util.regex.Matcher m = SENSITIVE_PARAM_KEY_PATTERN.matcher(s);
         if (!m.find()) {
             return s;
@@ -1305,9 +1328,9 @@ public class PillowCommand extends Command {
         try {
             job.start();
             return job;
-        } catch (RuntimeException e) {
+        } catch (Throwable t) {
             ACTIVE_JOB.compareAndSet(job, null);
-            throw e;
+            throw t;
         }
     }
 
@@ -1415,6 +1438,8 @@ public class PillowCommand extends Command {
                 this.cancelled = true;
                 if (srv != null && srv.isSameThread()) {
                     cancelAllOnShutdown();
+                } else {
+                    ACTIVE_JOB.compareAndSet(this, null);
                 }
                 return;
             }
@@ -1424,6 +1449,8 @@ public class PillowCommand extends Command {
                 this.cancelled = true;
                 if (srv.isSameThread()) {
                     cancelAllOnShutdown();
+                } else {
+                    ACTIVE_JOB.compareAndSet(this, null);
                 }
             }
         }
@@ -1609,9 +1636,14 @@ public class PillowCommand extends Command {
                         }));
                     }
                 }
-            } catch (RuntimeException e) {
-                if (finished) throw e;
-                fail(e);
+            } catch (Throwable t) {
+                if (finished) {
+                    if (t instanceof RuntimeException re) throw re;
+                    if (t instanceof Error err) throw err;
+                    throw new RuntimeException(t);
+                }
+                fail(t);
+                if (t instanceof Error err) throw err;
             }
         }
 
@@ -1642,28 +1674,33 @@ public class PillowCommand extends Command {
 
         private void finishAndFlush() {
             if (cancelled || finished) return;
-            level.getChunkSource().save(true);
-            // IOWorker.synchronize only observes writes still queued at flush time; await any remaining tracked writes.
-            CompletableFuture<?>[] pendingWrites = writes.toArray(CompletableFuture[]::new);
-            if (pendingWrites.length == 0) {
-                completeAfterFlush(null);
-                return;
-            }
-            CompletableFuture<Void> allWrites = CompletableFuture.allOf(pendingWrites);
-            MinecraftServer srv = MinecraftServer.getServer();
-            if (srv == null) {
-                // Unit-test harness without a live MinecraftServer loop: await completion synchronously.
-                Throwable flushErr = null;
-                try {
-                    allWrites.join();
-                } catch (java.util.concurrent.CompletionException ce) {
-                    flushErr = ce.getCause() != null ? ce.getCause() : ce;
+            try {
+                level.getChunkSource().save(true);
+                // IOWorker.synchronize only observes writes still queued at flush time; await any remaining tracked writes.
+                CompletableFuture<?>[] pendingWrites = writes.toArray(CompletableFuture[]::new);
+                if (pendingWrites.length == 0) {
+                    completeAfterFlush(null);
+                    return;
                 }
-                completeAfterFlush(flushErr);
-                return;
+                CompletableFuture<Void> allWrites = CompletableFuture.allOf(pendingWrites);
+                MinecraftServer srv = MinecraftServer.getServer();
+                if (srv == null) {
+                    // Unit-test harness without a live MinecraftServer loop: await completion synchronously.
+                    Throwable flushErr = null;
+                    try {
+                        allWrites.join();
+                    } catch (java.util.concurrent.CompletionException ce) {
+                        flushErr = ce.getCause() != null ? ce.getCause() : ce;
+                    }
+                    completeAfterFlush(flushErr);
+                    return;
+                }
+                allWrites.whenComplete((ignored, err) ->
+                        runOnMainNext(() -> completeAfterFlush(err)));
+            } catch (Throwable t) {
+                fail(t);
+                if (t instanceof Error err) throw err;
             }
-            allWrites.whenComplete((ignored, err) ->
-                    runOnMainNext(() -> completeAfterFlush(err)));
         }
 
         private synchronized void completeAfterFlush(Throwable flushError) {

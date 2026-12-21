@@ -214,7 +214,7 @@ async function main() {
       await runProcess(at(), process.execPath, ['scripts/test.mjs', `--version=${cfg.id}`, '--audit'], {
         seconds: 60, log: join(runDir, 'static-test-audit.log'), failOnErrorLine: false
       });
-      await runProcess(at(), process.execPath, ['scripts/audit-report.mjs', `--version=${cfg.id}`, '--check'], {
+      await runProcess(at(), process.execPath, ['scripts/audit-report.mjs', '--all', '--check'], {
         seconds: 60, log: join(runDir, 'static-audit-report.log'), failOnErrorLine: false
       });
     }

@@ -125,7 +125,8 @@ public final class VerifySafetyHardening {
             testWaveUBreakthroughs();
             testWaveVBreakthroughs();
             testDevToolingAndConfigUplift();
-            System.out.println("SAFETY_HARDENING_OK 15_suites_passed");
+            testWaves22To29HydrogenHardening();
+            System.out.println("SAFETY_HARDENING_OK 16_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }
@@ -1343,7 +1344,7 @@ public final class VerifySafetyHardening {
         lhaF.set(fakeChunk, net.minecraft.world.level.LevelHeightAccessor.create(-64, 384));
         var hm1 = new net.minecraft.world.level.levelgen.Heightmap(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE);
         var hm2 = new net.minecraft.world.level.levelgen.Heightmap(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING);
-        long[] rawHm = hm1.getRawData().clone();
+        long[] rawHm = hm1.getRawDataReadOnly().clone();
         rawHm[0] = 0x123456789ABCDEFL;
         hm1.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, rawHm);
         hm2.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, rawHm.clone());
@@ -1358,15 +1359,22 @@ public final class VerifySafetyHardening {
         check(detachedRaw != hm2.getRawDataReadOnly(), "Heightmap.getRawData() must detach shared backing");
         detachedRaw[0] = 0L;
         check(hm2.getRawDataReadOnly()[0] == 0x123456789ABCDEFL, "mutating getRawData() corrupted sibling Heightmap!");
-        // Re-deduplicate and verify internal setHeight() detaches cleanly too
-        hm1.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, rawHm.clone());
-        net.minecraft.world.level.levelgen.Heightmap.deduplicate(hmaps);
-        check(hm1.getRawDataReadOnly() == hm2.getRawDataReadOnly(), "re-deduplicate must share backing");
+        // Fresh pair verifies internal setHeight() detaches shared CoW backing cleanly
+        var hm3 = new net.minecraft.world.level.levelgen.Heightmap(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE);
+        var hm4 = new net.minecraft.world.level.levelgen.Heightmap(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING);
+        hm3.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, rawHm.clone());
+        hm4.setRawData(fakeChunk, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, rawHm.clone());
+        Map<net.minecraft.world.level.levelgen.Heightmap.Types, net.minecraft.world.level.levelgen.Heightmap> hmaps2 =
+                new java.util.EnumMap<>(net.minecraft.world.level.levelgen.Heightmap.Types.class);
+        hmaps2.put(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, hm3);
+        hmaps2.put(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, hm4);
+        net.minecraft.world.level.levelgen.Heightmap.deduplicate(hmaps2);
+        check(hm3.getRawDataReadOnly() == hm4.getRawDataReadOnly(), "fresh pair deduplicate must share backing");
         Method setHeightM = net.minecraft.world.level.levelgen.Heightmap.class.getDeclaredMethod("setHeight", int.class, int.class, int.class);
         setHeightM.setAccessible(true);
-        setHeightM.invoke(hm1, 0, 0, 120);
-        check(hm1.getRawDataReadOnly() != hm2.getRawDataReadOnly(), "Heightmap setHeight must detach shared long[] backing");
-        check(hm2.getRawDataReadOnly()[0] == 0x123456789ABCDEFL, "Heightmap CoW setHeight corrupted sibling Heightmap!");
+        setHeightM.invoke(hm3, 0, 0, 120);
+        check(hm3.getRawDataReadOnly() != hm4.getRawDataReadOnly(), "Heightmap setHeight must detach shared long[] backing");
+        check(hm4.getRawDataReadOnly()[0] == 0x123456789ABCDEFL, "Heightmap CoW setHeight corrupted sibling Heightmap!");
 
         // 12c2. ChunkAccess lazy structureStarts/structureReferences live-view semantics
         var liveStarts = fakeChunk.getAllStarts();
@@ -1870,7 +1878,10 @@ public final class VerifySafetyHardening {
         Field refCntF = net.minecraft.server.level.GenerationChunkHolder.class.getDeclaredField("generationRefCount");
         refCntF.setAccessible(true);
         for (net.minecraft.server.level.GenerationChunkHolder ch : claimHolders) {
-            check(refCntF.getInt(ch) == 0, "holder still retained non-zero generationRefCount after releaseClaim failure");
+            int rc = refCntF.getType() == AtomicInteger.class
+                    ? ((AtomicInteger) refCntF.get(ch)).get()
+                    : refCntF.getInt(ch);
+            check(rc == 0, "holder still retained non-zero generationRefCount after releaseClaim failure");
         }
 
         // 13f. CollectingNeighborUpdater custom BlockPos subclass must NOT invoke getX/Y/Z unnecessarily before relative(dir)
@@ -3142,6 +3153,146 @@ public final class VerifySafetyHardening {
                 .lookupClass();
         STUB_MC_SERVER_CLASS = cls;
         return cls;
+    }
+
+    // 16. Waves 22-29 + Hydrogen Audit Hardening: low-heap pregen tiers, secret redaction, FFM overflow/monotonicity
+    //     guards, ChunkDeflater default 1+6 RFC 1950 round-trip, and IOWorker blender-cache invalidation on maybeOld writes.
+    private static void testWaves22To29HydrogenHardening() throws Exception {
+        // 16a. PillowConfig.resolvePregenMaxInFlight(cpus, maxHeap) across all heap tiers
+        Method resolveM = org.spigotmc.PillowConfig.class.getDeclaredMethod("resolvePregenMaxInFlight", int.class, long.class);
+        resolveM.setAccessible(true);
+        long mib = 1024L * 1024L;
+        check((Integer) resolveM.invoke(null, 1, 512L * mib) == 1, "512 MiB 1-CPU must be 1 tile");
+        check((Integer) resolveM.invoke(null, 24, 512L * mib) == 2, "512 MiB 24-CPU must cap at 2 tiles");
+        check((Integer) resolveM.invoke(null, 24, 1024L * mib) == 3, "1 GiB 24-CPU must cap at 3 tiles");
+        check((Integer) resolveM.invoke(null, 24, 2048L * mib) == 4, "2 GiB 24-CPU must cap at 4 tiles");
+        check((Integer) resolveM.invoke(null, 24, 3072L * mib) == 8, "3 GiB 24-CPU must cap at 8 tiles");
+        check((Integer) resolveM.invoke(null, 24, 4096L * mib) == 12, "4 GiB 24-CPU must cap at 12 tiles");
+        check((Integer) resolveM.invoke(null, 4, 8192L * mib) == 2, "8 GiB 4-CPU must scale to 2 tiles");
+
+        // 16b. PillowCommand camelCase *Key / Bearer redaction + isPregenActive() idle default
+        check(!org.spigotmc.PillowCommand.isPregenActive(), "isPregenActive must be false when idle");
+        check("-Daws.accessKeyId=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Daws.accessKeyId=AKIAEXAMPLE")),
+                "accessKeyId must be redacted");
+        check("-DsigningKey=<redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-DsigningKey=supersecret")),
+                "camelCase signingKey must be redacted");
+        check("-Dcustom.header=Bearer <redacted>".equals(org.spigotmc.PillowCommand.sanitizeJvmArg("-Dcustom.header=Bearer eyJhbGciOiJIUzI1NiJ9")),
+                "Bearer token value must be redacted");
+
+        // 16c. PillowNativeSimd FFM integer-overflow & monotonicity guards (when native SIMD is available)
+        if (net.minecraft.util.PillowNativeSimd.isAvailable()) {
+            boolean caughtFillOob = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.fillSubSection264(
+                        new short[4096], new byte[16], 16_777_216, 0, 1, 0,
+                        false, 0, false, 0, 0, 0, null, 0L, 0L, 0, 0,
+                        0, null, null, null, null, null,
+                        new int[4096], new int[4096], new int[24]);
+            } catch (IllegalArgumentException expected) {
+                caughtFillOob = true;
+            }
+            check(caughtFillOob, "fillSubSection264 must reject overflowing nativeSizeY=16777216");
+
+            boolean caughtOreBounds = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.oreStampSpheres(
+                        new double[4], 1, 0, 0, 0, 65, 16, 0, 15, 0, 15, 0, 15,
+                        0, 0, 0, 1, 1, 1, new short[8][], new int[8], new byte[8],
+                        new short[] { 1 }, new short[] { 2 }, new byte[] { 0 }, 1,
+                        0.0F, null, null, new byte[256], new int[8], new int[2]);
+            } catch (IllegalArgumentException expected) {
+                caughtOreBounds = true;
+            }
+            check(caughtOreBounds, "oreStampSpheres must reject sizeXZ > 64");
+
+            boolean caughtUnalignedOob = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.upscaleTrilinear4x8x4UnalignedY(
+                        new float[64], new float[128], 1, 2, 1, Integer.MAX_VALUE, 8,
+                        16, 4, 32, 8);
+            } catch (IllegalArgumentException expected) {
+                caughtUnalignedOob = true;
+            }
+            check(caughtUnalignedOob, "upscaleTrilinear4x8x4UnalignedY must reject overflowing minCellOutY");
+
+            boolean caughtNonMono = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.smearedMasked(
+                        new float[8], new int[512], new float[512], new float[512], new float[512],
+                        new int[1], new int[1], new float[1], new float[1],
+                        new int[1], new float[1], new float[1],
+                        new int[8], new float[8], new float[8],
+                        new int[] { 2 }, new int[] { 5, 3 }, 1, 8, 1, 1.0F);
+            } catch (IllegalArgumentException expected) {
+                caughtNonMono = true;
+            }
+            check(caughtNonMono, "smearedMasked must reject non-monotonic colActiveY");
+        }
+
+        // 16d. ChunkDeflater default (adaptive=false, level=DEFAULT_COMPRESSION) RFC 1950 zlib round-trip + idempotent close
+        Class<?> deflaterCls = Class.forName("net.minecraft.world.level.chunk.storage.ChunkDeflater");
+        Method createM = deflaterCls.getDeclaredMethod("create", int.class);
+        createM.setAccessible(true);
+        Object cd = createM.invoke(null, Deflater.DEFAULT_COMPRESSION);
+        if (cd != null) {
+            try {
+                Method compM = deflaterCls.getDeclaredMethod("compress", byte[].class, int.class);
+                compM.setAccessible(true);
+                byte[] sample = new byte[12000];
+                for (int i = 0; i < sample.length; ++i) sample[i] = (byte) ((i * 7 + (i >> 5)) & 0xFF);
+                byte[] framed = (byte[]) compM.invoke(cd, sample, sample.length);
+                check(framed != null && framed.length > 5, "ChunkDeflater default 1+6 must produce framed zlib bytes");
+                java.util.zip.Inflater inf = new java.util.zip.Inflater();
+                try {
+                    inf.setInput(framed, 5, framed.length - 5);
+                    byte[] roundTrip = new byte[sample.length];
+                    int got = inf.inflate(roundTrip);
+                    check(got == sample.length && inf.finished() && Arrays.equals(sample, roundTrip),
+                            "ChunkDeflater default 1+6 stream must decode bit-identically with JDK Inflater");
+                } finally {
+                    inf.end();
+                }
+            } finally {
+                ((AutoCloseable) cd).close();
+                ((AutoCloseable) cd).close(); // idempotent close must not throw
+            }
+        }
+
+        // 16e. IOWorker blender-cache invalidation when maybeOld=true write follows cached EMPTY_BITSET
+        Path ioDir = Files.createTempDirectory("pillow-w29-ioworker");
+        try {
+            RegionStorageInfo info = new RegionStorageInfo("w29-io", Level.OVERWORLD, "chunk");
+            java.lang.reflect.Constructor<IOWorker> ioCtor = IOWorker.class.getDeclaredConstructor(RegionStorageInfo.class, Path.class, boolean.class);
+            ioCtor.setAccessible(true);
+            try (IOWorker worker = ioCtor.newInstance(info, ioDir, false)) {
+                ChunkPos cp = new ChunkPos(0, 0);
+                // First query caches EMPTY_BITSET for absent region (0, 0)
+                check(!worker.isOldChunkAround(cp, 1), "fresh absent region must not be old");
+                // Write a chunk containing blending_data with maybeOld=true via storePrecompressed
+                net.minecraft.nbt.CompoundTag oldChunkTag = new net.minecraft.nbt.CompoundTag();
+                oldChunkTag.putInt("DataVersion", 100);
+                oldChunkTag.put("blending_data", new net.minecraft.nbt.CompoundTag());
+                java.io.ByteArrayOutputStream nbtOut = new java.io.ByteArrayOutputStream();
+                try (java.io.DataOutputStream dos = new java.io.DataOutputStream(nbtOut)) {
+                    net.minecraft.nbt.NbtIo.write(oldChunkTag, dos);
+                }
+                byte[] precompressed = makePrecompressedChunkPayloadFromRaw(nbtOut.toByteArray());
+                IOWorker.PrecompressedChunk pc = new IOWorker.PrecompressedChunk(oldChunkTag, precompressed);
+                Method storePreM = IOWorker.class.getDeclaredMethod("storePrecompressed", ChunkPos.class, java.util.function.Supplier.class, boolean.class);
+                storePreM.setAccessible(true);
+                CompletableFuture<?> fut = (CompletableFuture<?>) storePreM.invoke(worker, cp, (java.util.function.Supplier<IOWorker.PrecompressedChunk>) () -> pc, true);
+                fut.join();
+                worker.synchronize(true).join();
+                check(worker.isOldChunkAround(cp, 1),
+                        "IOWorker.storePrecompressed(maybeOld=true) must invalidate cached EMPTY_BITSET in regionCacheForBlender");
+            }
+        } finally {
+            try (var stream = Files.walk(ioDir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
     }
 
     private static byte[] randomBytes(long seed, int len) {

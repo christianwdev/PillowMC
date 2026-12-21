@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
-index d1e70d015..3a08cd7dd 100644
+index d1e70d015..431eca352 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -43,6 +43,7 @@ import net.minecraft.world.level.block.LiquidBlock;
@@ -10,7 +10,7 @@ index d1e70d015..3a08cd7dd 100644
  import net.minecraft.world.level.block.state.BlockState;
  import net.minecraft.world.level.chunk.status.ChunkStatus;
  import net.minecraft.world.level.gameevent.EuclideanGameEventListenerRegistry;
-@@ -86,30 +87,40 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -86,30 +87,43 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
              return "<null>";
          }
      };
@@ -21,6 +21,9 @@ index d1e70d015..3a08cd7dd 100644
 +    // PillowMC: epoch-validated SimulationChunkTracker block-ticking cache for Level.tickBlockEntities()
 +    public long pillowSimEpoch;
 +    public boolean pillowBlockTicking;
++    // PillowMC Wave 23A: seqlock (odd = block/skyLightSources mutation in progress, even = settled)
++    // Allows ParallelChunkLighter on Worker-Main to read live LevelChunk neighbors safely with atomic snapshot verification.
++    public volatile int pillowLightMutationEpoch;
      private @Nullable Supplier<FullChunkStatus> fullStatus;
      private LevelChunk.@Nullable PostLoadProcessor postLoad;
 -    private final Int2ObjectMap<GameEventListenerRegistry> gameEventListenerRegistrySections;
@@ -58,7 +61,7 @@ index d1e70d015..3a08cd7dd 100644
                  this.heightmaps.put(heightmap_types, new Heightmap(this, heightmap_types));
              }
          }
-@@ -123,9 +134,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -123,9 +137,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      public boolean mustNotSave;
      public boolean needsDecoration;
      // CraftBukkit end
@@ -76,7 +79,7 @@ index d1e70d015..3a08cd7dd 100644
          if (!Collections.disjoint(protoChunk.pendingBlockEntities.keySet(), protoChunk.blockEntities.keySet())) {
              LevelChunk.LOGGER.error("Chunk at {} contains duplicated block entities", protoChunk.getPos());
          }
-@@ -140,22 +158,37 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -140,22 +161,37 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
              this.postProcessing[i] = protoChunk.getPostProcessing()[i];
          }
  
@@ -104,13 +107,13 @@ index d1e70d015..3a08cd7dd 100644
 +                } else {
 +                    this.setHeightmap(hmType, hm.getRawDataReadOnly());
 +                }
-+            }
-+        }
+             }
+         }
 +        for (Heightmap.Types heightmap_types : FULL_HEIGHTMAPS) {
 +            if (!this.heightmaps.containsKey(heightmap_types)) {
 +                this.heightmaps.put(heightmap_types, new Heightmap(this, heightmap_types));
-             }
-         }
++            }
++        }
 +        Heightmap.deduplicate(this.heightmaps);
  
 -        this.skyLightSources = protoChunk.skyLightSources;
@@ -123,7 +126,7 @@ index d1e70d015..3a08cd7dd 100644
      }
  
      public void setUnsavedListener(LevelChunk.UnsavedListener unsavedListener) {
-@@ -197,14 +230,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -197,14 +233,45 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          Level level = this.level;
  
          if (level instanceof ServerLevel serverlevel) {
@@ -172,15 +175,42 @@ index d1e70d015..3a08cd7dd 100644
      @Override
      public BlockState getBlockState(BlockPos pos) {
          int i = pos.getX();
-@@ -294,6 +358,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
-             if (blockstate1 == state) {
-                 return null;
-             } else {
+@@ -289,12 +356,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+             int k = pos.getX() & 15;
+             int l = j & 15;
+             int i1 = pos.getZ() & 15;
+-            BlockState blockstate1 = levelchunksection.setBlockState(k, l, i1, state);
++            BlockState blockstate1;
++            Block block;
++            this.pillowLightMutationEpoch = this.pillowLightMutationEpoch + 1;
++            java.lang.invoke.VarHandle.storeStoreFence();
++            try {
++                blockstate1 = levelchunksection.setBlockState(k, l, i1, state);
+ 
+-            if (blockstate1 == state) {
+-                return null;
+-            } else {
+-                Block block = state.getBlock();
++                if (blockstate1 == state) {
++                    return null;
++                }
 +                ++this.level.pillowBlockChangeCount;
-                 Block block = state.getBlock();
++                block = state.getBlock();
  
                  ((Heightmap) this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING)).update(k, j, i1, state);
-@@ -398,13 +463,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+                 ((Heightmap) this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES)).update(k, j, i1, state);
+@@ -316,6 +389,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+                     this.level.getChunkSource().getLightEngine().checkBlock(pos);
+                     profilerfiller.pop();
+                 }
++            } finally {
++                this.pillowLightMutationEpoch = this.pillowLightMutationEpoch + 1;
++            }
++            {
+ 
+                 boolean flag2 = !blockstate1.is(block);
+                 boolean flag3 = (flags & 64) != 0;
+@@ -398,13 +475,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
      public @Nullable BlockEntity getBlockEntity(BlockPos pos, LevelChunk.EntityCreationType creationType) {
          // CraftBukkit start
@@ -197,7 +227,7 @@ index d1e70d015..3a08cd7dd 100644
              CompoundTag compoundtag = (CompoundTag) this.pendingBlockEntities.remove(pos);
  
              if (compoundtag != null) {
-@@ -452,6 +518,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -452,6 +530,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          return this.loaded || this.level.isClientSide();
      }
  
@@ -216,7 +246,7 @@ index d1e70d015..3a08cd7dd 100644
      private boolean isTicking(BlockPos pos) {
          if (!this.level.getWorldBorder().isWithinBounds(pos)) {
              return false;
-@@ -560,24 +638,43 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -560,24 +650,43 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
              if (gameeventlistener != null) {
                  int i = SectionPos.blockToSectionCoord(blockEntity.getBlockPos().getY());
@@ -264,7 +294,7 @@ index d1e70d015..3a08cd7dd 100644
  
      }
  
-@@ -626,6 +723,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -626,6 +735,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      }
  
      public void unloadCallback() {
@@ -272,7 +302,7 @@ index d1e70d015..3a08cd7dd 100644
          org.bukkit.Server server = this.level.getCraftServer();
          org.bukkit.Chunk bukkitChunk = new org.bukkit.craftbukkit.CraftChunk(this);
          org.bukkit.event.world.ChunkUnloadEvent unloadEvent = new org.bukkit.event.world.ChunkUnloadEvent(bukkitChunk, this.isUnsaved());
-@@ -675,6 +773,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -675,6 +785,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      }
  
      public void setLoaded(boolean loaded) {
@@ -282,7 +312,7 @@ index d1e70d015..3a08cd7dd 100644
          this.loaded = loaded;
      }
  
-@@ -716,7 +817,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -716,7 +829,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
                      }
                  }
  
@@ -291,7 +321,7 @@ index d1e70d015..3a08cd7dd 100644
              }
          }
  
-@@ -774,11 +875,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -774,11 +887,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
      @Override
      public void registerDebugValues(ServerLevel level, DebugValueSource.Registration registration) {
@@ -305,7 +335,7 @@ index d1e70d015..3a08cd7dd 100644
                      BoundingBox boundingbox = structurestart.getBoundingBox();
                      List<StructurePiece> list1 = structurestart.getPieces();
                      List<DebugStructureInfo.Piece> list2 = new ArrayList(list1.size());
-@@ -817,10 +918,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -817,10 +930,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
      public void clearAllBlockEntities() {
          this.blockEntities.values().forEach(BlockEntity::setRemoved);
          this.blockEntities.clear();
@@ -322,7 +352,7 @@ index d1e70d015..3a08cd7dd 100644
      }
  
      public void registerAllBlockEntitiesAfterLevelLoad() {
-@@ -856,6 +959,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -856,6 +971,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          if (blockentityticker == null) {
              this.removeBlockEntityTicker(blockEntity.getBlockPos());
          } else {
@@ -335,7 +365,7 @@ index d1e70d015..3a08cd7dd 100644
              this.tickersInLevel.compute(blockEntity.getBlockPos(), (blockpos, levelchunk_rebindabletickingblockentitywrapper) -> {
                  TickingBlockEntity tickingblockentity = this.createTicker(blockEntity, blockentityticker);
  
-@@ -871,6 +980,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -871,6 +992,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
                      return null;
                  }
              });
@@ -345,7 +375,7 @@ index d1e70d015..3a08cd7dd 100644
          }
  
      }
-@@ -899,6 +1011,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -899,6 +1023,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
              this.ticker = ticker;
          }
  
@@ -356,7 +386,7 @@ index d1e70d015..3a08cd7dd 100644
          @Override
          public void tick() {
              if (!this.blockEntity.isRemoved() && this.blockEntity.hasLevel()) {
-@@ -959,16 +1075,38 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -959,16 +1087,38 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
          }
      }
  
@@ -396,7 +426,7 @@ index d1e70d015..3a08cd7dd 100644
          }
  
          @Override
-@@ -978,12 +1116,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
+@@ -978,12 +1128,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource {
  
          @Override
          public boolean isRemoved() {

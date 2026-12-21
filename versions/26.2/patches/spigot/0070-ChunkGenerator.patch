@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
-index f3fe79e9e..fd0fcc42d 100644
+index f3fe79e9e..5bc984f7d 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/ChunkGenerator.java
 @@ -86,6 +86,63 @@ public abstract class ChunkGenerator {
@@ -135,7 +135,7 @@ index f3fe79e9e..fd0fcc42d 100644
                              worldgenrandom.setFeatureSeed(i, i1, l);
                              Supplier<String> supplier = () -> {
                                  Optional optional = registry.getResourceKey(structure).map(Object::toString);
-@@ -354,27 +428,71 @@ public abstract class ChunkGenerator {
+@@ -354,27 +428,83 @@ public abstract class ChunkGenerator {
                      }
  
                      if (l < j) {
@@ -154,6 +154,9 @@ index f3fe79e9e..fd0fcc42d 100644
 +                        FeatureSorter.StepFeatureData featuresorter_stepfeaturedata1 = (FeatureSorter.StepFeatureData) list.get(l);
 +                        int[] aint;
 +                        int j1;
++                        boolean hasAllBitset = false;
++                        long allLo = 0L;
++                        long allHi = 0L;
 +                        if (biomeStepArrays.length == 1) {
 +                            aint = biomeStepArrays[0][l];
 +                            j1 = aint.length;
@@ -163,9 +166,13 @@ index f3fe79e9e..fd0fcc42d 100644
 +                        } else if (featuresorter_stepfeaturedata1.features().size() <= 128) {
 +                            long lo = 0L;
 +                            long hi = 0L;
++                            allLo = -1L;
++                            allHi = -1L;
 +                            boolean outOfRange = false;
 +                            for (int bi = 0; bi < biomeStepArrays.length && !outOfRange; ++bi) {
 +                                int[] ba = biomeStepArrays[bi][l];
++                                long bLo = 0L;
++                                long bHi = 0L;
 +                                for (int fi = 0; fi < ba.length; ++fi) {
 +                                    int idx = ba[fi];
 +                                    if (idx < 0 || idx >= 128) {
@@ -173,12 +180,16 @@ index f3fe79e9e..fd0fcc42d 100644
 +                                        break;
 +                                    }
 +                                    if (idx < 64) {
-+                                        lo |= 1L << idx;
++                                        bLo |= 1L << idx;
 +                                    } else {
-+                                        hi |= 1L << (idx - 64);
++                                        bHi |= 1L << (idx - 64);
 +                                    }
 +                                }
-+                            }
++                                lo |= bLo;
++                                hi |= bHi;
++                                allLo &= bLo;
++                                allHi &= bHi;
+                             }
 +                            if (outOfRange) {
 +                                IntSet intset = new IntArraySet();
 +                                for (int bi = 0; bi < biomeStepArrays.length; ++bi) {
@@ -191,6 +202,7 @@ index f3fe79e9e..fd0fcc42d 100644
 +                                aint = intset.toIntArray();
 +                                Arrays.sort(aint);
 +                            } else {
++                                hasAllBitset = true;
 +                                j1 = Long.bitCount(lo) + Long.bitCount(hi);
 +                                aint = j1 == 0 ? new int[0] : new int[j1];
 +                                int outPos = 0;
@@ -210,7 +222,7 @@ index f3fe79e9e..fd0fcc42d 100644
 +                                for (int fi = 0; fi < ba.length; ++fi) {
 +                                    intset.add(ba[fi]);
 +                                }
-                             }
++                            }
 +                            j1 = intset.size();
 +                            aint = intset.toIntArray();
 +                            Arrays.sort(aint);
@@ -225,17 +237,26 @@ index f3fe79e9e..fd0fcc42d 100644
                          for (int k1 = 0; k1 < j1; ++k1) {
                              int l1 = aint[k1];
                              PlacedFeature placedfeature = (PlacedFeature) featuresorter_stepfeaturedata1.features().get(l1);
-@@ -389,7 +507,8 @@ public abstract class ChunkGenerator {
+@@ -389,7 +519,17 @@ public abstract class ChunkGenerator {
  
                              try {
                                  level.setCurrentlyGenerating(supplier1);
 -                                placedfeature.placeWithBiomeCheck(level, this, worldgenrandom, blockpos);
-+                                boolean allBiomesHave = allBiomesHaveFeature(removedBiomes, chunkBiomeSettings, placedfeature);
++                                boolean allBiomesHave;
++                                if (removedBiomes || chunkBiomeSettings.length == 0) {
++                                    allBiomesHave = false;
++                                } else if (chunkBiomeSettings.length == 1) {
++                                    allBiomesHave = true;
++                                } else if (hasAllBitset) {
++                                    allBiomesHave = l1 < 64 ? ((allLo & (1L << l1)) != 0L) : ((allHi & (1L << (l1 - 64))) != 0L);
++                                } else {
++                                    allBiomesHave = allBiomesHaveFeature(false, chunkBiomeSettings, placedfeature);
++                                }
 +                                placedfeature.placeWithBiomeCheck(level, this, worldgenrandom, blockpos, allBiomesHave, cx0, cz0);
                              } catch (Exception exception1) {
                                  CrashReport crashreport1 = CrashReport.forThrowable(exception1, "Feature placement");
                                  CrashReportCategory crashreportcategory1 = crashreport1.addCategory("Feature");
-@@ -428,17 +547,21 @@ public abstract class ChunkGenerator {
+@@ -428,17 +568,21 @@ public abstract class ChunkGenerator {
  
          org.bukkit.World world = worldgenlevel.getMinecraftWorld().getWorld();
          // only call when a populator is present (prevents unnecessary entity conversion)
@@ -267,7 +288,7 @@ index f3fe79e9e..fd0fcc42d 100644
          }
      }
      // CraftBukkit end
-@@ -471,26 +594,28 @@ public abstract class ChunkGenerator {
+@@ -471,26 +615,28 @@ public abstract class ChunkGenerator {
      public WeightedList<MobSpawnSettings.SpawnerData> getMobsAt(Holder<Biome> biome, StructureManager structureManager, MobCategory mobCategory, BlockPos pos) {
          Map<Structure, LongSet> map = structureManager.getAllStructuresAt(pos);
  
@@ -315,7 +336,7 @@ index f3fe79e9e..fd0fcc42d 100644
                  }
              }
          }
-@@ -503,18 +628,23 @@ public abstract class ChunkGenerator {
+@@ -503,18 +649,23 @@ public abstract class ChunkGenerator {
              ChunkPos chunkpos = centerChunk.getPos();
              SectionPos sectionpos = SectionPos.bottomOf(centerChunk);
              RandomState randomstate = state.randomState();
@@ -345,7 +366,7 @@ index f3fe79e9e..fd0fcc42d 100644
  
                  if (structureplacement.isStructureChunk(state, chunkpos.x(), chunkpos.z())) {
                      if (list.size() == 1) {
-@@ -548,19 +678,26 @@ public abstract class ChunkGenerator {
+@@ -548,19 +699,26 @@ public abstract class ChunkGenerator {
                              StructureSet.StructureSelectionEntry structureset_structureselectionentry3 = (StructureSet.StructureSelectionEntry) arraylist.get(k);
  
                              if (this.tryGenerateStructure(structureset_structureselectionentry3, structureManager, registryAccess, randomstate, structureTemplateManager, state.getLevelSeed(), centerChunk, chunkpos, sectionpos, level)) {
@@ -375,7 +396,7 @@ index f3fe79e9e..fd0fcc42d 100644
      private boolean tryGenerateStructure(StructureSet.StructureSelectionEntry selected, StructureManager structureManager, RegistryAccess registryAccess, RandomState randomState, StructureTemplateManager structureTemplateManager, long seed, ChunkAccess centerChunk, ChunkPos sourceChunkPos, SectionPos sectionPos, ResourceKey<Level> level) {
          Structure structure = (Structure) selected.structure().value();
          int j = fetchReferences(structureManager, centerChunk, sectionPos, structure);
-@@ -572,11 +709,16 @@ public abstract class ChunkGenerator {
+@@ -572,11 +730,16 @@ public abstract class ChunkGenerator {
  
          if (structurestart.isValid()) {
              // CraftBukkit start
@@ -397,7 +418,7 @@ index f3fe79e9e..fd0fcc42d 100644
              }
              // CraftBukkit end
              structureManager.setStartForStructure(sectionPos, structure, structurestart, centerChunk);
-@@ -603,9 +745,13 @@ public abstract class ChunkGenerator {
+@@ -603,9 +766,13 @@ public abstract class ChunkGenerator {
  
          for (int j1 = j - 8; j1 <= j + 8; ++j1) {
              for (int k1 = k - 8; k1 <= k + 8; ++k1) {

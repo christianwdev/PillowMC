@@ -81,10 +81,12 @@ function Build-X64($target, $outSubdir, $outName, $extraLink) {
 
     $noiseFlags = @('-O3', '-ffp-contract=off', '-fno-math-errno', '-std=c11', '-Wall', '-Wextra', '-Wno-unused-function', '-fPIC', '-fvisibility=hidden')
     $oDisp = Join-Path $tmp "$outSubdir-disp.o"
+    $oAvx512 = Join-Path $tmp "$outSubdir-avx512.o"
     $oAvx2 = Join-Path $tmp "$outSubdir-avx2.o"
     $oSse2 = Join-Path $tmp "$outSubdir-sse2.o"
     $oWg = Join-Path $tmp "$outSubdir-wg.o"
     Compile-Obj $target ($noiseFlags + '-msse2') "$srcDir\pillow_simd.c" $oDisp; $objs.Add($oDisp)
+    Compile-Obj $target ($noiseFlags + @('-mavx2', '-mavx512f', '-mavx512dq', '-mavx512bw', '-mavx512vl', '-mevex512')) "$srcDir\pillow_x86_avx512.c" $oAvx512; $objs.Add($oAvx512)
     Compile-Obj $target ($noiseFlags + '-mavx2') "$srcDir\pillow_x86_avx2.c" $oAvx2; $objs.Add($oAvx2)
     Compile-Obj $target ($noiseFlags + '-msse2') "$srcDir\pillow_x86_sse2.c" $oSse2; $objs.Add($oSse2)
     Compile-Obj $target ($noiseFlags + '-msse2') "$srcDir\pillow_worldgen.c" $oWg; $objs.Add($oWg)

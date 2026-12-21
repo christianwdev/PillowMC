@@ -210,12 +210,13 @@ public final class DeepSoakPlugin extends JavaPlugin {
 
     private int detectProtocolFromVersion() {
         String v = Bukkit.getBukkitVersion();
+        if (v.startsWith("26.4.1")) return 779;
         if (v.startsWith("26.4")) return 778;
         if (v.startsWith("26.3")) return 777;
         if (v.startsWith("26.2")) return 776;
         if (v.startsWith("26.1")) return 775;
         if (v.startsWith("1.21.11")) return 774;
-        return 778;
+        return 779;
     }
 
     private World findWorld(World.Environment env) {
@@ -784,8 +785,8 @@ public final class DeepSoakPlugin extends JavaPlugin {
                 compactCycles++;
             }
 
-            // 5. Periodic arena unload/reload cycle (every 4800 ticks = 4 min)
-            if (soakTick > 0 && soakTick % 4800 == 0 && elapsedSec + 45 < durationSec) {
+            // 5. Periodic arena unload/reload cycle (first at tick 2000, then every 2400 ticks)
+            if (soakTick > 0 && soakTick % 2400 == 2000 && elapsedSec + 45 < durationSec) {
                 // First assert hopper conservation before leaving
                 int before = countHopperLoopItems();
                 check(before == EXPECTED_HOPPER_ITEMS,
@@ -1840,7 +1841,7 @@ public final class DeepSoakPlugin extends JavaPlugin {
             this.z = z;
             this.heading = index * 1.57;
 
-            if (protocol == 778) {
+            if (protocol == 778 || protocol == 779) {
                 sbAcceptTp = 0; sbBatchAck = 11; sbTickEnd = 13; sbKeepAlive = 28; sbPlayerLoaded = 44;
                 cbBatchDone = 12; cbKeepAlive = 46; cbChunk = 47; cbPlayerPos = 74;
             } else if (protocol == 777) {
