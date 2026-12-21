@@ -18,7 +18,7 @@ test('Download catalog identifies a verified source fallback, workflow and both 
   assert.deepEqual(catalog.helpers, {unix:base + '/blob/main/scripts/pillow-aot.sh',
     windows:base + '/blob/main/scripts/pillow-aot.ps1'});
   assert.deepEqual(catalog.versions.map(v => v.minecraft), ['26.4.1', '26.4', '26.3', '26.2', '26.1.2', '1.21.11']);
-  assert.equal(catalog.versions[0].latest.commit, '530d234');
+  assert.equal(catalog.versions[0].latest.commit, 'd76e1ed');
   assert.equal(new Set(catalog.versions.map(v => v.minecraft)).size, catalog.versions.length);
   for (const {minecraft, java, jar, latest} of catalog.versions) {
     assert.match(minecraft, /^\d+\.\d+(\.\d+)?$/);
@@ -66,25 +66,23 @@ test('Baked-in published snapshot resolves latest tags and verified JAR download
   for (const v of catalog.versions) {
     const build = latest[v.minecraft];
     assert.ok(build, 'Missing published build for MC ' + v.minecraft);
-    assert.match(build.tag, new RegExp('^v' + v.minecraft.replaceAll('.', '\\.') + '(?:\\.\\d+|-rc\\d+)?$'));
+    assert.match(build.tag, new RegExp('^v' + v.minecraft.replaceAll('.', '\\.') + '(?:\\.\\d+)?$'));
     assert.match(build.sha, /^[0-9a-f]{64}$/);
     assert.ok(build.download.startsWith(catalog.releases + '/download/' + build.tag + '/'));
     assert.match(build.commit, /^[0-9a-f]{7,40}$/);
-    const expectedChannel = v.minecraft === '26.4' ? 'RC' : 'Stable';
-    assert.equal(downloads.releaseChannel(build), expectedChannel);
+    assert.equal(downloads.releaseChannel(build), 'Stable');
   }
   const v263 = downloads.publishedBuilds(catalog.published, catalog.repo, catalog.versions.find(v => v.minecraft === '26.3'));
   assert.ok(v263.length >= 6, 'Expected full 26.3 release history');
-  assert.equal(v263[0].tag, 'v26.3.0');
-  assert.equal(v263[1].tag, 'v26.3-rc1');
-  assert.equal(v263[2].tag, 'v26.3-b5');
-  assert.equal(v263[3].tag, 'v26.3-b4');
-  assert.equal(v263[4].tag, 'v26.3-b2');
-  assert.equal(v263[5].tag, 'v26.3-b1');
+  assert.equal(v263[0].tag, 'v26.3.1');
+  assert.equal(v263[1].tag, 'v26.3.0');
+  assert.equal(v263[2].tag, 'v26.3-rc1');
+  assert.equal(v263[3].tag, 'v26.3-b5');
+  assert.equal(v263[4].tag, 'v26.3-b4');
+  assert.equal(v263[5].tag, 'v26.3-b2');
   assert.equal(downloads.releaseChannel(v263[0]), 'Stable');
-  assert.equal(downloads.releaseChannel(v263[1]), 'RC');
-  assert.equal(downloads.releaseChannel(v263[2]), 'Beta');
-  assert.equal(downloads.releaseChannel(v263[5]), 'Stable');
+  assert.equal(downloads.releaseChannel(v263[2]), 'RC');
+  assert.equal(downloads.releaseChannel(v263[3]), 'Beta');
 });
 
 test('Launch builder matches all 100 combinations and uses the downloaded filename', () => {
@@ -860,7 +858,7 @@ test('Homepage sections, release order, one benchmark explorer and default estim
     const html = page(dir);
     assert.deepEqual([...html.matchAll(/<section[^>]+id="([^"]+)"/g)].map(m=>m[1]),['why','downloads','benchmarks','estimate','wiki-hub']);
     assert.match(html,/Download 26\.4\.1/);
-    assert.match(html,/pillowmc-26\.4\.1-v26\.4\.1\.jar/);
+    assert.match(html,/pillowmc-26\.4\.1-v26\.4\.1\.1\.jar/);
     assert.equal(html.match(/role="tablist"/g)?.length,1);
     assert.equal(html.match(/role="tab"/g)?.length,5);
     assert.match(html,/\/pillow pregen 0 0 5000 world/);
