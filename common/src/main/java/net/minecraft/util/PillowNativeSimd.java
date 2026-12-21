@@ -45,6 +45,16 @@ public final class PillowNativeSimd {
     public static final int MAX_CRITICAL_SHIFTED = 65_536;
     public static final long MAX_CRITICAL_BEARDIFIER_WORK = 1_048_576L;
     public static final long MAX_CRITICAL_CLIMATE_WORK = 4_194_304L;
+    public static final int MAX_NOISE_STACK_OCTAVES = 64;
+    public static final long MAX_CRITICAL_NOISE_STACK_WORK = 1_048_576L;
+    public static final long MAX_CRITICAL_SHIFTED_WORK = 524_288L;
+    public static final long MAX_CRITICAL_ORE_WORK = 131_072L;
+    public static final int AQUIFER_CURSOR_LEN = 10;
+    public static final int AQUIFER_USED_DEFAULT = 1;
+    public static final int AQUIFER_USED_WATER = 2;
+    public static final int AQUIFER_USED_LAVA = 3;
+    public static final int AQUIFER_MAX_STACK_OCTAVES = 16;
+    private static final int NOISE_FLAG_PURE_PERLIN = 1;
 
     private static final boolean AVAILABLE;
     private static final int ISA_MASK;
@@ -56,6 +66,7 @@ public final class PillowNativeSimd {
     private static final MethodHandle MH_PERLIN_SHIFTED_Y0;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_RANGE_BLEND_CONST;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_TRILINEAR_4X8X4;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_TRILINEAR_4X8X4_CLIPPED_Y;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_BITSTORAGE_UNPACK4;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_UPSCALE_4X8X4;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_UPSCALE_4X8X4_UNALIGNED_Y;
@@ -66,6 +77,11 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_CLIMATE_COLS_5D;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_BFS_DRAIN;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_PACK_LIGHT_NIBBLES;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_VOL;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_VOL_MASKED;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_SHIFTED_Y0;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_FILL_MIXED_AQUIFER;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_ORE_STAMP_SPHERES;
 
     static {
         boolean ok = false;
@@ -77,6 +93,7 @@ public final class PillowNativeSimd {
         MethodHandle mhShift = null;
         MethodHandle mhRangeBlend = null;
         MethodHandle mhTrilinear = null;
+        MethodHandle mhTrilinearClippedY = null;
         MethodHandle mhUnpack4 = null;
         MethodHandle mhUpscale484 = null;
         MethodHandle mhUpscale484Unal = null;
@@ -87,6 +104,11 @@ public final class PillowNativeSimd {
         MethodHandle mhClimate5d = null;
         MethodHandle mhLightBfs = null;
         MethodHandle mhPackLight = null;
+        MethodHandle mhNoiseStackVol = null;
+        MethodHandle mhNoiseStackVolMasked = null;
+        MethodHandle mhNoiseStackShift = null;
+        MethodHandle mhFillMixedAq = null;
+        MethodHandle mhOreStamp = null;
 
         if (!"false".equalsIgnoreCase(System.getProperty(DISABLE_PROP))) {
             try {
@@ -185,6 +207,26 @@ public final class PillowNativeSimd {
                         MemorySegment triSym = lookup.find("pillow_trilinear_interp_4x8x4").orElse(null);
                         if (triSym != null) {
                             mhTrilinear = linker.downcallHandle(triSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // cells
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // outSizeX
+                                    ValueLayout.JAVA_INT, // outSizeY
+                                    ValueLayout.JAVA_INT, // outSizeZ
+                                    ValueLayout.JAVA_INT, // cellSizeXCount
+                                    ValueLayout.JAVA_INT, // cellSizeYCount
+                                    ValueLayout.JAVA_INT, // cellSizeZCount
+                                    ValueLayout.JAVA_INT, // k1
+                                    ValueLayout.JAVA_INT, // l1
+                                    ValueLayout.JAVA_INT, // i2
+                                    ValueLayout.JAVA_INT, // offX
+                                    ValueLayout.JAVA_INT, // offY
+                                    ValueLayout.JAVA_INT // offZ
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment triClipSym = lookup.find("pillow_trilinear_interp_4x8x4_clipped_y").orElse(null);
+                        if (triClipSym != null) {
+                            mhTrilinearClippedY = linker.downcallHandle(triClipSym, FunctionDescriptor.ofVoid(
                                     ValueLayout.ADDRESS, // cells
                                     ValueLayout.ADDRESS, // out
                                     ValueLayout.JAVA_INT, // outSizeX
@@ -341,6 +383,97 @@ public final class PillowNativeSimd {
                             ), criticalHeap);
                         }
 
+                        MemorySegment nsVolSym = lookup.find("pillow_noise_stack_volume").orElse(null);
+                        if (nsVolSym != null) {
+                            mhNoiseStackVol = linker.downcallHandle(nsVolSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // raw
+                                    ValueLayout.ADDRESS, // stackDesc
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBX, stepBX, sizeX
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBY, stepBY, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBZ, stepBZ, sizeZ
+                                    ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // xzScale, yScale
+                                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT // amplitude, xOuter, zeroFirst
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment nsVolMaskSym = lookup.find("pillow_noise_stack_volume_masked").orElse(null);
+                        if (nsVolMaskSym != null) {
+                            mhNoiseStackVolMasked = linker.downcallHandle(nsVolMaskSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // raw
+                                    ValueLayout.ADDRESS, // stackDesc
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBX, stepBX, sizeX
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBY, stepBY, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBZ, stepBZ, sizeZ
+                                    ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // xzScale, yScale
+                                    ValueLayout.JAVA_FLOAT, // amplitude
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // colActiveCount, colActiveY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT // xOuter, zeroFirst
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment nsShiftSym = lookup.find("pillow_noise_stack_shifted_y0").orElse(null);
+                        if (nsShiftSym != null) {
+                            mhNoiseStackShift = linker.downcallHandle(nsShiftSym, FunctionDescriptor.ofVoid(
+                                    ValueLayout.ADDRESS, // xs
+                                    ValueLayout.ADDRESS, // zs
+                                    ValueLayout.ADDRESS, // out
+                                    ValueLayout.JAVA_INT, // count
+                                    ValueLayout.ADDRESS // stackDesc
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment oreSym = lookup.find("pillow_ore_stamp_spheres").orElse(null);
+                        if (oreSym != null) {
+                            mhOreStamp = linker.downcallHandle(oreSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // spheres, oreSize
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // xStart, yStart, zStart
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // sizeXZ, sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // clampMinX, clampMaxX
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // clampMinY, clampMaxY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // clampMinZ, clampMaxZ
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // baseSecX/Y/Z
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // secSpanX/Y/Z
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // sec0..3
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // sec4..7
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // singleSids, secAirState
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // targetSids, replSids, matchIndices, matchCount
+                                    ValueLayout.JAVA_FLOAT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // discardChance, rngState, airTable
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS // outUsedOrder, outUsedCount, outStatus
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment aqFillSym = lookup.find("pillow_fill_mixed_section_aquifer").orElse(null);
+                        if (aqFillSym != null) {
+                            mhFillMixedAq = linker.downcallHandle(aqFillSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // flatIds
+                                    ValueLayout.ADDRESS, // raw
+                                    ValueLayout.JAVA_INT, // sizeY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minBlockX/Y/Z
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // relYStart, relYEnd
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // airAboveY, skipSamplingAboveY
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // defaultId, waterId, lavaId
+                                    ValueLayout.JAVA_INT, // fluidFlags
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // lavaBoundary, lavaFluidLevel
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // globalFluidLevel, globalFluidKind, wayBelowMinY
+                                    ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, // rngSeedLo, rngSeedHi
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // minGridX/Y/Z
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // gridSizeX/Y/Z
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // aquiferLocX/Y/Z
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // aquiferFluidLevel, aquiferFluidKind
+                                    ValueLayout.ADDRESS, // surfaceLevelGrid
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // surfMinQX/Z, surfSizeX/Z
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // barrierStack, xzScale, yScale
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // floodedStack, xzScale, yScale
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // spreadStack, xzScale, yScale
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, // lavaStack, xzScale, yScale
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // hmDone, hmOceanOut, hmWorldOut
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // postProcessXyz, postProcessCap
+                                    ValueLayout.ADDRESS // cursorState
+                            ), criticalHeap);
+                        }
+
                         resolvedLookup = lookup;
                         ok = true;
                         if ((isa & ISA_AVX2) != 0) {
@@ -357,6 +490,7 @@ public final class PillowNativeSimd {
                 resolvedLookup = null;
                 mhRangeBlend = null;
                 mhTrilinear = null;
+                mhTrilinearClippedY = null;
                 mhUnpack4 = null;
                 mhUpscale484 = null;
                 mhUpscale484Unal = null;
@@ -367,6 +501,11 @@ public final class PillowNativeSimd {
                 mhClimate5d = null;
                 mhLightBfs = null;
                 mhPackLight = null;
+                mhNoiseStackVol = null;
+                mhNoiseStackVolMasked = null;
+                mhNoiseStackShift = null;
+                mhFillMixedAq = null;
+                mhOreStamp = null;
             }
         }
 
@@ -379,6 +518,7 @@ public final class PillowNativeSimd {
         MH_PERLIN_SHIFTED_Y0 = mhShift;
         MH_RANGE_BLEND_CONST = mhRangeBlend;
         MH_TRILINEAR_4X8X4 = mhTrilinear;
+        MH_TRILINEAR_4X8X4_CLIPPED_Y = mhTrilinearClippedY;
         MH_BITSTORAGE_UNPACK4 = mhUnpack4;
         MH_UPSCALE_4X8X4 = mhUpscale484;
         MH_UPSCALE_4X8X4_UNALIGNED_Y = mhUpscale484Unal;
@@ -389,6 +529,11 @@ public final class PillowNativeSimd {
         MH_CLIMATE_COLS_5D = mhClimate5d;
         MH_LIGHT_BFS_DRAIN = mhLightBfs;
         MH_PACK_LIGHT_NIBBLES = mhPackLight;
+        MH_NOISE_STACK_VOL = mhNoiseStackVol;
+        MH_NOISE_STACK_VOL_MASKED = mhNoiseStackVolMasked;
+        MH_NOISE_STACK_SHIFTED_Y0 = mhNoiseStackShift;
+        MH_FILL_MIXED_AQUIFER = mhFillMixedAq;
+        MH_ORE_STAMP_SPHERES = mhOreStamp;
     }
 
     static @org.jspecify.annotations.Nullable SymbolLookup symbolLookup() {
@@ -409,12 +554,20 @@ public final class PillowNativeSimd {
         return AVAILABLE && MH_TRILINEAR_4X8X4 != null;
     }
 
+    public static boolean hasTrilinear4x8x4ClippedY() {
+        return AVAILABLE && MH_TRILINEAR_4X8X4_CLIPPED_Y != null;
+    }
+
     /**
      * Profile-guided gate: AVX2 delivers ~2.1x over Java C2 for 4x8x4 trilinear interpolation,
      * while ARM64 Cortex-A72 NEON is memory-bound near parity (~0.97x) so non-AVX2 stays in Java.
      */
     public static boolean preferTrilinear4x8x4() {
         return AVAILABLE && MH_TRILINEAR_4X8X4 != null && (ISA_MASK & ISA_AVX2) != 0;
+    }
+
+    public static boolean preferTrilinear4x8x4ClippedY() {
+        return AVAILABLE && MH_TRILINEAR_4X8X4_CLIPPED_Y != null && (ISA_MASK & ISA_AVX2) != 0;
     }
 
     public static boolean hasBitStorageUnpack4() {
@@ -455,6 +608,490 @@ public final class PillowNativeSimd {
 
     public static boolean hasPackLightNibbles() {
         return AVAILABLE && MH_PACK_LIGHT_NIBBLES != null;
+    }
+
+    public static boolean hasNoiseStackVolume() {
+        return AVAILABLE && MH_NOISE_STACK_VOL != null;
+    }
+
+    public static boolean hasNoiseStackVolumeMasked() {
+        return AVAILABLE && MH_NOISE_STACK_VOL_MASKED != null;
+    }
+
+    public static boolean hasNoiseStackShiftedY0() {
+        return AVAILABLE && MH_NOISE_STACK_SHIFTED_Y0 != null;
+    }
+
+    public static boolean hasFillMixedSectionAquifer() {
+        return AVAILABLE && MH_FILL_MIXED_AQUIFER != null;
+    }
+
+    public static boolean hasOreStampSpheres() {
+        return AVAILABLE && MH_ORE_STAMP_SPHERES != null;
+    }
+
+    private static final long OCTAVE_STRIDE_BYTES = 18496L;
+
+    /**
+     * Opaque, immutable, GC-managed off-heap descriptor for multi-octave native noise stacks.
+     * Allocated on {@link Arena#ofAuto()} so native memory is automatically reclaimed when
+     * worlds unload or reload, and wrapped read-only after validating all permutation tables.
+     */
+    public static final class NoiseStackDesc {
+        private final MemorySegment segment;
+        private final int octaveCount;
+        private final boolean purePerlin;
+
+        private NoiseStackDesc(MemorySegment segment, int octaveCount, boolean purePerlin) {
+            this.segment = segment;
+            this.octaveCount = octaveCount;
+            this.purePerlin = purePerlin;
+        }
+
+        public int octaveCount() {
+            return this.octaveCount;
+        }
+
+        public boolean isPurePerlin() {
+            return this.purePerlin;
+        }
+    }
+
+    public static @org.jspecify.annotations.Nullable NoiseStackDesc allocateNoiseStackDesc(
+            int octaveCount,
+            double[] freqs, float[] amps,
+            double[] offX, double[] offY, double[] offZ,
+            float[] y0Smooth, int[] y0Floor,
+            int[][] perm512, float[][] permGx, float[][] permGy, float[][] permGz,
+            int[][] p0, int[][] p1, float[][] g4) {
+        return allocateNoiseStackDesc(octaveCount, freqs, amps, offX, offY, offZ, null,
+                y0Smooth, y0Floor, perm512, permGx, permGy, permGz, p0, p1, g4);
+    }
+
+    public static @org.jspecify.annotations.Nullable NoiseStackDesc allocateNoiseStackDesc(
+            int octaveCount,
+            double[] freqs, float[] amps,
+            double[] offX, double[] offY, double[] offZ,
+            double @org.jspecify.annotations.Nullable [] fudgeYScales,
+            float[] y0Smooth, int[] y0Floor,
+            int[][] perm512, float[][] permGx, float[][] permGy, float[][] permGz,
+            int[][] p0, int[][] p1, float[][] g4) {
+        if (!AVAILABLE || octaveCount <= 0 || octaveCount > MAX_NOISE_STACK_OCTAVES) {
+            return null;
+        }
+        Objects.requireNonNull(freqs, "freqs");
+        Objects.requireNonNull(amps, "amps");
+        Objects.requireNonNull(offX, "offX");
+        Objects.requireNonNull(offY, "offY");
+        Objects.requireNonNull(offZ, "offZ");
+        Objects.requireNonNull(y0Smooth, "y0Smooth");
+        Objects.requireNonNull(y0Floor, "y0Floor");
+        Objects.requireNonNull(perm512, "perm512");
+        Objects.requireNonNull(permGx, "permGx");
+        Objects.requireNonNull(permGy, "permGy");
+        Objects.requireNonNull(permGz, "permGz");
+        Objects.requireNonNull(p0, "p0");
+        Objects.requireNonNull(p1, "p1");
+        Objects.requireNonNull(g4, "g4");
+        if (freqs.length < octaveCount || amps.length < octaveCount
+                || offX.length < octaveCount || offY.length < octaveCount || offZ.length < octaveCount
+                || (fudgeYScales != null && fudgeYScales.length < octaveCount)
+                || y0Smooth.length < octaveCount || y0Floor.length < octaveCount
+                || perm512.length < octaveCount || permGx.length < octaveCount
+                || permGy.length < octaveCount || permGz.length < octaveCount
+                || p0.length < octaveCount || p1.length < octaveCount || g4.length < octaveCount) {
+            throw new IllegalArgumentException("Octave array lengths too small for allocateNoiseStackDesc");
+        }
+        long totalBytes = 8L + (long) octaveCount * OCTAVE_STRIDE_BYTES;
+        MemorySegment seg = Arena.ofAuto().allocate(totalBytes, 16L);
+        seg.set(ValueLayout.JAVA_INT, 0L, octaveCount);
+        boolean purePerlin = true;
+        // Single-pass copy-and-validate into private off-heap memory eliminates any TOCTOU concurrent mutation window.
+        for (int o = 0; o < octaveCount; ++o) {
+            int[] p512 = Objects.requireNonNull(perm512[o], "perm512[o]");
+            float[] gx = Objects.requireNonNull(permGx[o], "permGx[o]");
+            float[] gy = Objects.requireNonNull(permGy[o], "permGy[o]");
+            float[] gz = Objects.requireNonNull(permGz[o], "permGz[o]");
+            int[] tp0 = Objects.requireNonNull(p0[o], "p0[o]");
+            int[] tp1 = Objects.requireNonNull(p1[o], "p1[o]");
+            float[] tg4 = Objects.requireNonNull(g4[o], "g4[o]");
+            if (p512.length < 512 || gx.length < 512 || gy.length < 512 || gz.length < 512
+                    || tp0.length < 257 || tp1.length < 257 || tg4.length < 2048) {
+                throw new IllegalArgumentException("Octave table too small at octave " + o);
+            }
+            double fudgeVal = fudgeYScales != null ? fudgeYScales[o] : 0.0D;
+            if (!(fudgeVal == 0.0D)) {
+                purePerlin = false;
+            }
+            long base = 8L + (long) o * OCTAVE_STRIDE_BYTES;
+            seg.set(ValueLayout.JAVA_DOUBLE, base + 0L, freqs[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE, base + 8L, offX[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE, base + 16L, offY[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE, base + 24L, offZ[o]);
+            seg.set(ValueLayout.JAVA_DOUBLE, base + 32L, fudgeVal);
+            seg.set(ValueLayout.JAVA_FLOAT, base + 40L, amps[o]);
+            seg.set(ValueLayout.JAVA_FLOAT, base + 44L, y0Smooth[o]);
+            seg.set(ValueLayout.JAVA_INT, base + 48L, y0Floor[o]);
+            seg.set(ValueLayout.JAVA_INT, base + 52L, 0);
+            for (int i = 0; i < 512; ++i) {
+                int v = p512[i];
+                if ((v & ~255) != 0) {
+                    throw new IllegalArgumentException("perm512 value out of [0..255] at octave " + o + " index " + i);
+                }
+                seg.set(ValueLayout.JAVA_INT, base + 56L + ((long) i << 2), v);
+            }
+            MemorySegment.copy(gx, 0, seg, ValueLayout.JAVA_FLOAT, base + 2104L, 512);
+            MemorySegment.copy(gy, 0, seg, ValueLayout.JAVA_FLOAT, base + 4152L, 512);
+            MemorySegment.copy(gz, 0, seg, ValueLayout.JAVA_FLOAT, base + 6200L, 512);
+            for (int i = 0; i < 257; ++i) {
+                int v0 = tp0[i];
+                int v1 = tp1[i];
+                if ((v0 & ~255) != 0 || (v1 & ~255) != 0) {
+                    throw new IllegalArgumentException("p0/p1 value out of [0..255] at octave " + o + " index " + i);
+                }
+                seg.set(ValueLayout.JAVA_INT, base + 8248L + ((long) i << 2), v0);
+                seg.set(ValueLayout.JAVA_INT, base + 9276L + ((long) i << 2), v1);
+            }
+            MemorySegment.copy(tg4, 0, seg, ValueLayout.JAVA_FLOAT, base + 10304L, 2048);
+        }
+        seg.set(ValueLayout.JAVA_INT, 4L, purePerlin ? NOISE_FLAG_PURE_PERLIN : 0);
+        return new NoiseStackDesc(seg.asReadOnly(), octaveCount, purePerlin);
+    }
+
+    public static void noiseStackVolume(
+            float[] raw, NoiseStackDesc stackDesc,
+            int minBX, int stepBX, int sizeX,
+            int minBY, int stepBY, int sizeY,
+            int minBZ, int stepBZ, int sizeZ,
+            double xzScale, double yScale, float amplitude, boolean xOuter) {
+        noiseStackVolume(raw, stackDesc, minBX, stepBX, sizeX, minBY, stepBY, sizeY, minBZ, stepBZ, sizeZ,
+                xzScale, yScale, amplitude, xOuter, false);
+    }
+
+    public static void noiseStackVolume(
+            float[] raw, NoiseStackDesc stackDesc,
+            int minBX, int stepBX, int sizeX,
+            int minBY, int stepBY, int sizeY,
+            int minBZ, int stepBZ, int sizeZ,
+            double xzScale, double yScale, float amplitude, boolean xOuter, boolean zeroFirst) {
+        if (!AVAILABLE || MH_NOISE_STACK_VOL == null) {
+            throw new IllegalStateException("PillowNativeSimd noiseStackVolume is not available");
+        }
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(stackDesc, "stackDesc");
+        if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0 || sizeX > 64 || sizeZ > 64 || sizeY > 512) {
+            throw new IllegalArgumentException("Invalid noiseStackVolume dimensions");
+        }
+        long vol = (long) sizeX * (long) sizeY * (long) sizeZ;
+        if (vol > raw.length || vol > MAX_CRITICAL_VOLUME
+                || vol * (long) stackDesc.octaveCount > MAX_CRITICAL_NOISE_STACK_WORK) {
+            throw new IllegalArgumentException("Volume or octave work exceeds bounds: vol=" + vol + " octaves=" + stackDesc.octaveCount);
+        }
+        try {
+            MH_NOISE_STACK_VOL.invokeExact(
+                    MemorySegment.ofArray(raw), stackDesc.segment,
+                    minBX, stepBX, sizeX,
+                    minBY, stepBY, sizeY,
+                    minBZ, stepBZ, sizeZ,
+                    xzScale, yScale, amplitude, xOuter ? 1 : 0, zeroFirst ? 1 : 0);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_noise_stack_volume failed", t);
+        }
+    }
+
+    public static void noiseStackVolumeMasked(
+            float[] raw, NoiseStackDesc stackDesc,
+            int minBX, int stepBX, int sizeX,
+            int minBY, int stepBY, int sizeY,
+            int minBZ, int stepBZ, int sizeZ,
+            double xzScale, double yScale, float amplitude,
+            ActiveMask activeMask, boolean xOuter, boolean zeroFirst) {
+        if (!AVAILABLE || MH_NOISE_STACK_VOL_MASKED == null) {
+            throw new IllegalStateException("PillowNativeSimd noiseStackVolumeMasked is not available");
+        }
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(stackDesc, "stackDesc");
+        Objects.requireNonNull(activeMask, "activeMask");
+        if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0 || sizeX > 64 || sizeZ > 64 || sizeY > 512) {
+            throw new IllegalArgumentException("Invalid noiseStackVolumeMasked dimensions");
+        }
+        if (Thread.currentThread() != activeMask.owner) {
+            throw new IllegalStateException("ActiveMask is thread-confined");
+        }
+        if (activeMask.sizeX != sizeX || activeMask.sizeY != sizeY || activeMask.sizeZ != sizeZ) {
+            throw new IllegalArgumentException("ActiveMask dimensions do not match volume");
+        }
+        long vol = (long) sizeX * (long) sizeY * (long) sizeZ;
+        if (vol > raw.length || vol > MAX_CRITICAL_VOLUME
+                || vol * (long) stackDesc.octaveCount > MAX_CRITICAL_NOISE_STACK_WORK) {
+            throw new IllegalArgumentException("Masked volume or octave work exceeds bounds: vol=" + vol + " octaves=" + stackDesc.octaveCount);
+        }
+        try {
+            MH_NOISE_STACK_VOL_MASKED.invokeExact(
+                    MemorySegment.ofArray(raw), stackDesc.segment,
+                    minBX, stepBX, sizeX,
+                    minBY, stepBY, sizeY,
+                    minBZ, stepBZ, sizeZ,
+                    xzScale, yScale, amplitude,
+                    MemorySegment.ofArray(activeMask.counts),
+                    MemorySegment.ofArray(activeMask.activeY),
+                    xOuter ? 1 : 0, zeroFirst ? 1 : 0);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_noise_stack_volume_masked failed", t);
+        }
+    }
+
+    public static int oreStampSpheres(
+            double[] spheres, int oreSize,
+            int xStart, int yStart, int zStart, int sizeXZ, int sizeY,
+            int clampMinX, int clampMaxX, int clampMinY, int clampMaxY, int clampMinZ, int clampMaxZ,
+            int baseSecX, int baseSecY, int baseSecZ, int secSpanX, int secSpanY, int secSpanZ,
+            short @org.jspecify.annotations.Nullable [][] secFlats,
+            int[] singleSids, byte[] secAirState,
+            short[] targetSids, short[] replSids, byte[] matchIndices, int matchCount,
+            float discardChance, long @org.jspecify.annotations.Nullable [] rngState,
+            byte @org.jspecify.annotations.Nullable [] airTable,
+            byte[] outUsedOrder, int[] outUsedCount, int[] outStatus) {
+        if (!AVAILABLE || MH_ORE_STAMP_SPHERES == null) {
+            throw new IllegalStateException("PillowNativeSimd oreStampSpheres is not available");
+        }
+        Objects.requireNonNull(spheres, "spheres");
+        Objects.requireNonNull(secFlats, "secFlats");
+        Objects.requireNonNull(singleSids, "singleSids");
+        Objects.requireNonNull(secAirState, "secAirState");
+        Objects.requireNonNull(targetSids, "targetSids");
+        Objects.requireNonNull(replSids, "replSids");
+        Objects.requireNonNull(matchIndices, "matchIndices");
+        Objects.requireNonNull(outUsedOrder, "outUsedOrder");
+        Objects.requireNonNull(outUsedCount, "outUsedCount");
+        Objects.requireNonNull(outStatus, "outStatus");
+        boolean checkAirExposure = discardChance > 0.0F;
+        boolean probabilisticAir = discardChance > 0.0F && discardChance < 1.0F;
+        if (oreSize <= 0 || oreSize > 128 || spheres.length < oreSize * 4
+                || sizeXZ < 0 || sizeY < 0
+                || matchCount <= 0 || matchCount > 32
+                || targetSids.length < matchCount || replSids.length < matchCount || matchIndices.length < matchCount
+                || secFlats.length < 8 || singleSids.length < 8 || secAirState.length < 8
+                || outUsedOrder.length < 256 || outUsedCount.length < 8 || outStatus.length < 2
+                || (checkAirExposure && (airTable == null || airTable.length < 65536))
+                || (probabilisticAir && (rngState == null || rngState.length < 2))) {
+            throw new IllegalArgumentException("Invalid arguments for oreStampSpheres");
+        }
+        for (int m = 0; m < matchCount; ++m) {
+            int mi = matchIndices[m] & 0xFF;
+            if (mi >= 32) {
+                throw new IllegalArgumentException("matchIndices[" + m + "] out of range [0..31]: " + mi);
+            }
+        }
+        if (secSpanX <= 0 || secSpanY <= 0 || secSpanZ <= 0) {
+            throw new IllegalArgumentException("Invalid non-positive section span for oreStampSpheres");
+        }
+        int numSecs = Math.multiplyExact(Math.multiplyExact(secSpanX, secSpanY), secSpanZ);
+        if (numSecs > 8) {
+            throw new IllegalArgumentException("Invalid section span for oreStampSpheres: " + numSecs);
+        }
+        for (int s = 0; s < numSecs; ++s) {
+            if (secFlats[s] != null && secFlats[s].length < 4096) {
+                throw new IllegalArgumentException("Flat section array too small: " + secFlats[s].length);
+            }
+            if (singleSids[s] < -1 || singleSids[s] > 65534) {
+                throw new IllegalArgumentException("Invalid singleSids[" + s + "]: " + singleSids[s]);
+            }
+        }
+        MemorySegment s0 = secFlats[0] != null ? MemorySegment.ofArray(secFlats[0]) : MemorySegment.NULL;
+        MemorySegment s1 = secFlats[1] != null ? MemorySegment.ofArray(secFlats[1]) : MemorySegment.NULL;
+        MemorySegment s2 = secFlats[2] != null ? MemorySegment.ofArray(secFlats[2]) : MemorySegment.NULL;
+        MemorySegment s3 = secFlats[3] != null ? MemorySegment.ofArray(secFlats[3]) : MemorySegment.NULL;
+        MemorySegment s4 = secFlats[4] != null ? MemorySegment.ofArray(secFlats[4]) : MemorySegment.NULL;
+        MemorySegment s5 = secFlats[5] != null ? MemorySegment.ofArray(secFlats[5]) : MemorySegment.NULL;
+        MemorySegment s6 = secFlats[6] != null ? MemorySegment.ofArray(secFlats[6]) : MemorySegment.NULL;
+        MemorySegment s7 = secFlats[7] != null ? MemorySegment.ofArray(secFlats[7]) : MemorySegment.NULL;
+        MemorySegment rngSeg = probabilisticAir ? MemorySegment.ofArray(rngState) : MemorySegment.NULL;
+        MemorySegment airSeg = checkAirExposure ? MemorySegment.ofArray(airTable) : MemorySegment.NULL;
+        try {
+            return (int) MH_ORE_STAMP_SPHERES.invokeExact(
+                    MemorySegment.ofArray(spheres), oreSize,
+                    xStart, yStart, zStart, sizeXZ, sizeY,
+                    clampMinX, clampMaxX, clampMinY, clampMaxY, clampMinZ, clampMaxZ,
+                    baseSecX, baseSecY, baseSecZ, secSpanX, secSpanY, secSpanZ,
+                    s0, s1, s2, s3, s4, s5, s6, s7,
+                    MemorySegment.ofArray(singleSids),
+                    MemorySegment.ofArray(secAirState),
+                    MemorySegment.ofArray(targetSids),
+                    MemorySegment.ofArray(replSids),
+                    MemorySegment.ofArray(matchIndices),
+                    matchCount,
+                    discardChance,
+                    rngSeg,
+                    airSeg,
+                    MemorySegment.ofArray(outUsedOrder),
+                    MemorySegment.ofArray(outUsedCount),
+                    MemorySegment.ofArray(outStatus));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_ore_stamp_spheres failed", t);
+        }
+    }
+
+    public static void noiseStackShiftedY0(
+            double[] xs, double[] zs, float[] out, int count, NoiseStackDesc stackDesc) {
+        if (!AVAILABLE || MH_NOISE_STACK_SHIFTED_Y0 == null) {
+            throw new IllegalStateException("PillowNativeSimd noiseStackShiftedY0 is not available");
+        }
+        Objects.requireNonNull(xs, "xs");
+        Objects.requireNonNull(zs, "zs");
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(stackDesc, "stackDesc");
+        if (count <= 0 || count > xs.length || count > zs.length || count > out.length
+                || count > MAX_CRITICAL_SHIFTED
+                || (long) count * (long) stackDesc.octaveCount > MAX_CRITICAL_SHIFTED_WORK) {
+            throw new IllegalArgumentException("Invalid count or octave work for noiseStackShiftedY0: count=" + count + " octaves=" + stackDesc.octaveCount);
+        }
+        try {
+            MH_NOISE_STACK_SHIFTED_Y0.invokeExact(
+                    MemorySegment.ofArray(xs), MemorySegment.ofArray(zs), MemorySegment.ofArray(out),
+                    count, stackDesc.segment);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_noise_stack_shifted_y0 failed", t);
+        }
+    }
+
+    public static int fillMixedSectionAquifer(
+            short[] flatIds, float[] raw, int sizeY,
+            int minBlockX, int minBlockY, int minBlockZ,
+            int relYStart, int relYEnd, int airAboveY, int skipSamplingAboveY,
+            int defaultId, int waterId, int lavaId, int fluidFlags,
+            int lavaBoundary, int lavaFluidLevel, int globalFluidLevel, int globalFluidKind,
+            int wayBelowMinY,
+            long rngSeedLo, long rngSeedHi,
+            int minGridX, int minGridY, int minGridZ,
+            int gridSizeX, int gridSizeY, int gridSizeZ,
+            int[] aquiferLocX, int[] aquiferLocY, int[] aquiferLocZ,
+            int[] aquiferFluidLevel, byte[] aquiferFluidKind,
+            int @org.jspecify.annotations.Nullable [] surfaceLevelGrid,
+            int surfMinQX, int surfMinQZ, int surfSizeX, int surfSizeZ,
+            NoiseStackDesc barrierStack, double barrierXzScale, double barrierYScale,
+            @org.jspecify.annotations.Nullable NoiseStackDesc floodedStack, double floodedXzScale, double floodedYScale,
+            @org.jspecify.annotations.Nullable NoiseStackDesc spreadStack, double spreadXzScale, double spreadYScale,
+            @org.jspecify.annotations.Nullable NoiseStackDesc lavaStack, double lavaXzScale, double lavaYScale,
+            byte[] hmDone, int[] hmOceanOut, int[] hmWorldOut,
+            int[] postProcessXyz, int postProcessCap, int[] cursorState) {
+        if (!AVAILABLE || MH_FILL_MIXED_AQUIFER == null) {
+            throw new IllegalStateException("PillowNativeSimd fillMixedSectionAquifer is not available");
+        }
+        Objects.requireNonNull(flatIds, "flatIds");
+        Objects.requireNonNull(raw, "raw");
+        Objects.requireNonNull(aquiferLocX, "aquiferLocX");
+        Objects.requireNonNull(aquiferLocY, "aquiferLocY");
+        Objects.requireNonNull(aquiferLocZ, "aquiferLocZ");
+        Objects.requireNonNull(aquiferFluidLevel, "aquiferFluidLevel");
+        Objects.requireNonNull(aquiferFluidKind, "aquiferFluidKind");
+        Objects.requireNonNull(barrierStack, "barrierStack");
+        Objects.requireNonNull(hmDone, "hmDone");
+        Objects.requireNonNull(hmOceanOut, "hmOceanOut");
+        Objects.requireNonNull(hmWorldOut, "hmWorldOut");
+        Objects.requireNonNull(postProcessXyz, "postProcessXyz");
+        Objects.requireNonNull(cursorState, "cursorState");
+        if (flatIds.length < 4096 || sizeY <= 0 || relYStart < 0 || relYEnd >= sizeY || relYStart > relYEnd
+                || (relYEnd - relYStart) >= 16
+                || (Math.addExact(minBlockY, relYStart) >> 4) != (Math.addExact(minBlockY, relYEnd) >> 4)
+                || Math.multiplyExact(256, sizeY) > raw.length
+                || defaultId < 0 || defaultId > 65535 || waterId < 0 || waterId > 65535 || lavaId < 0 || lavaId > 65535
+                || globalFluidKind < 0 || globalFluidKind > 2
+                || hmDone.length < 256 || hmOceanOut.length < 256 || hmWorldOut.length < 256
+                || postProcessCap < 0 || Math.multiplyExact(postProcessCap, 3) > postProcessXyz.length
+                || cursorState.length < AQUIFER_CURSOR_LEN) {
+            throw new IllegalArgumentException("Invalid buffer bounds for fillMixedSectionAquifer");
+        }
+        if (!barrierStack.purePerlin || barrierStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES) {
+            throw new IllegalArgumentException("barrierStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (floodedStack != null && (!floodedStack.purePerlin || floodedStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("floodedStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (spreadStack != null && (!spreadStack.purePerlin || spreadStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("spreadStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (lavaStack != null && (!lavaStack.purePerlin || lavaStack.octaveCount > AQUIFER_MAX_STACK_OCTAVES)) {
+            throw new IllegalArgumentException("lavaStack must be pure Perlin with <= " + AQUIFER_MAX_STACK_OCTAVES + " octaves");
+        }
+        if (gridSizeX <= 0 || gridSizeY <= 0 || gridSizeZ <= 0) {
+            throw new IllegalArgumentException("Invalid non-positive aquifer grid dimensions");
+        }
+        int gridTotal = Math.multiplyExact(Math.multiplyExact(gridSizeX, gridSizeY), gridSizeZ);
+        if (gridTotal > aquiferLocX.length || gridTotal > aquiferLocY.length
+                || gridTotal > aquiferLocZ.length || gridTotal > aquiferFluidLevel.length
+                || gridTotal > aquiferFluidKind.length) {
+            throw new IllegalArgumentException("Invalid aquifer grid bounds");
+        }
+        // Validate mutable cursorState before passing to critical native code
+        int cz = cursorState[0];
+        int cx = cursorState[1];
+        int cry = cursorState[2];
+        int cNonEmpty = cursorState[3];
+        int cFluid = cursorState[4];
+        int cTickB = cursorState[5];
+        int cTickF = cursorState[6];
+        int cUsedOrder = cursorState[7];
+        int cPpCount = cursorState[8];
+        if (cz < 0 || cz >= 16 || cx < 0 || cx >= 16 || cry < relYStart || cry > relYEnd
+                || cNonEmpty < 0 || cNonEmpty > 4096 || cFluid < 0 || cFluid > 4096
+                || cTickB < 0 || cTickB > 4096 || cTickF < 0 || cTickF > 4096
+                || cPpCount < 0 || cPpCount > postProcessCap
+                || (cUsedOrder & ~0xFFFF) != 0) {
+            throw new IllegalArgumentException("Invalid cursorState for fillMixedSectionAquifer");
+        }
+        int ucnt = cUsedOrder & 15;
+        if (ucnt > 3) {
+            throw new IllegalArgumentException("Invalid cursorState usedOrder count: " + ucnt);
+        }
+        int uSeen = 0;
+        for (int ui = 0; ui < 3; ++ui) {
+            int uk = (cUsedOrder >>> (4 + ui * 4)) & 15;
+            if (ui < ucnt) {
+                if (uk < AQUIFER_USED_DEFAULT || uk > AQUIFER_USED_LAVA || (uSeen & (1 << uk)) != 0) {
+                    throw new IllegalArgumentException("Invalid cursorState usedOrder entry: " + uk);
+                }
+                uSeen |= (1 << uk);
+            } else if (uk != 0) {
+                throw new IllegalArgumentException("Non-zero trailing nibble in cursorState usedOrder");
+            }
+        }
+        MemorySegment surfSeg = MemorySegment.NULL;
+        int effSurfSizeX = 0;
+        int effSurfSizeZ = 0;
+        if (surfaceLevelGrid != null) {
+            if (surfSizeX <= 0 || surfSizeZ <= 0 || Math.multiplyExact(surfSizeX, surfSizeZ) > surfaceLevelGrid.length) {
+                throw new IllegalArgumentException("Invalid surfaceLevelGrid dimensions");
+            }
+            surfSeg = MemorySegment.ofArray(surfaceLevelGrid);
+            effSurfSizeX = surfSizeX;
+            effSurfSizeZ = surfSizeZ;
+        }
+        MemorySegment fSeg = floodedStack != null ? floodedStack.segment : MemorySegment.NULL;
+        MemorySegment sSeg = spreadStack != null ? spreadStack.segment : MemorySegment.NULL;
+        MemorySegment lSeg = lavaStack != null ? lavaStack.segment : MemorySegment.NULL;
+        try {
+            return (int) MH_FILL_MIXED_AQUIFER.invokeExact(
+                    MemorySegment.ofArray(flatIds), MemorySegment.ofArray(raw), sizeY,
+                    minBlockX, minBlockY, minBlockZ,
+                    relYStart, relYEnd, airAboveY, skipSamplingAboveY,
+                    defaultId, waterId, lavaId, fluidFlags,
+                    lavaBoundary, lavaFluidLevel, globalFluidLevel, globalFluidKind, wayBelowMinY,
+                    rngSeedLo, rngSeedHi,
+                    minGridX, minGridY, minGridZ,
+                    gridSizeX, gridSizeY, gridSizeZ,
+                    MemorySegment.ofArray(aquiferLocX), MemorySegment.ofArray(aquiferLocY), MemorySegment.ofArray(aquiferLocZ),
+                    MemorySegment.ofArray(aquiferFluidLevel), MemorySegment.ofArray(aquiferFluidKind),
+                    surfSeg, surfMinQX, surfMinQZ, effSurfSizeX, effSurfSizeZ,
+                    barrierStack.segment, barrierXzScale, barrierYScale,
+                    fSeg, floodedXzScale, floodedYScale,
+                    sSeg, spreadXzScale, spreadYScale,
+                    lSeg, lavaXzScale, lavaYScale,
+                    MemorySegment.ofArray(hmDone), MemorySegment.ofArray(hmOceanOut), MemorySegment.ofArray(hmWorldOut),
+                    MemorySegment.ofArray(postProcessXyz), postProcessCap, MemorySegment.ofArray(cursorState));
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_fill_mixed_section_aquifer failed", t);
+        }
     }
 
     public static int isaMask() {
@@ -959,6 +1596,57 @@ public final class PillowNativeSimd {
                     k1, l1, i2, offX, offY, offZ);
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_trilinear_interp_4x8x4 failed", t);
+        }
+    }
+
+    public static void trilinearInterp4x8x4ClippedY(
+            float[] cells, float[] out,
+            int outSizeX, int outSizeY, int outSizeZ,
+            int cellSizeXCount, int cellSizeYCount, int cellSizeZCount,
+            int k1, int l1, int i2,
+            int offX, int offY, int offZ) {
+        if (!AVAILABLE || MH_TRILINEAR_4X8X4_CLIPPED_Y == null) {
+            throw new IllegalStateException("PillowNativeSimd trilinearInterp4x8x4ClippedY is not available");
+        }
+        Objects.requireNonNull(cells, "cells");
+        Objects.requireNonNull(out, "out");
+        if (cells == out) {
+            throw new IllegalArgumentException("cells and out arrays must not alias");
+        }
+        if (outSizeX < 0 || outSizeY < 0 || outSizeZ < 0
+                || cellSizeXCount < 0 || cellSizeYCount < 0 || cellSizeZCount < 0
+                || k1 < 0 || l1 < 0 || i2 < 0
+                || offX < 0 || offY < -7 || offY > outSizeY || offZ < 0) {
+            throw new IllegalArgumentException("Invalid dimension or offset for trilinearInterp4x8x4ClippedY");
+        }
+        if (k1 == 0 || l1 == 0 || i2 == 0) {
+            return;
+        }
+        if (k1 > cellSizeXCount || l1 > cellSizeYCount || i2 > cellSizeZCount) {
+            throw new IllegalArgumentException("Cell counts exceed cell grid dimensions");
+        }
+        int cellTotal = Math.multiplyExact(Math.multiplyExact(cellSizeXCount, cellSizeYCount), cellSizeZCount);
+        int outTotal = Math.multiplyExact(Math.multiplyExact(outSizeX, outSizeY), outSizeZ);
+        if (outTotal > MAX_CRITICAL_VOLUME) {
+            throw new IllegalArgumentException("Trilinear clipped volume exceeds critical downcall bound: " + outTotal);
+        }
+        if (cells.length < cellTotal || out.length < outTotal) {
+            throw new IllegalArgumentException("Array length too small for trilinearInterp4x8x4ClippedY");
+        }
+        if ((long) offX + (long) k1 * 4L > (long) outSizeX
+                || (long) offY + (long) l1 * 8L > (long) outSizeY + 7L
+                || (long) offZ + (long) i2 * 4L > (long) outSizeZ) {
+            throw new IllegalArgumentException("Trilinear clipped cell region out of output bounds");
+        }
+        try {
+            MH_TRILINEAR_4X8X4_CLIPPED_Y.invokeExact(
+                    MemorySegment.ofArray(cells),
+                    MemorySegment.ofArray(out),
+                    outSizeX, outSizeY, outSizeZ,
+                    cellSizeXCount, cellSizeYCount, cellSizeZCount,
+                    k1, l1, i2, offX, offY, offZ);
+        } catch (Throwable t) {
+            throw new IllegalStateException("pillow_trilinear_interp_4x8x4_clipped_y failed", t);
         }
     }
 

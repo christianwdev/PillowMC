@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java b/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java
-index 7e56073..da8029f 100644
+index 7e56073..d444d7d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/rule/OreVeinRule.java
-@@ -31,33 +31,124 @@ public record OreVeinRule(BlockState oreBlock, BlockState rawOreBlock, BlockStat
+@@ -31,34 +31,137 @@ public record OreVeinRule(BlockState oreBlock, BlockState rawOreBlock, BlockStat
      @Override
      public RuleEvaluator compile(MaterialRuleContext context) {
          if (SharedConstants.DEBUG_DISABLE_ORE_VEINS) {
@@ -11,6 +11,10 @@ index 7e56073..da8029f 100644
 -            };
 +            return RuleEvaluator.NEVER;
          } else {
++            RuleEvaluator cached = context.getCachedOreVein(this);
++            if (cached != null) {
++                return cached;
++            }
              BlockState blockstate = SharedConstants.DEBUG_ORE_VEINS ? Blocks.AIR.defaultBlockState() : null;
 -            MaterialRules.DensityGetter materialrules_densitygetter = context.getDensitiesInChunk(this.density, true);
 -            MaterialRules.DensityGetter materialrules_densitygetter1 = context.getDensitiesInChunk(this.richness, true);
@@ -19,6 +23,11 @@ index 7e56073..da8029f 100644
 +            if (!SharedConstants.DEBUG_ORE_VEINS) {
 +                float constDensity = densitySampler.constantValueForVolume(vol);
 +                if (!Float.isNaN(constDensity) && constDensity <= 0.0F) {
++                    context.putCachedOreVein(this, RuleEvaluator.NEVER);
++                    return RuleEvaluator.NEVER;
++                }
++                if (densitySampler.checkRangeCoarse(vol, Float.NEGATIVE_INFINITY, 0.0F) == 1) {
++                    context.putCachedOreVein(this, RuleEvaluator.NEVER);
 +                    return RuleEvaluator.NEVER;
 +                }
 +            }
@@ -60,6 +69,7 @@ index 7e56073..da8029f 100644
 +                }
 +            }
 +            if (activeMinY > activeMaxY && !SharedConstants.DEBUG_ORE_VEINS) {
++                context.putCachedOreVein(this, RuleEvaluator.NEVER);
 +                return RuleEvaluator.NEVER;
 +            }
 +            if (SharedConstants.DEBUG_ORE_VEINS) {
@@ -87,7 +97,7 @@ index 7e56073..da8029f 100644
 +                    positionalrandomfactory instanceof net.minecraft.world.level.levelgen.XoroshiroRandomSource.XoroshiroPositionalRandomFactory xf ? xf : null;
 +            final net.minecraft.world.level.levelgen.XoroshiroRandomSource reuseRng =
 +                    xprf != null ? new net.minecraft.world.level.levelgen.XoroshiroRandomSource(1L, 1L) : null;
-+            return new RuleEvaluator() {
++            RuleEvaluator result = new RuleEvaluator() {
 +                @Override
 +                public BlockState tryApply(int i, int j, int k) {
 +                    float f;
@@ -113,13 +123,13 @@ index 7e56073..da8029f 100644
 +                        RandomSource randomsource = xprf != null
 +                                ? xprf.atInto(i, j, k, reuseRng)
 +                                : positionalrandomfactory.at(i, j, k);
-+
+ 
+-                        return randomsource.nextFloat() < f1 && materialrules_densitygetter2.get() < 0.0F ? (randomsource.nextFloat() < this.rawOreChance ? this.rawOreBlock : this.oreBlock) : blockstate1;
 +                        if (randomsource.nextFloat() > f) {
 +                            return blockstate;
 +                        } else {
 +                            float f1 = materialrules_densitygetter1.get();
- 
--                        return randomsource.nextFloat() < f1 && materialrules_densitygetter2.get() < 0.0F ? (randomsource.nextFloat() < this.rawOreChance ? this.rawOreBlock : this.oreBlock) : blockstate1;
++
 +                            return randomsource.nextFloat() < f1 && materialrules_densitygetter2.get() < 0.0F ? (randomsource.nextFloat() < OreVeinRule.this.rawOreChance ? OreVeinRule.this.rawOreBlock : OreVeinRule.this.oreBlock) : blockstate1;
 +                        }
                      }
@@ -140,5 +150,8 @@ index 7e56073..da8029f 100644
 +                    return false;
 +                }
              };
++            context.putCachedOreVein(this, result);
++            return result;
          }
      }
+ 

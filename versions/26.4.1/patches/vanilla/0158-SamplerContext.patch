@@ -1,10 +1,16 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-index e34435f..87d2cd9 100644
+index e34435f..e16b02f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-@@ -17,6 +17,13 @@ public class SamplerContext {
+@@ -14,9 +14,19 @@ public class SamplerContext {
+ 
+     public static final SamplerContext EMPTY_UNCACHED = new SamplerContext(ContextMap.EMPTY, DensityBufferArena.GLOBAL, false);
+     private static final int CACHE_SIZE_STEP = 16;
++    private record LocalPoolHandle(Thread owner, DensityBufferArena.GlobalLocalPool pool) {}
++
      private final ContextMap userFields;
      private final DensityBufferArena bufferArena;
++    private @Nullable LocalPoolHandle cachedLocalPool;
      private SamplerContext.CacheCell @Nullable [] cacheCells;
 +    // PillowMC: 2-slot coarse-cell cache shared between InterpolatedFunction.checkRangeCoarse and sampleWithBlockStep
 +    private @Nullable DensitySampler coarseSampler0;
@@ -16,10 +22,27 @@ index e34435f..87d2cd9 100644
  
      private SamplerContext(ContextMap userFields, DensityBufferArena bufferArena, boolean enableCaches) {
          this.userFields = userFields;
-@@ -40,6 +47,41 @@ public class SamplerContext {
-         return this.bufferArena.acquire(volume.size());
+@@ -37,7 +47,55 @@ public class SamplerContext {
      }
  
+     public ScopedDensityBuffer acquireBuffer(DensityVolume volume) {
+-        return this.bufferArena.acquire(volume.size());
++        DensityBufferArena arena = this.bufferArena;
++        if (this.cacheCells != null && (arena == DensityBufferArena.GLOBAL || arena.getClass() == DensityBufferPool.class)) {
++            Thread cur = Thread.currentThread();
++            LocalPoolHandle h = this.cachedLocalPool;
++            DensityBufferArena.GlobalLocalPool lp;
++            if (h != null && h.owner == cur && !h.pool.evicted) {
++                lp = h.pool;
++            } else {
++                lp = DensityBufferArena.currentGlobalPool();
++                this.cachedLocalPool = new LocalPoolHandle(cur, lp);
++            }
++            return lp.acquire(DensityBufferArena.GLOBAL, volume.size());
++        }
++        return arena.acquire(volume.size());
++    }
++
 +    public float @Nullable [] getOrSampleCoarse(DensitySampler input, DensityVolume cellVol) {
 +        if (this.cacheCells == null) {
 +            return null;
@@ -53,12 +76,10 @@ index e34435f..87d2cd9 100644
 +    /** The owning NoiseChunk has finished terrain, surface and carving work. */
 +    public void releaseCachedBuffers() {
 +        this.clearCaches();
-+    }
-+
+     }
+ 
      private SamplerContext.@Nullable CacheCell getCacheCell(int cacheId) {
-         if (this.cacheCells == null) {
-             return null;
-@@ -49,7 +91,7 @@ public class SamplerContext {
+@@ -49,7 +107,7 @@ public class SamplerContext {
              if (cacheId >= j) {
                  int k = Mth.roundToward(cacheId + 1, 16);
  
@@ -67,7 +88,7 @@ index e34435f..87d2cd9 100644
  
                  for (int l = j; l < k; ++l) {
                      this.cacheCells[l] = new SamplerContext.CacheCell();
-@@ -61,32 +103,80 @@ public class SamplerContext {
+@@ -61,32 +119,80 @@ public class SamplerContext {
      }
  
      void sampleVolumeCached(int cacheId, DensitySampler input, DensityBuffer outputBuffer, DensityVolume volume) {
@@ -166,7 +187,7 @@ index e34435f..87d2cd9 100644
          }
      }
  
-@@ -124,7 +214,11 @@ public class SamplerContext {
+@@ -124,7 +230,12 @@ public class SamplerContext {
                  samplercontext_cachecell.clear();
              }
          }
@@ -176,10 +197,11 @@ index e34435f..87d2cd9 100644
 +        this.coarseBuf0 = this.coarseBuf1 = null;
 +        this.coarseVol0 = this.coarseVol1 = null;
 +        this.coarseSampler0 = this.coarseSampler1 = null;
++        this.cachedLocalPool = null;
      }
  
      private static class CacheCell {
-@@ -141,7 +235,7 @@ public class SamplerContext {
+@@ -141,7 +252,7 @@ public class SamplerContext {
                  this.buffer.close();
                  this.buffer = null;
              }

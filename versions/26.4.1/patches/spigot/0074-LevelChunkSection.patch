@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-index 6956f2807..b614f0905 100644
+index 6956f2807..237457fe0 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/LevelChunkSection.java
-@@ -12,14 +12,473 @@ import net.minecraft.world.level.material.FluidState;
+@@ -12,14 +12,495 @@ import net.minecraft.world.level.material.FluidState;
  public class LevelChunkSection {
  
      public static final int BIOME_CONTAINER_BITS = 2;
@@ -140,7 +140,29 @@ index 6956f2807..b614f0905 100644
 +
 +    // PillowMC: hoist palette registration out of inner terrain/ore fill loops (register once per section per stateId).
 +    public void includeFlatPaletteId(short stateId, short[] cells) {
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
 +        this.flatPalette.include(stateId, cells);
++    }
++
++    public boolean flatPaletteCanInclude(int additionalDistinct) {
++        PalettedContainer.FlatPalette palette = this.flatPalette;
++        return palette == null || palette.canIncludeWithoutResize(additionalDistinct);
++    }
++
++    public short @org.jspecify.annotations.Nullable [] promoteSingleToFlat() {
++        short[] flat = this.flatIds;
++        if (flat != null) {
++            return flat;
++        }
++        if (!this.allowFlatStaging) {
++            return null;
++        }
++        if (this.cachedEmissiveOffsets != null) {
++            this.cachedEmissiveOffsets = null;
++        }
++        return this.materializeFlatIfDifferent(null);
 +    }
 +
 +    private static short[] borrowFlat(short fillId) {
@@ -476,7 +498,7 @@ index 6956f2807..b614f0905 100644
          this.nonEmptyBlockCount = source.nonEmptyBlockCount;
          this.fluidCount = source.fluidCount;
          this.tickingBlockCount = source.tickingBlockCount;
-@@ -37,14 +496,88 @@ public class LevelChunkSection {
+@@ -37,14 +518,88 @@ public class LevelChunkSection {
      public LevelChunkSection(PalettedContainerFactory containerFactory) {
          this.states = containerFactory.createForBlockStates();
          this.biomes = containerFactory.createForBiomes();
@@ -567,7 +589,7 @@ index 6956f2807..b614f0905 100644
      }
  
      public void acquire() {
-@@ -60,12 +593,56 @@ public class LevelChunkSection {
+@@ -60,12 +615,56 @@ public class LevelChunkSection {
      }
  
      public BlockState setBlockState(int sectionX, int sectionY, int sectionZ, BlockState state, boolean checkThreading) {
@@ -628,7 +650,7 @@ index 6956f2807..b614f0905 100644
          }
  
          if (!blockstate1.isAir()) {
-@@ -103,6 +680,216 @@ public class LevelChunkSection {
+@@ -103,6 +702,216 @@ public class LevelChunkSection {
          return blockstate1;
      }
  
@@ -845,7 +867,7 @@ index 6956f2807..b614f0905 100644
      public boolean hasOnlyAir() {
          return this.nonEmptyBlockCount == 0;
      }
-@@ -124,12 +911,20 @@ public class LevelChunkSection {
+@@ -124,12 +933,20 @@ public class LevelChunkSection {
      }
  
      public void recalcBlockCounts() {
@@ -866,7 +888,7 @@ index 6956f2807..b614f0905 100644
  
              InnerBlockCounter() {
                  Objects.requireNonNull(LevelChunkSection.this);
-@@ -142,6 +937,18 @@ public class LevelChunkSection {
+@@ -142,6 +959,18 @@ public class LevelChunkSection {
                      if (state.isRandomlyTicking()) {
                          this.tickingBlockCount += count;
                      }
@@ -885,7 +907,7 @@ index 6956f2807..b614f0905 100644
  
                      FluidState fluidstate = state.getFluidState();
  
-@@ -158,14 +965,27 @@ public class LevelChunkSection {
+@@ -158,14 +987,27 @@ public class LevelChunkSection {
  
          InnerBlockCounter innerblockcounter = new InnerBlockCounter();
  
@@ -913,7 +935,7 @@ index 6956f2807..b614f0905 100644
          return this.states;
      }
  
-@@ -174,6 +994,15 @@ public class LevelChunkSection {
+@@ -174,6 +1016,15 @@ public class LevelChunkSection {
      }
  
      public void read(FriendlyByteBuf buffer) {
@@ -929,7 +951,7 @@ index 6956f2807..b614f0905 100644
          this.nonEmptyBlockCount = buffer.readShort();
          this.fluidCount = buffer.readShort();
          this.states.read(buffer);
-@@ -188,6 +1017,9 @@ public class LevelChunkSection {
+@@ -188,6 +1039,9 @@ public class LevelChunkSection {
      }
  
      public void write(FriendlyByteBuf buffer) {
@@ -939,7 +961,7 @@ index 6956f2807..b614f0905 100644
          buffer.writeShort(this.nonEmptyBlockCount);
          buffer.writeShort(this.fluidCount);
          this.states.write(buffer);
-@@ -195,10 +1027,28 @@ public class LevelChunkSection {
+@@ -195,10 +1049,28 @@ public class LevelChunkSection {
      }
  
      public int getSerializedSize() {

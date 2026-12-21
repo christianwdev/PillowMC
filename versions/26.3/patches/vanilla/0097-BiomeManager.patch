@@ -1,19 +1,47 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/BiomeManager.java b/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
-index 8f0d33d..d15180f 100644
+index 8f0d33d..a3093c8 100644
 --- a/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
 +++ b/src/main/java/net/minecraft/world/level/biome/BiomeManager.java
-@@ -29,6 +29,26 @@ public class BiomeManager {
+@@ -15,10 +15,12 @@ public class BiomeManager {
+     private static final int ZOOM_MASK = 3;
+     private final BiomeResolver noiseBiomeSource;
+     private final long biomeZoomSeed;
++    private final long seedBase;
+ 
+     public BiomeManager(BiomeResolver noiseBiomeSource, long seed) {
+         this.noiseBiomeSource = noiseBiomeSource;
+         this.biomeZoomSeed = seed;
++        this.seedBase = seed * (seed * 6364136223846793005L + 1442695040888963407L);
+     }
+ 
+     public static long obfuscateSeed(long seed) {
+@@ -29,6 +31,41 @@ public class BiomeManager {
          return new BiomeManager(biomeSource, this.biomeZoomSeed);
      }
  
++    private static @org.jspecify.annotations.Nullable Holder<Biome> getUniformCubeBySections(BiomeResolver src, int k1, int l1, int i2) {
++        int bx = (k1 & 3) == 3 ? 1 : 0;
++        int by = (l1 & 3) == 3 ? 1 : 0;
++        int bz = (i2 & 3) == 3 ? 1 : 0;
++        int boundaries = bx + by + bz;
++        if (boundaries == 0) {
++            return src.getUniformSectionBiome(k1, l1, i2);
++        }
++        if (boundaries == 1) {
++            Holder<Biome> b0 = src.getUniformSectionBiome(k1, l1, i2);
++            if (b0 != null && src.getUniformSectionBiome(k1 + bx, l1 + by, i2 + bz) == b0) {
++                return b0;
++            }
++        }
++        return null;
++    }
++
 +    // PillowMC: fast 4x4x4 Voronoi cube uniformity check (if all 8 quart corners share one biome, all 64 blocks skip 8x LCG hashes)
 +    public @org.jspecify.annotations.Nullable Holder<Biome> getUniformVoronoiCellBiome(int k1, int l1, int i2) {
 +        BiomeResolver src = this.noiseBiomeSource;
-+        if ((k1 & 3) != 3 && (l1 & 3) != 3 && (i2 & 3) != 3) {
-+            Holder<Biome> uniform = src.getUniformSectionBiome(k1, l1, i2);
-+            if (uniform != null) {
-+                return uniform;
-+            }
++        Holder<Biome> uniform = getUniformCubeBySections(src, k1, l1, i2);
++        if (uniform != null) {
++            return uniform;
 +        }
 +        Holder<Biome> b0 = src.getNoiseBiome(k1, l1, i2);
 +        if (src.getNoiseBiome(k1, l1, i2 + 1) != b0) return null;
@@ -29,7 +57,7 @@ index 8f0d33d..d15180f 100644
      public Holder<Biome> getBiome(BlockPos pos) {
          return this.getBiome(pos.getX(), pos.getY(), pos.getZ());
      }
-@@ -40,33 +60,49 @@ public class BiomeManager {
+@@ -40,33 +77,65 @@ public class BiomeManager {
          int k1 = l >> 2;
          int l1 = i1 >> 2;
          int i2 = j1 >> 2;
@@ -54,13 +82,16 @@ index 8f0d33d..d15180f 100644
 -            if (d3 > d7) {
 -                j2 = k2;
 -                d3 = d7;
-+        // PillowMC: if all 8 Voronoi corners lie in the same single-biome section, skip all 8 LCG distance hashes!
-+        if ((k1 & 3) != 3 && (l1 & 3) != 3 && (i2 & 3) != 3) {
-+            Holder<Biome> uniform = this.noiseBiomeSource.getUniformSectionBiome(k1, l1, i2);
-+            if (uniform != null) {
-+                return uniform;
-             }
+-            }
++        // PillowMC: if all 8 Voronoi corners lie in uniform section(s) with one biome, skip all 8 LCG distance hashes!
++        Holder<Biome> uniform = getUniformCubeBySections(this.noiseBiomeSource, k1, l1, i2);
++        if (uniform != null) {
++            return uniform;
          }
+-
+-        int k3 = (j2 & 4) == 0 ? k1 : k1 + 1;
+-        int l3 = (j2 & 2) == 0 ? l1 : l1 + 1;
+-        int i4 = (j2 & 1) == 0 ? i2 : i2 + 1;
 +        double d0 = (double) (l & 3) * 0.25D;
 +        double d1 = (double) (i1 & 3) * 0.25D;
 +        double d2 = (double) (j1 & 3) * 0.25D;
@@ -68,61 +99,93 @@ index 8f0d33d..d15180f 100644
 +        double d1m1 = d1 - 1.0D;
 +        double d2m1 = d2 - 1.0D;
 +        long seed = this.biomeZoomSeed;
++        long sb = this.seedBase;
++
++        // PillowMC: share X (2) and XY (4) LCG prefixes across the 8 Voronoi corners (cuts 24 of 72 64-bit LCG steps).
++        int k1p = k1 + 1;
++        int l1p = l1 + 1;
++        int i2p = i2 + 1;
++        long sx0 = sb + (long) k1;
++        long sx1 = sb + (long) k1p;
++        long sx0Step = sx0 * (sx0 * 6364136223846793005L + 1442695040888963407L);
++        long sx1Step = sx1 * (sx1 * 6364136223846793005L + 1442695040888963407L);
++        long s00 = sx0Step + (long) l1;
++        long s01 = sx0Step + (long) l1p;
++        long s10 = sx1Step + (long) l1;
++        long s11 = sx1Step + (long) l1p;
++        long s00Step = s00 * (s00 * 6364136223846793005L + 1442695040888963407L);
++        long s01Step = s01 * (s01 * 6364136223846793005L + 1442695040888963407L);
++        long s10Step = s10 * (s10 * 6364136223846793005L + 1442695040888963407L);
++        long s11Step = s11 * (s11 * 6364136223846793005L + 1442695040888963407L);
 +
 +        int bestIdx = 0;
-+        double bestDist = getFiddledDistance(seed, k1, l1, i2, d0, d1, d2);
++        double bestDist = getFiddledDistanceFromXY(seed, s00Step, k1, l1, i2, d0, d1, d2);
 +        double dist;
 +
-+        dist = getFiddledDistance(seed, k1, l1, i2 + 1, d0, d1, d2m1);
++        dist = getFiddledDistanceFromXY(seed, s00Step, k1, l1, i2p, d0, d1, d2m1);
 +        if (dist < bestDist) { bestDist = dist; bestIdx = 1; }
 +
-+        dist = getFiddledDistance(seed, k1, l1 + 1, i2, d0, d1m1, d2);
++        dist = getFiddledDistanceFromXY(seed, s01Step, k1, l1p, i2, d0, d1m1, d2);
 +        if (dist < bestDist) { bestDist = dist; bestIdx = 2; }
 +
-+        dist = getFiddledDistance(seed, k1, l1 + 1, i2 + 1, d0, d1m1, d2m1);
++        dist = getFiddledDistanceFromXY(seed, s01Step, k1, l1p, i2p, d0, d1m1, d2m1);
 +        if (dist < bestDist) { bestDist = dist; bestIdx = 3; }
- 
--        int k3 = (j2 & 4) == 0 ? k1 : k1 + 1;
--        int l3 = (j2 & 2) == 0 ? l1 : l1 + 1;
--        int i4 = (j2 & 1) == 0 ? i2 : i2 + 1;
-+        dist = getFiddledDistance(seed, k1 + 1, l1, i2, d0m1, d1, d2);
++
++        dist = getFiddledDistanceFromXY(seed, s10Step, k1p, l1, i2, d0m1, d1, d2);
 +        if (dist < bestDist) { bestDist = dist; bestIdx = 4; }
 +
-+        dist = getFiddledDistance(seed, k1 + 1, l1, i2 + 1, d0m1, d1, d2m1);
++        dist = getFiddledDistanceFromXY(seed, s10Step, k1p, l1, i2p, d0m1, d1, d2m1);
 +        if (dist < bestDist) { bestDist = dist; bestIdx = 5; }
 +
-+        dist = getFiddledDistance(seed, k1 + 1, l1 + 1, i2, d0m1, d1m1, d2);
++        dist = getFiddledDistanceFromXY(seed, s11Step, k1p, l1p, i2, d0m1, d1m1, d2);
 +        if (dist < bestDist) { bestDist = dist; bestIdx = 6; }
 +
-+        dist = getFiddledDistance(seed, k1 + 1, l1 + 1, i2 + 1, d0m1, d1m1, d2m1);
++        dist = getFiddledDistanceFromXY(seed, s11Step, k1p, l1p, i2p, d0m1, d1m1, d2m1);
 +        if (dist < bestDist) { bestIdx = 7; }
 +
-+        int k3 = (bestIdx & 4) == 0 ? k1 : k1 + 1;
-+        int l3 = (bestIdx & 2) == 0 ? l1 : l1 + 1;
-+        int i4 = (bestIdx & 1) == 0 ? i2 : i2 + 1;
++        int k3 = (bestIdx & 4) == 0 ? k1 : k1p;
++        int l3 = (bestIdx & 2) == 0 ? l1 : l1p;
++        int i4 = (bestIdx & 1) == 0 ? i2 : i2p;
  
          return this.noiseBiomeSource.getNoiseBiome(k3, l3, i4);
      }
-@@ -92,26 +128,28 @@ public class BiomeManager {
+@@ -91,27 +160,48 @@ public class BiomeManager {
+         return this.noiseBiomeSource.getNoiseBiome(quartX, quartY, quartZ);
      }
  
-     private static double getFiddledDistance(long seed, int xRandom, int yRandom, int zRandom, double distanceX, double distanceY, double distanceZ) {
+-    private static double getFiddledDistance(long seed, int xRandom, int yRandom, int zRandom, double distanceX, double distanceY, double distanceZ) {
 -        long i1 = LinearCongruentialGenerator.next(seed, (long) xRandom);
--
++    private static double getFiddledDistanceFromXY(long seed, long xyStep, int xRandom, int yRandom, int zRandom, double distanceX, double distanceY, double distanceZ) {
++        long i1 = xyStep + (long) zRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;
++        double d3 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
+ 
 -        i1 = LinearCongruentialGenerator.next(i1, (long) yRandom);
 -        i1 = LinearCongruentialGenerator.next(i1, (long) zRandom);
 -        i1 = LinearCongruentialGenerator.next(i1, (long) xRandom);
 -        i1 = LinearCongruentialGenerator.next(i1, (long) yRandom);
 -        i1 = LinearCongruentialGenerator.next(i1, (long) zRandom);
 -        double d3 = getFiddle(i1);
--
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + seed;
++        double d4 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
+ 
 -        i1 = LinearCongruentialGenerator.next(i1, seed);
 -        double d4 = getFiddle(i1);
--
++        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + seed;
++        double d5 = (((double) (((int) (i1 >> 24)) & 1023) * (1.0D / 1024.0D)) - 0.5D) * 0.9D;
+ 
 -        i1 = LinearCongruentialGenerator.next(i1, seed);
 -        double d5 = getFiddle(i1);
--
++        double dz = distanceZ + d5;
++        double dy = distanceY + d4;
++        double dx = distanceX + d3;
++        return dz * dz + dy * dy + dx * dx;
++    }
+ 
 -        return Mth.square(distanceZ + d5) + Mth.square(distanceY + d4) + Mth.square(distanceX + d3);
++    private static double getFiddledDistance(long seed, int xRandom, int yRandom, int zRandom, double distanceX, double distanceY, double distanceZ) {
 +        long i1 = seed * (seed * 6364136223846793005L + 1442695040888963407L) + (long) xRandom;
 +        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) yRandom;
 +        i1 = i1 * (i1 * 6364136223846793005L + 1442695040888963407L) + (long) zRandom;

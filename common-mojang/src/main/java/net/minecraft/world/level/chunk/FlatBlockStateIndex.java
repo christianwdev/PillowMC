@@ -29,11 +29,20 @@ public final class FlatBlockStateIndex {
     // !isAir && !isRandomlyTicking && getFluidState().isEmpty()
     private static final boolean[] plainSolid = new boolean[TABLE_SIZE];
     private static final boolean[] air = new boolean[TABLE_SIZE];
+    private static final byte[] airBytes = new byte[TABLE_SIZE];
+    // PillowMC: dense 0..127 slot IDs for the first 128 registered block states (enables exact O(1) 128-bit membership bitsets in FlatPalette)
+    private static final byte[] hotSlot = new byte[TABLE_SIZE];
+    private static int hotSlotCount = 0;
+    private static final int[] registeredIds = new int[TABLE_SIZE];
+    private static volatile int registeredCount = 0;
+    private static volatile int maxRegisteredId = -1;
     // Incremented atomically whenever Holder.Reference.bindTags updates tag sets (automatic reload-safe invalidation)
     private static final java.util.concurrent.atomic.AtomicInteger TAG_EPOCH = new java.util.concurrent.atomic.AtomicInteger(1);
 
     static {
+        java.util.Arrays.fill(hotSlot, (byte) -1);
         air[0] = true;
+        airBytes[0] = 1;
     }
 
     private FlatBlockStateIndex() {}
@@ -90,6 +99,26 @@ public final class FlatBlockStateIndex {
         return air;
     }
 
+    public static byte[] airByteTable() {
+        return airBytes;
+    }
+
+    public static byte[] hotSlotTable() {
+        return hotSlot;
+    }
+
+    public static int registeredCount() {
+        return registeredCount;
+    }
+
+    public static int[] registeredIdsTable() {
+        return registeredIds;
+    }
+
+    public static int maxRegisteredId() {
+        return maxRegisteredId;
+    }
+
     private static synchronized int registerSlow(BlockState state) {
         int existing = state.pillowStateId;
         if (existing >= 0) {
@@ -122,8 +151,18 @@ public final class FlatBlockStateIndex {
         faceOcclusionMask[id] = (short) mask;
         boolean isAir = state.isAir();
         air[id] = isAir;
+        airBytes[id] = isAir ? (byte) 1 : (byte) 0;
         plainSolid[id] = !isAir && !state.isRandomlyTicking() && state.getFluidState().isEmpty();
+        if (hotSlot[id] < 0 && hotSlotCount < 128) {
+            hotSlot[id] = (byte) (hotSlotCount++);
+        }
         state.pillowStateId = id;
+        if (id > maxRegisteredId) {
+            maxRegisteredId = id;
+        }
+        int curCount = registeredCount;
+        registeredIds[curCount] = id;
+        registeredCount = curCount + 1;
         return id;
     }
 }

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
-index 38fae7f..d56c7c9 100644
+index 38fae7f..28fedb1 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/Heightmap.java
 @@ -3,9 +3,7 @@ package net.minecraft.world.level.levelgen;
@@ -20,7 +20,7 @@ index 38fae7f..d56c7c9 100644
  import org.slf4j.Logger;
  
  public class Heightmap {
-@@ -30,13 +29,133 @@ public class Heightmap {
+@@ -30,13 +29,136 @@ public class Heightmap {
      private static final Predicate<BlockState> MATERIAL_MOTION_BLOCKING = (blockstate) -> {
          return blockstate.is(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
      };
@@ -84,6 +84,9 @@ index 38fae7f..d56c7c9 100644
 +    private boolean dirty;
 +    // PillowMC: COW flag when multiple Heightmap.Types in a chunk share identical packed long[37] storage
 +    private boolean sharedData;
++    // PillowMC: monotonic upper bound on stored column heights (never under-approximates; permanently MAX_VALUE once raw array escapes mutably)
++    private int maxHeightUpperBound = Integer.MIN_VALUE;
++    private boolean rawDataEscaped;
      private final Predicate<BlockState> isOpaque;
 -    private final ChunkAccess chunk;
 +    private final int opaqueFlagBit;
@@ -108,7 +111,7 @@ index 38fae7f..d56c7c9 100644
 +        long[][] seenRaw = new long[6][];
 +        int count = 0;
 +        for (Heightmap hm : heightmaps.values()) {
-+            if (hm == null || !hm.loaded || hm.dirty) {
++            if (hm == null || !hm.loaded || hm.dirty || hm.rawDataEscaped) {
 +                continue;
 +            }
 +            long[] raw = hm.data.getRaw();
@@ -156,7 +159,7 @@ index 38fae7f..d56c7c9 100644
          int i = Mth.ceillog2(chunk.getHeight() + 1);
  
          this.data = new SimpleBitStorage(i, 256);
-@@ -45,50 +164,121 @@ public class Heightmap {
+@@ -45,50 +167,121 @@ public class Heightmap {
      public static void copyHeightmap(ChunkAccess chunk, Heightmap.Types fromType, Heightmap.Types toType) {
          Heightmap heightmap = chunk.getOrCreateHeightmapUnprimed(fromType);
  
@@ -309,7 +312,7 @@ index 38fae7f..d56c7c9 100644
          }
      }
  
-@@ -97,29 +287,71 @@ public class Heightmap {
+@@ -97,29 +290,71 @@ public class Heightmap {
  
          if (localY <= l - 2) {
              return false;
@@ -400,16 +403,24 @@ index 38fae7f..d56c7c9 100644
      }
  
      public int getFirstAvailable(int x, int z) {
-@@ -131,25 +363,52 @@ public class Heightmap {
+@@ -131,25 +366,72 @@ public class Heightmap {
      }
  
      private int getFirstAvailable(int index) {
 -        return this.data.get(index) + this.chunk.getMinY();
 +        return (this.heights != null ? (this.heights[index] & 0xFFFF) : this.data.get(index)) + this.minY;
++    }
++
++    public int pillowMaxHeightUpperBound() {
++        int ub = this.maxHeightUpperBound;
++        return ub == Integer.MIN_VALUE ? this.minY : ub;
      }
  
      private void setHeight(int x, int z, int height) {
 -        this.data.set(getIndex(x, z), height - this.chunk.getMinY());
++        if (!this.rawDataEscaped && height > this.maxHeightUpperBound) {
++            this.maxHeightUpperBound = height;
++        }
 +        if (this.loaded) {
 +            this.detachIfShared();
 +            this.data.set(getIndex(x, z), height - this.minY);
@@ -431,6 +442,16 @@ index 38fae7f..d56c7c9 100644
 +            this.loaded = true;
 +            this.heights = null;
 +            this.dirty = false;
++            if (this.rawDataEscaped) {
++                this.maxHeightUpperBound = Integer.MAX_VALUE;
++            } else {
++                int max = this.minY;
++                for (int i = 0; i < 256; ++i) {
++                    int v = this.data.get(i) + this.minY;
++                    if (v > max) max = v;
++                }
++                this.maxHeightUpperBound = max;
++            }
          } else {
 -            Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), along1.length, data.length});
 +            Heightmap.LOGGER.warn("Ignoring heightmap data for chunk {}, size does not match; expected: {}, got: {}", new Object[]{chunk.getPos(), this.data.getRaw().length, data.length});
@@ -457,6 +478,8 @@ index 38fae7f..d56c7c9 100644
 +            }
 +            this.dirty = false;
 +        }
++        this.rawDataEscaped = true;
++        this.maxHeightUpperBound = Integer.MAX_VALUE;
          return this.data.getRaw();
      }
  

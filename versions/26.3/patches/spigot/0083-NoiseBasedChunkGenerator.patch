@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 29f5faf05..0058a4f3e 100644
+index 29f5faf05..e99628a47 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -87,9 +87,15 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
@@ -46,7 +46,11 @@ index 29f5faf05..0058a4f3e 100644
 +                        sampleVol = new DensityVolume(1, subSizeY, 1, blockX, densityvolume.minBlockY(), blockZ, 1, 1, 1);
 +                    }
 +                }
-+
+ 
+-                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(noisechunk.volume())) {
+-                    for (int k = densityvolume.sizeY() - 1; k >= 0; --k) {
+-                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(0, k, 0));
+-                        int l = densityvolume.blockY(k);
 +                if (topSkippedStart < densityvolume.sizeY()) {
 +                    for (int k = densityvolume.sizeY() - 1; k >= topSkippedStart; --k) {
 +                        if (ablockstate != null) {
@@ -57,11 +61,7 @@ index 29f5faf05..0058a4f3e 100644
 +                        }
 +                    }
 +                }
- 
--                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(noisechunk.volume())) {
--                    for (int k = densityvolume.sizeY() - 1; k >= 0; --k) {
--                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(0, k, 0));
--                        int l = densityvolume.blockY(k);
++
 +                try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(sampleVol)) {
 +                    for (int k = topSkippedStart - 1; k >= 0; --k) {
 +                        float f = scopeddensitybuffer.get(sampleVol.indexUnchecked(0, k, 0));
@@ -322,7 +322,10 @@ index 29f5faf05..0058a4f3e 100644
 +                sampleVol = new DensityVolume(16, alignedMaxY - densityvolume.minBlockY() + 1, 16, densityvolume.minBlockX(), densityvolume.minBlockY(), densityvolume.minBlockZ(), 1, 1, 1);
 +            }
 +        }
-+
+ 
+-        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
+-            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
+-                int j = densityvolume.blockZ(i);
 +        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(sampleVol)) {
 +            final float[] raw = scopeddensitybuffer.rawValues();
 +            final int sizeX = sampleVol.sizeX();
@@ -353,9 +356,8 @@ index 29f5faf05..0058a4f3e 100644
 +                int hmRemaining = 512;
 +                try {
  
--        try (ScopedDensityBuffer scopeddensitybuffer = densitysampler_bound.sampleVolume(densityvolume)) {
--            for (int i = 0; i < densityvolume.sizeZ(); ++i) {
--                int j = densityvolume.blockZ(i);
+-                for (int k = 0; k < densityvolume.sizeX(); ++k) {
+-                    int l = densityvolume.blockX(k);
 +                for (int secIdx = maxSecIdx; secIdx >= minSecIdx; --secIdx) {
 +                    final int secWorldMinY = (minSecY + secIdx) << 4;
 +                    final int yStart = Math.max(minBlockY, secWorldMinY);
@@ -381,18 +383,18 @@ index 29f5faf05..0058a4f3e 100644
 +                        if (anyPos && anyNonPos) break;
 +                    }
  
--                for (int k = 0; k < densityvolume.sizeX(); ++k) {
--                    int l = densityvolume.blockX(k);
-+                    // Case 1: entire section is <= 0.0F and guaranteed AIR above aquifer/sea level -> skip all 4096 blocks!
-+                    if (!anyPos && yStart > airAboveY) {
-+                        continue;
-+                    }
- 
 -                    for (int i1 = densityvolume.sizeY() - 1; i1 >= 0; --i1) {
 -                        int j1 = densityvolume.blockY(i1);
 -                        LevelChunkSection levelchunksection = chunk.getSection(chunk.getSectionIndex(j1));
 -                        float f = scopeddensitybuffer.get(densityvolume.indexUnchecked(k, i1, i));
 -                        BlockState blockstate = aquifer.computeSubstance(l, j1, j, (double) f);
++                    // Case 1: entire section is <= 0.0F and guaranteed AIR above aquifer/sea level -> skip all 4096 blocks!
++                    if (!anyPos && yStart > airAboveY) {
++                        continue;
++                    }
+ 
+-                        if (blockstate == null) {
+-                            blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
 +                    // Case 2: entire 16x16x16 section is > 0.0F -> bulk fill
 +                    if (!anyNonPos && sliceH == 16 && sectionWasEmpty) {
 +                        section.fillAll(defaultBlock);
@@ -401,9 +403,7 @@ index 29f5faf05..0058a4f3e 100644
 +                        }
 +                        continue;
 +                    }
- 
--                        if (blockstate == null) {
--                            blockstate = ((NoiseGeneratorSettings) this.settings.value()).defaultBlock();
++
 +                    // Case 3: mixed section (or partial/aquifer section)
 +                    if (sectionWasEmpty && defaultPlainSolid) {
 +                        if (doFillMixedSectionFast(chunk, section, aquifer, defaultBlock, heightmap, heightmap1, raw, sizeY,
@@ -428,8 +428,7 @@ index 29f5faf05..0058a4f3e 100644
 +            this.doFillVolumeFallback(noiseChunk, chunk, densityvolume, aquifer, defaultBlock, heightmap, heightmap1, raw, sizeX, sizeY, sizeZ, blockpos_mutableblockpos);
 +        }
 +    }
- 
--                        blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
++
 +    // PillowMC: outlined rare/secondary fill helpers shrink doFill() from 1,696 B to ~380 B for faster C2 Regalloc & IdealLoop.
 +    private static int updateAllSolidHeightmaps(Heightmap oceanFloor, Heightmap worldSurface, BlockState defaultBlock, int yEnd, byte[] hmDone, int hmRemaining) {
 +        for (int i = 0; i < 16; ++i) {
@@ -452,7 +451,8 @@ index 29f5faf05..0058a4f3e 100644
 +        }
 +        return hmRemaining;
 +    }
-+
+ 
+-                        blockstate = this.debugPreliminarySurfaceLevel(noiseChunk, l, j1, j, blockstate);
 +    private static int doFillMixedSectionSlow(
 +            ChunkAccess chunk,
 +            LevelChunkSection section,
@@ -532,7 +532,7 @@ index 29f5faf05..0058a4f3e 100644
                              if (aquifer.shouldScheduleFluidUpdate() && !blockstate.getFluidState().isEmpty()) {
                                  blockpos_mutableblockpos.set(l, j1, j);
                                  chunk.markPosForPostProcessing(blockpos_mutableblockpos);
-@@ -435,9 +745,361 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -435,9 +745,366 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                          }
                      }
                  }
@@ -739,6 +739,11 @@ index 29f5faf05..0058a4f3e 100644
 +            int airAboveY,
 +            byte[] hmDone,
 +            BlockPos.MutableBlockPos mpos) {
++        if (aquifer instanceof Aquifer.NoiseBasedAquifer nba
++                && nba.tryFillMixedSectionNative(chunk, section, flatIds, defaultId, defaultBlock, oceanFloor, worldSurface, raw, sizeY,
++                        minBlockX, minBlockY, minBlockZ, relYStart, relYEnd, airAboveY, hmDone, mpos)) {
++            return true;
++        }
 +        int nonEmpty = 0;
 +        int fluid = 0;
 +        int tickBlock = 0;
@@ -861,7 +866,7 @@ index 29f5faf05..0058a4f3e 100644
 +        return mask;
 +    }
  
-+    private static boolean finishMixedSectionFallback(
++    static boolean finishMixedSectionFallback(
 +            ChunkAccess chunk, LevelChunkSection section, Aquifer aquifer, BlockState defaultBlock,
 +            Heightmap oceanFloor, Heightmap worldSurface, float[] raw, int sizeY,
 +            int minBlockX, int minBlockY, int minBlockZ, int relYStart, int relYEnd, int airAboveY,

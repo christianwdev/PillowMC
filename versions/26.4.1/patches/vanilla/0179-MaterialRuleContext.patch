@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
-index 62302aa..4c90e6d 100644
+index 62302aa..29f2e4f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialRuleContext.java
 @@ -1,7 +1,9 @@
@@ -12,7 +12,7 @@ index 62302aa..4c90e6d 100644
  import java.util.Map;
  import java.util.Objects;
  import java.util.Set;
-@@ -18,16 +20,29 @@ import net.minecraft.world.level.levelgen.PositionalRandomFactory;
+@@ -18,16 +20,31 @@ import net.minecraft.world.level.levelgen.PositionalRandomFactory;
  import net.minecraft.world.level.levelgen.RandomState;
  import net.minecraft.world.level.levelgen.VerticalAnchor;
  import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
@@ -23,6 +23,8 @@ index 62302aa..4c90e6d 100644
  import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 +import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
  import net.minecraft.world.level.levelgen.material.condition.ConditionEvaluator;
++import net.minecraft.world.level.levelgen.material.rule.OreVeinRule;
++import net.minecraft.world.level.levelgen.material.rule.RuleEvaluator;
  import net.minecraft.world.level.levelgen.synth.Noise;
  import net.minecraft.world.level.levelgen.synth.NormalNoise;
  import org.jspecify.annotations.Nullable;
@@ -43,7 +45,7 @@ index 62302aa..4c90e6d 100644
  
      private static final int HOW_FAR_BELOW_PRELIMINARY_SURFACE_LEVEL_TO_BUILD_SURFACE = 8;
      private final MaterialSystem system;
-@@ -36,7 +51,21 @@ public final class MaterialRuleContext {
+@@ -36,9 +53,25 @@ public final class MaterialRuleContext {
      private final DensitySamplerSet densitySamplers;
      private final Map<DensityFunction, MaterialRuleContext.PrefillableDensityGetter> densityGetterCache = new HashMap();
      private final BiomeResolver biomeGetter;
@@ -64,8 +66,12 @@ index 62302aa..4c90e6d 100644
 +    private @Nullable List<ScopedDensityBuffer> pooledBuffers;
      private final DensityVolume expectedVolume2d;
      private @Nullable DensityBuffer preliminarySurfaceBuffer;
++    private float @Nullable [] surfaceSecondaryChunkValues;
++    private boolean surfaceSecondaryChunkChecked;
      private final Map<ResourceKey<NormalNoise>, DoubleSupplier> noiseSamplers2d = new IdentityHashMap();
-@@ -58,8 +87,19 @@ public final class MaterialRuleContext {
+     private final Map<ResourceKey<NormalNoise>, DoubleSupplier> noiseSamplers3d = new IdentityHashMap();
+     private long lastUpdateXZ = -9223372036854775807L;
+@@ -58,8 +91,19 @@ public final class MaterialRuleContext {
      private int waterHeight;
      private int stoneDepthBelow;
      private int stoneDepthAbove;
@@ -85,7 +91,7 @@ index 62302aa..4c90e6d 100644
          this.lastSurfaceDepth2Update = this.lastUpdateXZ - 1L;
          this.lastMinSurfaceLevelUpdate = this.lastUpdateXZ - 1L;
          this.lastUpdateY = -9223372036854775807L;
-@@ -69,10 +109,65 @@ public final class MaterialRuleContext {
+@@ -69,10 +113,65 @@ public final class MaterialRuleContext {
          this.expectedVolume = expectedVolume;
          this.densitySamplers = densitySamplers;
          this.biomeGetter = biomeGetter;
@@ -151,7 +157,7 @@ index 62302aa..4c90e6d 100644
      public void updateXZ(int blockX, int blockZ, int surfaceGradientX, int surfaceGradientZ) {
          ++this.lastUpdateXZ;
          ++this.lastUpdateY;
-@@ -83,6 +178,56 @@ public final class MaterialRuleContext {
+@@ -83,6 +182,56 @@ public final class MaterialRuleContext {
          this.surfaceDepth = this.system.getSurfaceDepth(blockX, blockZ);
      }
  
@@ -208,7 +214,7 @@ index 62302aa..4c90e6d 100644
      public void updateY(int stoneDepthAbove, int stoneDepthBelow, int waterHeight, int blockY) {
          ++this.lastUpdateY;
          this.biome = null;
-@@ -92,6 +237,77 @@ public final class MaterialRuleContext {
+@@ -92,9 +241,99 @@ public final class MaterialRuleContext {
          this.stoneDepthAbove = stoneDepthAbove;
      }
  
@@ -286,7 +292,29 @@ index 62302aa..4c90e6d 100644
      public double getSurfaceSecondary() {
          if (this.lastSurfaceDepth2Update != this.lastUpdateXZ) {
              this.lastSurfaceDepth2Update = this.lastUpdateXZ;
-@@ -102,8 +318,41 @@ public final class MaterialRuleContext {
++            float[] secArr = this.surfaceSecondaryChunkValues;
++            if (secArr == null && !this.surfaceSecondaryChunkChecked) {
++                this.surfaceSecondaryChunkChecked = true;
++                DensityVolume pv = this.expectedVolume2d;
++                if (pv.sizeX() == 16 && pv.sizeZ() == 16 && pv.stepBlockX() == 1 && pv.stepBlockZ() == 1) {
++                    DensityBuffer buf = this.acquireBuffer(pv.size());
++                    this.system.fillSurfaceSecondaryChunk(buf, pv);
++                    secArr = buf.rawValues();
++                    this.surfaceSecondaryChunkValues = secArr;
++                }
++            }
++            if (secArr != null) {
++                int dx = this.blockX - this.expectedVolume2d.minBlockX();
++                int dz = this.blockZ - this.expectedVolume2d.minBlockZ();
++                if ((dx | dz) >= 0 && dx < 16 && dz < 16) {
++                    this.surfaceSecondary = (double) secArr[(dx << 4) | dz];
++                    return this.surfaceSecondary;
++                }
++            }
+             this.surfaceSecondary = this.system.getSurfaceSecondary(this.blockX, this.blockZ);
+         }
+ 
+@@ -102,8 +341,41 @@ public final class MaterialRuleContext {
      }
  
      public Holder<Biome> getBiome() {
@@ -329,7 +357,7 @@ index 62302aa..4c90e6d 100644
          }
  
          return this.biome;
-@@ -121,7 +370,7 @@ public final class MaterialRuleContext {
+@@ -121,7 +393,7 @@ public final class MaterialRuleContext {
  
              if (i != -1) {
                  if (this.preliminarySurfaceBuffer == null) {
@@ -338,7 +366,7 @@ index 62302aa..4c90e6d 100644
                      this.densitySamplers.get(this.system.preliminarySurfaceFunction()).sampleVolume(this.preliminarySurfaceBuffer, this.expectedVolume2d);
                  }
  
-@@ -209,12 +458,84 @@ public final class MaterialRuleContext {
+@@ -209,12 +481,84 @@ public final class MaterialRuleContext {
          return this.possibleBiomes;
      }
  
@@ -424,7 +452,7 @@ index 62302aa..4c90e6d 100644
      }
  
      public int surfaceDepth() {
-@@ -261,7 +582,7 @@ public final class MaterialRuleContext {
+@@ -261,7 +605,7 @@ public final class MaterialRuleContext {
  
          protected final MaterialRuleContext context;
          private long lastUpdate;
@@ -433,7 +461,7 @@ index 62302aa..4c90e6d 100644
  
          protected LazyXZCondition(MaterialRuleContext context) {
              this.context = context;
-@@ -273,11 +594,7 @@ public final class MaterialRuleContext {
+@@ -273,11 +617,7 @@ public final class MaterialRuleContext {
              long i = this.context.lastUpdateXZ;
  
              if (i == this.lastUpdate) {
@@ -446,7 +474,7 @@ index 62302aa..4c90e6d 100644
              } else {
                  this.lastUpdate = i;
                  this.result = this.compute();
-@@ -292,7 +609,7 @@ public final class MaterialRuleContext {
+@@ -292,7 +632,7 @@ public final class MaterialRuleContext {
  
          protected final MaterialRuleContext context;
          private long lastUpdate;
@@ -455,7 +483,7 @@ index 62302aa..4c90e6d 100644
  
          protected LazyYCondition(MaterialRuleContext context) {
              this.context = context;
-@@ -304,11 +621,7 @@ public final class MaterialRuleContext {
+@@ -304,11 +644,7 @@ public final class MaterialRuleContext {
              long i = this.context.lastUpdateY;
  
              if (i == this.lastUpdate) {
@@ -468,7 +496,7 @@ index 62302aa..4c90e6d 100644
              } else {
                  this.lastUpdate = i;
                  this.result = this.compute();
-@@ -329,8 +642,6 @@ public final class MaterialRuleContext {
+@@ -329,8 +665,6 @@ public final class MaterialRuleContext {
          private float lastValue;
  
          private PrefillableDensityGetter(DensitySampler.Bound sampler, boolean is2d, DensityVolume prefillVolume) {
@@ -477,7 +505,7 @@ index 62302aa..4c90e6d 100644
              this.sampler = sampler;
              this.is2d = is2d;
              this.prefillVolume = prefillVolume;
-@@ -339,7 +650,7 @@ public final class MaterialRuleContext {
+@@ -339,7 +673,7 @@ public final class MaterialRuleContext {
  
          public void prefillIfNeeded() {
              if (this.prefillBuffer == null) {

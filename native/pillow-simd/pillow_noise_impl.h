@@ -6,8 +6,10 @@
  */
 #pragma STDC FP_CONTRACT OFF
 
+#include "pillow_simd.h"
 #include <stdint.h>
 #include <math.h>
+#include <string.h>
 
 #if defined(PILLOW_USE_AVX2)
 #  include <immintrin.h>
@@ -40,6 +42,11 @@ static inline int32_t PILLOW_FN(java_floor_int)(double d) {
 
 static inline float PILLOW_FN(smoothstep_f)(float x) {
     return x * x * x * (x * (x * 6.0f - 15.0f) + 10.0f);
+}
+
+static inline double PILLOW_FN(compute_fudge_y)(double originalY, double relativeY, double fudgeYScale) {
+    double d2 = (originalY >= 0.0 && originalY < relativeY) ? originalY : relativeY;
+    return (double) PILLOW_FN(java_floor_int)(d2 / fudgeYScale + (double) 1.0e-7f) * fudgeYScale;
 }
 
 static inline void PILLOW_FN(add_run_simd)(
@@ -747,13 +754,42 @@ void PILLOW_FN(pillow_range_choice_blend_const)(
     }
 }
 
-void PILLOW_FN(pillow_trilinear_interp_4x8x4)(
+static inline void PILLOW_FN(trilinear_interp_4x8x4_core)(
         const float *cells, float *out,
         int32_t outSizeX, int32_t outSizeY, int32_t outSizeZ,
         int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
         int32_t k1, int32_t l1, int32_t i2,
-        int32_t offX, int32_t offY, int32_t offZ) {
-    (void) outSizeZ;
+        int32_t offX, int32_t offY, int32_t offZ,
+        int32_t allowClipY) {
+    if (!cells || !out || outSizeX <= 0 || outSizeY <= 0 || outSizeZ <= 0
+            || cellSizeXCount <= 0 || cellSizeYCount <= 0 || cellSizeZCount <= 0
+            || k1 <= 0 || l1 <= 0 || i2 <= 0
+            || k1 > cellSizeXCount || l1 > cellSizeYCount || i2 > cellSizeZCount
+            || offX < 0 || offZ < 0) {
+        return;
+    }
+    int64_t outXY = (int64_t) outSizeX * (int64_t) outSizeY;
+    if (outXY > (int64_t) INT32_MAX || outXY > (int64_t) INT32_MAX / (int64_t) outSizeZ
+            || outSizeY > INT32_MAX - 8) {
+        return;
+    }
+    int64_t cellXY = (int64_t) cellSizeXCount * (int64_t) cellSizeYCount;
+    if (cellXY > (int64_t) INT32_MAX || cellXY > (int64_t) INT32_MAX / (int64_t) cellSizeZCount) {
+        return;
+    }
+    if ((int64_t) offX + (int64_t) k1 * 4 > (int64_t) outSizeX
+            || (int64_t) offZ + (int64_t) i2 * 4 > (int64_t) outSizeZ) {
+        return;
+    }
+    if (allowClipY) {
+        if (offY < -7 || offY > outSizeY || (int64_t) offY + (int64_t) l1 * 8 > (int64_t) outSizeY + 7) {
+            return;
+        }
+    } else {
+        if (offY < 0 || (int64_t) offY + (int64_t) l1 * 8 > (int64_t) outSizeY) {
+            return;
+        }
+    }
     const float xzInv = 0.25f;
     const float yInv = 0.125f;
 #if defined(PILLOW_USE_AVX2)
@@ -793,6 +829,40 @@ void PILLOW_FN(pillow_trilinear_interp_4x8x4)(
                 float v011 = cells[c01 + k3];
                 float v111 = cells[c11 + k3];
                 int32_t baseI1 = offY + (j3 << 3);
+
+                if (allowClipY && (baseI1 < 0 || baseI1 > outSizeY - 8)) {
+                    int32_t yLo = baseI1 < 0 ? -baseI1 : 0;
+                    int32_t yHi = outSizeY - baseI1;
+                    if (yHi > 8) yHi = 8;
+                    if (yLo < yHi) {
+                        for (int32_t i3 = 0; i3 < 4; ++i3) {
+                            float f8  = (float) i3 * xzInv;
+                            float f9  = v000 + f8 * (v001 - v000);
+                            float f10 = v010 + f8 * (v011 - v010);
+                            float f11 = v100 + f8 * (v101 - v100);
+                            float f12 = v110 + f8 * (v111 - v110);
+                            int32_t zOff = (baseJ1 + i3) * outSizeX;
+                            for (int32_t k3x = 0; k3x < 4; ++k3x) {
+                                float f13 = (float) k3x * xzInv;
+                                float f14 = f9 + f13 * (f11 - f9);
+                                float f15 = f10 + f13 * (f12 - f10);
+                                float f16 = (f15 - f14) * yInv;
+                                /* Exact 0.0-ULP parity with Vanilla InterpolatedFunction: f14 + f16 * (float) yLo */
+                                float f17 = f14 + f16 * (float) yLo;
+                                int32_t colIdx = (baseL + k3x + zOff) * outSizeY;
+                                for (int32_t iy = yLo; iy < yHi; ++iy) {
+                                    out[colIdx + baseI1 + iy] = f17;
+                                    f17 += f16;
+                                }
+                            }
+                        }
+                    }
+                    v000 = v010;
+                    v100 = v110;
+                    v001 = v011;
+                    v101 = v111;
+                    continue;
+                }
 
 #if defined(PILLOW_USE_AVX2)
                 for (int32_t pair = 0; pair < 4; pair += 2) {
@@ -958,6 +1028,26 @@ void PILLOW_FN(pillow_trilinear_interp_4x8x4)(
             }
         }
     }
+}
+
+void PILLOW_FN(pillow_trilinear_interp_4x8x4)(
+        const float *cells, float *out,
+        int32_t outSizeX, int32_t outSizeY, int32_t outSizeZ,
+        int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
+        int32_t k1, int32_t l1, int32_t i2,
+        int32_t offX, int32_t offY, int32_t offZ) {
+    PILLOW_FN(trilinear_interp_4x8x4_core)(cells, out, outSizeX, outSizeY, outSizeZ,
+            cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ, 0);
+}
+
+void PILLOW_FN(pillow_trilinear_interp_4x8x4_clipped_y)(
+        const float *cells, float *out,
+        int32_t outSizeX, int32_t outSizeY, int32_t outSizeZ,
+        int32_t cellSizeXCount, int32_t cellSizeYCount, int32_t cellSizeZCount,
+        int32_t k1, int32_t l1, int32_t i2,
+        int32_t offX, int32_t offY, int32_t offZ) {
+    PILLOW_FN(trilinear_interp_4x8x4_core)(cells, out, outSizeX, outSizeY, outSizeZ,
+            cellSizeXCount, cellSizeYCount, cellSizeZCount, k1, l1, i2, offX, offY, offZ, 1);
 }
 
 void PILLOW_FN(pillow_bitstorage_unpack_4)(const int64_t *raw, int32_t *out, int32_t wordCount) {
@@ -1300,6 +1390,329 @@ void PILLOW_FN(pillow_unary_squeeze)(float *buf, int32_t count, int32_t hasMul, 
             f1 = v;
         }
         buf[i] = f1 * 0.5f - (f1 * f1 * f1) / 24.0f;
+    }
+}
+
+void PILLOW_FN(pillow_noise_stack_volume)(
+        float *raw,
+        const void *stackDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude, int32_t xOuter, int32_t zeroFirst) {
+    if (!raw || !stackDesc || sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
+    if (sizeX > 64 || sizeZ > 64 || sizeY > 512) return;
+    const PillowNoiseStackDesc *desc = (const PillowNoiseStackDesc *) stackDesc;
+    const int32_t octCount = desc->octaveCount;
+    if (octCount <= 0) {
+        if (zeroFirst) {
+            memset(raw, 0, (size_t) sizeX * (size_t) sizeY * (size_t) sizeZ * sizeof(float));
+        }
+        return;
+    }
+    if (octCount > PILLOW_MAX_NOISE_STACK_OCTAVES) return;
+    int64_t vol = (int64_t) sizeX * (int64_t) sizeY * (int64_t) sizeZ;
+    if (vol * (int64_t) octCount > PILLOW_MAX_CRITICAL_NOISE_STACK_WORK) return;
+
+    int32_t xPerm0[64], xPerm1[64], zFloor[64];
+    float xFrac[64], xSmooth[64], zFrac[64], zSmooth[64];
+
+    if (yScale == 0.0 && (desc->flags & PILLOW_NOISE_FLAG_PURE_PERLIN) != 0) {
+        for (int32_t o = 0; o < octCount; ++o) {
+            const PillowPerlinOctave *oct = &desc->octaves[o];
+            const double octXzScale = xzScale * oct->freq;
+            const float octAmp = amplitude * oct->amp;
+            const double ox = oct->offsetX;
+            const double oz = oct->offsetZ;
+            const float f22 = oct->y0Smooth;
+            const int32_t *tp0 = oct->p0;
+            const int32_t *tp1 = oct->p1;
+            const float *g4 = oct->g4;
+            const int32_t directStore = (o == 0 && zeroFirst != 0);
+
+            for (int32_t l = 0; l < sizeX; ++l) {
+                double d3 = PILLOW_FN(wrap_coord)((double) (minBX + l * stepBX) * octXzScale) + ox;
+                int32_t i1 = PILLOW_FN(java_floor_int)(d3);
+                float f19 = (float) (d3 - (double) i1);
+                xPerm0[l] = i1 & 255;
+                xFrac[l] = f19;
+                xSmooth[l] = PILLOW_FN(smoothstep_f)(f19);
+            }
+            for (int32_t j = 0; j < sizeZ; ++j) {
+                double d2 = PILLOW_FN(wrap_coord)((double) (minBZ + j * stepBZ) * octXzScale) + oz;
+                int32_t k = PILLOW_FN(java_floor_int)(d2);
+                float f17 = (float) (d2 - (double) k);
+                float f17m1 = f17 - 1.0f;
+                float f18 = PILLOW_FN(smoothstep_f)(f17);
+                int32_t kz = k & 255;
+
+                for (int32_t l = 0; l < sizeX; ++l) {
+                    int32_t xm = xPerm0[l];
+                    float f19 = xFrac[l];
+                    float f19m1 = f19 - 1.0f;
+                    float f20 = xSmooth[l];
+
+                    int32_t o0 = ((tp0[xm] & 255) + kz) << 2;
+                    int32_t o2 = ((tp1[xm] & 255) + kz) << 2;
+                    int32_t o1 = ((tp0[xm + 1] & 255) + kz) << 2;
+                    int32_t o3 = ((tp1[xm + 1] & 255) + kz) << 2;
+
+                    float v0 = (g4[o0] * f19 + g4[o0 + 1]) + g4[o0 + 3] * f17;
+                    float v4 = (g4[o0 + 4] * f19 + g4[o0 + 5]) + g4[o0 + 7] * f17m1;
+                    float v1 = (g4[o1] * f19m1 + g4[o1 + 1]) + g4[o1 + 3] * f17;
+                    float v5 = (g4[o1 + 4] * f19m1 + g4[o1 + 5]) + g4[o1 + 7] * f17m1;
+                    float v2 = (g4[o2] * f19 + g4[o2 + 2]) + g4[o2 + 3] * f17;
+                    float v6 = (g4[o2 + 4] * f19 + g4[o2 + 6]) + g4[o2 + 7] * f17m1;
+                    float v3 = (g4[o3] * f19m1 + g4[o3 + 2]) + g4[o3 + 3] * f17;
+                    float v7 = (g4[o3 + 4] * f19m1 + g4[o3 + 6]) + g4[o3 + 7] * f17m1;
+
+                    float x0 = v0 + f20 * (v1 - v0);
+                    float x1 = v2 + f20 * (v3 - v2);
+                    float y0 = x0 + f22 * (x1 - x0);
+                    float x2 = v4 + f20 * (v5 - v4);
+                    float x3 = v6 + f20 * (v7 - v6);
+                    float y1 = x2 + f22 * (x3 - x2);
+                    float val = octAmp * (y0 + f18 * (y1 - y0));
+
+                    int32_t colBase = (xOuter ? (l * sizeZ + j) : (j * sizeX + l)) * sizeY;
+                    if (directStore) {
+                        float zval = 0.0f + val;
+                        if (sizeY == 1) {
+                            raw[colBase] = zval;
+                        } else {
+                            int32_t t = 0;
+#if defined(PILLOW_USE_AVX2)
+                            __m256 vVal = _mm256_set1_ps(zval);
+                            for (; t <= sizeY - 8; t += 8) {
+                                _mm256_storeu_ps(raw + colBase + t, vVal);
+                            }
+#elif defined(PILLOW_USE_NEON)
+                            float32x4_t vVal = vdupq_n_f32(zval);
+                            for (; t <= sizeY - 4; t += 4) {
+                                vst1q_f32(raw + colBase + t, vVal);
+                            }
+#elif defined(PILLOW_USE_SSE2)
+                            __m128 vVal = _mm_set1_ps(zval);
+                            for (; t <= sizeY - 4; t += 4) {
+                                _mm_storeu_ps(raw + colBase + t, vVal);
+                            }
+#endif
+                            for (; t < sizeY; ++t) {
+                                raw[colBase + t] = zval;
+                            }
+                        }
+                    } else if (sizeY == 1) {
+                        raw[colBase] = raw[colBase] + val;
+                    } else {
+                        int32_t t = 0;
+#if defined(PILLOW_USE_AVX2)
+                        __m256 vVal = _mm256_set1_ps(val);
+                        for (; t <= sizeY - 8; t += 8) {
+                            __m256 cur = _mm256_loadu_ps(raw + colBase + t);
+                            _mm256_storeu_ps(raw + colBase + t, _mm256_add_ps(cur, vVal));
+                        }
+#elif defined(PILLOW_USE_NEON)
+                        float32x4_t vVal = vdupq_n_f32(val);
+                        for (; t <= sizeY - 4; t += 4) {
+                            float32x4_t cur = vld1q_f32(raw + colBase + t);
+                            vst1q_f32(raw + colBase + t, vaddq_f32(cur, vVal));
+                        }
+#elif defined(PILLOW_USE_SSE2)
+                        __m128 vVal = _mm_set1_ps(val);
+                        for (; t <= sizeY - 4; t += 4) {
+                            __m128 cur = _mm_loadu_ps(raw + colBase + t);
+                            _mm_storeu_ps(raw + colBase + t, _mm_add_ps(cur, vVal));
+                        }
+#endif
+                        for (; t < sizeY; ++t) {
+                            raw[colBase + t] = raw[colBase + t] + val;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (zeroFirst) {
+        memset(raw, 0, (size_t) sizeX * (size_t) sizeY * (size_t) sizeZ * sizeof(float));
+    }
+
+    float yFrac[512], ySmooth[512];
+    int32_t runYFloor[512], runEnd[512];
+
+    for (int32_t o = 0; o < octCount; ++o) {
+        const PillowPerlinOctave *oct = &desc->octaves[o];
+        const double octXzScale = xzScale * oct->freq;
+        const double octYScale = yScale * oct->freq;
+        const float octAmp = amplitude * oct->amp;
+        const int32_t *p = oct->perm512;
+        const double fudge = oct->fudgeYScale;
+
+        for (int32_t l = 0; l < sizeX; ++l) {
+            double d3 = PILLOW_FN(wrap_coord)((double) (minBX + l * stepBX) * octXzScale) + oct->offsetX;
+            int32_t i1 = PILLOW_FN(java_floor_int)(d3);
+            float f19 = (float) (d3 - (double) i1);
+            int32_t xm = i1 & 255;
+            xPerm0[l] = p[xm];
+            xPerm1[l] = p[xm + 1];
+            xFrac[l] = f19;
+            xSmooth[l] = PILLOW_FN(smoothstep_f)(f19);
+        }
+
+        int32_t runCount = 0;
+        int32_t prevFloor = INT32_MIN;
+        if (fudge != 0.0) {
+            for (int32_t i2 = 0; i2 < sizeY; ++i2) {
+                double d4 = (double) (minBY + i2 * stepBY) * octYScale;
+                double d5 = PILLOW_FN(wrap_coord)(d4) + oct->offsetY;
+                int32_t j2 = PILLOW_FN(java_floor_int)(d5);
+                double d6 = d5 - (double) j2;
+                ySmooth[i2] = PILLOW_FN(smoothstep_f)((float) d6);
+                yFrac[i2] = (float) (d6 - PILLOW_FN(compute_fudge_y)(d4, d6, fudge));
+                if (j2 != prevFloor) {
+                    if (runCount > 0) {
+                        runEnd[runCount - 1] = i2;
+                    }
+                    runYFloor[runCount++] = j2 & 255;
+                    prevFloor = j2;
+                }
+            }
+        } else {
+            for (int32_t i2 = 0; i2 < sizeY; ++i2) {
+                double d4 = PILLOW_FN(wrap_coord)((double) (minBY + i2 * stepBY) * octYScale) + oct->offsetY;
+                int32_t j2 = PILLOW_FN(java_floor_int)(d4);
+                float f21 = (float) (d4 - (double) j2);
+                yFrac[i2] = f21;
+                ySmooth[i2] = PILLOW_FN(smoothstep_f)(f21);
+                if (j2 != prevFloor) {
+                    if (runCount > 0) {
+                        runEnd[runCount - 1] = i2;
+                    }
+                    runYFloor[runCount++] = j2 & 255;
+                    prevFloor = j2;
+                }
+            }
+        }
+        if (runCount > 0) {
+            runEnd[runCount - 1] = sizeY;
+        }
+
+        for (int32_t j = 0; j < sizeZ; ++j) {
+            double d2 = PILLOW_FN(wrap_coord)((double) (minBZ + j * stepBZ) * octXzScale) + oct->offsetZ;
+            int32_t k = PILLOW_FN(java_floor_int)(d2);
+            float f17 = (float) (d2 - (double) k);
+            zFloor[j] = k & 255;
+            zFrac[j] = f17;
+            zSmooth[j] = PILLOW_FN(smoothstep_f)(f17);
+        }
+
+        PILLOW_FN(pillow_perlin_volume_3d)(
+                raw, p, oct->permGx, oct->permGy, oct->permGz,
+                xPerm0, xPerm1, xFrac, xSmooth,
+                zFloor, zFrac, zSmooth, yFrac, ySmooth,
+                runYFloor, runEnd, sizeX, sizeY, sizeZ, runCount, octAmp, xOuter);
+    }
+}
+
+void PILLOW_FN(pillow_noise_stack_volume_masked)(
+        float *raw,
+        const void *stackDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude,
+        const int32_t *colActiveCount, const int32_t *colActiveY,
+        int32_t xOuter, int32_t zeroFirst) {
+    if (!raw || !stackDesc || !colActiveCount || !colActiveY || sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
+    if (sizeX > 64 || sizeZ > 64 || sizeY > 512) return;
+    const PillowNoiseStackDesc *desc = (const PillowNoiseStackDesc *) stackDesc;
+    const int32_t octCount = desc->octaveCount;
+    if (octCount <= 0 || octCount > PILLOW_MAX_NOISE_STACK_OCTAVES) return;
+    int64_t vol = (int64_t) sizeX * (int64_t) sizeY * (int64_t) sizeZ;
+    if (vol * (int64_t) octCount > PILLOW_MAX_CRITICAL_NOISE_STACK_WORK) return;
+    if (zeroFirst) {
+        memset(raw, 0, (size_t) vol * sizeof(float));
+    }
+
+    int32_t xPerm0[64], xPerm1[64], zFloor[64], yFloorArr[512];
+    float xFrac[64], xSmooth[64], zFrac[64], zSmooth[64], yFrac[512], ySmooth[512];
+
+    for (int32_t o = 0; o < octCount; ++o) {
+        const PillowPerlinOctave *oct = &desc->octaves[o];
+        const double octXzScale = xzScale * oct->freq;
+        const double octYScale = yScale * oct->freq;
+        const float octAmp = amplitude * oct->amp;
+        const int32_t *p = oct->perm512;
+        const double fudge = oct->fudgeYScale;
+
+        for (int32_t l = 0; l < sizeX; ++l) {
+            double d3 = PILLOW_FN(wrap_coord)((double) (minBX + l * stepBX) * octXzScale) + oct->offsetX;
+            int32_t i1 = PILLOW_FN(java_floor_int)(d3);
+            float f19 = (float) (d3 - (double) i1);
+            int32_t xm = i1 & 255;
+            xPerm0[l] = p[xm];
+            xPerm1[l] = p[xm + 1];
+            xFrac[l] = f19;
+            xSmooth[l] = PILLOW_FN(smoothstep_f)(f19);
+        }
+
+        if (fudge != 0.0) {
+            for (int32_t i2 = 0; i2 < sizeY; ++i2) {
+                double d4 = (double) (minBY + i2 * stepBY) * octYScale;
+                double d5 = PILLOW_FN(wrap_coord)(d4) + oct->offsetY;
+                int32_t j2 = PILLOW_FN(java_floor_int)(d5);
+                double d6 = d5 - (double) j2;
+                yFloorArr[i2] = j2 & 255;
+                ySmooth[i2] = PILLOW_FN(smoothstep_f)((float) d6);
+                yFrac[i2] = (float) (d6 - PILLOW_FN(compute_fudge_y)(d4, d6, fudge));
+            }
+        } else {
+            for (int32_t i2 = 0; i2 < sizeY; ++i2) {
+                double d4 = PILLOW_FN(wrap_coord)((double) (minBY + i2 * stepBY) * octYScale) + oct->offsetY;
+                int32_t j2 = PILLOW_FN(java_floor_int)(d4);
+                float f21 = (float) (d4 - (double) j2);
+                yFloorArr[i2] = j2 & 255;
+                yFrac[i2] = f21;
+                ySmooth[i2] = PILLOW_FN(smoothstep_f)(f21);
+            }
+        }
+
+        for (int32_t j = 0; j < sizeZ; ++j) {
+            double d2 = PILLOW_FN(wrap_coord)((double) (minBZ + j * stepBZ) * octXzScale) + oct->offsetZ;
+            int32_t k = PILLOW_FN(java_floor_int)(d2);
+            float f17 = (float) (d2 - (double) k);
+            zFloor[j] = k & 255;
+            zFrac[j] = f17;
+            zSmooth[j] = PILLOW_FN(smoothstep_f)(f17);
+        }
+
+        PILLOW_FN(pillow_smeared_masked)(
+                raw, p, oct->permGx, oct->permGy, oct->permGz,
+                xPerm0, xPerm1, xFrac, xSmooth,
+                zFloor, zFrac, zSmooth, yFloorArr, yFrac, ySmooth,
+                colActiveCount, colActiveY, sizeX, sizeY, sizeZ, octAmp, xOuter);
+    }
+}
+
+void PILLOW_FN(pillow_noise_stack_shifted_y0)(
+        const double *xs,
+        const double *zs,
+        float *out,
+        int32_t count,
+        const void *stackDesc) {
+    if (!xs || !zs || !out || !stackDesc || count <= 0) return;
+    const PillowNoiseStackDesc *desc = (const PillowNoiseStackDesc *) stackDesc;
+    const int32_t octCount = desc->octaveCount;
+    if (octCount <= 0 || octCount > PILLOW_MAX_NOISE_STACK_OCTAVES) return;
+    if ((int64_t) count * (int64_t) octCount > PILLOW_MAX_CRITICAL_SHIFTED_WORK) return;
+    memset(out, 0, (size_t) count * sizeof(float));
+    for (int32_t o = 0; o < octCount; ++o) {
+        const PillowPerlinOctave *oct = &desc->octaves[o];
+        PILLOW_FN(pillow_perlin_shifted_y0)(
+                xs, zs, out, count,
+                oct->freq, oct->amp, oct->offsetX, oct->offsetZ,
+                oct->y0Smooth, oct->p0, oct->p1, oct->g4);
     }
 }
 

@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
-index 041f31b..fb3db27 100644
+index 041f31b..d180714 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/material/MaterialSystem.java
 @@ -31,8 +31,26 @@ import net.minecraft.world.level.levelgen.WorldGenerationContext;
@@ -126,7 +126,12 @@ index 041f31b..fb3db27 100644
 +                    && isSpecializableRule(ruleSource, 0);
 +            surfScratch.clearSpecialized();
 +            BlockPos.MutableBlockPos blockpos_mutableblockpos1 = surfScratch.pos2;
-+
+ 
+-        for (int k1 = 0; k1 < 16; ++k1) {
+-            for (int l1 = 0; l1 < 16; ++l1) {
+-                int i2 = i + k1;
+-                int j2 = j + l1;
+-                int k2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
 +            final int maxSubSurfY = ruleevaluator.maxSubSurfaceY();
 +            final boolean canSkipDeadBand = maxSubSurfY < Integer.MAX_VALUE && !ruleevaluator.subSurfaceUsesDepthOrWater();
 +            final RuleEvaluator subSurfEval = canSkipDeadBand ? ruleevaluator.subSurfaceEvaluator() : ruleevaluator;
@@ -138,12 +143,16 @@ index 041f31b..fb3db27 100644
 +            final int worldMinY = protoChunk.getMinY();
 +            final int subYSpan = (canSkipDeadBand && maxSubSurfY >= worldMinY) ? Math.min(l, maxSubSurfY) - worldMinY + 1 : 0;
 +            final short[] constSubSidByY = subYSpan > 0 ? surfScratch.ensureConstSubSidByY(subYSpan) : null;
-+
+ 
+-                blockpos_mutableblockpos.setX(i2).setZ(j2);
+-                Holder<Biome> holder = biomeManager.getBiome(blockpos_mutableblockpos1.set(i2, k2, j2));
 +            if (canSkipDeadBand) {
 +                this.prefillConstantSubSurfaceSections(sections, minSecY, secCount, k, l, worldMinY, maxSubSurfY, subSurfEval,
 +                        materialrulecontext, worldSurfaceWg, oceanFloorWg, i, j, preSurfDepth, preMinSurf, preFilledSections, constSubSidByY, subYSpan);
 +            }
-+
+ 
+-                if (holder.is(Biomes.ERODED_BADLANDS)) {
+-                    this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
 +            for (int k1 = 0; k1 < 16; ++k1) {
 +                int colRow = k1 << 4;
 +                for (int l1 = 0; l1 < 16; ++l1) {
@@ -159,18 +168,11 @@ index 041f31b..fb3db27 100644
 +                            this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
 +                        }
 +                    }
- 
--        for (int k1 = 0; k1 < 16; ++k1) {
--            for (int l1 = 0; l1 < 16; ++l1) {
--                int i2 = i + k1;
--                int j2 = j + l1;
--                int k2 = protoChunk.getHeight(Heightmap.Types.WORLD_SURFACE_WG, k1, l1) + 1;
++
 +                    int l2 = hasBadlands ? worldSurfaceWg.getFirstAvailable(k1, l1) + 1 : k2;
 +                    int i3 = worldSurfaceWg.getFirstAvailable(Math.min(k1 + 1, 15), l1) - worldSurfaceWg.getFirstAvailable(Math.max(k1 - 1, 0), l1);
 +                    int j3 = worldSurfaceWg.getFirstAvailable(k1, Math.min(l1 + 1, 15)) - worldSurfaceWg.getFirstAvailable(k1, Math.max(l1 - 1, 0));
- 
--                blockpos_mutableblockpos.setX(i2).setZ(j2);
--                Holder<Biome> holder = biomeManager.getBiome(blockpos_mutableblockpos1.set(i2, k2, j2));
++
 +                    final int colMinSurfY;
 +                    if (canSkipDeadBand) {
 +                        int colIdx = colRow | l1;
@@ -202,9 +204,7 @@ index 041f31b..fb3db27 100644
 +                                    materialrulecontext, subSurfEval, k1, l1, i2, j2, subStart, j4);
 +                        }
 +                    }
- 
--                if (holder.is(Biomes.ERODED_BADLANDS)) {
--                    this.erodedBadlandsExtension(blockcolumn, i2, j2, k2, protoChunk);
++
 +                    if (hasFrozenOcean && (holder.is(Biomes.FROZEN_OCEAN) || holder.is(Biomes.DEEP_FROZEN_OCEAN))) {
 +                        this.frozenOceanExtension(materialrulecontext.getMinSurfaceLevel(), holder.value(), blockcolumn, blockpos_mutableblockpos1, i2, j2, k2);
 +                    }
@@ -571,9 +571,9 @@ index 041f31b..fb3db27 100644
 +                                    }
                                  }
 +                                continue;
-                             }
++                            }
 +                            blockstate = byIdTable[curSid];
-                         }
++                        }
 +                        if (blockstate2 != blockstate) {
 +                            colOceanFloor = applySurfaceWriteSlow(
 +                                    protoChunk, cachedSec, sIdx, secCount, worldSurfaceWg, oceanFloorWg,
@@ -582,8 +582,8 @@ index 041f31b..fb3db27 100644
 +                                cachedSingleState = null;
 +                                cachedFlat = cachedSec.getFlatIdsOrNull();
 +                                lastIncludedSid = -1;
-+                            }
-+                        }
+                             }
+                         }
 +                        if (!blockstate2.getFluidState().isEmpty()) {
 +                            protoChunk.markPosForPostProcessing(mpos.setY(k4));
 +                        }
@@ -786,7 +786,7 @@ index 041f31b..fb3db27 100644
      }
  
      private static int getSurfaceGradientX(ChunkAccess protoChunk, int x, int z) {
-@@ -203,7 +845,17 @@ public class MaterialSystem {
+@@ -203,13 +845,37 @@ public class MaterialSystem {
      protected int getSurfaceDepth(int blockX, int blockZ) {
          double d0 = (double) this.surfaceNoise.get((double) blockX, 0.0D, (double) blockZ);
  
@@ -796,6 +796,10 @@ index 041f31b..fb3db27 100644
 +
 +    // PillowMC: batched 16x1x16 2D surfaceNoise fill (eliminates 256 per-column NoiseStack.get + PerlinNoise.sampleAndLerp calls)
 +    protected void fillSurfaceNoiseChunk(net.minecraft.world.level.levelgen.densityfunction.DensityBuffer buf, DensityVolume vol) {
++        if (this.surfaceNoise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns) {
++            ns.writeToVolume(buf, vol, 1.0D, 0.0D, 1.0F);
++            return;
++        }
 +        buf.fill(0.0F);
 +        this.surfaceNoise.addToVolume(buf, vol, 1.0D, 0.0D, 1.0F);
 +    }
@@ -805,7 +809,23 @@ index 041f31b..fb3db27 100644
      }
  
      protected double getSurfaceSecondary(int blockX, int blockZ) {
-@@ -218,12 +870,66 @@ public class MaterialSystem {
+         return (double) this.surfaceSecondaryNoise.get((double) blockX, 0.0D, (double) blockZ);
+     }
+ 
++    // PillowMC Wave 20D: batched 16x1x16 2D surfaceSecondaryNoise fill (eliminates 256 scalar evalY0 calls per chunk)
++    protected void fillSurfaceSecondaryChunk(net.minecraft.world.level.levelgen.densityfunction.DensityBuffer buf, DensityVolume vol) {
++        if (this.surfaceSecondaryNoise instanceof net.minecraft.world.level.levelgen.synth.NoiseStack ns) {
++            ns.writeToVolume(buf, vol, 1.0D, 0.0D, 1.0F);
++            return;
++        }
++        buf.fill(0.0F);
++        this.surfaceSecondaryNoise.addToVolume(buf, vol, 1.0D, 0.0D, 1.0F);
++    }
++
+     private boolean isStone(BlockState state) {
+         return !state.isAir() && state.getFluidState().isEmpty();
+     }
+@@ -218,12 +884,66 @@ public class MaterialSystem {
          return this.seaLevel;
      }
  
@@ -873,7 +893,7 @@ index 041f31b..fb3db27 100644
          int i = pos.getX();
          int j = pos.getY();
          int k = pos.getZ();
-@@ -232,7 +938,7 @@ public class MaterialSystem {
+@@ -232,7 +952,7 @@ public class MaterialSystem {
  
          materialrulecontext.updateXZ(i, k, l, i1);
          materialrulecontext.updateY(1, 1, underFluid ? j + 1 : Integer.MIN_VALUE, j);

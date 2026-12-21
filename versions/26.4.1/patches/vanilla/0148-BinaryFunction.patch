@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
-index ffe62dd..300323d 100644
+index ffe62dd..72a248f 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/op/BinaryFunction.java
 @@ -22,280 +22,85 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
@@ -66,7 +66,12 @@ index ffe62dd..300323d 100644
 -                    if (true) {
 -                        object = new BinaryFunction.ConstSubSampler(f5, densitysampler1);
 -                        break;
--                    }
++        return switch (this.type) {
++            case ADD -> {
++                if (this.left instanceof ConstantFunction c) {
++                    if (densitysampler1 instanceof BinaryFunction.ConstMulSampler cms) {
++                        yield new BinaryFunction.ConstAffineSampler(cms.left(), cms.right(), c.value());
+                     }
 -                }
 -
 -                densityfunction1 = this.right;
@@ -84,8 +89,13 @@ index ffe62dd..300323d 100644
 -                    if (true) {
 -                        object = new BinaryFunction.ConstAddSampler(densitysampler, -f7);
 -                        break;
--                    }
--                }
++                    yield new BinaryFunction.ConstAddSampler(densitysampler1, c.value());
++                } else if (this.right instanceof ConstantFunction c) {
++                    if (densitysampler instanceof BinaryFunction.ConstMulSampler cms) {
++                        yield new BinaryFunction.ConstAffineSampler(cms.left(), cms.right(), c.value());
+                     }
++                    yield new BinaryFunction.ConstAddSampler(densitysampler, c.value());
+                 }
 -
 -                object = new BinaryFunction.SubSampler(densitysampler, densitysampler1);
 -                break;
@@ -99,25 +109,15 @@ index ffe62dd..300323d 100644
 -                        f8 = constantfunction9.value();
 -                    } catch (Throwable throwable4) {
 -                        throw new MatchException(throwable4.toString(), throwable4);
-+        return switch (this.type) {
-+            case ADD -> {
-+                if (this.left instanceof ConstantFunction c) {
-+                    if (densitysampler1 instanceof BinaryFunction.ConstMulSampler cms) {
-+                        yield new BinaryFunction.ConstAffineSampler(cms.left(), cms.right(), c.value());
-                     }
+-                    }
 -
 -                    float f9 = f8;
 -
 -                    if (true) {
 -                        object = new BinaryFunction.ConstMulSampler(densitysampler1, f9);
 -                        break;
-+                    yield new BinaryFunction.ConstAddSampler(densitysampler1, c.value());
-+                } else if (this.right instanceof ConstantFunction c) {
-+                    if (densitysampler instanceof BinaryFunction.ConstMulSampler cms) {
-+                        yield new BinaryFunction.ConstAffineSampler(cms.left(), cms.right(), c.value());
-                     }
-+                    yield new BinaryFunction.ConstAddSampler(densitysampler, c.value());
-                 }
+-                    }
+-                }
 -
 -                densityfunction2 = this.right;
 -                if (densityfunction2 instanceof ConstantFunction constantfunction10) {
@@ -723,7 +723,7 @@ index ffe62dd..300323d 100644
          }
  
          @Override
-@@ -530,26 +480,110 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -530,26 +480,112 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              return f == 0.0F ? 0.0F : f / this.right.sampleValue(context, blockX, blockY, blockZ);
          }
@@ -761,29 +761,31 @@ index ffe62dd..300323d 100644
 +            final int sizeZ = volume.sizeZ();
 +            final int columns = sizeX * sizeZ;
 +
-+            // PillowMC: Y-slice early-exit scan finds [minY..maxY] in ~O(columns) instead of scanning all 98,304 floats
++            // PillowMC Wave 20D: sequential column-contiguous bounded scan eliminates 1,536-byte strided cache misses
 +            int minY = sizeY;
-+            outerMin:
-+            for (int y = 0; y < sizeY; ++y) {
-+                for (int c = 0; c < columns; ++c) {
-+                    if (out[c * sizeY + y] > rMin) {
++            int maxY = -1;
++            for (int c = 0; c < columns; ++c) {
++                int base = c * sizeY;
++                int limLo = minY;
++                for (int y = 0; y < limLo; ++y) {
++                    if (out[base + y] > rMin) {
 +                        minY = y;
-+                        break outerMin;
++                        break;
 +                    }
 +                }
-+            }
-+            if (minY == sizeY) {
-+                return;
-+            }
-+            int maxY = minY;
-+            outerMax:
-+            for (int y = sizeY - 1; y > minY; --y) {
-+                for (int c = 0; c < columns; ++c) {
-+                    if (out[c * sizeY + y] > rMin) {
++                int limHi = maxY;
++                for (int y = sizeY - 1; y > limHi; --y) {
++                    if (out[base + y] > rMin) {
 +                        maxY = y;
-+                        break outerMax;
++                        break;
 +                    }
 +                }
++                if (minY == 0 && maxY == sizeY - 1) {
++                    break;
++                }
++            }
++            if (maxY < 0) {
++                return;
 +            }
 +            final int stepY = volume.stepBlockY();
 +            if ((stepY == 1 && sizeY > 32) || (stepY > 1 && sizeY > 8)) {
@@ -841,7 +843,7 @@ index ffe62dd..300323d 100644
          }
  
          @Override
-@@ -558,26 +592,118 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -558,26 +594,120 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              return f <= this.rightMinValue ? f : Math.min(f, this.right.sampleValue(context, blockX, blockY, blockZ));
          }
@@ -887,29 +889,31 @@ index ffe62dd..300323d 100644
 +            final int sizeZ = volume.sizeZ();
 +            final int columns = sizeX * sizeZ;
 +
-+            // PillowMC: Y-slice early-exit scan finds [minY..maxY] in ~O(columns) instead of scanning all 98,304 floats
++            // PillowMC Wave 20D: sequential column-contiguous bounded scan eliminates 1,536-byte strided cache misses
 +            int minY = sizeY;
-+            outerMinMax:
-+            for (int y = 0; y < sizeY; ++y) {
-+                for (int c = 0; c < columns; ++c) {
-+                    if (out[c * sizeY + y] < rMax) {
++            int maxY = -1;
++            for (int c = 0; c < columns; ++c) {
++                int base = c * sizeY;
++                int limLo = minY;
++                for (int y = 0; y < limLo; ++y) {
++                    if (out[base + y] < rMax) {
 +                        minY = y;
-+                        break outerMinMax;
++                        break;
 +                    }
 +                }
-+            }
-+            if (minY == sizeY) {
-+                return;
-+            }
-+            int maxY = minY;
-+            outerMaxMax:
-+            for (int y = sizeY - 1; y > minY; --y) {
-+                for (int c = 0; c < columns; ++c) {
-+                    if (out[c * sizeY + y] < rMax) {
++                int limHi = maxY;
++                for (int y = sizeY - 1; y > limHi; --y) {
++                    if (out[base + y] < rMax) {
 +                        maxY = y;
-+                        break outerMaxMax;
++                        break;
 +                    }
 +                }
++                if (minY == 0 && maxY == sizeY - 1) {
++                    break;
++                }
++            }
++            if (maxY < 0) {
++                return;
 +            }
 +            final int stepY = volume.stepBlockY();
 +            if ((stepY == 1 && sizeY > 32) || (stepY > 1 && sizeY > 8)) {
@@ -967,7 +971,7 @@ index ffe62dd..300323d 100644
          }
  
          @Override
-@@ -586,6 +712,11 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -586,6 +716,11 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
  
              return f >= this.rightMaxValue ? f : Math.max(f, this.right.sampleValue(context, blockX, blockY, blockZ));
          }
@@ -979,7 +983,7 @@ index ffe62dd..300323d 100644
      }
  
      public static record ConstMinSampler(DensitySampler left, float right) implements DensitySampler {
-@@ -593,19 +724,26 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -593,19 +728,26 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);
@@ -1010,7 +1014,7 @@ index ffe62dd..300323d 100644
      }
  
      public static record ConstMaxSampler(DensitySampler left, float right) implements DensitySampler {
-@@ -613,18 +751,25 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
+@@ -613,18 +755,25 @@ public record BinaryFunction(BinaryFunction.Type type, DensityFunction left, Den
          @Override
          public void sampleVolume(SamplerContext context, DensityBuffer outputBuffer, DensityVolume volume) {
              this.left.sampleVolume(context, outputBuffer, volume);

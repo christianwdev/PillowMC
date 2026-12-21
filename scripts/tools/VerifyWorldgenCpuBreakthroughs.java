@@ -43,6 +43,7 @@ public final class VerifyWorldgenCpuBreakthroughs {
         verifyInterpolated4x8x4(md);
         verifySmearedMaskedRuns(md);
         verifyDirectFlatPackedRows(md);
+        verifyWave20Hardening();
 
         System.out.println("WORLDGEN_CPU_OK " + HexFormat.of().formatHex(md.digest()));
     }
@@ -247,6 +248,249 @@ public final class VerifyWorldgenCpuBreakthroughs {
                             throw new AssertionError("FlatPackedRows mismatch case " + c + " at (" + x + "," + y + "," + z + ")");
                         }
                         md.update((byte) FlatBlockStateIndex.idOf(got));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void verifyWave20Hardening() {
+        // 1. M1: BinaryFunction MinSampler & MaxSampler NaN and signed-zero parity (both full AND shrunken sub-volume paths!)
+        {
+            final float[] lhsVals = { +0.0F, -0.0F, 1.5F, Float.NaN, -2.0F, 0.5F };
+            final float[] rhsVals = { -0.0F, +0.0F, Float.NaN, 1.5F, -2.0F, Float.NaN };
+            DensityVolume vol = new DensityVolume(1, lhsVals.length, 1, 0, 0, 0, 1, 1, 1);
+            DensitySampler lhsS = new DensitySampler() {
+                @Override public void sampleVolume(SamplerContext c, DensityBuffer b, DensityVolume v) {
+                    int baseY = v.minBlockY();
+                    for (int i = 0; i < v.sizeY(); i++) b.rawValues()[i] = lhsVals[baseY + i];
+                }
+                @Override public float sampleValue(SamplerContext c, int x, int y, int z) { return lhsVals[y]; }
+            };
+            DensitySampler rhsS = new DensitySampler() {
+                @Override public void sampleVolume(SamplerContext c, DensityBuffer b, DensityVolume v) {
+                    int baseY = v.minBlockY();
+                    for (int i = 0; i < v.sizeY(); i++) b.rawValues()[i] = rhsVals[baseY + i];
+                }
+                @Override public float sampleValue(SamplerContext c, int x, int y, int z) { return rhsVals[y]; }
+            };
+            DensityBuffer minBuf = DensityBuffer.createUnpooled(lhsVals.length);
+            new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.MinSampler(lhsS, rhsS, -10.0F, -10.0F)
+                    .sampleVolume(SamplerContext.EMPTY_UNCACHED, minBuf, vol);
+            for (int i = 0; i < lhsVals.length; i++) {
+                float exp = rhsVals[i] < lhsVals[i] ? rhsVals[i] : lhsVals[i];
+                if (Float.floatToRawIntBits(minBuf.rawValues()[i]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("MinSampler full NaN/-0.0F mismatch at i=" + i + ": got=" + minBuf.rawValues()[i] + " exp=" + exp);
+                }
+            }
+            DensityBuffer maxBuf = DensityBuffer.createUnpooled(lhsVals.length);
+            new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.MaxSampler(lhsS, rhsS, -10.0F, 10.0F)
+                    .sampleVolume(SamplerContext.EMPTY_UNCACHED, maxBuf, vol);
+            for (int i = 0; i < lhsVals.length; i++) {
+                float exp = rhsVals[i] > lhsVals[i] ? rhsVals[i] : lhsVals[i];
+                if (Float.floatToRawIntBits(maxBuf.rawValues()[i]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("MaxSampler full NaN/-0.0F mismatch at i=" + i + ": got=" + maxBuf.rawValues()[i] + " exp=" + exp);
+                }
+            }
+
+            // Shrunken path (sizeY=48, stepY=1, active window only in y=18..23 so subSizeY <= sizeY - 16 triggers shrinking)
+            final int shrinkSizeY = 48;
+            final float[] sMinLhs = new float[shrinkSizeY];
+            final float[] sMaxLhs = new float[shrinkSizeY];
+            final float[] sRhs = new float[shrinkSizeY];
+            Arrays.fill(sMinLhs, -100.0F); // <= rMin=-5 -> inactive outside window
+            Arrays.fill(sMaxLhs, 100.0F);  // >= rMax=5 -> inactive outside window
+            Arrays.fill(sRhs, 0.0F);
+            for (int k = 0; k < lhsVals.length; k++) {
+                sMinLhs[18 + k] = lhsVals[k];
+                sMaxLhs[18 + k] = lhsVals[k];
+                sRhs[18 + k] = rhsVals[k];
+            }
+            final int[] shrunkenCalls = new int[2];
+            DensityVolume sVol = new DensityVolume(1, shrinkSizeY, 1, 0, 0, 0, 1, 1, 1);
+            DensitySampler sRhsSampler = new DensitySampler() {
+                @Override public void sampleVolume(SamplerContext c, DensityBuffer b, DensityVolume v) {
+                    if (v.sizeY() < shrinkSizeY) shrunkenCalls[0]++;
+                    int baseY = v.minBlockY();
+                    for (int i = 0; i < v.sizeY(); i++) b.rawValues()[i] = sRhs[baseY + i];
+                }
+                @Override public float sampleValue(SamplerContext c, int x, int y, int z) { return sRhs[y]; }
+            };
+            DensityBuffer sMinOut = DensityBuffer.createUnpooled(shrinkSizeY);
+            new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.MinSampler(
+                    new DensitySampler() {
+                        @Override public void sampleVolume(SamplerContext c, DensityBuffer b, DensityVolume v) {
+                            System.arraycopy(sMinLhs, v.minBlockY(), b.rawValues(), 0, v.sizeY());
+                        }
+                        @Override public float sampleValue(SamplerContext c, int x, int y, int z) { return sMinLhs[y]; }
+                    }, sRhsSampler, -100.0F, -5.0F).sampleVolume(SamplerContext.EMPTY_UNCACHED, sMinOut, sVol);
+            if (shrunkenCalls[0] != 1) {
+                throw new AssertionError("Expected MinSampler shrunken path to execute");
+            }
+            for (int i = 0; i < shrinkSizeY; i++) {
+                float exp = (i >= 16 && i <= 23 && sRhs[i] < sMinLhs[i]) ? sRhs[i] : sMinLhs[i];
+                if (Float.floatToRawIntBits(sMinOut.rawValues()[i]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("MinSampler shrunken NaN/-0.0F mismatch at y=" + i);
+                }
+            }
+            DensityBuffer sMaxOut = DensityBuffer.createUnpooled(shrinkSizeY);
+            new net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction.MaxSampler(
+                    new DensitySampler() {
+                        @Override public void sampleVolume(SamplerContext c, DensityBuffer b, DensityVolume v) {
+                            System.arraycopy(sMaxLhs, v.minBlockY(), b.rawValues(), 0, v.sizeY());
+                        }
+                        @Override public float sampleValue(SamplerContext c, int x, int y, int z) { return sMaxLhs[y]; }
+                    }, sRhsSampler, -100.0F, 5.0F).sampleVolume(SamplerContext.EMPTY_UNCACHED, sMaxOut, sVol);
+            if (shrunkenCalls[0] != 2) {
+                throw new AssertionError("Expected MaxSampler shrunken path to execute");
+            }
+            for (int i = 0; i < shrinkSizeY; i++) {
+                float exp = (i >= 16 && i <= 23 && sRhs[i] > sMaxLhs[i]) ? sRhs[i] : sMaxLhs[i];
+                if (Float.floatToRawIntBits(sMaxOut.rawValues()[i]) != Float.floatToRawIntBits(exp)) {
+                    throw new AssertionError("MaxSampler shrunken NaN/-0.0F mismatch at y=" + i);
+                }
+            }
+        }
+
+        // 2. M6: XoroshiroRandomSource.pillowAdvanceRaw preserves cached Marsaglia Gaussian AND subsequent RNG stream
+        {
+            XoroshiroRandomSource ref = new XoroshiroRandomSource(123456789L);
+            XoroshiroRandomSource test = new XoroshiroRandomSource(123456789L);
+            double g1Ref = ref.nextGaussian();
+            double g1Test = test.nextGaussian();
+            if (Double.doubleToRawLongBits(g1Ref) != Double.doubleToRawLongBits(g1Test)) {
+                throw new AssertionError("Initial Gaussian mismatch");
+            }
+            ref.nextFloat();
+            test.pillowAdvanceRaw(ref.pillowSeedLo(), ref.pillowSeedHi());
+            double g2Ref = ref.nextGaussian();
+            double g2Test = test.nextGaussian();
+            if (Double.doubleToRawLongBits(g2Ref) != Double.doubleToRawLongBits(g2Test)) {
+                throw new AssertionError("pillowAdvanceRaw clobbered cached second Gaussian: got=" + g2Test + " exp=" + g2Ref);
+            }
+            if (ref.nextLong() != test.nextLong()
+                    || Double.doubleToRawLongBits(ref.nextGaussian()) != Double.doubleToRawLongBits(test.nextGaussian())) {
+                throw new AssertionError("pillowAdvanceRaw diverged subsequent RNG stream");
+            }
+        }
+
+        // 3. C1 + H1 + C2 + H5: Native SIMD boundary safety & 0.0-ULP clipped trilinear check
+        if (net.minecraft.util.PillowNativeSimd.isAvailable()) {
+            // C1: aligned trilinearInterp4x8x4 must reject negative offY
+            float[] cells = new float[2 * 2 * 2];
+            for (int z = 0; z < 2; z++) {
+                for (int x = 0; x < 2; x++) {
+                    int c = (x + z * 2) * 2;
+                    cells[c] = 1.0F;
+                    cells[c + 1] = 0.2F;
+                }
+            }
+            float[] out = new float[4 * 6 * 4];
+            boolean rejectedNegOffY = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4(cells, out, 4, 6, 4, 2, 2, 2, 1, 1, 1, 0, -2, 0);
+            } catch (IllegalArgumentException expected) {
+                rejectedNegOffY = true;
+            }
+            if (!rejectedNegOffY) {
+                throw new AssertionError("Aligned trilinearInterp4x8x4 failed to reject negative offY=-2");
+            }
+            // H1: clipped trilinearInterp4x8x4ClippedY must match Vanilla Java 0.0 ULP on f14=1.0F, f15=0.2F, yLo=2
+            if (net.minecraft.util.PillowNativeSimd.hasTrilinear4x8x4ClippedY()) {
+                net.minecraft.util.PillowNativeSimd.trilinearInterp4x8x4ClippedY(cells, out, 4, 6, 4, 2, 2, 2, 1, 1, 1, 0, -2, 0);
+                float f16 = (0.2F - 1.0F) * 0.125F;
+                float expectedFirst = 1.0F + f16 * 2.0F;
+                if (Float.floatToRawIntBits(out[0]) != Float.floatToRawIntBits(expectedFirst)) {
+                    throw new AssertionError("Clipped trilinear 0.0-ULP mismatch: got=" + out[0] + " exp=" + expectedFirst);
+                }
+            }
+
+            // H5: NoiseStackDesc rejects invalid perm512, invalid p0/p1, short tables, oversized octave counts, and tracks purePerlin
+            int[] okPerm = new int[512];
+            int[] okP = new int[257];
+            float[] okG512 = new float[512];
+            float[] okG4 = new float[2048];
+            int[][] badCases = { new int[]{ 0, 256 }, new int[]{ 0, -1 }, new int[]{ 1, 256 }, new int[]{ 2, -1 } };
+            for (int[] bc : badCases) {
+                int[] p512 = okPerm.clone();
+                int[] tp0 = okP.clone();
+                int[] tp1 = okP.clone();
+                if (bc[0] == 0) p512[17] = bc[1];
+                else if (bc[0] == 1) tp0[12] = bc[1];
+                else tp1[12] = bc[1];
+                boolean rejected = false;
+                try {
+                    net.minecraft.util.PillowNativeSimd.allocateNoiseStackDesc(
+                            1, new double[]{1.0}, new float[]{1.0F},
+                            new double[]{0.0}, new double[]{0.0}, new double[]{0.0},
+                            new float[]{0.0F}, new int[]{0},
+                            new int[][]{p512}, new float[][]{okG512}, new float[][]{okG512}, new float[][]{okG512},
+                            new int[][]{tp0}, new int[][]{tp1}, new float[][]{okG4});
+                } catch (IllegalArgumentException expected) {
+                    rejected = true;
+                }
+                if (!rejected) {
+                    throw new AssertionError("allocateNoiseStackDesc failed to reject bad table case kind=" + bc[0] + " val=" + bc[1]);
+                }
+            }
+            boolean rejectedShortTable = false;
+            try {
+                net.minecraft.util.PillowNativeSimd.allocateNoiseStackDesc(
+                        1, new double[]{1.0}, new float[]{1.0F},
+                        new double[]{0.0}, new double[]{0.0}, new double[]{0.0},
+                        new float[]{0.0F}, new int[]{0},
+                        new int[][]{okPerm}, new float[][]{new float[100]}, new float[][]{okG512}, new float[][]{okG512},
+                        new int[][]{okP}, new int[][]{okP}, new float[][]{okG4});
+            } catch (IllegalArgumentException expected) {
+                rejectedShortTable = true;
+            }
+            if (!rejectedShortTable) {
+                throw new AssertionError("allocateNoiseStackDesc failed to reject short permGx array");
+            }
+            if (net.minecraft.util.PillowNativeSimd.allocateNoiseStackDesc(
+                    net.minecraft.util.PillowNativeSimd.MAX_NOISE_STACK_OCTAVES + 1,
+                    new double[0], new float[0], new double[0], new double[0], new double[0],
+                    new float[0], new int[0], new int[0][], new float[0][], new float[0][], new float[0][],
+                    new int[0][], new int[0][], new float[0][]) != null) {
+                throw new AssertionError("allocateNoiseStackDesc failed to return null for octaveCount > MAX");
+            }
+            NoiseStack pureStack = NoiseStack.builder().add(new PerlinNoise(new LegacyRandomSource(42L)), 1.0, 1.0F).build();
+            NoiseStack smearedStack = NoiseStack.builder().add(new SmearedPerlinNoise(new LegacyRandomSource(42L), 1.0), 1.0, 1.0F).build();
+            net.minecraft.util.PillowNativeSimd.NoiseStackDesc pureDesc = pureStack.nativeDesc();
+            net.minecraft.util.PillowNativeSimd.NoiseStackDesc smearedDesc = smearedStack.nativeDesc();
+            if (pureDesc == null || !pureDesc.isPurePerlin() || smearedDesc == null || smearedDesc.isPurePerlin()) {
+                throw new AssertionError("NoiseStackDesc purePerlin flag mismatch");
+            }
+
+            // C2: fillMixedSectionAquifer rejects bad cursor, multi-section Y span, ppCap overflow, bad surface dims, malformed nibbles, and smeared stack
+            if (net.minecraft.util.PillowNativeSimd.hasFillMixedSectionAquifer()) {
+                short[] flat = new short[4096];
+                float[] raw = new float[256 * 32];
+                int[] aqInt = new int[27];
+                byte[] aqByte = new byte[27];
+                int[] surf = new int[16];
+                byte[] hmDone = new byte[256];
+                int[] hmOut = new int[256];
+                int[] ppXyz = new int[1536];
+                Runnable[] invalidAquiferCalls = {
+                    () -> { int[] c = new int[10]; c[0] = 16; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 15, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); },
+                    () -> { int[] c = new int[10]; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 16, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); },
+                    () -> { int[] c = new int[10]; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 8, 0, 0, 10, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); },
+                    () -> { int[] c = new int[10]; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 15, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, Integer.MAX_VALUE / 3 + 1, c); },
+                    () -> { int[] c = new int[10]; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 15, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, surf, 0, 0, -1, 4, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); },
+                    () -> { int[] c = new int[10]; c[7] = 0x112; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 15, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); },
+                    () -> { int[] c = new int[10]; c[7] = 0x10000; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 15, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, pureDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); },
+                    () -> { int[] c = new int[10]; net.minecraft.util.PillowNativeSimd.fillMixedSectionAquifer(flat, raw, 32, 0, 0, 0, 0, 15, 32, 32, 1, 2, 3, 0, -54, -54, 63, 1, -100, 1L, 1L, 0, 0, 0, 3, 3, 3, aqInt, aqInt, aqInt, aqInt, aqByte, null, 0, 0, 0, 0, smearedDesc, 1.0, 1.0, null, 0.0, 0.0, null, 0.0, 0.0, null, 0.0, 0.0, hmDone, hmOut, hmOut, ppXyz, 512, c); }
+                };
+                for (int idx = 0; idx < invalidAquiferCalls.length; idx++) {
+                    boolean rejected = false;
+                    try {
+                        invalidAquiferCalls[idx].run();
+                    } catch (IllegalArgumentException | ArithmeticException expected) {
+                        rejected = true;
+                    }
+                    if (!rejected) {
+                        throw new AssertionError("fillMixedSectionAquifer failed to reject invalid case #" + idx);
                     }
                 }
             }

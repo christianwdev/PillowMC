@@ -1,10 +1,16 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-index 80c413c..be32f8d 100644
+index 80c413c..3c4a63d 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-@@ -15,6 +15,13 @@ public class SamplerContext {
+@@ -12,9 +12,19 @@ public class SamplerContext {
+ 
+     public static final SamplerContext EMPTY_UNCACHED = new SamplerContext(ContextMap.EMPTY, DensityBufferArena.GLOBAL, false);
+     private static final int CACHE_SIZE_STEP = 16;
++    private record LocalPoolHandle(Thread owner, DensityBufferArena.GlobalLocalPool pool) {}
++
      private final ContextMap userFields;
      private final DensityBufferArena bufferArena;
++    private @Nullable LocalPoolHandle cachedLocalPool;
      private SamplerContext.CacheCell @Nullable [] cacheCells;
 +    // PillowMC: 2-slot coarse-cell cache shared between InterpolatedFunction.checkRangeCoarse and sampleWithBlockStep
 +    private @Nullable DensitySampler coarseSampler0;
@@ -16,10 +22,27 @@ index 80c413c..be32f8d 100644
  
      private SamplerContext(ContextMap userFields, DensityBufferArena bufferArena, boolean enableCaches) {
          this.userFields = userFields;
-@@ -38,6 +45,53 @@ public class SamplerContext {
-         return this.bufferArena.acquire(volume.size());
+@@ -35,7 +45,68 @@ public class SamplerContext {
      }
  
+     public ScopedDensityBuffer acquireBuffer(DensityVolume volume) {
+-        return this.bufferArena.acquire(volume.size());
++        DensityBufferArena arena = this.bufferArena;
++        if (this.cacheCells != null && (arena == DensityBufferArena.GLOBAL || arena.getClass() == DensityBufferPool.class)) {
++            Thread cur = Thread.currentThread();
++            LocalPoolHandle h = this.cachedLocalPool;
++            DensityBufferArena.GlobalLocalPool lp;
++            if (h != null && h.owner == cur && !h.pool.evicted) {
++                lp = h.pool;
++            } else {
++                lp = DensityBufferArena.currentGlobalPool();
++                this.cachedLocalPool = new LocalPoolHandle(cur, lp);
++            }
++            return lp.acquire(DensityBufferArena.GLOBAL, volume.size());
++        }
++        return arena.acquire(volume.size());
++    }
++
 +    public float @Nullable [] getOrSampleCoarse(DensitySampler input, DensityVolume cellVol) {
 +        if (this.cacheCells == null) {
 +            return null;
@@ -65,12 +88,11 @@ index 80c413c..be32f8d 100644
 +        this.coarseBuf0 = this.coarseBuf1 = null;
 +        this.coarseVol0 = this.coarseVol1 = null;
 +        this.coarseSampler0 = this.coarseSampler1 = null;
-+    }
-+
++        this.cachedLocalPool = null;
+     }
+ 
      private SamplerContext.@Nullable CacheCell getCacheCell(int cacheId) {
-         if (this.cacheCells == null) {
-             return null;
-@@ -47,7 +101,7 @@ public class SamplerContext {
+@@ -47,7 +118,7 @@ public class SamplerContext {
              if (cacheId >= j) {
                  int k = Mth.roundToward(cacheId + 1, 16);
  
@@ -79,7 +101,7 @@ index 80c413c..be32f8d 100644
  
                  for (int l = j; l < k; ++l) {
                      this.cacheCells[l] = new SamplerContext.CacheCell();
-@@ -59,23 +113,68 @@ public class SamplerContext {
+@@ -59,23 +130,68 @@ public class SamplerContext {
      }
  
      void sampleVolumeCached(int cacheId, DensitySampler input, DensityBuffer outputBuffer, DensityVolume volume) {
@@ -106,7 +128,7 @@ index 80c413c..be32f8d 100644
 +            if (volume.equals(cached)) {
 +                System.arraycopy(cachedBuf.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
 +                return;
-             }
++            }
 +            // PillowMC: serve sub-volume queries directly by slicing a cached superset volume without recomputing or evicting
 +            int stepX = cached.stepBlockX();
 +            int stepY = cached.stepBlockY();
@@ -139,7 +161,7 @@ index 80c413c..be32f8d 100644
 +                        return;
 +                    }
 +                }
-+            }
+             }
 +            cachedBuf.close();
 +            cell.buffer = null;
 +            cell.volume = null;

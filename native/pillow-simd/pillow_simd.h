@@ -107,6 +107,22 @@ PILLOW_API void pillow_trilinear_interp_4x8x4(
         int32_t offY,
         int32_t offZ);
 
+PILLOW_API void pillow_trilinear_interp_4x8x4_clipped_y(
+        const float *cells,
+        float *out,
+        int32_t outSizeX,
+        int32_t outSizeY,
+        int32_t outSizeZ,
+        int32_t cellSizeXCount,
+        int32_t cellSizeYCount,
+        int32_t cellSizeZCount,
+        int32_t k1,
+        int32_t l1,
+        int32_t i2,
+        int32_t offX,
+        int32_t offY,
+        int32_t offZ);
+
 /**
  * Unpacks {@code wordCount} 64-bit words of 4-bit packed integers into {@code wordCount * 16} ints.
  * Preconditions: caller must validate {@code wordCount >= 0}, {@code raw} has at least {@code wordCount}
@@ -239,6 +255,125 @@ PILLOW_API int32_t pillow_pack_light_nibbles(
         const uint8_t *src,
         int32_t srcOff,
         uint8_t *dst);
+
+/*
+ * Wave 20: Immutable off-heap packed NoiseStack descriptor + multi-octave volume/shifted kernels
+ * and fused mixed-section terrain + NoiseBasedAquifer kernel (strict IEEE-754 0.0 ULP parity).
+ */
+typedef struct {
+    double freq;           /* offset 0 */
+    double offsetX;        /* offset 8 */
+    double offsetY;        /* offset 16 */
+    double offsetZ;        /* offset 24 */
+    double fudgeYScale;    /* offset 32 (0.0 for PerlinNoise, >0.0 for SmearedPerlinNoise) */
+    float amp;             /* offset 40 */
+    float y0Smooth;        /* offset 44 */
+    int32_t y0Floor;       /* offset 48 */
+    int32_t _pad0;         /* offset 52 */
+    int32_t perm512[512];  /* offset 56,    size 2048 */
+    float permGx[512];     /* offset 2104,  size 2048 */
+    float permGy[512];     /* offset 4152,  size 2048 */
+    float permGz[512];     /* offset 6200,  size 2048 */
+    int32_t p0[257];       /* offset 8248,  size 1028 */
+    int32_t p1[257];       /* offset 9276,  size 1028 */
+    float g4[2048];        /* offset 10304, size 8192 */
+} PillowPerlinOctave;      /* total size = 18496 bytes */
+
+#define PILLOW_NOISE_FLAG_PURE_PERLIN 1
+#define PILLOW_MAX_NOISE_STACK_OCTAVES 64
+#define PILLOW_MAX_CRITICAL_NOISE_STACK_WORK 1048576LL
+#define PILLOW_MAX_CRITICAL_SHIFTED_WORK 524288LL
+#define PILLOW_MAX_CRITICAL_ORE_WORK 131072LL
+
+#define PILLOW_AQ_CURSOR_LEN 10
+#define PILLOW_AQ_USED_DEFAULT 1
+#define PILLOW_AQ_USED_WATER 2
+#define PILLOW_AQ_USED_LAVA 3
+#define PILLOW_AQ_MAX_STACK_OCTAVES 16
+#define PILLOW_AQ_MAX_XORO_RETRIES 1024
+
+typedef struct {
+    int32_t octaveCount;   /* offset 0 */
+    int32_t flags;         /* offset 4: bit 0 = PILLOW_NOISE_FLAG_PURE_PERLIN */
+    PillowPerlinOctave octaves[]; /* offset 8 */
+} PillowNoiseStackDesc;
+
+PILLOW_API void pillow_noise_stack_volume(
+        float *raw,
+        const void *stackDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude, int32_t xOuter, int32_t zeroFirst);
+
+PILLOW_API void pillow_noise_stack_volume_masked(
+        float *raw,
+        const void *stackDesc,
+        int32_t minBX, int32_t stepBX, int32_t sizeX,
+        int32_t minBY, int32_t stepBY, int32_t sizeY,
+        int32_t minBZ, int32_t stepBZ, int32_t sizeZ,
+        double xzScale, double yScale, float amplitude,
+        const int32_t *colActiveCount, const int32_t *colActiveY,
+        int32_t xOuter, int32_t zeroFirst);
+
+PILLOW_API void pillow_noise_stack_shifted_y0(
+        const double *xs,
+        const double *zs,
+        float *out,
+        int32_t count,
+        const void *stackDesc);
+
+PILLOW_API int32_t pillow_ore_stamp_spheres(
+        const double *spheres,
+        int32_t oreSize,
+        int32_t xStart, int32_t yStart, int32_t zStart,
+        int32_t sizeXZ, int32_t sizeY,
+        int32_t clampMinX, int32_t clampMaxX,
+        int32_t clampMinY, int32_t clampMaxY,
+        int32_t clampMinZ, int32_t clampMaxZ,
+        int32_t baseSecX, int32_t baseSecY, int32_t baseSecZ,
+        int32_t secSpanX, int32_t secSpanY, int32_t secSpanZ,
+        uint16_t *sec0, uint16_t *sec1, uint16_t *sec2, uint16_t *sec3,
+        uint16_t *sec4, uint16_t *sec5, uint16_t *sec6, uint16_t *sec7,
+        const int32_t *singleSids,
+        const int8_t *secAirState,
+        const uint16_t *targetSids,
+        const uint16_t *replSids,
+        const uint8_t *matchIndices,
+        int32_t matchCount,
+        float discardChance,
+        int64_t *rngState,
+        const uint8_t *airTable,
+        uint8_t *outUsedOrder,
+        int32_t *outUsedCount,
+        int32_t *outStatus);
+
+PILLOW_API int32_t pillow_fill_mixed_section_aquifer(
+        uint16_t *flatIds,
+        const float *raw,
+        int32_t sizeY,
+        int32_t minBlockX, int32_t minBlockY, int32_t minBlockZ,
+        int32_t relYStart, int32_t relYEnd,
+        int32_t airAboveY, int32_t skipSamplingAboveY,
+        int32_t defaultId, int32_t waterId, int32_t lavaId,
+        int32_t fluidFlags,
+        int32_t lavaBoundary, int32_t lavaFluidLevel,
+        int32_t globalFluidLevel, int32_t globalFluidKind,
+        int32_t wayBelowMinY,
+        int64_t rngSeedLo, int64_t rngSeedHi,
+        int32_t minGridX, int32_t minGridY, int32_t minGridZ,
+        int32_t gridSizeX, int32_t gridSizeY, int32_t gridSizeZ,
+        int32_t *aquiferLocX, int32_t *aquiferLocY, int32_t *aquiferLocZ,
+        int32_t *aquiferFluidLevel, int8_t *aquiferFluidKind,
+        const int32_t *surfaceLevelGrid,
+        int32_t surfMinQX, int32_t surfMinQZ, int32_t surfSizeX, int32_t surfSizeZ,
+        const void *barrierStack, double barrierXzScale, double barrierYScale,
+        const void *floodedStack, double floodedXzScale, double floodedYScale,
+        const void *spreadStack, double spreadXzScale, double spreadYScale,
+        const void *lavaStack, double lavaXzScale, double lavaYScale,
+        uint8_t *hmDone, int32_t *hmOceanOut, int32_t *hmWorldOut,
+        int32_t *postProcessXyz, int32_t postProcessCap,
+        int32_t *cursorState);
 
 /**
  * Hardware AES-128/CFB8 via upstream Mbed TLS 3.6 LTS (Apache-2.0).
