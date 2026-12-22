@@ -1,0 +1,36 @@
+name: Check Stable release evidence
+
+# Fails when a Stable release was published without promote-stable.yml, so it lacks the validation reports.
+# It only reports the problem: the release itself is not changed.
+on:
+  release:
+    types: [published, released, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    if: ${{ !github.event.release.prerelease && !github.event.release.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require promotion metadata, both validation reports and the soak report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          gh release download "$TAG" --dir assets
+          cd assets
+          for file in release-meta.json validation-windows.json validation-linux.json; do
+            test -s "$file" || { echo "::error::Stable release $TAG has no $file. Publish it with promote-stable.yml."; exit 1; }
+          done
+          test "$(jq -r .channel release-meta.json)" = stable
+          test "$(jq -r .tag release-meta.json)" = "$TAG"
+          test "$(jq -r '.promotedFromRcTag // empty' release-meta.json)" != ""
+          JAR=$(jq -r .jar release-meta.json)
+          SOAK=$(jq -r .soakReportAsset release-meta.json)
+          test -s "$JAR" && test -s "$SOAK"
+          test "$(sha256sum "$JAR" | cut -d' ' -f1)" = "$(jq -r .sha256 release-meta.json)"

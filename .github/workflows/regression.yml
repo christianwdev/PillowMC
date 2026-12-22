@@ -55,10 +55,58 @@ jobs:
           python3 -m unittest discover -s benchmarks/plugins -v
           python3 -m unittest discover -s benchmarks/packets -v
 
-  regressions:
-    if: github.event_name == 'workflow_dispatch'
+  native-libraries:
+    # PE, ELF and Mach-O files are all cross-compiled on Windows, as the committed ones are.
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Rebuild the native libraries and compare them with the committed ones
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://ziglang.org/download/0.14.0/zig-windows-x86_64-0.14.0.zip' -OutFile "$env:RUNNER_TEMP/zig.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP/zig.zip" -Algorithm SHA256).Hash -ne 'f53e5f9011ba20bbc3e0e6d0a9441b31eb227a97bac0e7d24172f1b8b27b4371') { throw 'Zig does not match its pinned SHA-256' }
+          Expand-Archive "$env:RUNNER_TEMP/zig.zip" "$env:RUNNER_TEMP/zig"
+          ./native/pillow-simd/build.ps1 -Zig "$env:RUNNER_TEMP/zig/zig-windows-x86_64-0.14.0/zig.exe" -OutDir "$env:RUNNER_TEMP/native" -CacheDir "$env:RUNNER_TEMP/native-src"
+          node scripts/verify-native.mjs "$env:RUNNER_TEMP/native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: list
+        name: Choose versions
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_VERSION: ${{ inputs.version }}
+        run: |
+          node --input-type=module -e "
+            import { getVersionConfig, listVersions } from './scripts/versions.mjs';
+            const all = listVersions(undefined, {activeOnly: true});
+            const chosen = process.env.EVENT === 'workflow_dispatch' ? [getVersionConfig(process.env.IN_VERSION || '26.3').id] : all;
+            console.log('list=' + JSON.stringify(chosen));
+          " >> "$GITHUB_OUTPUT"
+
+  regressions:
+    needs: [fast-checks, versions]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.versions.outputs.list) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -71,7 +119,7 @@ jobs:
         id: ver
         shell: pwsh
         env:
-          IN_VERSION: ${{ inputs.version }}
+          IN_VERSION: ${{ matrix.version }}
           IN_JOBS: ${{ inputs.jobs }}
           IN_TESTS: ${{ inputs.tests }}
         run: |
@@ -115,7 +163,7 @@ jobs:
           path: |
             buildtools-stock
             .m2-stock
-          key: spigot-${{ steps.ver.outputs.rev }}-jdk${{ steps.ver.outputs.java }}-pristine-win-v2
+          key: spigot-${{ steps.ver.outputs.rev }}-jdk${{ steps.ver.outputs.java }}-pristine-win-b203
       - name: Build pristine stock Spigot
         if: steps.cache-spigot.outputs.cache-hit != 'true'
         shell: pwsh
@@ -127,7 +175,9 @@ jobs:
           $env:MAVEN_OPTS = "-Dmaven.repo.local=$m2Stock"
           New-Item -ItemType Directory -Force buildtools-stock | Out-Null
           Push-Location buildtools-stock
-          Invoke-WebRequest 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar' -OutFile BuildTools.jar
+          # Pinned: an unverified latest build would run with access to the release artifacts.
+          Invoke-WebRequest 'https://github.com/SpigotMC/BuildTools/releases/download/build/b203/BuildTools.jar' -OutFile BuildTools.jar
+          if ((Get-FileHash BuildTools.jar -Algorithm SHA256).Hash -ne '6b3bf3238be93f5fbb34312cf3451e749247689aa1936d705c4531b5533e5a5f') { throw 'BuildTools.jar does not match its pinned SHA-256' }
           java -jar BuildTools.jar --rev "$env:REL_REV" --compile SPIGOT
           $code = $LASTEXITCODE
           Pop-Location
@@ -147,13 +197,14 @@ jobs:
           ./scripts/apply-patches.ps1 -BuildToolsDir ./buildtools -Version "$env:REL_VER"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Restore compiled libdeflate 1.24 cache
+        if: steps.ver.outputs.java >= 25
         id: cache-libdeflate
         uses: actions/cache@v4
         with:
           path: .tools/native/Release/deflate.dll
           key: libdeflate-96836d7d-win-x64-v1
       - name: Fetch libdeflate 1.24 for storage and packet tests
-        if: steps.cache-libdeflate.outputs.cache-hit != 'true'
+        if: steps.ver.outputs.java >= 25 && steps.cache-libdeflate.outputs.cache-hit != 'true'
         uses: actions/checkout@v6
         with:
           repository: ebiggers/libdeflate
@@ -161,7 +212,7 @@ jobs:
           path: .tools/libdeflate
           persist-credentials: false
       - name: Compile native library
-        if: steps.cache-libdeflate.outputs.cache-hit != 'true'
+        if: steps.ver.outputs.java >= 25 && steps.cache-libdeflate.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -169,7 +220,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build .tools/native --config Release --target libdeflate_shared
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # The verifiers use Java 25 and Mojang's names, so 1.21.11 gets the terrain and lighting comparison instead.
+      - name: Compare terrain and lighting with stock Spigot
+        if: steps.ver.outputs.java < 25
+        shell: pwsh
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/tests/legacy-parity.mjs "--version=$env:REL_VER" --buildtools=buildtools --maven-repo=.m2-work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run full PillowMC regression suite
+        if: steps.ver.outputs.java >= 25
         shell: pwsh
         env:
           PILLOW_LIBDEFLATE: .tools/native/Release/deflate.dll
@@ -191,4 +253,5 @@ jobs:
           path: |
             .tools/tests/**/report.json
             .tools/tests/**/*.log
+            !.tools/tests/**/run_wg_*/**
           retention-days: 7
