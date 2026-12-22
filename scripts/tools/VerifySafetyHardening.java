@@ -105,6 +105,32 @@ public final class VerifySafetyHardening {
         if (!cond) throw new AssertionError(msg);
     }
 
+    /** Chunk futures can finish on workers, so every callback queued there must still run. */
+    private static void testChunkCallbacksFromWorkers() throws Exception {
+        var executor = new net.minecraft.server.level.ChunkMap.CallbackExecutor();
+        int threads = 4;
+        int perThread = 100_000;
+        var ran = new java.util.concurrent.atomic.AtomicInteger();
+        var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            workers[t] = new Thread(() -> {
+                try {
+                    for (int i = 0; i < perThread; i++) executor.execute(ran::incrementAndGet);
+                } catch (Throwable error) {
+                    failure.compareAndSet(null, error);
+                }
+            });
+        }
+        for (Thread worker : workers) worker.start();
+        for (Thread worker : workers) {
+            while (worker.isAlive()) executor.run();
+        }
+        executor.run();
+        if (failure.get() != null) throw new AssertionError("Queueing a chunk callback failed", failure.get());
+        if (ran.get() != threads * perThread) throw new AssertionError("Lost chunk callbacks: ran " + ran.get());
+    }
+
     public static void main(String[] args) throws Exception {
         ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
         SharedConstants.tryDetectVersion();
@@ -126,7 +152,8 @@ public final class VerifySafetyHardening {
             testWaveVBreakthroughs();
             testDevToolingAndConfigUplift();
             testWaves22To29HydrogenHardening();
-            System.out.println("SAFETY_HARDENING_OK 16_suites_passed");
+            testChunkCallbacksFromWorkers();
+            System.out.println("SAFETY_HARDENING_OK 17_suites_passed");
         } finally {
             Util.shutdownExecutors();
         }

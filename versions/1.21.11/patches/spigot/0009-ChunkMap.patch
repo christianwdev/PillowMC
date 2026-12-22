@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/server/level/ChunkMap.java b/src/main/java/net/minecraft/server/level/ChunkMap.java
-index 9ea609fe5..2333258b0 100644
+index 9ea609fe5..4e3afcf00 100644
 --- a/src/main/java/net/minecraft/server/level/ChunkMap.java
 +++ b/src/main/java/net/minecraft/server/level/ChunkMap.java
 @@ -3,7 +3,6 @@ package net.minecraft.server.level;
@@ -208,7 +208,17 @@ index 9ea609fe5..2333258b0 100644
      public int serverViewDistance;
      private final WorldGenContext worldGenContext;
  
-@@ -182,7 +329,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -163,7 +310,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     public final CallbackExecutor callbackExecutor = new CallbackExecutor();
+     public static final class CallbackExecutor implements java.util.concurrent.Executor, Runnable {
+ 
+-        private final java.util.Queue<Runnable> queue = new java.util.ArrayDeque<>();
++        // PillowMC: worker threads can finish a chunk's full future, so an unsynchronized queue can lose its load callback.
++        private final java.util.Queue<Runnable> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+ 
+         @Override
+         public void execute(Runnable runnable) {
+@@ -182,7 +330,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
      public ChunkMap(ServerLevel level, LevelStorageSource.LevelStorageAccess levelStorage, DataFixer dataFixer, StructureTemplateManager structureManager, Executor executor, BlockableEventLoop<Runnable> mainThreadExecutor, LightChunkGetter chunkGetter, ChunkGenerator generator, ChunkStatusUpdateListener chunkStatusListener, Supplier<DimensionDataStorage> overworldDataStorage, TicketStorage ticketStorage, int serverViewDistance, boolean syncWrites) {
          super(new RegionStorageInfo(levelStorage.getLevelId(), level.dimension(), "chunk"), levelStorage.getDimensionPath(level.dimension()).resolve("region"), dataFixer, syncWrites, DataFixTypes.CHUNK, LegacyStructureDataHandler.getLegacyTagFixer(level.getTypeKey(), overworldDataStorage, dataFixer)); // CraftBukkit
@@ -218,7 +228,7 @@ index 9ea609fe5..2333258b0 100644
          this.pendingUnloads = new Long2ObjectLinkedOpenHashMap();
          this.pendingGenerationTasks = new ArrayList();
          this.toDrop = new LongOpenHashSet();
-@@ -217,7 +365,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -217,7 +366,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          ConsecutiveExecutor consecutiveexecutor = new ConsecutiveExecutor(executor, "worldgen");
  
          this.chunkStatusListener = chunkStatusListener;
@@ -227,7 +237,7 @@ index 9ea609fe5..2333258b0 100644
  
          this.worldgenTaskDispatcher = new ChunkTaskDispatcher(consecutiveexecutor, executor);
          this.lightTaskDispatcher = new ChunkTaskDispatcher(consecutiveexecutor1, executor);
-@@ -373,7 +521,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -373,7 +522,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  ChunkStatus chunkstatus = (ChunkStatus) pair.getFirst();
                  CompletableFuture<ChunkResult<ChunkAccess>> completablefuture = (CompletableFuture) pair.getSecond();
  
@@ -236,7 +246,7 @@ index 9ea609fe5..2333258b0 100644
                      stringbuilder.append(chunkholder.getPos()).append(" - status: ").append(chunkstatus).append(" future: ").append(completablefuture).append(System.lineSeparator());
                  }
  
-@@ -419,6 +567,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -419,6 +568,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              }
  
              if (ChunkLevel.isLoaded(level) && chunk == null) {
@@ -244,7 +254,7 @@ index 9ea609fe5..2333258b0 100644
                  chunk = (ChunkHolder) this.pendingUnloads.remove(node);
                  if (chunk != null) {
                      chunk.setTicketLevel(level);
-@@ -427,6 +576,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -427,6 +577,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  }
  
                  this.updatingChunkMap.put(node, chunk);
@@ -252,7 +262,7 @@ index 9ea609fe5..2333258b0 100644
                  this.modified = true;
              }
  
-@@ -436,6 +586,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -436,6 +587,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
      private void onLevelChange(ChunkPos pos, IntSupplier oldLevel, int newLevel, IntConsumer setQueueLevel) {
          this.worldgenTaskDispatcher.onLevelChange(pos, oldLevel, newLevel, setQueueLevel);
@@ -260,7 +270,7 @@ index 9ea609fe5..2333258b0 100644
          this.lightTaskDispatcher.onLevelChange(pos, oldLevel, newLevel, setQueueLevel);
      }
  
-@@ -468,6 +619,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -468,6 +620,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      return chunkaccess instanceof ImposterProtoChunk || chunkaccess instanceof LevelChunk;
                  }).filter(this::save).forEach((chunkaccess) -> {
                      mutableboolean.setTrue();
@@ -270,7 +280,7 @@ index 9ea609fe5..2333258b0 100644
                  });
              } while (mutableboolean.isTrue());
  
-@@ -484,12 +638,31 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -484,12 +639,31 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              while (objectiterator.hasNext()) {
                  ChunkHolder chunkholder = (ChunkHolder) objectiterator.next();
  
@@ -303,7 +313,7 @@ index 9ea609fe5..2333258b0 100644
      protected void tick(BooleanSupplier haveTime) {
          ProfilerFiller profilerfiller = Profiler.get();
  
-@@ -504,7 +677,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -504,7 +678,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public boolean hasWork() {
@@ -329,7 +339,7 @@ index 9ea609fe5..2333258b0 100644
      }
  
      private void processUnloads(BooleanSupplier haveTime) {
-@@ -514,6 +704,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -514,6 +705,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
              if (chunkholder != null) {
                  this.updatingChunkMap.remove(i);
@@ -337,7 +347,7 @@ index 9ea609fe5..2333258b0 100644
                  this.pendingUnloads.put(i, chunkholder);
                  this.modified = true;
                  this.scheduleUnload(i, chunkholder);
-@@ -535,9 +726,29 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -535,9 +727,29 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      private void saveChunksEagerly(BooleanSupplier haveTime) {
          long i = Util.getMillis();
          int j = 0;
@@ -368,7 +378,7 @@ index 9ea609fe5..2333258b0 100644
              long k = longiterator.nextLong();
              ChunkHolder chunkholder = (ChunkHolder) this.visibleChunkMap.get(k);
              ChunkAccess chunkaccess = chunkholder != null ? chunkholder.getLatestChunk() : null;
-@@ -546,9 +757,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -546,9 +758,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  if (this.saveChunkIfNeeded(chunkholder, i)) {
                      ++j;
                      longiterator.remove();
@@ -380,7 +390,7 @@ index 9ea609fe5..2333258b0 100644
              }
          }
  
-@@ -571,7 +784,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -571,7 +785,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                          levelchunk.setLoaded(false);
                      }
  
@@ -389,7 +399,7 @@ index 9ea609fe5..2333258b0 100644
                      if (chunkaccess instanceof LevelChunk) {
                          LevelChunk levelchunk1 = (LevelChunk) chunkaccess;
  
-@@ -581,6 +794,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -581,6 +795,8 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      this.lightEngine.updateChunkStatus(chunkaccess.getPos());
                      this.lightEngine.tryScheduleUpdate();
                      this.nextChunkSaveTime.remove(chunkaccess.getPos().toLong());
@@ -398,7 +408,7 @@ index 9ea609fe5..2333258b0 100644
                  }
  
              }
-@@ -588,7 +803,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -588,7 +804,13 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          Queue queue = this.unloadQueue;
  
          Objects.requireNonNull(this.unloadQueue);
@@ -413,7 +423,7 @@ index 9ea609fe5..2333258b0 100644
              if (throwable != null) {
                  ChunkMap.LOGGER.error("Failed to save chunk {}", chunkHolder.getPos(), throwable);
              }
-@@ -600,24 +821,36 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -600,24 +822,36 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          if (!this.modified) {
              return false;
          } else {
@@ -460,7 +470,7 @@ index 9ea609fe5..2333258b0 100644
          CompletableFuture<?> completablefuture1 = this.poiManager.prefetch(pos);
  
          return completablefuture.thenCombine(completablefuture1, (optional, object) -> {
-@@ -632,47 +865,37 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -632,47 +866,37 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              } else {
                  return this.createEmptyChunk(pos);
              }
@@ -533,7 +543,7 @@ index 9ea609fe5..2333258b0 100644
      }
  
      private ChunkAccess createEmptyChunk(ChunkPos pos) {
-@@ -680,12 +903,60 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -680,12 +904,60 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          return new ProtoChunk(pos, UpgradeData.EMPTY, this.level, this.level.palettedContainerFactory(), (BlendingData) null);
      }
  
@@ -596,7 +606,7 @@ index 9ea609fe5..2333258b0 100644
      }
  
      @Override
-@@ -713,7 +984,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -713,7 +985,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                  ChunkAccess chunkaccess = generationchunkholder1.getChunkIfPresentUnchecked(step.targetStatus().getParent());
  
                  if (chunkaccess == null) {
@@ -605,7 +615,7 @@ index 9ea609fe5..2333258b0 100644
                  } else {
                      return step.apply(this.worldGenContext, cache, chunkaccess);
                  }
-@@ -745,14 +1016,59 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -745,14 +1017,59 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void runGenerationTask(ChunkGenerationTask task) {
@@ -668,7 +678,7 @@ index 9ea609fe5..2333258b0 100644
                  });
              }
          };
-@@ -795,14 +1111,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -795,14 +1112,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void onChunkReadyToSend(ChunkHolder chunkHolder, LevelChunk chunk) {
@@ -686,7 +696,7 @@ index 9ea609fe5..2333258b0 100644
          this.level.getChunkSource().onChunkReadyToSend(chunkHolder);
          this.level.debugSynchronizers().registerChunk(chunk);
      }
-@@ -854,6 +1165,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -854,6 +1166,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public boolean save(ChunkAccess chunk) {
@@ -697,7 +707,7 @@ index 9ea609fe5..2333258b0 100644
          this.poiManager.flush(chunk.getPos());
          if (!chunk.tryMarkSaved()) {
              return false;
-@@ -868,38 +1183,70 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -868,38 +1184,70 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                          return false;
                      }
  
@@ -784,7 +794,7 @@ index 9ea609fe5..2333258b0 100644
  
          if (b0 != 0) {
              return b0 == 1;
-@@ -913,16 +1260,45 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -913,16 +1261,45 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
                      return false;
                  }
              } catch (Exception exception) {
@@ -834,7 +844,7 @@ index 9ea609fe5..2333258b0 100644
  
      protected void setServerViewDistance(int newViewDistance) {
          int j = Mth.clamp(newViewDistance, 2, 32);
-@@ -943,16 +1319,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -943,16 +1320,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      private void markChunkPendingToSend(ServerPlayer player, ChunkPos pos) {
@@ -854,7 +864,7 @@ index 9ea609fe5..2333258b0 100644
      }
  
      private static void dropChunk(ServerPlayer player, ChunkPos pos) {
-@@ -1109,22 +1478,104 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1109,22 +1479,104 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          return false;
      }
  
@@ -963,7 +973,7 @@ index 9ea609fe5..2333258b0 100644
      }
  
      private boolean playerIsCloseEnoughForSpawning(ServerPlayer player, ChunkPos pos, double range) { // Spigot
-@@ -1166,6 +1617,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1166,6 +1618,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          if (added) {
              this.playerMap.addPlayer(player, flag1);
@@ -971,7 +981,7 @@ index 9ea609fe5..2333258b0 100644
              this.updatePlayerPos(player);
              if (!flag1) {
                  this.distanceManager.addPlayer(SectionPos.of((EntityAccess) player), player);
-@@ -1177,13 +1629,66 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1177,13 +1630,66 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              SectionPos sectionpos = player.getLastSectionPos();
  
              this.playerMap.removePlayer(player);
@@ -1038,7 +1048,7 @@ index 9ea609fe5..2333258b0 100644
      }
  
      private void updatePlayerPos(ServerPlayer player) {
-@@ -1193,17 +1698,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1193,17 +1699,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public void move(ServerPlayer player) {
@@ -1061,7 +1071,7 @@ index 9ea609fe5..2333258b0 100644
  
          SectionPos sectionpos = player.getLastSectionPos();
          SectionPos sectionpos1 = SectionPos.of((EntityAccess) player);
-@@ -1270,124 +1770,748 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1270,124 +1771,748 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              }
  
              ChunkTrackingView.difference(chunktrackingview1, next, (chunkpos) -> {
@@ -1871,7 +1881,7 @@ index 9ea609fe5..2333258b0 100644
              }
          }
  
-@@ -1427,13 +2551,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1427,13 +2552,24 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
      }
  
      public void forEachEntityTrackedBy(ServerPlayer player, Consumer<Entity> consumer) {
@@ -1903,7 +1913,7 @@ index 9ea609fe5..2333258b0 100644
              }
          }
  
-@@ -1509,6 +2644,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1509,6 +2645,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
              super(ticketStorage, executor, mainThreadExecutor);
          }
  
@@ -1915,7 +1925,7 @@ index 9ea609fe5..2333258b0 100644
          @Override
          protected boolean isChunkToRemove(long node) {
              return ChunkMap.this.toDrop.contains(node);
-@@ -1531,13 +2671,43 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1531,13 +2672,43 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
          private final Entity entity;
          private final int range;
          private SectionPos lastSectionPos;
@@ -1960,7 +1970,7 @@ index 9ea609fe5..2333258b0 100644
          }
  
          public boolean equals(Object obj) {
-@@ -1590,6 +2760,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1590,6 +2761,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          public void broadcastRemoved() {
              for (ServerPlayerConnection serverplayerconnection : this.seenBy) {
@@ -1968,7 +1978,7 @@ index 9ea609fe5..2333258b0 100644
                  this.serverEntity.removePairing(serverplayerconnection.getPlayer());
              }
  
-@@ -1597,61 +2768,194 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1597,61 +2769,194 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          public void removePlayer(ServerPlayer player) {
              org.spigotmc.AsyncCatcher.catchOp("player tracker clear"); // Spigot
@@ -2194,7 +2204,7 @@ index 9ea609fe5..2333258b0 100644
              return this.scaledRange(i);
          }
  
-@@ -1662,4 +2966,189 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+@@ -1662,4 +2967,189 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
  
          }
      }
