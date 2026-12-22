@@ -1,5 +1,6 @@
 package net.minecraft.world.level.lighting;
 
+import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelException;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
@@ -732,6 +733,23 @@ public final class VerifyLightingConcurrencyAudit implements LightChunkGetter {
 
     @SuppressWarnings("unchecked")
     private static void outbound() throws Exception {
+        // Plugins may write to the channel without flushing. Stock flushes every tick, so the packet leaves on the next one.
+        var quiet = new Connection(PacketFlow.SERVERBOUND);
+        var plugin = new EmbeddedChannel();
+        quiet.channel = plugin;
+        quiet.tick();
+        plugin.write(io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{42}));
+        check(plugin.outboundMessages().isEmpty(), "test packet left without a flush");
+        quiet.tick();
+        plugin.runPendingTasks();
+        check(plugin.outboundMessages().size() == 1, "plugin packet was not sent by the next tick");
+        // A closed channel has nothing to flush, whatever handlers plugins added.
+        plugin.pipeline().addLast(new ChannelDuplexHandler() {});
+        plugin.finishAndReleaseAll();
+        plugin.pipeline().addLast(new ChannelDuplexHandler() {});
+        quiet.tick();
+        check(((Queue<Object>) field(Connection.class, "outboundQueue").get(quiet)).isEmpty(), "flush queued for a closed channel");
+
         var connection = new Connection(PacketFlow.SERVERBOUND);
         var channel = new EmbeddedChannel();
         connection.channel = channel;

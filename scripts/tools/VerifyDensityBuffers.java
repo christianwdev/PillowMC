@@ -67,8 +67,83 @@ public final class VerifyDensityBuffers {
         if (cache.get() == first || first[0] != 13) throw new AssertionError("Idle detachment");
     }
 
+    private static float noise(int x, int y, int z) {
+        return Float.intBitsToFloat(0x3f800000 | ((x * 73428767 ^ y * 912931 ^ z * 42317861) * 0x9E3779B1 >>> 9));
+    }
+
+    /** Border columns taken from neighbours must match a full sample, and chunk-specific values must never be shared. */
+    private static void sharedEdges() {
+        var beard = net.minecraft.util.context.ContextKey.<DensitySampler>vanilla("beardifier");
+        var sampled = new java.util.concurrent.atomic.AtomicLong();
+        for (boolean cached : new boolean[]{false, true}) {
+            var chunkSpecific = new ContextBoundSampler(beard, new Constant(0));
+            DensitySampler inner = cached ? new CachingDensitySampler(0, chunkSpecific) : chunkSpecific;
+            var input = new DensitySampler() {
+                public float sampleValue(SamplerContext c, int x, int y, int z) { throw new AssertionError("Unexpected point"); }
+                public void sampleVolume(SamplerContext c, DensityBuffer out, DensityVolume v) {
+                    sampled.addAndGet(v.sizeX() * v.sizeZ());
+                    inner.sampleVolume(c, out, v);
+                    for (int x = 0; x < v.sizeX(); x++) for (int z = 0; z < v.sizeZ(); z++) for (int y = 0; y < v.sizeY(); y++) {
+                        int i = v.indexUnchecked(x, y, z);
+                        out.set(i, out.get(i) + noise(v.blockX(x), v.blockY(y), v.blockZ(z)));
+                    }
+                    // Stay above the cost limit below which grids are not shared.
+                    for (long end = System.nanoTime() + 60_000; System.nanoTime() < end; ) Thread.onSpinWait();
+                }
+            };
+            var edges = new CoarseEdgeCache();
+            var random = new java.util.Random(7);
+            sampled.set(0);
+            for (int n = 0; n < 3000; n++) {
+                // Wraps around the table, and mixes heights so that short entries cannot serve taller grids.
+                int cx = random.nextInt(12) - 6 + random.nextInt(2) * 32, cz = random.nextInt(12) - 6;
+                boolean specific = n >= 2000 && n % 3 == 0;
+                float add = specific ? 1 + n : 0;
+                var fields = net.minecraft.util.context.ContextMap.builder();
+                if (specific) fields.set(beard, new Constant(add));
+                var context = SamplerContext.builder().setUserFields(fields.build()).enableCaches().shareEdges(edges).build();
+                // The chunk-specific value is often read, and cached, before the shared grid is sampled.
+                var volume = new DensityVolume(5, n % 5 == 0 ? 33 : 49, 5, cx * 16, -64, cz * 16, 4, 8, 4);
+                if (specific) {
+                    // Half the time the neighbours' plain copies are there, and must not be used.
+                    if (n % 4 < 2) edges = new CoarseEdgeCache();
+                    context = SamplerContext.builder().setUserFields(fields.build()).enableCaches().shareEdges(edges).build();
+                    if (n % 2 == 0) inner.sampleVolume(context, DensityBuffer.createUnpooled(volume.size()), volume);
+                }
+                float[] got = context.getOrSampleCoarse(input, volume);
+                for (int x = 0; x < 5; x++) for (int z = 0; z < 5; z++) for (int y = 0; y < volume.sizeY(); y++) {
+                    float want = add + noise(volume.blockX(x), volume.blockY(y), volume.blockZ(z));
+                    if (Float.floatToRawIntBits(got[volume.indexUnchecked(x, y, z)]) != Float.floatToRawIntBits(want))
+                        throw new AssertionError("Shared edge differs at " + x + "," + y + "," + z + " in round " + n);
+                }
+                context.releaseCachedBuffers();
+                if (specific && n % 4 < 2) {
+                    // The next chunk is a neighbour without the field: it must not see any of those values.
+                    var next = SamplerContext.builder().enableCaches().shareEdges(edges).build();
+                    long before = sampled.get();
+                    next.getOrSampleCoarse(input, new DensityVolume(5, 33, 5, cx * 16 + 16, -64, cz * 16, 4, 8, 4));
+                    if (sampled.get() - before != 25) throw new AssertionError("Chunk-specific values were shared");
+                    next.releaseCachedBuffers();
+                }
+                if (n == 1999 && sampled.get() >= 2000 * 25 * 0.9) throw new AssertionError("Edges were not shared: " + sampled.get());
+            }
+        }
+        // Asking about a chunk-specific value counts as using it, even if the answer makes sampling unnecessary.
+        var answers = new DensitySampler() {
+            public float sampleValue(SamplerContext c, int x, int y, int z) { return 0; }
+            public void sampleVolume(SamplerContext c, DensityBuffer out, DensityVolume v) { out.fill(0); }
+            public int checkRangeCoarse(SamplerContext c, DensityVolume v, float min, float max) { return 1; }
+        };
+        var asked = SamplerContext.builder().setUserFields(net.minecraft.util.context.ContextMap.builder().set(beard, answers).build())
+                .enableCaches().shareEdges(new CoarseEdgeCache()).build();
+        new ContextBoundSampler(beard, new Constant(0)).checkRangeCoarse(asked, VOLUME, 0, 1);
+        if (!asked.usesChunkFields()) throw new AssertionError("A range check on a chunk-specific value went unnoticed");
+        System.out.println("Verified shared noise edges");
+    }
+
     public static void main(String[] args) throws Exception {
         idleWorkers();
+        sharedEdges();
         Set<ScopedDensityBuffer> live = Collections.newSetFromMap(new IdentityHashMap<>());
         var arena = new DensityBufferArena() {
             public ScopedDensityBuffer acquire(int size) {

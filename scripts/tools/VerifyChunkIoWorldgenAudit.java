@@ -70,6 +70,7 @@ public final class VerifyChunkIoWorldgenAudit {
             regions();
             damagedFiles();
             unreadableEntities();
+            unreadableSections();
             generationOrder();
             sharedFiles();
             legacyReads();
@@ -237,6 +238,53 @@ public final class VerifyChunkIoWorldgenAudit {
             check((boolean) store.invoke(instance, 0L, (Consumer<Object>) ignored -> {}), "unreadable entity chunk blocks saving");
             check(stored[0] == expected, "stored " + stored[0] + " entity lists, expected " + expected);
             broken[0] = false;
+        }
+    }
+
+    /** A section record that can be neither read nor copied aside must stay on disk. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void unreadableSections() throws Exception {
+        Path dir = Files.createTempDirectory("pillow-sections");
+        boolean[] copied = {false};
+        int[] written = {0};
+        try (var storage = new SimpleRegionStorage(info, dir, net.minecraft.util.datafix.DataFixers.getDataFixer(), false,
+                net.minecraft.util.datafix.DataFixTypes.POI_CHUNK) {
+            @Override public CompletableFuture<Optional<CompoundTag>> read(ChunkPos pos) {
+                return CompletableFuture.failedFuture(new IOException("damaged"));
+            }
+            @Override public CompletableFuture<Void> salvage(ChunkPos pos) {
+                return copied[0] ? CompletableFuture.completedFuture(null) : CompletableFuture.failedFuture(new IOException("disk full"));
+            }
+            @Override public CompletableFuture<Void> write(ChunkPos pos, CompoundTag tag) {
+                ++written[0];
+                return CompletableFuture.completedFuture(null);
+            }
+        }) {
+            var constructor = SectionStorage.class.getConstructors()[0];
+            Object[] args = new Object[constructor.getParameterCount()];
+            for (int i = 0; i < args.length; ++i) {
+                Class<?> type = constructor.getParameterTypes()[i];
+                args[i] = type == SimpleRegionStorage.class ? storage
+                        : type == Codec.class ? Codec.INT
+                        : type == LevelHeightAccessor.class ? LevelHeightAccessor.create(0, 16)
+                        : type.getSimpleName().equals("Provider") ? registries
+                        : Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, called, values) ->
+                                called.getReturnType() == Optional.class ? Optional.empty()
+                                        : called.isDefault() ? InvocationHandler.invokeDefault(proxy, called, values) : null);
+            }
+            var sections = constructor.newInstance(args);
+            var read = method(SectionStorage.class, "tryRead");
+            var write = SectionStorage.class.getDeclaredMethod("writeChunk", ChunkPos.class);
+            write.setAccessible(true);
+            for (int expected = 0; expected < 2; ++expected) {
+                ((CompletableFuture<?>) read.invoke(sections, POS)).join();
+                write.invoke(sections, POS);
+                check(written[0] == expected, "wrote " + written[0] + " section records, expected " + expected);
+                copied[0] = true;
+            }
+        } finally {
+            try (var files = Files.list(dir)) { for (Path file : files.toList()) Files.delete(file); }
+            Files.delete(dir);
         }
     }
 

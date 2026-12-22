@@ -1695,6 +1695,15 @@ public final class VerifyTerrainKernels {
             }
         }
 
+        // 4e. Biome borders against the vanilla formula
+        if (PillowNativeSimd.hasFill264Biomes()) {
+            verifyBiomeBorders(r);
+        }
+        // 4f. Bit-parallel light spreading against the queue version, on random worlds with every kind of block
+        if (PillowNativeSimd.hasLightSpreadBits()) {
+            verifyLightSpreadBits();
+        }
+
         // 5. Native Beardifier volume parity (all 4 modes + JigsawJunction + groundY>bMaxY + EMPTY non-null ints + aggregate critical budget)
         if (!PillowNativeSimd.hasBeardifierVolume()) {
             throw new AssertionError("Expected PillowNativeSimd.hasBeardifierVolume() == true");
@@ -2051,5 +2060,203 @@ public final class VerifyTerrainKernels {
             }
         }
         return samples;
+    }
+
+    /** Runs both versions on the same random light sources and blocks, and requires identical light everywhere. */
+    private static long lcg(long s, long add) {
+        return s * (s * 6364136223846793005L + 1442695040888963407L) + add;
+    }
+
+    /** The biome border kernel against vanilla's per-block distance formula, palette order and storage layout. */
+    private static void verifyBiomeBorders(SplittableRandom r) {
+        // Checkerboards in which two corners are exactly equally far from a block and only double rounding decides.
+        long[][] ties = {
+            {1330825182042752987L, -870, 13, -507}, {5410552569217310272L, -603, 5, -753}, {-1567416800244174901L, -177, 13, -378},
+            {2292041377628088560L, -729, 13, 51}, {-5143871934193433961L, 574, 6, 109}, {-6476462431596716961L, 605, 5, 780}
+        };
+        int[] cells = new int[216], order = new int[64], size = new int[1];
+        long[] words = new long[410];
+        double[][] jitter = new double[216][3];
+        for (int n = 0; n < 1500; n++) {
+            boolean tie = n < ties.length;
+            long seed = tie ? ties[n][0] : r.nextLong();
+            int sx = tie ? (int) ties[n][1] : r.nextInt(-1875000, 1875000), sz = tie ? (int) ties[n][3] : r.nextInt(-1875000, 1875000);
+            int sy = tie ? (int) ties[n][2] : r.nextInt(-8, 32);
+            int kinds = tie ? 2 : 2 + r.nextInt(n % 5 == 0 ? 20 : 3), base = tie ? 0 : r.nextInt(40), pattern = r.nextInt(3);
+            for (int i = 0; i < 216; i++) {
+                int x = i / 36, z = i / 6 % 6, y = i % 6;
+                cells[i] = base + (tie ? x + z + y & 1 : pattern == 0 ? r.nextInt(kinds) : pattern == 1 ? (x + 2 * z) / 6 % kinds : (x + y) / 5);
+                long s = seed;
+                for (int k : new int[]{sx * 4 - 1 + x, sy * 4 - 1 + y, sz * 4 - 1 + z, sx * 4 - 1 + x, sy * 4 - 1 + y, sz * 4 - 1 + z}) s = lcg(s, k);
+                for (int a = 0; a < 3; a++, s = lcg(s, seed)) jitter[i][a] = ((double) (s >> 24 & 1023) / 1024.0 - 0.5) * 0.9;
+            }
+            int[] want = new int[4096], pal = new int[64], ids = new int[64];
+            java.util.Arrays.fill(pal, -1);
+            int first = cells[43], count = 1;
+            pal[first] = 0;
+            ids[0] = first;
+            // Vanilla visits interpolation cells x, z, y and inside each one blocks x, z, y.
+            for (int cell = 0; cell < 125; cell++) {
+                int qx = cell / 25, qz = cell / 5 % 5, qy = cell % 5;
+                for (int b = 0; b < 64; b++) {
+                    int x = qx * 4 - 2 + b / 16, z = qz * 4 - 2 + b / 4 % 4, y = qy * 4 - 2 + b % 4;
+                    if (((x | y | z) & ~15) != 0) continue;
+                    double best = Double.POSITIVE_INFINITY;
+                    int winner = 0;
+                    for (int c = 0; c < 8; c++) {
+                        double[] j = jitter[((qx + (c >> 2)) * 6 + qz + (c & 1)) * 6 + qy + (c >> 1 & 1)];
+                        double dx = b / 16 / 4.0 - (c >> 2) + j[0], dy = b % 4 / 4.0 - (c >> 1 & 1) + j[1], dz = b / 4 % 4 / 4.0 - (c & 1) + j[2];
+                        double d = dx * dx + dy * dy + dz * dz;
+                        if (best > d) {
+                            best = d;
+                            winner = cells[((qx + (c >> 2)) * 6 + qz + (c & 1)) * 6 + qy + (c >> 1 & 1)];
+                        }
+                    }
+                    if (pal[winner] < 0) {
+                        ids[count] = winner;
+                        pal[winner] = count++;
+                    }
+                    want[y << 8 | z << 4 | x] = pal[winner];
+                }
+            }
+            int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(count - 1)), perWord = 64 / bits;
+            int got = PillowNativeSimd.fill264Biomes(cells, sx * 4 - 1, sy * 4 - 1, sz * 4 - 1, sx * 16, sy * 16, sz * 16,
+                    seed, bits, first, order, size, words);
+            if (got != (4096 + perWord - 1) / perWord || size[0] != count) throw new AssertionError("Biome border size in round " + n);
+            for (int i = 0; i < count; i++) if (order[i] != ids[i]) throw new AssertionError("Biome palette order in round " + n);
+            for (int i = 0; i < 4096; i++) {
+                if ((words[i / perWord] >>> i % perWord * bits & (1L << bits) - 1) != want[i]) throw new AssertionError("Biome border block " + i + " in round " + n);
+            }
+        }
+    }
+
+    private static void verifyLightSpreadBits() {
+        java.util.Random random = new java.util.Random(20261222L);
+        int worldSecs = 4, lightSecs = 6, maxH = lightSecs << 4, lTotal = 9 * lightSecs, wTotal = 9 * worldSecs;
+        // 0 air, 1 stone, 2 leaves, 3 costs three levels, 4 slab, 5 full west face, 6 partial east face, 7 partial west face
+        byte[] damp = new byte[65_536], empty = new byte[65_536], cls = new byte[65_536 + 3];
+        short[] faces = new short[65_536];
+        java.util.Arrays.fill(cls, (byte) 128);
+        int[] costs = {1, 15, 1, 3, 1, 1, 1, 1}, masks = {0, 0, 0, 0, 0x7D, (1 << 4) | (1 << 10), 1 << 5, 1 << 4};
+        for (int i = 0; i < 8; ++i) {
+            damp[i] = (byte) costs[i];
+            empty[i] = (byte) (masks[i] == 0 ? 1 : 0);
+            faces[i] = (short) masks[i];
+            cls[i] = (byte) ((costs[i] == 1 ? 1 : costs[i] < 15 ? 2 : 0) | (masks[i] == 0 ? 0 : 4));
+        }
+        int compared = 0, fellBack = 0;
+        for (int round = 0; round < 400; ++round) {
+            boolean sky = round % 3 != 0;
+            // Facing pairs of partial shapes need the exact comparison, which both versions leave to the caller.
+            int[] kinds = round % 8 == 7 ? new int[] {0, 1, 2, 3, 4, 5, 6, 7} : round % 2 == 0 ? new int[] {0, 1, 2, 3, 5} : new int[] {0, 1, 2, 3, 6};
+            int solid = 5 + random.nextInt(60);
+            byte[] kind = new byte[wTotal];
+            short[] flat = new short[wTotal * 4096];
+            int[] flatIndex = new int[wTotal];
+            for (int w = 0; w < wTotal; ++w) {
+                int pick = random.nextInt(10);
+                kind[w] = (byte) (pick == 0 ? 0 : pick == 1 ? 1 : 3);
+                flatIndex[w] = kind[w] == 3 ? w : -1; // only mixed sections have a block table, as in the server
+                for (int i = 0; i < 4096; ++i) {
+                    flat[(w << 12) + i] = (short) (random.nextInt(100) < solid ? 1 : random.nextInt(4) == 0 ? kinds[random.nextInt(kinds.length)] : 0);
+                }
+                // Slabs next to each other are always left to the caller, so give each section only one.
+                flat[(w << 12) + 0x777 + random.nextInt(2)] = 4;
+            }
+            int[] tops = new int[9];
+            for (int c = 0; c < 9; ++c) tops[c] = 3 + random.nextInt(4);
+            tops[4] = lightSecs;
+            int[] open = null;
+            if (sky) {
+                open = new int[9 * 256];
+                for (int i = 0; i < open.length; ++i) {
+                    open[i] = (i >> 8) == 4 ? Integer.MAX_VALUE : random.nextInt(20) == 0 ? Integer.MIN_VALUE : 30 + random.nextInt(50);
+                }
+            }
+            int sources = 1 + random.nextInt(round % 5 == 0 ? 600 : 40);
+            int[][] at = new int[2][];
+            byte[][] slabs = new byte[2][], fills = new byte[2][];
+            boolean usable = true;
+            for (int version = 0; version < 2 && usable; ++version) {
+                java.util.Random placed = new java.util.Random(round);
+                int cap = version == 0 ? 256 : 24;
+                int[] slotToSlab = new int[lTotal], dirty = new int[cap], queue = new int[1 << 21], state = {0, 0, 0, -1};
+                java.util.Arrays.fill(slotToSlab, -1);
+                byte[] fill = new byte[lTotal], slab = new byte[cap << 12];
+                if (sky && round % 4 == 1) fill[4 * lightSecs + 5] = 1; // a fully lit section
+                for (int i = 0; i < sources; ++i) {
+                    int x = placed.nextInt(16), z = placed.nextInt(16), y = placed.nextInt(sky ? 80 : maxH);
+                    int level = sky ? 15 : 1 + placed.nextInt(15);
+                    int slot = 4 * lightSecs + (y >> 4), w = 4 * worldSecs + (y >> 4) - 1, off = ((y & 15) << 8) | (z << 4) | x;
+                    if (slotToSlab[slot] < 0) {
+                        slotToSlab[slot] = state[2];
+                        dirty[state[2]++] = slot;
+                        fill[slot] = 2;
+                    }
+                    int cell = (slotToSlab[slot] << 12) + off;
+                    if (slab[cell] >= level) continue;
+                    slab[cell] = (byte) level;
+                    boolean inWorld = y >= 16 && y < 16 + (worldSecs << 4) && kind[w] == 3;
+                    boolean plain = !inWorld || empty[flat[(w << 12) + off]] != 0;
+                    if (level > 1) queue[state[1]++] = (16 + x) | ((16 + z) << 6) | (y << 12) | (level << 21) | (63 << 25) | (plain ? Integer.MIN_VALUE : 0);
+                }
+                int seeded = state[1];
+                int rc = 0;
+                if (version == 0) {
+                    while (state[0] < state[1] && (rc = PillowNativeSimd.lightBfsDrain(queue, state, slab, cap, slotToSlab, fill, dirty,
+                            tops, kind, flatIndex, flat, wTotal, damp, empty, faces, worldSecs, lightSecs, maxH, 32_768, open)) == 5) {}
+                    if (rc != 0) usable = false; // the queue version met a pair of partial shapes
+                } else if (seeded > 0) {
+                    int[] placedAt = slotToSlab.clone(), dirtyBefore = dirty.clone(), counters = state.clone();
+                    byte[] fillBefore = fill.clone(), slabBefore = slab.clone();
+                    long[] work = new long[8192];
+                    int[] known = new int[wTotal];
+                    java.util.Arrays.fill(known, -1);
+                    var seg = (java.util.function.Function<Object, java.lang.foreign.MemorySegment>) array -> switch (array) {
+                        case int[] v -> java.lang.foreign.MemorySegment.ofArray(v);
+                        case byte[] v -> java.lang.foreign.MemorySegment.ofArray(v);
+                        case short[] v -> java.lang.foreign.MemorySegment.ofArray(v);
+                        case long[] v -> java.lang.foreign.MemorySegment.ofArray(v);
+                        default -> throw new AssertionError();
+                    };
+                    while (true) {
+                        rc = PillowNativeSimd.lightSpreadBitsSegments(queue, seg.apply(queue), state, seg.apply(state), slab, seg.apply(slab), cap,
+                                slotToSlab, seg.apply(slotToSlab), fill, seg.apply(fill), dirty, seg.apply(dirty), tops, seg.apply(tops),
+                                kind, seg.apply(kind), known, seg.apply(known), flat, seg.apply(flat), wTotal, damp, seg.apply(damp),
+                                cls, seg.apply(cls), faces, seg.apply(faces), worldSecs, lightSecs, maxH,
+                                open, open == null ? java.lang.foreign.MemorySegment.NULL : seg.apply(open), work, seg.apply(work));
+                        if (rc == 1) known[state[3]] = state[3];
+                        else if (rc == 3) { cap *= 2; slab = java.util.Arrays.copyOf(slab, cap << 12); dirty = java.util.Arrays.copyOf(dirty, cap); }
+                        else if (rc == 6) work = java.util.Arrays.copyOf(work, state[3]);
+                        else break;
+                    }
+                    if (rc == 4) {
+                        ++fellBack;
+                        usable = false;
+                        if (!java.util.Arrays.equals(slotToSlab, placedAt) || !java.util.Arrays.equals(fill, fillBefore)
+                                || java.util.Arrays.mismatch(slab, 0, slabBefore.length, slabBefore, 0, slabBefore.length) >= 0
+                                || java.util.Arrays.mismatch(dirty, 0, dirtyBefore.length, dirtyBefore, 0, dirtyBefore.length) >= 0
+                                || java.util.Arrays.mismatch(state, 0, 3, counters, 0, 3) >= 0) {
+                            throw new AssertionError("lightSpreadBits changed something before giving up: round=" + round);
+                        }
+                    }
+                    else if (rc != 0) throw new AssertionError("lightSpreadBits returned " + rc);
+                }
+                at[version] = slotToSlab; slabs[version] = slab; fills[version] = fill;
+            }
+            if (!usable) continue;
+            ++compared;
+            for (int slot = 0; slot < lTotal; ++slot) {
+                if ((at[0][slot] < 0) != (at[1][slot] < 0) || fills[0][slot] != fills[1][slot]) {
+                    throw new AssertionError("lightSpreadBits touched different sections: round=" + round + " slot=" + slot);
+                }
+                if (at[0][slot] >= 0 && java.util.Arrays.mismatch(slabs[0], at[0][slot] << 12, (at[0][slot] + 1) << 12,
+                        slabs[1], at[1][slot] << 12, (at[1][slot] + 1) << 12) >= 0) {
+                    throw new AssertionError("lightSpreadBits light differs: round=" + round + " slot=" + slot);
+                }
+            }
+        }
+        System.out.println("Light spreading: " + compared + " random worlds identical, " + fellBack + " left to the queue version");
+        if (compared < 80) throw new AssertionError("Too few light spreading comparisons: " + compared);
     }
 }

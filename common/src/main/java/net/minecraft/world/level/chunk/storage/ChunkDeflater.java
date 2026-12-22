@@ -20,8 +20,8 @@ final class ChunkDeflater implements AutoCloseable {
     static @Nullable ChunkDeflater create(int level) {
         if (!NativeDeflater.available()) return null;
         boolean adaptive = level == Deflater.DEFAULT_COMPRESSION && org.spigotmc.PillowConfig.adaptiveChunkDeflate();
-        // Wave 28: default libdeflate level 1 with 4 KiB sector-spill retry at level 6 is 1.89x faster
-        // than level 6 while staying within ~2% of level-6 disk size (and smaller than JDK zlib level 6).
+        // Default: level 1, retried at level 5 when a chunk ends just past a 4 KiB disk sector. On 1,954 saved
+        // overworld chunks, levels 5 and 6 both saved the sector every time (281 of 281); level 5 took 14% less time.
         // Explicit adaptive-chunk-deflate preserves the 4+6 contract verified by VerifyAdaptiveDeflate.
         boolean useRetry = level == Deflater.DEFAULT_COMPRESSION;
         int primary = level == Deflater.DEFAULT_COMPRESSION ? (adaptive ? 4 : 1) : level;
@@ -32,7 +32,7 @@ final class ChunkDeflater implements AutoCloseable {
                 arena.close();
                 return null;
             }
-            NativeDeflater retry = useRetry ? NativeDeflater.create(arena, 6) : null;
+            NativeDeflater retry = useRetry ? NativeDeflater.create(arena, adaptive ? 6 : 5) : null;
             if (useRetry && retry == null) {
                 arena.close();
                 return null;

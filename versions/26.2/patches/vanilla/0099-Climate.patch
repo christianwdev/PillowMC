@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/biome/Climate.java b/src/main/java/net/minecraft/world/level/biome/Climate.java
-index c9492fb..0b79ccc 100644
+index c9492fb..a9c098c 100644
 --- a/src/main/java/net/minecraft/world/level/biome/Climate.java
 +++ b/src/main/java/net/minecraft/world/level/biome/Climate.java
-@@ -65,14 +65,733 @@ public class Climate {
+@@ -65,14 +65,779 @@ public class Climate {
      protected static final class RTree<T> {
  
          private static final int CHILDREN_PER_NODE = 6;
@@ -125,6 +125,7 @@ index c9492fb..0b79ccc 100644
 +            this.globalMinDepth = minD4;
 +            this.globalMaxDepth = maxD4;
 +            this.depthGroups = safePrepared ? findDepthGroups() : null;
++            if (this.depthGroups != null) this.markLoneLeaves(this.depthGroups);
 +        }
 +
 +        // Provable zero-overflow bound for prepared 5D+depth search:
@@ -166,6 +167,51 @@ index c9492fb..0b79ccc 100644
 +                excHi[e] = this.flatBoundsInt[b + 1];
 +            }
 +            return new DepthGroups(depths[0], depths[1], exc, excLo, excHi);
++        }
++
++        /**
++         * Marks (child end -2) every grouped leaf whose box no other leaf of the same depth reaches into. The native search
++         * stops as soon as a point lies strictly inside one: only the leaf's offset remains, the smallest there is, so nothing
++         * can match it.
++         * The Overworld's biomes tile the climate space, so nearly every lookup ends there.
++         */
++        private void markLoneLeaves(DepthGroups groups) {
++            final int[] b = this.flatBoundsInt;
++            final int[] start = this.flatChildStart;
++            final int nodes = start.length;
++            final int[] stack = new int[nodes];
++            long budget = nodes * 512L; // heavily overlapping custom biomes would take far longer, and gain nothing
++            long least = Long.MAX_VALUE;
++            for (int node = 0; node < nodes; ++node) if (start[node] < 0) least = Math.min(least, this.flatOffsetSq[node]);
++            for (int leaf = 0; leaf < nodes; ++leaf) {
++                final int l = leaf * 12;
++                if (start[leaf] >= 0 || this.flatOffsetSq[leaf] != least || b[l + 1] > b[l] || b[l] != groups.first && b[l] != groups.second) {
++                    continue;
++                }
++                boolean alone = true;
++                int sp = 0;
++                stack[sp++] = 0;
++                search:
++                while (sp > 0) {
++                    if (--budget < 0L) return;
++                    final int node = stack[--sp];
++                    final int n = node * 12;
++                    // An offset only grows towards the leaves, so a node with a larger one cannot contain an equal match.
++                    if (node == leaf || this.flatOffsetSq[node] > least || b[n] > b[l] || b[n + 1] < b[l + 1]) continue;
++                    for (int d = 2; d < 12; d += 2) {
++                        if (b[n + d] >= b[l + d + 1] || b[n + d + 1] <= b[l + d]) continue search;
++                    }
++                    if (start[node] < 0) {
++                        if (b[n] == b[l] && b[n + 1] == b[l + 1]) {
++                            alone = false;
++                            break;
++                        }
++                        continue;
++                    }
++                    for (int c = start[node], end = this.flatChildEnd[node]; c < end; ++c) stack[sp++] = c;
++                }
++                if (alone) this.flatChildEnd[leaf] = -2;
++            }
 +        }
 +
 +        public boolean hasColumnDepthGroups() {
@@ -739,7 +785,7 @@ index c9492fb..0b79ccc 100644
              if (values.isEmpty()) {
                  throw new IllegalArgumentException("Need at least one value to build the search tree.");
              } else {
-@@ -81,11 +800,15 @@ public class Climate {
+@@ -81,11 +846,15 @@ public class Climate {
                  if (i != 7) {
                      throw new IllegalStateException("Expecting parameter space to be 7, got " + i);
                  } else {
@@ -760,7 +806,7 @@ index c9492fb..0b79ccc 100644
                  }
              }
          }
-@@ -93,57 +816,250 @@ public class Climate {
+@@ -93,57 +862,250 @@ public class Climate {
          private static <T> Climate.RTree.Node<T> build(int dimensions, List<? extends Climate.RTree.Node<T>> children) {
              if (children.isEmpty()) {
                  throw new IllegalStateException("Need at least one child to build a node");
@@ -873,15 +919,15 @@ index c9492fb..0b79ccc 100644
 +                    hasBest = true;
 +                }
 +            }
++
++            if (!hasBest) {
++                throw new NullPointerException("No winning RTree split dimension");
++            }
  
 -                    if (j > i1) {
 -                        j = i1;
 -                        k = l;
 -                        list1 = list2;
-+            if (!hasBest) {
-+                throw new NullPointerException("No winning RTree split dimension");
-+            }
-+
 +            int bucketCount = (n + step - 1) / step;
 +            List<Climate.RTree.SubTree<T>> subTrees = new ArrayList<>(bucketCount);
 +            for (int start = 0; start < n; start += step) {
@@ -972,7 +1018,7 @@ index c9492fb..0b79ccc 100644
 +            int len = hi - lo;
 +            if (len <= 1) {
 +                return;
-             }
++            }
 +            if (len <= 24) {
 +                for (int i = lo + 1; i < hi; ++i) {
 +                    int idx = order[i];
@@ -998,12 +1044,13 @@ index c9492fb..0b79ccc 100644
 +                } else {
 +                    tmp[k++] = order[j++];
 +                }
-+            }
+             }
 +            while (i < mid) tmp[k++] = order[i++];
 +            while (j < hi) tmp[k++] = order[j++];
 +            System.arraycopy(tmp, lo, order, lo, len);
 +        }
-+
+ 
+-            children.sort(comparator);
 +        private static int compareNodeMidpoints(int a, int b, long[] mids, int dimensions, int startDim) {
 +            int baseA = a * dimensions;
 +            int baseB = b * dimensions;
@@ -1020,8 +1067,7 @@ index c9492fb..0b79ccc 100644
 +            return 0;
 +        }
 +        // PillowMC end
- 
--            children.sort(comparator);
++
 +        private static <T> void sort(List<? extends Climate.RTree.Node<T>> children, int dimensions, int dimension, boolean absolute) {
 +            children.sort((a, b) -> {
 +                Climate.Parameter[] pa = a.parameterSpace;
@@ -1047,7 +1093,7 @@ index c9492fb..0b79ccc 100644
          }
  
          private static <T> Comparator<Climate.RTree.Node<T>> comparator(int dimension, boolean absolute) {
-@@ -185,32 +1101,136 @@ public class Climate {
+@@ -185,32 +1147,136 @@ public class Climate {
              return i;
          }
  
@@ -1198,7 +1244,7 @@ index c9492fb..0b79ccc 100644
              return climate_rtree_leaf.value;
          }
  
-@@ -223,6 +1243,10 @@ public class Climate {
+@@ -223,6 +1289,10 @@ public class Climate {
                  this.parameterSpace = (Climate.Parameter[]) parameterSpace.toArray(new Climate.Parameter[0]);
              }
  
@@ -1209,7 +1255,7 @@ index c9492fb..0b79ccc 100644
              protected abstract Climate.RTree.Leaf<T> search(long[] target, Climate.RTree.@Nullable Leaf<T> candidate, Climate.DistanceMetric<T> distanceMetric);
  
              protected long distance(long[] target) {
-@@ -245,7 +1269,15 @@ public class Climate {
+@@ -245,7 +1315,15 @@ public class Climate {
              private final T value;
  
              private Leaf(Climate.ParameterPoint parameterPoint, T value) {
@@ -1226,7 +1272,7 @@ index c9492fb..0b79ccc 100644
                  this.value = value;
              }
  
-@@ -260,9 +1292,22 @@ public class Climate {
+@@ -260,9 +1338,22 @@ public class Climate {
              private final Climate.RTree.Node<T>[] children;
  
              public SubTree(List<? extends Climate.RTree.Node<T>> children) {
@@ -1250,7 +1296,7 @@ index c9492fb..0b79ccc 100644
              public SubTree(List<Climate.Parameter> parameterSpace, List<? extends Climate.RTree.Node<T>> children) {
                  super(parameterSpace);
                  this.children = (Climate.RTree.Node[]) children.toArray(new Climate.RTree.Node[0]);
-@@ -298,7 +1343,7 @@ public class Climate {
+@@ -298,7 +1389,7 @@ public class Climate {
          private final Climate.RTree<T> index;
  
          public static <T> Codec<Climate.ParameterList<T>> codec(MapCodec<T> valueCodec) {
@@ -1259,7 +1305,7 @@ index c9492fb..0b79ccc 100644
                  return instance.group(Climate.ParameterPoint.CODEC.fieldOf("parameters").forGetter(Pair::getFirst), valueCodec.forGetter(Pair::getSecond)).apply(instance, Pair::of);
              }).listOf()).xmap(Climate.ParameterList::new, Climate.ParameterList::values);
          }
-@@ -337,11 +1382,68 @@ public class Climate {
+@@ -337,11 +1428,68 @@ public class Climate {
          }
  
          public T findValueIndex(Climate.TargetPoint target) {

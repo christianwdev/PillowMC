@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
-index d52f974..ffc485b 100644
+index d52f974..8c76a3b 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
 @@ -20,6 +20,7 @@ public class NoiseChunk implements AutoCloseable {
@@ -10,7 +10,7 @@ index d52f974..ffc485b 100644
      private final Aquifer aquifer;
      private final DensityBufferPool bufferPool;
      private final SamplerContext samplerContext;
-@@ -27,6 +28,46 @@ public class NoiseChunk implements AutoCloseable {
+@@ -27,48 +28,228 @@ public class NoiseChunk implements AutoCloseable {
      private final ScopedDensityBuffer densityBuffer;
      private final int[] columnMaxYs;
      private final NoiseColumn mutableColumn;
@@ -53,11 +53,19 @@ index d52f974..ffc485b 100644
 +    private int nativeMinSecY;
 +    private int nativeSecCount;
 +
++    private static final boolean SHARE_EDGES = !"false".equalsIgnoreCase(System.getProperty("pillowmc.shareEdges"));
 +    private static final boolean SKY_PRUNE_264 = !"false".equalsIgnoreCase(System.getProperty("pillowmc.skyPrune264"));
  
      public NoiseChunk(RandomState randomState, DensityVolume volume, ContextMap samplerFields, DensityFunction finalDensity, Aquifer.@Nullable Config aquifer, Aquifer.FluidPicker globalFluidPicker) {
          this.randomState = randomState;
-@@ -38,37 +79,174 @@ public class NoiseChunk implements AutoCloseable {
+         this.volume = volume;
+         this.bufferPool = randomState.acquireDensityBufferPool();
+-        this.samplerContext = SamplerContext.builder().setUserFields(samplerFields).useBufferArena(this.bufferPool).enableCaches().build();
++        this.samplerContext = SamplerContext.builder().setUserFields(samplerFields).useBufferArena(this.bufferPool).enableCaches()
++                // PillowMC: blending with old chunks makes values chunk-specific
++                .shareEdges(SHARE_EDGES && !samplerFields.has(net.minecraft.world.level.levelgen.blending.Blender.CONTEXT_KEY) ? randomState.coarseEdges() : null).build();
+         this.cachingSamplers = randomState.samplersWithContext(this.samplerContext);
+         ProfilerFiller profilerfiller = Profiler.get();
  
          if (aquifer != null && !SharedConstants.DEBUG_DISABLE_AQUIFERS) {
              try (Zone zone = profilerfiller.zone("initializeAquifer")) {
@@ -240,7 +248,7 @@ index d52f974..ffc485b 100644
              BlockState blockstate = aquifer.computeSubstance(k, k1, l, (double) f);
  
              if (blockstate != NoiseColumn.AIR) {
-@@ -91,32 +269,139 @@ public class NoiseChunk implements AutoCloseable {
+@@ -91,32 +272,139 @@ public class NoiseChunk implements AutoCloseable {
          return this.cachingSamplers;
      }
  
@@ -393,7 +401,7 @@ index d52f974..ffc485b 100644
                  }
              }
          }
-@@ -139,8 +424,17 @@ public class NoiseChunk implements AutoCloseable {
+@@ -139,8 +427,17 @@ public class NoiseChunk implements AutoCloseable {
  
          return this.volume.blockY(i);
      }

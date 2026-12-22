@@ -37,6 +37,13 @@ export default {
             running Java 21, JDK 25-only flags are skipped automatically.
           </p>
           <p>
+            The startup cache also speeds up world generation, and it works best when it was recorded during
+            heavy generation. From the <code>v26.4.1-rc3</code> generation of builds, PillowMC notices when a
+            session generated far more chunks than the cache learned from and records a new cache on the next
+            launch. That one launch runs a little slower, and the old cache stays in use unless the new one is
+            better.
+          </p>
+          <p>
             <strong>
               Omit <code>-Xms</code>
             </strong>{' '}

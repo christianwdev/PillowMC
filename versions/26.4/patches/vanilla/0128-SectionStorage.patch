@@ -1,8 +1,8 @@
 diff --git a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
-index b0af670..c7ad021 100644
+index b0af670..b46fb28 100644
 --- a/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
 +++ b/src/main/java/net/minecraft/world/level/chunk/storage/SectionStorage.java
-@@ -48,6 +48,21 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -48,6 +48,23 @@ public class SectionStorage<R, P> implements AutoCloseable {
      private static final String SECTIONS_TAG = "Sections";
      private final SimpleRegionStorage simpleRegionStorage;
      private final Long2ObjectMap<Optional<R>> storage = new Long2ObjectOpenHashMap();
@@ -12,6 +12,8 @@ index b0af670..c7ad021 100644
 +    // Retry once on tick. Keep persistent failures for the next explicit flush
 +    // without keeping the server's shutdown drain alive indefinitely.
 +    private final LongSet retryChunks = new LongOpenHashSet();
++    // PillowMC: chunks whose stored record could neither be read nor set aside. They are never written, which keeps the original on disk.
++    private final java.util.Set<ChunkPos> unreadableChunks = java.util.concurrent.ConcurrentHashMap.newKeySet();
 +    private final java.util.Set<ChunkPos> deferredWrites = java.util.concurrent.ConcurrentHashMap.newKeySet();
 +
 +    private void retryFailedWrites() {
@@ -24,7 +26,7 @@ index b0af670..c7ad021 100644
      private final LongLinkedOpenHashSet dirtyChunks = new LongLinkedOpenHashSet();
      private final Codec<P> codec;
      private final Function<R, P> packer;
-@@ -57,7 +72,16 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -57,7 +74,16 @@ public class SectionStorage<R, P> implements AutoCloseable {
      private final ChunkIOErrorReporter errorReporter;
      protected final LevelHeightAccessor levelHeightAccessor;
      private final LongSet loadedChunks = new LongOpenHashSet();
@@ -41,7 +43,7 @@ index b0af670..c7ad021 100644
      private final Object loadLock = new Object();
  
      public SectionStorage(SimpleRegionStorage simpleRegionStorage, Codec<P> codec, Function<R, P> packer, BiFunction<P, Runnable, R> unpacker, Function<Runnable, R> factory, HolderGetter.Provider registryAccess, ChunkIOErrorReporter errorReporter, LevelHeightAccessor levelHeightAccessor) {
-@@ -69,9 +93,48 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -69,9 +95,48 @@ public class SectionStorage<R, P> implements AutoCloseable {
          this.registryAccess = registryAccess;
          this.errorReporter = errorReporter;
          this.levelHeightAccessor = levelHeightAccessor;
@@ -90,7 +92,7 @@ index b0af670..c7ad021 100644
          LongIterator longiterator = this.dirtyChunks.iterator();
  
          while (((LongIterator) longiterator).hasNext() && haveTime.getAsBoolean()) {
-@@ -94,10 +157,15 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -94,10 +159,15 @@ public class SectionStorage<R, P> implements AutoCloseable {
  
                  if (optional != null) {
                      long i = long2objectmap_entry.getLongKey();
@@ -108,7 +110,7 @@ index b0af670..c7ad021 100644
                  }
              }
  
-@@ -105,6 +173,10 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -105,6 +175,10 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      public void flushAll() {
@@ -119,7 +121,7 @@ index b0af670..c7ad021 100644
          if (!this.dirtyChunks.isEmpty()) {
              this.dirtyChunks.forEach((i) -> {
                  this.writeChunk(ChunkPos.unpack(i));
-@@ -115,11 +187,125 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -115,11 +189,125 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      public boolean hasWork() {
@@ -247,7 +249,7 @@ index b0af670..c7ad021 100644
      }
  
      protected Optional<R> getOrLoad(long sectionPos) {
-@@ -162,18 +348,46 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -162,18 +350,46 @@ public class SectionStorage<R, P> implements AutoCloseable {
                  });
  
                  this.storage.put(sectionPos, Optional.of(r0));
@@ -297,7 +299,7 @@ index b0af670..c7ad021 100644
          }
      }
  
-@@ -182,6 +396,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -182,6 +398,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
          CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> completablefuture;
  
          synchronized (this.loadLock) {
@@ -305,7 +307,7 @@ index b0af670..c7ad021 100644
              if (!this.loadedChunks.add(i)) {
                  return;
              }
-@@ -197,34 +412,56 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -197,34 +414,58 @@ public class SectionStorage<R, P> implements AutoCloseable {
          }
      }
  
@@ -330,6 +332,7 @@ index b0af670..c7ad021 100644
 +    }
 +
      private CompletableFuture<Optional<SectionStorage.PackedChunk<P>>> tryRead(ChunkPos chunkPos) {
++        this.unreadableChunks.remove(chunkPos);
          RegistryOps<Tag> registryops = this.registryAccess.<Tag>createSerializationContext(NbtOps.INSTANCE);
  
 -        return this.simpleRegionStorage.read(chunkPos).thenApplyAsync((optional) -> {
@@ -360,7 +363,8 @@ index b0af670..c7ad021 100644
 +            this.errorReporter.reportChunkLoadFailure(cause, this.simpleRegionStorage.storageInfo(), chunkPos);
 +            return this.simpleRegionStorage.salvage(chunkPos).handle((ignored, failure) -> {
 +                if (failure != null) {
-+                    SectionStorage.LOGGER.error("Unable to set aside unreadable data of chunk {}", chunkPos, failure);
++                    this.unreadableChunks.add(chunkPos);
++                    SectionStorage.LOGGER.error("Unable to set aside unreadable data of chunk {}. The stored record is kept, and changes to it will not be saved until it is repaired", chunkPos, failure);
 +                }
 +                return Optional.empty();
 +            });
@@ -378,7 +382,7 @@ index b0af670..c7ad021 100644
              boolean flag = packedChunk.versionChanged();
  
              for (int j = this.levelHeightAccessor.getMinSectionY(); j <= this.levelHeightAccessor.getMaxSectionY(); ++j) {
-@@ -235,31 +472,42 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -235,31 +476,43 @@ public class SectionStorage<R, P> implements AutoCloseable {
                      });
                  });
  
@@ -402,6 +406,7 @@ index b0af670..c7ad021 100644
  
      private void writeChunk(ChunkPos chunkPos) {
 +        boolean retry = this.retryChunks.remove(chunkPos.pack()) | this.deferredWrites.remove(chunkPos);
++        if (this.unreadableChunks.contains(chunkPos)) return;
 +        try {
 +            this.submitWrite(chunkPos, retry);
 +        } catch (RuntimeException failure) {
@@ -427,7 +432,7 @@ index b0af670..c7ad021 100644
          }
  
      }
-@@ -303,7 +551,8 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -303,7 +556,8 @@ public class SectionStorage<R, P> implements AutoCloseable {
      }
  
      public void flush(ChunkPos chunkPos) {
@@ -437,7 +442,7 @@ index b0af670..c7ad021 100644
              this.writeChunk(chunkPos);
          }
  
-@@ -324,7 +573,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
+@@ -324,7 +578,7 @@ public class SectionStorage<R, P> implements AutoCloseable {
  
              for (int i = levelHeightAccessor.getMinSectionY(); i <= levelHeightAccessor.getMaxSectionY(); ++i) {
                  Optional<T> optional = optionaldynamic.get(Integer.toString(i)).result().flatMap((dynamic2) -> {

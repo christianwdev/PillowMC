@@ -316,6 +316,15 @@ PILLOW_API int32_t pillow_light_bfs_drain(
         int32_t maxLightHeight,
         int32_t maxSteps);
 
+/* Bit-parallel replacement for the queue drain above; see pillow_light_bits_impl.h for the return codes. */
+PILLOW_API int32_t pillow_light_spread_bits(
+        const int32_t *queue, int32_t *state, uint8_t *lightSlab, int32_t lightSlabCap,
+        int32_t *slotToSlab, uint8_t *secFill, int32_t *dirtySlots, const int32_t *colTopSec,
+        const uint8_t *secKind, const int32_t *wIdxToFlatSlab, const uint16_t *flatSlab, int32_t flatSlabCap,
+        const uint8_t *dampTable, const uint8_t *classTable, const uint16_t *faceMaskTable,
+        int32_t worldSecCount, int32_t lightSecCount, int32_t maxLightHeight,
+        const int32_t *neighborSkyMinY, uint64_t *work, int64_t workLen);
+
 PILLOW_API int32_t pillow_light_bfs_drain_v2(
         int32_t *queue,
         int32_t queueCap,

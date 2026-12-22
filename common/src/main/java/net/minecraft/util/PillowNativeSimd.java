@@ -101,6 +101,7 @@ public final class PillowNativeSimd {
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_CLIMATE_RESOLVE_GRID_264;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_BFS_DRAIN;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_BFS_DRAIN_V2;
+    private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_SPREAD_BITS;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_LIGHT_SKY_SELF_SOURCES;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_PACK_LIGHT_NIBBLES;
     private static final @org.jspecify.annotations.Nullable MethodHandle MH_NOISE_STACK_VOL;
@@ -149,6 +150,7 @@ public final class PillowNativeSimd {
         MethodHandle mhClimateGrid264 = null;
         MethodHandle mhLightBfs = null;
         MethodHandle mhLightBfsV2 = null;
+        MethodHandle mhLightSpreadBits = null;
         MethodHandle mhLightSkySelfSources = null;
         MethodHandle mhPackLight = null;
         MethodHandle mhNoiseStackVol = null;
@@ -493,6 +495,22 @@ public final class PillowNativeSimd {
                                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // tables, tableLen
                                     ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // counts, maxSteps
                                     ValueLayout.ADDRESS // neighborSkyMinY (nullable)
+                            ), criticalHeap);
+                        }
+
+                        MemorySegment spreadBitsSym = lookup.find("pillow_light_spread_bits").orElse(null);
+                        if (spreadBitsSym != null) {
+                            mhLightSpreadBits = linker.downcallHandle(spreadBitsSym, FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // queue, state
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // lightSlab, lightSlabCap
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // slotToSlab, secFill, dirtySlots
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, // colTopSec, secKind
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, // wIdxToFlatSlab, flatSlab, flatSlabCap
+                                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, // damp, light class and face tables
+                                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, // counts
+                                    ValueLayout.ADDRESS, // neighborSkyMinY (nullable)
+                                    ValueLayout.ADDRESS, ValueLayout.JAVA_LONG // work, workLen
                             ), criticalHeap);
                         }
 
@@ -869,6 +887,7 @@ public final class PillowNativeSimd {
                 mhClimate5d = null;
                 mhLightBfs = null;
                 mhLightBfsV2 = null;
+                mhLightSpreadBits = null;
                 mhLightSkySelfSources = null;
                 mhPackLight = null;
                 mhNoiseStackVol = null;
@@ -918,6 +937,7 @@ public final class PillowNativeSimd {
         MH_CLIMATE_RESOLVE_GRID_264 = mhClimateGrid264;
         MH_LIGHT_BFS_DRAIN = mhLightBfs;
         MH_LIGHT_BFS_DRAIN_V2 = mhLightBfsV2;
+        MH_LIGHT_SPREAD_BITS = mhLightSpreadBits;
         MH_LIGHT_SKY_SELF_SOURCES = mhLightSkySelfSources;
         MH_PACK_LIGHT_NIBBLES = mhPackLight;
         MH_NOISE_STACK_VOL = mhNoiseStackVol;
@@ -1035,6 +1055,10 @@ public final class PillowNativeSimd {
 
     public static boolean hasLightBfsDrain() {
         return AVAILABLE && MH_LIGHT_BFS_DRAIN != null;
+    }
+
+    public static boolean hasLightSpreadBits() {
+        return AVAILABLE && MH_LIGHT_SPREAD_BITS != null;
     }
 
     public static boolean hasLightSkySelfSources() {
@@ -3866,6 +3890,67 @@ public final class PillowNativeSimd {
                     outNodeIdxSeg, prevGroupHintsSeg);
         } catch (Throwable t) {
             throw new IllegalStateException("pillow_climate_resolve_grid_264 failed", t);
+        }
+    }
+
+    /**
+     * Bit-parallel light spreading with the same inputs and results as {@link #lightBfsDrainSegments}.
+     * Clear {@code work[0]} before a new job and keep its contents while the call asks to be repeated.
+     *
+     * @return 0 when settled, 1 to supply block section {@code state[3]}, 3 to grow the light slab, 4 when nothing
+     *     was written and the queue version must be used, 6 to grow {@code work} to {@code state[3]} longs
+     */
+    public static int lightSpreadBitsSegments(
+            int[] queue, MemorySegment queueSeg,
+            int[] state, MemorySegment stateSeg,
+            byte[] lightSlab, MemorySegment lightSlabSeg, int lightSlabCap,
+            int[] slotToSlab, MemorySegment slotToSlabSeg,
+            byte[] secFill, MemorySegment secFillSeg,
+            int[] dirtySlots, MemorySegment dirtySlotsSeg,
+            int[] colTopSec, MemorySegment colTopSecSeg,
+            byte[] secKind, MemorySegment secKindSeg,
+            int[] wIdxToFlatSlab, MemorySegment wIdxToFlatSlabSeg,
+            short[] flatSlab, MemorySegment flatSlabSeg, int flatSlabCap,
+            byte[] dampTable, MemorySegment dampSeg,
+            byte[] classTable, MemorySegment classSeg,
+            short[] faceMaskTable, MemorySegment faceMaskSeg,
+            int worldSecCount, int lightSecCount, int maxLightHeight,
+            int @org.jspecify.annotations.Nullable [] neighborSkyMinY, MemorySegment neighborSkyMinYSeg,
+            long[] work, MemorySegment workSeg) {
+        if (!AVAILABLE || MH_LIGHT_SPREAD_BITS == null) {
+            throw new IllegalStateException("PillowNativeSimd lightSpreadBits is not available");
+        }
+        int wTotal = 9 * worldSecCount;
+        int lTotal = 9 * lightSecCount;
+        // The tables are indexed by any 16-bit state ID, and rows are read four bytes at a time.
+        if (worldSecCount <= 0 || lightSecCount <= 0 || lightSecCount > 32
+                || maxLightHeight != (lightSecCount << 4)
+                || lightSlabCap < 0 || flatSlabCap < 0
+                || dampTable.length < 65_536 || classTable.length < 65_536 + 3 || faceMaskTable.length < 65_536
+                || work.length < 8192 || state.length < 4
+                || state[0] < 0 || state[1] < state[0] || state[1] > queue.length
+                || state[2] < 0 || state[2] > lightSlabCap
+                || lightSlab.length < Math.multiplyExact(lightSlabCap, 4096)
+                || flatSlab.length < Math.multiplyExact(flatSlabCap, 4096)
+                || dirtySlots.length < lightSlabCap
+                || slotToSlab.length < lTotal || secFill.length < lTotal
+                || colTopSec.length < 9 || secKind.length < wTotal || wIdxToFlatSlab.length < wTotal
+                || (neighborSkyMinY != null && neighborSkyMinY.length < 9 * 256)) {
+            throw new IllegalArgumentException("Invalid bounds for lightSpreadBitsSegments");
+        }
+        try {
+            return (int) MH_LIGHT_SPREAD_BITS.invokeExact(
+                    queueSeg, stateSeg,
+                    lightSlabSeg, lightSlabCap,
+                    slotToSlabSeg, secFillSeg, dirtySlotsSeg,
+                    colTopSecSeg, secKindSeg,
+                    wIdxToFlatSlabSeg, flatSlabSeg, flatSlabCap,
+                    dampSeg, classSeg, faceMaskSeg,
+                    worldSecCount, lightSecCount, maxLightHeight,
+                    neighborSkyMinYSeg,
+                    workSeg, (long) work.length);
+        } catch (Throwable t) {
+            throw new RuntimeException("Native pillow_light_spread_bits failed", t);
         }
     }
 

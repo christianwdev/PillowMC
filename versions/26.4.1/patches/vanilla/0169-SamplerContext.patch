@@ -1,10 +1,13 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-index e34435f..dc89bd7 100644
+index e34435f..9515796 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/densityfunction/SamplerContext.java
-@@ -14,14 +14,27 @@ public class SamplerContext {
+@@ -12,16 +12,37 @@ import org.jspecify.annotations.Nullable;
  
-     public static final SamplerContext EMPTY_UNCACHED = new SamplerContext(ContextMap.EMPTY, DensityBufferArena.GLOBAL, false);
+ public class SamplerContext {
+ 
+-    public static final SamplerContext EMPTY_UNCACHED = new SamplerContext(ContextMap.EMPTY, DensityBufferArena.GLOBAL, false);
++    public static final SamplerContext EMPTY_UNCACHED = new SamplerContext(ContextMap.EMPTY, DensityBufferArena.GLOBAL, false, null);
      private static final int CACHE_SIZE_STEP = 16;
 +    private record LocalPoolHandle(Thread owner, DensityBufferArena.GlobalLocalPool pool) {}
 +
@@ -12,6 +15,8 @@ index e34435f..dc89bd7 100644
      private final DensityBufferArena bufferArena;
 +    private @Nullable LocalPoolHandle cachedLocalPool;
      private SamplerContext.CacheCell @Nullable [] cacheCells;
+-
+-    private SamplerContext(ContextMap userFields, DensityBufferArena bufferArena, boolean enableCaches) {
 +    // PillowMC: 2-slot coarse-cell cache shared between InterpolatedFunction.checkRangeCoarse and sampleWithBlockStep
 +    private @Nullable DensitySampler coarseSampler0;
 +    private @Nullable DensityVolume coarseVol0;
@@ -21,8 +26,16 @@ index e34435f..dc89bd7 100644
 +    private @Nullable ScopedDensityBuffer coarseBuf1;
 +    // PillowMC Wave 6: reusable 4-int scratch for RangeChoiceFunction Y-range scans (null on shared EMPTY_UNCACHED for thread safety)
 +    public final int @Nullable [] rangeBounds4;
- 
-     private SamplerContext(ContextMap userFields, DensityBufferArena bufferArena, boolean enableCaches) {
++
++    // PillowMC: border columns of the coarse grid shared with neighbouring chunks, null where values depend on the chunk itself
++    private final @Nullable CoarseEdgeCache edgeCache;
++    // Set while sampling reads a chunk-specific field. Cached values remember it, so reusing one sets it again.
++    private boolean usesChunkFields;
++    private boolean coarseUses0;
++    private boolean coarseUses1;
++
++    private SamplerContext(ContextMap userFields, DensityBufferArena bufferArena, boolean enableCaches, @Nullable CoarseEdgeCache edgeCache) {
++        this.edgeCache = edgeCache;
          this.userFields = userFields;
          this.bufferArena = bufferArena;
          this.cacheCells = enableCaches ? new SamplerContext.CacheCell[0] : null;
@@ -30,9 +43,22 @@ index e34435f..dc89bd7 100644
      }
  
      public static SamplerContext.Builder builder() {
-@@ -37,7 +50,60 @@ public class SamplerContext {
+@@ -36,8 +57,85 @@ public class SamplerContext {
+         return (T) Objects.requireNonNullElse(this.getField(key), defaultValue);
      }
  
++    /** Like getFieldOrDefault, and marks the value being sampled as specific to this chunk. */
++    <T> T getSampledField(ContextKey<? extends T> key, T defaultValue) {
++        T field = (T) this.getField(key);
++        if (field == null) return defaultValue;
++        if (this.edgeCache != null) this.usesChunkFields = true;
++        return field;
++    }
++
++    boolean usesChunkFields() {
++        return this.usesChunkFields;
++    }
++
      public ScopedDensityBuffer acquireBuffer(DensityVolume volume) {
 -        return this.bufferArena.acquire(volume.size());
 +        DensityBufferArena arena = this.bufferArena;
@@ -61,22 +87,34 @@ index e34435f..dc89bd7 100644
 +            return null;
 +        }
 +        if (this.coarseSampler0 == input && this.coarseBuf0 != null && cellVol.equals(this.coarseVol0)) {
++            this.usesChunkFields |= this.coarseUses0;
 +            return this.coarseBuf0;
 +        }
 +        if (this.coarseSampler1 == input && this.coarseBuf1 != null && cellVol.equals(this.coarseVol1)) {
++            this.usesChunkFields |= this.coarseUses1;
 +            return this.coarseBuf1;
 +        }
 +        // Evaluate before shifting slots. A nested sample can update the cache too.
 +        ScopedDensityBuffer fresh = this.acquireBuffer(cellVol);
++        final boolean outerUses = this.usesChunkFields;
++        this.usesChunkFields = false;
 +        try {
-+            input.sampleVolume(this, fresh, cellVol);
++            if (this.edgeCache != null && CoarseEdgeCache.accepts(cellVol)) {
++                this.edgeCache.sample(this, input, fresh, cellVol);
++            } else {
++                input.sampleVolume(this, fresh, cellVol);
++            }
 +        } catch (Throwable failure) {
++            this.usesChunkFields |= outerUses;
 +            fresh.close();
 +            throw failure;
 +        }
 +        if (this.coarseBuf1 != null) {
 +            this.coarseBuf1.close();
 +        }
++        this.coarseUses1 = this.coarseUses0;
++        this.coarseUses0 = this.usesChunkFields;
++        this.usesChunkFields |= outerUses;
 +        this.coarseSampler1 = this.coarseSampler0;
 +        this.coarseVol1 = this.coarseVol0;
 +        this.coarseBuf1 = this.coarseBuf0;
@@ -92,7 +130,7 @@ index e34435f..dc89bd7 100644
      }
  
      private SamplerContext.@Nullable CacheCell getCacheCell(int cacheId) {
-@@ -49,7 +115,7 @@ public class SamplerContext {
+@@ -49,7 +147,7 @@ public class SamplerContext {
              if (cacheId >= j) {
                  int k = Mth.roundToward(cacheId + 1, 16);
  
@@ -101,7 +139,7 @@ index e34435f..dc89bd7 100644
  
                  for (int l = j; l < k; ++l) {
                      this.cacheCells[l] = new SamplerContext.CacheCell();
-@@ -61,32 +127,80 @@ public class SamplerContext {
+@@ -61,32 +159,87 @@ public class SamplerContext {
      }
  
      void sampleVolumeCached(int cacheId, DensitySampler input, DensityBuffer outputBuffer, DensityVolume volume) {
@@ -130,6 +168,7 @@ index e34435f..dc89bd7 100644
 +        ScopedDensityBuffer cachedBuf = cell.buffer;
 +        if (cachedBuf != null && cached != null) {
 +            if (volume.equals(cached)) {
++                this.usesChunkFields |= cell.volumeUsesChunkFields;
 +                System.arraycopy(cachedBuf.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
 +                return;
 +            }
@@ -149,6 +188,7 @@ index e34435f..dc89bd7 100644
 +                    int vSizeY = volume.sizeY();
 +                    int vSizeZ = volume.sizeZ();
 +                    if (ox + vSizeX <= cached.sizeX() && oy + vSizeY <= cached.sizeY() && oz + vSizeZ <= cached.sizeZ()) {
++                        this.usesChunkFields |= cell.volumeUsesChunkFields;
 +                        float[] src = cachedBuf.rawValues();
 +                        float[] dst = outputBuffer.rawValues();
 +                        int cSizeZ = cached.sizeZ();
@@ -188,19 +228,55 @@ index e34435f..dc89bd7 100644
  
 -            outputBuffer.copyFrom(samplercontext_cachecell.buffer);
 +            ScopedDensityBuffer fresh = this.acquireBuffer(volume);
++            final boolean outerUses = this.usesChunkFields;
++            this.usesChunkFields = false;
 +            try {
 +                input.sampleVolume(this, fresh, volume);
 +            } catch (Throwable failure) {
++                this.usesChunkFields |= outerUses;
 +                fresh.close();
 +                throw failure;
 +            }
 +            cell.volume = volume;
 +            cell.buffer = fresh;
++            cell.volumeUsesChunkFields = this.usesChunkFields;
++            this.usesChunkFields |= outerUses;
 +            System.arraycopy(fresh.rawValues(), 0, outputBuffer.rawValues(), 0, outputBuffer.size());
          }
      }
  
-@@ -124,7 +238,12 @@ public class SamplerContext {
+@@ -99,17 +252,29 @@ public class SamplerContext {
+             long i1 = BlockPos.asLong(blockX, blockY, blockZ);
+ 
+             if (samplercontext_cachecell.valueKey == i1 && !Float.isNaN(samplercontext_cachecell.value)) {
++                this.usesChunkFields |= samplercontext_cachecell.valueUsesChunkFields;
+                 return samplercontext_cachecell.value;
+             } else {
+                 if (samplercontext_cachecell.buffer != null && samplercontext_cachecell.volume != null) {
+                     int j1 = samplercontext_cachecell.volume.indexOfBlock(blockX, blockY, blockZ);
+ 
+                     if (j1 != -1) {
++                        this.usesChunkFields |= samplercontext_cachecell.volumeUsesChunkFields;
+                         return samplercontext_cachecell.buffer.get(j1);
+                     }
+                 }
+ 
+-                float f = input.sampleValue(this, blockX, blockY, blockZ);
++                final boolean outerUses = this.usesChunkFields;
++                this.usesChunkFields = false;
++                float f;
++                try {
++                    f = input.sampleValue(this, blockX, blockY, blockZ);
++                } catch (Throwable failure) {
++                    this.usesChunkFields |= outerUses;
++                    throw failure;
++                }
++                samplercontext_cachecell.valueUsesChunkFields = this.usesChunkFields;
++                this.usesChunkFields |= outerUses;
+ 
+                 samplercontext_cachecell.valueKey = i1;
+                 samplercontext_cachecell.value = f;
+@@ -124,7 +289,12 @@ public class SamplerContext {
                  samplercontext_cachecell.clear();
              }
          }
@@ -214,7 +290,16 @@ index e34435f..dc89bd7 100644
      }
  
      private static class CacheCell {
-@@ -141,7 +260,7 @@ public class SamplerContext {
+@@ -133,6 +303,8 @@ public class SamplerContext {
+         private @Nullable ScopedDensityBuffer buffer;
+         private long valueKey;
+         private float value = Float.NaN;
++        private boolean volumeUsesChunkFields;
++        private boolean valueUsesChunkFields;
+ 
+         private CacheCell() {}
+ 
+@@ -141,7 +313,7 @@ public class SamplerContext {
                  this.buffer.close();
                  this.buffer = null;
              }
@@ -223,3 +308,26 @@ index e34435f..dc89bd7 100644
              this.value = Float.NaN;
          }
      }
+@@ -151,6 +323,7 @@ public class SamplerContext {
+         private ContextMap userFields;
+         private DensityBufferArena bufferArena;
+         private boolean enableCaches;
++        private @Nullable CoarseEdgeCache edgeCache;
+ 
+         private Builder() {
+             this.userFields = ContextMap.EMPTY;
+@@ -172,8 +345,13 @@ public class SamplerContext {
+             return this;
+         }
+ 
++        public SamplerContext.Builder shareEdges(@Nullable CoarseEdgeCache edgeCache) {
++            this.edgeCache = edgeCache;
++            return this;
++        }
++
+         public SamplerContext build() {
+-            return new SamplerContext(this.userFields, this.bufferArena, this.enableCaches);
++            return new SamplerContext(this.userFields, this.bufferArena, this.enableCaches, this.edgeCache);
+         }
+     }
+ }

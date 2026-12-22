@@ -61,15 +61,26 @@ public final class VerifyCapacityWaves extends JavaPlugin implements Listener {
                     world.getChunkAt(cx, cz).getEntities();
                 }
             }
-            Bukkit.getScheduler().runTaskLater(this, () -> {
-                try {
-                    String hash = verify();
-                    getLogger().info("CAPACITY_WAVES_OK " + hash);
-                } finally {
-                    Bukkit.shutdown();
-                }
-            }, 20L);
+            Bukkit.getScheduler().runTaskLater(this, () -> verifyWhenTicking(world, 600), 20L);
         });
+    }
+
+    /** Entities placed in a chunk that isn't ticking yet can't be found or pushed, and a busy machine may need more than 20 ticks. */
+    private void verifyWhenTicking(org.bukkit.World world, int ticksLeft) {
+        for (int cx = 1; cx <= 11; cx++) {
+            for (int cz = 0; cz <= 2; cz++) {
+                if (ticksLeft > 0 && world.getChunkAt(cx, cz).getLoadLevel() != org.bukkit.Chunk.LoadLevel.ENTITY_TICKING) {
+                    Bukkit.getScheduler().runTaskLater(this, () -> verifyWhenTicking(world, ticksLeft - 1), 1L);
+                    return;
+                }
+            }
+        }
+        try {
+            String hash = verify();
+            getLogger().info("CAPACITY_WAVES_OK " + hash);
+        } finally {
+            Bukkit.shutdown();
+        }
     }
 
     @EventHandler

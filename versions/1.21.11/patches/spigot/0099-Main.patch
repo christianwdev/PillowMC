@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..92dd35599 100644
+index 02c6eb198..3887ef486 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,338 @@ import java.nio.file.StandardCopyOption;
@@ -380,7 +380,7 @@ index 02c6eb198..92dd35599 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +426,453 @@ public class Main {
+@@ -90,16 +426,480 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -390,13 +390,9 @@ index 02c6eb198..92dd35599 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-         }
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++        }
++    }
++
 +    private static void tryLinuxInPlaceDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
@@ -473,7 +469,7 @@ index 02c6eb198..92dd35599 100644
 +            }
 +        }
 +        boolean autoMemory = !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoMemory"));
-+        boolean autoAot = Runtime.version().feature() >= 25
++        boolean autoAot = Runtime.version().feature() >= 25 && isEulaAccepted(Path.of("eula.txt"))
 +                && !readOnly && !hasUserAot && !hasIncubatorOrAgent && !isShortExitArg
 +                && !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoAot"));
 +
@@ -580,9 +576,9 @@ index 02c6eb198..92dd35599 100644
 +                String fp = computeAotFingerprint(jarsFingerprint, gcSig.toString(), effectiveCompactHeaders);
 +                Path aotFile = outputDir.resolve("pillow-" + fp + ".aot");
 +                cleanupStaleAotFiles(outputDir, aotFile.getFileName().toString());
-+                if (Files.isRegularFile(aotFile) && Files.size(aotFile) > 1_048_576L) {
++                if (isCompleteAotFile(aotFile)) {
 +                    cmd.add("-XX:AOTCache=" + aotFile.toAbsolutePath());
-+                } else if (canTrainAotCache(isLinux, false, effInitialHeapBytes)) {
++                } else if (Files.isWritable(outputDir) && canTrainAotCache(isLinux, false, bootInitialHeapMb > 0L ? (Long) (bootInitialHeapMb << 20) : effInitialHeapBytes)) {
 +                    cmd.add("-XX:AOTCacheOutput=" + aotFile.toAbsolutePath());
 +                }
 +            } catch (Throwable ignored) {
@@ -738,9 +734,13 @@ index 02c6eb198..92dd35599 100644
 +        }
 +        if (interrupted) {
 +            Thread.currentThread().interrupt();
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static Object allocStringArrayReflect(Class<?> arenaClass, Class<?> memSegClass, Class<?> valueLayoutClass, Object arena, List<String> values) throws Exception {
 +        Class<?> memLayoutClass = Class.forName("java.lang.foreign.MemoryLayout");
 +        Class<?> addressLayoutClass = Class.forName("java.lang.foreign.AddressLayout");
@@ -767,6 +767,33 @@ index 02c6eb198..92dd35599 100644
 +                + "|ch=" + effectiveCompactHeaders;
 +        md.update(payload.getBytes(StandardCharsets.UTF_8));
 +        return byteToHex(md.digest()).substring(0, 12);
++    }
++
++    /** Until the EULA is accepted the server stops at once, and a startup cache recorded then would only slow down later starts. */
++    static boolean isEulaAccepted(Path file) {
++        if (Boolean.getBoolean("com.mojang.eula.agree")) {
++            return true;
++        }
++        try (java.io.InputStream in = Files.newInputStream(file)) {
++            java.util.Properties eula = new java.util.Properties();
++            eula.load(in);
++            return Boolean.parseBoolean(eula.getProperty("eula", "false"));
++        } catch (IOException | IllegalArgumentException missing) {
++            return false;
++        }
++    }
++
++    /** The JVM writes the header last, so a cache whose writer was killed starts with zeros. */
++    static boolean isCompleteAotFile(Path file) throws IOException {
++        if (!Files.isRegularFile(file) || Files.size(file) <= 1_048_576L) {
++            return false;
++        }
++        try (java.io.InputStream in = Files.newInputStream(file)) {
++            for (byte b : in.readNBytes(4)) {
++                if (b != 0) return true;
++            }
++        }
++        return false;
 +    }
 +
 +    private static void cleanupStaleAotFiles(Path outputDir, String keepName) {

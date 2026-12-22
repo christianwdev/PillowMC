@@ -1,8 +1,14 @@
 diff --git a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
-index 9df1225..91ad26e 100644
+index 9df1225..f497f78 100644
 --- a/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
 +++ b/src/main/java/net/minecraft/world/level/levelgen/NoiseChunk.java
-@@ -15,6 +15,7 @@ public class NoiseChunk implements AutoCloseable {
+@@ -11,10 +11,13 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class NoiseChunk implements AutoCloseable {
+ 
++    private static final boolean SHARE_EDGES = !"false".equalsIgnoreCase(System.getProperty("pillowmc.shareEdges"));
++
+     private final RandomState randomState;
      private final DensityVolume volume;
      private final Aquifer aquifer;
      private final DensityBufferPool bufferPool;
@@ -10,12 +16,14 @@ index 9df1225..91ad26e 100644
      private final DensitySamplerSet cachingSamplers;
  
      public NoiseChunk(RandomState randomState, @Nullable Beardifier beardifier, NoiseGeneratorSettings settings, Aquifer.FluidPicker globalFluidPicker, Blender blender, DensityVolume volume) {
-@@ -29,9 +30,12 @@ public class NoiseChunk implements AutoCloseable {
+@@ -29,9 +32,14 @@ public class NoiseChunk implements AutoCloseable {
              contextmap_builder.set(Blender.CONTEXT_KEY, blender).set(Blender.ALPHA_KEY, blender_outputbuffer.createAlphaSampler()).set(Blender.OFFSET_KEY, blender_outputbuffer.createOffsetSampler());
          }
  
 -        this.cachingSamplers = randomState.samplersWithContext(SamplerContext.builder().setUserFields(contextmap_builder.build()).useBufferArena(this.bufferPool).enableCaches().build());
-+        this.samplerContext = SamplerContext.builder().setUserFields(contextmap_builder.build()).useBufferArena(this.bufferPool).enableCaches().build();
++        this.samplerContext = SamplerContext.builder().setUserFields(contextmap_builder.build()).useBufferArena(this.bufferPool).enableCaches()
++                // PillowMC: blending with old chunks makes values chunk-specific
++                .shareEdges(SHARE_EDGES && blender.isEmpty() ? randomState.coarseEdges() : null).build();
 +        this.cachingSamplers = randomState.samplersWithContext(this.samplerContext);
          if (settings.aquifers().isPresent()) {
 -            this.aquifer = ((Aquifer.Config) settings.aquifers().get()).create(this.cachingSamplers, randomState.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer")), volume, globalFluidPicker);
@@ -25,7 +33,7 @@ index 9df1225..91ad26e 100644
          } else {
              this.aquifer = Aquifer.createDisabled(globalFluidPicker);
          }
-@@ -50,7 +54,15 @@ public class NoiseChunk implements AutoCloseable {
+@@ -50,7 +58,15 @@ public class NoiseChunk implements AutoCloseable {
          return this.cachingSamplers;
      }
  

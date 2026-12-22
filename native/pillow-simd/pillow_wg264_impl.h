@@ -17,6 +17,81 @@ static inline int32_t PILLOW_FN(avx2_min_epi32_pair)(__m256i a, __m256i b) {
 }
 #endif
 
+#if defined(PILLOW_USE_AVX512) || defined(PILLOW_USE_AVX2)
+#define PILLOW264_BANDS 1
+/* Sixteen 32-bit lanes on either instruction set, limited to what the band solver below needs. */
+#if defined(PILLOW_USE_AVX512)
+typedef __m512i PILLOW_FN(Lanes);
+#define LN_SET1(v) _mm512_set1_epi32(v)
+#define LN_LOAD(p) _mm512_load_si512(p)
+#define LN_STORE(p, v) _mm512_store_si512(p, v)
+#define LN_ADD(a, b) _mm512_add_epi32(a, b)
+#define LN_SUB(a, b) _mm512_sub_epi32(a, b)
+#define LN_MUL(a, b) _mm512_mullo_epi32(a, b)
+#define LN_OR(a, b) _mm512_or_epi32(a, b)
+#define LN_MIN(a, b) _mm512_min_epi32(a, b)
+#define LN_MAX(a, b) _mm512_max_epi32(a, b)
+#define LN_SHL4(a) _mm512_slli_epi32(a, 4)
+#define LN_SHR4(a) _mm512_srli_epi32(a, 4)
+#define LN_LT(a, b) ((uint32_t) _mm512_cmplt_epi32_mask(a, b))
+#define LN_EQ(a, b) ((uint32_t) _mm512_cmpeq_epi32_mask(a, b))
+#define LN_CELL(rank, table) _mm512_permutexvar_epi32(_mm512_andnot_epi32(rank, _mm512_set1_epi32(15)), table)
+#else
+typedef struct { __m256i a, b; } PILLOW_FN(Lanes);
+static inline PILLOW_FN(Lanes) PILLOW_FN(ln)(__m256i a, __m256i b) { PILLOW_FN(Lanes) r; r.a = a; r.b = b; return r; }
+static inline uint32_t PILLOW_FN(ln_mask)(__m256i a, __m256i b) {
+    return (uint32_t) _mm256_movemask_ps(_mm256_castsi256_ps(a)) | ((uint32_t) _mm256_movemask_ps(_mm256_castsi256_ps(b)) << 8);
+}
+/* table[15 - (rank & 15)] */
+static inline __m256i PILLOW_FN(ln_cell)(__m256i rank, PILLOW_FN(Lanes) table) {
+    const __m256i i = _mm256_andnot_si256(rank, _mm256_set1_epi32(15));
+    return _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(_mm256_permutevar8x32_epi32(table.a, i)),
+            _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(table.b, i)), _mm256_castsi256_ps(_mm256_slli_epi32(i, 28))));
+}
+#define LN2(op, x, y) PILLOW_FN(ln)(op((x).a, (y).a), op((x).b, (y).b))
+#define LN_SET1(v) PILLOW_FN(ln)(_mm256_set1_epi32(v), _mm256_set1_epi32(v))
+#define LN_LOAD(p) PILLOW_FN(ln)(_mm256_load_si256((const __m256i *) (p)), _mm256_load_si256((const __m256i *) (p) + 1))
+#define LN_STORE(p, v) do { _mm256_store_si256((__m256i *) (p), (v).a); _mm256_store_si256((__m256i *) (p) + 1, (v).b); } while (0)
+#define LN_ADD(x, y) LN2(_mm256_add_epi32, x, y)
+#define LN_SUB(x, y) LN2(_mm256_sub_epi32, x, y)
+#define LN_MUL(x, y) LN2(_mm256_mullo_epi32, x, y)
+#define LN_OR(x, y) LN2(_mm256_or_si256, x, y)
+#define LN_MIN(x, y) LN2(_mm256_min_epi32, x, y)
+#define LN_MAX(x, y) LN2(_mm256_max_epi32, x, y)
+#define LN_SHL4(x) PILLOW_FN(ln)(_mm256_slli_epi32((x).a, 4), _mm256_slli_epi32((x).b, 4))
+#define LN_SHR4(x) PILLOW_FN(ln)(_mm256_srli_epi32((x).a, 4), _mm256_srli_epi32((x).b, 4))
+#define LN_LT(x, y) PILLOW_FN(ln_mask)(_mm256_cmpgt_epi32((y).a, (x).a), _mm256_cmpgt_epi32((y).b, (x).b))
+#define LN_EQ(x, y) PILLOW_FN(ln_mask)(_mm256_cmpeq_epi32((x).a, (y).a), _mm256_cmpeq_epi32((x).b, (y).b))
+#define LN_CELL(rank, table) PILLOW_FN(ln)(PILLOW_FN(ln_cell)((rank).a, table), PILLOW_FN(ln_cell)((rank).b, table))
+#endif
+#endif
+
+/* Writes 1 for solid and 0 for the rest of one 16-block run; returns the solid bits. */
+static inline uint32_t PILLOW_FN(aquifer_solid16)(const float *src, uint8_t *dst) {
+#if defined(PILLOW_USE_AVX512)
+    const __mmask16 m = _mm512_cmp_ps_mask(_mm512_loadu_ps(src), _mm512_setzero_ps(), _CMP_GT_OQ);
+    _mm_storeu_si128((__m128i *) dst, _mm_maskz_set1_epi8(m, 1));
+    return (uint32_t) m;
+#elif defined(__SSE2__)
+    const __m128 z = _mm_setzero_ps();
+    const __m128i a = _mm_packs_epi32(_mm_castps_si128(_mm_cmpgt_ps(_mm_loadu_ps(src), z)),
+            _mm_castps_si128(_mm_cmpgt_ps(_mm_loadu_ps(src + 4), z)));
+    const __m128i b = _mm_packs_epi32(_mm_castps_si128(_mm_cmpgt_ps(_mm_loadu_ps(src + 8), z)),
+            _mm_castps_si128(_mm_cmpgt_ps(_mm_loadu_ps(src + 12), z)));
+    const __m128i m = _mm_packs_epi16(a, b);
+    _mm_storeu_si128((__m128i *) dst, _mm_and_si128(m, _mm_set1_epi8(1)));
+    return (uint32_t) _mm_movemask_epi8(m);
+#else
+    uint32_t m = 0u;
+    for (int32_t k = 0; k < 16; ++k) {
+        const uint32_t s = src[k] > 0.0f ? 1u : 0u;
+        dst[k] = (uint8_t) s;
+        m |= s << k;
+    }
+    return m;
+#endif
+}
+
 /*
  * Wave 22: SIMD-accelerated 26.4.1 NoiseChunk + Aquifer chunk evaluator.
  * AVX-512 evaluates all 12 Voronoi cells in a single __m512i register and scans
@@ -144,6 +219,48 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
         }
     }
 
+    /*
+     * Solid blocks need no aquifer logic. Settle all of them first in one pass that reads the density array in
+     * memory order, so the section loop below only visits blocks that are open. Pausing on the very first block
+     * runs this pass again, which gives the same result because nothing else has been written yet.
+     */
+    uint16_t solidBits[64][256];
+    int32_t bitsFrom = numSlices; /* sections at or below this step have valid solidBits */
+    if (startSecStep == 0 && startX == 0 && startZ == 0 && startY == sizeY - 1) {
+        int32_t solidCount[64];
+        memset(solidCount, 0, sizeof(solidCount));
+        for (int32_t col = 0; col < 256; ++col) {
+            const float *src = raw + col * sizeY;
+            uint8_t *dst = outBlocks + col * sizeY;
+            int32_t top = -1;
+            for (int32_t s = 0; s < numSlices; ++s) {
+                int32_t lo = ((botSecWorld + s) << 4) - minBlockY;
+                int32_t hi = lo + 15;
+                uint32_t m = 0u;
+                if (lo >= 0 && hi < sizeY) {
+                    m = PILLOW_FN(aquifer_solid16)(src + lo, dst + lo);
+                } else {
+                    for (int32_t ry = lo < 0 ? 0 : lo; ry <= hi && ry < sizeY; ++ry) {
+                        const uint32_t solid = src[ry] > 0.0f ? 1u : 0u;
+                        dst[ry] = (uint8_t) solid;
+                        m |= solid << (ry - lo);
+                    }
+                }
+                solidBits[s][col] = (uint16_t) m;
+                if (m != 0u) {
+                    solidCount[s] += __builtin_popcount(m);
+                    top = lo + (31 - __builtin_clz(m));
+                }
+            }
+            outColumnMaxYs[(col >> 4) + ((col & 15) << 4)] = top;
+        }
+        for (int32_t s = 0; s < numSlices; ++s) {
+            const int32_t idx = botSecWorld + s - minSecY;
+            if ((uint32_t) idx < (uint32_t) secCount) outSectionSolidCounts[idx] = solidCount[s];
+        }
+        bitsFrom = 0;
+    }
+
     const double FLOWING_UPDATE_SIM = aquifer_similarity(100, 144);
     double maxBarrierAbs = 0.0;
     for (int32_t bo = 0; bo < barrierStack->octaveCount; ++bo) {
@@ -162,7 +279,15 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
         _Alignas(64) int32_t locX[16];
         _Alignas(64) int32_t locY[16];
         _Alignas(64) int32_t locZ[16];
+#if defined(PILLOW264_BANDS)
+        int32_t bandReady;  /* bandDist is filled in */
+        int32_t bandCells;  /* resolvedCells when cellKind and cellLevel were read */
+        _Alignas(64) int32_t bandDist[12][16]; /* vertical part of the ranked distance, per cell and height */
+        _Alignas(64) int32_t cellKind[16];
+        _Alignas(64) int32_t cellLevel[16];
+#endif
     } NativeCube264;
+    int32_t resolvedCells = 0;
 
     NativeCube264 cubeA, cubeB;
     cubeA.gridX = INT32_MIN; cubeA.bandMinY = INT32_MAX; cubeA.bandMaxY = INT32_MIN; cubeA.uniformKind = -1; cubeA.nonUniformConfirmed = 0; cubeA.checkedAllU = 0;
@@ -177,14 +302,11 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
 #if defined(PILLOW_USE_AVX512)
     const __m512i vTie512 = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 0, 0, 0, 0);
     const __m512i vMax512 = _mm512_set1_epi32(INT32_MAX);
-    const __m512 vZero512 = _mm512_setzero_ps();
-    const __m128i vOnes128 = _mm_set1_epi8(1);
 #elif defined(PILLOW_USE_AVX2)
     const __m256i vTie0 = _mm256_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8);
     const __m256i vTie1 = _mm256_setr_epi32(7, 6, 5, 4, 0, 0, 0, 0);
     const __m256i vMax256 = _mm256_set1_epi32(INT32_MAX);
     const __m256i vPadMask1 = _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1);
-    const __m256 vZero256 = _mm256_setzero_ps();
 #endif
 
 #define PILLOW264_PAUSE(retCode, missIdx) do { \
@@ -206,6 +328,7 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
         if (_cfRc == 1) { \
             (kindVar) = aquiferFluidKind[(cellIdxVar)]; \
             cube->checkedAllU = 0; \
+            ++resolvedCells; \
         } else if (_cfRc == 2) { \
             PILLOW264_PAUSE(2, (cellIdxVar)); \
         } else { \
@@ -229,66 +352,33 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
         const int32_t sliceH = secHi - secLo + 1;
         const int32_t sIdx = secWorldY - minSecY;
 
+        uint16_t *bits = solidBits[secWorldY - botSecWorld];
+        if (secStep < bitsFrom) {
+            /* Resumed after a pause. Columns that are still to be visited hold only the first pass's output. */
+            for (int32_t col = 0; col < 256; ++col) {
+                const uint8_t *b = outBlocks + col * sizeY + secLo;
+                uint32_t m = 0u;
+#if defined(__SSE2__)
+                if (sliceH == 16) {
+                    m = (uint32_t) _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *) b), _mm_set1_epi8(1)));
+                } else
+#endif
+                for (int32_t k = 0; k < sliceH; ++k) m |= (uint32_t) (b[k] == 1u) << k;
+                bits[col] = (uint16_t) m;
+            }
+        }
         /* Whole-section SIMD fast paths when starting a fresh section */
         if (secStep > startSecStep || (startX == 0 && startZ == 0 && startY == secHi)) {
-            int32_t anyNonPos = 0;
-            int32_t anyPos = 0;
-#if defined(PILLOW_USE_AVX512)
-            if (sliceH == 16) {
-                for (int32_t col = 0; col < 256; ++col) {
-                    __m512 v = _mm512_loadu_ps(raw + col * sizeY + secLo);
-                    __mmask16 posMask = _mm512_cmp_ps_mask(v, vZero512, _CMP_GT_OQ);
-                    if (posMask != 0u) anyPos = 1;
-                    if (posMask != 0xFFFFu) anyNonPos = 1;
-                    if (anyPos && anyNonPos) break;
-                }
-            } else
-#elif defined(PILLOW_USE_AVX2)
-            if (sliceH == 16) {
-                for (int32_t col = 0; col < 256; ++col) {
-                    const float *colRaw = raw + col * sizeY + secLo;
-                    int32_t m0 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(colRaw), vZero256, _CMP_GT_OQ));
-                    int32_t m1 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(colRaw + 8), vZero256, _CMP_GT_OQ));
-                    int32_t combined = m0 | (m1 << 8);
-                    if (combined != 0) anyPos = 1;
-                    if (combined != 0xFFFF) anyNonPos = 1;
-                    if (anyPos && anyNonPos) break;
-                }
-            } else
-#endif
-            {
-                for (int32_t col = 0; col < 256; ++col) {
-                    const float *colRaw = raw + col * sizeY + secLo;
-                    for (int32_t k = 0; k < sliceH; ++k) {
-                        if (colRaw[k] > 0.0f) {
-                            anyPos = 1;
-                        } else {
-                            anyNonPos = 1;
-                        }
-                    }
-                    if (anyPos && anyNonPos) break;
-                }
+            uint32_t orBits = 0u, andBits = 0xFFFFu;
+            for (int32_t col = 0; col < 256; ++col) {
+                orBits |= bits[col];
+                andBits &= bits[col];
             }
-            if (!anyNonPos) {
-                for (int32_t x = 0; x < 16; ++x) {
-                    for (int32_t z = 0; z < 16; ++z) {
-                        const int32_t colXZ = (x << 4) | z;
-                        memset(outBlocks + colXZ * sizeY + secLo, 1, (size_t) sliceH);
-                        const int32_t maxYIdx = x + (z << 4);
-                        if (outColumnMaxYs[maxYIdx] < secHi) {
-                            outColumnMaxYs[maxYIdx] = secHi;
-                        }
-                    }
-                }
-                if ((uint32_t) sIdx < (uint32_t) secCount) {
-                    outSectionSolidCounts[sIdx] += 256 * sliceH;
-                }
+            const int32_t anyPos = orBits != 0u;
+            if (sliceH == 16 && andBits == 0xFFFFu) {
                 continue;
             }
             if (!anyPos && (minBlockY + secLo) > airAboveY) {
-                for (int32_t col = 0; col < 256; ++col) {
-                    memset(outBlocks + col * sizeY + secLo, 0, (size_t) sliceH);
-                }
                 continue;
             }
             if (!anyPos && (minBlockY + secLo) > skipSamplingAboveY) {
@@ -303,10 +393,10 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
                     rowVals[k] = bv;
                     if (bv != 0u) highestFluidRy = secLo + k;
                 }
-                for (int32_t col = 0; col < 256; ++col) {
-                    memcpy(outBlocks + col * sizeY + secLo, rowVals, (size_t) sliceH);
-                }
                 if (highestFluidRy >= 0) {
+                    for (int32_t col = 0; col < 256; ++col) {
+                        memcpy(outBlocks + col * sizeY + secLo, rowVals, (size_t) sliceH);
+                    }
                     for (int32_t i = 0; i < 256; ++i) {
                         if (outColumnMaxYs[i] < highestFluidRy) {
                             outColumnMaxYs[i] = highestFluidRy;
@@ -349,54 +439,15 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
                     const int32_t ryStart = (secStep == startSecStep && quad == startQuad && x == startX && z == startZ) ? startY : secHi;
 
                 uint32_t colPosMask = 0u;
-                int32_t hasColPosMask = 0;
-#if defined(PILLOW_USE_AVX512) || defined(PILLOW_USE_AVX2)
-                if (ryStart == secHi && sliceH == 16) {
-#  if defined(PILLOW_USE_AVX512)
-                    colPosMask = (uint32_t) _mm512_cmp_ps_mask(_mm512_loadu_ps(raw + colBase + secLo), vZero512, _CMP_GT_OQ);
-#  else
-                    const float *cRaw = raw + colBase + secLo;
-                    uint32_t cm0 = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(cRaw), vZero256, _CMP_GT_OQ));
-                    uint32_t cm1 = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(cRaw + 8), vZero256, _CMP_GT_OQ));
-                    colPosMask = cm0 | (cm1 << 8);
-#  endif
-                    if (colPosMask == 0xFFFFu) {
-                        memset(outBlocks + colBase + secLo, 1, 16);
-                        if (outColumnMaxYs[maxYIdx] < secHi) {
-                            outColumnMaxYs[maxYIdx] = secHi;
-                        }
-                        if ((uint32_t) sIdx < (uint32_t) secCount) {
-                            outSectionSolidCounts[sIdx] += 16;
-                        }
-                        continue;
-                    }
-                    if ((minBlockY + secLo) > airAboveY) {
-                        if (colPosMask == 0u) {
-                            memset(outBlocks + colBase + secLo, 0, 16);
-                        } else {
-#  if defined(PILLOW_USE_AVX512)
-                            _mm_storeu_si128((__m128i *) (outBlocks + colBase + secLo),
-                                    _mm_maskz_mov_epi8((__mmask16) colPosMask, vOnes128));
-#  else
-                            uint8_t *dstB = outBlocks + colBase + secLo;
-                            for (int32_t k = 0; k < 16; ++k) {
-                                dstB[k] = (uint8_t) ((colPosMask >> k) & 1u);
-                            }
-#  endif
-                            int32_t topSolid = secLo + (31 - __builtin_clz(colPosMask));
-                            if (outColumnMaxYs[maxYIdx] < topSolid) {
-                                outColumnMaxYs[maxYIdx] = topSolid;
-                            }
-                            if ((uint32_t) sIdx < (uint32_t) secCount) {
-                                outSectionSolidCounts[sIdx] += __builtin_popcount(colPosMask);
-                            }
-                        }
-                        continue;
-                    }
-                    hasColPosMask = 1;
+                const int32_t hasColPosMask = sliceH == 16 && ryStart == secHi;
+                if (hasColPosMask) {
+                    colPosMask = solidBits[secWorldY - botSecWorld][colXZ];
+                    if (colPosMask == 0xFFFFu) continue;
                 }
-#endif
 
+#if defined(PILLOW264_BANDS)
+                int32_t settledBandY = INT32_MIN;
+#endif
                 for (int32_t ry = ryStart; ry >= secLo; --ry) {
                     const int32_t wy = minBlockY + ry;
                     if (hasColPosMask) {
@@ -405,32 +456,16 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
                             uint32_t curBits = (k == 15) ? 0xFFFFu : ((1u << (k + 1)) - 1u);
                             uint32_t nonSolidBelow = (~colPosMask) & curBits;
                             int32_t runBotK = nonSolidBelow ? (32 - __builtin_clz(nonSolidBelow)) : 0;
-                            int32_t runLen = k - runBotK + 1;
-                            memset(outBlocks + colBase + secLo + runBotK, 1, (size_t) runLen);
-                            if (outColumnMaxYs[maxYIdx] < ry) {
-                                outColumnMaxYs[maxYIdx] = ry;
-                            }
-                            if ((uint32_t) sIdx < (uint32_t) secCount) {
-                                outSectionSolidCounts[sIdx] += runLen;
-                            }
                             ry = secLo + runBotK;
                             continue;
                         }
                     } else {
                         const float f = raw[colBase + ry];
                         if (f > 0.0f) {
-                            outBlocks[colBase + ry] = 1;
-                            if (outColumnMaxYs[maxYIdx] < ry) {
-                                outColumnMaxYs[maxYIdx] = ry;
-                            }
-                            if ((uint32_t) sIdx < (uint32_t) secCount) {
-                                ++outSectionSolidCounts[sIdx];
-                            }
                             continue;
                         }
                     }
                     if (wy > airAboveY) {
-                        outBlocks[colBase + ry] = 0;
                         continue;
                     }
                     const float f = raw[colBase + ry];
@@ -541,6 +576,9 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
                                 cube->bandMinY = gy * 12 - 1;
                                 cube->bandMaxY = gy * 12 + 10;
                                 cube->nonUniformConfirmed = 0;
+#if defined(PILLOW264_BANDS)
+                                cube->bandReady = 0;
+#endif
                                 cube->checkedAllU = 1;
                                 int8_t firstKind = -1;
                                 int32_t firstLevel = 0;
@@ -668,6 +706,123 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
                                 }
                             }
                         } else {
+#if defined(PILLOW264_BANDS)
+                            if (hasColPosMask && cube->bandMinY != settledBandY) {
+                                /*
+                                 * Settle all open blocks this column has in the cube's 12 heights together. Every block
+                                 * is ranked against the same 12 cells, so one lane per height keeps the four nearest.
+                                 * Blocks that need barrier noise or a cell nobody has resolved yet stay open for the
+                                 * single-block code below. Similarities only ever compare squared-distance differences
+                                 * with 25 (pressure) and 44 (fluid updates), so integers decide exactly as doubles do.
+                                 */
+                                settledBandY = cube->bandMinY;
+                                static const _Alignas(64) int32_t LANES[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+                                const PILLOW_FN(Lanes) laneY = LN_ADD(LN_SET1(cube->bandMinY), LN_LOAD(LANES));
+                                if (!cube->bandReady) {
+                                    for (int32_t c = 0; c < 12; ++c) {
+                                        const PILLOW_FN(Lanes) dy = LN_SUB(LN_SET1(cube->locY[c]), laneY);
+                                        LN_STORE(cube->bandDist[c], LN_OR(LN_SHL4(LN_MUL(dy, dy)), LN_SET1(15 - c)));
+                                    }
+                                    for (int32_t c = 12; c < 16; ++c) { cube->cellKind[c] = -1; cube->cellLevel[c] = 0; }
+                                    cube->bandReady = 1;
+                                    cube->bandCells = -1;
+                                }
+                                if (cube->bandCells != resolvedCells) {
+                                    for (int32_t c = 0; c < 12; ++c) {
+                                        const int8_t kc = aquiferFluidKind[cube->idx[c]];
+                                        cube->cellKind[c] = kc == 3 ? -1 : kc;
+                                        cube->cellLevel[c] = aquiferFluidLevel[cube->idx[c]];
+                                    }
+                                    cube->bandCells = resolvedCells;
+                                }
+                                PILLOW_FN(Lanes) n1 = LN_SET1(INT32_MAX), n2 = n1, n3 = n1, n4 = n1;
+                                for (int32_t c = 0; c < 12; ++c) {
+                                    PILLOW_FN(Lanes) e = LN_ADD(LN_LOAD(cube->bandDist[c]),
+                                            LN_SET1((int32_t) ((uint32_t) cHoriz[c] << 4)));
+                                    PILLOW_FN(Lanes) m = LN_MAX(n1, e);
+                                    n1 = LN_MIN(n1, e);
+                                    e = LN_MAX(n2, m);
+                                    n2 = LN_MIN(n2, m);
+                                    m = LN_MAX(n3, e);
+                                    n3 = LN_MIN(n3, e);
+                                    n4 = LN_MIN(n4, m);
+                                }
+                                const PILLOW_FN(Lanes) v25 = LN_SET1(25), v45 = LN_SET1(45);
+                                const PILLOW_FN(Lanes) vKinds = LN_LOAD(cube->cellKind), vLevels = LN_LOAD(cube->cellLevel);
+                                const PILLOW_FN(Lanes) kind1 = LN_CELL(n1, vKinds), kind2 = LN_CELL(n2, vKinds);
+                                const PILLOW_FN(Lanes) kind3 = LN_CELL(n3, vKinds), kind4 = LN_CELL(n4, vKinds);
+                                const PILLOW_FN(Lanes) level1 = LN_CELL(n1, vLevels), level2 = LN_CELL(n2, vLevels);
+                                const PILLOW_FN(Lanes) level3 = LN_CELL(n3, vLevels), level4 = LN_CELL(n4, vLevels);
+                                const PILLOW_FN(Lanes) d1 = LN_SHR4(n1), d2 = LN_SHR4(n2);
+                                const PILLOW_FN(Lanes) d3 = LN_SHR4(n3), d4 = LN_SHR4(n4);
+                                const uint32_t has1 = ~LN_LT(kind1, LN_SET1(0)) & 0xFFFu;
+                                const uint32_t has2 = ~LN_LT(kind2, LN_SET1(0)) & 0xFFFu;
+                                const uint32_t has3 = ~LN_LT(kind3, LN_SET1(0)) & 0xFFFu;
+                                const uint32_t has4 = ~LN_LT(kind4, LN_SET1(0)) & 0xFFFu;
+                                const uint32_t differs12 = ~(LN_EQ(kind1, kind2) & LN_EQ(level1, level2));
+                                const uint32_t differs13 = ~(LN_EQ(kind1, kind3) & LN_EQ(level1, level3));
+                                const uint32_t differs14 = ~(LN_EQ(kind1, kind4) & LN_EQ(level1, level4));
+                                const uint32_t below = LN_LT(laneY, level1);
+                                const uint32_t water = below & LN_EQ(kind1, LN_SET1(1));
+                                const uint32_t lava = below & LN_EQ(kind1, LN_SET1(2));
+                                const PILLOW_FN(Lanes) gap12 = LN_SUB(d2, d1), gap23 = LN_SUB(d3, d2);
+                                const uint32_t close = LN_LT(gap12, v25);
+                                const uint32_t near = LN_LT(gap12, v45) & ~close;
+                                const uint32_t close23 = LN_LT(gap23, v25);
+                                const uint32_t near23 = LN_LT(gap23, v45);
+                                const uint32_t near14 = LN_LT(LN_SUB(d4, d1), v45);
+                                /* Lava directly below y, and heights the global lava level decides without any cell. */
+                                const PILLOW_FN(Lanes) vLavaB = LN_SET1(lavaBoundary), vLavaL = LN_SET1(lavaFluidLevel);
+                                const PILLOW_FN(Lanes) belowY = LN_SUB(laneY, LN_SET1(1));
+                                const uint32_t inLavaB = LN_LT(laneY, vLavaB), belowInLavaB = LN_LT(belowY, vLavaB);
+                                uint32_t globalLava = inLavaB & LN_LT(laneY, vLavaL);
+                                uint32_t lavaBelow = belowInLavaB & LN_LT(belowY, vLavaL);
+                                if (globalFluidKind == 2) {
+                                    const PILLOW_FN(Lanes) vGlobal = LN_SET1(globalFluidLevel);
+                                    globalLava |= ~inLavaB & LN_LT(laneY, vGlobal);
+                                    lavaBelow |= ~belowInLavaB & LN_LT(belowY, vGlobal);
+                                }
+                                const int32_t bandBit = cube->bandMinY - minBlockY - secLo; /* column bit of lane 0 */
+                                const uint32_t openBits = ~colPosMask & ((2u << (ry - secLo)) - 1u);
+                                const uint32_t open = (bandBit >= 0 ? openBits >> bandBit : openBits << -bandBit) & 0xFFFu & ~globalLava;
+
+                                const uint32_t overLava = close & water & lavaBelow;
+                                const uint32_t plain = close & ~overLava & has2 & ~differs12; /* no barrier between the two nearest */
+                                const uint32_t third = plain & near23;
+                                const uint32_t thirdOk = third & has3;
+                                const uint32_t thirdSame = thirdOk & ~differs13;
+                                const uint32_t done = open & has1 & ((~close & ~near) | (near & has2) | overLava
+                                        | (plain & ~near23) | (thirdOk & differs13 & ~close23)
+                                        | (thirdSame & ~near14) | (thirdSame & near14 & has4));
+                                const uint32_t update = (near & differs12) | overLava | (thirdOk & differs13) | (thirdSame & near14 & differs14);
+                                if (done != 0u) {
+#if defined(PILLOW_USE_AVX512)
+                                    __m512i out = _mm512_maskz_set1_epi32((__mmask16) water, 2);
+                                    out = _mm512_mask_set1_epi32(out, (__mmask16) lava, 3);
+                                    out = _mm512_mask_or_epi32(out, (__mmask16) (update & (water | lava)), out, _mm512_set1_epi32(0x10));
+                                    /* Only lanes inside the section are written, but lane 0 may lie before the array. */
+                                    _mm512_mask_cvtepi32_storeu_epi8((void *) ((uintptr_t) (outBlocks + colBase + secLo) + (uintptr_t) (intptr_t) bandBit), (__mmask16) done, out);
+#else
+                                    uint8_t *dst = outBlocks + colBase + secLo;
+                                    for (uint32_t r = done; r != 0u; r &= r - 1u) {
+                                        const int32_t i = __builtin_ctz(r);
+                                        const uint32_t liquid = ((water >> i) & 1u) * 2u + ((lava >> i) & 1u) * 3u;
+                                        dst[bandBit + i] = (uint8_t) (liquid | (liquid != 0u ? ((update >> i) & 1u) << 4 : 0u));
+                                    }
+#endif
+                                    const uint32_t wet = done & (water | lava);
+                                    if (wet != 0u) {
+                                        const int32_t topWet = secLo + bandBit + (31 - __builtin_clz(wet));
+                                        if (outColumnMaxYs[maxYIdx] < topWet) outColumnMaxYs[maxYIdx] = topWet;
+                                        if ((wet & update) != 0u) outColHasFluids[colXZ] = 1;
+                                    }
+                                    /* Settled blocks need no further visit, exactly like solid ones. */
+                                    colPosMask |= (bandBit >= 0 ? done << bandBit : done >> -bandBit) & 0xFFFFu;
+                                    ++ry;
+                                    continue;
+                                }
+                            }
+#endif
                             int32_t first, second;
 #if defined(PILLOW_USE_AVX512)
                             const __m512i vLocY = _mm512_load_si512(cube->locY);
@@ -990,36 +1145,6 @@ int32_t PILLOW_FN(pillow_eval_264_aquifer_chunk)(
     return 0;
 }
 
-/*
- * Wave 22: Bit-exact 16x16x16 per-block biome Voronoi upscaler + first-encounter palette
- * builder + 1..6-bit uint64_t SimpleBitStorage packer for 26.4.1 CachedChunkBiomeResolver.
- */
-static inline double PILLOW_FN(biome_get_fiddle)(uint64_t rval) {
-    double d0 = (double) ((uint32_t) ((rval >> 24) & UINT64_C(1023))) * (1.0 / 1024.0);
-    return (d0 - 0.5) * 0.9;
-}
-
-static inline void PILLOW_FN(biome_ensure_fiddle)(
-        int32_t idx, int32_t wx, int32_t wy, int32_t wz,
-        uint64_t seed, uint64_t seedBase,
-        double *fiddleX, double *fiddleY, double *fiddleZ, uint8_t *valid) {
-    if (valid[idx]) return;
-    const uint64_t MULT = UINT64_C(6364136223846793005);
-    const uint64_t INC = UINT64_C(1442695040888963407);
-    uint64_t s = seedBase + (uint64_t) (int64_t) wx;
-    s = s * (s * MULT + INC) + (uint64_t) (int64_t) wy;
-    s = s * (s * MULT + INC) + (uint64_t) (int64_t) wz;
-    s = s * (s * MULT + INC) + (uint64_t) (int64_t) wx;
-    s = s * (s * MULT + INC) + (uint64_t) (int64_t) wy;
-    s = s * (s * MULT + INC) + (uint64_t) (int64_t) wz;
-    fiddleX[idx] = PILLOW_FN(biome_get_fiddle)(s);
-    s = s * (s * MULT + INC) + seed;
-    fiddleY[idx] = PILLOW_FN(biome_get_fiddle)(s);
-    s = s * (s * MULT + INC) + seed;
-    fiddleZ[idx] = PILLOW_FN(biome_get_fiddle)(s);
-    valid[idx] = 1;
-}
-
 static inline uint64_t PILLOW_FN(spread_bits_32_to_64)(uint32_t x) {
     uint64_t v = (uint64_t) x;
     v = (v | (v << 16)) & UINT64_C(0x0000FFFF0000FFFF);
@@ -1030,19 +1155,93 @@ static inline uint64_t PILLOW_FN(spread_bits_32_to_64)(uint32_t x) {
     return v;
 }
 
-#if defined(PILLOW_USE_AVX512)
-static inline int32_t PILLOW_FN(biome_winner_avx512)(__m512d vDist) {
-    __m256d lo4 = _mm512_castpd512_pd256(vDist);
-    __m256d hi4 = _mm512_extractf64x4_pd(vDist, 1);
-    __m256d m4 = _mm256_min_pd(lo4, hi4);
-    __m128d lo2 = _mm256_castpd256_pd128(m4);
-    __m128d hi2 = _mm256_extractf128_pd(m4, 1);
-    __m128d m2 = _mm_min_pd(lo2, hi2);
-    __m128d m1 = _mm_min_sd(m2, _mm_unpackhi_pd(m2, m2));
-    __mmask8 eq = _mm512_cmp_pd_mask(vDist, _mm512_broadcastsd_pd(m1), _CMP_EQ_OQ);
-    return __builtin_ctz((uint32_t) eq);
+/*
+ * Biome border upscaler for one section: every block takes the biome of the nearest of the 8 jittered quart corners
+ * around it (BiomeManager's fiddled distance), then the ids are packed as SimpleBitStorage words.
+ *
+ * Vanilla compares doubles, but the jitter is (k / 1024 - 0.5) * 0.9 with an integer k and blocks sit on quarter steps.
+ * Scaled by 10240 every coordinate is the integer 2560 * step + 9 * (k - 512), below 2^14, so squared distances are exact
+ * in 32 bits. Two different integers are at least 1e-8 apart after scaling back, far beyond double rounding, so both
+ * compare the same. Only an exact tie between two biomes can depend on rounding; such a cell is redone in doubles.
+ */
+typedef int32_t PILLOW_FN(bio_i16) __attribute__((vector_size(64)));
+typedef uint64_t PILLOW_FN(bio_u8) __attribute__((vector_size(64)));
+typedef uint8_t PILLOW_FN(bio_b16) __attribute__((vector_size(16)));
+
+/* Padded id cube: cells are written whole, 2 blocks beyond the section on each side. */
+#define PILLOW264_BIO_AT(x, y, z) ((((y) * 20 + (z)) * 32) + (x))
+
+static __attribute__((noinline)) void PILLOW_FN(biome_cell_exact)(
+        const int32_t *kx, const int32_t *ky, const int32_t *kz, const int32_t *corner, const int32_t *biome, uint8_t *dst) {
+    for (int32_t y = 0; y < 4; ++y) {
+        for (int32_t z = 0; z < 4; ++z) {
+            for (int32_t x = 0; x < 4; ++x) {
+                double best = 0.0;
+                int32_t winner = 0;
+                for (int32_t c = 0; c < 8; ++c) {
+                    const int32_t i = corner[c];
+                    const double dx = ((double) x * 0.25 - (double) (c >> 2)) + ((double) kx[i] * (1.0 / 1024.0) - 0.5) * 0.9;
+                    const double dy = ((double) y * 0.25 - (double) ((c >> 1) & 1)) + ((double) ky[i] * (1.0 / 1024.0) - 0.5) * 0.9;
+                    const double dz = ((double) z * 0.25 - (double) (c & 1)) + ((double) kz[i] * (1.0 / 1024.0) - 0.5) * 0.9;
+                    const double d = (dx * dx + dy * dy) + dz * dz;
+                    if (c == 0 || best > d) {
+                        best = d;
+                        winner = c;
+                    }
+                }
+                dst[PILLOW264_BIO_AT(x, y, z)] = (uint8_t) biome[winner];
+            }
+        }
+    }
 }
+
+/* Jitter numbers of the listed corners: BiomeManager's LCG chain over x, y, z, x, y, z and the seed. */
+static void PILLOW_FN(biome_jitter)(uint64_t seed, int32_t qx, int32_t qy, int32_t qz,
+        const uint8_t *list, int32_t count, int32_t *kx, int32_t *ky, int32_t *kz) {
+    const uint64_t mult = UINT64_C(6364136223846793005), inc = UINT64_C(1442695040888963407);
+    const uint64_t base = seed * (seed * mult + inc);
+#define PILLOW264_BIO_NEXT(add) s = s * (s * mult + inc) + (add)
+#define PILLOW264_BIO_CHAIN(T) \
+        T s = base + x; \
+        PILLOW264_BIO_NEXT(y); PILLOW264_BIO_NEXT(z); PILLOW264_BIO_NEXT(x); PILLOW264_BIO_NEXT(y); PILLOW264_BIO_NEXT(z); \
+        const T jx = (s >> 24) & 1023u; PILLOW264_BIO_NEXT(seed); \
+        const T jy = (s >> 24) & 1023u; PILLOW264_BIO_NEXT(seed); \
+        const T jz = (s >> 24) & 1023u
+#if defined(PILLOW_USE_AVX512)
+    /* The list is padded to a multiple of 8. Only AVX-512 multiplies 64-bit lanes; elsewhere scalar code is faster. */
+    typedef PILLOW_FN(bio_u8) V;
+    const __m512i sx = _mm512_set1_epi64(qx), sy = _mm512_set1_epi64(qy), sz = _mm512_set1_epi64(qz);
+    for (int32_t i = 0; i < count; i += 8) {
+        const __m256i n = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (list + i)));
+        /* n / 6 and n / 36 for n < 216 */
+        const __m256i n6 = _mm256_srli_epi32(_mm256_madd_epi16(n, _mm256_set1_epi32(10923)), 16);
+        const __m256i ny = _mm256_sub_epi32(n, _mm256_madd_epi16(n6, _mm256_set1_epi32(6)));
+        const __m256i x36 = _mm256_srli_epi32(_mm256_madd_epi16(n6, _mm256_set1_epi32(10923)), 16);
+        const __m256i nz = _mm256_sub_epi32(n6, _mm256_madd_epi16(x36, _mm256_set1_epi32(6)));
+        const V x = (V) _mm512_add_epi64(sx, _mm512_cvtepi32_epi64(x36));
+        const V y = (V) _mm512_add_epi64(sy, _mm512_cvtepi32_epi64(ny));
+        const V z = (V) _mm512_add_epi64(sz, _mm512_cvtepi32_epi64(nz));
+        PILLOW264_BIO_CHAIN(V);
+        _mm512_mask_i32scatter_epi32(kx, 0xFF, _mm512_castsi256_si512(n), _mm512_castsi256_si512(_mm512_cvtepi64_epi32((__m512i) jx)), 4);
+        _mm512_mask_i32scatter_epi32(ky, 0xFF, _mm512_castsi256_si512(n), _mm512_castsi256_si512(_mm512_cvtepi64_epi32((__m512i) jy)), 4);
+        _mm512_mask_i32scatter_epi32(kz, 0xFF, _mm512_castsi256_si512(n), _mm512_castsi256_si512(_mm512_cvtepi64_epi32((__m512i) jz)), 4);
+    }
+#else
+#pragma clang loop vectorize(disable)
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t n = list[i], n6 = n * 10923u >> 16, n36 = n6 * 10923u >> 16;
+        const uint64_t x = (uint64_t) (int64_t) (qx + (int32_t) n36);
+        const uint64_t y = (uint64_t) (int64_t) (qy + (int32_t) (n - n6 * 6u));
+        const uint64_t z = (uint64_t) (int64_t) (qz + (int32_t) (n6 - n36 * 6u));
+        PILLOW264_BIO_CHAIN(uint64_t);
+        kx[n] = (int32_t) jx;
+        ky[n] = (int32_t) jy;
+        kz[n] = (int32_t) jz;
+    }
 #endif
+#undef PILLOW264_BIO_CHAIN
+#undef PILLOW264_BIO_NEXT
+}
 
 int32_t PILLOW_FN(pillow_fill_264_biomes)(
         const int32_t *cellBiomeIdx,
@@ -1054,32 +1253,26 @@ int32_t PILLOW_FN(pillow_fill_264_biomes)(
         int32_t *outPaletteOrder,
         int32_t *outPaletteSize,
         uint64_t *outRawLongs) {
+    typedef PILLOW_FN(bio_i16) V;
     if (!cellBiomeIdx || !outPaletteOrder || !outPaletteSize || !outRawLongs
             || origBits < 1 || origBits > 6
             || initialBiomeIdx < 0 || initialBiomeIdx >= 64) {
         return -1;
     }
     const int32_t maxPalEntries = 1 << origBits;
+    uint32_t anyIdx = 0;
     for (int32_t i = 0; i < 216; ++i) {
-        if ((uint32_t) cellBiomeIdx[i] >= 64u) {
-            return -1;
-        }
+        anyIdx |= (uint32_t) cellBiomeIdx[i];
     }
-    /* Verify section-aligned quart origin matches CachedChunkBiomeResolver.fillWithQueryCellToIds */
-    if (ashr_i32(minBlockX - 2, 2) != minQuartX
+    if (anyIdx >= 64u) {
+        return -1;
+    }
+    /* Quart-aligned blocks whose first interpolation cell is the first corner: the only layout the resolver asks for. */
+    if (((minBlockX | minBlockY | minBlockZ) & 3) != 0
+            || ashr_i32(minBlockX - 2, 2) != minQuartX
             || ashr_i32(minBlockY - 2, 2) != secMinQuartY
             || ashr_i32(minBlockZ - 2, 2) != minQuartZ) {
         return -1;
-    }
-    /* Confirm cell start/end alignment across all 5 interpolation bands */
-    static const int32_t CELL_START[5] = { 0, 2, 6, 10, 14 };
-    static const int32_t CELL_END[5] = { 1, 5, 9, 13, 15 };
-    for (int32_t q = 0; q < 5; ++q) {
-        if (ashr_i32(minBlockX + CELL_START[q] - 2, 2) - minQuartX != q
-                || ashr_i32(minBlockY + CELL_START[q] - 2, 2) - secMinQuartY != q
-                || ashr_i32(minBlockZ + CELL_START[q] - 2, 2) - minQuartZ != q) {
-            return -1;
-        }
     }
 
     int32_t biomeToPal[64];
@@ -1090,428 +1283,177 @@ int32_t PILLOW_FN(pillow_fill_264_biomes)(
     outPaletteOrder[0] = initialBiomeIdx;
     int32_t palCount = 1;
 
-    uint8_t ids[4096];
-    double fiddleX[216], fiddleY[216], fiddleZ[216];
-    uint8_t fiddleValid[216];
-    memset(fiddleValid, 0, sizeof(fiddleValid));
-
-    const uint64_t seed = (uint64_t) fiddleSeed;
-    const uint64_t seedBase = seed * (seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407));
+    _Alignas(64) uint8_t cube[20 * 20 * 32];
+    _Alignas(64) int32_t kx[216], ky[216], kz[216];
+    /* A cell is mixed if any of its 8 corners differs. Coordinate 5 only ends the last cell of a row. */
+    uint8_t cornerBiome[216 + 64], mixedPad[43 + 216], need[216], list[216 + 8];
+    uint8_t *mixedCell = mixedPad + 43;
+    for (int32_t i = 0; i < 216; ++i) {
+        cornerBiome[i] = (uint8_t) cellBiomeIdx[i];
+    }
+    memset(cornerBiome + 216, 0, 64);
+    memset(mixedPad, 0, 43);
+    static const uint8_t ROW_Y[6] = { 255, 255, 255, 255, 255, 0 };
+    uint8_t inside[216];
+    for (int32_t i = 0; i < 36; ++i) {
+        const int32_t in = i < 30 && i % 6 != 5;
+        for (int32_t y = 0; y < 6; ++y) {
+            inside[i * 6 + y] = in ? ROW_Y[y] : 0;
+        }
+    }
+    for (int32_t i = 0; i < 216; ++i) {
+        const uint8_t *p = cornerBiome + i;
+        mixedCell[i] = (uint8_t) (((p[0] ^ p[1]) | (p[0] ^ p[6]) | (p[0] ^ p[7]) | (p[0] ^ p[36]) | (p[0] ^ p[37])
+                | (p[0] ^ p[42]) | (p[0] ^ p[43])) & inside[i]);
+    }
+    for (int32_t i = 0; i < 216; ++i) {
+        const uint8_t *p = mixedCell + i;
+        need[i] = p[0] | p[-1] | p[-6] | p[-7] | p[-36] | p[-37] | p[-42] | p[-43];
+    }
+    int32_t needed = 0;
+    for (int32_t i = 0; i < 216; ++i) {
+        list[needed] = (uint8_t) i;
+        needed += need[i] != 0;
+    }
+    if (needed) {
+        memset(list + needed, list[needed - 1], 8);
+        PILLOW_FN(biome_jitter)((uint64_t) fiddleSeed, minQuartX, secMinQuartY, minQuartZ, list, needed, kx, ky, kz);
+    }
+    static const int32_t CORNER[8] = { 0, 6, 1, 7, 36, 42, 37, 43 };
+    const V laneX = { 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 };
+    const V laneZ = { 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3 };
 
     for (int32_t qx = 0; qx < 5; ++qx) {
-        const int32_t fromX = CELL_START[qx];
-        const int32_t toX = CELL_END[qx];
         for (int32_t qz = 0; qz < 5; ++qz) {
-            const int32_t fromZ = CELL_START[qz];
-            const int32_t toZ = CELL_END[qz];
             for (int32_t qy = 0; qy < 5; ++qy) {
-                const int32_t fromY = CELL_START[qy];
-                const int32_t toY = CELL_END[qy];
-
                 const int32_t i0 = (qx * 6 + qz) * 6 + qy;
-                const int32_t i1 = i0 + 6;
-                const int32_t i2 = i0 + 1;
-                const int32_t i3 = i1 + 1;
-                const int32_t i4 = i0 + 36;
-                const int32_t i5 = i4 + 6;
-                const int32_t i6 = i4 + 1;
-                const int32_t i7 = i5 + 1;
-
-                const int32_t b0 = cellBiomeIdx[i0];
-                const int32_t b1 = cellBiomeIdx[i1];
-                const int32_t b2 = cellBiomeIdx[i2];
-                const int32_t b3 = cellBiomeIdx[i3];
-                const int32_t b4 = cellBiomeIdx[i4];
-                const int32_t b5 = cellBiomeIdx[i5];
-                const int32_t b6 = cellBiomeIdx[i6];
-                const int32_t b7 = cellBiomeIdx[i7];
-
-                if (b0 == b1 && b0 == b2 && b0 == b3 && b0 == b4 && b0 == b5 && b0 == b6 && b0 == b7) {
-                    int32_t pid = biomeToPal[b0];
-                    if (pid < 0) {
-                        if (palCount >= maxPalEntries) return -1;
-                        pid = palCount++;
-                        biomeToPal[b0] = pid;
-                        outPaletteOrder[pid] = b0;
-                    }
-                    const uint8_t pidByte = (uint8_t) pid;
-                    if (toX - fromX == 3) {
-                        uint32_t pid4 = (uint32_t) pidByte * UINT32_C(0x01010101);
-                        for (int32_t ly = fromY; ly <= toY; ++ly) {
-                            const int32_t yBase = ly << 8;
-                            for (int32_t lz = fromZ; lz <= toZ; ++lz) {
-                                memcpy(ids + (yBase | (lz << 4) | fromX), &pid4, 4);
-                            }
-                        }
-                    } else {
-                        for (int32_t ly = fromY; ly <= toY; ++ly) {
-                            const int32_t yBase = ly << 8;
-                            for (int32_t lz = fromZ; lz <= toZ; ++lz) {
-                                const int32_t rowBase = yBase | (lz << 4);
-                                for (int32_t lx = fromX; lx <= toX; ++lx) {
-                                    ids[rowBase | lx] = pidByte;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                const int32_t wqx = minQuartX + qx;
-                const int32_t wqy = secMinQuartY + qy;
-                const int32_t wqz = minQuartZ + qz;
-                PILLOW_FN(biome_ensure_fiddle)(i0, wqx, wqy, wqz, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i1, wqx, wqy, wqz + 1, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i2, wqx, wqy + 1, wqz, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i3, wqx, wqy + 1, wqz + 1, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i4, wqx + 1, wqy, wqz, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i5, wqx + 1, wqy, wqz + 1, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i6, wqx + 1, wqy + 1, wqz, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-                PILLOW_FN(biome_ensure_fiddle)(i7, wqx + 1, wqy + 1, wqz + 1, seed, seedBase, fiddleX, fiddleY, fiddleZ, fiddleValid);
-
-                const int32_t cb[8] = { b0, b1, b2, b3, b4, b5, b6, b7 };
-#if defined(PILLOW_USE_AVX512) || defined(PILLOW_USE_AVX2)
-                const int32_t p0 = biomeToPal[b0], p1 = biomeToPal[b1], p2 = biomeToPal[b2], p3 = biomeToPal[b3];
-                const int32_t p4 = biomeToPal[b4], p5 = biomeToPal[b5], p6 = biomeToPal[b6], p7 = biomeToPal[b7];
-                const int32_t allMapped = ((p0 | p1 | p2 | p3 | p4 | p5 | p6 | p7) >= 0);
-                const uint8_t cPid[8] = {
-                    (uint8_t) p0, (uint8_t) p1, (uint8_t) p2, (uint8_t) p3,
-                    (uint8_t) p4, (uint8_t) p5, (uint8_t) p6, (uint8_t) p7
-                };
-                const int32_t yCount = toY - fromY + 1;
-#endif
-
-#if defined(PILLOW_USE_AVX512)
-                /* Wave 16B: 100% transpose-free AVX-512 Voronoi across ALL 125 cells (4x4, 4x2, 2x4, 2x2) and both allMapped & !allMapped!
-                   Eliminates unused vFx/vY2Arr setup AND eliminates ALL horizontal min reductions. */
-                const int32_t ci[8] = { i0, i1, i2, i3, i4, i5, i6, i7 };
-                static const double X_OFF[8] = { 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0 };
-                static const double Y_OFF[8] = { 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -1.0, -1.0 };
-                static const double Z_OFF[8] = { 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0 };
-                const int32_t zCount = toZ - fromZ + 1;
-                if (yCount == 4 && zCount == 4) {
-                    const double d1_0 = (double) ((minBlockY + fromY - 2) & 3) * 0.25;
-                    const double d1_1 = (double) ((minBlockY + fromY + 1 - 2) & 3) * 0.25;
-                    const double d1_2 = (double) ((minBlockY + fromY + 2 - 2) & 3) * 0.25;
-                    const double d1_3 = (double) ((minBlockY + fromY + 3 - 2) & 3) * 0.25;
-                    const double d2_0 = (double) ((minBlockZ + fromZ - 2) & 3) * 0.25;
-                    const double d2_1 = (double) ((minBlockZ + fromZ + 1 - 2) & 3) * 0.25;
-                    const double d2_2 = (double) ((minBlockZ + fromZ + 2 - 2) & 3) * 0.25;
-                    const double d2_3 = (double) ((minBlockZ + fromZ + 3 - 2) & 3) * 0.25;
-                    __m512d vY2Lo[8], vY2Hi[8], vZ2C[8];
-                    for (int32_t c = 0; c < 8; ++c) {
-                        const int32_t idxC = ci[c];
-                        const double fyC = fiddleY[idxC], yOffC = Y_OFF[c];
-                        const double dy0 = (d1_0 + yOffC) + fyC, dy1 = (d1_1 + yOffC) + fyC;
-                        const double dy2 = (d1_2 + yOffC) + fyC, dy3 = (d1_3 + yOffC) + fyC;
-                        const double y20 = dy0 * dy0, y21 = dy1 * dy1, y22 = dy2 * dy2, y23 = dy3 * dy3;
-                        vY2Lo[c] = _mm512_setr_pd(y20, y20, y20, y20, y21, y21, y21, y21);
-                        vY2Hi[c] = _mm512_setr_pd(y22, y22, y22, y22, y23, y23, y23, y23);
-                        const double fzC = fiddleZ[idxC], zOffC = Z_OFF[c];
-                        const double dz0 = (d2_0 + zOffC) + fzC, dz1 = (d2_1 + zOffC) + fzC;
-                        const double dz2 = (d2_2 + zOffC) + fzC, dz3 = (d2_3 + zOffC) + fzC;
-                        const double z20 = dz0 * dz0, z21 = dz1 * dz1, z22 = dz2 * dz2, z23 = dz3 * dz3;
-                        vZ2C[c] = _mm512_setr_pd(z20, z21, z22, z23, z20, z21, z22, z23);
-                    }
-                    const int32_t yBase0 = fromY << 8, yBase1 = (fromY + 1) << 8, yBase2 = (fromY + 2) << 8, yBase3 = (fromY + 3) << 8;
-                    const int32_t z0Off = fromZ << 4, z1Off = (fromZ + 1) << 4, z2Off = (fromZ + 2) << 4, z3Off = (fromZ + 3) << 4;
-                    _Alignas(32) int32_t winLo[8], winHi[8];
-                    for (int32_t lx = fromX; lx <= toX; ++lx) {
-                        const double d0 = (double) ((minBlockX + lx - 2) & 3) * 0.25;
-                        const double dx0 = (d0 + X_OFF[0]) + fiddleX[i0];
-                        __m512d vX2 = _mm512_set1_pd(dx0 * dx0);
-                        __m512d bestLo = _mm512_add_pd(_mm512_add_pd(vX2, vY2Lo[0]), vZ2C[0]);
-                        __m512d bestHi = _mm512_add_pd(_mm512_add_pd(vX2, vY2Hi[0]), vZ2C[0]);
-                        __m256i pidLo = _mm256_set1_epi32(allMapped ? (int32_t) cPid[0] : 0);
-                        __m256i pidHi = pidLo;
-                        for (int32_t c = 1; c < 8; ++c) {
-                            const double dxC = (d0 + X_OFF[c]) + fiddleX[ci[c]];
-                            vX2 = _mm512_set1_pd(dxC * dxC);
-                            __m512d dLo = _mm512_add_pd(_mm512_add_pd(vX2, vY2Lo[c]), vZ2C[c]);
-                            __m512d dHi = _mm512_add_pd(_mm512_add_pd(vX2, vY2Hi[c]), vZ2C[c]);
-                            __mmask8 mLo = _mm512_cmp_pd_mask(dLo, bestLo, _CMP_LT_OQ);
-                            __mmask8 mHi = _mm512_cmp_pd_mask(dHi, bestHi, _CMP_LT_OQ);
-                            bestLo = _mm512_mask_mov_pd(bestLo, mLo, dLo);
-                            bestHi = _mm512_mask_mov_pd(bestHi, mHi, dHi);
-                            __m256i vP = _mm256_set1_epi32(allMapped ? (int32_t) cPid[c] : c);
-                            pidLo = _mm256_mask_mov_epi32(pidLo, mLo, vP);
-                            pidHi = _mm256_mask_mov_epi32(pidHi, mHi, vP);
-                        }
-                        _mm256_store_si256((__m256i *) winLo, pidLo);
-                        _mm256_store_si256((__m256i *) winHi, pidHi);
-                        if (allMapped) {
-                            ids[yBase0 | z0Off | lx] = (uint8_t) winLo[0]; ids[yBase0 | z1Off | lx] = (uint8_t) winLo[1];
-                            ids[yBase0 | z2Off | lx] = (uint8_t) winLo[2]; ids[yBase0 | z3Off | lx] = (uint8_t) winLo[3];
-                            ids[yBase1 | z0Off | lx] = (uint8_t) winLo[4]; ids[yBase1 | z1Off | lx] = (uint8_t) winLo[5];
-                            ids[yBase1 | z2Off | lx] = (uint8_t) winLo[6]; ids[yBase1 | z3Off | lx] = (uint8_t) winLo[7];
-                            ids[yBase2 | z0Off | lx] = (uint8_t) winHi[0]; ids[yBase2 | z1Off | lx] = (uint8_t) winHi[1];
-                            ids[yBase2 | z2Off | lx] = (uint8_t) winHi[2]; ids[yBase2 | z3Off | lx] = (uint8_t) winHi[3];
-                            ids[yBase3 | z0Off | lx] = (uint8_t) winHi[4]; ids[yBase3 | z1Off | lx] = (uint8_t) winHi[5];
-                            ids[yBase3 | z2Off | lx] = (uint8_t) winHi[6]; ids[yBase3 | z3Off | lx] = (uint8_t) winHi[7];
-                        } else {
-                            /* Exact Vanilla (lz middle, ly inner) palette discovery order */
-                            for (int32_t iz = 0; iz < 4; ++iz) {
-                                const int32_t zxBase = ((fromZ + iz) << 4) | lx;
-                                const int32_t ws[4] = { winLo[iz], winLo[4 + iz], winHi[iz], winHi[4 + iz] };
-                                for (int32_t iy = 0; iy < 4; ++iy) {
-                                    int32_t wb = cb[ws[iy]];
-                                    int32_t pid = biomeToPal[wb];
-                                    if (pid < 0) {
-                                        if (palCount >= maxPalEntries) return -1;
-                                        pid = palCount++;
-                                        biomeToPal[wb] = pid;
-                                        outPaletteOrder[pid] = wb;
-                                    }
-                                    ids[((fromY + iy) << 8) | zxBase] = (uint8_t) pid;
-                                }
-                            }
-                        }
-                    }
-                } else if ((yCount == 4 && zCount == 2) || (yCount == 2 && zCount == 4)) {
-                    /* 8-block single-ZMM AVX-512 path for boundary cells (zero horizontal reductions!) */
-                    double d1s[4], d2s[4];
-                    for (int32_t iy = 0; iy < yCount; ++iy) d1s[iy] = (double) ((minBlockY + fromY + iy - 2) & 3) * 0.25;
-                    for (int32_t iz = 0; iz < zCount; ++iz) d2s[iz] = (double) ((minBlockZ + fromZ + iz - 2) & 3) * 0.25;
-                    __m512d vY2C[8], vZ2C[8];
-                    for (int32_t c = 0; c < 8; ++c) {
-                        const int32_t idxC = ci[c];
-                        const double fyC = fiddleY[idxC], yOffC = Y_OFF[c];
-                        const double fzC = fiddleZ[idxC], zOffC = Z_OFF[c];
-                        _Alignas(64) double yArr[8], zArr[8];
-                        int32_t lane = 0;
-                        for (int32_t iz = 0; iz < zCount; ++iz) {
-                            const double dz = (d2s[iz] + zOffC) + fzC;
-                            const double z2 = dz * dz;
-                            for (int32_t iy = 0; iy < yCount; ++iy, ++lane) {
-                                const double dy = (d1s[iy] + yOffC) + fyC;
-                                yArr[lane] = dy * dy;
-                                zArr[lane] = z2;
-                            }
-                        }
-                        vY2C[c] = _mm512_load_pd(yArr);
-                        vZ2C[c] = _mm512_load_pd(zArr);
-                    }
-                    _Alignas(32) int32_t win8[8];
-                    for (int32_t lx = fromX; lx <= toX; ++lx) {
-                        const double d0 = (double) ((minBlockX + lx - 2) & 3) * 0.25;
-                        const double dx0 = (d0 + X_OFF[0]) + fiddleX[i0];
-                        __m512d best = _mm512_add_pd(_mm512_add_pd(_mm512_set1_pd(dx0 * dx0), vY2C[0]), vZ2C[0]);
-                        __m256i pidV = _mm256_set1_epi32(allMapped ? (int32_t) cPid[0] : 0);
-                        for (int32_t c = 1; c < 8; ++c) {
-                            const double dxC = (d0 + X_OFF[c]) + fiddleX[ci[c]];
-                            __m512d dC = _mm512_add_pd(_mm512_add_pd(_mm512_set1_pd(dxC * dxC), vY2C[c]), vZ2C[c]);
-                            __mmask8 m = _mm512_cmp_pd_mask(dC, best, _CMP_LT_OQ);
-                            best = _mm512_mask_mov_pd(best, m, dC);
-                            pidV = _mm256_mask_mov_epi32(pidV, m, _mm256_set1_epi32(allMapped ? (int32_t) cPid[c] : c));
-                        }
-                        _mm256_store_si256((__m256i *) win8, pidV);
-                        int32_t lane = 0;
-                        for (int32_t iz = 0; iz < zCount; ++iz) {
-                            const int32_t zxBase = ((fromZ + iz) << 4) | lx;
-                            for (int32_t iy = 0; iy < yCount; ++iy, ++lane) {
-                                int32_t pid;
-                                if (allMapped) {
-                                    pid = win8[lane];
-                                } else {
-                                    int32_t wb = cb[win8[lane]];
-                                    pid = biomeToPal[wb];
-                                    if (pid < 0) {
-                                        if (palCount >= maxPalEntries) return -1;
-                                        pid = palCount++;
-                                        biomeToPal[wb] = pid;
-                                        outPaletteOrder[pid] = wb;
-                                    }
-                                }
-                                ids[((fromY + iy) << 8) | zxBase] = (uint8_t) pid;
-                            }
+                uint8_t *dst = cube + PILLOW264_BIO_AT(qx * 4, qy * 4, qz * 4);
+                uint64_t seen = UINT64_C(1) << cornerBiome[i0];
+                if (!mixedCell[i0]) {
+                    const uint32_t fill = (uint32_t) cornerBiome[i0] * UINT32_C(0x01010101);
+                    for (int32_t y = 0; y < 4; ++y) {
+                        for (int32_t z = 0; z < 4; ++z) {
+                            memcpy(dst + PILLOW264_BIO_AT(0, y, z), &fill, 4);
                         }
                     }
                 } else {
-                    /* 4-block single-YMM path for corner 2x2 cells (zero horizontal reductions!) */
-                    double d1s[4], d2s[4];
-                    for (int32_t iy = 0; iy < yCount; ++iy) d1s[iy] = (double) ((minBlockY + fromY + iy - 2) & 3) * 0.25;
-                    for (int32_t iz = 0; iz < zCount; ++iz) d2s[iz] = (double) ((minBlockZ + fromZ + iz - 2) & 3) * 0.25;
-                    __m256d vY2C[8], vZ2C[8];
+                    int32_t corner[8], biome[8];
                     for (int32_t c = 0; c < 8; ++c) {
-                        const int32_t idxC = ci[c];
-                        const double fyC = fiddleY[idxC], yOffC = Y_OFF[c];
-                        const double fzC = fiddleZ[idxC], zOffC = Z_OFF[c];
-                        _Alignas(32) double yArr[4] = {0,0,0,0}, zArr[4] = {0,0,0,0};
-                        int32_t lane = 0;
-                        for (int32_t iz = 0; iz < zCount; ++iz) {
-                            const double dz = (d2s[iz] + zOffC) + fzC;
-                            const double z2 = dz * dz;
-                            for (int32_t iy = 0; iy < yCount; ++iy, ++lane) {
-                                const double dy = (d1s[iy] + yOffC) + fyC;
-                                yArr[lane] = dy * dy;
-                                zArr[lane] = z2;
-                            }
-                        }
-                        vY2C[c] = _mm256_load_pd(yArr);
-                        vZ2C[c] = _mm256_load_pd(zArr);
+                        corner[c] = i0 + CORNER[c];
+                        biome[c] = cornerBiome[corner[c]];
+                        seen |= UINT64_C(1) << biome[c];
                     }
-                    _Alignas(16) int32_t win4[4];
-                    for (int32_t lx = fromX; lx <= toX; ++lx) {
-                        const double d0 = (double) ((minBlockX + lx - 2) & 3) * 0.25;
-                        const double dx0 = (d0 + X_OFF[0]) + fiddleX[i0];
-                        __m256d best = _mm256_add_pd(_mm256_add_pd(_mm256_set1_pd(dx0 * dx0), vY2C[0]), vZ2C[0]);
-                        __m128i pidV = _mm_set1_epi32(allMapped ? (int32_t) cPid[0] : 0);
-                        for (int32_t c = 1; c < 8; ++c) {
-                            const double dxC = (d0 + X_OFF[c]) + fiddleX[ci[c]];
-                            __m256d dC = _mm256_add_pd(_mm256_add_pd(_mm256_set1_pd(dxC * dxC), vY2C[c]), vZ2C[c]);
-                            __mmask8 m = _mm256_cmp_pd_mask(dC, best, _CMP_LT_OQ);
-                            best = _mm256_mask_mov_pd(best, m, dC);
-                            pidV = _mm_mask_mov_epi32(pidV, m, _mm_set1_epi32(allMapped ? (int32_t) cPid[c] : c));
+                    V flat[8];
+                    int32_t ySq[4][8];
+                    for (int32_t c = 0; c < 8; ++c) {
+                        const int32_t i = corner[c];
+                        const int32_t bx = 9 * (kx[i] - 512) - ((c >> 2) ? 10240 : 0);
+                        const int32_t bz = 9 * (kz[i] - 512) - ((c & 1) ? 10240 : 0);
+                        const int32_t by = 9 * (ky[i] - 512) - ((c & 2) ? 10240 : 0);
+                        for (int32_t y = 0; y < 4; ++y) {
+                            ySq[y][c] = (by + 2560 * y) * (by + 2560 * y);
                         }
-                        _mm_store_si128((__m128i *) win4, pidV);
-                        int32_t lane = 0;
-                        for (int32_t iz = 0; iz < zCount; ++iz) {
-                            const int32_t zxBase = ((fromZ + iz) << 4) | lx;
-                            for (int32_t iy = 0; iy < yCount; ++iy, ++lane) {
-                                int32_t pid;
-                                if (allMapped) {
-                                    pid = win4[lane];
-                                } else {
-                                    int32_t wb = cb[win4[lane]];
-                                    pid = biomeToPal[wb];
-                                    if (pid < 0) {
-                                        if (palCount >= maxPalEntries) return -1;
-                                        pid = palCount++;
-                                        biomeToPal[wb] = pid;
-                                        outPaletteOrder[pid] = wb;
-                                    }
-                                }
-                                ids[((fromY + iy) << 8) | zxBase] = (uint8_t) pid;
-                            }
-                        }
-                    }
-                }
-#elif defined(PILLOW_USE_AVX2)
-                const __m256d vFx0 = _mm256_setr_pd(fiddleX[i0], fiddleX[i1], fiddleX[i2], fiddleX[i3]);
-                const __m256d vFx1 = _mm256_setr_pd(fiddleX[i4], fiddleX[i5], fiddleX[i6], fiddleX[i7]);
-                const __m256d vFy0 = _mm256_setr_pd(fiddleY[i0], fiddleY[i1], fiddleY[i2], fiddleY[i3]);
-                const __m256d vFy1 = _mm256_setr_pd(fiddleY[i4], fiddleY[i5], fiddleY[i6], fiddleY[i7]);
-                const __m256d vFz0 = _mm256_setr_pd(fiddleZ[i0], fiddleZ[i1], fiddleZ[i2], fiddleZ[i3]);
-                const __m256d vFz1 = _mm256_setr_pd(fiddleZ[i4], fiddleZ[i5], fiddleZ[i6], fiddleZ[i7]);
-                const __m256d vOffY = _mm256_setr_pd(0.0, 0.0, -1.0, -1.0);
-                const __m256d vOffZ = _mm256_setr_pd(0.0, -1.0, 0.0, -1.0);
-
-                __m256d vY20Arr[4], vY21Arr[4];
-                for (int32_t iy = 0; iy < yCount; ++iy) {
-                    const double d1 = (double) ((minBlockY + fromY + iy - 2) & 3) * 0.25;
-                    __m256d vD1 = _mm256_add_pd(_mm256_set1_pd(d1), vOffY);
-                    __m256d vDy0 = _mm256_add_pd(vD1, vFy0);
-                    __m256d vDy1 = _mm256_add_pd(vD1, vFy1);
-                    vY20Arr[iy] = _mm256_mul_pd(vDy0, vDy0);
-                    vY21Arr[iy] = _mm256_mul_pd(vDy1, vDy1);
-                }
-
-                for (int32_t lx = fromX; lx <= toX; ++lx) {
-                    const double d0 = (double) ((minBlockX + lx - 2) & 3) * 0.25;
-                    __m256d vDx0 = _mm256_add_pd(_mm256_set1_pd(d0), vFx0);
-                    __m256d vDx1 = _mm256_add_pd(_mm256_set1_pd(d0 - 1.0), vFx1);
-                    __m256d vX20 = _mm256_mul_pd(vDx0, vDx0);
-                    __m256d vX21 = _mm256_mul_pd(vDx1, vDx1);
-                    for (int32_t lz = fromZ; lz <= toZ; ++lz) {
-                        const double d2 = (double) ((minBlockZ + lz - 2) & 3) * 0.25;
-                        __m256d vD2 = _mm256_add_pd(_mm256_set1_pd(d2), vOffZ);
-                        __m256d vDz0 = _mm256_add_pd(vD2, vFz0);
-                        __m256d vDz1 = _mm256_add_pd(vD2, vFz1);
-                        __m256d vZ20 = _mm256_mul_pd(vDz0, vDz0);
-                        __m256d vZ21 = _mm256_mul_pd(vDz1, vDz1);
-                        const int32_t zxBase = (lz << 4) | lx;
-                        for (int32_t iy = 0; iy < yCount; ++iy) {
-                            __m256d vDist0 = _mm256_add_pd(_mm256_add_pd(vX20, vY20Arr[iy]), vZ20);
-                            __m256d vDist1 = _mm256_add_pd(_mm256_add_pd(vX21, vY21Arr[iy]), vZ21);
-
-                            __m256d m4 = _mm256_min_pd(vDist0, vDist1);
-                            __m128d lo2 = _mm256_castpd256_pd128(m4);
-                            __m128d hi2 = _mm256_extractf128_pd(m4, 1);
-                            __m128d m2 = _mm_min_pd(lo2, hi2);
-                            __m128d m1 = _mm_min_sd(m2, _mm_unpackhi_pd(m2, m2));
-                            __m256d vMin = _mm256_broadcastsd_pd(m1);
-                            uint32_t eq = (uint32_t) _mm256_movemask_pd(_mm256_cmp_pd(vDist0, vMin, _CMP_EQ_OQ))
-                                    | ((uint32_t) _mm256_movemask_pd(_mm256_cmp_pd(vDist1, vMin, _CMP_EQ_OQ)) << 4);
-                            int32_t winner = __builtin_ctz(eq);
-                            int32_t pid;
-                            if (allMapped) {
-                                pid = cPid[winner];
-                            } else {
-                                int32_t wb = cb[winner];
-                                pid = biomeToPal[wb];
-                                if (pid < 0) {
-                                    if (palCount >= maxPalEntries) return -1;
-                                    pid = palCount++;
-                                    biomeToPal[wb] = pid;
-                                    outPaletteOrder[pid] = wb;
-                                }
-                            }
-                            ids[((fromY + iy) << 8) | zxBase] = (uint8_t) pid;
-                        }
-                    }
-                }
+#if defined(PILLOW_USE_AVX512)
+                        const __m512i xz = _mm512_add_epi16(_mm512_set1_epi32((int32_t) (((uint32_t) bz << 16) | (uint16_t) bx)),
+                                (__m512i) ((laneX | (laneZ << 16)) * 2560));
+                        flat[c] = (V) _mm512_madd_epi16(xz, xz);
 #else
-                const double fx0 = fiddleX[i0], fy0 = fiddleY[i0], fz0 = fiddleZ[i0];
-                const double fx1 = fiddleX[i1], fy1 = fiddleY[i1], fz1 = fiddleZ[i1];
-                const double fx2 = fiddleX[i2], fy2 = fiddleY[i2], fz2 = fiddleZ[i2];
-                const double fx3 = fiddleX[i3], fy3 = fiddleY[i3], fz3 = fiddleZ[i3];
-                const double fx4 = fiddleX[i4], fy4 = fiddleY[i4], fz4 = fiddleZ[i4];
-                const double fx5 = fiddleX[i5], fy5 = fiddleY[i5], fz5 = fiddleZ[i5];
-                const double fx6 = fiddleX[i6], fy6 = fiddleY[i6], fz6 = fiddleZ[i6];
-                const double fx7 = fiddleX[i7], fy7 = fiddleY[i7], fz7 = fiddleZ[i7];
-
-                for (int32_t lx = fromX; lx <= toX; ++lx) {
-                    const double d0 = (double) ((minBlockX + lx - 2) & 3) * 0.25;
-                    const double d0m = d0 - 1.0;
-                    const double x0 = (d0 + fx0) * (d0 + fx0);
-                    const double x1 = (d0 + fx1) * (d0 + fx1);
-                    const double x2 = (d0 + fx2) * (d0 + fx2);
-                    const double x3 = (d0 + fx3) * (d0 + fx3);
-                    const double x4 = (d0m + fx4) * (d0m + fx4);
-                    const double x5 = (d0m + fx5) * (d0m + fx5);
-                    const double x6 = (d0m + fx6) * (d0m + fx6);
-                    const double x7 = (d0m + fx7) * (d0m + fx7);
-                    for (int32_t lz = fromZ; lz <= toZ; ++lz) {
-                        const double d2 = (double) ((minBlockZ + lz - 2) & 3) * 0.25;
-                        const double d2m = d2 - 1.0;
-                        const double z0 = (d2 + fz0) * (d2 + fz0);
-                        const double z1 = (d2m + fz1) * (d2m + fz1);
-                        const double z2 = (d2 + fz2) * (d2 + fz2);
-                        const double z3 = (d2m + fz3) * (d2m + fz3);
-                        const double z4 = (d2 + fz4) * (d2 + fz4);
-                        const double z5 = (d2m + fz5) * (d2m + fz5);
-                        const double z6 = (d2 + fz6) * (d2 + fz6);
-                        const double z7 = (d2m + fz7) * (d2m + fz7);
-                        const int32_t zxBase = (lz << 4) | lx;
-                        for (int32_t ly = fromY; ly <= toY; ++ly) {
-                            const double d1 = (double) ((minBlockY + ly - 2) & 3) * 0.25;
-                            const double d1m = d1 - 1.0;
-                            double best = (x0 + (d1 + fy0) * (d1 + fy0)) + z0;
-                            int32_t winner = 0;
-                            double c;
-                            if (best > (c = (x1 + (d1 + fy1) * (d1 + fy1)) + z1))   { best = c; winner = 1; }
-                            if (best > (c = (x2 + (d1m + fy2) * (d1m + fy2)) + z2)) { best = c; winner = 2; }
-                            if (best > (c = (x3 + (d1m + fy3) * (d1m + fy3)) + z3)) { best = c; winner = 3; }
-                            if (best > (c = (x4 + (d1 + fy4) * (d1 + fy4)) + z4))   { best = c; winner = 4; }
-                            if (best > (c = (x5 + (d1 + fy5) * (d1 + fy5)) + z5))   { best = c; winner = 5; }
-                            if (best > (c = (x6 + (d1m + fy6) * (d1m + fy6)) + z6)) { best = c; winner = 6; }
-                            if (best > (c = (x7 + (d1m + fy7) * (d1m + fy7)) + z7)) { winner = 7; }
-                            int32_t wb = cb[winner];
-                            int32_t pid = biomeToPal[wb];
-                            if (pid < 0) {
-                                if (palCount >= maxPalEntries) return -1;
-                                pid = palCount++;
-                                biomeToPal[wb] = pid;
-                                outPaletteOrder[pid] = wb;
+                        int32_t sx[4], sz[4];
+                        for (int32_t t = 0; t < 4; ++t) {
+                            sx[t] = (bx + 2560 * t) * (bx + 2560 * t);
+                            sz[t] = (bz + 2560 * t) * (bz + 2560 * t);
+                        }
+                        flat[c] = (V) { sx[0], sx[1], sx[2], sx[3], sx[0], sx[1], sx[2], sx[3],
+                                sx[0], sx[1], sx[2], sx[3], sx[0], sx[1], sx[2], sx[3] }
+                                + (V) { sz[0], sz[0], sz[0], sz[0], sz[1], sz[1], sz[1], sz[1],
+                                sz[2], sz[2], sz[2], sz[2], sz[3], sz[3], sz[3], sz[3] };
+#endif
+                    }
+                    /*
+                     * Nearly every mixed cell has two biomes: take the minimum over each one's corners, pushing the
+                     * other's out of range. That has no data-dependent branch. More biomes repeat it for each.
+                     */
+                    V tied = (V) {}, best[4], id[4];
+                    uint64_t left = seen;
+                    for (int32_t g = 0; left; ++g, left &= left - 1) {
+                        const int32_t b = __builtin_ctzll(left);
+                        int32_t other[8];
+                        for (int32_t c = 0; c < 8; ++c) {
+                            other[c] = biome[c] == b ? 0 : INT32_MAX;
+                        }
+                        for (int32_t y = 0; y < 4; ++y) {
+                            V d = (flat[0] + ySq[y][0]) | other[0];
+#pragma clang loop unroll(full)
+                            for (int32_t c = 1; c < 8; ++c) {
+                                d = __builtin_elementwise_min(d, (flat[c] + ySq[y][c]) | other[c]);
                             }
-                            ids[(ly << 8) | zxBase] = (uint8_t) pid;
+                            if (g == 0) {
+                                best[y] = d;
+                                id[y] = (V) {} + b;
+                            } else {
+                                const V closer = d < best[y];
+                                tied |= d == best[y];
+                                id[y] = (id[y] & ~closer) | (((V) {} + b) & closer);
+                                best[y] = __builtin_elementwise_min(best[y], d);
+                            }
                         }
                     }
+                    for (int32_t y = 0; y < 4; ++y) {
+                        const PILLOW_FN(bio_b16) bytes = __builtin_convertvector(id[y], PILLOW_FN(bio_b16));
+                        for (int32_t z = 0; z < 4; ++z) {
+                            memcpy(dst + PILLOW264_BIO_AT(0, y, z), (const uint8_t *) &bytes + z * 4, 4);
+                        }
+                    }
+                    if (__builtin_reduce_or(tied)) {
+                        PILLOW_FN(biome_cell_exact)(kx, ky, kz, corner, biome, dst);
+                    }
                 }
-#endif
+                /* Palette order is vanilla's order of first use, x then z then y, over the blocks inside the section. */
+                for (uint64_t left = seen; left; left &= left - 1) {
+                    if (biomeToPal[__builtin_ctzll(left)] >= 0) continue;
+                    const int32_t fx = qx == 0 ? 2 : 0, tx = qx == 4 ? 2 : 4;
+                    const int32_t fy = qy == 0 ? 2 : 0, ty = qy == 4 ? 2 : 4;
+                    const int32_t fz = qz == 0 ? 2 : 0, tz = qz == 4 ? 2 : 4;
+                    for (int32_t x = fx; x < tx; ++x) {
+                        for (int32_t z = fz; z < tz; ++z) {
+                            for (int32_t y = fy; y < ty; ++y) {
+                                const int32_t b = dst[PILLOW264_BIO_AT(x, y, z)];
+                                if (biomeToPal[b] < 0) {
+                                    if (palCount >= maxPalEntries) return -1;
+                                    outPaletteOrder[palCount] = b;
+                                    biomeToPal[b] = palCount++;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
+
+    _Alignas(64) uint8_t ids[4096];
+    uint8_t toPal[64];
+    for (int32_t i = 0; i < 64; ++i) {
+        toPal[i] = (uint8_t) biomeToPal[i];
+    }
+    for (int32_t y = 0; y < 16; ++y) {
+        for (int32_t z = 0; z < 16; ++z) {
+            const uint8_t *src = cube + PILLOW264_BIO_AT(2, y + 2, z + 2);
+            uint8_t *dst = ids + (y << 8 | z << 4);
+#if defined(PILLOW_USE_AVX2)
+            if (anyIdx < 16u) {
+                _mm_storeu_si128((__m128i *) dst, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) toPal),
+                        _mm_loadu_si128((const __m128i *) src)));
+                continue;
+            }
+#endif
+            for (int32_t x = 0; x < 16; ++x) {
+                dst[x] = toPal[src[x]];
+            }
+        }
+    }
+#undef PILLOW264_BIO_AT
 
     *outPaletteSize = palCount;
 

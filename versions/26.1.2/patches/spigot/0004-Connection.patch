@@ -1,5 +1,5 @@
 diff --git a/src/main/java/net/minecraft/network/Connection.java b/src/main/java/net/minecraft/network/Connection.java
-index abf4b847e..c6284c983 100644
+index abf4b847e..cd87a6f6e 100644
 --- a/src/main/java/net/minecraft/network/Connection.java
 +++ b/src/main/java/net/minecraft/network/Connection.java
 @@ -27,7 +27,10 @@ import java.net.SocketAddress;
@@ -601,12 +601,13 @@ index abf4b847e..c6284c983 100644
          }
  
      }
-@@ -367,19 +895,50 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -367,19 +895,51 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
      }
  
 +    /** Plugins can write to the channel directly, which the counters used by {@link #flush()} do not see. */
 +    private boolean mayHavePluginWrites() {
++        if (!this.channel.isOpen()) return false;
 +        io.netty.channel.ChannelOutboundBuffer pending = this.channel.unsafe().outboundBuffer();
 +        return pending != null && pending.totalPendingWriteBytes() > 0L || !this.pillowHasStockPipeline();
 +    }
@@ -657,7 +658,7 @@ index abf4b847e..c6284c983 100644
              synchronized (this.pendingActions) {
                  Consumer<Connection> consumer;
  
-@@ -399,12 +958,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -399,12 +959,18 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
              tickablepacketlistener.tick();
          }
  
@@ -673,14 +674,13 @@ index abf4b847e..c6284c983 100644
 +            }
          }
  
--        if (this.channel != null) {
+         if (this.channel != null) {
 -            this.channel.flush();
-+        if (this.channel != null && (this.outboundWriteGen.get() != this.eventLoopFlushedGen || !this.outboundQueue.isEmpty() || this.hasTickBatch)) {
-+            this.flush();
++            this.flush(); // PillowMC: returns at once if there is nothing to send
          }
  
          if (this.tickCount++ % 20 == 0) {
-@@ -445,12 +1010,42 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -445,12 +1011,42 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
          }
  
          if (this.isConnected()) {
@@ -724,7 +724,7 @@ index abf4b847e..c6284c983 100644
      public boolean isMemoryConnection() {
          return this.channel instanceof LocalChannel || this.channel instanceof LocalServerChannel;
      }
-@@ -549,6 +1144,64 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -549,6 +1145,64 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
  
      public void setEncryptionKey(Cipher decryptCipher, Cipher encryptCipher) {
          this.encrypted = true;
@@ -789,7 +789,7 @@ index abf4b847e..c6284c983 100644
          this.channel.pipeline().addBefore("splitter", "decrypt", new CipherDecoder(decryptCipher));
          this.channel.pipeline().addBefore("prepender", "encrypt", new CipherEncoder(encryptCipher));
      }
-@@ -581,6 +1234,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -581,6 +1235,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
      }
  
      public void setupCompression(int threshold, boolean validateDecompressed) {
@@ -803,7 +803,7 @@ index abf4b847e..c6284c983 100644
          if (threshold >= 0) {
              ChannelHandler channelhandler = this.channel.pipeline().get("decompress");
  
-@@ -629,6 +1289,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+@@ -629,6 +1290,10 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
                      packetlistener1.onDisconnect(disconnectiondetails);
                  }
                  this.pendingActions.clear(); // Free up packet queue.

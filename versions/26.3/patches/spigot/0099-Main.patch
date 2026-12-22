@@ -1,5 +1,5 @@
 diff --git a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
-index 02c6eb198..bd9ad586e 100644
+index 02c6eb198..fe62bce3e 100644
 --- a/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 +++ b/src/main/java/org/bukkit/craftbukkit/bootstrap/Main.java
 @@ -19,14 +19,355 @@ import java.nio.file.StandardCopyOption;
@@ -397,7 +397,7 @@ index 02c6eb198..bd9ad586e 100644
          List<FileEntry> entries = readResource(subdir + ".list", reader -> reader.lines().map(FileEntry::parseLine).toList());
          Path subdirPath = outputDir.resolve(subdir);
          for (FileEntry entry : entries) {
-@@ -90,16 +443,530 @@ public class Main {
+@@ -90,16 +443,609 @@ public class Main {
              }
              Path outputFile = subdirPath.resolve(entry.path);
              if (!readOnly) {
@@ -407,9 +407,13 @@ index 02c6eb198..bd9ad586e 100644
              extractedUrls.add(outputFile.toUri().toURL());
 +            extractedPaths.add(outputFile);
 +            fingerprintInput.append(entry.hash()).append('\n');
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
+-        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
+-            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
+-            extractJar(subdir, entry.path, outputFile);
 +    private static void tryInPlaceOrDirectExec(Path outputDir, List<Path> jarPaths, String jarsFingerprint, String mainClassName, String[] appArgs, boolean readOnly) {
 +        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 +        boolean isLinux = os.contains("linux");
@@ -499,7 +503,7 @@ index 02c6eb198..bd9ad586e 100644
 +                && readStringVmOptionOrNull(hs, "AOTCacheOutput") != null;
 +        boolean autoMemory = !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoMemory"));
 +        boolean autoAot = !readOnly && !hasUserAot && !hasIncubatorOrAgent && !isShortExitArg
-+                && supportsAotCache
++                && supportsAotCache && isEulaAccepted(Path.of("eula.txt"))
 +                && !"false".equalsIgnoreCase(System.getProperty("pillowmc.autoAot"));
 +        boolean compilerFlagsUntouched = hs != null && !hasExplicitCompilerFlag
 +                && isVmOptionDefaultOrErgonomic(hs, "CICompilerCount")
@@ -609,6 +613,7 @@ index 02c6eb198..bd9ad586e 100644
 +
 +        String aotKeepName = null;
 +        if (autoAot) {
++            Long trainingInitialHeap = bootInitialHeapMb > 0L ? (Long) (bootInitialHeapMb << 20) : effInitialHeapBytes;
 +            try {
 +                boolean allowJdk25Tune = Runtime.version().feature() == 25
 +                        && isHotSpotServerVm()
@@ -619,7 +624,7 @@ index 02c6eb198..bd9ad586e 100644
 +                if (allowJdk25Tune) {
 +                    String fpTuned = computeAotFingerprint(jarsFingerprint, gcSig.toString() + "+Aot25v2", effectiveCompactHeaders);
 +                    Path tunedFile = outputDir.resolve("pillow-" + fpTuned + ".aot");
-+                    boolean tunedReady = Files.isRegularFile(tunedFile) && Files.size(tunedFile) > 1_048_576L;
++                    boolean tunedReady = isCompleteAotFile(tunedFile);
 +                    if (tunedReady || probeJdk25AotTuningFlags(javaExe)) {
 +                        tuneJdk25Aot = true;
 +                        aotFile = tunedFile;
@@ -629,11 +634,30 @@ index 02c6eb198..bd9ad586e 100644
 +                if (aotFile == null) {
 +                    String fp = computeAotFingerprint(jarsFingerprint, gcSig.toString(), effectiveCompactHeaders);
 +                    aotFile = outputDir.resolve("pillow-" + fp + ".aot");
-+                    cacheReady = Files.isRegularFile(aotFile) && Files.size(aotFile) > 1_048_576L;
++                    cacheReady = isCompleteAotFile(aotFile);
 +                }
 +                aotKeepName = aotFile.getFileName().toString();
-+                if (cacheReady || canTrainAotCache(isLinux, isWindows, effInitialHeapBytes)) {
++                final boolean writable = Files.isWritable(outputDir);
++                if (writable) {
++                    // Every session that got as far as running the server leaves a count. Without one the cache only learned to fail.
++                    cacheReady &= Files.exists(aotSidecar(aotFile, ".chunks"));
++                    cacheReady |= adoptRetrainedAotCache(aotFile);
++                }
++                Path aotOutput = aotFile;
++                if (writable && cacheReady && Files.exists(aotSidecar(aotFile, ".retrain")) && canTrainAotCache(isLinux, isWindows, trainingInitialHeap)) {
++                    // Record beside the old cache, which stays in place unless the new one learned from more chunks.
++                    Files.deleteIfExists(aotSidecar(aotFile, ".retrain"));
++                    aotOutput = retrainedAotFile(aotFile);
++                    cacheReady = false;
++                    appendAutoAotFlags(cmd, aotOutput, false, tuneJdk25Aot);
++                } else if (cacheReady || writable && canTrainAotCache(isLinux, isWindows, trainingInitialHeap)) {
 +                    appendAutoAotFlags(cmd, aotFile, cacheReady, tuneJdk25Aot);
++                } else {
++                    aotOutput = null;
++                }
++                if (aotOutput != null) {
++                    cmd.add("-Dpillowmc.aotSession=" + (cacheReady ? "use" : "record"));
++                    cmd.add("-Dpillowmc.aotFile=" + aotOutput.toAbsolutePath());
 +                }
 +            } catch (Throwable ignored) {
 +                aotKeepName = null;
@@ -799,7 +823,7 @@ index 02c6eb198..bd9ad586e 100644
 +                cmd.add("-XX:AOTCacheOutput=" + aotFile.toAbsolutePath());
 +            }
 +            return;
-         }
++        }
 +        if (cacheReady) {
 +            cmd.add("-XX:AOTCache=" + aotFile.toAbsolutePath());
 +        } else {
@@ -812,12 +836,8 @@ index 02c6eb198..bd9ad586e 100644
 +                || arg.startsWith("-XX:+AOT")
 +                || arg.startsWith("-XX:-AOT")
 +                || arg.startsWith("-XX:SharedArchiveFile"));
-     }
- 
--    private void checkAndExtractJar(String subdir, FileEntry entry, Path outputFile) throws Exception {
--        if (!Files.exists(outputFile) || !checkIntegrity(outputFile, entry.hash())) {
--            System.out.printf("Unpacking %s (%s:%s) to %s%n", entry.path, subdir, entry.id, outputFile);
--            extractJar(subdir, entry.path, outputFile);
++    }
++
 +    private static boolean isHotSpotServerVm() {
 +        String vmName = System.getProperty("java.vm.name", "");
 +        if (!vmName.contains("HotSpot") && !vmName.contains("OpenJDK")) {
@@ -863,11 +883,70 @@ index 02c6eb198..bd9ad586e 100644
 +        }
 +    }
 +
++    static Path aotSidecar(Path aotFile, String suffix) {
++        return aotFile.resolveSibling(aotFile.getFileName() + suffix);
++    }
++
++    static Path retrainedAotFile(Path aotFile) {
++        String name = aotFile.getFileName().toString();
++        return aotFile.resolveSibling(name.substring(0, name.length() - ".aot".length()) + "-next.aot");
++    }
++
++    static long readAotTrainingChunks(Path aotFile) {
++        try {
++            return Long.parseLong(Files.readString(aotSidecar(aotFile, ".chunks")).trim());
++        } catch (IOException | NumberFormatException unknown) {
++            return 0L;
++        }
++    }
++
++    /** Replaces the cache with one recorded by the previous session if that session generated more chunks. */
++    static boolean adoptRetrainedAotCache(Path aotFile) throws IOException {
++        Path next = retrainedAotFile(aotFile);
++        boolean adopted = false;
++        if (isCompleteAotFile(next) && readAotTrainingChunks(next) > readAotTrainingChunks(aotFile)) {
++            Files.move(next, aotFile, StandardCopyOption.REPLACE_EXISTING);
++            Files.move(aotSidecar(next, ".chunks"), aotSidecar(aotFile, ".chunks"), StandardCopyOption.REPLACE_EXISTING);
++            adopted = true;
++        }
++        Files.deleteIfExists(next);
++        Files.deleteIfExists(aotSidecar(next, ".chunks"));
++        return adopted;
++    }
++
++    /** Until the EULA is accepted the server stops at once, and a startup cache recorded then would only slow down later starts. */
++    static boolean isEulaAccepted(Path file) {
++        if (Boolean.getBoolean("com.mojang.eula.agree")) {
++            return true;
++        }
++        try (java.io.InputStream in = Files.newInputStream(file)) {
++            java.util.Properties eula = new java.util.Properties();
++            eula.load(in);
++            return Boolean.parseBoolean(eula.getProperty("eula", "false"));
++        } catch (IOException | IllegalArgumentException missing) {
++            return false;
++        }
++    }
++
++    /** The JVM writes the header last, so a cache whose writer was killed starts with zeros. */
++    static boolean isCompleteAotFile(Path file) throws IOException {
++        if (!Files.isRegularFile(file) || Files.size(file) <= 1_048_576L) {
++            return false;
++        }
++        try (java.io.InputStream in = Files.newInputStream(file)) {
++            for (byte b : in.readNBytes(4)) {
++                if (b != 0) return true;
++            }
++        }
++        return false;
++    }
++
 +    private static void cleanupStaleAotFiles(Path outputDir, String keepName) {
 +        try (java.util.stream.Stream<Path> s = Files.list(outputDir)) {
 +            for (Path p : s.toList()) {
 +                String n = p.getFileName().toString();
-+                if (n.startsWith("pillow-") && (n.endsWith(".aot") || n.endsWith(".aot.config")) && !n.equals(keepName)) {
++                if (n.startsWith("pillow-") && (n.endsWith(".aot") || n.endsWith(".aot.config") || n.endsWith(".aot.chunks") || n.endsWith(".aot.retrain"))
++                        && !n.equals(keepName) && !n.equals(keepName + ".chunks") && !n.equals(keepName + ".retrain")) {
 +                    Files.deleteIfExists(p);
 +                }
 +            }

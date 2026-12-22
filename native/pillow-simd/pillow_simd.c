@@ -95,6 +95,10 @@ extern int32_t pillow_light_bfs_drain_v2_##sfx( \
         int32_t*, int32_t, int32_t*, uint8_t*, int32_t, int32_t*, uint8_t*, int32_t*, \
         const int32_t*, const uint8_t*, const int32_t*, const uint16_t*, int32_t, \
         const uint8_t*, const uint8_t*, const uint16_t*, int32_t, int32_t, int32_t, int32_t, int32_t, const int32_t*); \
+extern int32_t pillow_light_spread_bits_##sfx( \
+        const int32_t*, int32_t*, uint8_t*, int32_t, int32_t*, uint8_t*, int32_t*, const int32_t*, \
+        const uint8_t*, const int32_t*, const uint16_t*, int32_t, const uint8_t*, const uint8_t*, const uint16_t*, \
+        int32_t, int32_t, int32_t, const int32_t*, uint64_t*, int64_t); \
 extern int32_t pillow_light_sky_self_sources_##sfx( \
         const int32_t*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, \
         int32_t, int32_t, int32_t, const uint16_t*, const uint8_t*, const uint8_t*, int32_t, \
@@ -455,6 +459,21 @@ PILLOW_API int32_t pillow_light_bfs_drain_v2(
             tableLen, worldSecCount, lightSecCount, maxLightHeight, maxSteps, neighborSkyMinY);
 }
 
+PILLOW_API int32_t pillow_light_spread_bits(
+        const int32_t *queue, int32_t *state, uint8_t *lightSlab, int32_t lightSlabCap,
+        int32_t *slotToSlab, uint8_t *secFill, int32_t *dirtySlots, const int32_t *colTopSec,
+        const uint8_t *secKind, const int32_t *wIdxToFlatSlab, const uint16_t *flatSlab, int32_t flatSlabCap,
+        const uint8_t *dampTable, const uint8_t *classTable, const uint16_t *faceMaskTable,
+        int32_t worldSecCount, int32_t lightSecCount, int32_t maxLightHeight,
+        const int32_t *neighborSkyMinY, uint64_t *work, int64_t workLen) {
+    /* Block light jobs are small, and without AVX-512 the queue version finishes them sooner. */
+    if (!neighborSkyMinY && (x86_isa_mask() & PILLOW_ISA_AVX512) == 0) return 4;
+    PILLOW_DISPATCH_RET(pillow_light_spread_bits,
+            queue, state, lightSlab, lightSlabCap, slotToSlab, secFill, dirtySlots, colTopSec,
+            secKind, wIdxToFlatSlab, flatSlab, flatSlabCap, dampTable, classTable, faceMaskTable,
+            worldSecCount, lightSecCount, maxLightHeight, neighborSkyMinY, work, workLen);
+}
+
 PILLOW_API int32_t pillow_light_sky_self_sources(
         const int32_t *centerH256, const int32_t *northEdge16, const int32_t *southEdge16,
         const int32_t *westEdge16, const int32_t *eastEdge16,
@@ -810,6 +829,20 @@ PILLOW_API int32_t pillow_light_bfs_drain_v2(
             queue, queueCap, state, lightSlab, lightSlabCap, slotToSlab, secFill, dirtySlots, colTopSec,
             secKind, wIdxToFlatSlab, flatSlab, flatSlabCap, dampTable, emptyShapeTable, faceMaskTable,
             tableLen, worldSecCount, lightSecCount, maxLightHeight, maxSteps, neighborSkyMinY);
+}
+
+PILLOW_API int32_t pillow_light_spread_bits(
+        const int32_t *queue, int32_t *state, uint8_t *lightSlab, int32_t lightSlabCap,
+        int32_t *slotToSlab, uint8_t *secFill, int32_t *dirtySlots, const int32_t *colTopSec,
+        const uint8_t *secKind, const int32_t *wIdxToFlatSlab, const uint16_t *flatSlab, int32_t flatSlabCap,
+        const uint8_t *dampTable, const uint8_t *classTable, const uint16_t *faceMaskTable,
+        int32_t worldSecCount, int32_t lightSecCount, int32_t maxLightHeight,
+        const int32_t *neighborSkyMinY, uint64_t *work, int64_t workLen) {
+    if (!neighborSkyMinY) return 4; /* block light jobs are small; the queue version finishes them sooner */
+    return pillow_light_spread_bits_neon(
+            queue, state, lightSlab, lightSlabCap, slotToSlab, secFill, dirtySlots, colTopSec,
+            secKind, wIdxToFlatSlab, flatSlab, flatSlabCap, dampTable, classTable, faceMaskTable,
+            worldSecCount, lightSecCount, maxLightHeight, neighborSkyMinY, work, workLen);
 }
 
 PILLOW_API int32_t pillow_light_sky_self_sources(

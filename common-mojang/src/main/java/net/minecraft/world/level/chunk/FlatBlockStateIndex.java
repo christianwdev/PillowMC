@@ -23,6 +23,13 @@ public final class FlatBlockStateIndex {
     private static final byte[] lightEmission = new byte[TABLE_SIZE];
     private static final boolean[] emptyShape = new boolean[TABLE_SIZE];
     private static final byte[] emptyShapeBytes = new byte[TABLE_SIZE];
+    // Everything light spreading needs, in one byte per state: 1 = passes light and costs one level, 2 = costs more,
+    // 4 = has an occlusion shape, 128 = not registered yet. Padded because rows are read four bytes at a time.
+    private static final byte[] lightClass = new byte[TABLE_SIZE + 3];
+    private static final java.lang.foreign.MemorySegment lightClassSeg = java.lang.foreign.MemorySegment.ofArray(lightClass);
+    static {
+        java.util.Arrays.fill(lightClass, (byte) 128);
+    }
     // Bits 0..5: face occlusion shape is non-empty for Direction.values()[d]
     // Bits 6..11: face occlusion shape is full unit square (faceShapeOccludes(face, empty) == true)
     private static final short[] faceOcclusionMask = new short[TABLE_SIZE];
@@ -83,6 +90,14 @@ public final class FlatBlockStateIndex {
 
     public static boolean[] emptyShapeTable() {
         return emptyShape;
+    }
+
+    public static byte[] lightClassTable() {
+        return lightClass;
+    }
+
+    public static java.lang.foreign.MemorySegment lightClassSegment() {
+        return lightClassSeg;
     }
 
     public static byte[] emptyShapeByteTable() {
@@ -159,6 +174,9 @@ public final class FlatBlockStateIndex {
             }
         }
         faceOcclusionMask[id] = (short) mask;
+        int lightCost = lightDamp[id] & 0xFF;
+        java.lang.invoke.VarHandle.storeStoreFence(); // whoever sees the class also sees the tables it stands for
+        lightClass[id] = (byte) ((lightCost <= 1 ? 1 : lightCost < 15 ? 2 : 0) | (isEmpty ? 0 : 4));
         boolean isAir = state.isAir();
         air[id] = isAir;
         airBytes[id] = isAir ? (byte) 1 : (byte) 0;

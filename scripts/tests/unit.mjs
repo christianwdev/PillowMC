@@ -3,7 +3,7 @@ import { delimiter, join } from 'node:path';
 import { at, bin, classes, classpath, nativeArgs, read, requireLine, run, SALVAGE_ERRORS, testPath, vector } from './harness.mjs';
 
 // The audit also makes a backup fail.
-const auditErrors = new RegExp(SALVAGE_ERRORS.source + /|ERROR\]: Failed to read entities of chunk \[0, 0\]\. The stored record is kept/.source);
+const auditErrors = new RegExp(SALVAGE_ERRORS.source + /|ERROR\]: Failed to read entities of chunk \[0, 0\]\. The stored record is kept|ERROR\]: (?:Error reading|Unable to set aside unreadable) data of chunk \[0, 0\]|ERROR\]: Error reading chunk \[0, 0\] data from disk/.source);
 
 const tests = {
   ChunkIoWorldgenAudit: /CHUNK_IO_WORLDGEN_AUDIT_OK/,

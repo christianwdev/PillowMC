@@ -3159,6 +3159,8 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
                 check(replayUntuned.equals(List.of("-XX:AOTCache=" + dummyAot)),
                         "Unexpected untuned AOT replay flags: " + replayUntuned); launcherCount++;
 
+                verifyAotRetraining(bootMain);
+                launcherCount++;
                 Method isUserAotM = bootMain.getDeclaredMethod("isUserAotArg", String.class);
                 isUserAotM.setAccessible(true);
                 check((Boolean) isUserAotM.invoke(null, "-XX:AOTCache=/tmp/x.aot")
@@ -4761,5 +4763,82 @@ public final class VerifyStartupAndMemory extends JavaPlugin {
         checks += 4;
 
         return checks;
+    }
+
+    /** A cache recorded by a quiet session is replaced after a busy one, and never by a worse or incomplete one. */
+    private static void verifyAotRetraining(Class<?> bootMain) throws Exception {
+        Method adopt = bootMain.getDeclaredMethod("adoptRetrainedAotCache", Path.class);
+        Method nextOf = bootMain.getDeclaredMethod("retrainedAotFile", Path.class);
+        Method finish = Class.forName("org.spigotmc.PillowAotTraining").getDeclaredMethod("finishSession", Path.class, boolean.class, long.class);
+        for (Method m : List.of(adopt, nextOf, finish)) m.setAccessible(true);
+        Path dir = Files.createTempDirectory("pillow-aot-retrain");
+        try {
+            Path cache = dir.resolve("pillow-test.aot");
+            Path chunks = dir.resolve("pillow-test.aot.chunks");
+            Path retrain = dir.resolve("pillow-test.aot.retrain");
+            Path next = (Path) nextOf.invoke(null, cache);
+            Path nextChunks = dir.resolve(next.getFileName() + ".chunks");
+            byte[] old = new byte[2 << 20];
+            byte[] recorded = new byte[2 << 20];
+            old[0] = 1;
+            recorded[0] = 2;
+
+            check(!(Boolean) adopt.invoke(null, cache), "nothing to adopt without a recording");
+            Method complete = bootMain.getDeclaredMethod("isCompleteAotFile", Path.class);
+            complete.setAccessible(true);
+            Method eula = bootMain.getDeclaredMethod("isEulaAccepted", Path.class);
+            eula.setAccessible(true);
+            Path eulaFile = dir.resolve("eula.txt");
+            check(!(Boolean) eula.invoke(null, eulaFile), "no startup cache may be recorded before the EULA exists");
+            Files.writeString(eulaFile, "#comment\neula=false\n");
+            check(!(Boolean) eula.invoke(null, eulaFile), "no startup cache may be recorded before the EULA is accepted");
+            Files.writeString(eulaFile, "#comment\neula=TRUE\n");
+            check((Boolean) eula.invoke(null, eulaFile), "an accepted EULA must be recognized");
+            check(!(Boolean) complete.invoke(null, cache), "a missing cache is not ready");
+            Files.write(cache, new byte[2 << 20]);
+            check(!(Boolean) complete.invoke(null, cache), "a cache whose writer was killed must be recorded again");
+            Files.write(cache, old);
+            check((Boolean) complete.invoke(null, cache), "a finished cache must be used");
+            finish.invoke(null, cache, true, 300L);
+            check(Files.readString(chunks).equals("300"), "recording must store its chunk count");
+            finish.invoke(null, cache, false, 500L);
+            check(!Files.exists(retrain), "a quiet session must not ask for a new cache");
+            finish.invoke(null, cache, false, 50_000L);
+            check(Files.exists(retrain), "a busy session on a weak cache must ask for a new one");
+            Files.delete(retrain);
+
+            Files.write(next, recorded);
+            finish.invoke(null, next, true, 200L);
+            check(!(Boolean) adopt.invoke(null, cache) && Files.readAllBytes(cache)[0] == 1 && !Files.exists(next) && !Files.exists(nextChunks),
+                    "a cache that learned from less must be discarded");
+            Files.write(next, new byte[2 << 20]);
+            finish.invoke(null, next, true, 50_000L);
+            check(!(Boolean) adopt.invoke(null, cache) && Files.readAllBytes(cache)[0] == 1, "an incomplete recording must be discarded");
+            Files.write(next, recorded);
+            check(!(Boolean) adopt.invoke(null, cache) && Files.readAllBytes(cache)[0] == 1, "a recording from a killed server must be discarded");
+            Files.write(next, recorded);
+            finish.invoke(null, next, true, 50_000L);
+            check((Boolean) adopt.invoke(null, cache) && Files.readAllBytes(cache)[0] == 2 && Files.readString(chunks).equals("50000")
+                    && !Files.exists(next) && !Files.exists(nextChunks), "a better recording must replace the cache");
+            finish.invoke(null, cache, false, 90_000L);
+            check(!Files.exists(retrain), "a cache that learned from half as much must be kept");
+            Files.writeString(chunks, "20000");
+            finish.invoke(null, cache, false, 40_000L);
+            check(!Files.exists(retrain), "a slightly busier session must not ask for a new cache");
+            finish.invoke(null, cache, false, 70_000L);
+            check(Files.exists(retrain), "a much busier session must ask for a new cache");
+            Files.delete(retrain);
+            Files.writeString(chunks, "70000");
+            finish.invoke(null, cache, false, 1_000_000L);
+            check(!Files.exists(retrain), "a well trained cache must never be recorded again");
+            Files.delete(chunks);
+            finish.invoke(null, cache, false, 90_000L);
+            check(Files.exists(retrain), "a cache of unknown origin counts as weak");
+        } finally {
+            try (var files = Files.list(dir)) {
+                for (Path file : files.toList()) Files.delete(file);
+            }
+            Files.delete(dir);
+        }
     }
 }

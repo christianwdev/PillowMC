@@ -563,6 +563,18 @@ static inline int64_t node_dist_5d_int(
     return sum;
 }
 
+/*
+ * childEnd of a leaf is -2 when no other leaf of its depth group reaches into its box (Climate.markLoneLeaves).
+ * A point strictly inside such a box is only offSq away, the least in the group, and farther from every other leaf.
+ */
+static inline int32_t inside_lone_leaf_5d(
+        const int32_t *b, const int32_t *childEnd, int32_t node,
+        int32_t i0, int32_t i1, int32_t i2, int32_t i3, int32_t i5) {
+    return childEnd[node] == -2
+            && ((i0 > b[2]) & (i0 < b[3]) & (i1 > b[4]) & (i1 < b[5]) & (i2 > b[6]) & (i2 < b[7])
+                    & (i3 > b[8]) & (i3 < b[9]) & (i5 > b[10]) & (i5 < b[11])) != 0;
+}
+
 static int32_t search_group_5d(
         const int32_t *bounds, const int64_t *offSq,
         const int32_t *childStart, const int32_t *childEnd, int32_t nodeCount,
@@ -578,6 +590,12 @@ static int32_t search_group_5d(
     if (hintNode >= 0 && hintNode < nodeCount && childStart[hintNode] < 0) {
         const int32_t *hb = bounds + (hintNode * 12);
         if (hb[0] == targetDepth && hb[1] == targetEffHi) {
+            if (inside_lone_leaf_5d(hb, childEnd, hintNode, i0, i1, i2, i3, i5)) {
+                *outNode = hintNode;
+                *outDist = offSq[hintNode];
+                *outTied = 0;
+                return 1;
+            }
             bestNode = hintNode;
             bestDist = node_dist_5d_int(bounds, offSq, hintNode, i0, i1, i2, i3, i5);
         }
@@ -633,6 +651,12 @@ static int32_t search_group_5d(
 
             if (cs < 0) {
                 if (sum < bestDist) {
+                    if (sum == offSq[c] && inside_lone_leaf_5d(b, childEnd, c, i0, i1, i2, i3, i5)) {
+                        *outNode = c;
+                        *outDist = sum;
+                        *outTied = 0;
+                        return 1;
+                    }
                     bestDist = sum;
                     bestNode = c;
                     tied = 0;

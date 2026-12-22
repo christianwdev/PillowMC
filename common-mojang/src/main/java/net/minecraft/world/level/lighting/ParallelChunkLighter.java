@@ -1018,6 +1018,11 @@ public final class ParallelChunkLighter {
         state[2] = initDirty;
         state[3] = -1;
 
+        if (state[0] < state[1] && net.minecraft.util.PillowNativeSimd.hasLightSpreadBits()
+                && spreadLightBits(ws, worldSecCount, lightSecCount, maxLightHeight, dampTable, dampSeg, faceMaskTable, faceSeg)) {
+            return;
+        }
+
         while (state[0] < state[1]) {
             int rc = net.minecraft.util.PillowNativeSimd.lightBfsDrainSegments(
                     ws.queue, ws.queueSeg, state, ws.nativeStateSeg,
@@ -1078,6 +1083,63 @@ public final class ParallelChunkLighter {
         ws.qHead = state[0];
         ws.qTail = state[1];
         ws.dirtyCount = state[2];
+    }
+
+    /** Spreads all queued light at once. Returns false, with nothing changed, if the queue version has to do it. */
+    private static boolean spreadLightBits(WorkState ws, int worldSecCount, int lightSecCount, int maxLightHeight,
+            byte[] dampTable, java.lang.foreign.MemorySegment dampSeg,
+            short[] faceMaskTable, java.lang.foreign.MemorySegment faceSeg) {
+        final int[] state = ws.nativeState;
+        if (ws.spreadWork.length == 0) {
+            ws.growSpreadWork(1 << 16);
+        }
+        ws.spreadWork[0] = 0L;
+        while (true) {
+            int rc = net.minecraft.util.PillowNativeSimd.lightSpreadBitsSegments(
+                    ws.queue, ws.queueSeg, state, ws.nativeStateSeg,
+                    ws.lightSlab, ws.lightSlabSeg, ws.lightSlabCap,
+                    ws.slotToSlab, ws.slotToSlabSeg, ws.secFill, ws.secFillSeg, ws.dirtySlots, ws.dirtySlotsSeg,
+                    ws.colTopSec, ws.colTopSecSeg, ws.secKind, ws.secKindSeg,
+                    ws.wIdxToFlatSlab, ws.wIdxToFlatSlabSeg, ws.flatSlab, ws.flatSlabSeg, ws.flatSlabCap,
+                    dampTable, dampSeg, FlatBlockStateIndex.lightClassTable(), FlatBlockStateIndex.lightClassSegment(),
+                    faceMaskTable, faceSeg,
+                    worldSecCount, lightSecCount, maxLightHeight,
+                    ws.hasNeighborSkyPrune ? ws.neighborSkyMinY : null,
+                    ws.hasNeighborSkyPrune ? ws.neighborSkyMinYSeg : java.lang.foreign.MemorySegment.NULL,
+                    ws.spreadWork, ws.spreadWorkSeg);
+            switch (rc) {
+                case 0 -> {
+                    ws.qHead = state[0];
+                    ws.qTail = state[1];
+                    ws.dirtyCount = state[2];
+                    return true;
+                }
+                case 1 -> {
+                    int wIdx = state[3];
+                    int idx = ws.flatSlabUsed;
+                    ws.ensureFlatSlabCapacity(idx + 1);
+                    short[] flat = ws.secFlatIds[wIdx];
+                    BlockState single = ws.secSingle[wIdx];
+                    if (flat != null && flat.length >= 4096) {
+                        System.arraycopy(flat, 0, ws.flatSlab, idx << 12, 4096);
+                    } else if (single != null) {
+                        int sid = FlatBlockStateIndex.idOf(single);
+                        if (sid < 0) return false;
+                        Arrays.fill(ws.flatSlab, idx << 12, (idx + 1) << 12, (short) sid);
+                    } else if (ws.sections[wIdx] == null
+                            || !ws.sections[wIdx].getStates().unpackBlockStatesToFlatIds(ws.flatSlab, idx << 12)) {
+                        return false;
+                    }
+                    ws.flatSlabUsed = idx + 1;
+                    ws.wIdxToFlatSlab[wIdx] = idx;
+                }
+                case 3 -> ws.ensureSlabCapacity(ws.lightSlabCap << 1, 9 * lightSecCount, 9 * worldSecCount);
+                case 6 -> ws.growSpreadWork(state[3]);
+                default -> {
+                    return false;
+                }
+            }
+        }
     }
 
     private static void processSingleSelfSourceEntryOnSlab(
@@ -2597,6 +2659,13 @@ public final class ParallelChunkLighter {
         int flatSlabCap;
         int flatSlabUsed;
         boolean flatSlabInitialized;
+        long[] spreadWork = new long[0];
+        java.lang.foreign.MemorySegment spreadWorkSeg = java.lang.foreign.MemorySegment.ofArray(spreadWork);
+
+        void growSpreadWork(int longs) {
+            this.spreadWork = Arrays.copyOf(this.spreadWork, longs);
+            this.spreadWorkSeg = java.lang.foreign.MemorySegment.ofArray(this.spreadWork);
+        }
 
         void growQueue() {
             this.queue = Arrays.copyOf(this.queue, this.queue.length << 1);
@@ -2714,6 +2783,10 @@ public final class ParallelChunkLighter {
                     this.flatSlab = new short[0];
                     this.flatSlabSeg = java.lang.foreign.MemorySegment.ofArray(this.flatSlab);
                     this.flatSlabCap = 0;
+                }
+                if (this.spreadWork.length > 1 << 18) {
+                    this.spreadWork = new long[0];
+                    this.spreadWorkSeg = java.lang.foreign.MemorySegment.ofArray(this.spreadWork);
                 }
             }
             Arrays.fill(this.chunks, null);
