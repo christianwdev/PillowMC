@@ -40,7 +40,7 @@ export function verifier(name) {
 }
 
 export async function verify(cwd, name, pattern, args=[], flags=[], cp=testPath) {
-  const output = await run(cwd, bin('java'), ['-Xmx768M', '-XX:ActiveProcessorCount=4', ...flags,
+  const output = await run(cwd, bin('java'), ['-Xmx768M', '-XX:-OmitStackTraceInFastThrow', '-XX:ActiveProcessorCount=4', ...flags,
     '-cp', cp, verifier(name), ...args.map(String)], {log:name+'.log',
       allowErrorPattern:name === 'ChunkIoWorldgenAudit' ? auditErrors : undefined});
   requireLine(output, pattern);
