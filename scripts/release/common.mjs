@@ -17,6 +17,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getVersionConfig } from '../versions.mjs';
 
+// Stock logs this too, with the same terrain: a deep dark sculk patch can reach a chunk two away,
+// depending on the order its neighbours were decorated in.
+export const STOCK_SCULK_WARNING = /ERROR\]: Detected unsafe terrain read during worldgen: .*minecraft:sculk_patch_deep_dark\]$/;
+
 export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const at = (...parts) => resolve(root, ...parts);
 export const windows = process.platform === 'win32';
@@ -222,10 +226,11 @@ export function runProcess(cwd, cmd, args, options = {}) {
     const benignRegex = /Invalid registry value type detected for PerfOS|A terminally deprecated method|A restricted method|Unable to find spawn biome|Failed to load eula\.txt/i;
 
     const handleLine = text => {
+      const stockWarning = STOCK_SCULK_WARNING.test(text);
       lineCount++;
       appendFileSync(logPath, text + '\n');
       appendTail(text + '\n');
-      if (failOnErrorLine && !benignRegex.test(text)) {
+      if (failOnErrorLine && !stockWarning && !benignRegex.test(text)) {
         const hitExtra = extraFatalPatterns.some(rx => rx.test(text));
         if (hitExtra || fatalErrorRegex.test(text) || /generated an exception|Could not load 'plugins|Error occurred while enabling/.test(text)) {
           fail(new Error(`Fatal server log line: ${text}`));

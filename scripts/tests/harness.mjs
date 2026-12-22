@@ -6,6 +6,7 @@ import { delimiter, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { getVersionConfig } from '../versions.mjs';
+import { STOCK_SCULK_WARNING } from '../release/common.mjs';
 
 export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const at = (...parts) => resolve(root, ...parts);
@@ -114,7 +115,8 @@ export function run(cwd, cmd, args, { seconds = 120, line, close, log = 'output.
         const text = value.replace(/\x1b\[[0-9;]*m/g, '');
         appendFileSync(path, text + '\n');
         output += text + '\n';
-        if (/\/(ERROR|SEVERE|FATAL)\]|Exception in thread |\bOutOfMemoryError\b|AssertionError:|generated an exception|\[PillowMC\].* failed/i.test(text) && !allowErrorPattern?.test(text)) {
+        if (/\/(ERROR|SEVERE|FATAL)\]|Exception in thread |\bOutOfMemoryError\b|AssertionError:|generated an exception|\[PillowMC\].* failed/i.test(text)
+            && !STOCK_SCULK_WARNING.test(text) && !allowErrorPattern?.test(text)) {
           fail(new Error(text));
         }
         if (!failure && line) {

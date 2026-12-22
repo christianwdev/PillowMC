@@ -80,8 +80,14 @@ export async function flight(cwd, radius, speed, quota, multiplier = 20, thresho
       pos.writeDoubleBE(z, 16);
       send(pkt.sbMovePos, pos);
       moved++;
-      if (moved === 96) phase = 'back';
+      if (moved === 96) phase = 'turn';
       if (moved === 192) phase = 'settle';
+    }
+
+    // A slow machine may have loaded only chunks that stay visible all the way home.
+    // Turn back once there is one that has to unload.
+    if (phase === 'turn' && [...seen].some(k => { const [a,b] = k.split(',').map(Number); return !inView(a + 1, b + 1, radius); })) {
+      phase = 'back';
     }
 
     if (tick % 10 !== 0 || cx === undefined) return;

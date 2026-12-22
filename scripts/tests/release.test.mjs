@@ -308,6 +308,8 @@ test('runProcess handles relative/absolute log paths, worker errors, and buffere
     await assert.rejects(() => runProcess(tmp, process.execPath, [
       '-e', 'console.log("[IO-Worker-1/ERROR]: Failed to save chunk");'
     ], { seconds: 10 }), /Fatal server log line/);
+    const sculk = '[Worker-Main-4/ERROR]: Detected unsafe terrain read during worldgen: reading from chunk [7, 15] while generating chunk [9, 16] (distance: 2, write radius: 1), step: minecraft:features, currently generating: ResourceKey[minecraft:worldgen/placed_feature / minecraft:sculk_patch_deep_dark]';
+    await runProcess(tmp, process.execPath, ['-e', 'console.log(' + JSON.stringify(sculk) + ')'], { seconds: 10 });
 
     const crashed = await runProcess(tmp, process.execPath, ['-e', 'console.log("MILESTONE"); setInterval(() => {}, 1000);'], {
       seconds: 10,

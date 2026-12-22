@@ -85,6 +85,12 @@ test('a severe error on stderr after success invalidates the result and is kept 
   assert.match(readFileSync(join(work,'output.log'),'utf8'), /broken/);
 });
 
+test('only the sculk warning that stock also logs is accepted', async () => {
+  const warning = '[Worker-Main-4/ERROR]: Detected unsafe terrain read during worldgen: reading from chunk [7, 15] while generating chunk [9, 16] (distance: 2, write radius: 1), step: minecraft:features, currently generating: ResourceKey[minecraft:worldgen/placed_feature / minecraft:sculk_patch_deep_dark]';
+  await child('console.log(' + JSON.stringify(warning) + ')');
+  await assert.rejects(child('console.log(' + JSON.stringify(warning.replace('sculk_patch_deep_dark', 'ore_coal')) + ')'), /ore_coal/);
+});
+
 test('a Bukkit task exception cannot disappear behind a normal shutdown', async () => {
   await assert.rejects(child("console.log('Task #43 generated an exception')"), /generated an exception/);
 });
