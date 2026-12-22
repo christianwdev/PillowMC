@@ -34,12 +34,15 @@ export default {
           </p>
           <CopyBlock>
             {
-              'Push-Location .\\buildtools\njava -jar BuildTools.jar --rev 26.4.1 --compile SPIGOT\nPop-Location\n\n.\\scripts\\apply-patches.ps1 -BuildToolsDir .\\buildtools -Version 26.4.1'
+              'Push-Location .\\buildtools\njava -jar BuildTools.jar --rev 4680 --compile SPIGOT\nPop-Location\n\n.\\scripts\\apply-patches.ps1 -BuildToolsDir .\\buildtools -Version 26.4.1'
             }
           </CopyBlock>
           <p>
             Pass <code>-Version 26.3</code>, <code>26.2</code>, <code>26.1.2</code>, or <code>1.21.11</code>{' '}
-            to build any other active version. After editing patched files, export updated diffs with{' '}
+            to build any other active version, with BuildTools <code>--rev</code>{' '}
+            <code>4666</code>, <code>4648</code>, <code>4632</code>, or <code>4598</code>. For{' '}
+            <code>26.4</code>, use <code>--rev 4678</code>: Spigot's <code>--rev 26.4</code> now builds 26.4.1.
+            After editing patched files, export updated diffs with{' '}
             <code>.\scripts\export-patches.ps1 -BuildToolsDir .\buildtools -Version 26.4.1</code>. To scaffold
             a new target (like <code>26.5</code>), see{' '}
             <a href="https://github.com/christianwdev/PillowMC/blob/main/docs/multi-version.md">

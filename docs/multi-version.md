@@ -76,7 +76,7 @@ node scripts/release-validate.mjs --version=26.4.1 --profile=quick
    ```bash
    node scripts/scaffold-version.mjs 26.5 --from=26.4.1 --java=25 --protocol=780
    ```
-2. Run Spigot BuildTools for `26.5` in a separate folder (e.g. `buildtools-26.5`), and tag `stock-base` in both `Spigot-Server` and `Spigot-API`.
+2. Run Spigot BuildTools for `26.5` in a separate folder (e.g. `buildtools-26.5`), and tag `stock-base` in both `Spigot-Server` and `Spigot-API`. Set `buildToolsRev` in `version.json` to the build number BuildTools prints as `"name"`, because Spigot can move a version name to a newer release.
 3. Run a non-destructive compatibility dry-run to see which patches apply cleanly vs need rebasing:
    ```bash
    node scripts/scaffold-version.mjs --check-apply 26.5 --buildtools=buildtools-26.5

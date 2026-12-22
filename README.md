@@ -32,11 +32,22 @@ On Windows, install Git and JDK 25 (or JDK 21+ for `1.21.11`). Download [Spigot 
 
 ```powershell
 Push-Location .\buildtools
-java -jar BuildTools.jar --rev 26.4.1 --compile SPIGOT
+java -jar BuildTools.jar --rev 4680 --compile SPIGOT
 Pop-Location
 
 .\scripts\apply-patches.ps1 -BuildToolsDir .\buildtools -Version 26.4.1
 ```
+
+Use the build number, not the version name. Spigot can move a name to a newer release: `--rev 26.4` now builds `26.4.1`.
+
+| Minecraft | BuildTools `--rev` |
+|---|---|
+| `26.4.1` | `4680` |
+| `26.4` | `4678` |
+| `26.3` | `4666` |
+| `26.2` | `4648` |
+| `26.1.2` | `4632` |
+| `1.21.11` | `4598` |
 
 To install the distinct `dev.pillowmc:pillowmc-api` Maven dependency (with `--release 17` API-only verification, sources, and Javadocs):
 

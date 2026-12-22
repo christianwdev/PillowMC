@@ -29,6 +29,8 @@ test('Download catalog identifies a verified source fallback, workflow and both 
     assert.equal(new Date(latest.date).toISOString().slice(0,10), latest.date);
     assert.equal(latest.source, base + '/tree/' + latest.commit + '#build-from-source');
     assert.match(latest.instructions, /BuildTools.*apply-patches\.ps1/);
+    const {buildToolsRev} = JSON.parse(loadText('versions/' + minecraft + '/version.json'));
+    assert.ok(latest.instructions.includes('--rev ' + buildToolsRev + ','));
   }
 });
 
@@ -916,7 +918,7 @@ test('Wiki retains all settings, commands, permissions, methodology, computed ta
     assert.ok(commands.includes('/pillow '+name),name);
   for (const name of ['admin','status','config','dump','reload','compact','pregen'])
     assert.ok(commands.includes('pillowmc.'+name),name);
-  assert.ok(page('dist','/wiki/developers').includes('--rev 26.4.1 --compile SPIGOT'));
+  assert.ok(page('dist','/wiki/developers').includes('--rev 4680 --compile SPIGOT'));
   assert.ok(page('dist','/wiki/storage').includes('region-file-compression=lz4'));
   assert.ok(page('dist','/wiki/tuning').includes('24 logical CPUs'));
   assert.match(page('dist','/wiki/benchmarks'),/742\.13.*?MiB/);

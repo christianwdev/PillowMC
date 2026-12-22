@@ -16,7 +16,8 @@ test('versions.json registry and active version descriptors are valid and consis
   for (const ver of ['26.4.1', '26.4', '26.3', '26.2', '26.1.2', '1.21.11']) {
     const cfg = getVersionConfig(ver);
     assert.equal(cfg.descriptor.minecraft, ver);
-    assert.equal(cfg.descriptor.buildToolsRev, ver);
+    // A version name can move to a newer Minecraft release, as 26.4 did. A build number cannot.
+    assert.match(cfg.descriptor.buildToolsRev, /^\d{4,}$/);
     assert.equal(cfg.descriptor.java, ver === '1.21.11' ? 21 : 25);
     assert.equal(cfg.descriptor.bootstrapJar, `spigot-${cfg.descriptor.spigotVersion}-bootstrap.jar`);
     assert.equal(cfg.descriptor.stockJar, `spigot-${ver}.jar`);
